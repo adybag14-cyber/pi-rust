@@ -342,13 +342,19 @@ pub const Session = struct {
     /// filtering metadata, edits and omitted branches. Advance local mN IDs
     /// so a renamed archive or a sparse history cannot collide on append.
     pub fn appendProjected(self: *Session, source: SessionEntry) !void {
+        var record = source;
+        record.parent_id = self.lastEntryId();
+        try self.appendProjectedNode(record);
+    }
+
+    /// Full-tree conversion supplies the nearest retained message parent.
+    /// Normal imports use appendProjected to flatten a single ancestry.
+    pub fn appendProjectedNode(self: *Session, source: SessionEntry) !void {
         if (!self.foreign_source or !validLabel(source.id)) return error.InvalidSession;
         const next = try nextAfter(self.next_seq, source.id);
         const tip = try self.gpa.dupe(u8, source.id);
         errdefer self.gpa.free(tip);
-        var record = source;
-        record.parent_id = self.lastEntryId();
-        try self.addEntry(record);
+        try self.addEntry(source);
         if (self.tip_id) |prev| self.gpa.free(prev);
         self.tip_id = tip;
         self.next_seq = next;
@@ -538,16 +544,24 @@ pub const Session = struct {
     pub fn loadAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !Session {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes));
         defer gpa.free(raw);
-        var loaded = try parseAt(gpa, raw, leaf);
+        var loaded = try parseAt(gpa, raw, leaf, false);
         loaded.saved_hash = digest(raw);
         return loaded;
     }
 
     pub fn parseJsonl(gpa: std.mem.Allocator, raw: []const u8) !Session {
-        return parseAt(gpa, raw, null);
+        return parseAt(gpa, raw, null, false);
     }
 
-    fn parseAt(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
+    /// Explicit conversion only. Unlike regular session loading, this reads
+    /// all branches of a Pi archive. Never use it for automatic resume.
+    pub fn loadTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes));
+        defer gpa.free(raw);
+        return parseAt(gpa, raw, null, true);
+    }
+
+    fn parseAt(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Session {
         var session: ?Session = null;
         errdefer if (session) |*s| s.deinit();
 
@@ -564,7 +578,8 @@ pub const Session = struct {
             const id = try string(obj, "id");
             if (id.len == 0) return error.InvalidSession;
             if (session == null and std.mem.eql(u8, typ, "session")) {
-                return @import("pi_session.zig").projectAt(gpa, raw, leaf);
+                const pi = @import("pi_session.zig");
+                return if (tree) pi.projectTree(gpa, raw) else pi.projectAt(gpa, raw, leaf);
             }
             if (std.mem.eql(u8, typ, "header")) {
                 if (session != null) return error.InvalidSession;

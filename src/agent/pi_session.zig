@@ -39,6 +39,14 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
 }
 
 pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
+    return convert(gpa, raw, leaf, false);
+}
+
+pub fn projectTree(gpa: Allocator, raw: []const u8) !Session {
+    return convert(gpa, raw, null, true);
+}
+
+fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Session {
     var temp = std.heap.ArenaAllocator.init(gpa);
     defer temp.deinit();
     const arena = temp.allocator();
@@ -63,6 +71,12 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
             continue;
         }
         if (eq(kind, "session")) return error.InvalidSession;
+        if (rows.items.len >= 131072) return error.SessionTooLarge;
+        // An edited or compacted tree may require multiple different
+        // projections of the same ancestor. Never export a superseded prompt
+        // or silently splice such branches into a single unedited tree.
+        if (tree and (eq(kind, "context_edit") or eq(kind, "compaction") or eq(kind, "branch_summary")))
+            return error.TreeRequiresProjection;
         // These deterministic v1 IDs exist only in this read-only projection.
         const id = if (version == 1) try std.fmt.allocPrint(arena, "legacy-{d}", .{rows.items.len + 1}) else try string(data, "id");
         if (id.len == 0 or index.contains(id)) return error.InvalidSession;
@@ -82,15 +96,22 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
     session.foreign_source = true;
 
     var branch: std.ArrayList(Row) = .empty;
-    var current: ?usize = if (leaf) |id| index.get(id) orelse return error.UnknownEntry else if (rows.items.len == 0) null else rows.items.len - 1;
-    while (current) |i| {
-        try branch.append(arena, rows.items[i]);
-        current = rows.items[i].parent;
+    if (tree) {
+        branch = rows;
+    } else {
+        var current: ?usize = if (leaf) |id| index.get(id) orelse return error.UnknownEntry else if (rows.items.len == 0) null else rows.items.len - 1;
+        while (current) |i| {
+            try branch.append(arena, rows.items[i]);
+            current = rows.items[i].parent;
+        }
+        std.mem.reverse(Row, branch.items);
     }
-    std.mem.reverse(Row, branch.items);
+    const retained = try arena.alloc(?[]const u8, if (tree) rows.items.len else 0);
     var labels: std.StringHashMapUnmanaged(Value) = .empty;
     var last_compaction: ?usize = null;
-    for (branch.items, 0..) |row, i| {
+    // Pi indexes labels and the latest session name across the file. Only
+    // labels on projected messages are exposed; history edits remain local.
+    for (rows.items) |row| {
         if (eq(row.kind, "label")) {
             const target = try string(row.data, "targetId");
             try labels.put(arena, target, row.data);
@@ -103,6 +124,8 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
                 else => return error.InvalidSession,
             });
         }
+    }
+    for (branch.items, 0..) |row, i| {
         if (eq(row.kind, "compaction")) last_compaction = i;
     }
     var start: usize = 0;
@@ -133,7 +156,13 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
             try edits.put(arena, try string(row.data, "targetId"), try field(row.data, "replacement"));
         }
     }
-    for (branch.items[start..]) |row| {
+    for (branch.items[start..], start..) |row, i| {
+        // Parents have been seen already. Discarding inert metadata collapses
+        // that edge to its retained ancestor, not to a sibling written later.
+        const parent_id = if (tree) blk: {
+            retained[i] = if (row.parent) |p| retained[p] else null;
+            break :blk retained[i];
+        } else session.lastEntryId();
         if (eq(row.kind, "branch_summary")) {
             try addSummary(&session, arena, row, "Branch", try string(row.data, "summary"));
             continue;
@@ -163,6 +192,7 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
                 if (v != .bool) return error.InvalidSession;
                 if (v.bool) continue;
             }
+            if (tree) return error.TreeRequiresProjection;
             try addSummary(&session, arena, row, "Past shell output", try string(message, "output"));
             continue;
         }
@@ -170,7 +200,8 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
             if (replacement == .null) continue;
             break :blk try field(replacement, "content");
         } else try field(message, "content");
-        try addMessage(&session, arena, row, role, message, content);
+        try addMessage(&session, arena, row, parent_id, role, message, content);
+        if (tree) retained[i] = row.id;
         if (labels.get(row.id)) |metadata| {
             const label = metadata.object.get("label") orelse Value.null;
             const stamp = metadata.object.get("timestamp") orelse Value.null;
@@ -178,6 +209,10 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
             if (label == .string and @import("session.zig").validLabel(label.string))
                 try session.setLabel(session.lastEntryId().?, label.string, if (stamp == .string) stamp.string else null);
         }
+    }
+    if (tree and session.entries.items.len != 0) {
+        const active = retained[retained.len - 1] orelse return error.NoActiveMessage;
+        try session.setTip(active);
     }
     session.dirty = false;
     return session;
@@ -188,7 +223,7 @@ fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: 
     try s.appendProjected(.{ .id = row.id, .parent_id = null, .kind = .summary, .role = "user", .content = summary, .source_stamp = row.stamp() });
 }
 
-fn addMessage(s: *Session, arena: Allocator, row: Row, role: []const u8, msg: Value, content: Value) !void {
+fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, role: []const u8, msg: Value, content: Value) !void {
     const assistant = eq(role, "assistant");
     const tool = eq(role, "toolResult");
     if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
@@ -231,10 +266,10 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, role: []const u8, msg: Va
         u.cost = null;
     };
     const normalized_role = if (tool) "tool" else if (assistant) "assistant" else "user";
-    try s.appendProjected(.{
+    try s.appendProjectedNode(.{
         .id = row.id,
         .source_stamp = row.stamp(),
-        .parent_id = null,
+        .parent_id = parent_id,
         .role = normalized_role,
         .content = text.written(),
         .tool_call_id = if (tool) try string(msg, "toolCallId") else null,

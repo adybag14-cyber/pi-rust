@@ -1,4 +1,4 @@
-//! Active-branch Pi v3 exchange. This is a new archive, never an in-place
+//! Pi v3 exchange (active branch by default, whole tree only on request). This is a new archive, never an in-place
 //! rewrite of the source. No provider-private continuations are serialized.
 const std = @import("std");
 const Io = std.Io;
@@ -78,6 +78,24 @@ fn nullable(id: ?[]const u8) Value {
 pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
     const active = try sess.branchEntries(gpa);
     defer gpa.free(active);
+    return renderEntries(gpa, sess, now, active, false);
+}
+
+/// All native branches, including private inactive messages. Never use for
+/// default exports. A native compaction projection duplicates retained turns;
+/// do not emit it as a second set of original model calls in another client.
+pub fn renderTree(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
+    if (sess.foreign_source) return error.ReadOnlyImport;
+    const all = try gpa.alloc(*const session.SessionEntry, sess.entries.items.len);
+    defer gpa.free(all);
+    for (sess.entries.items, all) |*entry, *dest| {
+        if (entry.kind != .message) return error.TreeRequiresProjection;
+        dest.* = entry;
+    }
+    return renderEntries(gpa, sess, now, all, true);
+}
+
+fn renderEntries(gpa: Allocator, sess: *const session.Session, now: i64, active: []const *const session.SessionEntry, tree: bool) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const start = if (active.len == 0) now else active[0].timestamp_ms orelse now;
@@ -121,7 +139,7 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
         });
     }
     // Metadata follows the projected messages so original message parent IDs
-    // stay intact. Keep labels from inactive siblings out of this archive.
+    // stay intact. Only include labels on the explicitly selected entries.
     var parent = sess.lastEntryId();
     var label_counter: usize = 0;
     for (active) |entry| {
@@ -144,7 +162,9 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
         // The per-message arena is kept alive through all metadata records.
         parent = try a.dupe(u8, id);
     }
-    if (sess.name.len != 0) {
+    // Pi's last row determines its active tip. Preserve selection even when
+    // a newer sibling is present and there is no label or session name.
+    if (sess.name.len != 0 or (tree and active.len > 0)) {
         var counter: usize = 0;
         var buf: [64]u8 = undefined;
         const id = while (true) : (counter += 1) {
@@ -160,6 +180,30 @@ pub fn writeFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []c
     if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".jsonl")) return error.ExpectedJsonlPath;
     const bytes = try render(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()));
     defer gpa.free(bytes);
+    try publish(io, path, bytes);
+}
+
+pub const Destination = enum { native, pi_v3 };
+
+/// Explicit bidirectional, provider-free conversion. Source is read-only and
+/// output must not exist; a failed projection never publishes a partial file.
+pub fn convertTree(gpa: Allocator, io: Io, input: []const u8, output: []const u8) !Destination {
+    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(output), ".jsonl")) return error.ExpectedJsonlPath;
+    var loaded = try session.Session.loadTree(gpa, io, input);
+    defer loaded.deinit();
+    if (loaded.foreign_source) {
+        var copy = try loaded.fork(gpa, loaded.id);
+        defer copy.deinit();
+        try copy.backup(io, output);
+        return .native;
+    }
+    const bytes = try renderTree(gpa, &loaded, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()));
+    defer gpa.free(bytes);
+    try publish(io, output, bytes);
+    return .pi_v3;
+}
+
+fn publish(io: Io, path: []const u8, bytes: []const u8) !void {
     var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer file.deinit(io);
     try file.file.writePositionalAll(io, bytes, 0);
@@ -187,4 +231,23 @@ test "archive active branch, model metadata, millisecond timestamps and unknown 
     try std.testing.expectEqualStrings("test", back.entries.items[1].model.?);
     try std.testing.expect(back.entries.items[1].usage == null);
     try std.testing.expect(back.entries.items[1].timestamp_ms == null);
+}
+
+test "explicit Pi tree retains a nonterminal selection and checks projection boundaries" {
+    const t = std.testing;
+    var s = try session.Session.init(t.allocator, "demo", ".");
+    defer s.deinit();
+    const root = try s.appendMessage(null, "user", "hello", null, null);
+    _ = try s.appendMessage(root, "assistant", "one", null, null);
+    _ = try s.appendMessage(root, "assistant", "two", null, null);
+    try s.setTip(root);
+    const rendered = try renderTree(t.allocator, &s, 1709164801234);
+    defer t.allocator.free(rendered);
+    var back = try @import("../agent/pi_session.zig").projectTree(t.allocator, rendered);
+    defer back.deinit();
+    try t.expectEqual(3, back.entries.items.len);
+    try t.expectEqualStrings("m1", back.lastEntryId().?);
+    try t.expectEqualStrings("m1", back.entries.items[2].parent_id.?);
+    _ = try s.append(.{ .id = "", .parent_id = null, .kind = .summary, .role = "user", .content = "projection" });
+    try t.expectError(error.TreeRequiresProjection, renderTree(t.allocator, &s, 1709164801234));
 }

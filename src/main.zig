@@ -81,6 +81,14 @@ fn start(init: std.process.Init) !void {
 
     if (cli.archive_path) |input| {
         if (cli.messages.items.len != 1) return error.ExpectedSingleOutputPath;
+        if (cli.convert_tree) {
+            const target = try coding.pi_archive.convertTree(gpa, io, input, cli.messages.items[0]);
+            try tui.render.printLine(io, switch (target) {
+                .native => "Converted all supported message branches to native JSONL.",
+                .pi_v3 => "Converted all message branches to Pi v3 JSONL.",
+            });
+            return;
+        }
         var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
         try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);

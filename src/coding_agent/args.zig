@@ -51,6 +51,7 @@ pub const Args = struct {
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
     archive_path: ?[]const u8 = null,
+    convert_tree: bool = false,
     no_skills: bool = false,
     skills: std.ArrayList([]const u8) = .empty,
     prompt_templates: std.ArrayList([]const u8) = .empty,
@@ -315,7 +316,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
                     i += 1;
                 }
             }
-        } else if (std.mem.eql(u8, arg, "--export-jsonl")) {
+        } else if (std.mem.eql(u8, arg, "--export-jsonl") or std.mem.eql(u8, arg, "--convert-tree")) {
+            if (result.archive_path != null) return error.ConflictingExport;
+            result.convert_tree = std.mem.eql(u8, arg, "--convert-tree");
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.archive_path = raw_args[i];
@@ -394,6 +397,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
     if ((result.rpc_async or result.rpc_shell) and result.mode != .rpc) return error.ExpectedRpcMode;
+    if (result.convert_tree and (result.session_leaf != null or result.list_models)) return error.ConflictingExport;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.continue_session or result.file_args.items.len != 0 or result.print)) return error.ConflictingExport;
     if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
@@ -478,6 +482,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
+        \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
         \\  --export IN [OUT]          Local HTML (default) or Pi v3 (.jsonl)
         \\  -p MSG --export OUT.html   Run a prompt, then export the result
         \\  --session IN --export OUT  Also supports the native spelling

@@ -175,6 +175,80 @@ class Cli(unittest.TestCase):
         metadata = self.pi("-i", "--session-id", "labelled", stdin="/labels\n/quit\n")
         self.assertIn("No labels", metadata.stdout)
 
+    def test_explicit_message_tree_conversion_preserves_forks_selection_and_global_metadata(self):
+        source = self.root / "source.jsonl"
+        self.pi("-i", "--no-tools", "--session", source, "--name", "review",
+                stdin="root\n/label m2 shared\nold\n/label m4 previous\n/tree m2\nnew\n/tree m4\n/quit\n")
+        original = source.read_bytes()
+        self.pi("--convert-tree", source, "all.jsonl", mock=False)
+        archive = self.root / "all.jsonl"
+        rows = self.rows(archive)
+        self.assertEqual(rows[0]["version"], 3)
+        self.assertEqual(rows[-1]["type"], "session_info")
+        self.assertEqual(rows[-1]["name"], "review")
+        messages = {e["id"]: e for e in rows if e["type"] == "message"}
+        self.assertEqual(len(messages), 6)
+        self.assertEqual(messages["m3"]["parentId"], "m2")
+        self.assertEqual(messages["m5"]["parentId"], "m2")
+        self.assertEqual({row["label"] for row in rows if row["type"] == "label"}, {"previous", "shared"})
+        self.pi("--export-jsonl", archive, "active.jsonl", mock=False)
+        active = self.rows(self.root / "active.jsonl")
+        self.assertEqual([e["id"] for e in active if e["type"] == "message"], ["m1", "m2", "m3", "m4"])
+        self.pi("--export-jsonl", archive, "--session-leaf", "m6", "sibling.jsonl", mock=False)
+        sibling = self.rows(self.root / "sibling.jsonl")
+        self.assertEqual([e["id"] for e in sibling if e["type"] == "message"], ["m1", "m2", "m5", "m6"])
+        self.assertEqual([e["label"] for e in sibling if e["type"] == "label"], ["shared"])
+        self.assertEqual(sibling[-1]["name"], "review")
+        self.pi("--convert-tree", archive, "restored.jsonl", mock=False)
+        restored = self.root / "restored.jsonl"
+        out = self.rows(restored)
+        self.assertEqual(out[0]["tipId"], "m4")
+        self.assertEqual([e["id"] for e in out[1:]], list(messages))
+        self.assertEqual(out[4]["piZigLabel"], "previous")
+        self.assertEqual(out[5]["parentId"], "m2")
+        self.pi("--convert-tree", archive, source, mock=False, ok=False)
+        self.pi("--convert-tree", source, archive, mock=False, ok=False)
+        self.pi("--convert-tree", archive, "--session-leaf", "m4", "invalid.jsonl", mock=False, ok=False)
+        self.pi("--convert-tree", archive, "--export-jsonl", archive, "invalid.jsonl", mock=False, ok=False)
+        self.assertFalse((self.root / "invalid.jsonl").exists())
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(rows, self.rows(archive))
+
+    def test_tree_conversion_collapses_only_inert_parent_links_and_never_runs_imported_actions(self):
+        source = self.root / "external.jsonl"
+        rows = [
+            {"type": "session", "version": 3, "id": "example", "cwd": "/archive"},
+            {"type": "message", "id": "a", "parentId": None, "message": {"role": "user", "content": "branch one"}},
+            {"type": "model_change", "id": "meta", "parentId": "a", "modelId": "ignore"},
+            {"type": "message", "id": "b", "parentId": None, "message": {"role": "user", "content": "branch two"}},
+            {"type": "message", "id": "bad", "parentId": "meta", "message": {"role": "assistant", "stopReason": "aborted",
+                 "content": "skip-failed"}},
+            {"type": "message", "id": "c", "parentId": "bad", "message": {
+                "role": "assistant", "content": [{"type": "thinking", "thinking": "private-reasoning"},
+                    {"type": "toolCall", "id": "prior", "name": "write", "arguments": {"path": "never", "content": "x"}}]}},
+            {"type": "custom", "id": "ext", "parentId": "b", "data": "do-not-interpret"},
+        ]
+        self.markdown(source, "\n".join(map(json.dumps, rows)))
+        self.pi("--convert-tree", source, "tree.jsonl", mock=False)
+        native = self.rows(self.root / "tree.jsonl")
+        self.assertEqual(native[0]["tipId"], "b")
+        self.assertEqual([e["id"] for e in native[1:]], ["a", "b", "c"])
+        self.assertIsNone(native[2].get("parentId"))
+        self.assertEqual(native[3]["parentId"], "a")
+        self.assertIn("prior", json.dumps(native))
+        for hidden in ("private-reasoning", "do-not-interpret", "skip-failed"):
+            self.assertNotIn(hidden, json.dumps(native))
+        self.assertFalse((self.root / "never").exists())
+        for kind in ("compaction", "context_edit", "branch_summary"):
+            self.markdown(source, "\n".join(map(json.dumps, rows + [{"type": kind, "id": "end", "parentId": "a"}])))
+            p = self.pi("--convert-tree", source, "blocked.jsonl", mock=False, ok=False)
+            self.assertIn("TreeRequiresProjection", p.stderr)
+            self.assertFalse((self.root / "blocked.jsonl").exists())
+        self.markdown(source, "\n".join(map(json.dumps, rows + [{"type": "custom", "id": "empty", "parentId": None}])))
+        p = self.pi("--convert-tree", source, "blocked.jsonl", mock=False, ok=False)
+        self.assertIn("NoActiveMessage", p.stderr)
+        self.assertFalse((self.root / "blocked.jsonl").exists())
+
     def test_pi_branch_listing_and_selection_keep_siblings_out_of_context(self):
         source = self.root / "upstream.jsonl"
         entries = [

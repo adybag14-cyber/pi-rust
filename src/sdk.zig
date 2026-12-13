@@ -440,6 +440,14 @@ pub const AgentSession = struct {
         return @import("coding_agent/pi_archive.zig").render(allocator, &self.store.session, now);
     }
 
+    /// Includes private inactive branches. For the active context only,
+    /// use exportJsonl instead. The caller owns the returned slice.
+    pub fn exportTreeJsonl(self: *AgentSession, allocator: Allocator) ![]u8 {
+        if (self.running) return error.AgentBusy;
+        const now: i64 = @intCast(Io.Timestamp.now(self.io, .real).toMilliseconds());
+        return @import("coding_agent/pi_archive.zig").renderTree(allocator, &self.store.session, now);
+    }
+
     pub fn exportHtml(self: *AgentSession, allocator: Allocator) ![]u8 {
         if (self.running) return error.AgentBusy;
         return @import("coding_agent/export_html.zig").exportHtml(allocator, &self.store.session);
@@ -516,6 +524,9 @@ test "embedded session streams, drains steering before follow-ups and rejects un
     try std.testing.expect(std.mem.indexOf(u8, json, "bookmark") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "bookmark") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "done") == null);
+    const all = try session.exportTreeJsonl(gpa);
+    defer gpa.free(all);
+    try std.testing.expect(std.mem.indexOf(u8, all, "done") != null);
     try session.clearQueue();
 }
 
