@@ -550,7 +550,7 @@ class Cli(unittest.TestCase):
                     read_until_prompt()
                     for line in [
                         b"never-send\x03",                # cancel a draft
-                        b"ac\x1b[Db\r",                   # scalar navigation
+                        b"ac\x1b[Db\x05\x17\x19 bad\x1f\r",  # navigate, cut, yank, undo
                         b"\x1b[A!\r",                     # prompt history, not slash history
                         b"/de\tvalue\r",                  # complete a loaded template
                         b"\x1b[200~/quit\r\n/new\x1b[201~\r",

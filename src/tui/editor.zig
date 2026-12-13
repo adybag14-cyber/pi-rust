@@ -247,6 +247,83 @@ const Buffer = struct {
     }
 };
 
+/// All editing memory belongs to one draft. Never put cuts, snapshots,
+/// clipboard text or secret material in the cross-prompt History. Undo
+/// restores bytes and cursor only: literal/masked are one-way safety flags.
+const Edits = struct {
+    const limit = 64 * 1024;
+    const State = struct { text: []u8, pos: usize };
+    undo: [32]State = undefined,
+    len: usize = 0,
+    cuts: [8][]u8 = undefined,
+    count: usize = 0,
+    typed: usize = 0,
+    yanked: ?usize = null,
+
+    fn clear(self: *Edits, a: Allocator) void {
+        for (self.undo[0..self.len]) |snapshot| a.free(snapshot.text);
+        for (self.cuts[0..self.count]) |text| a.free(text);
+        self.len = 0;
+        self.count = 0;
+        self.yanked = null;
+        self.typed = 0;
+    }
+
+    fn save(self: *Edits, a: Allocator, buf: *const Buffer) !void {
+        if (buf.masked or buf.bytes.items.len > limit) {
+            self.clear(a);
+            return;
+        }
+        if (self.len == self.undo.len) {
+            a.free(self.undo[0].text);
+            std.mem.copyForwards(State, self.undo[0 .. self.len - 1], self.undo[1..]);
+            self.len -= 1;
+        }
+        self.undo[self.len] = .{ .text = try a.dupe(u8, buf.bytes.items), .pos = buf.cursor };
+        self.len += 1;
+    }
+
+    fn restore(self: *Edits, a: Allocator, buf: *Buffer) void {
+        if (buf.masked or self.len == 0) return;
+        self.len -= 1;
+        const state = self.undo[self.len];
+        defer a.free(state.text);
+        buf.bytes.clearRetainingCapacity();
+        buf.bytes.appendSliceAssumeCapacity(state.text);
+        buf.cursor = state.pos;
+        buf.recalled = 0;
+        buf.checkLogin(0);
+    }
+
+    fn kill(self: *Edits, a: Allocator, buf: *Buffer, from: usize, to: usize) !void {
+        if (from == to) return;
+        try self.save(a, buf);
+        if (!buf.masked and buf.bytes.items.len <= limit) {
+            if (self.count == self.cuts.len) {
+                a.free(self.cuts[0]);
+                std.mem.copyForwards([]u8, self.cuts[0 .. self.count - 1], self.cuts[1..]);
+                self.count -= 1;
+            }
+            self.cuts[self.count] = try a.dupe(u8, buf.bytes.items[from..to]);
+            self.count += 1;
+        }
+        buf.cut(from, to);
+    }
+
+    fn yank(self: *Edits, a: Allocator, buf: *Buffer, budget: usize, cycle: bool) !void {
+        if (buf.masked or self.count == 0) return;
+        const last = if (cycle) self.yanked orelse return else null;
+        const index = if (last) |i| (i + self.count - 1) % self.count else self.count - 1;
+        const start = if (last) |i| buf.cursor - self.cuts[i].len else buf.cursor;
+        const text = self.cuts[index];
+        if (text.len > budget - (buf.bytes.items.len - (buf.cursor - start))) return;
+        try self.save(a, buf);
+        buf.cut(start, buf.cursor);
+        try buf.insert(a, text, budget);
+        self.yanked = index;
+    }
+};
+
 /// Keep a small, relative viewport. No absolute terminal coordinates, no
 /// scrollback scraping, and no escape sequences from the draft itself.
 const Frame = struct {
@@ -319,7 +396,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, ignore };
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
@@ -329,6 +406,7 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
             shortcut.* = .@"alt+p";
             return .ignore;
         },
+        'y' => return .yank_pop,
         'b' => return .previous_word,
         'f' => return .next_word,
         'O', '[' => {},
@@ -354,6 +432,7 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (eq(key, "3~")) return .delete;
         if (eq(key, "1;5D") or eq(key, "1;3D")) return .previous_word;
         if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
+        if (eq(key, "45;5u")) return .undo;
         if (eq(key, "13;2u")) return .literal_newline;
         if (eq(key, "200~") and initial == '[') return .paste;
         if (eq(key, "201~")) return error.InvalidPaste;
@@ -405,10 +484,14 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         try buf.insert(a, initial, budget);
         buf.literal = true;
     };
+    var edits: Edits = .{};
+    defer edits.clear(a);
     var frame: Frame = .{};
     if (block or buf.literal) try frame.paint(io, &buf, opts, block, false);
     while (true) {
         const b = try reader.takeByte();
+        const prior_typed = edits.typed;
+        edits.typed = 0;
         var shortcut = keys.Key.control(b);
         const action: Action = switch (b) {
             0x1b => try escape(reader, &shortcut),
@@ -426,22 +509,27 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             0x06 => .right,
             0x04 => if (buf.bytes.items.len == 0) return error.EndOfStream else .delete,
             0x08, 0x7f => .backspace,
+            0x1f => .undo,
+            0x19 => .yank,
             0x0b => blk: { // Ctrl+K
                 const end = lineEnd(buf.bytes.items, buf.cursor);
-                buf.cut(buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end);
+                try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end);
                 break :blk .ignore;
             },
             0x15 => blk: { // Ctrl+U
                 const start = lineStart(buf.bytes.items, buf.cursor);
-                buf.cut(if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor);
+                try edits.kill(a, &buf, if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor);
                 break :blk .ignore;
             },
             0x17 => blk: { // Ctrl+W
-                buf.cut(previousWord(buf.bytes.items, buf.cursor), buf.cursor);
+                try edits.kill(a, &buf, previousWord(buf.bytes.items, buf.cursor), buf.cursor);
                 break :blk .ignore;
             },
             '\t' => blk: {
-                if (!block) try buf.complete(a, opts.commands, budget);
+                if (!block) {
+                    try edits.save(a, &buf);
+                    try buf.complete(a, opts.commands, budget);
+                }
                 break :blk .ignore;
             },
             else => blk: {
@@ -451,6 +539,12 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 bytes[0] = b;
                 for (bytes[1..n]) |*byte| byte.* = try reader.takeByte();
                 if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
+                // Coalesce consecutive typing, with a new checkpoint per
+                // word or every 64 scalars for a long unbroken sequence.
+                if (prior_typed == 0 or prior_typed == 64 or b == ' ') {
+                    try edits.save(a, &buf);
+                    edits.typed = 1;
+                } else edits.typed = prior_typed + 1;
                 try buf.insert(a, bytes[0..n], budget);
                 break :blk .ignore;
             },
@@ -464,8 +558,12 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             }
         }
         if (action != .older and action != .newer) buf.preferred_column = null;
+        if (action != .yank_pop) edits.yanked = null;
+        if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
         switch (action) {
             .ignore, .page_up, .page_down => {},
+            .undo => edits.restore(a, &buf),
+            .yank, .yank_pop => try edits.yank(a, &buf, budget, action == .yank_pop),
             .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
             .right => buf.cursor = next(buf.bytes.items, buf.cursor),
             .home => buf.cursor = lineStart(buf.bytes.items, buf.cursor),
@@ -478,7 +576,10 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
             .older, .newer => if (buf.literal) {
                 buf.vertical(action == .older);
-            } else if (!block) try buf.recall(a, opts.history, action == .older, budget),
+            } else if (!block) {
+                edits.clear(a);
+                try buf.recall(a, opts.history, action == .older, budget);
+            },
             .literal_newline => {
                 try buf.insert(a, "\n", budget);
                 buf.literal = true;
@@ -490,6 +591,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 buf.literal = true;
             },
         }
+        if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
     }
 }
@@ -528,6 +630,56 @@ test "editor preserves scalar boundaries, draft history, editing keys and slash 
         defer a.free(line);
         try std.testing.expectEqualStrings(item.want, line);
     }
+}
+
+test "draft-local cut ring, undo, and literal protection after editing" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{"model"} };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "alpha price\x1f\r", "alpha" },
+        .{ "zero two\x1b[45;5u\r", "zero" },
+        .{ "left\x1b[D\x7f\x1f!\r", "lef!t" },
+        .{ "abc\x01\x0b\x19\r", "abc" },
+        .{ "abc\x15\x19\x1f\r", "" },
+        .{ "red blue\x17\x17\x19\x1by\r", "blue" },
+        .{ "red blue\x17\x17\x19x\x1by\r", "red x" },
+        .{ "abc\xc3\xa9\x17\x19\r", "abc\xc3\xa9" },
+        .{ "/mod\t\x1f\r", "/mod" },
+        .{ "/quit\x1b\r\x1f\r", input.start ++ "/quit" ++ input.end },
+        .{ "/new" ++ input.start ++ "more" ++ input.end ++ "\x1f\r", input.start ++ "/new" ++ input.end },
+        .{ "\x19\x1by\x1f\r", "" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+    var secret = Io.Reader.fixed("/login mock DUMMY-SECRET\x15\x19\x1f\r");
+    try std.testing.expectError(error.CredentialsInPaste, edit(&secret, a, null, opts, 1024, false));
+}
+
+test "cut and undo history evicts old records and clears on oversize drafts" {
+    const a = std.testing.allocator;
+    var buf = Buffer{};
+    defer buf.deinit(a);
+    var edits = Edits{};
+    defer edits.clear(a);
+    for (0..40) |i| {
+        const byte = [1]u8{'0' + @as(u8, @intCast(i % 10))};
+        try buf.insert(a, &byte, 100);
+        try edits.kill(a, &buf, 0, 1);
+    }
+    try std.testing.expectEqual(8, edits.count);
+    try std.testing.expectEqualStrings("2", edits.cuts[0]);
+    try std.testing.expectEqual(32, edits.len);
+    try std.testing.expectEqualStrings("8", edits.undo[0].text);
+    const big = try a.alloc(u8, Edits.limit + 1);
+    defer a.free(big);
+    @memset(big, 'd');
+    try buf.insert(a, big, big.len);
+    try edits.kill(a, &buf, 0, big.len);
+    try std.testing.expectEqual(0, edits.count);
+    try std.testing.expectEqual(0, edits.len);
 }
 
 test "editor renders only safe text and does not replay local login commands" {
