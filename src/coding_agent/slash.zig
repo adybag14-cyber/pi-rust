@@ -36,6 +36,7 @@ pub const SlashContext = struct {
     live: ?*live_state.LiveState = null,
     themes: ?*theme.Snapshot = null,
     mcp_disabled: bool = false,
+    bindings: @import("../tui/keys.zig").Bindings = .{},
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -51,7 +52,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
-            \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
+            \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
         );
@@ -226,9 +227,18 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         };
         return .handled;
     }
+    if (std.mem.eql(u8, cmd, "tool-output")) {
+        const live = ctx.live orelse return error.NoModelState;
+        const prev = live.agent_cfg.verbose;
+        live.agent_cfg.verbose = if (arg.len == 0) !prev else if (std.mem.eql(u8, arg, "on")) true else if (std.mem.eql(u8, arg, "off")) false else return error.InvalidToolOutput;
+        try tui_render.printLine(ctx.io, if (live.agent_cfg.verbose) "Tool output: expanded" else "Tool output: collapsed");
+        return .handled;
+    }
     if (std.mem.eql(u8, cmd, "thinking")) {
         if (ctx.live) |live| {
-            if (arg.len != 0) try live_state.applyThinking(live, arg);
+            if (std.mem.eql(u8, arg, "next")) {
+                _ = try live_state.cycleThinking(live);
+            } else if (arg.len != 0) try live_state.applyThinking(live, arg);
             const msg = try std.fmt.allocPrint(ctx.gpa, "Thinking (prompt guidance): {s}", .{live.thinking orelse "off"});
             defer ctx.gpa.free(msg);
             try tui_render.printLine(ctx.io, msg);
@@ -277,10 +287,12 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  Left/right, Home/end, Ctrl+A/E, Ctrl+left/right. Up/down recall typed prompts.
             \\  Tab completes slash names. Alt+Enter inserts a literal newline. Ctrl+C discards input.
             \\  Ctrl+U/K/W delete before/after/previous word. Ctrl+D exits on empty input.
-            \\  Empty input: Ctrl+P cycles models, Ctrl+R reloads resources.
             \\All modes:
             \\  Enter — send  |  /paste - multiline (/send or /cancel)  |  /quit — exit  |  /help — commands
         );
+        const bindings = try ctx.bindings.describe(ctx.gpa);
+        defer ctx.gpa.free(bindings);
+        try tui_render.printLine(ctx.io, bindings);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "changelog")) {

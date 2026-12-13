@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const render = @import("render.zig");
 const input = @import("input.zig");
+const keys = @import("keys.zig");
 
 pub const History = struct {
     entries: [40][]u8 = undefined,
@@ -36,6 +37,7 @@ pub const Options = struct {
     history: *const History,
     commands: []const []const u8,
     columns: usize = 80,
+    bindings: keys.Bindings = .{},
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -208,10 +210,14 @@ const Buffer = struct {
 
 const Action = enum { left, right, home, end, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
 
-fn escape(reader: *Io.Reader) !Action {
+fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
         '\r', '\n' => return .literal_newline,
+        'p' => {
+            shortcut.* = .@"alt+p";
+            return .ignore;
+        },
         'b' => return .previous_word,
         'f' => return .next_word,
         'O', '[' => {},
@@ -223,6 +229,7 @@ fn escape(reader: *Io.Reader) !Action {
         if (byte.* < 0x20 or byte.* > 0x7e) return error.InvalidInput;
         if (byte.* < 0x40) continue;
         const key = sequence[0 .. i + 1];
+        shortcut.* = keys.Key.sequence(key);
         if (eq(key, "A")) return .older;
         if (eq(key, "B")) return .newer;
         if (eq(key, "C")) return .right;
@@ -276,8 +283,9 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
     if (block) try buf.paint(io, opts.columns, true);
     while (true) {
         const b = try reader.takeByte();
+        var shortcut = keys.Key.control(b);
         const action: Action = switch (b) {
-            0x1b => try escape(reader),
+            0x1b => try escape(reader, &shortcut),
             '\r', '\n' => {
                 try buf.paint(io, opts.columns, block);
                 if (io) |channel| try render.writeAll(channel, "\n");
@@ -305,14 +313,6 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 buf.cut(previousWord(buf.bytes.items, buf.cursor), buf.cursor);
                 break :blk .ignore;
             },
-            0x10, 0x12 => blk: {
-                if (!block and !buf.literal and !buf.masked and buf.bytes.items.len == 0) {
-                    const command = if (b == 0x10) "/cycle-model" else "/reload";
-                    if (io) |channel| try render.printLine(channel, command);
-                    return a.dupe(u8, command);
-                }
-                break :blk .ignore;
-            },
             '\t' => blk: {
                 if (!block) try buf.complete(a, opts.commands, budget);
                 break :blk .ignore;
@@ -328,6 +328,14 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 break :blk .ignore;
             },
         };
+        if (shortcut) |key| {
+            if (!block and !buf.literal and !buf.masked and buf.bytes.items.len == 0) {
+                if (opts.bindings.lookup(key)) |command| {
+                    if (io) |channel| try render.printLine(channel, command);
+                    return a.dupe(u8, command);
+                }
+            }
+        }
         switch (action) {
             .ignore => {},
             .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
@@ -376,6 +384,12 @@ test "editor preserves scalar boundaries, draft history, editing keys and slash 
         .{ .typed = "/sk\targ\r", .want = "/skill:demo arg" },
         .{ .typed = "\x10", .want = "/cycle-model" },
         .{ .typed = "\x12", .want = "/reload" },
+        .{ .typed = "\x1bp", .want = "/cycle-model previous" },
+        .{ .typed = "\x1b[Z", .want = "/thinking next" },
+        .{ .typed = "\x0c", .want = "/models" },
+        .{ .typed = "\x0f", .want = "/tool-output" },
+        .{ .typed = "\x1bOP", .want = "/help" },
+        .{ .typed = "text\x0f\x10\x1b[Z\r", .want = "text" },
         .{ .typed = "do not submit\x03", .want = "" },
     }) |item| {
         var reader = Io.Reader.fixed(item.typed);

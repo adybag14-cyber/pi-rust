@@ -1,6 +1,7 @@
 //! TUI package: ANSI colors and simple render helpers.
 const std = @import("std");
 
+pub const keys = @import("keys.zig");
 pub const editor = @import("editor.zig");
 pub const input = @import("input.zig");
 pub const theme = @import("theme.zig");

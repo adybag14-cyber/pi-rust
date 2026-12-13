@@ -53,6 +53,7 @@ pub const Args = struct {
     themes: std.ArrayList([]const u8) = .empty,
     use_theme: ?[]const u8 = null,
     no_themes: bool = false,
+    keybindings: ?[]const u8 = null,
     no_mcp: bool = false,
     tui_mode: ?TuiMode = null,
     no_context_files: bool = false,
@@ -275,6 +276,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             } else result.tui_mode = std.meta.stringToEnum(TuiMode, raw_args[i]) orelse return error.InvalidTuiMode;
         } else if (std.mem.eql(u8, arg, "--no-mcp") or std.mem.eql(u8, arg, "--no-extensions") or std.mem.eql(u8, arg, "-ne")) {
             result.no_mcp = true;
+        } else if (std.mem.eql(u8, arg, "--keybindings")) {
+            i += 1;
+            if (i >= raw_args.len or raw_args[i].len == 0 or raw_args[i][0] == '-') return error.MissingArg;
+            result.keybindings = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--no-themes")) {
             result.no_themes = true;
         } else if (std.mem.eql(u8, arg, "--prompt-template")) {
@@ -413,6 +418,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --no-mcp                    Disable interactive MCP inspection
         \\  --no-extensions, -ne        Disable MCP; no executable extensions loaded
         \\  --no-themes                 Do not read theme files
+        \\  --keybindings <file>       Interactive named-action keys (JSON)
         \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path
         \\  --no-prompt-templates      Disable prompt templates

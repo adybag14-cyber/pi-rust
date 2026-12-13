@@ -46,7 +46,7 @@ pub fn read(reader: *Io.Reader, a: Allocator, io: ?Io) !Message {
 
 /// Keys are active only during foreground reads, never while a command or
 /// provider is running. If a tty lacks VT keyboard mode, keep line input.
-pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8) !Message {
+pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings) !Message {
     const keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
         try render.prompt(io);
         return read(reader, a, io);
@@ -56,6 +56,7 @@ pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, 
     try render.prompt(io);
     const message = try readBounded(reader, a, io, limit, .{
         .history = history,
+        .bindings = bindings,
         .commands = commands,
         .columns = keyboard.columns,
     });

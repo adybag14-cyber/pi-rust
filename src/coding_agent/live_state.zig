@@ -149,6 +149,16 @@ pub fn applyReload(state: *LiveState) ![]u8 {
     return status;
 }
 
+pub fn cycleThinking(state: *LiveState) ![]const u8 {
+    for (resources.thinking_levels, 0..) |level, i| {
+        if (!std.mem.eql(u8, level, state.thinking orelse "off")) continue;
+        const next = resources.thinking_levels[(i + 1) % resources.thinking_levels.len];
+        try applyThinking(state, next);
+        return next;
+    }
+    return error.InvalidThinkingLevel;
+}
+
 pub fn applyThinking(state: *LiveState, level: []const u8) !void {
     const snapshot = state.snapshot orelse return error.NoResources;
     const stable = try resources.thinkingLevel(level);

@@ -291,6 +291,7 @@ class Cli(unittest.TestCase):
         before = termios.tcgetattr(slave)
         env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
         self.markdown(self.agent / "prompts" / "demo.md", "expanded: $1")
+        self.markdown(self.root / "keys.json", '{"app.tools.expand":"f5"}')
         self.answers(*["reply-" + str(i) for i in range(8)])
         output = bytearray()
 
@@ -309,7 +310,7 @@ class Cli(unittest.TestCase):
 
         try:
             with subprocess.Popen([PI, "--offline", "--mock-script", str(self.script), "-i",
-                                   "--session", "tty.jsonl", "--tui-mode", "fullscreen"],
+                                   "--session", "tty.jsonl", "--tui-mode", "fullscreen", "--keybindings", "keys.json"],
                                   cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
                 try:
                     read_until_prompt()
@@ -324,6 +325,9 @@ class Cli(unittest.TestCase):
                         b"\x1b[A?\r",                     # ignore pasted text and private commands
                         b"\x12",                          # Ctrl+R
                         b"\x10",                          # Ctrl+P
+                        b"\x1b[Z",                        # Shift+Tab
+                        b"\x1b[15~",                      # remapped F5
+                        b"\x1bp",                         # Alt+P
                     ]:
                         os.write(master, line)
                         read_until_prompt()
@@ -345,8 +349,25 @@ class Cli(unittest.TestCase):
         self.assertNotIn(b"dummy-marker", output)
         self.assertIn(b"[hidden]", output)
         self.assertIn(b"Reloaded:", output)
-        self.assertIn(b"/cycle-model", output)
+        self.assertIn(b"/cycle-model previous", output)
+        self.assertIn(b"Thinking (prompt guidance): minimal", output)
+        self.assertIn(b"Tool output: expanded", output)
         self.assertIn(b"\x1b[?1049l", output)
+
+    def test_keymaps_allow_only_fixed_nonexecuting_actions(self):
+        path = self.root / "keys.json"
+        self.markdown(path, json.dumps({"app.model.select": ["f2", "ctrl+p"],
+                                       "app.model.cycleForward": "f9", "pi.reload": []}))
+        p = self.pi("-i", "--no-session", "--keybindings", path,
+                    stdin="/hotkeys\n/thinking next\n/tool-output\n/tool-output off\n/quit\n")
+        for line in ("f2 -> /models", "ctrl+p -> /models", "f9 -> /cycle-model",
+                     "Thinking (prompt guidance): minimal", "Tool output: expanded", "Tool output: collapsed"):
+            self.assertIn(line, p.stdout)
+        self.assertNotIn("ctrl+r -> /reload", p.stdout)
+        for keymap in ({"app.tools.expand": "ctrl+c"}, {"unknown": "ctrl+o"},
+                       {"app.model.select": "ctrl+r", "pi.reload": "ctrl+r"}):
+            self.markdown(path, json.dumps(keymap))
+            self.pi("-i", "--no-session", "--keybindings", path, stdin="/quit\n", ok=False)
 
     def test_markdown_commands_trust_precedence_and_arguments(self):
         self.markdown(self.agent / "prompts" / "demo.md",

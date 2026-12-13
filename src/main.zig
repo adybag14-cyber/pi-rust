@@ -479,6 +479,7 @@ fn start(init: std.process.Init) !void {
     }
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
+    const keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
     const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
     const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
@@ -493,7 +494,7 @@ fn start(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, cli.verbose);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -509,7 +510,7 @@ fn start(init: std.process.Init) !void {
     while (true) {
         for (snapshot.commands, reserved.len..) |cmd, index| command_names[index] = cmd.name;
         if (fullscreen) try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
-        const input = tui.input.readInteractive(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len]) catch |err| switch (err) {
+        const input = tui.input.readInteractive(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len], keymap) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -542,6 +543,7 @@ fn start(init: std.process.Init) !void {
                 .live = &live,
                 .themes = &themes,
                 .mcp_disabled = cli.no_mcp,
+                .bindings = keymap,
             };
             if (fullscreen) {
                 const cmd = std.mem.sliceTo(trimmed, ' ');
@@ -564,7 +566,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, cli.verbose);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose);
         try store.save(io);
     }
 

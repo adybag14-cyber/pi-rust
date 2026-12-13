@@ -481,15 +481,7 @@ pub const Server = struct {
             try live_state.applyThinking(self.live, try str(obj, "level"));
             return req.ok({});
         }
-        if (eq(cmd, "cycle_thinking_level")) {
-            for (resources.thinking_levels, 0..) |level, i| {
-                if (!eq(level, self.live.thinking orelse "off")) continue;
-                const next = resources.thinking_levels[(i + 1) % resources.thinking_levels.len];
-                try live_state.applyThinking(self.live, next);
-                return req.ok(.{ .level = next });
-            }
-            return error.InvalidThinkingLevel;
-        }
+        if (eq(cmd, "cycle_thinking_level")) return req.ok(.{ .level = try live_state.cycleThinking(self.live) });
         if (eq(cmd, "get_last_assistant_text")) return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
         if (eq(cmd, "get_messages")) {
             const branch = try sess.branchEntries(arena);
