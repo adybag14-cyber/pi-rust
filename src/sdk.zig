@@ -1682,6 +1682,9 @@ test "imported SDK history is discoverable only under its local project" {
     defer hits.deinit();
     try t.expectEqual(1, hits.entries.len);
     try t.expectEqualStrings("private", hits.entries[0].first_message.?);
+    const location = hits.entries[0].match.?;
+    try t.expect(location.source == .user and location.offsetBytes == 0 and location.row.? == 1);
+    try t.expectEqualStrings("m1", location.entryId.?);
     try t.expect(!hits.truncated and hits.skipped == 0);
     try t.expectEqual(0, mock.index);
 }

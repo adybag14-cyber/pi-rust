@@ -219,6 +219,17 @@ pub const SessionInfo = struct {
     /// Populated by explicit content discovery, never by header listing.
     message_count: ?usize = null,
     first_message: ?[]const u8 = null,
+    match: ?Match = null,
+
+    /// Location only: never copy matched conversation text into a listing.
+    pub const Match = struct {
+        source: enum { name, id, user, assistant, custom },
+        offsetBytes: usize,
+        /// One-based row of the active transcript, including omissions.
+        row: ?usize = null,
+        /// Only bounded, portable IDs are included. This is not a path.
+        entryId: ?[]const u8 = null,
+    };
 
     pub const Display = struct {
         type: []const u8 = "session",
@@ -228,6 +239,7 @@ pub const SessionInfo = struct {
         modifiedMs: i96,
         messageCount: ?usize,
         firstMessage: ?[]const u8,
+        match: ?Match,
     };
 
     pub fn display(self: SessionInfo) Display {
@@ -238,11 +250,13 @@ pub const SessionInfo = struct {
             .modifiedMs = @divTrunc(self.mtime_ns, 1_000_000),
             .messageCount = self.message_count,
             .firstMessage = self.first_message,
+            .match = self.match,
         };
     }
 
     pub fn deinit(self: *SessionInfo, gpa: std.mem.Allocator) void {
         if (self.first_message) |text| gpa.free(text);
+        if (self.match) |hit| if (hit.entryId) |id| gpa.free(id);
         gpa.free(self.path);
         gpa.free(self.id);
         gpa.free(self.name);

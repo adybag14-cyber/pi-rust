@@ -2060,6 +2060,30 @@ class Cli(unittest.TestCase):
         changed, = [p for p in before if p.read_bytes() != before[p]]
         self.assertEqual(self.rows(changed)[0]["id"], "Alpha")
 
+    def test_search_coordinates_are_utf8_branch_relative_and_do_not_echo_matching_text(self):
+        source = self.store / "hit.jsonl"
+        rows = [dict(type="header",id="hit-id",name="Session name",cwd=str(self.root)),
+                dict(type="message",id="m1",role="user",parentId=None,content="intro"),
+                dict(type="message",id="m2",role="tool",parentId="m1",content="needle"),
+                dict(type="message",id="m3",role="user",parentId="m1",content="inactive needle"),
+                dict(type="message",id="m4",role="assistant",parentId="m2",content="\U0001f30e needle secret"),
+                dict(type="message",id="-flag",role="custom",display=True,parentId="m4",content="notice")]
+        self.markdown(source,"\n".join(map(json.dumps,rows)))
+        def location(q):
+            raw = self.pi("--search-sessions",q,"--mode","json",mock=False).stdout
+            self.assertNotIn("secret",raw)
+            return json.loads(raw)["match"]
+        self.assertEqual(location("NeEdLe"),dict(source="assistant",row=3,entryId="m4",offsetBytes=5))
+        self.assertEqual(location("notice"),dict(source="custom",row=4,offsetBytes=0))
+        self.assertEqual(location("hit-id"),dict(source="id",offsetBytes=0))
+        self.assertEqual(location("name"),dict(source="name",offsetBytes=8))
+        plain = self.pi("--search-sessions","needle",mock=False).stdout
+        self.assertIn("match: assistant, transcript row 3, entry m4, byte 5",plain)
+        self.assertNotIn("secret",plain)
+        again, = self.rpc({"type":"search_sessions","query":"needle"})
+        self.assertEqual(again["data"]["sessions"][0]["match"],location("needle"))
+        self.assertNotIn("match",json.loads(self.pi("--session-previews","--mode","json",mock=False).stdout))
+
     def test_pi_hidden_custom_context_survives_archives_but_is_not_a_user_draft(self):
         source = self.store / "extension.jsonl"
         raw = [dict(type="session",version=3,id="extension",cwd=str(self.root)),

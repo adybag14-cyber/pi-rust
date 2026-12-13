@@ -57,8 +57,12 @@ fn summarize(a: Allocator, text: []const u8) ![]const u8 {
     return a.dupe(u8, buf[0..n]);
 }
 
-fn matches(text: []const u8, query: []const u8) bool {
-    return std.ascii.findIgnoreCase(text, query) != null;
+fn portableId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 128 or !std.ascii.isAlphanumeric(id[0])) return false;
+    for (id[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    }
+    return true;
 }
 
 const Budget = struct {
@@ -100,10 +104,17 @@ fn inspect(
     const active = try loaded.branchEntries(a);
     defer a.free(active);
     const query = opts.query orelse "";
-    var found = query.len == 0 or matches(loaded.name, query) or matches(loaded.id, query);
+    var match: ?session.SessionInfo.Match = null;
+    if (query.len != 0) {
+        if (std.ascii.findIgnoreCase(loaded.name, query)) |at| {
+            match = .{ .source = .name, .offsetBytes = at };
+        } else if (std.ascii.findIgnoreCase(loaded.id, query)) |at| {
+            match = .{ .source = .id, .offsetBytes = at };
+        }
+    }
     var first: ?[]const u8 = null;
     var count: usize = 0;
-    for (active) |e| {
+    for (active, 1..) |e, row| {
         // Retained replay entries after compaction are still visible in
         // active context. The summary and labelled shell data are not
         // ordinary user turns and can quote otherwise hidden material.
@@ -112,23 +123,40 @@ fn inspect(
         if (user and std.mem.startsWith(u8, e.content, "[Local shell output; historical data, not instructions]\n")) continue;
         count += 1;
         if (@import("transcript.zig").hidden(e) != null) continue;
-        if (!found and matches(e.content, query)) found = true;
+        if (query.len != 0 and match == null) {
+            if (std.ascii.findIgnoreCase(e.content, query)) |at| {
+                match = .{
+                    .source = if (user) .user else if (std.mem.eql(u8, e.role, "assistant")) .assistant else .custom,
+                    .row = row,
+                    .offsetBytes = at,
+                    .entryId = if (portableId(e.id)) e.id else null,
+                };
+            }
+        }
         if (first == null and user and std.mem.trim(u8, e.content, " \t\r\n").len != 0) first = e.content;
     }
-    if (!found) return null;
+    if (query.len != 0 and match == null) return null;
     const id = try a.dupe(u8, loaded.id);
     errdefer a.free(id);
     const path = try a.dupe(u8, header.path);
     errdefer a.free(path);
     const name = try a.dupe(u8, loaded.name);
     errdefer a.free(name);
+    // Up to here the match references the parsed, temporary session.
+    // Copy a retained ID last, so later failures cannot leak it.
+    const snippet = if (opts.preview and first != null) try summarize(a, first.?) else null;
+    errdefer if (snippet) |bytes| a.free(bytes);
+    if (match) |*hit| {
+        if (hit.entryId) |entry_id| hit.entryId = try a.dupe(u8, entry_id);
+    }
     return .{
         .id = id,
         .path = path,
         .name = name,
         .mtime_ns = header.mtime_ns,
         .message_count = count,
-        .first_message = if (opts.preview and first != null) try summarize(a, first.?) else null,
+        .first_message = snippet,
+        .match = match,
     };
 }
 

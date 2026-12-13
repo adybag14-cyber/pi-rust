@@ -834,6 +834,16 @@ fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session
                 defer gpa.free(details);
                 try tui.render.printLine(io, details);
             }
+            if (entry.match) |hit| {
+                const details = if (hit.row) |row|
+                    try std.fmt.allocPrint(gpa, "   match: {s}, transcript row {d}{s}{s}, byte {d}", .{
+                        @tagName(hit.source), row, if (hit.entryId == null) "" else ", entry ", hit.entryId orelse "", hit.offsetBytes,
+                    })
+                else
+                    try std.fmt.allocPrint(gpa, "   match: {s}, byte {d}", .{ @tagName(hit.source), hit.offsetBytes });
+                defer gpa.free(details);
+                try tui.render.printLine(io, details);
+            }
         }
     }
 }
