@@ -168,7 +168,13 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const labels = try a.alloc([]const u8, entries.len);
         for (view.rows, nodes, labels, 0..) |row, *node, *label, i| {
             const e = entries[row.index];
-            node.* = .{ .parent = row.parent, .end = row.end };
+            node.* = .{
+                .parent = row.parent,
+                .end = row.end,
+                .user_turn = e.kind != .summary and eq(e.role, "user"),
+                .tool_result = eq(e.role, "tool"),
+                .labeled = e.label != null,
+            };
             const gutter = "| " ** 6;
             const indent = gutter[0 .. @min(row.indent, 6) * 2];
             const text = if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";

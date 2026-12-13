@@ -14,12 +14,41 @@ pub const Node = struct {
     parent: ?usize,
     end: usize,
     folded: bool = false,
+    user_turn: bool = false,
+    tool_result: bool = false,
+    labeled: bool = false,
+};
+
+const Filter = enum {
+    all,
+    no_tools,
+    users,
+    labeled,
+
+    fn includes(self: Filter, node: Node) bool {
+        return switch (self) {
+            .all => true,
+            .no_tools => !node.tool_result,
+            .users => node.user_turn,
+            .labeled => node.labeled,
+        };
+    }
+
+    fn next(self: Filter) Filter {
+        return switch (self) {
+            .all => .no_tools,
+            .no_tools => .users,
+            .users => .labeled,
+            .labeled => .all,
+        };
+    }
 };
 
 const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
     tree: ?[]Node = null,
+    mode: Filter = .all,
     checked: ?[]bool = null,
     page: usize = 3,
     count: usize = 0,
@@ -34,13 +63,24 @@ const Menu = struct {
         for (self.labels, 0..) |label, i| {
             if (i < hidden_until) continue;
             // Search the entire transcript, including collapsed branches.
-            if (self.len == 0) if (self.tree) |nodes| {
-                if (nodes[i].folded) hidden_until = nodes[i].end;
-            };
+            if (self.tree) |nodes| {
+                if (!self.mode.includes(nodes[i])) continue;
+                if (self.len == 0 and self.mode == .all and nodes[i].folded) hidden_until = nodes[i].end;
+            }
             if (self.len > 0 and std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) == null) continue;
             self.matches[self.count] = i;
             self.count += 1;
         }
+    }
+
+    fn filterTree(self: *Menu, mode: Filter) void {
+        if (self.tree == null) return;
+        const row = if (self.count > 0) self.matches[self.pos] else 0;
+        self.mode = mode;
+        self.filter();
+        // Keep the original row when possible, otherwise move to the
+        // nearest remaining row at or after it (or the new last row).
+        while (self.pos + 1 < self.count and self.matches[self.pos] < row) self.pos += 1;
     }
 
     fn branch(self: *Menu, right: bool) void {
@@ -48,7 +88,7 @@ const Menu = struct {
         if (self.count == 0) return;
         const row = self.matches[self.pos];
         const node = &tree[row];
-        if (self.len == 0 and row + 1 < node.end and right == node.folded) {
+        if (self.len == 0 and self.mode == .all and row + 1 < node.end and right == node.folded) {
             const anchor = self.pos;
             node.folded = !node.folded;
             self.filter();
@@ -73,7 +113,8 @@ const Menu = struct {
 
     fn draw(self: Menu, writer: *Io.Writer, width: usize) !void {
         var head: [200]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, self.query[0..self.len] });
+        const label: []const u8 = if (self.tree != null) @tagName(self.mode) else "";
+        const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] {s}{s}Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, label, if (label.len > 0) " " else "", self.query[0..self.len] });
         try line(writer, prefix, width, false, "");
         const first = @min(self.pos -| (self.page / 2), self.count -| self.page);
         for (first..first + self.page) |i| {
@@ -82,7 +123,7 @@ const Menu = struct {
             var gutter: []const u8 = "";
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
-                gutter = if (node.end <= row + 1) "  " else if (node.folded and self.len == 0) "+ " else "- ";
+                gutter = if (node.end <= row + 1 or self.mode != .all or self.len != 0) "  " else if (node.folded) "+ " else "- ";
             };
             if (index) |row| if (self.checked) |checked| {
                 gutter = if (checked[row]) "[x] " else "[ ] ";
@@ -115,6 +156,7 @@ const Menu = struct {
 
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
+        self.mode = .all;
         self.filter();
         self.pos = @min(initial, self.count -| 1);
         var first = true;
@@ -131,7 +173,19 @@ const Menu = struct {
             switch (b) {
                 3, 4 => return null,
                 '\r', '\n' => if (self.count > 0) return self.matches[self.pos],
+                0x01, 0x18 => {
+                    if (self.checked) |checked| {
+                        @memset(checked, b == 0x01);
+                    } else if (b == 0x01) self.filterTree(.all);
+                },
+                0x14 => self.filterTree(.no_tools),
+                0x0c => self.filterTree(.labeled),
+                0x0f => self.filterTree(self.mode.next()),
                 0x15 => {
+                    if (self.tree != null and self.len == 0) {
+                        self.filterTree(.users);
+                        continue;
+                    }
                     self.len = 0;
                     self.filter();
                 },
@@ -154,7 +208,7 @@ const Menu = struct {
                         .end, .buffer_end => self.pos = self.count -| 1,
                         .page_up => self.pos -|= self.page,
                         .page_down => self.pos = @min(self.pos + self.page, self.count -| 1),
-                        .left, .right => self.branch(action == .right),
+                        .left, .right, .previous_word, .next_word => self.branch(action == .right or action == .next_word),
                         .paste => {
                             // Consume the entire block. A pasted Enter must
                             // neither confirm a choice nor start a new task.
@@ -225,8 +279,12 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     defer if (restore) keyboard.restore() catch {};
     menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
     try render.printLine(io, title);
-    if (tree != null) try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
-    try render.printLine(io, if (checked != null) "Type to filter | Space toggle | Enter apply | Ctrl+C cancel" else "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
+    if (tree != null) {
+        try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
+        try render.printLine(io, "Ctrl+A all | T no tools | U users | L labels | O cycle");
+        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
+    }
+    try render.printLine(io, if (checked != null) "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel" else "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
     const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
     keyboard.restore() catch return error.TerminalRestoreFailed;
     restore = false;
@@ -291,4 +349,40 @@ test "checklist toggles only filtered rows and ignores pasted toggle or submit" 
     var keys = Io.Reader.fixed("ta \x15ga\x1b[200~ \r\x1b[201~ \r");
     try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &keys, null, 80, 0));
     try std.testing.expectEqualSlices(bool, &.{ true, false, true }, &flags);
+}
+
+test "tree filters use typed metadata, reveal folded branches and return original IDs" {
+    var indices: [5]usize = undefined;
+    var tree = [_]Node{
+        .{ .parent = null, .end = 5, .user_turn = true, .folded = true },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = 1, .end = 5, .tool_result = true },
+        .{ .parent = 2, .end = 5, .user_turn = true, .labeled = true },
+        .{ .parent = 3, .end = 5 },
+    };
+    var menu = Menu{ .labels = &.{ "root", "user labeled impostor", "tool", "middle", "last" }, .matches = &indices, .tree = &tree };
+    for ([_]struct { []const u8, usize }{
+        .{ "\x0c\r", 3 }, // labeled only
+        .{ "\x15\x1b[B\r", 3 }, // users
+        .{ "\x14\x1b[B\x1b[B\r", 3 }, // no tool results
+        .{ "\x0f\x0f\x0f\r", 3 }, // cycle
+        .{ "\x0c\x01\r", 0 }, // reset; original fold retained
+        .{ "mid\x0c\r", 3 }, // query and filter combined
+    }) |case| {
+        var keys = Io.Reader.fixed(case[0]);
+        try std.testing.expectEqual(case[1], (try menu.choose(std.testing.allocator, &keys, null, 80, 0)).?);
+    }
+    try std.testing.expect(tree[0].folded);
+}
+
+test "model checklist supports transient all and none shortcuts" {
+    var indices: [3]usize = undefined;
+    var flags = [_]bool{ true, false, false };
+    var menu = Menu{ .labels = &.{ "alpha", "beta", "gamma" }, .matches = &indices, .checked = &flags };
+    var keys = Io.Reader.fixed("\x01\r");
+    _ = try menu.choose(std.testing.allocator, &keys, null, 80, 0);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &flags);
+    keys = Io.Reader.fixed("\x18beta \r");
+    _ = try menu.choose(std.testing.allocator, &keys, null, 80, 0);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &flags);
 }

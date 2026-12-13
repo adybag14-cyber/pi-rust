@@ -702,6 +702,16 @@ class Cli(unittest.TestCase):
         users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
         self.assertEqual(users, ["actual prompt"], out[-1024:])
 
+    def test_fullscreen_tree_filters_select_original_turns_across_branches(self):
+        self.answers("root answer", "first", "other", "final")
+        keys = (b"root\rleft\r/label m4 branch-one\r/tree m2\rright\r"
+                b"/tree\r\x0c\r"       # only labeled turn is on the other branch
+                b"last\r/quit\r")
+        out = self.run_fullscreen_keys(keys)
+        messages = {r["content"]: r for r in self.rows(self.root / "windows.jsonl") if r.get("role")}
+        self.assertEqual(messages["last"]["parentId"], messages["first"]["id"], out[-1024:])
+        self.assertEqual(messages["left"]["parentId"], messages["right"]["parentId"])
+
     def test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling(self):
         self.answers("ack", "old", "new", "post-selection")
         keys = (b"root\rleft\r/tree m2\rright\r/tree\r"

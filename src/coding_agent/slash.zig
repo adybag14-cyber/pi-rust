@@ -358,6 +358,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  Alt+Enter inserts a literal newline. Ctrl+C discards input.
             \\  Ctrl+U/K/W cut before/after/previous word. Ctrl+D exits on empty input.
             \\  Ctrl+Y restores a cut, Alt+Y cycles cuts, Ctrl+- undoes within this draft.
+            \\  Tree filters: Ctrl+A all, Ctrl+T hide tools, Ctrl+U users (empty query), Ctrl+L labels, Ctrl+O cycle.
+            \\  Model scope: Ctrl+A select all, Ctrl+X clear, Space toggle, Enter apply.
             \\All modes:
             \\  Enter — send  |  /paste - multiline (/send or /cancel)  |  /quit — exit  |  /help — commands
         );
