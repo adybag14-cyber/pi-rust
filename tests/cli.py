@@ -1714,9 +1714,33 @@ class Cli(unittest.TestCase):
             self.assertTrue(events[3]["isError"])
             rows = self.rows(self.root / "guard.jsonl")
             self.assertEqual(rows[-3]["usage"]["totalTokens"], 17)
+            self.assertEqual(events[1]["usage"]["totalTokens"], 17)
+            self.assertEqual(events[1]["timestamp"], rows[-3]["timestamp"])
+            self.assertEqual(events[1]["durationMs"], rows[-3]["durationMs"])
+            self.assertEqual(events[1]["provider"], "mock")
+            self.assertEqual(events[1]["entryId"], rows[-3]["id"])
+            self.assertEqual(events[3]["parentId"], events[1]["entryId"])
+            self.assertEqual(events[3]["id"], "w1")
+            self.assertNotIn("usage", events[4])
+            self.assertNotIn("usage", events[-1])
             self.assertGreater(rows[-3]["timestamp"], 0)
             self.assertTrue(rows[-2]["isError"])
             self.assertEqual(rows[-2]["toolName"], "write")
+
+    def test_compact_json_delta_times_match_final_usage_without_rebilling(self):
+        self.answers({"chunks": ["one", " two"], "usage": {"input": 10, "output": 2}})
+        p = self.pi("--no-session", "--no-tools", "--mode", "json", "--stream", "hello")
+        user, first, second, response, done = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertNotIn("parentId", user)
+        self.assertEqual(response["parentId"], user["entryId"])
+        self.assertEqual(response["usage"]["totalTokens"], 12)
+        self.assertGreaterEqual(response["durationMs"], 0)
+        self.assertEqual(first["timestamp"], response["timestamp"])
+        self.assertEqual(second["timestamp"], response["timestamp"])
+        self.assertEqual(first["text"] + second["text"], response["text"])
+        for row in (user, first, second, done):
+            self.assertNotIn("usage", row)
+            self.assertNotIn("durationMs", row)
 
     def test_exhausted_mock_provider_is_not_a_successful_completion(self):
         self.answers()

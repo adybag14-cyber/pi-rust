@@ -54,24 +54,14 @@ pub const JsonEmitter = struct {
         defer aw.deinit();
         try aw.writer.writeAll("{\"type\":");
         try std.json.Stringify.value(kind, .{}, &aw.writer);
-        // fields is a struct of optional slices
         inline for (std.meta.fields(@TypeOf(fields))) |f| {
             const val = @field(fields, f.name);
-            if (@TypeOf(val) == []const u8) {
-                try aw.writer.writeAll(",\"");
-                try aw.writer.writeAll(f.name);
-                try aw.writer.writeAll("\":");
-                try std.json.Stringify.value(val, .{}, &aw.writer);
-            } else if (@TypeOf(val) == bool) {
-                try aw.writer.writeAll(",\"");
-                try aw.writer.writeAll(f.name);
-                try aw.writer.writeAll("\":");
-                try aw.writer.writeAll(if (val) "true" else "false");
-            } else if (@TypeOf(val) == usize or @TypeOf(val) == i32 or @TypeOf(val) == u64) {
-                try aw.writer.writeAll(",\"");
-                try aw.writer.writeAll(f.name);
-                try aw.writer.writeAll("\":");
-                try aw.writer.print("{d}", .{val});
+            const present = if (@typeInfo(f.type) == .optional) val != null else true;
+            if (present) {
+                try aw.writer.writeByte(',');
+                try std.json.Stringify.value(f.name, .{}, &aw.writer);
+                try aw.writer.writeByte(':');
+                try std.json.Stringify.value(val, .{ .emit_null_optional_fields = false }, &aw.writer);
             }
         }
         try aw.writer.writeAll("}\n");
@@ -110,23 +100,25 @@ pub const JsonEmitter = struct {
             .done => "done",
             .turn_limit => "turn_limit",
         };
-        if (event.details) |details| {
-            try self.emit(kind, .{
-                .text = event.text,
-                .name = event.name,
-                .id = event.id,
-                .isError = event.is_error,
-                .diff = details.diff,
-                .firstChangedLine = details.firstChangedLine,
-                .truncated = details.truncated,
-            });
-            return;
-        }
+        // Whitelist the public fields. Never serialize a session entry
+        // wholesale: it may hold provider-only continuation state.
+        const entry = event.entry;
         try self.emit(kind, .{
             .text = event.text,
             .name = event.name,
             .id = event.id,
             .isError = event.is_error,
+            .entryId = if (entry) |e| e.id else null,
+            .parentId = if (entry) |e| e.parent_id else null,
+            .timestamp = if (entry) |e| e.timestamp_ms else event.request_timestamp_ms,
+            .durationMs = if (entry) |e| e.duration_ms else null,
+            .model = if (entry) |e| e.model else null,
+            .api = if (entry) |e| e.api else null,
+            .provider = if (entry) |e| e.provider else null,
+            .usage = if (entry) |e| e.usage else null,
+            .diff = if (event.details) |d| d.diff else null,
+            .firstChangedLine = if (event.details) |d| d.firstChangedLine else null,
+            .truncated = if (event.details) |d| d.truncated else null,
         });
     }
 };
