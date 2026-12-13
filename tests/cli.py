@@ -760,6 +760,21 @@ class Cli(unittest.TestCase):
             if path != target:
                 self.assertEqual(path.read_bytes(), before[path])
 
+    def test_fullscreen_resume_toggles_named_path_and_literal_match_order(self):
+        self.pi("--name","match-older","-p","target")
+        target, = self.store.glob("*.jsonl")
+        self.pi("--name","another-match","-p","unrelated")
+        self.pi("-p","unnamed")
+        before = {p: p.read_bytes() for p in self.store.glob("*.jsonl")}
+        keys = b"\x0e\x10\x10match\x13\radded\r/quit\r"
+        out = self.run_fullscreen_keys(keys, resume=True)
+        self.assertIn(b"Ctrl+N named",out)
+        self.assertEqual([r["content"] for r in self.rows(target) if r.get("role")=="user"],
+                         ["target","added"],out[-1024:])
+        for path, data in before.items():
+            if path != target:
+                self.assertEqual(path.read_bytes(),data)
+
     def test_fullscreen_pickers_model_tree_fork_draft_and_saved_session(self):
         self.pi("--name", "archived-turn", "-p", "previous")
         keys = (b"\x0cMocK\r"                        # typed, case-insensitive model filter

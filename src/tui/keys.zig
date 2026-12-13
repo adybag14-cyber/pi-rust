@@ -69,6 +69,11 @@ const Action = enum {
     @"app.thinking.cycle",
     @"app.tools.expand",
     @"app.session.tree",
+    @"app.session.new",
+    @"app.session.resume",
+    @"app.session.fork",
+    @"pi.settings",
+    @"pi.sessionInfo",
     @"pi.reload",
     @"pi.help",
 
@@ -80,6 +85,11 @@ const Action = enum {
             .@"app.thinking.cycle" => "/thinking next",
             .@"app.tools.expand" => "/tool-output",
             .@"app.session.tree" => "/tree",
+            .@"app.session.new" => "/new",
+            .@"app.session.resume" => "/resume",
+            .@"app.session.fork" => "/fork",
+            .@"pi.settings" => "/settings",
+            .@"pi.sessionInfo" => "/session",
             .@"pi.reload" => "/reload",
             .@"pi.help" => "/help",
         };
@@ -185,4 +195,20 @@ test "keymap editing changes only named non-executable actions and cannot mask c
     try std.testing.expectError(error.DuplicateEditorKey, Bindings.parse(a,
         \\{"pi.reload":"f2","app.model.select":["f2"]}
     ));
+}
+
+test "session actions require explicit bindings and resolve only to builtins" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const custom = try Bindings.parse(arena.allocator(),
+        \\{"app.session.new":"f2","app.session.resume":"f3","app.session.fork":"f4","pi.sessionInfo":"f6","pi.settings":"f7"}
+    );
+    const original: Bindings = .{};
+    try t.expect(original.lookup(.f2) == null);
+    try t.expectEqualStrings("/new", custom.lookup(.f2).?);
+    try t.expectEqualStrings("/resume", custom.lookup(.f3).?);
+    try t.expectEqualStrings("/fork", custom.lookup(.f4).?);
+    try t.expectEqualStrings("/session", custom.lookup(.f6).?);
+    try t.expectEqualStrings("/settings", custom.lookup(.f7).?);
 }

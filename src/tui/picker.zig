@@ -44,10 +44,28 @@ const Filter = enum {
     }
 };
 
+/// The caller supplies rows newest first. Sorting and filtering must only
+/// ever change the index array, never the path-to-snapshot association.
+pub const Saved = struct {
+    named: bool,
+    path: []const u8,
+    offset: usize = 0,
+
+    fn earlier(rows: []const Saved, x: usize, y: usize) bool {
+        const a = rows[x].offset;
+        const b = rows[y].offset;
+        return if (a == b) x < y else a < b;
+    }
+};
+
 const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
     tree: ?[]Node = null,
+    saved: ?[]Saved = null,
+    named_only: bool = false,
+    show_paths: bool = false,
+    by_match: bool = false,
     mode: Filter = .all,
     checked: ?[]bool = null,
     page: usize = 3,
@@ -67,10 +85,24 @@ const Menu = struct {
                 if (!self.mode.includes(nodes[i])) continue;
                 if (self.len == 0 and self.mode == .all and nodes[i].folded) hidden_until = nodes[i].end;
             }
-            if (self.len > 0 and std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) == null) continue;
+            if (self.saved) |rows| if (self.named_only and !rows[i].named) continue;
+            if (self.len > 0) {
+                const offset = std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) orelse continue;
+                if (self.saved) |rows| rows[i].offset = offset;
+            }
             self.matches[self.count] = i;
             self.count += 1;
         }
+        if (self.saved) |rows| {
+            if (self.by_match and self.len != 0) std.mem.sortUnstable(usize, self.matches[0..self.count], @as([]const Saved, rows), Saved.earlier);
+        }
+    }
+
+    fn toggleNamed(self: *Menu) void {
+        const selected = if (self.count > 0) self.matches[self.pos] else null;
+        self.named_only = !self.named_only;
+        self.filter();
+        if (selected) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse 0;
     }
 
     fn filterTree(self: *Menu, mode: Filter) void {
@@ -113,7 +145,17 @@ const Menu = struct {
 
     fn draw(self: Menu, writer: *Io.Writer, width: usize) !void {
         var head: [200]u8 = undefined;
-        const label: []const u8 = if (self.tree != null) @tagName(self.mode) else "";
+        var display: [40]u8 = undefined;
+        const label: []const u8 = if (self.tree != null)
+            @tagName(self.mode)
+        else if (self.saved != null)
+            try std.fmt.bufPrint(&display, "{s}{s}{s}", .{
+                if (self.by_match) "match" else "recent",
+                if (self.named_only) " named" else "",
+                if (self.show_paths) " paths" else "",
+            })
+        else
+            "";
         const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] {s}{s}Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, label, if (label.len > 0) " " else "", self.query[0..self.len] });
         try line(writer, prefix, width, false, "");
         const first = @min(self.pos -| (self.page / 2), self.count -| self.page);
@@ -128,7 +170,11 @@ const Menu = struct {
             if (index) |row| if (self.checked) |checked| {
                 gutter = if (checked[row]) "[x] " else "[ ] ";
             };
-            try line(writer, if (index) |row| self.labels[row] else "", width, i == self.pos and self.count > 0, gutter);
+            const text = if (index) |row| blk: {
+                if (self.show_paths) if (self.saved) |rows| break :blk rows[row].path;
+                break :blk self.labels[row];
+            } else "";
+            try line(writer, text, width, i == self.pos and self.count > 0, gutter);
         }
     }
 
@@ -157,6 +203,9 @@ const Menu = struct {
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
         self.mode = .all;
+        self.named_only = false;
+        self.show_paths = false;
+        self.by_match = false;
         self.filter();
         self.pos = @min(initial, self.count -| 1);
         var first = true;
@@ -170,6 +219,22 @@ const Menu = struct {
                 first = false;
             }
             const b = try reader.takeByte();
+            if (self.saved != null) switch (b) {
+                0x0e => {
+                    self.toggleNamed();
+                    continue;
+                },
+                0x10 => {
+                    self.show_paths = !self.show_paths;
+                    continue;
+                },
+                0x13 => {
+                    self.by_match = !self.by_match;
+                    self.filter();
+                    continue;
+                },
+                else => {},
+            };
             switch (b) {
                 3, 4 => return null,
                 '\r', '\n' => if (self.count > 0) return self.matches[self.pos],
@@ -251,12 +316,15 @@ pub fn select(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, label
 pub const Layout = union(enum) {
     flat,
     tree: []Node,
+    saved: []Saved,
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
 };
 
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
     const tree = if (layout == .tree) layout.tree else null;
+    const saved = if (layout == .saved) layout.saved else null;
+    if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
     const checked = if (layout == .checklist) layout.checklist else null;
     if (checked) |marks| if (marks.len != labels.len) return error.InvalidPickerSelection;
     if (tree) |nodes| {
@@ -273,12 +341,16 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     }
     const matches = try a.alloc(usize, labels.len);
     defer a.free(matches);
-    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked };
+    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked, .saved = saved };
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
     menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
     try render.printLine(io, title);
+    if (saved != null) {
+        try render.printLine(io, "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
+        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
+    }
     if (tree != null) {
         try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
         try render.printLine(io, "Ctrl+A all | T no tools | U users | L labels | O cycle");
@@ -385,4 +457,35 @@ test "model checklist supports transient all and none shortcuts" {
     keys = Io.Reader.fixed("\x18beta \r");
     _ = try menu.choose(std.testing.allocator, &keys, null, 80, 0);
     try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &flags);
+}
+
+test "saved session toggles preserve identity, rank literal matches and never search paths" {
+    const t = std.testing;
+    var labels = [_][]const u8{ "unnamed   pin", "repin", "pin-older", "pin-oldest" };
+    var rows = [_]Saved{
+        .{ .named = false, .path = "unique/file" },
+        .{ .named = true, .path = "two" },
+        .{ .named = true, .path = "three\x1b[2J" },
+        .{ .named = true, .path = "four" },
+    };
+    var indices: [4]usize = undefined;
+    var menu = Menu{ .labels = &labels, .matches = &indices, .saved = &rows };
+    for ([_]struct { []const u8, ?usize }{
+        .{ "PIN\r", 0 },
+        .{ "\x0epin\r", 1 },
+        .{ "pin\x13\r", 2 },
+        .{ "\x13pin\x1b[B\x0e\r", 3 },
+        .{ "pin\x13\x13\r", 0 },
+        .{ "\x10unique\r\x03", null },
+        .{ "pin\x13\x10\r", 2 },
+    }) |case| {
+        var r = Io.Reader.fixed(case[0]);
+        try t.expectEqual(case[1], try menu.choose(t.allocator, &r, null, 80, 0));
+    }
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try menu.draw(&w, 80);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "match paths") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "three") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2J") == null);
 }

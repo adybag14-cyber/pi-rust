@@ -35,13 +35,15 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
     defer memory.deinit();
     const a = memory.allocator();
     const labels = try a.alloc([]const u8, rows.len);
+    const saved = try a.alloc(picker.Saved, rows.len);
     for (rows, 0..) |row, i| {
+        saved[i] = .{ .named = std.mem.trim(u8, row.name, " \t\r\n").len != 0, .path = row.path };
         labels[i] = try std.fmt.allocPrint(a, "{s}  {s}{s}{s}  {s}", .{
             preview(row.name),           preview(row.id),                         if (row.first_message != null) "  " else "",
             row.first_message orelse "", preview(std.fs.path.basename(row.path)),
         });
     }
-    return picker.select(gpa, io, reader, "Resume a saved session", labels, 0);
+    return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = saved });
 }
 
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
