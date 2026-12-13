@@ -649,6 +649,54 @@ class Cli(unittest.TestCase):
         events = [json.loads(row) for row in obj.stdout.splitlines()]
         self.assertEqual(next(e["text"] for e in events if e["type"] == "assistant"), raw)
 
+    def test_agent_dir_precedence_and_profile_isolation(self):
+        for name in ("agent", "upstream", "custom"):
+            self.markdown(self.root / name / "settings.json", json.dumps({"defaultModel": name}))
+        self.env["PI_CODING_AGENT_DIR"] = "~/upstream"
+        def model(*flags):
+            return self.rpc({"type": "get_state"}, flags=("--no-session", *flags))[0]["data"]["model"]["id"]
+
+        self.assertEqual(model(), "agent")
+        self.assertEqual(model("--agent-dir", "custom"), "custom")
+        del self.env["PI_AGENT_DIR"]
+        self.assertEqual(model(), "upstream")
+        self.assertEqual(model("--agent-dir", "agent", "--agent-dir", "~/custom"), "custom")
+        self.pi("--agent-dir", "", "-p", "invalid", ok=False)
+        self.pi("--agent-dir", "-nt", "invalid", ok=False)
+        self.pi("--agent-dir", "custom", "-i", "--no-session", stdin="/login openai fixture-only\n/quit\n")
+        self.assertTrue((self.root / "custom" / "credentials").is_file())
+        for name in ("agent", "upstream"):
+            self.assertFalse((self.root / name / "credentials").exists())
+
+    def test_agent_dir_subcommands_sessions_and_literal_double_dash(self):
+        del self.env["PI_SESSION_DIR"]
+        profile = self.root / "profile"
+        self.markdown(profile / "mcp.json", '{"mcpServers":{"example":{"enabled":false}}}')
+        for args in (["--agent-dir", "profile", "mcp", "list"],
+                     ["mcp", "list", "--agent-dir", "profile"]):
+            self.assertIn("example", self.pi(*args, mock=False).stdout)
+        self.pi("--agent-dir", "profile", "--session-id", "profileTest", "-p", "--", "--agent-dir", "other")
+        native, = (profile / "sessions").glob("*/*.jsonl")
+        self.assertIn("--agent-dir other", native.read_text(encoding="utf-8"))
+        self.assertFalse((self.root / "other").exists())
+        resume = self.pi("--agent-dir", "profile", "--list-sessions", mock=False)
+        self.assertIn("profileTest", resume.stdout)
+        self.env["PI_CODING_AGENT_SESSION_DIR"] = "~/from-env"
+        self.pi("-p", "hello")
+        self.assertEqual(len(list((self.root / "from-env").glob("*.jsonl"))), 1)
+        self.env["PI_SESSION_DIR"] = str(self.store)
+        self.pi("-p", "native")
+        self.pi("-p", "--session-dir", "from-cli", "custom")
+        self.assertEqual(len(list(self.store.glob("*.jsonl"))), 1)
+        self.assertEqual(len(list((self.root / "from-cli").glob("*.jsonl"))), 1)
+
+    def test_max_thinking_guidance_is_available_and_cycles_back_to_off(self):
+        rows = self.rpc({"type": "get_available_thinking_levels"}, {"type": "get_state"},
+                        {"type": "cycle_thinking_level"}, flags=("--no-session", "--thinking", "max"))
+        self.assertIn("max", rows[0]["data"]["levels"])
+        self.assertEqual(rows[1]["data"]["thinkingLevel"], "max")
+        self.assertEqual(rows[2]["data"]["level"], "off")
+
     def test_settings_layers_and_tool_modifiers(self):
         self.agent.mkdir()
         (self.agent / "settings.json").write_text(json.dumps({

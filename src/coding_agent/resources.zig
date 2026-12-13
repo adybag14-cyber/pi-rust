@@ -20,7 +20,7 @@ pub const Options = struct {
     system_prompt: ?[]const u8 = null,
     append_system: []const []const u8 = &.{},
 };
-pub const thinking_levels = [_][]const u8{ "off", "minimal", "low", "medium", "high", "xhigh" };
+pub const thinking_levels = [_][]const u8{ "off", "minimal", "low", "medium", "high", "xhigh", "max" };
 pub fn thinkingLevel(level: []const u8) ![]const u8 {
     for (thinking_levels) |valid| if (eq(valid, level)) return valid;
     return error.InvalidThinkingLevel;

@@ -36,6 +36,7 @@ pub const Args = struct {
     session_leaf: ?[]const u8 = null,
     list_branches: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
+    agent_dir: ?[]const u8 = null,
     fork: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
     exclude_tools: ?[]const []const u8 = null,
@@ -71,11 +72,22 @@ pub const Args = struct {
     command_args: std.ArrayList([]const u8) = .empty,
 };
 
+// A global profile selector can precede or follow a subcommand. Consume it
+// only while parsing flags; text after "--" is never interpreted as a profile.
+fn takeAgentDir(result: *Args, argv: []const []const u8, index: *usize) !bool {
+    if (!std.mem.eql(u8, argv[index.*], "--agent-dir")) return false;
+    index.* += 1;
+    if (index.* >= argv.len or argv[index.*].len == 0 or argv[index.*][0] == '-') return error.InvalidAgentDirectory;
+    result.agent_dir = argv[index.*];
+    return true;
+}
+
 pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     var result: Args = .{};
     // skip argv[0]
     var i: usize = if (raw_args.len > 0) 1 else 0;
 
+    while (i < raw_args.len and try takeAgentDir(&result, raw_args, &i)) i += 1;
     // Detect package subcommands early
     if (i < raw_args.len) {
         const c = raw_args[i];
@@ -85,6 +97,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.command = c;
             i += 1;
             while (i < raw_args.len) : (i += 1) {
+                if (std.mem.eql(u8, raw_args[i], "--")) {
+                    try result.command_args.appendSlice(arena, raw_args[i..]);
+                    break;
+                }
+                if (try takeAgentDir(&result, raw_args, &i)) continue;
                 try result.command_args.append(arena, raw_args[i]);
             }
             return result;
@@ -92,6 +109,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     }
 
     while (i < raw_args.len) : (i += 1) {
+        if (try takeAgentDir(&result, raw_args, &i)) continue;
         const arg = raw_args[i];
 
         if (std.mem.eql(u8, arg, "--")) {
@@ -365,6 +383,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --retry-delay-ms <n>       Base delay (10..60000, default 2000)
         \\  --max-turns <count>        Stop after 1..10000 provider calls (default 16)
         \\  --                         Remaining arguments are literal text
+        \\  --agent-dir <path>         Global profile (settings, resources, credentials)
         \\  -c, --continue             Continue most recent session
         \\  -r, --resume               Pick a session by number or ID
         \\  --list-sessions            List saved sessions without a provider
@@ -434,4 +453,18 @@ test "parse print and tools" {
     try std.testing.expect(args.tools != null);
     try std.testing.expectEqual(@as(usize, 2), args.tools.?.len);
     try std.testing.expectEqualStrings("hello", args.messages.items[0]);
+}
+
+test "agent dir can surround a command, not consume a flag or override literal text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = try parseArgs(a, &.{ "pi", "--agent-dir", "one", "list", "--agent-dir", "two" });
+    try std.testing.expectEqualStrings("list", cmd.command.?);
+    try std.testing.expectEqualStrings("two", cmd.agent_dir.?);
+    try std.testing.expectEqual(0, cmd.command_args.items.len);
+    const opts = try parseArgs(a, &.{ "pi", "-p", "--agent-dir", "one", "--", "--agent-dir", "text" });
+    try std.testing.expectEqualStrings("one", opts.agent_dir.?);
+    try std.testing.expectEqualStrings("--agent-dir", opts.messages.items[0]);
+    try std.testing.expectError(error.InvalidAgentDirectory, parseArgs(a, &.{ "pi", "--agent-dir", "-nt" }));
 }

@@ -11,6 +11,8 @@ pub const identity = "pi (pi-zig) coding agent " ++ version;
 
 pub const ENV_AGENT_DIR = "PI_AGENT_DIR";
 pub const ENV_SESSION_DIR = "PI_SESSION_DIR";
+pub const ENV_PI_AGENT_DIR = "PI_CODING_AGENT_DIR";
+pub const ENV_PI_SESSION_DIR = "PI_CODING_AGENT_SESSION_DIR";
 pub const ENV_MOCK_SCRIPT = "PI_MOCK_SCRIPT";
 pub const ENV_MODEL = "PI_MODEL";
 pub const ENV_API_KEY = "PI_API_KEY";
@@ -37,11 +39,39 @@ pub fn configDir(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map
     return try std.fs.path.join(gpa, &.{ home, CONFIG_DIR_NAME });
 }
 
-/// ~/.pi/agent (or PI_AGENT_DIR)
+/// Preserve the native environment variables for users who keep Pi and
+/// pi-zig separate. The upstream names are accepted as fallbacks.
+pub fn sessionDirectoryEnv(environ: *const std.process.Environ.Map) ?[]const u8 {
+    return environ.get(ENV_SESSION_DIR) orelse environ.get(ENV_PI_SESSION_DIR);
+}
+
+fn directory(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, d: []const u8, comptime invalid: anyerror) ![]u8 {
+    if (std.mem.trim(u8, d, " \t").len == 0 or std.mem.indexOfAny(u8, d, "\r\n\x00") != null) return invalid;
+    if (d[0] == '~' and (d.len == 1 or d[1] == '/' or d[1] == '\\')) {
+        const home = homeDir(environ) orelse return error.NoHomeDir;
+        if (d.len <= 2) return gpa.dupe(u8, home);
+        return std.fs.path.join(gpa, &.{ home, d[2..] });
+    }
+    return gpa.dupe(u8, d);
+}
+
 pub fn agentDir(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]u8 {
-    if (environ.get(ENV_AGENT_DIR)) |d| return try gpa.dupe(u8, d);
+    if (environ.get(ENV_AGENT_DIR) orelse environ.get(ENV_PI_AGENT_DIR)) |d| return directory(gpa, environ, d, error.InvalidAgentDirectory);
     const home = homeDir(environ) orelse return error.NoHomeDir;
     return try std.fs.path.join(gpa, &.{ home, CONFIG_DIR_NAME, AGENT_DIR_NAME });
+}
+
+/// Set the selected profile in this process's environment map only, before
+/// resolving commands or reading settings. Never save a machine-wide change.
+pub fn applyAgentDir(a: std.mem.Allocator, io: Io, environ: *std.process.Environ.Map, arg: []const u8) !void {
+    const expanded = try directory(a, environ, arg, error.InvalidAgentDirectory);
+    defer a.free(expanded);
+    const cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd);
+    const absolute = try std.fs.path.resolve(a, &.{ cwd, expanded });
+    defer a.free(absolute);
+    try environ.put(ENV_AGENT_DIR, absolute);
+    try environ.put(ENV_PI_AGENT_DIR, absolute);
 }
 
 /// Session storage directory for a project cwd (hash under agent dir sessions/).
@@ -51,15 +81,7 @@ pub fn sessionDirForCwd(
     cwd: []const u8,
     override_dir: ?[]const u8,
 ) ![]u8 {
-    if (override_dir orelse environ.get(ENV_SESSION_DIR)) |d| {
-        if (d.len == 0 or std.mem.indexOfAny(u8, d, "\r\n\x00") != null) return error.InvalidSessionDirectory;
-        if (d[0] == '~' and (d.len == 1 or d[1] == '/' or d[1] == '\\')) {
-            const home = homeDir(environ) orelse return error.NoHomeDir;
-            if (d.len <= 2) return gpa.dupe(u8, home);
-            return std.fs.path.join(gpa, &.{ home, d[2..] });
-        }
-        return gpa.dupe(u8, d);
-    }
+    if (override_dir orelse sessionDirectoryEnv(environ)) |d| return directory(gpa, environ, d, error.InvalidSessionDirectory);
     const agent = try agentDir(gpa, environ);
     defer gpa.free(agent);
     // Simple stable folder name from cwd (sanitized)

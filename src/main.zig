@@ -28,6 +28,7 @@ fn start(init: std.process.Init) !void {
 
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
+    if (cli.agent_dir) |d| try config.applyAgentDir(arena, io, init.environ_map, d);
     if (environ.get("PI_OFFLINE")) |offline| {
         const flag = std.mem.trim(u8, offline, " \t\r\n");
         if (std.mem.eql(u8, flag, "1") or std.ascii.eqlIgnoreCase(flag, "true") or std.ascii.eqlIgnoreCase(flag, "yes")) cli.offline = true;
@@ -50,9 +51,14 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
+    const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch |err| switch (err) {
+        error.NoHomeDir => null,
+        else => return err,
+    };
+
     // Package manager subcommands
     if (cli.command) |cmd| {
-        if (std.mem.eql(u8, cmd, "mcp")) return coding.mcp.run(gpa, io, config.agentDir(arena, environ) catch null, cli.command_args.items, cli.offline);
+        if (std.mem.eql(u8, cmd, "mcp")) return coding.mcp.run(gpa, io, agent_dir, cli.command_args.items, cli.offline);
         try runPackageCommand(gpa, io, environ, arena, cmd, cli.command_args.items);
         return;
     }
@@ -99,9 +105,6 @@ fn start(init: std.process.Init) !void {
         }
     }
 
-    // Agent dir
-    const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch null;
-
     // Noninteractive sessions cannot grant trust on the user's behalf.
     const trust_project = cli.approve orelse false;
 
@@ -109,7 +112,7 @@ fn start(init: std.process.Init) !void {
     var settings = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, trust_project);
     defer settings.deinit(gpa);
 
-    const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse environ.get(config.ENV_SESSION_DIR) orelse settings.session_dir);
+    const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse settings.session_dir);
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
     if (cli.list_sessions or cli.resume_session) {
