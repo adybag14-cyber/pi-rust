@@ -624,6 +624,11 @@ pub const AgentSession = struct {
         try self.ensureSwitchable();
         var loaded = try agent.Session.parseArchive(self.gpa, bytes, view);
         defer loaded.deinit();
+        // Saving an imported header as-is could make its transcript show
+        // up in another project's next implicit continuation.
+        const local = try self.gpa.dupe(u8, self.cwd);
+        self.gpa.free(loaded.cwd);
+        loaded.cwd = local;
         try self.store.switchTo(self.io, .{ .archive = &loaded });
     }
 
@@ -1085,6 +1090,7 @@ test "SDK archive views isolate siblings, copy drafts, reset authority and never
     try std.testing.expect(session.store.session.parent_session == null);
     try std.testing.expect(!std.mem.eql(u8, "untrusted", (try session.stats()).sessionId));
     try std.testing.expectEqualStrings(".", session.cwd);
+    try std.testing.expectEqualStrings(".", session.store.session.cwd);
     var forks = try session.getUserMessagesForForking(a);
     defer forks.deinit();
     const last = (try session.getLastAssistantText(a)).?;
@@ -1182,4 +1188,32 @@ test "SDK cancels exactly one retry, never broadens permission and recovers in t
     defer result.deinit(a);
     try t.expectEqual(2, result.turns);
     try t.expectEqualStrings("fresh", result.final_text);
+}
+
+test "imported SDK history is discoverable only under its local project" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, t.io, .{ .client = mock.client(), .directory = dir, .cwd = "local" });
+    defer session.deinit();
+    try session.importJsonl(
+        \\{"type":"header","id":"input","cwd":"foreign","parentSession":"other.jsonl"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"private"}
+    , .active);
+    var list = try session.listSessions(a);
+    defer list.deinit();
+    try t.expectEqual(1, list.entries.len);
+    try t.expectEqualStrings((try session.stats()).sessionId, list.entries[0].id);
+    const foreign = try agent.session.listSessionsForCwd(a, t.io, dir, "foreign");
+    defer agent.session.freeSessions(a, foreign);
+    try t.expectEqual(0, foreign.len);
+    try session.switchSession(list.entries[0].id);
+    try t.expect(session.store.session.parent_session == null);
+    try t.expectEqualStrings("local", session.store.session.cwd);
+    try t.expectEqual(0, mock.index);
 }
