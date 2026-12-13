@@ -78,7 +78,9 @@ Run `pi --mode rpc --no-session --no-tools --offline --mock-script answers.json`
 {"id":"m","type":"get_messages"}
 ```
 
-The default server processes commands in order. With `--rpc-async`, clients can query state, `steer`, `follow_up`, `get_queue`, `clear_queue` and `abort` while a prompt runs. Match responses by ID and consume interleaved events. Acknowledgement is not completion: wait for the terminal agent event before changing session or model. Aborts are cooperative at deltas or turn/tool boundaries; they cannot interrupt a blocking request or an already-running shell command. The old `{id,method,params}` envelope is also accepted. This is a local stdin/stdout protocol, **not** a network service.
+The default server processes commands in order. With `--rpc-async`, clients can query state, `steer`, `follow_up`, `get_queue`, `clear_queue` and `abort` while a prompt runs. Match responses by ID and consume interleaved events. Acknowledgement is not completion: wait for the terminal agent event before changing session or model. Aborts are cooperative at deltas or turn/tool boundaries; they cannot interrupt a blocking request or a model-initiated shell command already running. The old `{id,method,params}` envelope is also accepted. This is a local stdin/stdout protocol, **not** a network service.
+
+Direct `{"type":"bash","command":"echo hello"}` requires **`--rpc-shell`** plus an enabled `bash` tool. Only use trusted stdin clients: they can execute local commands with your privileges. The tool uses the platform shell (`cmd.exe` on Windows, `sh` on POSIX), filters known credential variables, limits captured output and sets a 30-second output deadline, not a process-tree lifetime limit. Responses contain sanitized, labelled output, exit code and truncation/cancellation flags. By default this runs outside the conversation. Only `"excludeFromContext":false` saves output as a labelled user message for future model requests. In `--rpc-async` mode, `abort_bash` targets just the current direct command, not other applications, the worker's descendants or the model's own tools.
 
 ## Source
 

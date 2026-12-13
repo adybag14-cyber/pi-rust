@@ -9,6 +9,8 @@ const config = @import("../config.zig");
 pub const ToolResult = struct {
     content: []u8,
     is_error: bool,
+    exit_code: ?i64 = null,
+    truncated: bool = false,
 
     pub fn deinit(self: *ToolResult, gpa: std.mem.Allocator) void {
         gpa.free(self.content);
@@ -249,13 +251,16 @@ fn shellOutput(gpa: std.mem.Allocator, code: i64, stdout: []const u8, stderr: []
     const total_bytes: usize = files.max_bytes - 256;
     const trimmed_out = tail(out, total_bytes - @min(err.len, total_bytes / 2), if (err.len > 0) 990 else 1980);
     const trimmed_err = tail(err, total_bytes - trimmed_out.len, if (out.len > 0) 990 else 1980);
-    return ownedResult(try std.fmt.allocPrint(gpa, "exit={d}\nstdout:\n{s}{s}\nstderr:\n{s}{s}", .{
+    var result = ownedResult(try std.fmt.allocPrint(gpa, "exit={d}\nstdout:\n{s}{s}\nstderr:\n{s}{s}", .{
         code,
         if (out.len != trimmed_out.len) "[stdout truncated; showing tail]\n" else "",
         trimmed_out,
         if (err.len != trimmed_err.len) "[stderr truncated; showing tail]\n" else "",
         trimmed_err,
     }), code != 0);
+    result.exit_code = code;
+    result.truncated = binary_out or binary_err or out.len != trimmed_out.len or err.len != trimmed_err.len;
+    return result;
 }
 
 fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {

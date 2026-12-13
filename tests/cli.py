@@ -599,6 +599,71 @@ class Cli(unittest.TestCase):
         p = self.pi("--mode", "rpc", *flags, stdin=stream + "\n")
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    def test_direct_rpc_shell_requires_opt_in_and_respects_tool_policy(self):
+        for flags in ((), ("--rpc-shell", "--no-tools"), ("--rpc-shell", "--read-only", "--tools", "*"),
+                      ("--rpc-shell", "--exclude-tools", "bash"), ("--rpc-shell", "--tools", "read")):
+            with self.subTest(flags=flags):
+                blocked, cancel, messages = self.rpc(
+                    {"type": "bash", "command": "echo harmless"},
+                    {"type": "abort_bash"},
+                    {"type": "get_messages"},
+                    flags=("--no-session", *flags),
+                )
+                self.assertEqual(blocked["error"], "DirectShellDisabled")
+                self.assertFalse(cancel["data"]["cancelled"])
+                self.assertEqual(messages["data"]["messages"], [])
+        self.pi("--rpc-shell", "-p", "hello", ok=False)
+
+    def test_direct_rpc_shell_is_private_by_default_and_validates_before_running(self):
+        private, messages, public, after, state, bad_flag, bad_command = self.rpc(
+            {"type": "bash", "command": "echo private-fixture"},
+            {"type": "get_messages"},
+            {"type": "bash", "command": "echo included-fixture", "excludeFromContext": False},
+            {"type": "get_messages"}, {"type": "get_state"},
+            {"type": "bash", "command": "echo ignored", "excludeFromContext": 1},
+            {"type": "bash", "command": "echo ignored\x00invalid"},
+            flags=("--no-session", "--rpc-shell"),
+        )
+        for response, marker in ((private, "private-fixture"), (public, "included-fixture")):
+            self.assertTrue(response["success"], response)
+            self.assertIn(marker, response["data"]["output"])
+            self.assertEqual(response["data"]["exitCode"], 0)
+            self.assertFalse(response["data"]["cancelled"])
+            self.assertFalse(response["data"]["truncated"])
+        self.assertEqual(messages["data"]["messages"], [])
+        self.assertEqual(len(after["data"]["messages"]), 1)
+        self.assertIn("included-fixture", json.dumps(after))
+        self.assertNotIn("private-fixture", json.dumps(after))
+        self.assertFalse(state["data"]["isBashRunning"])
+        self.assertEqual(bad_flag["error"], "ExpectedBoolean")
+        self.assertEqual(bad_command["error"], "InvalidCommand")
+
+    def test_direct_rpc_shell_async_owns_request_until_eof(self):
+        result, = self.rpc(
+            {"type": "bash", "command": "echo async-fixture", "id": "bg-id"},
+            flags=("--rpc-shell", "--rpc-async", "--no-session"),
+        )
+        self.assertEqual(result["id"], "bg-id")
+        self.assertEqual(result["command"], "bash")
+        self.assertIn("async-fixture", result["data"]["output"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell replaces itself with fixture sleep")
+    def test_direct_rpc_shell_async_abort_does_not_store_cancelled_output(self):
+        rows = self.rpc(
+            {"id": "child", "type": "bash", "command": "exec sleep 0.6", "excludeFromContext": False},
+            {"id": 1, "type": "get_state"}, {"id": 2, "type": "abort_bash"},
+            {"id": 3, "type": "get_state"}, {"id": 4, "type": "get_messages"},
+            flags=("--rpc-shell", "--rpc-async", "--no-session"),
+        )
+        self.assertEqual(len(rows), 5, rows)
+        data = {row["id"]: row["data"] for row in rows}
+        self.assertTrue(data[1]["isBashRunning"])
+        self.assertFalse(data[1]["isStreaming"])
+        self.assertTrue(data[2]["cancelled"])
+        self.assertTrue(data["child"]["cancelled"])
+        self.assertFalse(data[3]["isBashRunning"])
+        self.assertEqual(data[4]["messages"], [])
+
     def test_legacy_rpc_works_and_rejects_invalid_or_exhausted_requests(self):
         self.answers("ok")
         responses = self.rpc(

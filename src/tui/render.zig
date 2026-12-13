@@ -22,7 +22,7 @@ pub fn writeAll(io: Io, bytes: []const u8) !void {
     if (!silent) try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
-fn safeText(writer: *Io.Writer, bytes: []const u8) !void {
+pub fn safeText(writer: *Io.Writer, bytes: []const u8) !void {
     var start: usize = 0;
     var i: usize = 0;
     while (i < bytes.len) {

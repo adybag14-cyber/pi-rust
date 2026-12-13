@@ -393,6 +393,7 @@ fn start(init: std.process.Init) !void {
             .provider = vendor,
             .queue = .{ .gpa = gpa, .io = io },
             .concurrent = cli.rpc_async,
+            .allow_shell = cli.rpc_shell,
         };
         defer server.deinit();
         if (cli.event_format == .pi) {

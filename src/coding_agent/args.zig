@@ -52,6 +52,7 @@ pub const Args = struct {
     verbose: bool = false,
     stream: bool = false,
     rpc_async: bool = false,
+    rpc_shell: bool = false,
     approve: ?bool = null,
     mock_script: ?[]const u8 = null,
     file_args: std.ArrayList([]const u8) = .empty,
@@ -242,6 +243,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
                 i += 1;
             }
             result.list_models = true;
+        } else if (std.mem.eql(u8, arg, "--rpc-shell")) {
+            result.rpc_shell = true;
         } else if (std.mem.eql(u8, arg, "--rpc-async")) {
             result.rpc_async = true;
         } else if (std.mem.eql(u8, arg, "--stream")) {
@@ -270,7 +273,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     }
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
-    if (result.rpc_async and result.mode != .rpc) return error.ExpectedRpcMode;
+    if ((result.rpc_async or result.rpc_shell) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.file_args.items.len != 0 or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
@@ -350,6 +353,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
         \\  --stream                   Incremental provider text (SSE)
+        \\  --rpc-shell                Allow direct local RPC shell requests (off by default)
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
         \\  --verbose                  Verbose tool output
         \\  --offline                  Require --mock-script / PI_MOCK_SCRIPT
