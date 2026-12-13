@@ -324,7 +324,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
     if ((result.rpc_async or result.rpc_shell) and result.mode != .rpc) return error.ExpectedRpcMode;
-    if (result.archive_path != null and (result.export_path != null or result.session != null or result.file_args.items.len != 0 or result.mode != .text)) return error.ConflictingExport;
+    if (result.archive_path != null and (result.export_path != null or result.session != null or result.continue_session or result.file_args.items.len != 0 or result.print)) return error.ConflictingExport;
+    if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
     if ((result.list_sessions or result.resume_session) and
@@ -402,7 +403,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
-        \\  --export <in.jsonl> [out]  Offline active-branch HTML export
+        \\  --export IN [OUT]          Local HTML (default) or Pi v3 (.jsonl)
+        \\  -p MSG --export OUT.html   Run a prompt, then export the result
         \\  --session IN --export OUT  Also supports the native spelling
         \\  --skill <name|path>        Filter by name or add a Markdown file/directory
         \\  --no-skills                Disable skill discovery

@@ -88,18 +88,27 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
-    // Upstream export is a local file operation, not a model request. Preserve
-    // the older --session INPUT --export OUTPUT spelling as well.
+    // A mistyped input archive name must never fall through to a provider.
+    // Legacy run-then-export is enabled only by an explicit -p/--print and
+    // an HTML destination, not merely by receiving redirected stdin.
     if (cli.export_path) |ep| {
-        const upstream_export = cli.session == null and std.ascii.eqlIgnoreCase(std.fs.path.extension(ep), ".jsonl");
-        const local_export = cli.session != null and cli.messages.items.len == 0 and cli.file_args.items.len == 0 and cli.prompt_templates.items.len == 0;
-        if (upstream_export or local_export) {
-            if (cli.messages.items.len > 1) return error.ExpectedSingleOutputPath;
-            const input = if (upstream_export) ep else try agent.session.resolvePath(arena, io, try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir), cli.session.?);
-            const output = if (local_export) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
+        const post_run = cli.print and (std.ascii.endsWithIgnoreCase(ep, ".html") or std.ascii.endsWithIgnoreCase(ep, ".htm"));
+        if (!post_run) {
+            const selector = cli.session != null or cli.continue_session;
+            if (cli.messages.items.len > @as(usize, if (selector) 0 else 1) or cli.file_args.items.len > 0 or cli.prompt_templates.items.len > 0 or cli.print) return error.ConflictingExport;
+            const input = if (selector) blk: {
+                var profile = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, cli.approve orelse false);
+                defer profile.deinit(gpa);
+                const dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse profile.session_dir);
+                if (cli.session) |name| break :blk try agent.session.resolvePath(arena, io, dir, name);
+                break :blk try agent.session.mostRecentSessionPath(arena, io, dir) orelse return error.NoSession;
+            } else ep;
+            const output = if (selector) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
             var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
             defer archived.deinit();
-            try coding.export_html.writeFile(gpa, io, &archived, input, output);
+            if (std.ascii.endsWithIgnoreCase(output, ".jsonl")) {
+                try coding.pi_archive.writeFile(gpa, io, &archived, output);
+            } else try coding.export_html.writeFile(gpa, io, &archived, input, output);
             try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Exported to: {s}", .{output}));
             return;
         }
@@ -393,7 +402,7 @@ fn start(init: std.process.Init) !void {
 
     defer coding.live_state.resetScope(&live);
 
-    // Export only mode
+    // Explicit print-and-export mode
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
             // run first then export

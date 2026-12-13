@@ -583,6 +583,36 @@ class Cli(unittest.TestCase):
         self.assertIn("rocket-path \u2605", selected["ok"]["data"]["summary"])
         self.assertEqual(selected["ok"]["data"]["strategy"], "local-keyword-extractive")
 
+    def test_export_selects_format_and_uses_saved_profile_without_a_provider(self):
+        self.env.pop("PI_SESSION_DIR")
+        self.markdown(self.agent / "settings.json", json.dumps({"sessionDir": "settings-store"}))
+        self.pi("--session-id", "source-id", "-p", "saved-for-export")
+        src, = (self.root / "settings-store").glob("*.jsonl")
+        before = src.read_bytes()
+        self.pi("--session", "source-id", "--export", "saved.jsonl", mock=False)
+        self.pi("--continue", "--export", "recent.html", mock=False)
+        self.pi("--export", src, "explicit.jsonl", mock=False)
+        for file in ("saved.jsonl", "explicit.jsonl"):
+            records = self.rows(self.root / file)
+            self.assertEqual(records[0]["version"], 3)
+            self.assertIn("saved-for-export", json.dumps(records))
+        self.assertIn("saved-for-export", (self.root / "recent.html").read_text("utf-8"))
+        self.pi("--export", src, "explicit.jsonl", ok=False, mock=False)
+        self.assertEqual(src.read_bytes(), before)
+
+    def test_export_input_typos_cannot_trigger_provider_calls(self):
+        url, seen = self.endpoint([])
+        opts = ("--provider", "openai", "--base-url", url, "--api-key", "dummy", "--no-session")
+        for args in (["--export", "misspelled.json", "out.html"],
+                     ["--export", "input.txt", "output.jsonl"],
+                     ["--session", "test.jsonl", "--export", "test.html", "ambiguous"],
+                     ["--export", "output.html", "@answers.json"],
+                     ["--export-jsonl", "test.jsonl", "file.jsonl", "--continue"]):
+            self.pi(*opts, *args, stdin="never send this", mock=False, ok=False)
+        self.assertEqual(seen, [])
+        self.pi("-p", "intentional", "--no-session", "--export", "run.html")
+        self.assertIn("intentional", (self.root / "run.html").read_text(encoding="utf-8"))
+
     def test_interactive_session_stats_and_export_auto_format(self):
         self.answers({"content": "ack", "usage": {"input": 6, "output": 3}})
         p = self.pi("-i", "--no-session", stdin="hello\n/session\n/export test.JSONL\n/quit\n")
