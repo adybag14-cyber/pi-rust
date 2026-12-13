@@ -168,19 +168,37 @@ pub const Server = struct {
     /// One-shot Pi event stream, with a session header instead of RPC
     /// command/response envelopes. Keep the same lifecycle and error events.
     pub fn printEvents(self: *Server, arena: Allocator, prompt: []const u8) !void {
+        return self.printSequence(arena, &.{prompt});
+    }
+
+    /// A single session header; a complete event lifecycle per prompt.
+    pub fn printSequence(self: *Server, arena: Allocator, prompts: []const []const u8) !void {
         const io = self.live.io;
+        if (prompts.len == 0) return error.ExpectedPrompt;
+        const budget = self.live.agent_cfg.max_turns;
+        if (prompts.len > budget) return error.TurnLimit;
+        defer self.live.agent_cfg.max_turns = budget;
         const sess = &self.store.session;
         const active = try sess.branchEntries(arena);
         const now: i64 = @intCast(Io.Timestamp.now(io, .real).toMilliseconds());
         const stamp = try @import("pi_archive.zig").iso(arena, if (active.len == 0) now else active[0].timestamp_ms orelse now);
         try send(io, .{ .type = "session", .version = @as(usize, 3), .id = sess.id, .cwd = sess.cwd, .timestamp = stamp });
-        self.queue.begin(active.len);
-        defer self.queue.finish();
-        self.runPrompt(arena, prompt, self.live.agent_cfg.input_images) catch |err| {
-            try send(io, .{ .type = "error", .@"error" = @errorName(err) });
-            try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
-            return err;
-        };
+        for (prompts, 0..) |prompt, i| {
+            if (self.live.agent_cfg.max_turns == 0) {
+                try send(io, .{ .type = "error", .@"error" = "TurnLimit" });
+                return error.TurnLimit;
+            }
+            var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
+            defer scratch.deinit();
+            self.queue.begin(if (i == 0) active.len else (try sess.branchEntries(scratch.allocator())).len);
+            defer self.queue.finish();
+            const used = self.runPrompt(scratch.allocator(), prompt, if (i == 0) self.live.agent_cfg.input_images else &.{}) catch |err| {
+                try send(io, .{ .type = "error", .@"error" = @errorName(err) });
+                try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+                return err;
+            };
+            self.live.agent_cfg.max_turns -|= used;
+        }
     }
 
     pub fn join(self: *Server) !void {
@@ -213,7 +231,7 @@ pub const Server = struct {
     }
     fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
-        self.runPrompt(arena, prompt, images) catch |err| {
+        _ = self.runPrompt(arena, prompt, images) catch |err| {
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
             try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
@@ -613,7 +631,7 @@ pub const Server = struct {
         return error.UnsupportedCommand;
     }
 
-    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
+    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !usize {
         const io = self.live.io;
         var events = Events{
             .stream_enabled = self.live.agent_cfg.stream,
@@ -642,6 +660,7 @@ pub const Server = struct {
         if (result.hit_turn_limit) return error.TurnLimit;
         self.queue.finish();
         try send(io, .{ .type = "agent_end", .messages = events.messages.items });
+        return result.turns;
     }
 };
 

@@ -147,6 +147,10 @@ fn start(init: std.process.Init) !void {
     defer settings.deinit(gpa);
 
     const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse settings.session_dir);
+    // Keep the positional arguments separate from the first prompt's
+    // stdin, attachments and legacy template prefixes in sequence mode.
+    const sequence: []const []const u8 = if (cli.prompt_sequence) cli.messages.items else &.{};
+    if (cli.prompt_sequence) cli.messages = .empty;
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
     const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
@@ -168,7 +172,8 @@ fn start(init: std.process.Init) !void {
         cli.session = try selectSession(gpa, io, prompt_reader, sessions, arena, fullscreen) orelse return;
     } else if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
         cli.print = true;
-        const text = try stdin_reader.interface.allocRemaining(arena, .limited(8 * 1024 * 1024));
+        // Zig 0.16 reports StreamTooLong when the limit is reached.
+        const text = try stdin_reader.interface.allocRemaining(arena, .limited(PromptBudget.max_bytes + 1));
         if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.BinaryInputNotSupported;
         if (text.len > 0) try cli.messages.insert(arena, 0, text);
     }
@@ -309,23 +314,32 @@ fn start(init: std.process.Init) !void {
     // Explicit attachments must not silently disappear.
     const block_images = cli.no_images or settings.block_images;
     const model_blocks_images = coding.models.blocksImages(available, ref.id);
+    var text_budget = PromptBudget{};
+    for (cli.messages.items) |piece| try text_budget.add(piece.len);
+    for (sequence) |piece| try text_budget.add(piece.len);
     var pictures = ai.images.Builder{};
     for (cli.file_args.items) |fp| {
-        const data = try std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024));
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(ai.images.max_file_bytes + 1));
         if (ai.images.identify(data) != null) {
             if (block_images or model_blocks_images) return error.ImagesBlocked;
             try pictures.add(arena, data);
             continue;
         }
         if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.BinaryAttachmentNotSupported;
+        try text_budget.add("File :\n".len + fp.len + data.len);
         const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ fp, data });
         try cli.messages.append(arena, labeled);
     }
 
     // Legacy bare names append a template; paths register commands only.
     for (cli.prompt_templates.items) |arg| {
-        if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| try cli.messages.append(arena, text);
+        if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| {
+            try text_budget.add(text.len);
+            try cli.messages.append(arena, text);
+        }
     }
+    if (cli.prompt_sequence) try cli.messages.append(arena, sequence[0]);
+    try text_budget.add(cli.messages.items.len -| 1); // Join separators.
 
     if (pictures.items.items.len != 0 and cli.messages.items.len == 0) try cli.messages.append(arena, "Describe the attached image(s).");
     var shell_env = if (tool_filter.isEnabled("bash")) try agent.tools.shellEnvironment(gpa, environ) else null;
@@ -354,7 +368,7 @@ fn start(init: std.process.Init) !void {
 
     const client: ai.ModelClient = blk: {
         if (cli.mock_script) |path| {
-            const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024));
+            const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024 + 1));
             defer gpa.free(raw);
             mock_storage = try ai.mock.MockModel.loadFromJson(gpa, raw);
             break :blk mock_storage.?.client();
@@ -478,7 +492,13 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
-    // RPC control mode and Pi-style one-shot JSON share an event codec.
+    // Validate the entire sequence before issuing even one model call.
+    const prompts: []const []const u8 = if (cli.print or cli.mode == .json)
+        try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns)
+    else
+        &.{};
+
+    // RPC control mode and Pi-style print JSON share an event codec.
     if (cli.mode == .rpc or cli.event_format == .pi) {
         var server = coding.rpc.Server{
             .live = &live,
@@ -490,35 +510,28 @@ fn start(init: std.process.Init) !void {
             .allow_shell = cli.rpc_shell,
         };
         defer server.deinit();
-        if (cli.event_format == .pi) {
-            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-            if (std.mem.trim(u8, prompt, " \r\n\t").len == 0) return error.ExpectedPrompt;
-            return server.printEvents(arena, prompt);
-        }
+        if (cli.event_format == .pi) return server.printSequence(arena, prompts);
         try runRpcMode(gpa, io, &server);
         try server.join();
         return;
     }
 
-    // Print / one-shot
-    if (cli.print or cli.mode == .json) {
-        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        if (std.mem.trim(u8, prompt, " \r\n\t").len == 0) return error.ExpectedPrompt;
-        var hit_limit = false;
-        if (cli.mode == .json) {
-            var emitter = coding.modes.JsonEmitter{ .io = io };
-            var result = try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &emitter);
+    if (prompts.len != 0) {
+        for (prompts, 0..) |prompt, i| {
+            if (agent_cfg.max_turns == 0) return error.TurnLimit;
+            if (i != 0) agent_cfg.input_images = &.{};
+            var json = coding.modes.JsonEmitter{ .io = io };
+            var plain = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
+            var result = if (cli.mode == .json)
+                try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &json)
+            else
+                try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &plain);
             defer result.deinit(gpa);
-            hit_limit = result.hit_turn_limit;
-        } else {
-            var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
-            var result = try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &emitter);
-            defer result.deinit(gpa);
-            hit_limit = result.hit_turn_limit;
-            if (!cli.stream and !cli.verbose and !hit_limit) try tui.render.printLine(io, result.final_text);
+            agent_cfg.max_turns -|= result.turns;
+            if (result.hit_turn_limit) return error.TurnLimit;
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose)
+                try tui.render.printLine(io, result.final_text);
         }
-
-        if (hit_limit) return error.TurnLimit;
         return;
     }
 
@@ -853,6 +866,44 @@ fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
         const line = try std.fmt.bufPrint(&buf, "{s}/{s}\t{s}", .{ m.provider, m.id, m.name });
         try tui.render.printLine(io, line);
     }
+}
+
+// Limit raw and expanded text separately. Do not accumulate an unbounded
+// number of individually valid 2 MiB files in the startup arena.
+const PromptBudget = struct {
+    const max_bytes = 8 * 1024 * 1024;
+    remaining: usize = max_bytes,
+
+    fn add(self: *PromptBudget, len: usize) !void {
+        if (len > self.remaining) return error.PromptTooLarge;
+        self.remaining -= len;
+    }
+};
+
+fn preparePrompts(
+    arena: std.mem.Allocator,
+    live: *const coding.live_state.LiveState,
+    vendor: []const u8,
+    initial_parts: []const []const u8,
+    sequence: []const []const u8,
+    max_turns: usize,
+) ![]const []const u8 {
+    const count = @max(1, sequence.len);
+    if (count > max_turns) return error.TurnLimit;
+    const prompts = try arena.alloc([]const u8, count);
+    var budget = PromptBudget{};
+    for (prompts, 0..) |*slot, i| {
+        const raw = if (i != 0)
+            sequence[i]
+        else if (sequence.len != 0)
+            try std.mem.join(arena, "\n", initial_parts)
+        else
+            try joinMessages(arena, initial_parts);
+        slot.* = try coding.live_state.expand(live, arena, raw, vendor);
+        if (std.mem.trim(u8, slot.*, " \r\n\t").len == 0) return error.ExpectedPrompt;
+        try budget.add(slot.len);
+    }
+    return prompts;
 }
 
 fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 {

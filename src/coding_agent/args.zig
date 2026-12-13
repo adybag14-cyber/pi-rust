@@ -9,6 +9,7 @@ pub const Args = struct {
     help: bool = false,
     version: bool = false,
     print: bool = false,
+    prompt_sequence: bool = false,
     interactive: bool = false,
     max_turns: ?usize = null,
     max_output_tokens: ?usize = null,
@@ -309,6 +310,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.thinking = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--prompt-sequence")) {
+            result.prompt_sequence = true;
+            result.no_tools = true;
+            result.offline = true;
+            result.print = true;
         } else if (std.mem.eql(u8, arg, "--print") or std.mem.eql(u8, arg, "-p")) {
             result.print = true;
             // optional next message if not a flag
@@ -395,6 +401,19 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             return error.UnknownOption;
         } else {
             try result.messages.append(arena, arg);
+        }
+    }
+    // Deliberately opt-in and script-only. A misplaced space in a normal
+    // prompt must not authorize multiple requests or tool invocations.
+    if (result.prompt_sequence) {
+        if (result.command != null or result.mode == .rpc or result.interactive or result.list_models or
+            result.export_path != null or result.archive_path != null) return error.ConflictingModes;
+        if (result.mock_script == null or result.mock_script.?.len == 0) return error.ExpectedMockScript;
+        if (result.tools != null) return error.SequenceDisallowsTools;
+        if (result.messages.items.len == 0) return error.ExpectedPrompt;
+        if (result.messages.items.len > 64) return error.TooManyPrompts;
+        for (result.messages.items) |piece| {
+            if (std.mem.trim(u8, piece, " \n\r\t").len == 0) return error.ExpectedPrompt;
         }
     }
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
@@ -512,6 +531,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -a, --approve              Trust project-local .pi resources
         \\  -na, --no-approve          Ignore project-local resources (default)
         \\  --mock-script <file>       Scripted mock model JSON
+        \\  --prompt-sequence          One turn per argument (1..64); requires explicit
+        \\                             --mock-script, implies --print --no-tools --offline
         \\  --no-images                Reject image attachments
         \\  @file                      Attach UTF-8 text or PNG/JPEG/GIF/WebP
         \\

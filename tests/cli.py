@@ -2020,6 +2020,92 @@ class Cli(unittest.TestCase):
             self.assertNotIn("usage", row)
             self.assertNotIn("durationMs", row)
 
+    def test_prompt_sequence_combines_first_input_and_keeps_one_history(self):
+        (self.root / "a.txt").write_bytes(b"context")
+        (self.root / "a.png").write_bytes(base64.b64decode(PIXEL))
+        self.answers({"content": "earlier", "expect": {
+            "last_contains": "pipe\nFile a.txt:\ncontext\nfirst", "tools": [], "last_images": 1,
+        }}, {"content": "later", "expect": {
+            "last_contains": "follow up", "tools": [], "last_images": 0,
+            "roles": ["system", "user", "assistant", "user"],
+        }})
+        p = self.pi("--prompt-sequence", "@a.txt", "@a.png", "first", "follow up", stdin="pipe")
+        self.assertEqual(p.stdout.strip(), "later")
+        path, = self.store.glob("*.jsonl")
+        self.assertNotIn(PIXEL, path.read_text(encoding="utf-8"))
+        self.answers({"content": "done", "expect": {"message_count": 6}})
+        self.assertEqual(self.pi("--session", path, "--no-tools", "-p", "check").stdout.strip(), "done")
+
+        # The default is still one prompt, not one charge per word.
+        self.answers({"content": "joined", "expect": {"last_contains": "first follow up"}})
+        self.assertEqual(self.pi("--no-session", "-p", "first", "follow up").stdout.strip(), "joined")
+
+    def test_bundled_prompt_sequence_fixture_is_self_contained(self):
+        p = self.pi("--mock-script", ROOT / "examples" / "offline-sequence.json",
+                    "--no-session", "--prompt-sequence", "Remember cobalt", "Which colour?",
+                    mock=False)
+        self.assertEqual(p.stdout.strip(), "Cobalt.")
+
+    def test_prompt_sequence_streams_both_event_formats(self):
+        self.answers({"chunks": ["a", "b"]}, {"chunks": ["c", "d"]})
+        args = ("--no-session", "--prompt-sequence", "--mode", "json", "--stream", "one", "two")
+        def rows(*extra):
+            return [json.loads(line) for line in self.pi(*args, *extra).stdout.splitlines()]
+        compact = rows()
+        self.assertEqual(len(compact), 10)
+        self.assertEqual(compact[5]["parentId"], compact[3]["entryId"])
+        self.assertEqual([compact[i]["text"] for i in (0, 3, 5, 8)], ["one", "ab", "two", "cd"])
+        events = rows("--event-format", "pi")
+        kinds = [r["type"] for r in events]
+        self.assertEqual(kinds[0], "session")
+        self.assertEqual(kinds.count("session"), 1)
+        self.assertEqual([k for k in kinds if k.startswith("agent_")], ["agent_start", "agent_end"] * 2)
+        self.assertEqual([r["messages"][-1]["content"][0]["text"] for r in events
+                          if r["type"] == "agent_end"], ["ab", "cd"])
+
+    def test_prompt_sequence_preflights_all_inputs_offline_without_tool_grants(self):
+        for args, err in [(("one", "/login test"), "LoginCommandInPrompt"),
+                          (("one", "  "), "ExpectedPrompt"),
+                          (("--tools", "write", "one"), "SequenceDisallowsTools"),
+                          (("--mode", "rpc", "one"), "ConflictingModes"),
+                          (("--max-turns", "1", "one", "two"), "TurnLimit"),
+                          (("one",) * 65, "TooManyPrompts")]:
+            with self.subTest(error=err):
+                p = self.pi("--prompt-sequence", *args, ok=False)
+                self.assertIn(err, p.stderr)
+                self.assertFalse(p.stdout)
+        self.env["PI_MOCK_SCRIPT"] = str(self.script)
+        self.assertIn("ExpectedMockScript", self.pi("--prompt-sequence", "one", mock=False, ok=False).stderr)
+        self.assertFalse(list(self.store.glob("*.jsonl")))
+
+    def test_prompt_sequence_aborts_after_failure_and_retains_completed_turns(self):
+        self.answers("kept", {"failure": "interrupted"}, "must not run")
+        p = self.pi("--prompt-sequence", "--mode", "json", "--event-format", "pi",
+                    "first", "second", "third", ok=False)
+        self.assertNotIn("must not run", p.stdout)
+        self.assertEqual(sum(json.loads(line)["type"] == "agent_start" for line in p.stdout.splitlines()), 2)
+        path, = self.store.glob("*.jsonl")
+        self.answers({"content": "ok", "expect": {"message_count": 4}})
+        self.pi("--session", path, "--no-tools", "-p", "fourth")
+
+    def test_prompt_sequence_retries_share_a_single_turn_budget(self):
+        self.answers({"failure": "rate_limit"}, "success on retry", "must not run")
+        for mode in ((), ("--mode", "json"), ("--mode", "json", "--event-format", "pi")):
+            with self.subTest(mode=mode):
+                p = self.pi("--prompt-sequence", "--no-session", "--max-turns", "2", "--retries", "1",
+                            "--retry-delay-ms", "10", *mode, "first", "second", ok=False)
+                self.assertIn("TurnLimit", p.stderr)
+                self.assertNotIn("must not run", p.stdout)
+                if mode:
+                    self.assertIn("success on retry", p.stdout)
+
+    def test_repeated_text_attachments_have_a_combined_limit(self):
+        (self.root / "big.txt").write_bytes(b"x" * (2 * 1024 * 1024))
+        p = self.pi("-p", "check", *(["@big.txt"] * 4), ok=False)
+        self.assertIn("PromptTooLarge", p.stderr)
+        self.assertFalse(p.stdout)
+        self.assertFalse(list(self.store.glob("*.jsonl")))
+
     def test_exhausted_mock_provider_is_not_a_successful_completion(self):
         self.answers()
         self.pi("--no-session", "-p", "hello", ok=False)
