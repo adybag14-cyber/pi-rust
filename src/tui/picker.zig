@@ -8,11 +8,19 @@ const render = @import("render.zig");
 const editor = @import("editor.zig");
 const Key = @import("keys.zig").Key;
 
-const page = 3;
+/// Preorder row numbers, with an exclusive end. Folding affects only this
+/// menu instance, not the saved conversation or current session.
+pub const Node = struct {
+    parent: ?usize,
+    end: usize,
+    folded: bool = false,
+};
 
 const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
+    tree: ?[]Node = null,
+    page: usize = 3,
     count: usize = 0,
     pos: usize = 0,
     query: [128]u8 = undefined,
@@ -21,31 +29,73 @@ const Menu = struct {
     fn filter(self: *Menu) void {
         self.pos = 0;
         self.count = 0;
+        var hidden_until: usize = 0;
         for (self.labels, 0..) |label, i| {
+            if (i < hidden_until) continue;
+            // Search the entire transcript, including collapsed branches.
+            if (self.len == 0) if (self.tree) |nodes| {
+                if (nodes[i].folded) hidden_until = nodes[i].end;
+            };
             if (self.len > 0 and std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) == null) continue;
             self.matches[self.count] = i;
             self.count += 1;
         }
     }
 
+    fn branch(self: *Menu, right: bool) void {
+        const tree = self.tree orelse return;
+        if (self.count == 0) return;
+        const row = self.matches[self.pos];
+        const node = &tree[row];
+        if (self.len == 0 and row + 1 < node.end and right == node.folded) {
+            const anchor = self.pos;
+            node.folded = !node.folded;
+            self.filter();
+            self.pos = anchor;
+            return;
+        }
+        if (right) {
+            if (self.pos + 1 < self.count and self.matches[self.pos + 1] < node.end) self.pos += 1;
+        } else {
+            var prev = self.pos;
+            const parent = node.parent orelse return;
+            while (prev > 0) {
+                prev -= 1;
+                const i = self.matches[prev];
+                if (i <= parent and tree[i].end > row) {
+                    self.pos = prev;
+                    break;
+                }
+            }
+        }
+    }
+
     fn draw(self: Menu, writer: *Io.Writer, width: usize) !void {
         var head: [200]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, self.query[0..self.len] });
-        try line(writer, prefix, width, false);
-        const first = @min(self.pos -| 1, self.count -| page);
-        for (first..first + page) |i| {
+        try line(writer, prefix, width, false, "");
+        const first = @min(self.pos -| (self.page / 2), self.count -| self.page);
+        for (first..first + self.page) |i| {
             try writer.writeByte('\n');
-            try line(writer, if (i < self.count) self.labels[self.matches[i]] else "", width, i == self.pos and self.count > 0);
+            const index = if (i < self.count) self.matches[i] else null;
+            var gutter: []const u8 = "";
+            if (index) |row| if (self.tree) |nodes| {
+                const node = nodes[row];
+                gutter = if (node.end <= row + 1) "  " else if (node.folded and self.len == 0) "+ " else "- ";
+            };
+            try line(writer, if (index) |row| self.labels[row] else "", width, i == self.pos and self.count > 0, gutter);
         }
     }
 
     // Labels may come from untrusted imported sessions. Strip controls even
     // on narrow terminals; never split a UTF-8 scalar across frames.
-    fn line(w: *Io.Writer, label: []const u8, width: usize, active: bool) !void {
+    fn line(w: *Io.Writer, label: []const u8, width: usize, active: bool, gutter: []const u8) !void {
         try w.writeAll("\r\x1b[2K");
         if (width <= 4) return;
         try w.writeAll(if (active) "> " else "  ");
-        var cells: usize = @min(width - 3, 240);
+        if (width <= 3 + gutter.len) return;
+        try w.writeAll(gutter);
+        var cells: usize = @min(width - 3 - gutter.len, 240);
         var i: usize = 0;
         while (i < label.len and cells > 0) {
             const b = label[i];
@@ -60,14 +110,15 @@ const Menu = struct {
     }
 
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
+        self.len = 0;
         self.filter();
         self.pos = @min(initial, self.count -| 1);
         var first = true;
         while (true) {
             if (io) |channel| {
-                var buf: [4096]u8 = undefined;
+                var buf: [8192]u8 = undefined;
                 var writer = Io.Writer.fixed(&buf);
-                if (!first) try writer.print("\x1b[{d}A", .{page});
+                if (!first) try writer.print("\x1b[{d}A", .{self.page});
                 try self.draw(&writer, width);
                 try render.writeAll(channel, writer.buffered());
                 first = false;
@@ -95,8 +146,11 @@ const Menu = struct {
                     switch (action) {
                         .older => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
                         .newer => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
-                        .home => self.pos = 0,
-                        .end => self.pos = self.count -| 1,
+                        .home, .buffer_home => self.pos = 0,
+                        .end, .buffer_end => self.pos = self.count -| 1,
+                        .page_up => self.pos -|= self.page,
+                        .page_down => self.pos = @min(self.pos + self.page, self.count -| 1),
+                        .left, .right => self.branch(action == .right),
                         .paste => {
                             // Consume the entire block. A pasted Enter must
                             // neither confirm a choice nor start a new task.
@@ -124,17 +178,31 @@ const Menu = struct {
 };
 
 pub fn select(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize) !?usize {
+    return selectMenu(a, io, reader, title, labels, initial, null);
+}
+
+pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, tree: ?[]Node) !?usize {
+    if (tree) |nodes| {
+        if (nodes.len != labels.len) return error.InvalidPickerTree;
+        for (nodes, 0..) |*node, i| {
+            if (node.end <= i or node.end > nodes.len) return error.InvalidPickerTree;
+            if (node.parent) |p| if (p >= i or nodes[p].end < node.end) return error.InvalidPickerTree;
+            node.folded = false;
+        }
+    }
     if (labels.len == 0) {
         try render.printLine(io, "No matching entries.");
         return null;
     }
     const matches = try a.alloc(usize, labels.len);
     defer a.free(matches);
-    var menu = Menu{ .labels = labels, .matches = matches };
+    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree };
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
+    menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
     try render.printLine(io, title);
+    if (tree != null) try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
     try render.printLine(io, "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
     const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
     keyboard.restore() catch return error.TerminalRestoreFailed;
@@ -168,4 +236,27 @@ test "picker renders only owned frame controls, clips labels and contains line b
     try std.testing.expect(std.mem.indexOf(u8, text, "\x1b[2J") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\u{202e}") == null);
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+}
+
+test "folded tree selection maps to saved rows and search ignores folds" {
+    var indices: [6]usize = undefined;
+    var tree = [_]Node{
+        .{ .parent = null, .end = 5 },
+        .{ .parent = 0, .end = 3 },
+        .{ .parent = 1, .end = 3 },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = 3, .end = 5 },
+        .{ .parent = null, .end = 6 },
+    };
+    var menu = Menu{ .labels = &.{ "first", "left", "hidden", "right", "visible", "second" }, .matches = &indices, .tree = &tree };
+    var nav = Io.Reader.fixed("\x1b[D\x1b[D\x1b[B\x1b[C\r");
+    try std.testing.expectEqual(@as(?usize, 4), try menu.choose(std.testing.allocator, &nav, null, 80, 2));
+    try std.testing.expect(tree[1].folded);
+    var search = Io.Reader.fixed("hidden\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &search, null, 80, 0));
+    var unfold = Io.Reader.fixed("\x1b[C\x1b[C\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &unfold, null, 80, 1));
+    try std.testing.expect(!tree[1].folded);
+    var paged = Io.Reader.fixed("\x1b[6~\x1b[6~\x1b[5~\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &paged, null, 80, 0));
 }

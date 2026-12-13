@@ -636,6 +636,18 @@ class Cli(unittest.TestCase):
                     os.close(master)
         return bytes(output)
 
+    def test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling(self):
+        self.answers("ack", "old", "new", "post-selection")
+        keys = (b"root\rleft\r/tree m2\rright\r/tree\r"
+                b"\x1b[D\x1b[D"             # m6 -> m5, fold m5
+                b"\x1b[B\x1b[C\r"           # next visible m3 -> child m4
+                b"after\r/quit\r")
+        out = self.run_fullscreen_keys(keys)
+        messages = {r["content"]: r for r in self.rows(self.root / "windows.jsonl") if r.get("role")}
+        self.assertEqual(messages["after"]["parentId"], messages["old"]["id"], out[-1024:])
+        self.assertEqual(messages["right"]["parentId"], messages["left"]["parentId"])
+        self.assertIn(b"Branch selected.", out)
+
     def test_fullscreen_multiline_navigation_sends_one_literal_turn(self):
         self.answers("first", "second")
         keys = (b"prior\r"                     # remains out of the literal editor

@@ -319,7 +319,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
@@ -349,6 +349,8 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (eq(key, "F") or eq(key, "4~") or eq(key, "8~")) return .end;
         if (eq(key, "1;5H") or eq(key, "1;5~")) return .buffer_home;
         if (eq(key, "1;5F") or eq(key, "4;5~")) return .buffer_end;
+        if (eq(key, "5~")) return .page_up;
+        if (eq(key, "6~")) return .page_down;
         if (eq(key, "3~")) return .delete;
         if (eq(key, "1;5D") or eq(key, "1;3D")) return .previous_word;
         if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
@@ -463,7 +465,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         }
         if (action != .older and action != .newer) buf.preferred_column = null;
         switch (action) {
-            .ignore => {},
+            .ignore, .page_up, .page_down => {},
             .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
             .right => buf.cursor = next(buf.bytes.items, buf.cursor),
             .home => buf.cursor = lineStart(buf.bytes.items, buf.cursor),

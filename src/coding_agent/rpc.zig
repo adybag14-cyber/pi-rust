@@ -91,12 +91,7 @@ const Tree = struct {
 
     fn build(arena: Allocator, sess: *const session.Session) !Tree {
         const n = sess.entries.items.len;
-        const lists = try arena.alloc(std.ArrayList(usize), n + 1);
-        @memset(lists, .empty);
-        for (sess.entries.items, 0..) |e, i| {
-            const parent = if (e.parent_id) |id| sess.index.get(id) orelse return error.InvalidSession else n;
-            try lists[parent].append(arena, i);
-        }
+        const lists = try @import("tree.zig").children(arena, sess);
         const Frame = struct { node: usize, next: usize = 0 };
         var stack: std.ArrayList(Frame) = .empty;
         try stack.append(arena, .{ .node = n });
@@ -104,7 +99,7 @@ const Tree = struct {
         try out.writer.writeByte('[');
         while (stack.items.len > 0) {
             const top = &stack.items[stack.items.len - 1];
-            const children = lists[top.node].items;
+            const children = lists[top.node];
             if (top.next == children.len) {
                 try out.writer.writeAll(if (top.node == n) "]" else "]}");
                 _ = stack.pop();

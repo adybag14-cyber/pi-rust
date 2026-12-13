@@ -81,31 +81,48 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
 
     const entries = ctx.sess.entries.items;
     if (entries.len > 20000) return error.TooManyEntriesForPicker;
+    if (tree) {
+        const view = try @import("tree.zig").outline(a, ctx.sess);
+        const nodes = try a.alloc(picker.Node, entries.len);
+        const labels = try a.alloc([]const u8, entries.len);
+        for (view.rows, nodes, labels, 0..) |row, *node, *label, i| {
+            const e = entries[row.index];
+            node.* = .{ .parent = row.parent, .end = row.end };
+            const gutter = "| " ** 6;
+            const indent = gutter[0 .. @min(row.indent, 6) * 2];
+            const text = if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
+            label.* = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}  {s}", .{
+                if (i == view.selected) "* " else if (row.on_path) ". " else "  ",
+                indent,
+                if (row.indent > 6) "+ " else "",
+                preview(e.id),
+                preview(e.role),
+                preview(e.label orelse ""),
+                text,
+            });
+        }
+        const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, nodes) orelse return .handled;
+        try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
+        try render.printLine(ctx.io, "Branch selected.");
+        return .{ .switched = null };
+    }
+
     var labels: std.ArrayList([]const u8) = .empty;
     var indices: std.ArrayList(usize) = .empty;
-    var initial: usize = 0;
     const active = ctx.sess.lastEntryId() orelse "";
     var remaining = entries.len;
     while (remaining > 0) {
         remaining -= 1;
         const e = entries[remaining];
-        if (fork and (e.kind == .summary or !eq(e.role, "user"))) continue;
-        const current = eq(e.id, active);
-        if (tree and current) initial = indices.items.len;
+        if (e.kind == .summary or !eq(e.role, "user")) continue;
         const text = if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
         try labels.append(a, try std.fmt.allocPrint(a, "{s}{s} {s} {s}  {s}", .{
-            if (current) "* " else "  ", preview(e.id), preview(e.role), preview(e.label orelse ""), text,
+            if (eq(e.id, active)) "* " else "  ", preview(e.id), preview(e.role), preview(e.label orelse ""), text,
         }));
         try indices.append(a, remaining);
     }
-    const title = if (fork) "Fork before a user turn and edit its text" else "Select branch tip (newest first)";
-    const chosen = try picker.select(ctx.gpa, ctx.io, reader, title, labels.items, initial) orelse return .handled;
+    const chosen = try picker.select(ctx.gpa, ctx.io, reader, "Fork before a user turn and edit its text", labels.items, 0) orelse return .handled;
     const entry = entries[indices.items[chosen]];
-    if (tree) {
-        try store.selectLeaf(ctx.io, entry.id);
-        try render.printLine(ctx.io, "Branch selected.");
-        return .{ .switched = null };
-    }
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
     const text = try ctx.gpa.dupe(u8, entry.content);
     errdefer ctx.gpa.free(text);
