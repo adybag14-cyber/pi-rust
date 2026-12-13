@@ -1223,6 +1223,57 @@ class Cli(unittest.TestCase):
                 self.assertEqual(data["after"]["contextUsage"],{"tokens":115,"percent":5.75,"contextWindow":2000})
                 self.assertEqual(data["after"]["tokens"]["total"], 1026)
 
+    def test_whole_file_stats_count_all_pi_usage_sources_without_reading_payloads_as_instructions(self):
+        price = dict(input=0.1,output=0.1,cacheRead=0,cacheWrite=0,total=0.2)
+        usage = dict(input=5,output=3,cacheRead=2,cacheWrite=1,reasoning=2,cacheWrite1h=1,cost=price)
+        rows = [dict(type="session",version=3,id="private_id",cwd="sensitive"),
+                dict(type="message",id="a",parentId=None,message=dict(role="assistant",content="private_text",usage=usage)),
+                dict(type="message",id="b",parentId="a",message=dict(role="toolResult",content="private_tool",usage=usage)),
+                dict(type="usage",id="c",parentId="a",note="private_note",usage={**usage,"cost":{**price,"totalFromProvider":True}}),
+                dict(type="compaction",id="d",parentId="c",firstKeptEntryId="c",summary="private_summary",usage=usage),
+                dict(type="branch_summary",id="e",parentId="d",summary="private_branch",usage=usage),
+                dict(type="custom",id="f",parentId="e",usage=usage,data="private_extension")]
+        path = self.root/"counts.jsonl"
+        def save():
+            path.write_text("".join(json.dumps(row)+"\n" for row in rows),encoding="utf-8")
+        save()
+        before = path.read_bytes()
+        text = self.pi("--offline","--session-stats",path,mock=False)
+        self.assertIn("Known tokens=55",text.stdout)
+        self.assertNotIn("private",text.stdout+text.stderr)
+        result = self.pi("--session-stats",path,"--mode","json",mock=False)
+        self.assertNotIn("private",result.stdout+result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["byKind"],dict(assistant=1,toolResult=1,usage=1,compaction=1,branch_summary=1))
+        self.assertEqual(report["scope"],"whole_file")
+        self.assertEqual(report["totals"]["tokens"]["total"],55)
+        self.assertEqual(report["totals"]["costBasis"],"mixed")
+        self.assertAlmostEqual(report["totals"]["cost"],1)
+        self.assertEqual(path.read_bytes(),before)
+        rows[1]["message"]["piZigCostKnown"] = False
+        save()
+        self.assertIsNone(json.loads(self.pi("--mode","json","--session-stats",path,mock=False).stdout)["totals"]["cost"])
+        rows[1]["message"]["piZigUsageKnown"] = False
+        save()
+        totals = json.loads(self.pi("--mode","json","--session-stats",path,mock=False).stdout)["totals"]
+        self.assertFalse(totals["usageComplete"])
+        self.assertEqual(totals["tokens"]["total"],44)
+        self.assertFalse(self.store.exists())
+        rows[-1]["parentId"]="unknown"
+        save()
+        self.pi("--session-stats",path,mock=False,ok=False)
+        for extra in (("--list-branches",path),("--session-stats",path),("--session",path),("-p","oops"),("--mode","rpc")):
+            self.pi("--session-stats",path,*extra,mock=False,ok=False)
+
+    def test_whole_file_stats_exclude_native_compaction_replays(self):
+        self.answers(*[{"content":"answer","usage":{"input":7,"output":3}}]*5)
+        self.pi("--session","test.jsonl","-i",stdin="hi\n"*5 + "/compact\n/quit\n")
+        report = json.loads(self.pi("--session-stats","test.jsonl","--mode","json",mock=False).stdout)
+        self.assertEqual(report["format"],"native")
+        self.assertEqual(report["projectionEntries"],7)
+        self.assertEqual(report["totals"]["tokens"]["total"],50)
+        self.assertEqual(report["byKind"]["assistant"],5)
+
     def test_account_for_tool_result_usage_once_without_pricing_unknown_charges(self):
         self.answers({"content": "", "tool_calls": [
             {"name":"read","id":"r","arguments":{"path":"absent.txt"}}

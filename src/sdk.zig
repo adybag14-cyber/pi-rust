@@ -6,6 +6,10 @@ const ai = @import("ai/root.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+/// Read-only accounting of an explicit native or Pi JSONL file. No client,
+/// prompt, tool, file mutation or persistent session required.
+pub const fileUsage = agent.session.fileUsage;
+
 pub const ReadTool = enum { read, grep, find, ls };
 
 pub const QueueKind = agent.inbox.Kind;

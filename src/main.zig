@@ -65,6 +65,23 @@ fn start(init: std.process.Init) !void {
 
     const cwd = try std.process.currentPathAlloc(io, arena);
 
+    if (cli.session_stats) |path| {
+        const file = try agent.session.fileUsage(gpa, io, path);
+        if (cli.mode == .json) {
+            try tui.render.printLine(io, try std.json.Stringify.valueAlloc(arena, file, .{}));
+        } else {
+            const t = file.totals;
+            const kinds = file.byKind;
+            var cost_buf: [80]u8 = undefined;
+            const cost = if (t.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{t.cost.float}) catch "out of range" else "unknown";
+            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Whole file ({s}): {d} entries; {d} native projections excluded\n" ++
+                "Usage sources: assistant={d} tool={d} usage={d} compaction={d} branch_summary={d}\n" ++
+                "Known tokens={d} (input={d} output={d} cache read={d} write={d}; complete={})\n" ++
+                "Cost={s} ({s})", .{ @tagName(file.format), file.entries, file.projectionEntries, kinds.assistant, kinds.toolResult, kinds.usage, kinds.compaction, kinds.branch_summary, t.tokens.total, t.tokens.input, t.tokens.output, t.tokens.cacheRead, t.tokens.cacheWrite, t.usageComplete, cost, @tagName(t.costBasis) }));
+        }
+        return;
+    }
+
     if (cli.list_branches) |path| {
         const leaves = try agent.session.listBranches(arena, io, path);
         for (leaves) |leaf| {

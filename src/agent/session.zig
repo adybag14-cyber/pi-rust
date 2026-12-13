@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Usage = @import("../ai/usage.zig").Usage;
+const accounting = @import("accounting.zig");
 
 /// Compaction keeps the source branch for navigation. Its synthetic summary
 /// and retained copies are context, not new messages or provider requests.
@@ -701,13 +702,7 @@ pub const Session = struct {
         totalMessages: usize = 0,
         activeContextEntries: usize = 0,
         projectionEntries: usize = 0,
-        tokens: struct {
-            input: u64 = 0,
-            output: u64 = 0,
-            cacheRead: u64 = 0,
-            cacheWrite: u64 = 0,
-            total: u64 = 0,
-        } = .{},
+        tokens: accounting.Tokens = .{},
         contextUsage: ?@import("budget.zig").ContextUsage = null,
         usageRecords: usize = 0,
         toolUsageRecords: usize = 0,
@@ -715,7 +710,7 @@ pub const Session = struct {
         cost: std.json.Value = .null,
         costRecords: usize = 0,
         providerBilledRecords: usize = 0,
-        costBasis: enum { unknown, estimated, reported, mixed } = .unknown,
+        costBasis: accounting.Basis = .unknown,
     };
 
     /// Counts the whole original session tree, not just the current branch.
@@ -728,8 +723,7 @@ pub const Session = struct {
             result.activeContextEntries += 1;
             tip = (self.entry(id) orelse return error.InvalidSession).parent_id;
         }
-        var usage = Usage{};
-        var cost: f64 = 0;
+        var totals: accounting.Totals = .{};
         for (self.entries.items) |e| {
             if (e.kind != .message) {
                 result.projectionEntries += 1;
@@ -746,24 +740,21 @@ pub const Session = struct {
                 if (list.value != .array) return error.InvalidToolCalls;
                 result.toolCalls += list.value.array.items.len;
             }
-            if (!assistant and !std.mem.eql(u8, e.role, "tool")) continue;
-            if (e.usage) |u| {
-                if (assistant) result.usageRecords += 1 else result.toolUsageRecords += 1;
-                usage.add(u);
-                if (u.cost) |c| {
-                    result.costRecords += 1;
-                    cost += c.total;
-                    if (c.totalFromProvider) result.providerBilledRecords += 1;
-                }
+            if (assistant) {
+                if (e.usage != null) result.usageRecords += 1;
+                totals.add(e.usage);
+            } else if (std.mem.eql(u8, e.role, "tool") and e.usage != null) {
+                result.toolUsageRecords += 1;
+                totals.add(e.usage);
             }
         }
-        result.usageComplete = result.usageRecords == result.assistantMessages;
-        const chargeable = result.assistantMessages + result.toolUsageRecords;
-        if (result.costRecords == chargeable and chargeable != 0 and std.math.isFinite(cost)) {
-            result.cost = .{ .float = cost };
-            result.costBasis = if (result.providerBilledRecords == 0) .estimated else if (result.providerBilledRecords == result.costRecords) .reported else .mixed;
-        }
-        result.tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.input +| usage.output +| usage.cacheRead +| usage.cacheWrite };
+        totals.finish();
+        result.usageComplete = totals.usageComplete;
+        result.tokens = totals.tokens;
+        result.cost = totals.cost;
+        result.costRecords = totals.costRecords;
+        result.providerBilledRecords = totals.providerBilledRecords;
+        result.costBasis = totals.costBasis;
         return result;
     }
 
@@ -831,6 +822,21 @@ pub const Branch = struct { entryId: []const u8, active: bool, leaf: bool };
 /// neither message bodies nor prior prompts, commands or tool data are printed.
 /// The caller supplies a temporary arena to hold the index and its result.
 pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const Branch {
+    return inspect(arena, io, path, null);
+}
+
+/// Inspect the source in place, including every sibling, before any
+/// compaction or edit projection strips historical billing information.
+pub fn fileUsage(gpa: std.mem.Allocator, io: Io, path: []const u8) !accounting.File {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var file: accounting.File = .{};
+    _ = try inspect(arena.allocator(), io, path, &file);
+    file.totals.finish();
+    return file;
+}
+
+fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounting.File) ![]const Branch {
     const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(Session.max_session_bytes));
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
@@ -856,6 +862,7 @@ pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const
             if (!is_pi and !native) return error.InvalidSession;
             if ((try string(row.object, "id")).len == 0) return error.InvalidSession;
             header = true;
+            if (usage) |report| report.format = if (is_pi) .pi else .native;
             if (is_pi) {
                 const v = row.object.get("version") orelse std.json.Value{ .integer = 1 };
                 if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
@@ -873,6 +880,7 @@ pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const
             const idx = ids.get(parent) orelse return error.InvalidSession;
             nodes.items[idx].leaf = false;
         }
+        if (usage) |report| try report.record(row, kind);
         try ids.put(arena, id, nodes.items.len);
         try nodes.append(arena, .{ .entryId = id, .active = false, .leaf = true });
     }
