@@ -70,6 +70,20 @@ pub fn durationMs(value: ?std.json.Value) !?f64 {
     return ms;
 }
 
+/// Native requests reject truncation before executing any calls. An
+/// existing archive can still contain a partial text answer. Keep that
+/// distinction when it is exported rather than inventing a normal stop.
+pub const StopReason = enum {
+    stop,
+    length,
+    toolUse,
+
+    pub fn parse(raw: []const u8) !StopReason {
+        if (std.mem.eql(u8, raw, "pending") or std.mem.eql(u8, raw, "deferred")) return error.IncompleteProviderSession;
+        return std.meta.stringToEnum(StopReason, raw) orelse error.UnsupportedStopReason;
+    }
+};
+
 pub const SessionEntry = struct {
     kind: EntryKind = .message,
     id: []const u8,
@@ -80,6 +94,7 @@ pub const SessionEntry = struct {
     tool_calls_json: ?[]const u8 = null,
     tool_name: ?[]const u8 = null,
     is_error: bool = false,
+    stop_reason: ?StopReason = null,
     usage: ?Usage = null,
     /// Historical counts survive projection but no longer measure the active
     /// prompt. A later completion can establish a fresh context anchor.
@@ -104,6 +119,11 @@ pub const SessionEntry = struct {
             error.InvalidTimestamp => null,
             else => return err,
         };
+    }
+
+    pub fn stopReason(self: *const SessionEntry) ?StopReason {
+        if (!std.mem.eql(u8, self.role, "assistant")) return null;
+        return self.stop_reason orelse if (self.tool_calls_json != null) StopReason.toolUse else StopReason.stop;
     }
 
     fn clone(self: SessionEntry, gpa: std.mem.Allocator) !SessionEntry {
@@ -137,6 +157,7 @@ pub const SessionEntry = struct {
             .continuation = continuation,
             .tool_name = tool_name,
             .is_error = self.is_error,
+            .stop_reason = self.stop_reason,
             .usage = self.usage,
             .context_reset = self.context_reset,
             .timestamp_ms = self.timestamp_ms,
@@ -299,6 +320,9 @@ pub const Session = struct {
     fn addEntry(self: *Session, source: SessionEntry) !void {
         if (source.id.len == 0 or self.index.contains(source.id)) return error.InvalidSession;
         if (source.label) |v| if (!validLabel(v)) return error.InvalidLabel;
+        if (source.stop_reason) |reason| {
+            if (!std.mem.eql(u8, source.role, "assistant") or ((reason == .toolUse) != (source.tool_calls_json != null))) return error.InvalidStopReason;
+        }
         if (source.duration_ms) |ms| if (!std.math.isFinite(ms) or ms < 0 or !std.mem.eql(u8, source.role, "assistant")) return error.InvalidDuration;
         if (source.source_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;
         if (source.label_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;
@@ -465,6 +489,7 @@ pub const Session = struct {
             try std.json.Stringify.value(e.content, .{}, &line.writer);
             if (e.kind != .message) try line.writer.print(",\"piZigEntryKind\":\"{s}\"", .{@tagName(e.kind)});
             if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
+            if (e.stop_reason) |reason| try line.writer.print(",\"stopReason\":\"{s}\"", .{@tagName(reason)});
             if (e.duration_ms) |ms| {
                 try line.writer.writeAll(",\"durationMs\":");
                 try std.json.Stringify.value(ms, .{}, &line.writer);
@@ -653,6 +678,7 @@ pub const Session = struct {
                     .api = try optionalString(obj, "api"),
                     .provider = try optionalString(obj, "provider"),
                     .model = try optionalString(obj, "model"),
+                    .stop_reason = if (try optionalString(obj, "stopReason")) |r| try StopReason.parse(r) else null,
                     .duration_ms = try durationMs(obj.get("durationMs")),
                     .timestamp_ms = if (obj.get("timestamp")) |v| if (v == .integer) v.integer else return error.InvalidSession else null,
                     .tool_calls_json = calls_json,
@@ -801,7 +827,13 @@ pub const Session = struct {
         var current = self.lastEntryId();
         while (current) |id| {
             const e = self.entry(id) orelse return null;
-            if (std.mem.eql(u8, e.role, "assistant") and e.content.len > 0) return e.content;
+            if (e.stopReason()) |reason| {
+                const text = std.mem.trim(u8, e.content, " \t\r\n");
+                if (text.len > 0) return text;
+                // Do not present an older answer as the answer to a newer
+                // successful turn that contained no visible text.
+                if (reason == .stop and !e.is_error) return null;
+            }
             current = e.parent_id;
         }
         return null;
@@ -1670,4 +1702,16 @@ test "failed fork destination and stale compaction leave active state intact" {
 test "canonical ISO entry metadata rejects impossible dates and control bytes" {
     for ([_][]const u8{ "2023-02-29T00:00:00.000Z", "2024-01-01T24:00:00.000Z", "2024-11-31T11:00:00.000Z", "2024-01-01T00:00:00.00\"Z" }) |text| try std.testing.expect(isoTimestamp(text) == null);
     try std.testing.expect(isoTimestamp("2024-02-29T23:59:59.999Z") != null);
+}
+
+test "last assistant reply follows the active branch and respects empty normal stops" {
+    var s = try Session.init(std.testing.allocator, "test", ".");
+    defer s.deinit();
+    const old = try s.appendMessage(null, "assistant", "  previous \n", null, null);
+    const truncated = try s.append(.{ .id = "", .parent_id = old, .role = "assistant", .content = "  ", .stop_reason = .length });
+    try std.testing.expectEqualStrings("previous", s.lastAssistantText().?);
+    _ = try s.appendMessage(truncated, "assistant", "\t", null, null);
+    try std.testing.expect(s.lastAssistantText() == null);
+    try s.setTip(old);
+    try std.testing.expectEqualStrings("previous", s.lastAssistantText().?);
 }

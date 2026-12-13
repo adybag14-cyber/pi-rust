@@ -157,6 +157,7 @@ fn entryHtml(gpa: std.mem.Allocator, w: *Writer, e: *const Entry, i: usize) !voi
         try escaped(w, name);
     }
     if (e.is_error) try w.writeAll(" · error");
+    if (e.stop_reason == .length) try w.writeAll(" (output truncated)");
     if (e.label) |label| {
         try w.writeAll(" <b>");
         try escaped(w, label);

@@ -278,6 +278,7 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
         .source_stamp = row.stamp(),
         .parent_id = parent_id,
         .role = normalized_role,
+        .stop_reason = if (assistant and msg.object.contains("stopReason")) try @import("session.zig").StopReason.parse(try string(msg, "stopReason")) else null,
         .content = text.written(),
         .tool_call_id = if (tool) try string(msg, "toolCallId") else null,
         .tool_calls_json = if (calls.written().len > 0) calls.written() else null,

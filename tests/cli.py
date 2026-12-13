@@ -69,6 +69,40 @@ class Cli(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
 
+    def test_archives_preserve_truncation_and_refuse_pending_or_deferred_replay(self):
+        source = self.root / "incoming.jsonl"
+        rows = [
+            {"type": "session", "version": 3, "id": "example", "cwd": "."},
+            {"type": "message", "id": "q", "parentId": None, "message": {"role": "user", "content": "hello"}},
+            {"type": "message", "id": "a", "parentId": "q", "message": {
+                "role": "assistant", "stopReason": "length", "content": "partial output"}},
+        ]
+        def store():
+            self.markdown(source, "\n".join(map(json.dumps, rows)))
+
+        store()
+        native = self.root / "native.jsonl"
+        self.pi("--convert-tree", source, native, mock=False)
+        self.assertEqual(self.rows(native)[-1]["stopReason"], "length")
+        result = self.root / "result.jsonl"
+        self.pi("--export-jsonl", native, result, mock=False)
+        self.assertEqual(self.rows(result)[-1]["message"]["stopReason"], "length")
+        self.pi("--export", native, "view.html", mock=False)
+        self.assertIn("(output truncated)", (self.root / "view.html").read_text(encoding="utf-8"))
+
+        for status in ("pending", "deferred", "unknown"):
+            with self.subTest(status=status):
+                rows[-1]["message"]["stopReason"] = status
+                store()
+                before = source.read_bytes()
+                p = self.pi("--export-jsonl", source, "not-emitted.jsonl", mock=False, ok=False)
+                expected = "UnsupportedStopReason" if status == "unknown" else "IncompleteProviderSession"
+                self.assertIn(expected, p.stderr)
+                self.assertFalse((self.root / "not-emitted.jsonl").exists())
+                self.assertEqual(before, source.read_bytes())
+        self.pi("--session-leaf", "q", "--export-jsonl", source, "earlier.jsonl", mock=False)
+        self.assertEqual(self.rows(self.root / "earlier.jsonl")[-1]["id"], "q")
+
     def test_replay_partial_tool_branch_is_inert_and_completes_only_missing_links(self):
         source = self.root / "pi-v3.jsonl"
         rows = [

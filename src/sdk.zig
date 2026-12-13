@@ -168,6 +168,7 @@ pub const History = struct {
         tool_calls_json: ?[]const u8,
         tool_name: ?[]const u8,
         is_error: bool,
+        stop_reason: ?agent.session.StopReason,
         provider: ?[]const u8,
         api: ?[]const u8,
         model: ?[]const u8,
@@ -190,6 +191,7 @@ pub const History = struct {
                 .tool_calls_json = try copied(a, e.tool_calls_json),
                 .tool_name = try copied(a, e.tool_name),
                 .is_error = e.is_error,
+                .stop_reason = e.stopReason(),
                 .provider = try copied(a, e.provider),
                 .api = try copied(a, e.api),
                 .model = try copied(a, e.model),
@@ -438,8 +440,8 @@ pub const AgentSession = struct {
         return History.snapshot(allocator, &self.store.session, true);
     }
 
-    /// Return an owned copy of the active branch's most recent nonempty
-    /// assistant text. Free with the supplied allocator.
+    /// Copy the last active assistant text, or null for an empty normal
+    /// stop. Free with the supplied allocator.
     pub fn getLastAssistantText(self: *AgentSession, allocator: Allocator) !?[]u8 {
         if (self.running) return error.AgentBusy;
         const value = self.store.session.lastAssistantText() orelse return null;

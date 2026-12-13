@@ -60,7 +60,7 @@ pub const Message = struct {
             .provider = e.provider,
             .usage = e.usage,
             .piZigContextReset = if (e.context_reset or e.kind == .summary) true else null,
-            .stopReason = if (eq(e.role, "assistant")) if (e.tool_calls_json != null) "toolUse" else "stop" else null,
+            .stopReason = if (e.stopReason()) |reason| @tagName(reason) else null,
         };
     }
 };
