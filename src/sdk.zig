@@ -120,8 +120,7 @@ pub const Listener = struct {
     context: ?*anyopaque = null,
     receive: *const fn (?*anyopaque, Event) void,
 
-    fn dispatch(raw: ?*anyopaque, value: agent.AgentEvent) void {
-        const self: *const Listener = @ptrCast(@alignCast(raw.?));
+    fn deliver(self: Listener, value: agent.AgentEvent) void {
         self.receive(self.context, .{
             .kind = value.kind,
             .request_timestamp_ms = value.request_timestamp_ms,
@@ -137,6 +136,50 @@ pub const Listener = struct {
             .max_attempts = value.max_attempts,
             .delay_ms = value.delay_ms,
         });
+    }
+};
+
+/// Opaque ID scoped to the AgentSession that created it.
+pub const Subscription = enum(u64) { _ };
+const ObserverSlot = struct {
+    key: Subscription,
+    listener: ?Listener,
+};
+
+/// Read-only, borrowed identity and activity. Strings are valid only until
+/// the next session mutation, or callback return when observed in a listener.
+pub const State = struct {
+    session_id: []const u8,
+    session_name: ?[]const u8,
+    session_file: ?[]const u8,
+    active_leaf: ?[]const u8,
+    provider: ?[]const u8,
+    model: ?[]const u8,
+    api: ?[]const u8,
+    streaming_enabled: bool,
+    running: bool,
+    compacting: bool,
+    retrying: bool,
+    auto_retry: bool,
+    auto_compact: bool,
+    pending_messages: usize,
+    steering_mode: QueueMode,
+    follow_up_mode: QueueMode,
+    active_tools: ToolSet,
+};
+
+const Delivery = struct {
+    session: *AgentSession,
+    local: ?Listener,
+
+    fn dispatch(raw: ?*anyopaque, event: agent.AgentEvent) void {
+        const delivery: *Delivery = @ptrCast(@alignCast(raw.?));
+        // Registration and resizing are disabled during dispatch. Removal
+        // disarms its slot immediately, including later in this same event.
+        for (delivery.session.observers.items) |*slot| {
+            if (slot.listener) |listener| listener.deliver(event);
+        }
+        if (delivery.local) |local| local.deliver(event);
     }
 };
 
@@ -326,7 +369,8 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
 
 /// One owner. Do not copy, move or deinitialize while running. This synchronous
 /// facade does not spawn threads. From a listener, use only queue operations
-/// (except clearQueue), abort, isRetrying and abortRetry. Do not mutate fields.
+/// (except clearQueue), state, unsubscribe, abort, isRetrying and abortRetry.
+/// Do not mutate fields directly.
 pub const AgentSession = struct {
     gpa: Allocator,
     io: Io,
@@ -342,14 +386,76 @@ pub const AgentSession = struct {
     store: agent.session.Store,
     queue: agent.inbox.Inbox,
     running: bool = false,
+    observers: std.ArrayList(ObserverSlot) = .empty,
+    next_subscription: u64 = 1,
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
+        self.observers.deinit(self.gpa);
         self.queue.deinit();
         self.store.deinit();
         self.model_memory.deinit();
         self.memory.deinit();
         self.* = undefined;
+    }
+
+    /// Register between prompts. Keep listener.context alive through
+    /// unsubscribe or deinit. Subscriptions span changes of session/model.
+    pub fn subscribe(self: *AgentSession, listener: Listener) !Subscription {
+        if (self.running) return error.AgentBusy;
+        if (self.observers.items.len >= 64 or self.next_subscription == std.math.maxInt(u64))
+            return error.TooManyListeners;
+        const key: Subscription = @enumFromInt(self.next_subscription);
+        try self.observers.append(self.gpa, .{ .key = key, .listener = listener });
+        self.next_subscription += 1;
+        return key;
+    }
+
+    pub fn unsubscribe(self: *AgentSession, token: Subscription) bool {
+        for (self.observers.items, 0..) |*item, i| {
+            if (item.key != token or item.listener == null) continue;
+            if (self.running) {
+                item.listener = null;
+            } else {
+                _ = self.observers.orderedRemove(i);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn finishDelivery(self: *AgentSession) void {
+        var kept: usize = 0;
+        for (self.observers.items) |item| {
+            if (item.listener == null) continue;
+            self.observers.items[kept] = item;
+            kept += 1;
+        }
+        self.observers.shrinkRetainingCapacity(kept);
+        self.running = false;
+    }
+
+    pub fn state(self: *AgentSession) State {
+        const session = &self.store.session;
+        return .{
+            .session_id = session.id,
+            .session_name = if (session.name.len == 0) null else session.name,
+            .session_file = self.store.path,
+            .active_leaf = session.lastEntryId(),
+            .provider = self.config.provider,
+            .model = self.config.model,
+            .api = self.config.api,
+            .streaming_enabled = self.config.stream,
+            .running = self.running,
+            .compacting = self.queue.compacting.load(.acquire),
+            .retrying = self.isRetrying(),
+            .auto_retry = self.autoRetryEnabled(),
+            .auto_compact = self.config.auto_compact,
+            .pending_messages = self.pending(),
+            .steering_mode = self.queueMode(.steer),
+            .follow_up_mode = self.queueMode(.followUp),
+            .active_tools = self.active_tools,
+        };
     }
 
     /// The caller owns the returned RunResult; call result.deinit(gpa).
@@ -372,7 +478,7 @@ pub const AgentSession = struct {
         defer scratch.deinit();
         const images = try self.prepare(scratch.allocator(), input);
         self.running = true;
-        defer self.running = false;
+        defer self.finishDelivery();
         const branch = try self.store.session.branchEntries(self.gpa);
         defer self.gpa.free(branch);
         self.queue.begin(branch.len);
@@ -380,9 +486,9 @@ pub const AgentSession = struct {
         var config = self.config;
         config.inbox = &self.queue;
         config.input_images = images;
-        var observer = listener;
-        const ctx: ?*anyopaque = if (observer) |*value| value else null;
-        return agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (listener != null) Listener.dispatch else null, ctx);
+        var delivery = Delivery{ .session = self, .local = listener };
+        const observing = listener != null or self.observers.items.len != 0;
+        return agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (observing) Delivery.dispatch else null, if (observing) &delivery else null);
     }
 
     pub fn steer(self: *AgentSession, text: []const u8) !void {
@@ -537,6 +643,17 @@ pub const AgentSession = struct {
         self.client = model.client;
         self.model_memory.deinit();
         self.model_memory = next;
+    }
+
+    pub fn getGrantedTools(self: *const AgentSession) ToolSet {
+        return self.granted_tools;
+    }
+
+    /// The exact active schema array supplied to the model adapter. No
+    /// calls are made. The caller frees the bytes with the same allocator.
+    pub fn toolSchemasJson(self: *const AgentSession, allocator: Allocator) ![]u8 {
+        if (self.running) return error.AgentBusy;
+        return agent.toolSchemasJson(allocator, self.config.tool_filter);
     }
 
     pub fn getActiveTools(self: *const AgentSession) ToolSet {
@@ -1230,5 +1347,92 @@ test "imported SDK history is discoverable only under its local project" {
     try t.expectEqual(1, hits.entries.len);
     try t.expectEqualStrings("private", hits.entries[0].first_message.?);
     try t.expect(!hits.truncated and hits.skipped == 0);
+    try t.expectEqual(0, mock.index);
+}
+
+test "SDK ordered subscriptions support immediate removal, callback status and single-call listeners" {
+    const t = std.testing;
+    const a = t.allocator;
+    const EventProbe = struct {
+        session: *AgentSession,
+        next: Subscription = undefined,
+        own: Subscription = undefined,
+        order: [12]u8 = undefined,
+        n: usize = 0,
+        busy: bool = false,
+        removed: bool = false,
+        fn first(ctx: ?*anyopaque, event: Event) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event.kind != .user) return;
+            p.order[p.n] = 'a';
+            p.n += 1;
+            const status = p.session.state();
+            if (p.session.subscribe(.{ .context = ctx, .receive = first })) |_| {} else |err| {
+                p.busy = err == error.AgentBusy and status.running and !status.retrying and
+                    status.active_leaf != null and std.mem.eql(u8, status.active_leaf.?, event.entry_id.?);
+            }
+            p.removed = p.session.unsubscribe(p.next) and p.session.unsubscribe(p.own);
+        }
+        fn regular(ctx: ?*anyopaque, event: Event) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event.kind != .user) return;
+            p.order[p.n] = 'b';
+            p.n += 1;
+        }
+        fn local(ctx: ?*anyopaque, event: Event) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event.kind != .user) return;
+            p.order[p.n] = 'c';
+            p.n += 1;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"failure":"interrupted"},{"content":"second"},{"content":"third"}]
+    );
+    defer mock.deinit(a);
+    var s = try createAgentSession(a, t.io, .{ .client = mock.client(), .model = "fixture" });
+    defer s.deinit();
+    var p = EventProbe{ .session = &s };
+    p.own = try s.subscribe(.{ .context = &p, .receive = EventProbe.first });
+    p.next = try s.subscribe(.{ .context = &p, .receive = EventProbe.regular });
+    const lasting = try s.subscribe(.{ .context = &p, .receive = EventProbe.regular });
+    const local = Listener{ .context = &p, .receive = EventProbe.local };
+    try t.expectError(error.IncompleteStream, s.prompt("first", local));
+    try t.expect(p.busy and p.removed);
+    try t.expect(!s.unsubscribe(p.next) and !s.unsubscribe(p.own));
+    try t.expect(!s.state().running and s.state().active_leaf == null);
+    try s.newSession();
+    var second = try s.prompt("two", null);
+    defer second.deinit(a);
+    try t.expect(s.unsubscribe(lasting));
+    var third = try s.prompt("three", local);
+    defer third.deinit(a);
+    try t.expectEqualStrings("abcbc", p.order[0..p.n]);
+    try t.expectEqualStrings("fixture", s.state().model.?);
+}
+
+test "SDK schema inspection respects grant narrowing and the listener limit is recoverable" {
+    const t = std.testing;
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator, "[]");
+    defer mock.deinit(t.allocator);
+    var s = try createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .tools = &.{ .ls, .grep } });
+    defer s.deinit();
+    try s.setActiveTools(&.{.ls});
+    const schemas = try s.toolSchemasJson(t.allocator);
+    defer t.allocator.free(schemas);
+    const specs = try std.json.parseFromSlice(std.json.Value, t.allocator, schemas, .{});
+    defer specs.deinit();
+    try t.expectEqual(1, specs.value.array.items.len);
+    try t.expect(s.getGrantedTools().contains(.grep) and !s.state().active_tools.contains(.grep));
+    try t.expect(s.state().active_tools.contains(.ls));
+    const listener = Listener{ .receive = struct {
+        fn receive(_: ?*anyopaque, _: Event) void {}
+    }.receive };
+    var tokens: [64]Subscription = undefined;
+    for (&tokens) |*key| key.* = try s.subscribe(listener);
+    try t.expectError(error.TooManyListeners, s.subscribe(listener));
+    try t.expect(s.unsubscribe(tokens[3]));
+    const last = try s.subscribe(listener);
+    try t.expect(tokens[3] != last and !s.unsubscribe(tokens[3]) and s.unsubscribe(last));
     try t.expectEqual(0, mock.index);
 }

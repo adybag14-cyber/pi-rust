@@ -26,11 +26,13 @@ pub fn main(init: std.process.Init) !void {
     defer session.deinit();
 
     var view = View{};
-    var first = try session.prompt("Say hello.", .{ .receive = View.observe, .context = &view });
+    const subscription = try session.subscribe(.{ .receive = View.observe, .context = &view });
+    var first = try session.prompt("Say hello.", null);
     defer first.deinit(a);
     if (view.chunks != 2 or !std.mem.eql(u8, first.final_text, "Hello Zig")) return error.StreamMismatch;
     var second = try session.prompt("How many turns?", null);
     defer second.deinit(a);
+    if (!session.unsubscribe(subscription) or view.chunks != 3 or session.state().running) return error.SubscriptionMismatch;
     const stats = try session.stats();
     if (stats.totalMessages != 4 or stats.sessionFile != null) return error.SessionMismatch;
 
