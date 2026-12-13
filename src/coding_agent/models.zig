@@ -8,11 +8,114 @@ const ai = @import("../ai/root.zig");
 const pattern = @import("../agent/pattern.zig");
 const resources = @import("resources.zig");
 
+const Tier = struct {
+    inputTokensAbove: usize,
+    input: f64,
+    output: f64,
+    cacheRead: ?f64 = null,
+    cacheWrite: ?f64 = null,
+};
+
+pub const Cost = struct {
+    input: f64,
+    output: f64,
+    cacheRead: ?f64 = null,
+    cacheWrite: ?f64 = null,
+    tiers: ?[]const Tier = null,
+
+    fn validateRates(rates: anytype) !void {
+        for ([_]f64{ rates.input, rates.output, rates.cacheRead orelse 0, rates.cacheWrite orelse 0 }) |value| {
+            if (!std.math.isFinite(value) or value < 0) return error.InvalidModelCost;
+        }
+    }
+
+    fn validate(self: Cost) !void {
+        try validateRates(self);
+        var last: usize = 0;
+        const tiers = self.tiers orelse return;
+        if (tiers.len > 32) return error.InvalidModelCost;
+        for (tiers) |tier| {
+            if (tier.inputTokensAbove <= last) return error.InvalidModelCost;
+            last = tier.inputTokensAbove;
+            try validateRates(tier);
+        }
+    }
+};
+
+/// Inert model descriptors. Snapshot rates describe the published catalog,
+/// not a negotiated price or an observed usage record. Never include keys,
+/// header values or custom endpoint URLs in public JSON responses.
 pub const Model = struct {
     provider: []const u8,
     id: []const u8,
     name: []const u8,
+    api: ?[]const u8 = null,
+    input: ?[]const []const u8 = null,
+    reasoning: ?bool = null,
+    contextWindow: ?usize = null,
+    maxTokens: ?usize = null,
+    cost: ?Cost = null,
+    catalogSource: ?[]const u8 = null,
+
+    pub fn blocksImages(self: Model) bool {
+        const input = self.input orelse return false;
+        for (input) |kind| if (eq(kind, "image")) return false;
+        return true;
+    }
+
+    fn validate(self: Model) !void {
+        try validateId(self.id);
+        if (!validLabel(self.name)) return error.InvalidModel;
+        for ([_]?usize{ self.contextWindow, self.maxTokens }) |limit| {
+            if (limit) |n| if (n == 0 or n > 1_000_000_000) return error.InvalidModelLimit;
+        }
+        if (self.contextWindow) |ctx| {
+            if ((self.maxTokens orelse 0) > ctx) return error.InvalidModelLimit;
+        }
+        if (self.input) |kinds| {
+            if (kinds.len == 0 or kinds.len > 2) return error.InvalidModelInput;
+            var text = false;
+            var image = false;
+            for (kinds) |kind| {
+                if (!text and eq(kind, "text")) {
+                    text = true;
+                } else if (!image and eq(kind, "image")) {
+                    image = true;
+                } else return error.InvalidModelInput;
+            }
+            if (!text) return error.InvalidModelInput;
+        }
+        if (self.cost) |rates| try rates.validate();
+    }
+
+    fn custom(a: Allocator, endpoint: Endpoint, val: Value, id: []const u8, name: []const u8) !Model {
+        const meta = try std.json.parseFromValueLeaky(struct {
+            input: ?[]const []const u8 = null,
+            reasoning: ?bool = null,
+            contextWindow: ?usize = null,
+            maxTokens: ?usize = null,
+            cost: ?Cost = null,
+        }, a, val, .{ .ignore_unknown_fields = true });
+        const model = Model{
+            .provider = endpoint.provider,
+            .id = id,
+            .name = name,
+            .api = endpoint.api,
+            .input = meta.input,
+            .reasoning = meta.reasoning,
+            .contextWindow = meta.contextWindow,
+            .maxTokens = meta.maxTokens,
+            .cost = meta.cost,
+            .catalogSource = "local",
+        };
+        try model.validate();
+        return model;
+    }
 };
+
+pub fn blocksImages(models: []const Model, id: []const u8) bool {
+    return if (find(models, id)) |m| m.blocksImages() else false;
+}
 
 pub const Endpoint = struct {
     provider: []const u8,
@@ -112,7 +215,23 @@ pub const Catalog = struct {
             .id = model.id,
             .name = model.display,
         });
+        // Preserve the native preset order and older explicit defaults,
+        // then append all additional chat IDs from the pinned Pi release.
+        // See tools/project_pi_models.py and LICENSES/pi.txt.
+        const published = try std.json.parseFromSliceLeaky([]const Model, arena, @embedFile("pi-models.json"), .{});
+        for (published) |snapshot| {
+            var model = snapshot;
+            try model.validate();
+            model.catalogSource = "@earendil-works/pi-ai@1.10.0";
+            for (list.items) |*entry| {
+                if (!eq(entry.provider, model.provider) or !eq(entry.id, model.id)) continue;
+                if (entry.catalogSource != null) return error.DuplicateModel;
+                entry.* = model;
+                break;
+            } else try list.append(arena, model);
+        }
         if (source) |raw| {
+            try @import("../ai/wire.zig").checkJson(arena, raw);
             const root = try std.json.parseFromSliceLeaky(Value, arena, raw, .{});
             if (root != .object) return error.InvalidCatalog;
             const vendors = root.object.get("providers") orelse return error.InvalidCatalog;
@@ -133,7 +252,7 @@ pub const Catalog = struct {
                         (val.object.contains("api") and !eq(try field(val, "api"), endpoint.api))) return error.UnsupportedModelOverride;
                     const name = if (val.object.contains("name")) try field(val, "name") else id;
                     for (list.items[first..]) |known| if (std.ascii.eqlIgnoreCase(known.id, id)) return error.DuplicateModel;
-                    try list.append(arena, .{ .provider = provider, .id = id, .name = name });
+                    try list.append(arena, try Model.custom(arena, endpoint, val, id, name));
                 }
             }
         }
@@ -158,8 +277,8 @@ pub const Catalog = struct {
         return .{ .provider = provider, .id = input[slash + 1 ..] };
     }
 
-    pub fn providerModels(self: Catalog, arena: Allocator, provider: ?[]const u8) ![]const Model {
-        const p = provider orelse return self.models;
+    pub fn providerModels(self: Catalog, arena: Allocator, provider: ?[]const u8) ![]Model {
+        const p = provider orelse return arena.dupe(Model, self.models);
         var list: std.ArrayList(Model) = .empty;
         for (self.models) |m| if (eq(p, m.provider)) {
             try list.append(arena, m);
@@ -235,7 +354,7 @@ test "scopes match provider globs and exact IDs, deduplicate and preserve suffix
     const catalog = try Catalog.parse(arena, null);
     const openai = try catalog.providerModels(arena, "openai");
     const result = try scope(arena, openai, &.{ "gpt-4o:low", "OpenAI/GPT-4o*:high", "gpt-4o" });
-    try std.testing.expectEqual(@as(usize, 2), result.len);
+    try std.testing.expectEqual(@as(usize, 4), result.len);
     try std.testing.expectEqualStrings("gpt-4o", result[0].model.id);
     try std.testing.expectEqualStrings("low", result[0].thinking.?);
     try std.testing.expectEqualStrings("high", result[1].thinking.?);
@@ -256,4 +375,23 @@ test "catalog endpoints exclude ambient credentials, cleartext WAN and duplicate
     try std.testing.expectError(error.DuplicateModel, Catalog.parse(arena,
         \\{"providers":{"alt":{"baseUrl":"https://example.org","api":"openai-completions","models":[{"id":"A"},{"id":"a"}]}}}
     ));
+}
+
+test "catalog pins all published chat IDs and preserves native defaults" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const catalog = try Catalog.parse(a, null);
+    var snapshot: usize = 0;
+    for (catalog.models) |model| {
+        if (model.catalogSource == null) continue;
+        snapshot += 1;
+        try std.testing.expect(model.api != null and model.cost != null);
+        try std.testing.expect(model.contextWindow.? >= model.maxTokens.?);
+    }
+    try std.testing.expectEqual(82, snapshot);
+    for ([_]ai.Provider{ .openai, .anthropic, .google, .mock }) |provider| {
+        const list = try catalog.providerModels(a, provider.name());
+        try std.testing.expect(find(list, ai.providers.defaultModel(provider)) != null);
+    }
 }

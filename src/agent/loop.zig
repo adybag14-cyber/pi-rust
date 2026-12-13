@@ -33,6 +33,7 @@ pub const AgentConfig = struct {
     checkpoint: ?*session_mod.Store = null,
     input_images: []const ai.images.Image = &.{},
     block_images: bool = false,
+    model_blocks_images: bool = false,
     auto_compact: bool = false,
     inbox: ?*Inbox = null,
     system_prompt: []const u8 = default_system_prompt,
@@ -241,7 +242,7 @@ pub fn run(
     }
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images };
+    var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images or config.model_blocks_images };
     var pending = sess.beforeInput();
     errdefer sess.discardRejectedInput(pending);
     try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);

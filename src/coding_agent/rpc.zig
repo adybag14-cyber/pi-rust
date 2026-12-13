@@ -315,7 +315,7 @@ pub const Server = struct {
         for (self.live.available) |m| {
             if (eq(id, m.id)) return m;
         }
-        return .{ .provider = self.provider, .id = id, .name = id };
+        return .{ .provider = self.provider, .id = id, .name = id, .api = self.live.agent_cfg.api };
     }
 
     /// Returns false only for an explicit quit.
@@ -436,7 +436,7 @@ pub const Server = struct {
         }
         if (eq(cmd, "prompt") or eq(cmd, "steer") or eq(cmd, "follow_up")) {
             const images = if (obj.object.get("images")) |value|
-                try ai.images.fromRpc(arena, value, self.live.agent_cfg.block_images)
+                try ai.images.fromRpc(arena, value, self.live.agent_cfg.block_images or self.live.agent_cfg.model_blocks_images)
             else
                 &[_]ai.images.Image{};
             const text = try field(obj, "message");
@@ -506,8 +506,8 @@ pub const Server = struct {
         if (eq(cmd, "get_session_stats")) return req.ok(try sess.stats(self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
         if (eq(cmd, "cycle_model")) {
-            const target = try live_state.cycleModel(self.live, false) orelse return req.ok(@as(Value, .null));
-            return req.ok(.{ .model = target, .thinkingLevel = self.live.thinking orelse "off", .isScoped = self.live.scoped });
+            _ = try live_state.cycleModel(self.live, false) orelse return req.ok(@as(Value, .null));
+            return req.ok(.{ .model = self.model(), .thinkingLevel = self.live.thinking orelse "off", .isScoped = self.live.scoped });
         }
         if (eq(cmd, "set_model")) {
             if (!eq(self.provider, try str(obj, "provider"))) return error.ProviderSwitchRequiresRestart;

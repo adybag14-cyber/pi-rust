@@ -117,6 +117,7 @@ fn applyChoice(state: *LiveState, id: []const u8, thinking: ?[]const u8) !void {
     }
     state.model_display.* = owned;
     state.agent_cfg.model = owned;
+    state.agent_cfg.model_blocks_images = models.blocksImages(state.available, owned);
     state.model_display_owned.* = true;
 
     if (state.active_model) |am| {

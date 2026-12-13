@@ -58,6 +58,10 @@ Limit: 4 images, 2 MiB each, 4 MiB combined per input; 16 MiB encoded across one
 
 ## Local model catalog and cycling
 
+`pi --offline --list-models --mode json` prints one descriptor per line without using a provider or credentials. It includes the 82 chat entries under OpenAI Responses, Anthropic Messages and Google Generative AI in [Pi AI 1.10.0](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.10.0), plus native defaults and the scripted provider. This is a pinned, offline **metadata** snapshot, not a guarantee that a given model, feature, quota or price is available. The package version matches the comparison checkout; the release archive does not identify a git commit. The optional `cost` object is catalog pricing per million tokens, never substituted for recorded usage. To reproduce: `python3 tools/project_pi_models.py --check pi-ai-1.10.0.tgz` verifies the registry SHA-512 and projects JSON only. See [license](LICENSES/pi.txt).
+
+Custom descriptors may specify `input` (`["text"]` or `["text","image"]`), `reasoning`, `contextWindow`, `maxTokens` and `cost`. Text-only declarations block image requests, including after a model change. `--no-images` always wins. Prices and limits of first-party presets are not attributed to endpoints overridden via `--base-url`. The JSON inventory and RPC never report custom endpoint URLs or credentials.
+
 `--models 'gpt-4o:low,gpt-4o-mini:high'` or the `enabledModels` array in settings defines an ordered, deduplicated cycle on the active provider. Use `/models`, `/cycle-model [previous]`, or RPC `cycle_model`. Exact IDs, `provider/id`, simple `*` / `?` globs and case-insensitive partial matches are supported. A nonempty scope with no match fails. Model choices can append a prompt-guidance level; an explicit `--thinking` wins at startup. `--list-models` is a local query and does not check entitlement.
 
 To use your own compatible service, provide an **explicit** `--models-file`. Example `models.json`:

@@ -1265,7 +1265,8 @@ class Cli(unittest.TestCase):
     def test_model_patterns_case_order_and_scoped_rpc(self):
         log = self.pi("--list-models", "--models", "gpt-4o:low,OPENAI/gpt-4o*:high", mock=False)
         self.assertEqual([line.split("\t")[0] for line in log.stdout.splitlines()],
-                         ["openai/gpt-4o", "openai/gpt-4o-mini"])
+                         ["openai/gpt-4o", "openai/gpt-4o-mini", "openai/gpt-4o-2024-08-06",
+                          "openai/gpt-4o-2024-11-20"])
         self.assertIn("claude", self.pi("--list-models", "SONNET", mock=False).stdout)
         self.pi("--list-models", "--models", "bad-*", mock=False, ok=False)
         settings = {"enabledModels": ["openai/gpt-4o:high", "gpt-4o-mini:low"]}
@@ -1314,6 +1315,67 @@ class Cli(unittest.TestCase):
         self.assertEqual(p.stdout.count("* replacement"), 2)
         self.assertIn("InvalidColor", p.stdout)
         self.assertNotIn("* broken", p.stdout)
+
+    def test_offline_catalog_projection_and_endpoint_overrides(self):
+        p = self.pi("--list-models", "--mode", "json", "--offline", mock=False)
+        rows = [json.loads(line) for line in p.stdout.splitlines()]
+        published = [row for row in rows if row.get("catalogSource") == "@earendil-works/pi-ai@1.10.0"]
+        expected = json.loads((ROOT / "src" / "coding_agent" / "pi-models.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(published), 82)
+        self.assertEqual(len(rows), len({(row["id"], row["provider"]) for row in rows}))
+        index = {(row["provider"], row["id"]): row for row in published}
+        for row in expected:
+            observed = dict(index[(row["provider"], row["id"])])
+            del observed["catalogSource"]
+            self.assertEqual(observed, row)
+        self.assertNotIn("baseUrl", p.stdout)
+        base, seen = self.endpoint([])
+        p = self.pi("--provider", "openai", "--base-url", base, "--api-key", "dummy", "--no-session",
+                    "--mode", "rpc", stdin='{"type":"get_state"}\n{"type":"get_available_models"}\n', mock=False)
+        state, listing = [json.loads(line)["data"] for line in p.stdout.splitlines()]
+        self.assertNotIn(base, p.stdout)
+        for model in [state["model"], *listing["models"]]:
+            self.assertEqual(model["api"], "openai-completions")
+            self.assertNotIn("cost", model)
+            self.assertNotIn("contextWindow", model)
+        self.assertEqual(seen, [])
+
+    def test_model_image_contract_follows_selection_without_overriding_global_policy(self):
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})])
+        text = {"id": "words", "input": ["text"], "contextWindow": 4096, "maxTokens": 2048,
+                "reasoning": False, "cost": {"input": 0.2, "output": 0.4}}
+        catalog = {"providers": {"local": {"baseUrl": url, "api": "openai-completions", "models": [
+            text, {"id": "draw", "input": ["text", "image"]}]}}}
+        self.markdown(self.root / "fixture.json", json.dumps(catalog))
+        opts = ("--models-file", "fixture.json", "--provider", "local", "--api-key", "dummy", "--no-session")
+        (self.root / "tiny.png").write_bytes(base64.b64decode(PIXEL))
+        self.pi(*opts, "@tiny.png", "-p", "ignored", mock=False, ok=False)
+        self.assertEqual(seen, [])
+        prompt = {"type": "prompt", "message": "inspect", "images": [IMAGE]}
+        stdin = "\n".join(map(json.dumps, [
+            {"type": "get_state"}, prompt, {"type": "set_model", "modelId": "draw", "provider": "local"},
+            prompt, {"type": "cycle_model"}, prompt])) + "\n"
+        for flags, allowed in (([], True), (["--no-images"], False)):
+            p = self.pi(*opts, *flags, "--mode", "rpc", stdin=stdin, mock=False)
+            responses = [row for row in map(json.loads, p.stdout.splitlines()) if row["type"] == "response"]
+            self.assertEqual([e["success"] for e in responses], [True, False, True, allowed, True, False])
+            for k, v in text.items():
+                self.assertEqual(responses[0]["data"]["model"][k], v)
+            self.assertNotIn(PIXEL, p.stdout + p.stderr)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][2]["model"], "draw")
+
+    def test_catalog_rejects_invalid_limits_modalities_and_tiers(self):
+        for override in [{"maxTokens": 20, "contextWindow": 10}, {"maxTokens": -1},
+                         {"input": []}, {"input": ["text", "text"]}, {"input": ["text", "video"]},
+                         {"cost": {"input": -1, "output": 0}},
+                         {"cost": {"input": 1, "output": 2, "tiers": [
+                             {"inputTokensAbove": 100, "input": 3, "output": 4},
+                             {"inputTokensAbove": 90, "input": 4, "output": 5}]}}]:
+            descriptor = {"providers": {"test": {"api": "openai-completions", "baseUrl": "https://example.invalid",
+                                                 "models": [{"id": "demo", **override}]}}}
+            self.markdown(self.root / "fixture.json", json.dumps(descriptor))
+            self.pi("--list-models", "--models-file", "fixture.json", ok=False, mock=False)
 
     def test_explicit_catalog_uses_scoped_key_and_model(self):
         answer = {"choices": [{"message": {"content": "local only"}}]}

@@ -254,11 +254,12 @@ fn start(init: std.process.Init) !void {
 
     // Explicit attachments must not silently disappear.
     const block_images = cli.no_images or settings.block_images;
+    const model_blocks_images = coding.models.blocksImages(available, ref.id);
     var pictures = ai.images.Builder{};
     for (cli.file_args.items) |fp| {
         const data = try std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024));
         if (ai.images.identify(data) != null) {
-            if (block_images) return error.ImagesBlocked;
+            if (block_images or model_blocks_images) return error.ImagesBlocked;
             try pictures.add(arena, data);
             continue;
         }
@@ -374,11 +375,18 @@ fn start(init: std.process.Init) !void {
         .tool_filter = tool_filter,
         .input_images = pictures.items.items,
         .block_images = block_images,
+        .model_blocks_images = model_blocks_images,
         .shell_env = if (shell_env) |*env| env else null,
         .verbose = cli.verbose,
         .stream = cli.stream,
     };
 
+    for (available) |*item| {
+        // A user-supplied URL may use the same IDs but has no obligation
+        // to implement the first-party provider's prices or capabilities.
+        if (custom_base != null and !has_custom) item.* = .{ .provider = item.provider, .id = item.id, .name = item.name };
+        item.api = agent_cfg.api;
+    }
     var live = coding.live_state.LiveState{
         .gpa = gpa,
         .io = io,
@@ -740,6 +748,11 @@ fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
     for (choices) |choice| {
         const m = choice.model;
         if (cli.list_models_query) |q| if (!coding.models.matches(m, q)) continue;
+        if (cli.mode == .json) {
+            try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(arena, m, .{ .emit_null_optional_fields = false }));
+            try tui.render.writeAll(io, "\n");
+            continue;
+        }
         var buf: [640]u8 = undefined;
         const line = try std.fmt.bufPrint(&buf, "{s}/{s}\t{s}", .{ m.provider, m.id, m.name });
         try tui.render.printLine(io, line);
