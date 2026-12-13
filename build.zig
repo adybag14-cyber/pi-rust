@@ -62,7 +62,23 @@ pub fn build(b: *std.Build) void {
     cli_tests.step.dependOn(b.getInstallStep());
     const cli_step = b.step("test-cli", "Run offline native CLI tests (requires Python 3.10+)");
     cli_step.dependOn(&cli_tests.step);
-    const check_step = b.step("check", "Run unit and native CLI tests");
+    const example = b.addExecutable(.{
+        .name = "pi-embedded",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/embedded.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = true,
+            .imports = &.{.{ .name = "pi_zig", .module = mod }},
+        }),
+    });
+    const run_example = b.addRunArtifact(example);
+    b.step("example", "Run an in-memory, offline SDK session").dependOn(&run_example.step);
+    const test_example = b.addRunArtifact(example);
+    test_example.expectStdOutEqual("Hello Zig\nTwo turns\n");
+    b.step("test-sdk", "Build and verify the offline SDK example").dependOn(&test_example.step);
+    const check_step = b.step("check", "Run unit, native CLI and embedding tests");
+    check_step.dependOn(&test_example.step);
     check_step.dependOn(test_step);
     check_step.dependOn(cli_step);
 }

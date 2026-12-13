@@ -133,6 +133,21 @@ The default server processes commands in order. With `--rpc-async`, clients can 
 
 Direct `{"type":"bash","command":"echo hello"}` requires **`--rpc-shell`** plus an enabled `bash` tool. Only use trusted stdin clients: they can execute local commands with your privileges. The tool uses the platform shell (`cmd.exe` on Windows, `sh` on POSIX), filters known credential variables, limits captured output and sets a 30-second output deadline, not a process-tree lifetime limit. Responses contain sanitized, labelled output, exit code and truncation/cancellation flags. By default this runs outside the conversation. Only `"excludeFromContext":false` saves output as a labelled user message for future model requests. In `--rpc-async` mode, `abort_bash` targets just the current direct command, not other applications, the worker's descendants or the model's own tools.
 
+## Embedding in Zig
+
+`zig build example` builds and runs [a two-turn program](examples/embedded.zig) with a deterministic in-memory client. `zig build test-sdk` checks its exact output and is part of `zig build check`. The `pi_zig` module exports `sdk.createAgentSession`:
+
+```zig
+var session = try pi.sdk.createAgentSession(gpa, io, .{ .client = model.client() });
+defer session.deinit();
+var answer = try session.prompt("Say hello", null);
+defer answer.deinit(gpa);
+```
+
+This is a **native Zig API**, not the JavaScript SDK. The supplied model client must outlive the session. It chooses transport, credentials and billing; the facade does not discover providers or read global settings. Prompts are literal text. Transcript persistence and tool access are disabled by default. Supply `.directory` and `.id` for an exact named session; opt into read tools individually with `.tools = &.{.ls, .read}`. Read access is not a filesystem sandbox.
+
+One owner calls `prompt` synchronously. An optional listener can observe borrowed deltas, queue `steer` or `followUp` text and request cooperative `abort`. Copy callback data before retaining it. No recursive runs, background worker or implicit tool approval. Between prompts use `stats`, `contextUsage`, `label`, `selectLeaf` or `clearQueue`. The caller frees `exportJsonl` and `exportHtml` bytes with the allocator it supplied.
+
 ## Source
 
 `src/root.zig` exposes the `pi_zig` module. `src/ai/` implements provider codecs, streaming and transport; `src/agent/` handles turns, tools, queues and the session tree; `src/coding_agent/` handles modes, resources, commands and exports; `src/tui/` contains the terminal renderer. `tests/cli.py` drives the installed executable. See the [verification notes](docs/zig-port-verification.md) for build targets and limitations.

@@ -1,0 +1,42 @@
+//! No environment inspection, saved state, tool access or network calls.
+const std = @import("std");
+const pi = @import("pi_zig");
+
+const View = struct {
+    chunks: usize = 0,
+
+    fn observe(context: ?*anyopaque, event: pi.sdk.Event) void {
+        const view: *View = @ptrCast(@alignCast(context.?));
+        if (event.kind == .text_delta) view.chunks += 1;
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.gpa;
+    var model = try pi.ai.mock.MockModel.loadFromJson(a,
+        \\[{"chunks":["Hello"," Zig"],"expect":{"tools":[],"roles":["system","user"]}},
+        \\ {"content":"Two turns","expect":{"roles":["system","user","assistant","user"]}}]
+    );
+    defer model.deinit(a);
+    var session = try pi.sdk.createAgentSession(a, init.io, .{
+        .client = model.client(),
+        .provider = "mock",
+        .model = "example",
+    });
+    defer session.deinit();
+
+    var view = View{};
+    var first = try session.prompt("Say hello.", .{ .receive = View.observe, .context = &view });
+    defer first.deinit(a);
+    if (view.chunks != 2 or !std.mem.eql(u8, first.final_text, "Hello Zig")) return error.StreamMismatch;
+    var second = try session.prompt("How many turns?", null);
+    defer second.deinit(a);
+    const stats = try session.stats();
+    if (stats.totalMessages != 4 or stats.sessionFile != null) return error.SessionMismatch;
+
+    const stdout = std.Io.File.stdout();
+    try stdout.writeStreamingAll(init.io, first.final_text);
+    try stdout.writeStreamingAll(init.io, "\n");
+    try stdout.writeStreamingAll(init.io, second.final_text);
+    try stdout.writeStreamingAll(init.io, "\n");
+}
