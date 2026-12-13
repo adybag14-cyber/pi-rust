@@ -122,6 +122,15 @@ fn toolNames(buffer: [][]const u8, selected: ToolSet) []const []const u8 {
 pub const QueueKind = agent.inbox.Kind;
 pub const QueueMode = agent.inbox.Mode;
 
+/// Non-executable extension text. Bytes need only outlive the call.
+pub const CustomMessage = struct {
+    custom_type: []const u8,
+    content: []const u8,
+    /// This controls presentation only. Future turns still send the content
+    /// to the configured client as user-level context.
+    display: bool,
+};
+
 /// Binary attachments, not paths or URLs. Bytes need only outlive the call.
 pub const Input = struct {
     text: []const u8 = "",
@@ -695,6 +704,32 @@ pub const AgentSession = struct {
         return .{ .messages = messages, .memory = memory };
     }
 
+    /// Idle, non-triggering subset of Pi sendCustomMessage. Append literal
+    /// context to the selected branch without sending a prompt or running a
+    /// command. The previous tree remains live until persistence succeeds.
+    pub fn sendCustomMessage(self: *AgentSession, message: CustomMessage) !void {
+        try self.ensureSwitchable();
+        if (!agent.session.validLabel(message.custom_type)) return error.InvalidCustomType;
+        if (message.content.len > 64 * 1024) return error.CustomMessageTooLarge;
+        try validate(message.content);
+
+        const original = &self.store.session;
+        var staged = try original.fork(self.gpa, original.id);
+        errdefer staged.deinit();
+        staged.saved_hash = original.saved_hash;
+        staged.foreign_source = original.foreign_source;
+        _ = try staged.append(.{
+            .id = "",
+            .parent_id = staged.lastEntryId(),
+            .role = "custom",
+            .custom_type = message.custom_type,
+            .display = message.display,
+            .content = message.content,
+            .timestamp_ms = @intCast(Io.Timestamp.now(self.io, .real).toMilliseconds()),
+        });
+        try self.store.commitProjection(self.io, staged);
+    }
+
     pub fn setSessionName(self: *AgentSession, raw: []const u8) !void {
         if (self.running) return error.AgentBusy;
         const name = std.mem.trim(u8, raw, " \t\r\n");
@@ -942,6 +977,11 @@ const Probe = struct {
             } else |err| if (err != error.AgentBusy) {
                 self.failed = true;
             }
+            if (self.session.sendCustomMessage(.{ .custom_type = "note", .content = "hold", .display = false })) |_| {
+                self.failed = true;
+            } else |err| if (err != error.AgentBusy) {
+                self.failed = true;
+            }
             if (self.session.prompt("re-enter", null)) |result| {
                 var unexpected = result;
                 unexpected.deinit(self.session.gpa);
@@ -1030,6 +1070,58 @@ test "embedded session can abort a delta, recover and reopen a named directory" 
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("resumed", result.final_text);
     try std.testing.expectEqual(4, (try session.stats()).totalMessages);
+}
+
+test "SDK idle custom messages append atomically, copy input and never trigger the provider" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"ok","expect":{"roles":["system","user","user","user"],"last_contains":"only prompt"}}]
+    );
+    defer mock.deinit(a);
+    const opts = Options{ .client = mock.client(), .id = "custom-idle", .directory = dir };
+    var session = try createAgentSession(a, io, opts);
+    defer session.deinit();
+    var kind = "example:local".*;
+    var text = "/not-a-command".*;
+    const custom = CustomMessage{ .custom_type = &kind, .content = &text, .display = false };
+    try session.sendCustomMessage(custom);
+    @memset(&text, '!');
+    @memset(&kind, '!');
+    try std.testing.expectEqualStrings("m1", session.state().active_leaf.?);
+    var stale = try createAgentSession(a, io, opts);
+    defer stale.deinit();
+    try session.sendCustomMessage(.{ .custom_type = "note", .content = "for review", .display = true });
+    try std.testing.expectError(error.SessionChanged, stale.sendCustomMessage(custom));
+    try std.testing.expectEqualStrings("m1", stale.state().active_leaf.?);
+    try std.testing.expectEqual(1, (try stale.stats()).totalMessages);
+    var resumed = try createAgentSession(a, io, opts);
+    defer resumed.deinit();
+    var raw = try resumed.getMessages(a);
+    defer raw.deinit();
+    try std.testing.expectEqual(2, raw.entries.len);
+    try std.testing.expectEqualStrings("custom", raw.entries[0].role);
+    try std.testing.expectEqualStrings("example:local", raw.entries[0].custom_type.?);
+    try std.testing.expectEqualStrings("/not-a-command", raw.entries[0].content);
+    try std.testing.expect(!raw.entries[0].display.? and raw.entries[1].display.?);
+    try std.testing.expect(raw.entries[0].timestamp_ms != null);
+    var projection = try resumed.transcript(a);
+    defer projection.deinit();
+    try std.testing.expect(projection.rows[0].text == null);
+    try std.testing.expectEqualStrings("for review", projection.rows[1].text.?);
+    try std.testing.expectError(error.NotUserMessage, resumed.forkBefore(a, "m1"));
+    try std.testing.expectError(error.InvalidCustomType, resumed.sendCustomMessage(.{ .custom_type = "unsafe\x1b", .content = "ok", .display = true }));
+    try std.testing.expectError(error.BinaryInputNotSupported, resumed.sendCustomMessage(.{ .custom_type = "type", .content = "no\x00", .display = false }));
+    try std.testing.expectError(error.CustomMessageTooLarge, resumed.sendCustomMessage(.{ .custom_type = "type", .content = "x" ** 65537, .display = true }));
+    try std.testing.expectEqualStrings("m2", resumed.state().active_leaf.?);
+    var result = try resumed.prompt("only prompt", null);
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("ok", result.final_text);
+    try std.testing.expectEqual(1, (try resumed.stats()).userMessages);
 }
 
 test "typed history outlives compact, fork, clone and session replacement without provider secrets" {
@@ -1139,6 +1231,7 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
     try std.testing.expectError(error.PendingMessages, session.selectLeaf("m1"));
     try std.testing.expectError(error.PendingMessages, session.forkBefore(a, "m1"));
     try std.testing.expectError(error.PendingMessages, session.switchSession("unused"));
+    try std.testing.expectError(error.PendingMessages, session.sendCustomMessage(.{ .custom_type = "note", .content = "hold", .display = false }));
     try session.clearQueue();
     try session.newSession();
     try std.testing.expect(try session.compact(.{}) == null);
