@@ -1,209 +1,60 @@
 # pi-zig
 
-A **Zig 0.16.0** rewrite of the core of [earendil-works/pi](https://github.com/earendil-works/pi) — a coding-agent harness as a **single native binary**.
+A native **Zig 0.16.0** coding assistant based on [earendil-works/pi](https://github.com/earendil-works/pi). The repository name is historical: the executable and library use Zig, not Rust. A single `pi` executable runs without Node, Python or an external search program. This is a **partial, independent port**, not an official Pi release or a source-compatible TypeScript SDK. See the [compatibility and verification notes](docs/zig-port-verification.md) before using it with existing Pi data.
 
-This is a **full structural port** of the recognizable coding-agent surface (tools, multi-provider AI, sessions, context/skills/prompts/settings, CLI modes, packages), not a minimal subset. TypeScript extension hosts, OAuth browser flows, and the differential TUI renderer are intentionally simplified to native equivalents.
+## Build and try it offline
 
-## Requirements
-
-- **Zig 0.16.0** (required — uses 0.16 process/Io/HTTP APIs)
-
-```text
-zig version   # must report 0.16.0
-```
-
-## Build / test
-
-```bash
+```sh
+zig version                          # 0.16.0
 zig build
-zig build test
+zig build test                       # native unit tests
+zig build check                      # unit + executable tests; Python 3.10+ for tests only
 ```
 
-Binary: `zig-out/bin/pi` (or `pi.exe` on Windows).
-
-### Cross-compile
-
-```bash
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-windows-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-windows-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
-zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos
-```
-
-### GitHub Releases
-
-CI builds and tests on Linux, Windows, and macOS.
-
-Tagged releases (`v*`) publish multi-arch binaries via GitHub Actions:
-
-| Asset | Platform |
-|-------|----------|
-| `pi-x86_64-linux` | Linux x86_64 |
-| `pi-aarch64-linux` | Linux aarch64 |
-| `pi-x86_64-windows.exe` | Windows x86_64 |
-| `pi-aarch64-windows.exe` | Windows aarch64 |
-| `pi-x86_64-macos` | macOS Intel |
-| `pi-aarch64-macos` | macOS Apple Silicon |
-
-```bash
-# create and push a release tag
-git tag v0.2.0
-git push origin v0.2.0
-# or: Actions → Release → Run workflow → tag v0.2.0
-```
-
-## Packages (source layout)
-
-Single binary `pi`, library module `pi_zig` from `src/root.zig`:
-
-| Package | Path | Role |
-|---------|------|------|
-| config | `src/config.zig` | APP_NAME, `~/.pi/agent`, env vars, session dirs |
-| ai | `src/ai/` | Providers, OpenAI / Anthropic / Google / mock clients |
-| agent | `src/agent/` | Tools, agent loop, JSONL sessions, compaction |
-| tui | `src/tui/` | ANSI colors + simple terminal render helpers |
-| coding_agent | `src/coding_agent/` | CLI args, context, skills, prompts, settings, slash, modes, export, packages |
-
-### AI providers (`src/ai/`)
-
-| Module | Notes |
-|--------|--------|
-| `providers.zig` | Catalog + env key resolution |
-| `openai.zig` | OpenAI-compatible chat completions + tools |
-| `anthropic.zig` | Messages API (`x-api-key`, `anthropic-version`, tool_use) |
-| `google.zig` | `generateContent` text path |
-| `mock.zig` | Scripted responses from JSON |
-
-Env keys: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `PI_API_KEY`, plus `OPENAI_BASE_URL`, `PI_MODEL`, `PI_PROVIDER`, `PI_MOCK_SCRIPT`, `PI_AGENT_DIR`, `PI_SESSION_DIR`.
-
-### Tools (all 7)
-
-| Tool | Purpose |
-|------|---------|
-| `read` | Read file |
-| `write` | Write file (creates parents) |
-| `edit` | Exact string replace (unique match) |
-| `bash` | Shell command (`cmd.exe /C` on Windows, `sh -c` elsewhere) |
-| `grep` | Walk + substring search (`pattern`, `path`, `glob`, `ignoreCase`, `limit`) |
-| `find` | Glob-like `*` / `**` matcher (`pattern`, `path`, `limit`) |
-| `ls` | List directory (`path`, `limit`) |
-
-Allowlist / exclude via `--tools` / `--exclude-tools` / `--no-tools`. Schemas are generated only for enabled tools.
-
-### Session
-
-- JSONL: header + messages (`id`, `parentId`, `role`, `content`, `toolCalls`, `toolCallId`)
-- Auto-save under `~/.pi/agent/sessions/<cwd-hash>/` (or `--session-dir`)
-- `--continue` most recent, `--session` path/id, `--fork`
-- Branch tip + `/tree`, `/compact` (keep last N, summarize rest)
-- `/export` or `--export` → simple HTML transcript
-
-### Context / skills / prompts / settings
-
-- Walk `AGENTS.md` / `CLAUDE.md` from cwd + global `~/.pi/agent`
-- `SYSTEM.md` replaces default system prompt; `APPEND_SYSTEM.md` appends
-- Skills: `SKILL.md` under `~/.pi/agent/skills`, `.pi/skills`, `.agents/skills`, and package `skills/`
-- Prompt templates: `~/.pi/agent/prompts/*.md` and `.pi/prompts/*.md` with `{{var}}` expansion
-- `settings.json` merge (global + project): model, provider, tools, max_turns
-
-### Modes
-
-| Mode | Behavior |
-|------|----------|
-| text (default) | Interactive REPL or `-p` final text |
-| json (`--mode json`) | JSON lines: `user`, `assistant`, `tool_call`, `tool_result`, `done` |
-| rpc (`--mode rpc`) | JSONL stdin `{id,method,params}` → `prompt` / `ping` / `quit` |
-
-### Packages
-
-```bash
-pi install path:./local-pkg
-pi list
-pi remove <name>
-```
-
-Records paths under `~/.pi/agent/packages.json`. Packages may contain conventional `skills/` (and `prompts/`) directories.
-
-### Slash commands (interactive)
-
-`/help` `/quit` `/exit` `/session` `/new` `/name` `/model` `/compact` `/export` `/import` `/fork` `/clone` `/tree` `/reload` `/hotkeys` `/changelog` `/copy` `/login` `/logout` `/settings` `/resume`
-
-### CLI flags (upstream surface)
-
-```
--h/--help -v/--version -p/--print --mode text|json|rpc
--c/--continue -r/--resume --provider --model --api-key
---system-prompt --append-system-prompt --name/-n
---no-session --session --session-dir --fork
---tools/-t --exclude-tools/-xt --no-tools/-nt --no-builtin-tools
---thinking --export --skill --no-skills
---prompt-template --no-prompt-templates --no-context-files/-nc
---list-models --verbose --offline --approve/-a --no-approve
---mock-script @file messages...
-```
-
-## Examples
-
-### Offline print mode (mock)
+Use `-Dpython=python3` to choose the interpreter. The binary is `zig-out/bin/pi` (`pi.exe` on Windows). Add its directory to your path for the examples below, or run `zig build run -- --help`. For a deterministic demo, save this as `answers.json`:
 
 ```json
-[
-  {
-    "content": "Writing a file.",
-    "tool_calls": [
-      {
-        "id": "c1",
-        "name": "write",
-        "arguments": "{\"path\":\"out.txt\",\"content\":\"hello from pi\"}"
-      }
-    ]
-  },
-  { "content": "Done.", "tool_calls": [] }
-]
+[{"content":"Hello from the offline fixture."}]
 ```
 
-```bash
-./zig-out/bin/pi -p --mock-script mock.json "write a file"
+```sh
+pi --offline --mock-script answers.json --no-tools --no-session -p "hello"
+pi --list-models
+pi --help
 ```
 
-### Live API
+A scripted response is consumed per model turn. Running out of answers is an error. **Offline selects a mock provider, not a sandbox.** The default tools are `read,bash,edit,write`. They run automatically with the OS privileges of the process, including absolute paths and shell access. Do not run untrusted scripts or prompts with these defaults. `--no-tools` disables built-in tools. `--read-only --tools '*'` enables only `read,grep,find,ls`; this does not restrict file paths, prevent session saves, or keep file contents out of a request. Use an isolated account or sandbox when appropriate.
 
-```bash
-export OPENAI_API_KEY=sk-...
-./zig-out/bin/pi -p "List files using tools"
-./zig-out/bin/pi --provider anthropic -p "hello"
-./zig-out/bin/pi --provider google -p "hello"
+## Models and input
+
+- Choose `--provider openai|anthropic|google` and `--model ID`, or a combined `--model provider/ID`. The bundled catalog is a short list, not a live query. Switching models within a session stays on the same provider.
+- Use the matching `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`. The generic override `PI_API_KEY` applies across providers; prefer provider-specific keys. `PI_PROVIDER` and `PI_MODEL` supply defaults. `PI_MOCK_SCRIPT` overrides provider selection.
+- OpenAI defaults to Responses. OpenAI-compatible custom URLs default to Chat Completions. Override via `--api openai-responses` or `--api openai-completions`. A custom `--base-url` or `OPENAI_BASE_URL` requires a separate explicit `--api-key`: never pass real credentials on a shared command line. Requests do not follow redirects.
+- `-p` runs once. Piped stdin is prepended to the prompt; use `-i` for a scripted interactive session. Attach UTF-8 text with `@file`. Put literal option-like text after `--`. `--stream` emits incremental text from provider SSE. `--mode json` emits native JSONL events. `--max-turns N` caps provider calls, not wall time or token cost.
+- `--tools +grep,+find,+ls` extends the selected set. `--exclude-tools bash` excludes tools after selection. Tool filters apply to both advertised schemas and execution.
+- `read` supports one-based offset and limit. `edit` accepts `edits:[{oldText,newText}]` against one original file; changes must be unique and non-overlapping. `grep` supports `literal`, `ignoreCase`, `glob`, `context` and a bounded byte-oriented regex subset. `find` supports path globs with `**`.
+
+## Sessions and project resources
+
+The default agent directory is `~/.pi/agent`. Set `PI_AGENT_DIR` and `PI_SESSION_DIR` (or `--session-dir`) to separate this port from an existing install. Prompts, tool results and exports can contain sensitive information. The optional `/login` stores **plaintext** in `credentials`; prefer environment variables. `/logout [provider]` removes a stored credential, not an environment variable.
+
+- Use `--continue`, `--session PATH_OR_ID`, `--fork PATH_OR_ID` or `--no-session`. In the REPL, try `/help`, `/session`, `/tree`, `/fork`, `/clone`, `/compact`, `/resume`, `/new` and `/export`. Compaction is a local extractive summary, not a call to another model.
+- `pi --export session.jsonl view.html` and `pi --export-jsonl session.jsonl exchange.jsonl` are local operations. Both project **only the active branch**. Keep the original for full history. Pi v3 imports are read-only: subsequent saves use a separate native file. The exchange format omits some fields, see the [notes](docs/zig-port-verification.md).
+- Global `settings.json`, skills and prompts live under the agent directory. Project settings, instructions and resources are **off by default**. `--approve` trusts local resources, including ancestor instructions. This is not per-tool approval. Use `--no-context-files`, `--no-skills` or `--no-prompt-templates` as needed. Explicit `--skill` and `--prompt-template` accept local resources. `/reload` refreshes resources; `/commands` lists commands.
+- Local Markdown packages only: `pi install path:./my-package`, `pi list`, `pi update`, `pi remove NAME`. Add `--local` for project scope. Update validates references and does not download, run package scripts or execute extensions.
+
+## JSONL RPC
+
+Run `pi --mode rpc --no-session --no-tools --offline --mock-script answers.json` and send one object per line:
+
+```json
+{"id":"s","type":"get_state"}
+{"id":"q","type":"prompt","message":"hello"}
+{"id":"m","type":"get_messages"}
 ```
 
-### Sessions
+The default server processes commands in order. With `--rpc-async`, clients can query state, `steer`, `follow_up`, `get_queue`, `clear_queue` and `abort` while a prompt runs. Match responses by ID and consume interleaved events. Acknowledgement is not completion: wait for the terminal agent event before changing session or model. Aborts are cooperative at deltas or turn/tool boundaries; they cannot interrupt a blocking request or an already-running shell command. The old `{id,method,params}` envelope is also accepted. This is a local stdin/stdout protocol, **not** a network service.
 
-```bash
-./zig-out/bin/pi -p --session ./my.jsonl --mock-script mock.json "hello"
-./zig-out/bin/pi -c -p "continue that thought"
-```
+## Source
 
-## Comparison to upstream pi
-
-| Upstream pi | pi-zig |
-|-------------|--------|
-| TypeScript monorepo (pi-ai, pi-tui, extensions, packages) | Single Zig binary, stdlib only |
-| Full TUI + differential renderer | ANSI helpers + line-oriented REPL |
-| Multi-provider catalog, OAuth, subscriptions | OpenAI / Anthropic / Google HTTP + mock (API keys / credentials file) |
-| TS extensions + MCP | Not supported — use packages for skills/prompts |
-| Tree session UI, share, rich HTML export | JSONL tree + tip + simple HTML |
-| Permission popups, plan mode, sub-agents | Omitted (upstream core also omits MCP/sub-agents/plan mode) |
-| Project trust UI | `--approve` / `--no-approve` load or skip project `.pi` resources |
-
-### Honest remaining deltas (not advertised as shipped)
-
-- No browser OAuth / subscription login flows (use `/login provider key` or env API keys).
-- No TypeScript extension host, themes marketplace, or npm/git package lifecycle.
-- No pixel-perfect differential TUI; REPL is line-oriented.
-- Google path is text-oriented; OpenAI + Anthropic carry full tool calling.
-- Every **advertised** help flag, package subcommand, and slash command has a real handler (no stub no-ops).
-
-## License
-
-MIT (aligned with upstream pi).
+`src/root.zig` exposes the `pi_zig` module. `src/ai/` implements provider codecs, streaming and transport; `src/agent/` handles turns, tools, queues and the session tree; `src/coding_agent/` handles modes, resources, commands and exports; `src/tui/` contains the terminal renderer. `tests/cli.py` drives the installed executable. See the [verification notes](docs/zig-port-verification.md) for build targets and limitations.

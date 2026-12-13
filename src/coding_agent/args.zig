@@ -310,7 +310,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  PI_AGENT_DIR, PI_SESSION_DIR
         \\
         \\Interactive slash commands:
-        \\  /help /quit /exit /session /new /name /model /compact /export
+        \\  /help /quit /exit /session /new /name /model /compact /export /export-jsonl
         \\  /import /fork /clone /tree /reload /hotkeys /changelog /copy
         \\  /login /logout /settings /resume /commands /thinking /skill:<name>
         \\

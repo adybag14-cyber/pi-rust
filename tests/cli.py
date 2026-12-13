@@ -1,4 +1,4 @@
-"""Black-box, network-free checks. Build with Zig 0.16 first, then python tests/cli.py."""
+"""Black-box, offline checks (loopback fixtures only). Run: zig build test-cli."""
 
 import http.server
 import json

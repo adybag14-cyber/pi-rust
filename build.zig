@@ -51,4 +51,18 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+
+    // Optional black-box tests exercise the actual installed native executable.
+    // Neither the default build nor unit tests require Python or network access.
+    const python = b.option([]const u8, "python", "Python 3.10+ executable for CLI tests") orelse
+        if (@import("builtin").os.tag == .windows) "python" else "python3";
+    const cli_tests = b.addSystemCommand(&.{ python, "-I", "-B" });
+    cli_tests.addFileArg(b.path("tests/cli.py"));
+    cli_tests.setEnvironmentVariable("PI_TEST_BIN", b.getInstallPath(.bin, exe.out_filename));
+    cli_tests.step.dependOn(b.getInstallStep());
+    const cli_step = b.step("test-cli", "Run offline native CLI tests (requires Python 3.10+)");
+    cli_step.dependOn(&cli_tests.step);
+    const check_step = b.step("check", "Run unit and native CLI tests");
+    check_step.dependOn(test_step);
+    check_step.dependOn(cli_step);
 }
