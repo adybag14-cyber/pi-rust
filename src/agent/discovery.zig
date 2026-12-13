@@ -84,7 +84,7 @@ fn inspect(
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.inode != before.inode or stat.size != before.size or stat.mtime.nanoseconds != header.mtime_ns) return error.SessionChanged;
-    if (stat.size >= session.Session.max_session_bytes) return error.SessionTooLarge;
+    if (stat.size > session.Session.max_session_bytes) return error.SessionTooLarge;
     if (stat.size > budget.remaining) {
         budget.truncated = true;
         return null;

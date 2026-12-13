@@ -593,12 +593,22 @@ pub const Session = struct {
 
     pub const max_session_bytes = 32 * 1024 * 1024;
 
+    // Zig 0.16 returns StreamTooLong when the limit is *reached*. A
+    // successful save at exactly 32 MiB must still be readable by resume,
+    // change detection, discovery, usage inspection and archive conversion.
+    fn readBytes(gpa: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+        return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes + 1)) catch |err| switch (err) {
+            error.StreamTooLong => error.SessionTooLarge,
+            else => err,
+        };
+    }
+
     pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
         return loadAt(gpa, io, path, null);
     }
 
     pub fn loadAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !Session {
-        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes));
+        const raw = try readBytes(gpa, io, path);
         defer gpa.free(raw);
         var loaded = try parseAt(gpa, raw, leaf, false);
         loaded.saved_hash = digest(raw);
@@ -606,6 +616,7 @@ pub const Session = struct {
     }
 
     pub fn parseJsonl(gpa: std.mem.Allocator, raw: []const u8) !Session {
+        if (raw.len > max_session_bytes) return error.SessionTooLarge;
         return parseAt(gpa, raw, null, false);
     }
 
@@ -636,7 +647,7 @@ pub const Session = struct {
     /// Explicit conversion only. Unlike regular session loading, this reads
     /// all branches of a Pi archive. Never use it for automatic resume.
     pub fn loadTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
-        const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes));
+        const raw = try readBytes(gpa, io, path);
         defer gpa.free(raw);
         return parseAt(gpa, raw, null, true);
     }
@@ -974,7 +985,7 @@ pub fn fileUsageByModel(gpa: std.mem.Allocator, io: Io, path: []const u8) !FileM
 }
 
 fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounting.File, groups: ?*accounting.Builder) ![]const Branch {
-    const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(Session.max_session_bytes));
+    const raw = try Session.readBytes(arena, io, path);
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
     var legacy = false;
@@ -1474,7 +1485,7 @@ pub const Store = struct {
             };
             return error.SessionChanged;
         }
-        const raw = Io.Dir.cwd().readFileAlloc(io, path, self.session.gpa, .limited(Session.max_session_bytes)) catch |err| switch (err) {
+        const raw = Session.readBytes(self.session.gpa, io, path) catch |err| switch (err) {
             error.FileNotFound => return error.SessionChanged,
             else => return err,
         };

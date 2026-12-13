@@ -1448,6 +1448,25 @@ class Cli(unittest.TestCase):
         view, = self.rpc({"type":"get_model_stats"},flags=("--no-session","--session","counts.jsonl"))
         self.assertEqual(view["data"],dict(scope="stored_messages",byModel=file["byModel"]))
 
+    def test_session_limit_is_inclusive_on_read_and_rejects_one_extra_byte(self):
+        path = self.root / "boundary.jsonl"
+        header = b'{"type":"header","id":"limit","cwd":"."}\n'
+        block = b" " * 1048576
+        with path.open("wb") as f:
+            f.write(header)
+            f.write(block[len(header):])
+            for _ in range(31):
+                f.write(block)
+        self.assertEqual(path.stat().st_size, 32*1024*1024)
+        report = self.pi("--session-stats",path,"--mode","json",mock=False)
+        self.assertEqual(json.loads(report.stdout)["entries"],0)
+        with path.open("ab") as f:
+            f.write(b" ")
+        too_large = self.pi("--session-stats",path,"--mode","json",mock=False,ok=False)
+        self.assertIn("SessionTooLarge",too_large.stderr)
+        self.assertEqual(path.stat().st_size, 32*1024*1024+1)
+        self.assertFalse(self.store.exists())
+
     def test_whole_file_stats_exclude_native_compaction_replays(self):
         self.answers(*[{"content":"answer","usage":{"input":7,"output":3}}]*5)
         self.pi("--session","test.jsonl","-i",stdin="hi\n"*5 + "/compact\n/quit\n")
