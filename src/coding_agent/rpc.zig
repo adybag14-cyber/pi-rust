@@ -34,11 +34,14 @@ fn str(obj: Value, key: []const u8) ![]const u8 {
     return v.string;
 }
 
+var output_lock: Io.Mutex = .init;
 fn send(io: Io, data: anytype) !void {
     var out: Io.Writer.Allocating = .init(std.heap.page_allocator);
     defer out.deinit();
     try std.json.Stringify.value(data, options, &out.writer);
     try out.writer.writeByte('\n');
+    output_lock.lockUncancelable(io);
+    defer output_lock.unlock(io);
     try Io.File.stdout().writeStreamingAll(io, out.written());
 }
 
@@ -124,11 +127,86 @@ const Model = struct {
     name: []const u8,
 };
 
+const Running = struct {
+    storage: std.heap.ArenaAllocator,
+    prompt: []const u8,
+    id: []const u8,
+    name: []const u8,
+    path: ?[]const u8,
+};
 pub const Server = struct {
     live: *live_state.LiveState,
     store: *session.Store,
     client: ai.ModelClient,
     provider: []const u8,
+
+    queue: agent.inbox.Inbox,
+    concurrent: bool = false,
+    worker: ?Io.Future(anyerror!void) = null,
+    ready: Io.Event = .unset,
+    current: ?Running = null,
+
+    pub fn join(self: *Server) !void {
+        if (self.worker) |*f| {
+            defer {
+                self.worker = null;
+                self.current.?.storage.deinit();
+                self.current = null;
+            }
+            try f.await(self.live.io);
+        }
+    }
+    pub fn deinit(self: *Server) void {
+        self.join() catch {};
+        self.queue.deinit();
+    }
+
+    fn background(self: *Server) anyerror!void {
+        self.ready.waitUncancelable(self.live.io);
+        defer self.queue.finish();
+        var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
+        defer scratch.deinit();
+        try self.executePrompt(scratch.allocator(), self.current.?.prompt);
+    }
+    fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8) !void {
+        const io = self.live.io;
+        self.runPrompt(arena, prompt) catch |err| {
+            self.queue.finish();
+            try send(io, .{ .type = "error", .@"error" = @errorName(err) });
+            try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+        };
+    }
+
+    fn start(self: *Server, req: Request, arena: Allocator, prompt: []const u8) !void {
+        const sess = &self.store.session;
+        self.queue.begin((try sess.branchEntries(arena)).len);
+        if (!self.concurrent) {
+            defer self.queue.finish();
+            try req.ok(.{ .disposition = "started" });
+            return self.executePrompt(arena, prompt);
+        }
+        // Preflight may fail, so do not acknowledge until a worker exists. Its
+        // gate orders the response before the first emitted agent event.
+        {
+            errdefer self.queue.finish();
+            var storage = std.heap.ArenaAllocator.init(self.live.gpa);
+            errdefer storage.deinit();
+            const a = storage.allocator();
+            const owned = try a.dupe(u8, prompt);
+            const id = try a.dupe(u8, sess.id);
+            const name = try a.dupe(u8, sess.name);
+            const path = if (self.store.path) |p| try a.dupe(u8, p) else null;
+            self.current = .{ .storage = storage, .prompt = owned, .id = id, .name = name, .path = path };
+            errdefer self.current = null;
+            self.ready.reset();
+            self.worker = try self.live.io.concurrent(background, .{self});
+        }
+        defer self.ready.set(self.live.io);
+        req.ok(.{ .disposition = "started" }) catch |err| {
+            _ = self.queue.abort();
+            return err;
+        };
+    }
 
     fn model(self: *Server) Model {
         const id = self.live.model_display.* orelse "";
@@ -150,6 +228,7 @@ pub const Server = struct {
             return true;
         };
         if (obj == .object and obj.object.contains("method") and !obj.object.contains("type")) {
+            try self.join();
             return self.legacy(arena, text);
         }
         if (obj != .object) {
@@ -168,9 +247,11 @@ pub const Server = struct {
             return true;
         };
         if (eq(req.command, "quit") or eq(req.command, "exit")) {
+            try self.join();
             try req.ok({});
             return false;
         }
+        if (self.worker != null and !self.queue.busy()) try self.join();
         self.dispatch(arena, req, obj) catch |err| try req.fail(@errorName(err));
         return true;
     }
@@ -212,22 +293,55 @@ pub const Server = struct {
     fn dispatch(self: *Server, arena: Allocator, req: Request, obj: Value) !void {
         const cmd = req.command;
         const io = self.live.io;
-        const sess = &self.store.session;
-        if (eq(cmd, "prompt")) {
+        const running = self.worker != null;
+        if (eq(cmd, "get_state")) {
+            const curr = self.current;
+            const name = if (curr) |c| c.name else self.store.session.name;
+            return req.ok(.{
+                .model = self.model(),
+                .sessionFile = if (curr) |c| c.path else self.store.path,
+                .sessionId = if (curr) |c| c.id else self.store.session.id,
+                .sessionName = if (name.len == 0) null else name,
+                .isStreaming = running,
+                .isCompacting = false,
+                .steeringMode = @tagName(self.queue.modeFor(.steer)),
+                .followUpMode = @tagName(self.queue.modeFor(.followUp)),
+                .thinkingLevel = self.live.thinking orelse "off",
+                .autoCompactionEnabled = self.live.agent_cfg.auto_compact,
+                .messageCount = if (running) self.queue.message_count.load(.acquire) else (try self.store.session.branchEntries(arena)).len,
+                .pendingMessageCount = self.queue.count(),
+            });
+        }
+        if (eq(cmd, "clear_queue")) return req.ok(try self.queue.snapshot(arena, true));
+        if (eq(cmd, "get_queue")) return req.ok(try self.queue.snapshot(arena, false));
+        if (eq(cmd, "abort")) {
+            const requested = self.queue.abort();
+            return req.ok(.{ .abortRequested = requested, .mode = "cooperative" });
+        }
+        if (eq(cmd, "set_steering_mode") or eq(cmd, "set_follow_up_mode")) {
+            const mode = std.meta.stringToEnum(agent.inbox.Mode, try str(obj, "mode")) orelse return error.InvalidQueueMode;
+            self.queue.setMode(if (eq(cmd, "set_steering_mode")) .steer else .followUp, mode);
+            return req.ok({});
+        }
+        if (eq(cmd, "prompt") or eq(cmd, "steer") or eq(cmd, "follow_up")) {
             const prompt = try live_state.expand(self.live, arena, try str(obj, "message"), self.provider);
             if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return error.EmptyPrompt;
-            if (obj.object.get("images")) |images| {
-                if (images != .array or images.array.items.len > 0) return error.ImagesNotSupported;
-            }
-            // One request at a time. An acknowledged prompt always finishes with
-            // an agent_end event, including model errors, never a second reply.
-            try req.ok(.{ .disposition = "started" });
-            self.runPrompt(arena, prompt) catch |err| {
-                try send(io, .{ .type = "error", .@"error" = @errorName(err) });
-                try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
-            };
-            return;
+            if (obj.object.get("images")) |images| if (images != .array or images.array.items.len > 0) return error.ImagesNotSupported;
+            const is_prompt = eq(cmd, "prompt");
+            const behavior = if (obj.object.contains("streamingBehavior"))
+                std.meta.stringToEnum(agent.inbox.Kind, try str(obj, "streamingBehavior")) orelse return error.InvalidQueueBehavior
+            else
+                null;
+            if (is_prompt and !running) return self.start(req, arena, prompt);
+            const kind: agent.inbox.Kind = if (is_prompt) behavior orelse return error.AlreadyStreaming else if (eq(cmd, "steer")) .steer else .followUp;
+            try self.queue.push(kind, prompt, is_prompt);
+            return req.ok(.{ .disposition = "queued" });
         }
+        // No other handler may access the mutable session/client while the
+        // worker owns it. In normal batch mode requests are processed in order.
+        if (running) return error.AgentBusy;
+        if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model"))) return error.PendingMessages;
+        const sess = &self.store.session;
         if (eq(cmd, "get_commands")) {
             const commands: []const resources.Command = if (self.live.snapshot) |snap| snap.commands else &.{};
             return req.ok(.{ .commands = commands });
@@ -250,23 +364,6 @@ pub const Server = struct {
                 return req.ok(.{ .level = next });
             }
             return error.InvalidThinkingLevel;
-        }
-        if (eq(cmd, "get_state")) {
-            const branch = try sess.branchEntries(arena);
-            return req.ok(.{
-                .model = self.model(),
-                .sessionFile = self.store.path,
-                .sessionId = sess.id,
-                .sessionName = if (sess.name.len == 0) null else sess.name,
-                .isStreaming = false,
-                .isCompacting = false,
-                .steeringMode = "one-at-a-time",
-                .followUpMode = "one-at-a-time",
-                .thinkingLevel = self.live.thinking orelse "off",
-                .autoCompactionEnabled = self.live.agent_cfg.auto_compact,
-                .messageCount = branch.len,
-                .pendingMessageCount = @as(usize, 0),
-            });
         }
         if (eq(cmd, "get_last_assistant_text")) return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
         if (eq(cmd, "get_messages")) {
@@ -368,7 +465,6 @@ pub const Server = struct {
             try html.writeFile(arena, io, sess, self.store.path, path);
             return req.ok(.{ .path = path });
         }
-        if (eq(cmd, "clear_queue")) return req.ok(.{ .steering = [_][]const u8{}, .followUp = [_][]const u8{} });
         return error.UnsupportedCommand;
     }
 
@@ -422,20 +518,28 @@ pub const Server = struct {
 
     fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8) !void {
         const io = self.live.io;
-        var events = Events{ .arena = arena, .io = io };
+        var events = Events{ .arena = arena, .io = io, .queue = &self.queue };
         try send(io, .{ .type = "agent_start" });
         try send(io, .{ .type = "turn_start" });
-        var result = try agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, self.live.agent_cfg.*, Events.accept, &events);
+        var cfg = self.live.agent_cfg.*;
+        cfg.inbox = &self.queue;
+        var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, cfg, Events.accept, &events) catch |err| {
+            // Preserve completed calls and tool results across provider failures.
+            try self.store.save(io);
+            return err;
+        };
         defer result.deinit(self.live.gpa);
         try self.store.save(io);
         if (events.err) |err| return err;
         try events.endTurn();
         if (result.hit_turn_limit) return error.TurnLimit;
+        self.queue.finish();
         try send(io, .{ .type = "agent_end", .messages = events.messages.items });
     }
 };
 
 const Events = struct {
+    queue: *agent.inbox.Inbox,
     arena: Allocator,
     io: Io,
     err: ?anyerror = null,
@@ -479,6 +583,11 @@ const Events = struct {
             return;
         }
         const e = event.entry orelse return;
+        _ = self.queue.message_count.fetchAdd(1, .release);
+        if (event.kind == .user and self.previous != null) {
+            try self.endTurn();
+            try send(self.io, .{ .type = "turn_start" });
+        }
         if (event.kind == .assistant) {
             if (self.previous != null) {
                 try self.endTurn();

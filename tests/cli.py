@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import queue
 import subprocess
 import tempfile
 import threading
@@ -593,6 +594,152 @@ class Cli(unittest.TestCase):
     def sse(*frames):
         return "".join("data: " + (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
                        + "\r\n\r\n" for v in frames).encode()
+
+    def test_queue_cannot_cross_session_or_run_past_turn_limit(self):
+        events = self.rpc(
+            {"type": "follow_up", "message": "defer"},
+            {"type": "new_session"},
+            {"type": "prompt", "message": "first"},
+            {"type": "get_queue"},
+            {"type": "get_messages"},
+            flags=("--no-session", "--max-turns", "1"),
+        )
+        self.assertEqual(events[1]["error"], "PendingMessages")
+        self.assertTrue(any(e["type"] == "agent_end" and e["error"] == "TurnLimit" for e in events))
+        self.assertEqual(events[-2]["data"]["followUp"], ["defer"])
+        self.assertEqual(len(events[-1]["data"]["messages"]), 2)
+
+    def test_idle_queues_modes_and_clear_are_not_noops(self):
+        out = self.rpc(
+            {"type": "steer", "message": "s1"},
+            {"type": "follow_up", "message": "f1"},
+            {"type": "steer", "message": "s2"},
+            {"type": "get_state"},
+            {"type": "set_steering_mode", "mode": "all"},
+            {"type": "set_follow_up_mode", "mode": "invalid"},
+            {"type": "get_state"},
+            {"type": "clear_queue"},
+            {"type": "get_queue"},
+            {"type": "get_state"},
+            flags=("--no-session",),
+        )
+        self.assertEqual(out[0]["data"]["disposition"], "queued")
+        self.assertEqual(out[3]["data"]["pendingMessageCount"], 3)
+        self.assertFalse(out[5]["success"])
+        self.assertEqual(out[6]["data"]["steeringMode"], "all")
+        self.assertEqual(out[6]["data"]["followUpMode"], "one-at-a-time")
+        self.assertEqual(out[7]["data"], {"steering": ["s1", "s2"], "followUp": ["f1"]})
+        self.assertEqual(out[8]["data"], {"steering": [], "followUp": []})
+        self.assertEqual(out[9]["data"]["pendingMessageCount"], 0)
+
+    def live_rpc(self, cancel):
+        gate = threading.Event()
+
+        def delta(t):
+            return {"choices": [{"delta": {"content": t}}]}
+
+        def end(t):
+            return {"choices": [{"delta": {"content": t}, "finish_reason": "stop"}]}
+
+        def gated(handler):
+            head = self.sse(delta("part"))
+            tail = self.sse(end("ial"), "[DONE]")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(head) + len(tail)))
+            handler.end_headers()
+            handler.wfile.write(head)
+            handler.wfile.flush()
+            gate.wait(8)
+            handler.wfile.write(tail)
+
+        url, seen = self.endpoint([
+            (200, gated),
+            (200, self.sse(end("steered answer"), "[DONE]")),
+            (200, self.sse(end("follow-up answer"), "[DONE]")),
+        ])
+        events, output = [], queue.Queue()
+        with subprocess.Popen(
+            [PI, "--mode", "rpc", "--rpc-async", "--stream", "--provider", "openai",
+             "--base-url", url, "--api-key", "dummy", "--session", "live.jsonl", "--no-tools"],
+            cwd=self.root, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, encoding="utf-8",
+        ) as proc:
+            def submit(kind, **fields):
+                proc.stdin.write(json.dumps({"type": kind, "id": kind, **fields}) + "\n")
+                proc.stdin.flush()
+
+            def read_events():
+                for line in proc.stdout:
+                    output.put(line)
+                output.put(None)
+
+            def wait_for(kind, command=None):
+                while True:
+                    line = output.get(timeout=5)
+                    self.assertIsNotNone(line, "RPC closed unexpectedly")
+                    event = json.loads(line)
+                    events.append(event)
+                    if event["type"] == kind and (not command or event.get("command") == command):
+                        return event
+
+            consume = threading.Thread(target=read_events, daemon=True)
+            consume.start()
+            try:
+                submit("prompt", message="begin")
+                self.assertEqual(wait_for("response", "prompt")["data"]["disposition"], "started")
+                self.assertEqual(wait_for("message_update")["assistantMessageEvent"]["delta"], "part")
+                submit("set_steering_mode", mode="all")
+                submit("steer", message="a")
+                submit("prompt", message="b", streamingBehavior="steer")
+                submit("follow_up", message="last")
+                submit("get_state")
+                state = wait_for("response", "get_state")["data"]
+                self.assertEqual(state["pendingMessageCount"], 3)
+                self.assertTrue(state["isStreaming"])
+                self.assertEqual(state["messageCount"], 1)
+                submit("new_session")
+                self.assertEqual(wait_for("response", "new_session")["error"], "AgentBusy")
+                submit("prompt", message="must not run")
+                self.assertEqual(wait_for("response", "prompt")["error"], "AlreadyStreaming")
+                if cancel:
+                    submit("abort")
+                    self.assertTrue(wait_for("response", "abort")["data"]["abortRequested"])
+                gate.set()
+                done = wait_for("agent_end")
+                submit("get_state")
+                state = wait_for("response", "get_state")["data"]
+                self.assertFalse(state["isStreaming"])
+                self.assertEqual(state["pendingMessageCount"], 0)
+                if cancel:
+                    self.assertEqual(done["error"], "Aborted")
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual(state["messageCount"], 1)
+                else:
+                    self.assertEqual(len(seen), 3)
+                    self.assertEqual(state["messageCount"], 7)
+                    self.assertEqual(sum(x["type"] == "turn_start" for x in events), 3)
+                    self.assertEqual(sum(x["type"] == "turn_end" for x in events), 3)
+                    self.assertEqual([m["content"] for m in seen[1][2]["messages"][-2:]], ["a", "b"])
+                    self.assertEqual(seen[2][2]["messages"][-1]["content"], "last")
+                submit("quit")
+                wait_for("response", "quit")
+            finally:
+                gate.set()
+                proc.stdin.close()
+                proc.wait(timeout=12)
+                consume.join(2)
+            errors = proc.stderr.read()
+            self.assertEqual(proc.returncode, 0, errors)
+            self.assertNotIn("leaked", errors)
+            stored = self.rows(self.root / "live.jsonl")
+            self.assertEqual(len(stored), 2 if cancel else 8)
+
+    def test_live_rpc_steering_and_follow_up(self):
+        self.live_rpc(False)
+
+    def test_live_rpc_cooperative_abort(self):
+        self.live_rpc(True)
 
     def test_chat_stream_releases_text_before_server_finishes(self):
         first = self.sse({"choices": [{"delta": {"content": "early"}}]})

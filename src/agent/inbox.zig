@@ -1,0 +1,186 @@
+//! Bounded per-session RPC input queues. Only the agent worker touches the
+//! session; control requests exchange owned strings at safe turn boundaries.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const List = std.ArrayList([]const u8);
+
+pub const Mode = enum { all, @"one-at-a-time" };
+pub const Kind = enum { steer, followUp };
+
+pub const Batch = struct {
+    items: []const []const u8,
+    allocator: Allocator,
+
+    pub fn deinit(self: Batch) void {
+        for (self.items) |item| self.allocator.free(item);
+        self.allocator.free(self.items);
+    }
+};
+
+pub const Snapshot = struct {
+    steering: []const []const u8,
+    followUp: []const []const u8,
+};
+
+const Channel = struct {
+    pending: List = .empty,
+    mode: Mode = .@"one-at-a-time",
+
+    fn discard(self: *Channel, a: Allocator) void {
+        for (self.pending.items) |item| a.free(item);
+        self.pending.clearRetainingCapacity();
+    }
+    fn copy(self: *Channel, arena: Allocator) ![]const []const u8 {
+        const items = try arena.alloc([]const u8, self.pending.items.len);
+        for (self.pending.items, 0..) |item, i| items[i] = try arena.dupe(u8, item);
+        return items;
+    }
+};
+
+pub const Inbox = struct {
+    io: Io,
+    gpa: Allocator,
+    mu: Io.Mutex = .init,
+    steering: Channel = .{},
+    follow: Channel = .{},
+    bytes: usize = 0,
+    active: std.atomic.Value(bool) = .init(false),
+    canceled: std.atomic.Value(bool) = .init(false),
+    message_count: std.atomic.Value(usize) = .init(0),
+
+    pub fn deinit(self: *Inbox) void {
+        std.debug.assert(!self.busy());
+        self.discard();
+        self.steering.pending.deinit(self.gpa);
+        self.follow.pending.deinit(self.gpa);
+        self.* = undefined;
+    }
+    fn discard(self: *Inbox) void {
+        self.steering.discard(self.gpa);
+        self.follow.discard(self.gpa);
+        self.bytes = 0;
+    }
+    pub fn begin(self: *Inbox, initial_count: usize) void {
+        std.debug.assert(!self.busy());
+        self.message_count.store(initial_count, .release);
+        self.canceled.store(false, .release);
+        self.active.store(true, .release);
+    }
+    pub fn busy(self: *Inbox) bool {
+        return self.active.load(.acquire);
+    }
+    pub fn finish(self: *Inbox) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.active.store(false, .release);
+    }
+    pub fn aborted(self: *Inbox) bool {
+        return self.canceled.load(.acquire);
+    }
+    pub fn abort(self: *Inbox) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.busy()) return false;
+        self.canceled.store(true, .release);
+        self.discard();
+        return true;
+    }
+    pub fn count(self: *Inbox) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.len();
+    }
+    fn len(self: *Inbox) usize {
+        return self.steering.pending.items.len + self.follow.pending.items.len;
+    }
+    pub fn setMode(self: *Inbox, kind: Kind, mode: Mode) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.channel(kind).mode = mode;
+    }
+    pub fn modeFor(self: *Inbox, kind: Kind) Mode {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.channel(kind).mode;
+    }
+    fn channel(self: *Inbox, kind: Kind) *Channel {
+        return if (kind == .steer) &self.steering else &self.follow;
+    }
+    pub fn push(self: *Inbox, kind: Kind, text: []const u8, require_busy: bool) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (require_busy and !self.busy()) return error.TurnAlreadyFinished;
+        if (self.busy() and self.aborted()) return error.Aborting;
+        if (text.len == 0) return error.EmptyPrompt;
+        if (self.len() >= 64 or text.len > 8 * 1024 * 1024 - self.bytes) return error.QueueFull;
+        const owned = try self.gpa.dupe(u8, text);
+        errdefer self.gpa.free(owned);
+        try self.channel(kind).pending.append(self.gpa, owned);
+        self.bytes += text.len;
+    }
+    pub fn snapshot(self: *Inbox, arena: Allocator, clear: bool) !Snapshot {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
+        if (clear) self.discard();
+        return result;
+    }
+
+    /// Steering is delivered after a complete batch of tool results. Follow-up
+    /// is delivered only when the model has stopped and no steering is pending.
+    pub fn pop(self: *Inbox, final: bool) !?Batch {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.aborted()) return error.Aborted;
+        const selected = if (self.steering.pending.items.len != 0) &self.steering else if (final) &self.follow else return null;
+        if (selected.pending.items.len == 0) {
+            // Close admission under the same lock as the last queue check.
+            if (final) self.active.store(false, .release);
+            return null;
+        }
+        const n = if (selected.mode == .all) selected.pending.items.len else 1;
+        const batch = try self.gpa.alloc([]const u8, n);
+        for (batch) |*item| {
+            item.* = selected.pending.orderedRemove(0);
+            self.bytes -= item.len;
+        }
+        return .{ .allocator = self.gpa, .items = batch };
+    }
+};
+
+test "steering precedes follow-up, drains by mode, clear copies into request memory" {
+    const a = std.testing.allocator;
+    var queue = Inbox{ .gpa = a, .io = std.testing.io };
+    defer queue.deinit();
+    queue.begin(0);
+    defer queue.finish();
+    try queue.push(.followUp, "after", true);
+    try queue.push(.steer, "first", true);
+    try queue.push(.steer, "second", true);
+    queue.setMode(.steer, .all);
+    const batch = (try queue.pop(false)).?;
+    defer batch.deinit();
+    try std.testing.expectEqualStrings("second", batch.items[1]);
+    try std.testing.expect(try queue.pop(false) == null);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const status = try queue.snapshot(scratch.allocator(), true);
+    try std.testing.expectEqualStrings("after", status.followUp[0]);
+    try std.testing.expect(try queue.pop(true) == null);
+    try std.testing.expectError(error.TurnAlreadyFinished, queue.push(.steer, "too late", true));
+}
+test "abort clears pending input and leaves independent runs reusable" {
+    var queue = Inbox{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer queue.deinit();
+    queue.begin(0);
+    defer queue.finish();
+    for (0..64) |_| try queue.push(.steer, "x", true);
+    try std.testing.expectError(error.QueueFull, queue.push(.steer, "x", true));
+    try std.testing.expect(queue.abort());
+    try std.testing.expectEqual(@as(usize, 0), queue.count());
+    try std.testing.expectError(error.Aborted, queue.pop(false));
+    queue.finish();
+    queue.begin(0);
+    try std.testing.expect(!queue.aborted());
+}

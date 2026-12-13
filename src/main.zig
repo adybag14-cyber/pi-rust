@@ -327,8 +327,12 @@ fn start(init: std.process.Init) !void {
             .store = &store,
             .client = client,
             .provider = provider.name(),
+            .queue = .{ .gpa = gpa, .io = io },
+            .concurrent = cli.rpc_async,
         };
+        defer server.deinit();
         try runRpcMode(gpa, io, &server);
+        try server.join();
         return;
     }
 

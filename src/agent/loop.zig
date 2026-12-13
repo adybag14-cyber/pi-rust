@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const tools = @import("tools.zig");
 const session_mod = @import("session.zig");
+const Inbox = @import("inbox.zig").Inbox;
 const ai = @import("../ai/root.zig");
 
 pub const default_system_prompt =
@@ -13,6 +14,7 @@ pub const default_system_prompt =
 pub const AgentConfig = struct {
     max_turns: usize = 16,
     auto_compact: bool = false,
+    inbox: ?*Inbox = null,
     system_prompt: []const u8 = default_system_prompt,
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
@@ -47,9 +49,11 @@ pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
 
 const DeltaBridge = struct {
     handler: ?EventHandler,
+    inbox: ?*Inbox,
     ctx: ?*anyopaque,
     fn receive(raw: ?*anyopaque, part: []const u8) anyerror!void {
         const self: *DeltaBridge = @ptrCast(@alignCast(raw.?));
+        if (self.inbox) |q| if (q.aborted()) return error.Aborted;
         emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part });
     }
 };
@@ -65,6 +69,25 @@ pub const RunResult = struct {
     }
 };
 
+fn appendUser(io: Io, sess: *session_mod.Session, user_message: []const u8, on_event: ?EventHandler, event_ctx: ?*anyopaque) !void {
+    const parent = sess.lastEntryId();
+    const user_id = try sess.append(.{
+        .id = "",
+        .parent_id = parent,
+        .role = "user",
+        .content = user_message,
+        .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+    });
+    emit(on_event, event_ctx, .{ .kind = .user, .text = user_message, .entry = sess.entry(user_id) });
+}
+
+fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, on_event: ?EventHandler, ctx: ?*anyopaque) !bool {
+    const batch = try q.pop(final) orelse return false;
+    defer batch.deinit();
+    for (batch.items) |text| try appendUser(io, sess, text, on_event, ctx);
+    return true;
+}
+
 pub fn run(
     gpa: std.mem.Allocator,
     io: Io,
@@ -79,17 +102,16 @@ pub fn run(
     if (config.auto_compact and sess.entries.items.len >= 80) {
         const active = try sess.branchEntries(gpa);
         defer gpa.free(active);
-        if (active.len >= 80) try @import("compaction.zig").compact(sess, .{ .keep_recent = 20 });
+        if (active.len >= 80) {
+            try @import("compaction.zig").compact(sess, .{ .keep_recent = 20 });
+            if (config.inbox) |queue| {
+                const compacted = try sess.branchEntries(gpa);
+                defer gpa.free(compacted);
+                queue.message_count.store(compacted.len, .release);
+            }
+        }
     }
-    const parent = sess.lastEntryId();
-    const user_id = try sess.append(.{
-        .id = "",
-        .parent_id = parent,
-        .role = "user",
-        .content = user_message,
-        .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
-    });
-    emit(on_event, event_ctx, .{ .kind = .user, .text = user_message, .entry = sess.entry(user_id) });
+    try appendUser(io, sess, user_message, on_event, event_ctx);
 
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
     defer gpa.free(schemas);
@@ -99,12 +121,14 @@ pub fn run(
     errdefer gpa.free(last_text);
 
     while (turns < config.max_turns) : (turns += 1) {
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
         const chat = try buildChatMessages(gpa, sess, config);
         defer freeChatMessages(gpa, chat);
 
-        var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx };
+        var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox };
         var response = if (config.stream) try client.stream(gpa, chat, schemas, .{ .ptr = &bridge, .emitFn = DeltaBridge.receive }) else try client.complete(gpa, chat, schemas);
         defer response.deinit(gpa);
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
 
         var tool_calls_json: ?[]u8 = null;
         defer if (tool_calls_json) |t| gpa.free(t);
@@ -133,6 +157,16 @@ pub fn run(
         emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content, .entry = sess.entry(assistant_id) });
 
         if (response.tool_calls.len == 0) {
+            if (config.inbox) |q| {
+                if (turns + 1 >= config.max_turns) {
+                    q.finish();
+                    if (q.aborted()) return error.Aborted;
+                    if (q.count() != 0) {
+                        turns += 1;
+                        break;
+                    }
+                } else if (try receiveQueued(io, sess, q, true, on_event, event_ctx)) continue;
+            }
             emit(on_event, event_ctx, .{ .kind = .done, .text = last_text });
             return .{
                 .final_text = last_text,
@@ -146,7 +180,9 @@ pub fn run(
             emit(on_event, event_ctx, .{ .kind = .tool_call, .name = tc.name, .id = tc.id, .text = tc.arguments });
 
             var result: tools.ToolResult = undefined;
-            if (!config.tool_filter.isEnabled(tc.name)) {
+            if (config.inbox != null and config.inbox.?.aborted()) {
+                result = .{ .content = try gpa.dupe(u8, "Aborted before execution"), .is_error = true };
+            } else if (!config.tool_filter.isEnabled(tc.name)) {
                 result = .{
                     .content = try std.fmt.allocPrint(gpa, "tool disabled: {s}", .{tc.name}),
                     .is_error = true,
@@ -167,6 +203,10 @@ pub fn run(
                 .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
             });
             emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content, .is_error = result.is_error, .entry = sess.entry(result_id) });
+        }
+        if (config.inbox) |q| {
+            if (q.aborted()) return error.Aborted;
+            if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, on_event, event_ctx);
         }
     }
 
