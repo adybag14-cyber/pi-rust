@@ -38,6 +38,7 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        try @import("../ai/wire.zig").checkJson(arena, line);
         const data = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
         const id = try string(data, "id");
         if (id.len == 0) return error.InvalidSession;

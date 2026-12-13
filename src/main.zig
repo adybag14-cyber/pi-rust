@@ -71,14 +71,29 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Resolve provider / model / keys
-    var provider = ai.resolveProvider(cli.provider orelse settings.provider, environ);
+    // Parse provider/id only for recognized Pi providers; other model names may
+    // contain slashes on an OpenAI-compatible custom host.
+    if (cli.model) |model_id| {
+        if (std.mem.indexOfScalar(u8, model_id, '/')) |slash| {
+            const prefix = model_id[0..slash];
+            if (ai.Provider.fromString(prefix)) |specified| {
+                if (cli.provider) |p| if (ai.Provider.fromString(p) != specified) return error.ProviderMismatch;
+                cli.provider = prefix;
+                cli.model = model_id[slash + 1 ..];
+            }
+        }
+        if (cli.model.?.len == 0) return error.InvalidModel;
+    }
+    const chosen_provider = cli.provider orelse settings.provider orelse environ.get(config.ENV_PROVIDER);
+    if (chosen_provider) |p| if (ai.Provider.fromString(p) == null) return error.UnknownProvider;
+    var provider = ai.resolveProvider(chosen_provider, environ);
     if (cli.mock_script == null) {
         if (environ.get(config.ENV_MOCK_SCRIPT)) |p| {
             cli.mock_script = p;
         }
     }
     if (cli.mock_script != null) provider = .mock;
-    if (cli.offline and cli.mock_script == null) {
+    if ((cli.offline or provider == .mock) and cli.mock_script == null) {
         try tui.render.printLine(io, "error: --offline requires --mock-script <file> or PI_MOCK_SCRIPT");
         std.process.exit(2);
     }
@@ -88,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
 
     var api_key = ai.resolveApiKey(provider, cli.api_key, environ);
     // credentials file fallback
-    if (api_key == null and agent_dir != null) {
+    if (provider != .mock and api_key == null and agent_dir != null) {
         const key_name = switch (provider) {
             .openai => "OPENAI_API_KEY",
             .anthropic => "ANTHROPIC_API_KEY",
@@ -100,7 +115,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const base_url: []const u8 = cli.base_url orelse environ.get(config.ENV_OPENAI_BASE) orelse ai.providers.defaultBaseUrl(provider);
+    const custom_base = cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
+    const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
+    const responses_api = if (cli.api) |api| blk: {
+        if (provider != .openai) return error.ProviderMismatch;
+        if (std.mem.eql(u8, api, "openai-responses")) break :blk true;
+        if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
+        return error.UnknownApi;
+    } else custom_base == null;
 
     // Session directory
     const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir);
@@ -258,7 +280,7 @@ pub fn main(init: std.process.Init) !void {
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
-                .base_url = if (cli.base_url != null) base_url else ai.providers.defaultBaseUrl(.anthropic),
+                .base_url = base_url,
                 .model = model.?,
             };
             active_model_field = &anthropic_storage.?.model;
@@ -272,13 +294,14 @@ pub fn main(init: std.process.Init) !void {
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
-                .base_url = if (cli.base_url != null) base_url else ai.providers.defaultBaseUrl(.google),
+                .base_url = base_url,
                 .model = model.?,
             };
             active_model_field = &google_storage.?.model;
             break :blk google_storage.?.client();
         } else if (api_key) |key| {
             openai_storage = .{
+                .api = if (responses_api) .responses else .chat,
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,

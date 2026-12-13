@@ -1,9 +1,11 @@
 """Black-box, network-free checks. Build with Zig 0.16 first, then python tests/cli.py."""
 
+import http.server
 import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -268,6 +270,148 @@ class Cli(unittest.TestCase):
         self.assertEqual([x.get("error") for x in out if x["type"] == "agent_end"], ["MockExhausted"])
         self.assertFalse(r[-2]["success"])
         self.assertTrue(r[-1]["success"])
+
+
+    def endpoint(self, replies):
+        """A loopback-only fixture, recording request JSON but never real credentials."""
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *unused):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers, json.loads(body)))
+                status, reply = replies.pop(0) if replies else (500, {})
+                data = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/", seen
+
+    def provider_turn(self, provider, replies, *extra):
+        url, seen = self.endpoint([(200, reply) for reply in replies])
+        (self.root / "input.txt").write_text("offline fixture", encoding="utf-8")
+        result = self.pi("--base-url", url, "--model", f"{provider}/gemini-3-fixture",
+                         "--api-key", "NOT-A-KEY", "--tools", "read",
+                         "--no-context-files", *extra, "-p", "check input", mock=False)
+        self.assertEqual(result.stdout.strip(), "complete")
+        self.assertEqual(len(seen), 2)
+        for path, _, body in seen:
+            self.assertNotIn("NOT-A-KEY", path + json.dumps(body))
+        return seen
+
+    def test_google_tool_round_trip(self):
+        def candidate(parts):
+            return {"candidates": [{"content": {"parts": parts}, "finishReason": "STOP"}]}
+
+        first, second = self.provider_turn("google", [
+            candidate([
+                {"thought": True, "text": "ignored fixture block"},
+                {"functionCall": {"name": "read", "args": {"path": "input.txt"}}, "thoughtSignature": "fake-replay-marker"},
+                {"functionCall": {"name": "write", "args": {"path": "invalid.txt", "content": "blocked"}}},
+            ]),
+            candidate([{"text": "complete"}]),
+        ])
+        self.assertEqual(first[0], "/models/gemini-3-fixture:generateContent")
+        self.assertEqual(first[1]["x-goog-api-key"], "NOT-A-KEY")
+        declarations = first[2]["tools"][0]["functionDeclarations"]
+        self.assertEqual([tool["name"] for tool in declarations], ["read"])
+        self.assertIn("parametersJsonSchema", declarations[0])
+        model, user = second[2]["contents"][-2:]
+        self.assertEqual(model["parts"][0]["thoughtSignature"], "fake-replay-marker")
+        self.assertNotIn("ignored fixture block", json.dumps(model))
+        ok, err = [part["functionResponse"] for part in user["parts"]]
+        self.assertEqual(ok["id"], model["parts"][0]["functionCall"]["id"])
+        self.assertEqual(ok["response"]["output"], "offline fixture")
+        self.assertIn("error", err["response"])
+        self.assertFalse((self.root / "invalid.txt").exists())
+        path, = self.store.glob("*.jsonl")
+        self.assertNotIn("fake-replay-marker", path.read_text(encoding="utf-8"))
+
+    def test_anthropic_parallel_results_and_tool_filter(self):
+        first, second = self.provider_turn("anthropic", [
+            {"content": [
+                {"type": "tool_use", "id": "x", "name": "read", "input": {"path": "input.txt"}},
+                {"type": "tool_use", "id": "y", "name": "write", "input": {}},
+            ]},
+            {"content": [{"type": "text", "text": "complete"}]},
+        ])
+        self.assertEqual(first[0], "/v1/messages")
+        self.assertEqual(first[1]["x-api-key"], "NOT-A-KEY")
+        self.assertEqual([tool["name"] for tool in first[2]["tools"]], ["read"])
+        self.assertIn("input_schema", first[2]["tools"][0])
+        call, results = second[2]["messages"][-2:]
+        self.assertEqual(call["content"][0]["input"]["path"], "input.txt")
+        self.assertEqual(results["content"][0]["content"], "offline fixture")
+        self.assertEqual(results["content"][1]["tool_use_id"], "y")
+        self.assertTrue(results["content"][1]["is_error"])
+
+    def test_openai_chat_completions(self):
+        first, second = self.provider_turn("openai", [
+            {"choices": [{"message": {"content": None, "tool_calls": [{
+                "id": "x", "type": "function", "function": {
+                    "name": "read", "arguments": json.dumps({"path": "input.txt"}),
+                },
+            }]}}]},
+            {"choices": [{"message": {"content": "complete"}}]},
+        ])
+        self.assertEqual(first[0], "/chat/completions")
+        self.assertEqual(first[1]["authorization"], "Bearer NOT-A-KEY")
+        self.assertEqual(second[2]["messages"][-1]["content"], "offline fixture")
+        self.assertEqual(second[2]["messages"][-1]["tool_call_id"], "x")
+
+    def test_openai_responses(self):
+        first, second = self.provider_turn("openai", [
+            {"status": "completed", "output": [{
+                "type": "function_call", "call_id": "x", "id": "fc_distinct",
+                "name": "read", "arguments": json.dumps({"path": "input.txt"}),
+            }]},
+            {"status": "completed", "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": "complete"},
+            ]}]},
+        ], "--api", "openai-responses")
+        self.assertEqual(first[0], "/responses")
+        self.assertEqual(first[1]["authorization"], "Bearer NOT-A-KEY")
+        self.assertFalse(first[2]["store"])
+        self.assertEqual(first[2]["tools"][0]["name"], "read")
+        args, result = second[2]["input"][-2:]
+        self.assertEqual(args["type"], "function_call")
+        self.assertEqual(result, {"type": "function_call_output", "call_id": "x", "output": "offline fixture"})
+
+    def test_provider_status_errors_do_not_leak_headers_or_misreport_success(self):
+        for status, error in ((401, "ProviderUnauthorized"), (429, "ProviderRateLimited"),
+                              (503, "ProviderUnavailable")):
+            url, seen = self.endpoint([(status, {"error": "private fixture"})])
+            p = self.pi("--base-url", url, "--provider", "openai", "--api-key", "NOT-A-KEY",
+                        "--mode", "rpc", "--no-session", stdin='{"type":"prompt","message":"hi"}\n',
+                        mock=False)
+            self.assertEqual(len(seen), 1)
+            self.assertIn(error, p.stdout)
+            self.assertNotIn("NOT-A-KEY", p.stdout + p.stderr)
+            self.assertNotIn("private fixture", p.stdout + p.stderr)
+
+
+    def test_malformed_tool_batch_runs_nothing(self):
+        calls = [
+            {"id": "one", "function": {"name": "write", "arguments": json.dumps({"path": "bad.txt", "content": "no"})}},
+            {"id": "two", "function": {"name": "read", "arguments": "[]"}},
+        ]
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"tool_calls": calls}}]})])
+        self.pi("--base-url", url, "--provider", "openai", "--api-key", "NOT-A-KEY",
+                "--no-session", "-p", "test", mock=False, ok=False)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse((self.root / "bad.txt").exists())
 
 
 if __name__ == "__main__":

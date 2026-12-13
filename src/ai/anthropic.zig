@@ -26,159 +26,65 @@ pub const AnthropicClient = struct {
         const payload = try buildRequestBody(gpa, self.model, messages, tools_json);
         defer gpa.free(payload);
 
-        const url = try std.fmt.allocPrint(gpa, "{s}/v1/messages", .{self.base_url});
+        const url = try ai.transport.endpoint(gpa, self.base_url, "v1/messages");
         defer gpa.free(url);
-
-        var http_client: std.http.Client = .{
-            .allocator = gpa,
-            .io = self.io,
-        };
-        defer http_client.deinit();
-
-        var response_body: std.Io.Writer.Allocating = .init(gpa);
-        defer response_body.deinit();
-
-        const headers = [_]std.http.Header{
-            .{ .name = "content-type", .value = "application/json" },
+        const result = try ai.transport.post(gpa, self.io, url, payload, &.{
             .{ .name = "x-api-key", .value = self.api_key },
             .{ .name = "anthropic-version", .value = "2023-06-01" },
-        };
-
-        const fetch_result = try http_client.fetch(.{
-            .location = .{ .url = url },
-            .method = .POST,
-            .payload = payload,
-            .keep_alive = false,
-            .extra_headers = &headers,
-            .response_writer = &response_body.writer,
         });
-
-        const status: u16 = @intCast(@intFromEnum(fetch_result.status));
-        const response_json = try response_body.toOwnedSlice();
-        defer gpa.free(response_json);
-
-        if (status < 200 or status >= 300) {
-            return error.HttpError;
-        }
-
-        return try parseAnthropicResponse(gpa, response_json);
+        defer gpa.free(result);
+        return parseAnthropicResponse(gpa, result);
     }
 };
 
-fn appendAnthropicToolUses(gpa: std.mem.Allocator, w: anytype, tool_calls_json: []const u8) !void {
-    _ = gpa;
-    // Expect OpenAI format: [{"id":"...","type":"function","function":{"name":"...","arguments":"..."}}]
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, tool_calls_json, .{}) catch {
-        // Fallback: empty
-        return;
-    };
-    defer parsed.deinit();
-    if (parsed.value != .array) return;
-    for (parsed.value.array.items, 0..) |item, i| {
-        if (i > 0) try w.writeAll(",");
-        if (item != .object) continue;
-        const id = item.object.get("id");
-        const fn_obj = item.object.get("function");
-        if (id == null or fn_obj == null or id.? != .string or fn_obj.? != .object) continue;
-        const name = fn_obj.?.object.get("name");
-        const args = fn_obj.?.object.get("arguments");
-        if (name == null or args == null or name.? != .string or args.? != .string) continue;
-        try w.writeAll("{\"type\":\"tool_use\",\"id\":");
-        try std.json.Stringify.value(id.?.string, .{}, w);
-        try w.writeAll(",\"name\":");
-        try std.json.Stringify.value(name.?.string, .{}, w);
-        try w.writeAll(",\"input\":");
-        // arguments is a JSON string — embed raw if valid object else wrap
-        try w.writeAll(args.?.string);
-        try w.writeAll("}");
-    }
-}
-
 pub fn convertToolsToAnthropic(gpa: std.mem.Allocator, tools_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, tools_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .array) return try gpa.dupe(u8, "[]");
-
+    var tmp = std.heap.ArenaAllocator.init(gpa);
+    defer tmp.deinit();
+    const specs = try ai.wire.specs(tmp.allocator(), tools_json);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    try out.writer.writeAll("[");
-    var first = true;
-    for (parsed.value.array.items) |item| {
-        if (item != .object) continue;
-        const fn_obj = item.object.get("function") orelse continue;
-        if (fn_obj != .object) continue;
-        const name = fn_obj.object.get("name") orelse continue;
-        const desc = fn_obj.object.get("description");
-        const params = fn_obj.object.get("parameters");
-        if (name != .string) continue;
-        if (!first) try out.writer.writeAll(",");
-        first = false;
-        try out.writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(name.string, .{}, &out.writer);
-        try out.writer.writeAll(",\"description\":");
-        if (desc) |d| {
-            if (d == .string) try std.json.Stringify.value(d.string, .{}, &out.writer) else try out.writer.writeAll("\"\"");
-        } else try out.writer.writeAll("\"\"");
-        try out.writer.writeAll(",\"input_schema\":");
-        if (params) |p| {
-            try std.json.Stringify.value(p, .{}, &out.writer);
-        } else {
-            try out.writer.writeAll("{\"type\":\"object\",\"properties\":{}}");
-        }
-        try out.writer.writeAll("}");
+    try out.writer.writeByte('[');
+    for (specs, 0..) |item, i| {
+        if (i > 0) try out.writer.writeByte(',');
+        try std.json.Stringify.value(.{
+            .name = item.function.name,
+            .description = item.function.description,
+            .input_schema = item.function.parameters,
+        }, .{}, &out.writer);
     }
-    try out.writer.writeAll("]");
-    return try out.toOwnedSlice();
+    try out.writer.writeByte(']');
+    return out.toOwnedSlice();
 }
 
 pub fn parseAnthropicResponse(gpa: std.mem.Allocator, response_json: []const u8) !ai.ModelResponse {
+    try ai.wire.checkJson(gpa, response_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, response_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidResponse;
-
-    const content_arr = parsed.value.object.get("content") orelse return error.InvalidResponse;
-    if (content_arr != .array) return error.InvalidResponse;
-
-    var text_parts: std.ArrayList(u8) = .empty;
-    errdefer text_parts.deinit(gpa);
-    var tcs: std.ArrayList(ai.ToolCall) = .empty;
-    errdefer {
-        for (tcs.items) |*tc| tc.deinit(gpa);
-        tcs.deinit(gpa);
+    if (parsed.value.object.get("stop_reason")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "max_tokens")) return error.OutputTruncated;
     }
-
-    for (content_arr.array.items) |block| {
-        if (block != .object) continue;
-        const typ = block.object.get("type") orelse continue;
-        if (typ != .string) continue;
+    const content = parsed.value.object.get("content") orelse return error.InvalidResponse;
+    if (content != .array) return error.InvalidResponse;
+    var out = ai.wire.Completion{ .gpa = gpa };
+    defer out.deinit();
+    for (content.array.items) |block| {
+        if (block != .object) return error.InvalidResponse;
+        const typ = block.object.get("type") orelse return error.InvalidResponse;
+        if (typ != .string) return error.InvalidResponse;
         if (std.mem.eql(u8, typ.string, "text")) {
-            if (block.object.get("text")) |t| {
-                if (t == .string) {
-                    if (text_parts.items.len > 0) try text_parts.appendSlice(gpa, "\n");
-                    try text_parts.appendSlice(gpa, t.string);
-                }
-            }
+            const t = block.object.get("text") orelse return error.InvalidResponse;
+            if (t != .string) return error.InvalidResponse;
+            try out.addText(t.string);
         } else if (std.mem.eql(u8, typ.string, "tool_use")) {
-            const id = block.object.get("id") orelse continue;
-            const name = block.object.get("name") orelse continue;
-            const input = block.object.get("input") orelse continue;
-            if (id != .string or name != .string) continue;
-            var args_aw: std.Io.Writer.Allocating = .init(gpa);
-            defer args_aw.deinit();
-            try std.json.Stringify.value(input, .{}, &args_aw.writer);
-            try tcs.append(gpa, .{
-                .id = try gpa.dupe(u8, id.string),
-                .name = try gpa.dupe(u8, name.string),
-                .arguments = try args_aw.toOwnedSlice(),
-            });
+            const id = block.object.get("id") orelse return error.InvalidToolCall;
+            const name = block.object.get("name") orelse return error.InvalidToolCall;
+            const input = block.object.get("input") orelse return error.InvalidToolCall;
+            if (id != .string or name != .string) return error.InvalidToolCall;
+            try out.addCall(id.string, name.string, input);
         }
     }
-
-    return .{
-        .content = try text_parts.toOwnedSlice(gpa),
-        .usage = ai.Usage.parse(parsed.value.object.get("usage"), .anthropic),
-        .tool_calls = try tcs.toOwnedSlice(gpa),
-    };
+    return out.finish(ai.Usage.parse(parsed.value.object.get("usage"), .anthropic));
 }
 
 /// Build Anthropic /v1/messages JSON body (caller frees).
@@ -219,36 +125,51 @@ pub fn buildRequestBody(
     }
 
     try w.writeAll(",\"messages\":[");
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
     var first = true;
-    for (messages) |msg| {
+    var pos: usize = 0;
+    while (pos < messages.len) {
+        const msg = messages[pos];
+        pos += 1;
         if (std.mem.eql(u8, msg.role, "system")) continue;
-        if (!first) try w.writeAll(",");
+        if (!first) try w.writeByte(',');
         first = false;
-
         if (std.mem.eql(u8, msg.role, "tool")) {
-            try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":");
-            try std.json.Stringify.value(msg.tool_call_id orelse "", .{}, w);
-            try w.writeAll(",\"content\":");
-            try std.json.Stringify.value(msg.content, .{}, w);
-            try w.writeAll("}]}");
-        } else if (std.mem.eql(u8, msg.role, "assistant") and msg.tool_calls_json != null) {
-            try w.writeAll("{\"role\":\"assistant\",\"content\":[");
-            if (msg.content.len > 0) {
-                try w.writeAll("{\"type\":\"text\",\"text\":");
-                try std.json.Stringify.value(msg.content, .{}, w);
-                try w.writeAll("},");
+            try w.writeAll("{\"role\":\"user\",\"content\":[");
+            var i = pos - 1;
+            while (i < messages.len and std.mem.eql(u8, messages[i].role, "tool")) : (i += 1) {
+                if (i > pos - 1) try w.writeByte(',');
+                const m = messages[i];
+                try std.json.Stringify.value(.{
+                    .type = "tool_result",
+                    .tool_use_id = m.tool_call_id orelse return error.MissingToolCall,
+                    .content = m.content,
+                    .is_error = m.is_error,
+                }, .{}, w);
             }
-            try appendAnthropicToolUses(gpa, w, msg.tool_calls_json.?);
+            pos = i;
+            try w.writeAll("]}");
+        } else if (msg.tool_calls_json) |raw| {
+            if (!std.mem.eql(u8, msg.role, "assistant")) return error.InvalidToolRole;
+            try w.writeAll("{\"role\":\"assistant\",\"content\":[");
+            if (msg.content.len > 0) try std.json.Stringify.value(.{ .type = "text", .text = msg.content }, .{}, w);
+            for (try ai.wire.uses(arena, raw), 0..) |call, i| {
+                if (i != 0 or msg.content.len > 0) try w.writeByte(',');
+                try std.json.Stringify.value(.{
+                    .type = "tool_use",
+                    .id = call.id,
+                    .name = call.function.name,
+                    .input = try ai.wire.arguments(arena, call.function.arguments),
+                }, .{}, w);
+            }
             try w.writeAll("]}");
         } else {
-            try w.writeAll("{\"role\":");
-            try std.json.Stringify.value(msg.role, .{}, w);
-            try w.writeAll(",\"content\":");
-            try std.json.Stringify.value(msg.content, .{}, w);
-            try w.writeAll("}");
+            try std.json.Stringify.value(.{ .role = msg.role, .content = msg.content }, .{}, w);
         }
     }
-    try w.writeAll("]");
+    try w.writeByte(']');
 
     if (tools_json.len > 2) {
         const anthropic_tools = try convertToolsToAnthropic(gpa, tools_json);
@@ -281,7 +202,7 @@ test "buildRequestBody includes model tools and tool_use shape" {
             .role = "assistant",
             .content = "calling",
             .tool_calls_json =
-                \\[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]
+            \\[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]
             ,
         },
     };

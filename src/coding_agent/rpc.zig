@@ -86,7 +86,7 @@ const Message = struct {
             if (calls != .array) return error.InvalidToolCalls;
             for (calls.array.items) |call| {
                 const f = try field(call, "function");
-                const args = try std.json.parseFromSliceLeaky(Value, arena, try str(f, "arguments"), .{});
+                const args = try ai.wire.arguments(arena, try str(f, "arguments"));
                 if (args != .object) return error.InvalidToolArguments;
                 try blocks.append(arena, .{
                     .type = "toolCall",
@@ -466,7 +466,7 @@ const Events = struct {
 
     fn receive(self: *Events, event: agent.AgentEvent) !void {
         if (event.kind == .tool_call) {
-            const args = try std.json.parseFromSliceLeaky(Value, self.arena, event.text, .{ .allocate = .alloc_always });
+            const args = try ai.wire.arguments(self.arena, event.text);
             try send(self.io, .{ .type = "tool_execution_start", .toolCallId = event.id, .toolName = event.name, .args = args });
             return;
         }

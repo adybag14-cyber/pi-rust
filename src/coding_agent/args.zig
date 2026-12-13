@@ -9,6 +9,7 @@ pub const Args = struct {
     print: bool = false,
     mode: Mode = .text,
     provider: ?[]const u8 = null,
+    api: ?[]const u8 = null,
     model: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
@@ -80,6 +81,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.continue_session = true;
         } else if (std.mem.eql(u8, arg, "--resume") or std.mem.eql(u8, arg, "-r")) {
             result.resume_session = true;
+        } else if (std.mem.eql(u8, arg, "--api")) {
+            i += 1;
+            if (i >= raw_args.len) return error.MissingArg;
+            result.api = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--provider")) {
             i += 1;
             if (i >= raw_args.len) return error.MissingArg;
@@ -222,6 +227,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -h, --help                 Show help
         \\  -v, --version              Show version
         \\  --provider <name>          openai | anthropic | google | mock
+        \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               Model id
         \\  --api-key <key>            API key (or env vars)
         \\  --base-url <url>           Provider base URL

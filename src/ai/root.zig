@@ -1,7 +1,10 @@
 //! AI package: multi-provider model clients.
 const std = @import("std");
 
+pub const transport = @import("transport.zig");
+pub const wire = @import("wire.zig");
 pub const providers = @import("providers.zig");
+pub const responses = @import("responses.zig");
 pub const openai = @import("openai.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const google = @import("google.zig");
@@ -37,10 +40,12 @@ pub const Usage = @import("usage.zig").Usage;
 
 pub const ModelResponse = struct {
     usage: ?Usage = null,
+    continuation: ?[]const u8 = null,
     content: []const u8,
     tool_calls: []ToolCall,
 
     pub fn deinit(self: *ModelResponse, gpa: std.mem.Allocator) void {
+        if (self.continuation) |v| gpa.free(v);
         gpa.free(self.content);
         for (self.tool_calls) |*tc| tc.deinit(gpa);
         gpa.free(self.tool_calls);
@@ -53,6 +58,7 @@ pub const ChatMessage = struct {
     content: []const u8,
     tool_call_id: ?[]const u8 = null,
     tool_name: ?[]const u8 = null,
+    continuation: ?[]const u8 = null,
     is_error: bool = false,
     tool_calls_json: ?[]const u8 = null,
 };

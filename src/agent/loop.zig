@@ -99,6 +99,7 @@ pub fn run(
             .content = response.content,
             .tool_calls_json = tool_calls_json,
             .usage = response.usage,
+            .continuation = response.continuation,
             .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
         });
 
@@ -184,6 +185,7 @@ fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config:
                 .tool_call_id = e.tool_call_id,
                 .tool_calls_json = e.tool_calls_json,
                 .tool_name = e.tool_name,
+                .continuation = e.continuation,
                 .is_error = e.is_error,
             });
         }

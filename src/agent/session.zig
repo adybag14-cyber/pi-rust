@@ -14,6 +14,8 @@ pub const SessionEntry = struct {
     is_error: bool = false,
     usage: ?Usage = null,
     timestamp_ms: ?i64 = null,
+    /// Provider-specific opaque replay data. Never saved, exported or sent over RPC.
+    continuation: ?[]const u8 = null,
 
     fn clone(self: SessionEntry, gpa: std.mem.Allocator) !SessionEntry {
         const id = try gpa.dupe(u8, self.id);
@@ -28,7 +30,10 @@ pub const SessionEntry = struct {
         errdefer if (tool_call_id) |v| gpa.free(v);
         const tool_name = if (self.tool_name) |v| try gpa.dupe(u8, v) else null;
         errdefer if (tool_name) |v| gpa.free(v);
+        const continuation = if (self.continuation) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (continuation) |v| gpa.free(v);
         return .{
+            .continuation = continuation,
             .tool_name = tool_name,
             .is_error = self.is_error,
             .usage = self.usage,
@@ -47,6 +52,7 @@ pub const SessionEntry = struct {
         if (self.parent_id) |p| gpa.free(p);
         gpa.free(self.role);
         gpa.free(self.content);
+        if (self.continuation) |t| gpa.free(t);
         if (self.tool_name) |t| gpa.free(t);
         if (self.tool_call_id) |t| gpa.free(t);
         if (self.tool_calls_json) |t| gpa.free(t);
@@ -299,6 +305,7 @@ pub const Session = struct {
         while (it.next()) |raw_line| {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
+            try @import("../ai/wire.zig").checkJson(gpa, line);
             var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidSession;

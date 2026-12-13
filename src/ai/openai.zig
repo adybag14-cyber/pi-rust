@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const ai = @import("root.zig");
+const responses = @import("responses.zig");
 
 pub const OpenAIClient = struct {
     gpa: std.mem.Allocator,
@@ -9,6 +10,7 @@ pub const OpenAIClient = struct {
     api_key: []const u8,
     base_url: []const u8,
     model: []const u8,
+    api: enum { chat, responses } = .chat,
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
@@ -23,99 +25,66 @@ pub const OpenAIClient = struct {
     }
 
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) !ai.ModelResponse {
-        const payload = try buildRequestBody(gpa, self.model, messages, tools_json);
-        defer gpa.free(payload);
-
-        const url = try std.fmt.allocPrint(gpa, "{s}/chat/completions", .{self.base_url});
-        defer gpa.free(url);
-
-        var http_client: std.http.Client = .{
-            .allocator = gpa,
-            .io = self.io,
+        const payload = switch (self.api) {
+            .chat => try buildRequestBody(gpa, self.model, messages, tools_json),
+            .responses => try responses.buildRequestBody(gpa, self.model, messages, tools_json),
         };
-        defer http_client.deinit();
-
-        var response_body: std.Io.Writer.Allocating = .init(gpa);
-        defer response_body.deinit();
-
+        defer gpa.free(payload);
+        const path = if (self.api == .chat) "chat/completions" else "responses";
+        const url = try ai.transport.endpoint(gpa, self.base_url, path);
+        defer gpa.free(url);
         const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{self.api_key});
         defer gpa.free(authorization);
-
-        const headers = [_]std.http.Header{
-            .{ .name = "content-type", .value = "application/json" },
-            .{ .name = "authorization", .value = authorization },
+        const result = try ai.transport.post(gpa, self.io, url, payload, &.{.{ .name = "authorization", .value = authorization }});
+        defer gpa.free(result);
+        return switch (self.api) {
+            .chat => parseOpenAIResponse(gpa, result),
+            .responses => responses.parseResponse(gpa, result),
         };
-
-        const fetch_result = try http_client.fetch(.{
-            .location = .{ .url = url },
-            .method = .POST,
-            .payload = payload,
-            .keep_alive = false,
-            .extra_headers = &headers,
-            .response_writer = &response_body.writer,
-        });
-
-        const status: u16 = @intCast(@intFromEnum(fetch_result.status));
-        const response_json = try response_body.toOwnedSlice();
-        defer gpa.free(response_json);
-
-        if (status < 200 or status >= 300) {
-            return error.HttpError;
-        }
-
-        return try parseOpenAIResponse(gpa, response_json);
     }
 };
 
 pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !ai.ModelResponse {
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, response_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidResponse;
-
-    const choices = parsed.value.object.get("choices") orelse return error.InvalidResponse;
+    try ai.wire.checkJson(gpa, response_json);
+    var tmp = std.heap.ArenaAllocator.init(gpa);
+    defer tmp.deinit();
+    const arena = tmp.allocator();
+    const raw = try std.json.parseFromSliceLeaky(std.json.Value, arena, response_json, .{});
+    if (raw != .object) return error.InvalidResponse;
+    const choices = raw.object.get("choices") orelse return error.InvalidResponse;
     if (choices != .array or choices.array.items.len == 0) return error.InvalidResponse;
     const first = choices.array.items[0];
     if (first != .object) return error.InvalidResponse;
-    const message = first.object.get("message") orelse return error.InvalidResponse;
-    if (message != .object) return error.InvalidResponse;
-
-    const content_v = message.object.get("content");
-    const content: []const u8 = if (content_v) |cv| switch (cv) {
-        .string => cv.string,
-        .null => "",
-        else => "",
-    } else "";
-
-    var tcs: std.ArrayList(ai.ToolCall) = .empty;
-    errdefer {
-        for (tcs.items) |*tc| tc.deinit(gpa);
-        tcs.deinit(gpa);
+    if (first.object.get("finish_reason")) |reason| {
+        if (reason == .string and std.mem.eql(u8, reason.string, "length")) return error.OutputTruncated;
+        if (reason == .string and std.mem.eql(u8, reason.string, "content_filter")) return error.ProviderStopped;
     }
-
-    if (message.object.get("tool_calls")) |tc_val| {
-        if (tc_val == .array) {
-            for (tc_val.array.items) |tc_item| {
-                if (tc_item != .object) continue;
-                const id = tc_item.object.get("id") orelse continue;
-                const fn_obj = tc_item.object.get("function") orelse continue;
-                if (fn_obj != .object) continue;
-                const name = fn_obj.object.get("name") orelse continue;
-                const args = fn_obj.object.get("arguments") orelse continue;
-                if (id != .string or name != .string or args != .string) continue;
-                try tcs.append(gpa, .{
-                    .id = try gpa.dupe(u8, id.string),
-                    .name = try gpa.dupe(u8, name.string),
-                    .arguments = try gpa.dupe(u8, args.string),
-                });
+    const msg = first.object.get("message") orelse return error.InvalidResponse;
+    if (msg != .object) return error.InvalidResponse;
+    var out = ai.wire.Completion{ .gpa = gpa };
+    defer out.deinit();
+    if (msg.object.get("content")) |text| switch (text) {
+        .null => {},
+        .string => try out.addText(text.string),
+        .array => |arr| for (arr.items) |part| {
+            if (part != .object) return error.InvalidResponse;
+            const t = part.object.get("text") orelse continue;
+            if (t != .string) return error.InvalidResponse;
+            try out.addText(t.string);
+        },
+        else => return error.InvalidResponse,
+    };
+    if (msg.object.get("refusal")) |refusal| if (refusal == .string) try out.addText(refusal.string);
+    if (msg.object.get("tool_calls")) |calls| {
+        if (calls != .array and calls != .null) return error.InvalidToolCalls;
+        if (calls == .array and calls.array.items.len > 0) {
+            const json = try std.json.Stringify.valueAlloc(arena, calls, .{});
+            for (try ai.wire.uses(arena, json)) |call| {
+                try out.addCall(call.id, call.function.name, try ai.wire.arguments(arena, call.function.arguments));
             }
         }
     }
-
-    return .{
-        .content = try gpa.dupe(u8, content),
-        .usage = ai.Usage.parse(parsed.value.object.get("usage"), .openai),
-        .tool_calls = try tcs.toOwnedSlice(gpa),
-    };
+    return out.finish(ai.Usage.parse(raw.object.get("usage"), .openai));
 }
 
 /// Build OpenAI chat/completions JSON body (caller frees).
@@ -125,6 +94,8 @@ pub fn buildRequestBody(
     messages: []const ai.ChatMessage,
     tools_json: []const u8,
 ) ![]u8 {
+    var tmp = std.heap.ArenaAllocator.init(gpa);
+    defer tmp.deinit();
     var body: std.Io.Writer.Allocating = .init(gpa);
     errdefer body.deinit();
     const w = &body.writer;
@@ -144,7 +115,7 @@ pub fn buildRequestBody(
         }
         if (msg.tool_calls_json) |tcj| {
             try w.writeAll(",\"tool_calls\":");
-            try w.writeAll(tcj);
+            try std.json.Stringify.value(try ai.wire.uses(tmp.allocator(), tcj), .{}, w);
         }
         try w.writeAll("}");
     }
@@ -198,4 +169,28 @@ test "parseOpenAIResponse extracts tool calls" {
     try std.testing.expectEqualStrings("hi", resp.content);
     try std.testing.expectEqual(@as(usize, 1), resp.tool_calls.len);
     try std.testing.expectEqualStrings("read", resp.tool_calls[0].name);
+}
+
+test "reject ambiguous or incomplete tool batches before execution" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.OutputTruncated, parseOpenAIResponse(gpa,
+        \\{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+    ));
+    try std.testing.expectError(error.DuplicateToolCall, parseOpenAIResponse(gpa,
+        \\{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}},{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+    ));
+    try std.testing.expectError(error.InvalidToolArguments, parseOpenAIResponse(gpa,
+        \\{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"[]"}}]}}]}
+    ));
+}
+
+test "provider parsing is leak-free at each allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn exercise(gpa: std.mem.Allocator) !void {
+            var resp = try parseOpenAIResponse(gpa,
+                \\{"choices":[{"message":{"content":"hello","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+            );
+            defer resp.deinit(gpa);
+        }
+    }.exercise, .{});
 }
