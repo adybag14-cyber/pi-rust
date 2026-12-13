@@ -217,6 +217,8 @@ Direct `{"type":"bash","command":"echo hello"}` requires **`--rpc-shell`** plus 
 
 ## Embedding in Zig
 
+For a standalone local consumer, `cd examples/consumer` and run `zig build` with Zig 0.16. This [small project](examples/consumer/build.zig) resolves this checkout via a [path dependency](examples/consumer/build.zig.zon), imports the public `pi_zig` module, and verifies the two-turn sample's stdout. For your own program, set the dependency path relative to your manifest and use `b.path("main.zig")` as the root source instead of the example.
+
 `zig build example` builds and runs [a two-turn program](examples/embedded.zig) with a deterministic in-memory client. `zig build test-sdk` checks its exact output and is part of `zig build check`. The `pi_zig` module exports `sdk.createAgentSession`:
 
 ```zig
