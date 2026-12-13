@@ -272,12 +272,16 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
     if (!cost_known.bool) if (usage) |*u| {
         u.cost = null;
     };
-    const normalized_role = if (tool) "tool" else if (assistant) "assistant" else "user";
+    const custom = eq(role, "custom");
+    const display = if (custom) msg.object.get("display") orelse Value{ .bool = false } else Value{ .bool = false };
+    if (display != .bool) return error.InvalidSession;
     try s.appendProjectedNode(.{
         .id = row.id,
         .source_stamp = row.stamp(),
         .parent_id = parent_id,
-        .role = normalized_role,
+        .role = if (tool) "tool" else role,
+        .custom_type = if (custom and msg.object.contains("customType")) try string(msg, "customType") else null,
+        .display = display.bool,
         .stop_reason = if (assistant and msg.object.contains("stopReason")) try @import("session.zig").StopReason.parse(try string(msg, "stopReason")) else null,
         .content = text.written(),
         .tool_call_id = if (tool) try string(msg, "toolCallId") else null,
@@ -345,7 +349,8 @@ test "v1 migration counts the header and v2 hookMessage is text, never executabl
     var second = try project(gpa, v2);
     defer second.deinit();
     try std.testing.expectEqualStrings("inert", second.entries.items[0].content);
-    try std.testing.expectEqualStrings("user", second.entries.items[0].role);
+    try std.testing.expectEqualStrings("custom", second.entries.items[0].role);
+    try std.testing.expect(second.entries.items[0].hiddenCustom());
     try std.testing.expectError(error.InvalidCompaction, project(gpa, v2 ++ "\n" ++
         \\{"type":"compaction","id":"b","parentId":"a","firstKeptEntryId":"missing","summary":"x"}
     ));

@@ -182,7 +182,7 @@ fn entryHtml(gpa: std.mem.Allocator, w: *Writer, e: *const Entry, i: usize) !voi
         try escaped(w, model);
     }
     try w.writeAll("</small></h2>");
-    try body(w, e.content, assistant);
+    try body(w, if (e.hiddenCustom()) "[hidden custom message]" else e.content, assistant);
     if (e.tool_calls_json) |raw| {
         try w.writeAll("<details><summary>Tool calls</summary><pre>");
         try escaped(w, raw);

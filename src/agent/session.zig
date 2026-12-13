@@ -99,6 +99,10 @@ pub const SessionEntry = struct {
     /// Historical counts survive projection but no longer measure the active
     /// prompt. A later completion can establish a fresh context anchor.
     context_reset: bool = false,
+    // Custom context is a separate session role, not a user-authored draft.
+    // The model still receives its text, but presentation is opt-in.
+    custom_type: ?[]const u8 = null,
+    display: bool = false,
     timestamp_ms: ?i64 = null,
     /// Monotonic request duration. Absent for legacy entries and non-assistants.
     duration_ms: ?f64 = null,
@@ -111,6 +115,10 @@ pub const SessionEntry = struct {
     model: ?[]const u8 = null,
     /// Provider-specific opaque replay data. Never saved, exported or sent over RPC.
     continuation: ?[]const u8 = null,
+
+    pub fn hiddenCustom(self: *const SessionEntry) bool {
+        return !self.display and std.mem.eql(u8, self.role, "custom");
+    }
 
     pub fn entryTimestamp(self: *const SessionEntry, a: std.mem.Allocator) !?[]const u8 {
         if (self.source_stamp) |*stamp| return stamp[0..];
@@ -154,6 +162,8 @@ pub const SessionEntry = struct {
         errdefer if (model) |v| gpa.free(v);
         const label = if (self.label) |v| try gpa.dupe(u8, v) else null;
         errdefer if (label) |v| gpa.free(v);
+        const custom_type = if (self.custom_type) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (custom_type) |v| gpa.free(v);
         const continuation = if (self.continuation) |v| try gpa.dupe(u8, v) else null;
         errdefer if (continuation) |v| gpa.free(v);
         return .{
@@ -167,6 +177,8 @@ pub const SessionEntry = struct {
             .stop_reason = self.stop_reason,
             .usage = self.usage,
             .context_reset = self.context_reset,
+            .custom_type = custom_type,
+            .display = self.display,
             .timestamp_ms = self.timestamp_ms,
             .duration_ms = self.duration_ms,
             .source_stamp = self.source_stamp,
@@ -185,6 +197,7 @@ pub const SessionEntry = struct {
         gpa.free(self.id);
         if (self.parent_id) |p| gpa.free(p);
         gpa.free(self.role);
+        if (self.custom_type) |v| gpa.free(v);
         gpa.free(self.content);
         if (self.api) |v| gpa.free(v);
         if (self.provider) |v| gpa.free(v);
@@ -352,6 +365,9 @@ pub const Session = struct {
     fn addEntry(self: *Session, source: SessionEntry) !void {
         if (source.id.len == 0 or self.index.contains(source.id)) return error.InvalidSession;
         if (source.label) |v| if (!validLabel(v)) return error.InvalidLabel;
+        if (std.mem.eql(u8, source.role, "custom")) {
+            if (source.tool_call_id != null or source.tool_name != null or source.tool_calls_json != null) return error.InvalidSession;
+        } else if (source.custom_type != null or source.display) return error.InvalidSession;
         if (source.stop_reason) |reason| {
             if (!std.mem.eql(u8, source.role, "assistant") or ((reason == .toolUse) != (source.tool_calls_json != null))) return error.InvalidStopReason;
         }
@@ -517,6 +533,13 @@ pub const Session = struct {
             }
             try line.writer.writeAll(",\"role\":");
             try std.json.Stringify.value(e.role, .{}, &line.writer);
+            if (std.mem.eql(u8, e.role, "custom")) {
+                try line.writer.print(",\"display\":{}", .{e.display});
+                if (e.custom_type) |value| {
+                    try line.writer.writeAll(",\"customType\":");
+                    try std.json.Stringify.value(value, .{}, &line.writer);
+                }
+            }
             try line.writer.writeAll(",\"content\":");
             try std.json.Stringify.value(e.content, .{}, &line.writer);
             if (e.kind != .message) try line.writer.print(",\"piZigEntryKind\":\"{s}\"", .{@tagName(e.kind)});
@@ -712,6 +735,8 @@ pub const Session = struct {
                     .id = id,
                     .parent_id = try optionalString(obj, "parentId"),
                     .role = try string(obj, "role"),
+                    .custom_type = try optionalString(obj, "customType"),
+                    .display = if (obj.get("display")) |v| if (v == .bool) v.bool else return error.InvalidSession else false,
                     .content = try string(obj, "content"),
                     .tool_call_id = try optionalString(obj, "toolCallId"),
                     .tool_name = try optionalString(obj, "toolName"),
@@ -915,7 +940,7 @@ pub const Session = struct {
                 e.id,
                 e.parent_id orelse "null",
                 e.role,
-                truncate(e.content, 40),
+                if (e.hiddenCustom()) "[hidden custom message]" else truncate(e.content, 40),
                 if (e.label != null) " #" else "",
                 e.label orelse "",
                 mark,

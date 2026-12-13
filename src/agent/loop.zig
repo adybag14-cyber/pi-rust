@@ -607,7 +607,9 @@ fn buildChatMessages(arena: std.mem.Allocator, sess: *session_mod.Session, confi
     for (try sess.branchEntries(arena)) |e| {
         const attached = media.by_id.get(e.id);
         try history.append(.{
-            .role = e.role,
+            // Match Pi's convertToLlm: custom context is inert, user-level
+            // text on the wire, never a system message or an executable hook.
+            .role = if (std.mem.eql(u8, e.role, "custom")) "user" else e.role,
             .content = if (attached) |input| e.content[0..input.text_len] else e.content,
             .images = if (attached) |input| input.images else &.{},
             .tool_call_id = e.tool_call_id,

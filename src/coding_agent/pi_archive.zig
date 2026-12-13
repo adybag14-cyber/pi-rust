@@ -29,6 +29,8 @@ pub const Message = struct {
     usage: ?ai.Usage,
     piZigUsageKnown: ?bool = null,
     piZigContextReset: ?bool = null,
+    customType: ?[]const u8 = null,
+    display: ?bool = null,
     piZigCostKnown: ?bool = null,
     piZigTimestampKnown: ?bool = null,
     stopReason: ?[]const u8 = null,
@@ -49,6 +51,8 @@ pub const Message = struct {
         const tool = eq(e.role, "tool");
         return .{
             .role = if (tool) "toolResult" else e.role,
+            .customType = if (eq(e.role, "custom")) e.custom_type orelse "pi-zig:legacy" else null,
+            .display = if (eq(e.role, "custom")) e.display else null,
             .content = blocks.items,
             .toolCallId = e.tool_call_id,
             .toolName = e.tool_name,
@@ -131,7 +135,7 @@ fn renderEntries(gpa: Allocator, sess: *const session.Session, now: i64, active:
             }
         } else if (eq(message.role, "toolResult")) {
             if (message.toolCallId == null or message.toolName == null) return error.IncompleteToolMetadata;
-        } else if (!eq(message.role, "user")) return error.UnsupportedMessageRole;
+        } else if (!eq(message.role, "user") and !eq(message.role, "custom")) return error.UnsupportedMessageRole;
         try line(&out, .{
             .type = "message",
             .id = entry.id,

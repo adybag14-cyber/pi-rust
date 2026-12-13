@@ -46,6 +46,7 @@ const Focus = struct {
         if (self.count == 0) return 0;
         var hits = [_]Hit{.{}} ** 6;
         for (older, 0..) |entry, i| {
+            if (entry.hiddenCustom()) continue;
             var next = self.match(entry.content, i);
             if (next.score == 0) continue;
             for (&hits) |*previous| {
@@ -72,6 +73,9 @@ const Focus = struct {
 };
 
 fn excerpt(w: *std.Io.Writer, e: *const Entry, offset: usize) !void {
+    // A summary is displayed and exported. Never turn a hidden extension
+    // message into visible text through a normal or focused excerpt.
+    if (e.hiddenCustom()) return;
     var begin = offset -| 60;
     while (begin > 0 and begin < e.content.len and e.content[begin] & 0xc0 == 0x80) begin -= 1;
     var end = @min(begin + 200, e.content.len);

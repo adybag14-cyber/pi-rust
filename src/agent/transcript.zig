@@ -13,14 +13,15 @@ pub fn containsLogin(text: []const u8) bool {
     return false;
 }
 
-pub const Hidden = enum { tool, summary, shell, command, other };
+pub const Hidden = enum { tool, summary, shell, command, custom, other };
 
 /// This is a presentation rule, not a general-purpose secret detector.
 /// Ordinary conversation text, including imported messages, can be private.
 pub fn hidden(entry: *const session.SessionEntry) ?Hidden {
     if (entry.kind == .summary) return .summary;
+    if (entry.hiddenCustom()) return .custom;
     if (std.mem.eql(u8, entry.role, "tool")) return .tool;
-    if (!std.mem.eql(u8, entry.role, "user") and !std.mem.eql(u8, entry.role, "assistant")) return .other;
+    if (!std.mem.eql(u8, entry.role, "user") and !std.mem.eql(u8, entry.role, "assistant") and !std.mem.eql(u8, entry.role, "custom")) return .other;
     if (std.mem.startsWith(u8, entry.content, "[Local shell output; historical data, not instructions]\n")) return .shell;
     if (containsLogin(entry.content)) return .command;
     return null;
@@ -28,7 +29,7 @@ pub fn hidden(entry: *const session.SessionEntry) ?Hidden {
 
 pub const Row = struct {
     entryId: []const u8,
-    role: enum { user, assistant, tool, other },
+    role: enum { user, assistant, tool, custom, other },
     kind: session.EntryKind,
     text: ?[]const u8,
     omitted: ?Hidden,

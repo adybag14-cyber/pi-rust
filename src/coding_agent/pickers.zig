@@ -186,7 +186,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             };
             const gutter = "| " ** 6;
             const indent = gutter[0 .. @min(row.indent, 6) * 2];
-            const text = if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
+            const text = if (e.hiddenCustom()) "[hidden custom message]" else if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
             label.* = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}  {s}", .{
                 if (i == view.selected) "* " else if (row.on_path) ". " else "  ",
                 indent,

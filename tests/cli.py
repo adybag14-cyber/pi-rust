@@ -2060,6 +2060,73 @@ class Cli(unittest.TestCase):
         changed, = [p for p in before if p.read_bytes() != before[p]]
         self.assertEqual(self.rows(changed)[0]["id"], "Alpha")
 
+    def test_pi_hidden_custom_context_survives_archives_but_is_not_a_user_draft(self):
+        source = self.store / "extension.jsonl"
+        raw = [dict(type="session",version=3,id="extension",cwd=str(self.root)),
+               dict(type="custom_message",id="c",parentId=None,customType="test:hidden",
+                    display=False,content="private-extension-body",details={"extra":"ignored-metadata"}),
+               dict(type="message",id="d",parentId="c",message=dict(role="custom",customType="test:public",
+                    display=True,content=[dict(type="text",text="extension notice")])),
+               dict(type="message",id="u",parentId="d",message=dict(role="user",content="real user"))]
+        self.markdown(source,"\n".join(map(json.dumps,raw)))
+        before = source.read_bytes()
+        self.assertEqual(self.pi("--search-sessions","private-extension","--mode","json",mock=False).stdout,"")
+        found = json.loads(self.pi("--search-sessions","extension notice","--session-previews",
+                                   "--mode","json",mock=False).stdout)
+        self.assertEqual(found["firstMessage"],"real user")
+        projected = self.pi("--view-session",source,"--mode","json",mock=False).stdout
+        rows = [json.loads(line) for line in projected.splitlines()]
+        self.assertEqual([r["role"] for r in rows],["custom","custom","user"])
+        self.assertEqual(rows[0]["omitted"],"custom")
+        self.assertNotIn("private-extension-body",projected)
+        self.assertEqual(rows[1]["text"],"extension notice")
+        history, drafts, stats, attempt = self.rpc(
+            {"type":"get_messages"},{"type":"get_fork_messages"},{"type":"get_session_stats"},
+            {"type":"fork","entryId":"c"},flags=("--no-session","--session",source))
+        messages = history["data"]["messages"]
+        self.assertEqual([m["display"] for m in messages[:2]],[False, True])
+        self.assertEqual(messages[0]["customType"],"test:hidden")
+        self.assertEqual(messages[0]["content"][0]["text"],"private-extension-body")
+        self.assertEqual(drafts["data"]["messages"],[{"entryId":"u","text":"real user"}])
+        self.assertEqual(stats["data"]["userMessages"],1)
+        self.assertFalse(attempt["success"])
+        archive = self.root / "roundtrip.jsonl"
+        self.pi("--export-jsonl",source,archive,mock=False)
+        self.assertEqual(self.pi("--view-session",archive,"--mode","json",mock=False).stdout,projected)
+        self.assertNotIn("ignored-metadata",archive.read_text(encoding="utf-8"))
+        self.pi("--export",source,"custom.html",mock=False)
+        page = (self.root / "custom.html").read_text(encoding="utf-8")
+        self.assertNotIn("private-extension-body",page)
+        self.assertIn("extension notice",page)
+        repl = self.pi("-i","--no-session","--session",source,stdin="/tree\n/session history\n/quit\n")
+        self.assertNotIn("private-extension-body",repl.stdout + repl.stderr)
+        self.answers({"content":"continued","expect":{"roles":["system","user","user","user","user"]}})
+        self.pi("--session",source,"-p","continue")
+        self.assertEqual(source.read_bytes(),before)
+        copies = [f for f in self.store.glob("*.jsonl") if f != source]
+        self.assertEqual(len(copies),1)
+        saved = self.rows(copies[0])[1]
+        self.assertEqual((saved["role"],saved["customType"],saved["display"]),("custom","test:hidden",False))
+        replay = self.pi("--view-session",copies[0],mock=False)
+        self.assertNotIn("private-extension-body",replay.stdout)
+        self.assertIn("extension notice",replay.stdout)
+
+    def test_custom_display_is_strict_and_hidden_text_cannot_escape_via_compaction(self):
+        source = self.store / "compact.jsonl"
+        records = [dict(type="header",id="compact",cwd=str(self.root)),
+                   dict(type="message",role="custom",display="true",id="c",parentId=None,content="private-extension-body")]
+        self.markdown(source,"\n".join(map(json.dumps,records)))
+        self.pi("--view-session",source,mock=False,ok=False)
+        records[-1]["display"] = False
+        for n in range(12):
+            records.append(dict(type="message",id=f"n{n}",parentId=records[-1]["id"],role="user",content="public"))
+        self.markdown(source,"\n".join(map(json.dumps,records)))
+        results = self.rpc({"type":"compact","customInstructions":"private-extension-body"},
+                           {"type":"get_messages"},flags=("--session",source,))
+        self.assertTrue(next(r for r in results if r.get("command") == "compact")["success"])
+        self.assertIn("Compacted conversation summary",json.dumps(results))
+        self.assertNotIn("private-extension-body",json.dumps(results))
+
     def test_pi_session_search_applies_project_names_and_omits_nonconversation_data(self):
         source = self.store / "import.jsonl"
         def record(role, text, name, parent):
