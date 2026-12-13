@@ -172,8 +172,12 @@ pub fn applyThinking(state: *LiveState, level: []const u8) !void {
 }
 
 pub fn expand(state: *const LiveState, arena: std.mem.Allocator, raw: []const u8, provider: []const u8) ![]const u8 {
+    const input = @import("../tui/input.zig");
+    if (input.containsLogin(raw)) return error.LoginCommandInPrompt;
     const snapshot = state.snapshot orelse return raw;
-    return try snapshot.expand(arena, raw, state.model_display.* orelse "", provider) orelse raw;
+    const expanded = try snapshot.expand(arena, raw, state.model_display.* orelse "", provider) orelse raw;
+    if (input.containsLogin(expanded)) return error.LoginCommandInPrompt;
+    return expanded;
 }
 
 test "applyModel mutates active client model field" {

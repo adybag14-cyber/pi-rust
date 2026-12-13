@@ -46,9 +46,11 @@ fn pathArg(arg: []const u8) bool {
     return std.mem.endsWith(u8, arg, ".md") or std.mem.indexOfAny(u8, arg, "/\\") != null or std.fs.path.isAbsolute(arg) or eq(arg, ".");
 }
 pub const max_commands = 512;
-pub const builtins = [_][]const u8{ "help", "mcp", "theme", "paste", "send", "cancel", "cycle-model", "models", "scoped-models", "?", "quit", "exit", "session", "new", "name", "model", "context", "compact", "export", "export-jsonl", "import", "fork", "clone", "tree", "label", "labels", "reload", "hotkeys", "tool-output", "changelog", "copy", "login", "logout", "settings", "resume", "commands", "thinking" };
+pub const builtins = [_][]const u8{ "help", "mcp", "theme", "paste", "send", "cancel", "cycle-model", "models", "scoped-models", "?", "quit", "exit", "session", "new", "name", "model", "context", "compact", "export", "export-jsonl", "import", "fork", "clone", "tree", "label", "labels", "reload", "hotkeys", "tool-output", "changelog", "copy", "login", "logout", "settings", "trust", "resume", "commands", "thinking" };
 fn reserved(name: []const u8) bool {
     for (builtins) |builtin| if (eq(name, builtin)) return true;
+    // Never reinterpret upstream-only local actions as provider prompts.
+    if (eq(name, "share") or eq(name, "bug")) return true;
     return std.mem.startsWith(u8, name, "skill:");
 }
 

@@ -490,7 +490,7 @@ fn start(init: std.process.Init) !void {
     }
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
-    const keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
+    var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
     const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
     const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
@@ -554,7 +554,8 @@ fn start(init: std.process.Init) !void {
                 .live = &live,
                 .themes = &themes,
                 .mcp_disabled = cli.no_mcp,
-                .bindings = keymap,
+                .bindings = &keymap,
+                .keybindings_path = cli.keybindings,
             };
             if (fullscreen) {
                 const cmd = std.mem.sliceTo(trimmed, ' ');
@@ -594,6 +595,10 @@ fn runOne(
     agent_cfg: agent.AgentConfig,
     verbose: bool,
 ) !void {
+    if (tui.input.containsLogin(prompt)) {
+        try tui.render.printLine(io, "Local login command discarded from prompt.");
+        return;
+    }
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
     var result = agent.runStored(gpa, io, cwd, client, store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter) catch |err| switch (err) {
         // A single bad provider response should not close the REPL. Local

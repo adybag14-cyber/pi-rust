@@ -460,6 +460,63 @@ class Cli(unittest.TestCase):
         self.assertIn(b"Tool output: expanded", output)
         self.assertIn(b"\x1b[?1049l", output)
 
+    def test_keymap_theme_and_prompt_reload_commit_together(self):
+        self.markdown(self.root / "keys.json", '{"pi.help":"f8"}')
+        self.markdown(self.root / "theme.json", '{"name":"original","colors":{"accent":"#123"}}')
+
+        def both(key, theme):
+            return {"tool_calls": [
+                {"id": "one", "name": "write", "arguments": {
+                    "path": "keys.json", "content": json.dumps({"pi.help": key})}},
+                {"id": "two", "name": "write", "arguments": {
+                    "path": "theme.json", "content": json.dumps({"name": "reloaded-custom", "colors": {"accent": theme}})}},
+            ]}
+        self.answers(both("f7", "invalid"), "ok", both("ctrl+c", "#abc"), "bad", both("f9", "#abc"), "fixed")
+        result = self.pi("-i", "--keybindings", "keys.json", "--theme", "theme.json", "--tools", "write",
+                         "--no-session", stdin=(
+                            "bad theme\n/reload\n/hotkeys\n/theme\nbad keys\n/reload\n/hotkeys\n/theme\n"
+                            "updated\n/reload\n/hotkeys\n/theme\n/quit\n"))
+        self.assertEqual(result.stdout.count("f8 -> /help"), 2)
+        self.assertNotIn("f7 -> /help", result.stdout)
+        self.assertEqual(result.stdout.count("f9 -> /help"), 1)
+        self.assertEqual(result.stdout.count("original"), 2)
+        self.assertEqual(result.stdout.count("reloaded-custom"), 1)
+
+    def test_settings_show_live_permissions_and_reserved_actions_cannot_be_shadowed(self):
+        for name in ("share", "bug", "trust"):
+            self.markdown(self.agent / "prompts" / (name + ".md"), "not a trusted action $1")
+        self.answers()
+        result = self.pi("-i", "--no-session", "--read-only", "--tools", "read,write", "--auto-compact",
+                         "--context-window", "49152", stdin=(
+                             "/model local-review\n/thinking high\n/settings\n/trust approve\n"
+                             "/share ignored\n/bug ignored\n/commands\n/quit\n"))
+        self.assertIn("model=local-review provider=mock thinking=high", result.stdout)
+        self.assertIn("tools=read read_only=true", result.stdout)
+        self.assertIn("auto_compaction=true context_window=49152", result.stdout)
+        self.assertIn("Project resources: ignored.", result.stdout)
+        self.assertIn("Trust is not saved.", result.stdout)
+        self.assertEqual(result.stdout.count("Nothing was sent"), 2)
+        self.assertIn("No Markdown commands loaded.", result.stdout)
+
+    def test_login_lines_are_local_only_and_never_provider_or_queue_input(self):
+        line = "message\r /login openai fake-private-value"
+        url, seen = self.endpoint([])
+        for mode in (("-p",), ("--mode", "json")):
+            p = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                        *mode, line, mock=False, ok=False)
+            self.assertIn("LoginCommandInPrompt", p.stderr)
+            self.assertNotIn("fake-private-value", p.stderr + p.stdout)
+        self.markdown(self.agent / "prompts" / "oops.md", "context\n/login openai fake-private-value")
+        rows = self.rpc({"type": "prompt", "message": line}, {"type": "follow_up", "message": line},
+                        {"type": "steer", "message": "/LOGIN openai fake-private-value"},
+                        {"type": "prompt", "message": "/oops"}, {"type": "get_state"})
+        self.assertEqual([r["error"] for r in rows[:4]], ["LoginCommandInPrompt"] * 4)
+        self.assertEqual(rows[-1]["data"]["pendingMessageCount"], 0)
+        self.assertEqual(rows[-1]["data"]["messageCount"], 0)
+        self.assertNotIn("fake-private-value", json.dumps(rows))
+        self.assertEqual(seen, [])
+        self.assertFalse((self.agent / "credentials").exists())
+
     def test_keymaps_allow_only_fixed_nonexecuting_actions(self):
         path = self.root / "keys.json"
         self.markdown(path, json.dumps({"app.model.select": ["f2", "ctrl+p"],

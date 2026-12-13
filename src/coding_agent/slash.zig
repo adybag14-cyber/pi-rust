@@ -36,7 +36,8 @@ pub const SlashContext = struct {
     live: ?*live_state.LiveState = null,
     themes: ?*theme.Snapshot = null,
     mcp_disabled: bool = false,
-    bindings: @import("../tui/keys.zig").Bindings = .{},
+    bindings: ?*@import("../tui/keys.zig").Bindings = null,
+    keybindings_path: ?[]const u8 = null,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -54,7 +55,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
-            \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
+            \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
         );
         return .handled;
     }
@@ -280,10 +281,15 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "reload")) {
         if (ctx.live) |live| {
+            // Stage every resource before changing the live prompt, palette
+            // or keymap. A bad file leaves the last good snapshot intact.
+            const keys = @import("../tui/keys.zig");
+            const bindings = if (ctx.bindings != null) try keys.Bindings.load(ctx.gpa, ctx.io, ctx.keybindings_path) else null;
             var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
             defer if (replacement) |*fresh| fresh.deinit();
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
+            if (bindings) |map| ctx.bindings.?.* = map;
             if (replacement) |fresh| {
                 const old = ctx.themes.?;
                 old.deinit();
@@ -323,7 +329,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\All modes:
             \\  Enter — send  |  /paste - multiline (/send or /cancel)  |  /quit — exit  |  /help — commands
         );
-        const bindings = try ctx.bindings.describe(ctx.gpa);
+        const defaults = @import("../tui/keys.zig").Bindings{};
+        const bindings = try (ctx.bindings orelse &defaults).describe(ctx.gpa);
         defer ctx.gpa.free(bindings);
         try tui_render.printLine(ctx.io, bindings);
         return .handled;
@@ -331,7 +338,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "changelog")) {
         try tui_render.printLine(ctx.io,
             \\pi-zig changelog (summary):
-            \\  0.2.0 — full multi-provider, 7 tools, sessions, skills, modes
+            \\  Unreleased - branch labels, Pi exchange, context estimates, streaming, RPC, native SDK
+            \\  0.2.0 - multiple providers, 7 tools, sessions, skills and modes
             \\  0.1.0 — minimal agent loop
         );
         return .handled;
@@ -372,7 +380,39 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         }
         return .handled;
     }
+    if (std.mem.eql(u8, cmd, "trust")) {
+        try tui_render.printLine(ctx.io, if (ctx.trust_project)
+            "Project resources: approved for this run. Restart with --no-approve to ignore them."
+        else
+            "Project resources: ignored. Restart with --approve to include trusted project files for one run.");
+        try tui_render.printLine(ctx.io, "Trust is not saved. Tool permissions are separate.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "share") or std.mem.eql(u8, cmd, "bug")) {
+        try tui_render.printLine(ctx.io, "Remote publishing is unavailable. Nothing was sent. Use /export for a local copy.");
+        return .handled;
+    }
     if (std.mem.eql(u8, cmd, "settings")) {
+        if (ctx.live) |live| {
+            const cfg = live.agent_cfg;
+            const names = try cfg.tool_filter.enabledNames(ctx.gpa);
+            defer ctx.gpa.free(names);
+            const tools = try std.mem.join(ctx.gpa, ",", names);
+            defer ctx.gpa.free(tools);
+            const line_out = try std.fmt.allocPrint(ctx.gpa,
+                \\Current session:
+                \\model={s} provider={s} thinking={s} max_turns={d}
+                \\tools={s} read_only={} stream={} tool_output={}
+                \\auto_compaction={} context_window={?d} retry={} trust_project={}
+            , .{
+                cfg.model orelse "(default)",            cfg.provider orelse "(default)", live.thinking orelse "off", cfg.max_turns,
+                if (tools.len == 0) "(none)" else tools, cfg.tool_filter.read_only,       cfg.stream,                 cfg.verbose,
+                cfg.auto_compact,                        cfg.compaction.window(),         cfg.retry.enabled,          ctx.trust_project,
+            });
+            defer ctx.gpa.free(line_out);
+            try tui_render.printLine(ctx.io, line_out);
+            try tui_render.printLine(ctx.io, "Startup settings file defaults:");
+        }
         try tui_render.printLine(ctx.io, ctx.settings_text);
         return .handled;
     }

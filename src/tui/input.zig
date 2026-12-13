@@ -77,10 +77,10 @@ fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?ed
 }
 
 pub fn containsLogin(text: []const u8) bool {
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = std.mem.splitAny(u8, text, "\r\n");
     while (lines.next()) |item| {
         const trimmed = std.mem.trimStart(u8, item, " \t");
-        if (trimmed.len > 6 and std.mem.eql(u8, trimmed[0..6], "/login") and std.ascii.isWhitespace(trimmed[6])) return true;
+        if (trimmed.len > 6 and std.ascii.eqlIgnoreCase(trimmed[0..6], "/login") and std.ascii.isWhitespace(trimmed[6])) return true;
     }
     return false;
 }
