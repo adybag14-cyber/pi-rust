@@ -525,6 +525,11 @@ pub const Server = struct {
             for (rows, hits.entries) |*row, entry| row.* = entry.display();
             return req.ok(.{ .sessions = rows, .scanned = hits.scanned, .skipped = hits.skipped, .truncated = hits.truncated });
         }
+        if (eq(cmd, "get_transcript")) {
+            var snapshot = try agent.transcript.Snapshot.init(arena, sess);
+            defer snapshot.deinit();
+            return req.ok(.{ .rows = snapshot.rows });
+        }
         if (eq(cmd, "get_messages")) {
             const branch = try sess.branchEntries(arena);
             const messages = try arena.alloc(Message, branch.len);

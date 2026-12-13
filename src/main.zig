@@ -46,6 +46,12 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
+    if (cli.view_session) |input| {
+        var source = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
+        defer source.deinit();
+        return tui.render.transcript(io, gpa, &source, cli.mode == .json);
+    }
+
     if (cli.list_models) {
         try listModels(arena, io, cli);
         return;

@@ -11,6 +11,7 @@ const Io = std.Io;
 pub const fileUsage = agent.session.fileUsage;
 pub const fileUsageByModel = agent.session.fileUsageByModel;
 pub const ModelStats = @import("agent/accounting.zig").Models;
+pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;
 pub const SearchResults = agent.discovery.Results;
 
@@ -646,6 +647,12 @@ pub const AgentSession = struct {
         try self.store.bookmark(self.io, entry_id, name);
     }
 
+    /// Caller owns the result. Active text only; no raw tool payloads.
+    pub fn transcript(self: *AgentSession, allocator: Allocator) !Transcript {
+        if (self.running) return error.AgentBusy;
+        return Transcript.init(allocator, &self.store.session);
+    }
+
     /// Caller owns the result. Includes inactive branches and projections.
     pub fn getEntries(self: *AgentSession, allocator: Allocator) !History {
         if (self.running) return error.AgentBusy;
@@ -965,6 +972,11 @@ test "embedded session streams, drains steering before follow-ups and rejects un
     try std.testing.expectEqual(41, (try session.contextUsage()).tokens);
     const stats = try session.stats();
     try std.testing.expectEqual(7, stats.totalMessages);
+    var display = try session.transcript(gpa);
+    defer display.deinit();
+    try std.testing.expectEqual(7, display.rows.len);
+    try std.testing.expectEqualStrings("done", display.rows[6].text.?);
+    try std.testing.expect(display.rows[2].omitted == .tool and display.rows[2].text == null);
     try std.testing.expect(stats.sessionFile == null);
     try session.label("m1", "bookmark");
     try session.selectLeaf("m1");

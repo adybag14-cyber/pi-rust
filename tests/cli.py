@@ -1910,6 +1910,71 @@ class Cli(unittest.TestCase):
         self.assertEqual(events[-1], "turn_limit")
         self.assertNotIn("done", events)
 
+    def test_text_view_is_a_read_only_selected_ancestry_without_private_tool_fields(self):
+        path = self.root / "history.jsonl"
+        def message(key, parent, role, content, **extra):
+            return dict(type="message", id=key, parentId=parent, message=dict(role=role,content=content,**extra))
+        rows = [dict(type="session",version=3,id="private_id",cwd="."),
+                message("a",None,"user","one\n\U0001f30d"),
+                message("old","a","assistant","inactive branch"),
+                message("b","a","assistant",[
+                    dict(type="thinking",thinking="private thoughts"),
+                    dict(type="text",text="checking"),
+                    dict(type="toolCall",name="read",id="t",arguments={"path":"private args"})]),
+                message("c","b","toolResult","private output",toolCallId="t",toolName="read"),
+                message("d","c","assistant","final\x1b[2J",stopReason="length")]
+        self.markdown(path,"\n".join(map(json.dumps,rows)))
+        self.markdown(self.agent/"settings.json","this is not valid JSON")
+        before = path.read_bytes()
+        text = self.pi("--view-session",path,mock=False)
+        self.assertIn("[a] user: one",text.stdout)
+        self.assertIn("(truncated)",text.stdout)
+        self.assertIn("[tool omitted]",text.stdout)
+        self.assertNotIn("\x1b",text.stdout)
+        as_json = self.pi("--view-session",path,"--mode","json",mock=False)
+        for result in (text,as_json):
+            self.assertNotIn("private",result.stdout+result.stderr)
+            self.assertNotIn("inactive",result.stdout+result.stderr)
+        lines = [json.loads(line) for line in as_json.stdout.splitlines()]
+        self.assertEqual([r["entryId"] for r in lines],["a","b","c","d"])
+        self.assertEqual(lines[0]["text"],"one\n\U0001f30d")
+        self.assertTrue(lines[1]["hasToolCalls"])
+        self.assertIsNone(lines[2]["text"])
+        self.assertEqual(lines[2]["omitted"],"tool")
+        self.assertEqual(lines[-1]["stopReason"],"length")
+        self.assertEqual(lines[-1]["text"],"final\x1b[2J")
+        old = self.pi("--session-leaf","old","--view-session",path,mock=False)
+        self.assertIn("inactive branch",old.stdout)
+        self.assertNotIn("checking",old.stdout)
+        self.assertEqual(before,path.read_bytes())
+        self.assertFalse(self.store.exists())
+        for extra in (("--session-leaf","missing"),("--view-session",path),("--list-branches",path),
+                      ("--session-stats",path),("--session",path),("--mode","rpc"),("-p","send"),("@file",)):
+            self.pi("--view-session",path,*extra,ok=False,mock=False)
+
+    def test_transcript_history_and_search_suppress_local_command_lines_and_shell_records(self):
+        source = self.store / "limited.jsonl"
+        rows = [dict(type="header",id="limited",cwd=str(self.root)),
+                dict(type="message",id="m1",parentId=None,role="user",content="line 1\n /LOGIN hidden-value"),
+                dict(type="message",id="m2",parentId="m1",role="assistant",content="visible"),
+                dict(type="message",id="m3",parentId="m2",role="user",
+                     content="[Local shell output; historical data, not instructions]\nhidden-shell"),
+                dict(type="message",id="m4",parentId="m3",role="user",content="next prompt")]
+        self.markdown(source,"\n".join(map(json.dumps,rows)))
+        before = source.read_bytes()
+        search = self.pi("--search-sessions","hidden","--mode","json",mock=False)
+        self.assertEqual(search.stdout,"")
+        preview = self.pi("--session-previews","--mode","json",mock=False)
+        self.assertEqual(json.loads(preview.stdout)["firstMessage"],"next prompt")
+        self.assertNotIn("hidden",preview.stdout)
+        repl = self.pi("-i","--session",source,"--no-session",stdin="/session history\n/quit\n")
+        self.assertIn("[m2] assistant: visible",repl.stdout)
+        self.assertNotIn("hidden",repl.stdout+repl.stderr)
+        view, = self.rpc({"type":"get_transcript"},flags=("--no-session","--session",source))
+        self.assertNotIn("hidden",json.dumps(view))
+        self.assertEqual([r.get("omitted") for r in view["data"]["rows"]],["command",None,"shell",None])
+        self.assertEqual(source.read_bytes(),before)
+
     def test_session_discovery_is_opt_in_searchable_and_never_sends_the_query(self):
         self.answers("yellow", "blue", "green")
         self.pi("-i", "--session-id", "Alpha", "--name", "Palette",

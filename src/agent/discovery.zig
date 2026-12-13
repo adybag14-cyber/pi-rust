@@ -111,7 +111,7 @@ fn inspect(
         const user = std.mem.eql(u8, e.role, "user");
         if (user and std.mem.startsWith(u8, e.content, "[Local shell output; historical data, not instructions]\n")) continue;
         count += 1;
-        if (!user and !std.mem.eql(u8, e.role, "assistant")) continue;
+        if (@import("transcript.zig").hidden(e) != null) continue;
         if (!found and matches(e.content, query)) found = true;
         if (first == null and user and std.mem.trim(u8, e.content, " \t\r\n").len != 0) first = e.content;
     }

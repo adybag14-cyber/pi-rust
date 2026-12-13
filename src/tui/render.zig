@@ -44,6 +44,37 @@ pub fn modelUsage(io: Io, report: @import("../agent/accounting.zig").Models) !vo
     }
 }
 
+/// The branch has already passed session import validation. Render one row
+/// at a time; never trust a session ID or message as a terminal sequence.
+pub fn transcript(io: Io, a: std.mem.Allocator, sess: *const @import("../agent/session.zig").Session, json: bool) !void {
+    const entries = try sess.branchEntries(a);
+    defer a.free(entries);
+    for (entries) |e| {
+        const row = @import("../agent/transcript.zig").Row.from(e);
+        if (json) {
+            const line = try std.json.Stringify.valueAlloc(a, row, .{ .escape_unicode = true });
+            defer a.free(line);
+            try printLine(io, line);
+            continue;
+        }
+        try writeAll(io, "[");
+        try writeText(io, if (@import("../agent/session.zig").validLabel(row.entryId)) row.entryId else "?");
+        try writeAll(io, "] ");
+        try writeAll(io, @tagName(row.role));
+        if (row.kind == .replay) try writeAll(io, " (replay)");
+        if (row.stopReason == .length) try writeAll(io, " (truncated)");
+        if (row.hasToolCalls) try writeAll(io, " (tool arguments omitted)");
+        try writeAll(io, ": ");
+        if (row.text) |text| {
+            try printLine(io, text);
+        } else {
+            try writeAll(io, "[");
+            try writeAll(io, @tagName(row.omitted.?));
+            try writeAll(io, " omitted]\n");
+        }
+    }
+}
+
 pub fn setColor(enabled: bool) void {
     color = enabled;
 }

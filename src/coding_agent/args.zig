@@ -44,6 +44,7 @@ pub const Args = struct {
     session_leaf: ?[]const u8 = null,
     list_branches: ?[]const u8 = null,
     session_stats: ?[]const u8 = null,
+    view_session: ?[]const u8 = null,
     by_model: bool = false,
     session_dir: ?[]const u8 = null,
     agent_dir: ?[]const u8 = null,
@@ -266,6 +267,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.name = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             result.no_session = true;
+        } else if (std.mem.eql(u8, arg, "--view-session")) {
+            i += 1;
+            if (i >= raw_args.len or raw_args[i].len == 0 or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            if (result.view_session != null) return error.ConflictingSessions;
+            result.view_session = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--by-model")) {
             if (result.by_model) return error.ConflictingSessions;
             result.by_model = true;
@@ -445,10 +451,16 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         (result.session != null or result.fork != null or result.continue_session or result.mode == .rpc or
             result.export_path != null or result.archive_path != null or result.print)) return error.ConflictingSessions;
     if (result.list_sessions and (result.resume_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive)) return error.ConflictingSessions;
+    if (result.view_session != null and (result.mode == .rpc or result.list_sessions or result.resume_session or
+        result.list_branches != null or result.session_stats != null or result.session_id != null or result.session != null or
+        result.fork != null or result.continue_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or
+        result.interactive or result.export_path != null or result.archive_path != null or result.command != null or
+        result.list_models or result.print or result.event_format != null or result.prompt_templates.items.len != 0))
+        return error.ConflictingSessions;
     if (result.by_model and result.session_stats == null) return error.MissingSessionSource;
     if (result.session_stats != null and (result.list_branches != null or result.command != null or result.list_models or result.print or result.event_format != null or result.prompt_templates.items.len != 0)) return error.ConflictingSessions;
     if ((result.list_branches != null or result.session_stats != null) and (result.mode == .rpc or result.list_sessions or result.resume_session or result.session_leaf != null or result.session_id != null or result.session != null or result.fork != null or result.continue_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive or result.export_path != null or result.archive_path != null)) return error.ConflictingSessions;
-    if (result.session_leaf != null and result.session == null and result.fork == null and result.archive_path == null and result.export_path == null) return error.MissingSessionSource;
+    if (result.session_leaf != null and result.view_session == null and result.session == null and result.fork == null and result.archive_path == null and result.export_path == null) return error.MissingSessionSource;
     if (result.session_id != null and (result.session != null or result.continue_session or result.resume_session or result.list_sessions or result.archive_path != null or result.export_path != null)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
@@ -512,6 +524,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --session-previews         Include first user text (may be private)
         \\  --session <path|id>        Session file or id
         \\  --list-branches <file>     Show only branch IDs, not contents
+        \\  --view-session <file>      Read projected text or JSONL without starting a provider
         \\  --session-stats <file>     Audit recorded usage across the entire file; --mode json for details
         \\  --by-model                Include recorded provider/API/model IDs with --session-stats
         \\  --session-leaf <entry>     Use one source ancestry in a derived session
