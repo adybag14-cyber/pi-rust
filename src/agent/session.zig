@@ -479,6 +479,13 @@ pub const Session = struct {
         _ = try self.write(io, path, true);
     }
 
+    /// A native backup retains every persisted branch, not just the active
+    /// context. Never replace an existing file, including a live session.
+    pub fn backup(self: *const Session, io: Io, path: []const u8) !void {
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null or !std.ascii.endsWithIgnoreCase(path, ".jsonl")) return error.ExpectedJsonlPath;
+        _ = try self.write(io, path, false);
+    }
+
     fn digest(data: []const u8) [32]u8 {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(data, &hash, .{});
@@ -1092,6 +1099,32 @@ pub const Store = struct {
         self.session = session;
         self.path = path;
         self.exists = exists;
+    }
+
+    /// Restore a copy under the source ID without using any archived string
+    /// as a path. Existing IDs are never overwritten or ambiguously duplicated.
+    /// The archived cwd remains metadata: the execution context is unchanged.
+    pub fn importFile(self: *Store, io: Io, path: []const u8) !void {
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        const gpa = self.session.gpa;
+        var loaded = try Session.load(gpa, io, path);
+        defer loaded.deinit();
+        try validateSessionId(loaded.id);
+        if (std.mem.eql(u8, self.session.id, loaded.id)) return error.SessionIdTaken;
+        if (self.path != null) {
+            if (try findById(gpa, io, self.dir, loaded.id)) |existing| {
+                gpa.free(existing);
+                return error.SessionIdTaken;
+            }
+        }
+        const copy = try loaded.fork(gpa, loaded.id);
+        var candidate = Store{ .session = copy, .dir = self.dir };
+        errdefer candidate.deinit();
+        if (self.path != null) candidate.path = try idPath(gpa, self.dir, loaded.id);
+        candidate.session.dirty = true;
+        try self.save(io);
+        try candidate.save(io);
+        self.swap(candidate.session, candidate.path, candidate.exists);
     }
 
     pub const Destination = union(enum) {

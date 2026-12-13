@@ -1489,6 +1489,62 @@ class Cli(unittest.TestCase):
         self.assertNotEqual(self.rows(original)[0]["id"], self.rows(child)[0]["id"])
         self.assertEqual(self.rows(child)[-2]["content"], "child")
 
+    def test_native_backup_restores_all_branches_and_exact_id_without_clobbering(self):
+        backup = self.root / "all branches.jsonl"
+        self.pi("-i", "--session-id", "original", "--name", "restore this", stdin=(
+            "first\nsecond\n/label m3 sibling\n/tree m2\nalternative\n"
+            "/backup all branches.jsonl\n/export active.jsonl\n/quit\n"))
+        before = backup.read_bytes()
+        data = self.rows(backup)
+        self.assertEqual(data[0]["tipId"], "m6")
+        self.assertEqual(data[3]["piZigLabel"], "sibling")
+        self.assertEqual(data[5]["parentId"], "m2")
+        self.assertEqual(len(data), 7)
+        self.assertNotIn("second", (self.root / "active.jsonl").read_text(encoding="utf-8"))
+        restored = self.root / "restored"
+        result = self.pi("-i", "--session-dir", restored, "--read-only", stdin=(
+            "/import all branches.jsonl\n/session\n/tree m4\n/labels\n"
+            "/backup all branches.jsonl\n/import all branches.jsonl\n/quit\n"))
+        self.assertIn("id=original name=restore this", result.stdout)
+        self.assertIn("sibling", result.stdout)
+        self.assertIn("Session ID unavailable", result.stdout)
+        self.assertEqual(before, backup.read_bytes())
+        path, = restored.glob("*.jsonl")
+        copy = self.rows(path)
+        self.assertEqual(copy[0], {**data[0], "tipId": "m4"})
+        self.assertEqual(copy[1:], data[1:])
+        self.pi("-i", "--session-dir", restored, "--session-id", "original",
+                stdin="/import-copy all branches.jsonl\n/quit\n")
+        files = list(restored.glob("*.jsonl"))
+        self.assertEqual(len(files), 2)
+        new = self.rows(next(p for p in files if p != path))
+        self.assertNotEqual(new[0]["id"], "original")
+        self.assertEqual(new[1:], data[1:])
+        self.assertEqual(before, backup.read_bytes())
+
+    def test_foreign_import_preserves_id_but_never_adopts_execution_directory(self):
+        source = self.root / "upstream.jsonl"
+        data = [{"type": "session", "version": 3, "cwd": "unavailable", "id": "id-1"},
+                {"type": "message", "id": "turn", "parentId": None, "message": {
+                    "role": "user", "content": "untrusted-history"}}]
+        self.markdown(source, "\n".join(map(json.dumps, data)))
+        before = source.read_bytes()
+        self.markdown(self.root / "sample.txt", "trusted root")
+        self.answers({"tool_calls": [{"id": "t", "name": "read", "arguments": {"path": "sample.txt"}}]}, "ok")
+        result = self.pi("-i", "--read-only", stdin="/import upstream.jsonl\ncheck\n/quit\n")
+        self.assertIn("Working directory, tool permissions and model unchanged", result.stdout)
+        dest, = self.store.glob("*.jsonl")
+        loaded = self.rows(dest)
+        self.assertEqual(loaded[0]["id"], "id-1")
+        self.assertEqual(loaded[0]["cwd"], "unavailable")
+        self.assertIn("trusted root", loaded[-2]["content"])
+        self.assertEqual(before, source.read_bytes())
+        data[0]["id"] = "../rejected"
+        self.markdown(source, "\n".join(map(json.dumps, data)))
+        result = self.pi("-i", "--no-session", stdin="/import upstream.jsonl\n/quit\n")
+        self.assertIn("Session ID unavailable", result.stdout)
+        self.assertEqual([dest], list(self.store.glob("*.jsonl")))
+
     def test_tree_new_resume_and_clone(self):
         self.pi("--interactive", "--session", "source.jsonl", stdin=(
             "first\nsecond\n/tree m2\n/fork\nthird\n/new\nfourth\n"

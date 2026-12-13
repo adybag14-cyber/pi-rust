@@ -419,7 +419,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --                         Remaining arguments are literal text
         \\  --agent-dir <path>         Global profile (settings, resources, credentials)
         \\  -c, --continue             Continue most recent session
-        \\  -r, --resume               Pick a session by number or ID
+        \\  -r, --resume               Pick a session (fullscreen search or number/ID)
         \\  --list-sessions            List saved sessions without a provider
         \\  --session <path|id>        Session file or id
         \\  --list-branches <file>     Show only branch IDs, not contents
@@ -470,7 +470,7 @@ pub fn printHelp(writer: anytype) !void {
         \\
         \\Interactive slash commands:
         \\  /help /quit /exit /session /new /name /model /models /cycle-model /compact /export /export-jsonl
-        \\  /import /fork /clone /tree /reload /hotkeys /changelog /copy
+        \\  /backup /import /import-copy /fork /clone /tree /reload /hotkeys /changelog /copy
         \\  /login /logout /settings /resume /commands /thinking /skill:<name>
         \\
     );

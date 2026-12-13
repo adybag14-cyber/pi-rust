@@ -52,7 +52,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
-            \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
+            \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone
+            \\  /backup <new.jsonl> /import <path> /import-copy <path>
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
@@ -184,17 +185,30 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io, msg);
         return .handled;
     }
-    if (std.mem.eql(u8, cmd, "import")) {
+    if (std.mem.eql(u8, cmd, "backup")) {
+        if (arg.len == 0) return error.MissingOutputPath;
+        try ctx.sess.backup(ctx.io, arg);
+        try tui_render.printLine(ctx.io, "Saved native session backup with all branches.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "import") or std.mem.eql(u8, cmd, "import-copy")) {
         if (arg.len == 0) {
-            try tui_render.printLine(ctx.io, "usage: /import <session.jsonl>");
+            try tui_render.printLine(ctx.io, "usage: /import <session.jsonl> or /import-copy <session.jsonl> for a fresh ID");
             return .handled;
         }
         const store = ctx.store orelse return error.NoSessionStore;
-        store.switchTo(ctx.io, .{ .import_file = arg }) catch {
-            try tui_render.printLine(ctx.io, "import failed; original session unchanged");
-            return .handled;
-        };
-        try tui_render.printLine(ctx.io, "Session imported.");
+        if (std.mem.eql(u8, cmd, "import-copy")) {
+            try store.switchTo(ctx.io, .{ .import_file = arg });
+        } else {
+            store.importFile(ctx.io, arg) catch |err| switch (err) {
+                error.SessionIdTaken, error.InvalidSessionId, error.AmbiguousSession => {
+                    try tui_render.printLine(ctx.io, "Session ID unavailable. Use /import-copy <path> for a fresh ID. Current session unchanged.");
+                    return .handled;
+                },
+                else => return err,
+            };
+        }
+        try tui_render.printLine(ctx.io, "Session imported. Working directory, tool permissions and model unchanged.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "fork") or std.mem.eql(u8, cmd, "clone")) {

@@ -600,7 +600,7 @@ fn start(init: std.process.Init) !void {
                     },
                 }
                 const cmd = std.mem.sliceTo(trimmed, ' ');
-                for ([_][]const u8{ "/new", "/resume", "/import", "/fork", "/clone", "/tree" }) |action| {
+                for ([_][]const u8{ "/new", "/resume", "/import", "/import-copy", "/fork", "/clone", "/tree" }) |action| {
                     if (std.mem.eql(u8, cmd, action)) history.clear(gpa);
                 }
             }
