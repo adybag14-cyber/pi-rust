@@ -122,6 +122,8 @@ pub const EventKind = enum {
 };
 
 pub const AgentEvent = struct {
+    /// Shared by all text chunks and the final assistant record for an attempt.
+    request_timestamp_ms: ?i64 = null,
     kind: EventKind,
     compacted: ?@import("compaction.zig").Result = null,
     attempt: usize = 0,
@@ -138,6 +140,8 @@ pub const AgentEvent = struct {
 pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
 
 const DeltaBridge = struct {
+    started_ms: ?i64 = null,
+    duration_ms: ?f64 = null,
     started: bool = false,
     handler: ?EventHandler,
     inbox: ?*Inbox,
@@ -146,7 +150,7 @@ const DeltaBridge = struct {
         const self: *DeltaBridge = @ptrCast(@alignCast(raw.?));
         if (self.inbox) |q| if (q.aborted()) return error.Aborted;
         self.started = true;
-        emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part });
+        emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part, .request_timestamp_ms = self.started_ms });
     }
 };
 
@@ -285,6 +289,9 @@ fn complete(
     });
     while (true) {
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        // Measure the successful attempt, not retry backoff or tool time.
+        bridge.started_ms = Io.Timestamp.now(io, .real).toMilliseconds();
+        const start = Io.Timestamp.now(io, .awake);
         const response = Request.submit(gpa, io, config, client, chat, schemas, bridge) catch |err| {
             if (!policy.enabled or bridge.started or attempt >= budget)
                 return @as(anyerror!ai.ModelResponse, err);
@@ -307,6 +314,8 @@ fn complete(
             turns.* += 1;
             continue;
         };
+        const elapsed = start.durationTo(Io.Timestamp.now(io, .awake));
+        bridge.duration_ms = @as(f64, @floatFromInt(@max(0, elapsed.toNanoseconds()))) / std.time.ns_per_ms;
         if (attempt != 0) emit(bridge.handler, bridge.ctx, .{ .kind = .auto_retry_end, .attempt = attempt });
         return response;
     }
@@ -478,13 +487,15 @@ pub fn run(
             .model = config.model,
             .usage = response.usage,
             .continuation = response.continuation,
-            .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+            .timestamp_ms = bridge.started_ms,
+            .duration_ms = bridge.duration_ms,
+            .source_stamp = session_mod.isoTimestamp(try session_mod.iso(request.allocator(), Io.Timestamp.now(io, .real).toMilliseconds())),
         });
 
         const current_text = try gpa.dupe(u8, response.content);
         gpa.free(last_text);
         last_text = current_text;
-        emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content, .entry = sess.entry(assistant_id) });
+        emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content, .entry = sess.entry(assistant_id), .request_timestamp_ms = bridge.started_ms });
 
         if (response.tool_calls.len == 0) {
             pending = sess.beforeInput();

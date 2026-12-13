@@ -245,6 +245,7 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, role: []const u8, msg: Va
         .api = if (assistant and msg.object.contains("api")) try string(msg, "api") else null,
         .provider = if (assistant and msg.object.contains("provider")) try string(msg, "provider") else null,
         .model = if (assistant and msg.object.contains("model")) try string(msg, "model") else null,
+        .duration_ms = if (assistant) try @import("session.zig").durationMs(msg.object.get("durationMs")) else null,
         .timestamp_ms = if (!time_known.bool) null else if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
     });
 }

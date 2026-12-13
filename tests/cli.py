@@ -221,7 +221,7 @@ class Cli(unittest.TestCase):
             {"type": "context_edit", "id": "metadata", "parentId": "m57", "targetId": "m57",
              "replacement": {"content": "adjusted"}},
             {"type": "message", "id": "sparse-uuid", "parentId": "metadata", "timestamp": "not-a-date",
-             "message": {"role": "assistant", "timestamp": 23000, "content": "existing"}},
+             "message": {"role": "assistant", "timestamp": 23000, "durationMs": 123.75, "content": "existing"}},
             {"type": "label", "id": "marker", "parentId": "sparse-uuid", "targetId": "m57", "label": "pin"},
         ]
         self.markdown(source, "\n".join(map(json.dumps, entries)))
@@ -238,12 +238,25 @@ class Cli(unittest.TestCase):
         tail = after["data"]["entries"]
         self.assertEqual([e["id"] for e in tail], ["sparse-uuid", "m58", "m59"])
         self.assertEqual(tail[0]["parentId"], "m57")
+        self.assertNotIn("durationMs", tail[1]["message"])
+        self.assertEqual(tail[0]["message"]["durationMs"], 123.75)
+        self.assertGreaterEqual(tail[2]["message"]["durationMs"], 0)
         self.assertEqual(tail[0]["timestamp"], "1970-01-01T00:00:23.000Z")
         self.assertRegex(tail[1]["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
         self.assertTrue(archived["success"])
         again = self.rows(self.root / "active.jsonl")
         self.assertEqual((again[1]["id"], again[1]["timestamp"]), ("m57", stamp))
         self.assertEqual(again[-1]["targetId"], "m57")
+        self.assertEqual(again[2]["message"]["durationMs"], 123.75)
+        self.assertEqual(again[4]["message"]["durationMs"], tail[2]["message"]["durationMs"])
+        self.pi("--session", native, "--export", "times.html", mock=False)
+        self.assertIn("123.8 ms", (self.root / "times.html").read_text(encoding="utf-8"))
+        for invalid in (-4, "123", True):
+            entries[3]["message"]["durationMs"] = invalid
+            self.markdown(self.root / "invalid.jsonl", "\n".join(map(json.dumps, entries)))
+            failure = self.pi("--session", "invalid.jsonl", "--export", "bad.html", mock=False, ok=False)
+            self.assertIn("InvalidDuration", failure.stderr)
+            self.assertFalse((self.root / "bad.html").exists())
         self.assertEqual(source.read_bytes(), before)
 
     def test_native_session_leaf_creates_a_derived_branch_not_an_inplace_overwrite(self):
@@ -2517,6 +2530,10 @@ class Cli(unittest.TestCase):
         self.assertTrue(seen[0][2]["stream_options"]["include_usage"])
         answer = self.rows(self.root / "chat.jsonl")[-1]
         self.assertEqual(answer["content"], "early result")
+        from datetime import datetime
+        self.assertGreaterEqual(answer["durationMs"], 0)
+        appended = datetime.fromisoformat(answer["piZigEntryTimestamp"].replace("Z", "+00:00"))
+        self.assertGreaterEqual(round(appended.timestamp() * 1000), answer["timestamp"])
         self.assertEqual(answer["usage"]["totalTokens"], 5)
 
     def test_stream_chat_fragments_and_no_partial_execution(self):

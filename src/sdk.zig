@@ -33,6 +33,8 @@ pub const Options = struct {
 /// contain user or tool data. Provider-private continuations are not exposed.
 pub const Event = struct {
     kind: agent.EventKind,
+    request_timestamp_ms: ?i64,
+    duration_ms: ?f64,
     text: []const u8,
     entry_id: ?[]const u8,
     tool_name: []const u8,
@@ -50,6 +52,8 @@ pub const Listener = struct {
         const self: *const Listener = @ptrCast(@alignCast(raw.?));
         self.receive(self.context, .{
             .kind = value.kind,
+            .request_timestamp_ms = value.request_timestamp_ms,
+            .duration_ms = if (value.entry) |e| e.duration_ms else null,
             .text = value.text,
             .entry_id = if (value.entry) |e| e.id else null,
             .tool_call_id = value.id,
@@ -96,6 +100,7 @@ pub const History = struct {
         model: ?[]const u8,
         usage: ?ai.Usage,
         timestamp_ms: ?i64,
+        duration_ms: ?f64,
         source_stamp: ?[24]u8,
         label: ?[]const u8,
         label_stamp: ?[24]u8,
@@ -116,6 +121,7 @@ pub const History = struct {
                 .model = try copied(a, e.model),
                 .usage = e.usage,
                 .timestamp_ms = e.timestamp_ms,
+                .duration_ms = e.duration_ms,
                 .source_stamp = e.source_stamp,
                 .label = try copied(a, e.label),
                 .label_stamp = e.label_stamp,

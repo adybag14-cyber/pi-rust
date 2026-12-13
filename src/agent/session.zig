@@ -57,6 +57,18 @@ pub fn isoTimestamp(value: ?[]const u8) ?[24]u8 {
     return text[0..24].*;
 }
 
+pub fn durationMs(value: ?std.json.Value) !?f64 {
+    const raw = value orelse return null;
+    const ms: f64 = switch (raw) {
+        .integer => @floatFromInt(raw.integer),
+        .float => raw.float,
+        .null => return null,
+        else => return error.InvalidDuration,
+    };
+    if (!std.math.isFinite(ms) or ms < 0) return error.InvalidDuration;
+    return ms;
+}
+
 pub const SessionEntry = struct {
     kind: EntryKind = .message,
     id: []const u8,
@@ -69,6 +81,8 @@ pub const SessionEntry = struct {
     is_error: bool = false,
     usage: ?Usage = null,
     timestamp_ms: ?i64 = null,
+    /// Monotonic request duration. Absent for legacy entries and non-assistants.
+    duration_ms: ?f64 = null,
     /// Pi records the append time separately from the message timestamp.
     source_stamp: ?[24]u8 = null,
     label: ?[]const u8 = null,
@@ -121,6 +135,7 @@ pub const SessionEntry = struct {
             .is_error = self.is_error,
             .usage = self.usage,
             .timestamp_ms = self.timestamp_ms,
+            .duration_ms = self.duration_ms,
             .source_stamp = self.source_stamp,
             .label = label,
             .label_stamp = self.label_stamp,
@@ -279,6 +294,7 @@ pub const Session = struct {
     fn addEntry(self: *Session, source: SessionEntry) !void {
         if (source.id.len == 0 or self.index.contains(source.id)) return error.InvalidSession;
         if (source.label) |v| if (!validLabel(v)) return error.InvalidLabel;
+        if (source.duration_ms) |ms| if (!std.math.isFinite(ms) or ms < 0 or !std.mem.eql(u8, source.role, "assistant")) return error.InvalidDuration;
         if (source.source_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;
         if (source.label_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;
         if (source.parent_id) |id| if (!self.index.contains(id)) return error.InvalidSession;
@@ -438,6 +454,10 @@ pub const Session = struct {
             try std.json.Stringify.value(e.content, .{}, &line.writer);
             if (e.kind != .message) try line.writer.print(",\"piZigEntryKind\":\"{s}\"", .{@tagName(e.kind)});
             if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
+            if (e.duration_ms) |ms| {
+                try line.writer.writeAll(",\"durationMs\":");
+                try std.json.Stringify.value(ms, .{}, &line.writer);
+            }
             if (e.source_stamp) |stamp| try line.writer.print(",\"piZigEntryTimestamp\":\"{s}\"", .{stamp});
             if (e.label) |label| {
                 try line.writer.writeAll(",\"piZigLabel\":");
@@ -587,6 +607,7 @@ pub const Session = struct {
                     .api = try optionalString(obj, "api"),
                     .provider = try optionalString(obj, "provider"),
                     .model = try optionalString(obj, "model"),
+                    .duration_ms = try durationMs(obj.get("durationMs")),
                     .timestamp_ms = if (obj.get("timestamp")) |v| if (v == .integer) v.integer else return error.InvalidSession else null,
                     .tool_calls_json = calls_json,
                 });

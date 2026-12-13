@@ -171,6 +171,7 @@ fn entryHtml(gpa: std.mem.Allocator, w: *Writer, e: *const Entry, i: usize) !voi
             try w.print(" · <time datetime=\"{s}\">{s} {s} UTC</time>", .{ stamp, stamp[0..10], stamp[11..19] });
         }
     }
+    if (e.duration_ms) |ms| try w.print(" · {d:.1} ms", .{ms});
     if (e.model) |model| {
         try w.writeAll(" · ");
         if (e.provider) |provider| {
