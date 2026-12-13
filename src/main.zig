@@ -510,6 +510,15 @@ fn start(init: std.process.Init) !void {
     try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
     try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
+    var console_buffer: [4096]u8 = undefined;
+    var wide_console = if (stdin_reader.interface.bufferedLen() == 0) tui.input.consoleReader(&console_buffer) else null;
+    const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
+    var foreground = tui.input.Foreground{ .reader = prompt_reader };
+    if (fullscreen and provider != .mock) {
+        agent_cfg.request_monitor = foreground.monitor();
+        try tui.render.printLine(io, "Press Ctrl+C first while waiting for a model to cancel that request.");
+    }
+
     const settings_text = try coding.settings.formatSettings(arena, settings);
 
     if (cli.messages.items.len > 0) {
@@ -519,9 +528,6 @@ fn start(init: std.process.Init) !void {
         try store.save(io);
     }
 
-    var console_buffer: [4096]u8 = undefined;
-    var wide_console = if (stdin_reader.interface.bufferedLen() == 0) tui.input.consoleReader(&console_buffer) else null;
-    const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
     var next_draft: ?[]u8 = null;
     defer if (next_draft) |draft| gpa.free(draft);
     var history: tui.editor.History = .{};
@@ -635,6 +641,11 @@ fn runOne(
     }
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
     var result = agent.runStored(gpa, io, cwd, client, store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter) catch |err| switch (err) {
+        error.Aborted, error.RetryCancelled => {
+            if (emitter.has_text) try tui.render.writeAll(io, "\n");
+            try tui.render.printLine(io, "Model request cancelled.");
+            return;
+        },
         // A single bad provider response should not close the REPL. Local
         // persistence, fixture contract, resource and program errors stay fatal.
         error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.PromptTooLarge => {

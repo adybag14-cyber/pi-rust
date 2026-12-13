@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const render = @import("render.zig");
 const editor = @import("editor.zig");
 const Keyboard = @import("terminal.zig").Keyboard;
+pub const Foreground = @import("terminal.zig").Foreground;
 pub const consoleReader = @import("terminal.zig").consoleReader;
 
 pub const enable_paste = "\x1b[?2004h";
@@ -44,8 +45,8 @@ pub fn read(reader: *Io.Reader, a: Allocator, io: ?Io) !Message {
     return readBounded(reader, a, io, limit, null);
 }
 
-/// Keys are active only during foreground reads, never while a command or
-/// provider is running. If a tty lacks VT keyboard mode, keep line input.
+/// The editor owns input only during foreground reads. A separate monitor
+/// handles cancellation while waiting for a model. Keep line input without VT.
 pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings) !Message {
     return readWithDraft(reader, a, io, enabled, history, commands, bindings, null);
 }

@@ -28,7 +28,42 @@ pub const RetryPolicy = struct {
     }
 };
 
+/// Optional foreground-only cancellation driver. The caller owns the
+/// context. It is consulted on the submitting thread, not the network worker,
+/// and its lifetime never spans a tool invocation.
+pub const RequestMonitor = struct {
+    context: *anyopaque,
+    enter: *const fn (*anyopaque, Io) bool,
+    poll: *const fn (*anyopaque) anyerror!bool,
+    leave: *const fn (*anyopaque) anyerror!void,
+
+    fn tick(io: Io, until: Io.Timeout) Io.Timeout {
+        const quantum = std.Io.Duration.fromMilliseconds(50);
+        if (until.toDurationFromNow(io)) |left| {
+            if (left.raw.toNanoseconds() <= quantum.toNanoseconds()) return until;
+        }
+        return .{ .duration = .{ .raw = quantum, .clock = .awake } };
+    }
+
+    fn delay(self: RequestMonitor, io: Io, ms: usize) !void {
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(ms)), .clock = .awake } };
+        if (!self.enter(self.context, io)) return timeout.sleep(io);
+        const result = self.waitDelay(io, timeout);
+        self.leave(self.context) catch return error.TerminalRestoreFailed;
+        return result;
+    }
+
+    fn waitDelay(self: RequestMonitor, io: Io, timeout: Io.Timeout) !void {
+        const until = timeout.toDeadline(io);
+        while (until.deadline.durationFromNow(io).raw.toNanoseconds() > 0) {
+            if (try self.poll(self.context)) return error.RetryCancelled;
+            try tick(io, until).sleep(io);
+        }
+    }
+};
+
 pub const AgentConfig = struct {
+    request_monitor: ?RequestMonitor = null,
     retry: RetryPolicy = .{},
     price_book: ?ai.pricing.PriceBook = null,
     request_timeout_ms: ?usize = null,
@@ -155,7 +190,29 @@ const Request = struct {
         schemas: []const u8,
         bridge: *DeltaBridge,
     ) anyerror!ai.ModelResponse {
-        if (!config.interruptible_requests and config.request_timeout_ms == null) {
+        const monitor = if (config.request_monitor) |driver| if (driver.enter(driver.context, io)) driver else null else null;
+        const result = dispatch(gpa, io, config, client, chat, schemas, bridge, monitor);
+        if (monitor) |driver| driver.leave(driver.context) catch {
+            if (result) |value| {
+                var removed = value;
+                removed.deinit(gpa);
+            } else |_| {}
+            return error.TerminalRestoreFailed;
+        };
+        return result;
+    }
+
+    fn dispatch(
+        gpa: std.mem.Allocator,
+        io: Io,
+        config: AgentConfig,
+        client: ai.ModelClient,
+        chat: []const ai.ChatMessage,
+        schemas: []const u8,
+        bridge: *DeltaBridge,
+        monitor: ?RequestMonitor,
+    ) anyerror!ai.ModelResponse {
+        if (monitor == null and !config.interruptible_requests and config.request_timeout_ms == null) {
             if (config.stream) return client.stream(gpa, chat, schemas, .{ .ptr = bridge, .emitFn = DeltaBridge.receive });
             return client.complete(gpa, chat, schemas);
         }
@@ -176,6 +233,7 @@ const Request = struct {
             .bridge = bridge,
             .wake = wake,
         };
+        if (monitor) |driver| if (try driver.poll(driver.context)) return error.Aborted;
         var future = try io.concurrent(perform, .{&task});
         // Cancellation can race a completed response. Free a winning response
         // rather than leaking it or executing tools from a rejected turn.
@@ -187,6 +245,7 @@ const Request = struct {
             } else |_| {}
         };
         while (true) {
+            if (monitor) |driver| if (try driver.poll(driver.context)) return error.Aborted;
             if (wake.isSet()) {
                 // Abort also sets wake. Read the flag after the acquire, never
                 // enter an unbounded await because abort raced this check.
@@ -195,7 +254,8 @@ const Request = struct {
                 return future.await(io);
             }
             if (until == .deadline and until.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.ProviderTimeout;
-            wake.waitTimeout(io, until) catch |err| switch (err) {
+            const next = if (monitor == null) until else RequestMonitor.tick(io, until);
+            wake.waitTimeout(io, next) catch |err| switch (err) {
                 error.Timeout => continue,
                 else => return err,
             };
@@ -241,6 +301,8 @@ fn complete(
             });
             if (config.inbox) |q| {
                 try q.waitRetry(delay);
+            } else if (config.request_monitor) |monitor| {
+                try monitor.delay(io, delay);
             } else try io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
             turns.* += 1;
             continue;

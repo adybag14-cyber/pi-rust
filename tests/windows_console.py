@@ -46,7 +46,7 @@ def check(ok):
         raise c.WinError(c.get_last_error())
 
 
-def run_editor(pi, path, env, keys):
+def run_editor(pi, path, env, keys, fixture_url=None):
     void, number, size, handle = c.c_void_p, wt.DWORD, c.c_size_t, wt.HANDLE
     create = bind("CreatePseudoConsole", wt.LONG, Coord, handle, handle, number, c.POINTER(handle))
     close = bind("ClosePseudoConsole", None, handle)
@@ -103,9 +103,14 @@ def run_editor(pi, path, env, keys):
         check(set_attr(attrs, 0, 0x00020016, console, c.sizeof(handle), None, None))
         start = Startup(cb=c.sizeof(Startup), attributes=c.addressof(attrs))
         proc = Process()
+        provider = ["--offline", "--mock-script", "answers.json"]
+        if fixture_url is not None:
+            if not fixture_url.startswith("http://127.0.0.1:"):
+                raise ValueError("loopback provider only")
+            provider = ["--provider", "openai", "--base-url", fixture_url, "--api-key", "dummy",
+                        "--no-tools", "--stream", "--request-timeout-ms", "6000"]
         command = c.create_unicode_buffer(subprocess.list2cmdline([
-            str(pi), "--offline", "--mock-script", "answers.json", "-i", "--session",
-            "windows.jsonl", "--tui-mode", "fullscreen",
+            str(pi), *provider, "-i", "--session", "windows.jsonl", "--tui-mode", "fullscreen",
         ]))
         block = c.create_unicode_buffer("\0".join(k + "=" + v for k, v in sorted(env.items()))+"\0")
         # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
@@ -127,7 +132,10 @@ def run_editor(pi, path, env, keys):
         cleanup.callback(drop, proc.thread)
         if not ready.wait(timeout=6):
             raise AssertionError(f"console did not become ready: {output[-600:]!r}")
-        os.write(write, keys)
+        if callable(keys):
+            keys(write, output)
+        else:
+            os.write(write, keys)
         if wait(proc.process, 8000) != 0:
             raise AssertionError(f"console timeout: {output[-600:]!r}")
         code = number()

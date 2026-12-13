@@ -552,6 +552,93 @@ class Cli(unittest.TestCase):
         self.assertIn(b"Branch selected", output)
         self.assertIn(b"Session resumed", output)
 
+    def test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input(self):
+        import time
+        env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
+        gate = threading.Event()
+
+        def delta(text):
+            return {"choices": [{"delta": {"content": text}, "finish_reason": "stop" if text == "recovered" else None}]}
+
+        def hold(handler):
+            partial = self.sse(delta("tentative"))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(partial) + 50))
+            handler.end_headers()
+            handler.wfile.write(partial)
+            handler.wfile.flush()
+            gate.wait(7)
+
+        url, seen = self.endpoint([(200, hold), (200, self.sse(delta("recovered"), "[DONE]"))])
+        self.addCleanup(gate.set)
+
+        def drive(fd, output, consume=lambda: time.sleep(.02)):
+            def until(pattern):
+                deadline = time.monotonic() + 4
+                while pattern not in output and time.monotonic() < deadline:
+                    consume()
+                self.assertIn(pattern, output, output[-1024:])
+
+            try:
+                os.write(fd, b"discard me\r")
+                until(b"tentative")
+                os.write(fd, b"\x03")
+                until(b"Model request cancelled.")
+                gate.set()
+                os.write(fd, b"keep this\r")
+                until(b"recovered")
+            finally:
+                gate.set()
+                os.write(fd, b"/quit\r")
+
+        if os.name == "nt":
+            import runpy
+            import sys
+            if sys.getwindowsversion().build < 17763:
+                self.skipTest("ConPTY requires Windows 10 build 17763+")
+            run = runpy.run_path(str(ROOT / "tests" / "windows_console.py"))["run_editor"]
+            code, output = run(PI, self.root, env, drive, fixture_url=url)
+            self.assertEqual(code, 0, output[-1024:])
+        else:
+            import pty
+            import select
+            import termios
+            master, slave = pty.openpty()
+            before = termios.tcgetattr(slave)
+            output = bytearray()
+
+            def consume():
+                if select.select([master], [], [], .05)[0]:
+                    output.extend(os.read(master, 4096))
+
+            try:
+                with subprocess.Popen([PI, "--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                                       "--no-tools", "--stream", "--request-timeout-ms", "6000", "-i",
+                                       "--session", "windows.jsonl", "--tui-mode", "fullscreen"],
+                                      cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not output.endswith(b"> ") and time.monotonic() < deadline:
+                            consume()
+                        self.assertTrue(output.endswith(b"> "), output[-512:])
+                        drive(master, output, consume)
+                        self.assertEqual(child.wait(timeout=5), 0, output[-1024:])
+                    finally:
+                        if child.poll() is None:
+                            os.close(master)
+                            master = None
+                self.assertEqual(termios.tcgetattr(slave), before)
+            finally:
+                os.close(slave)
+                if master is not None:
+                    os.close(master)
+        rows = self.rows(self.root / "windows.jsonl")
+        self.assertEqual([row["content"] for row in rows if "content" in row], ["keep this", "recovered"])
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn("discard me", json.dumps(seen[1][2]))
+        self.assertNotIn("tentative", json.dumps(seen[1][2]))
+
     def test_keymap_theme_and_prompt_reload_commit_together(self):
         self.markdown(self.root / "keys.json", '{"pi.help":"f8"}')
         self.markdown(self.root / "theme.json", '{"name":"original","colors":{"accent":"#123"}}')

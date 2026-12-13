@@ -1,6 +1,7 @@
 //! Temporary, foreground-only keyboard mode for the interactive editor.
 //! No code-page, terminal profile or signal-handler changes. Restore the
-//! original input settings before running a provider, tool or local command.
+//! original input before tools and local commands. During a provider wait,
+//! an explicitly attached foreground monitor can accept a leading Ctrl+C.
 const std = @import("std");
 const Io = std.Io;
 const os = @import("builtin").os.tag;
@@ -76,6 +77,15 @@ const Posix = struct {
         return .{ .saved = saved, .columns = if (size.col > 0) size.col else 80 };
     }
 
+    fn interrupt(reader: *Io.Reader) !bool {
+        var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&descriptors, 0) == 0) return false;
+        if (descriptors[0].revents & std.posix.POLL.IN == 0) return error.EndOfStream;
+        if (try reader.peekByte() != 3) return false;
+        reader.toss(1);
+        return true;
+    }
+
     pub fn restore(self: Posix) !void {
         try std.posix.tcsetattr(Io.File.stdin().handle, .NOW, self.saved);
     }
@@ -135,6 +145,32 @@ const Windows = struct {
         return .{ .saved = input, .columns = @intCast(width) };
     }
 
+    const ConsoleEvent = extern struct {
+        kind: u16,
+        key: extern struct { down: i32, repeat: u16, vkey: u16, scan: u16, unit: u16, flags: u32 },
+    };
+    extern "kernel32" fn PeekConsoleInputW(handle: Handle, events: [*]ConsoleEvent, capacity: u32, count: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn ReadConsoleInputW(handle: Handle, events: [*]ConsoleEvent, capacity: u32, count: *u32) callconv(.winapi) i32;
+
+    fn interrupt(_: *Io.Reader) !bool {
+        comptime std.debug.assert(@sizeOf(ConsoleEvent) == 20 and @offsetOf(ConsoleEvent, "key") == 4);
+        const handle = Io.File.stdin().handle;
+        var events: [32]ConsoleEvent = undefined;
+        var count: u32 = 0;
+        if (PeekConsoleInputW(handle, &events, events.len, &count) == 0) return error.ReadFailed;
+        for (events[0..count], 0..) |event, i| {
+            if (event.kind != 1 or event.key.down == 0) continue;
+            // Ignore key releases, modifiers and resize records. Never eat a
+            // regular key or a pending multi-key escape sequence to find a Ctrl+C.
+            if (event.key.vkey >= 0x10 and event.key.vkey <= 0x12 and event.key.unit == 0) continue;
+            if (event.key.unit != 3 and !(event.key.vkey == 0x43 and event.key.flags & 0x0c != 0)) return false;
+            var read: u32 = 0;
+            if (ReadConsoleInputW(handle, &events, @intCast(i + 1), &read) == 0 or read != i + 1) return error.ReadFailed;
+            return true;
+        }
+        return false;
+    }
+
     pub fn restore(self: Windows) !void {
         if (SetConsoleMode(Io.File.stdin().handle, self.saved) == 0) return error.TerminalRestoreFailed;
     }
@@ -145,5 +181,54 @@ const Unsupported = struct {
     pub fn enter(_: Io) ?Unsupported {
         return null;
     }
+    fn interrupt(_: *Io.Reader) !bool {
+        return false;
+    }
     pub fn restore(_: Unsupported) !void {}
 };
+
+/// No global signal handler and no background keyboard reader. While waiting
+/// on HTTP, consume a leading Ctrl+C only. Typed-ahead prompts and bracketed
+/// pastes stay queued for the editor; Ctrl+C behind them belongs to that draft.
+pub const Foreground = struct {
+    reader: *Io.Reader,
+    keyboard: ?Keyboard = null,
+
+    pub fn monitor(self: *Foreground) @import("../agent/loop.zig").RequestMonitor {
+        return .{ .context = self, .enter = enter, .poll = poll, .leave = leave };
+    }
+
+    fn enter(raw: *anyopaque, io: Io) bool {
+        const self: *Foreground = @ptrCast(@alignCast(raw));
+        std.debug.assert(self.keyboard == null);
+        self.keyboard = Keyboard.enter(io) orelse return false;
+        return true;
+    }
+    fn poll(raw: *anyopaque) !bool {
+        const self: *Foreground = @ptrCast(@alignCast(raw));
+        if (self.reader.bufferedLen() != 0) {
+            if (self.reader.buffered()[0] != 3) return false;
+            self.reader.toss(1);
+            return true;
+        }
+        return Keyboard.interrupt(self.reader);
+    }
+    fn leave(raw: *anyopaque) !void {
+        const self: *Foreground = @ptrCast(@alignCast(raw));
+        if (self.keyboard) |keyboard| try keyboard.restore();
+        self.keyboard = null;
+    }
+};
+
+test "foreground cancellation does not intercept typed ahead prompts or paste blocks" {
+    var reader = Io.Reader.fixed("\x03later\r");
+    var foreground = Foreground{ .reader = &reader };
+    const driver = foreground.monitor();
+    try std.testing.expect(try driver.poll(driver.context));
+    try std.testing.expect(!try driver.poll(driver.context));
+    try std.testing.expectEqualStrings("later\r", reader.buffered());
+    var pasted = Io.Reader.fixed("\x1b[200~\x03\x1b[201~");
+    foreground.reader = &pasted;
+    try std.testing.expect(!try driver.poll(driver.context));
+    try std.testing.expectEqual(@as(u8, 0x1b), try pasted.takeByte());
+}
