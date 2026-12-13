@@ -388,8 +388,9 @@ class Cli(unittest.TestCase):
         import pty
         import select
         self.markdown(self.root / "demo.json", json.dumps({"name": "demo", "colors": {
-            "accent": "#123456", "mdHeading": "#abc", "mdCode": 233, "success": "okhsl(159 59% 67%)"}}))
-        self.answers("# Example\n```zig\nconst ok = true;\n```")
+            "accent": "#123456", "mdHeading": "#abc", "mdCode": 233, "success": "okhsl(159 59% 67%)",
+            "syntaxKeyword": 221, "mdLink": 88, "syntaxNumber": "#f50"}}))
+        self.answers("# Example\r\n```zig\nconst ok = 42;\n```\n[label](file:never)\x1b]52;bad\x07")
         for no_color in (False, True):
             with self.subTest(no_color=no_color):
                 master, slave = pty.openpty()
@@ -414,8 +415,13 @@ class Cli(unittest.TestCase):
                 self.assertIn(b"\x1b[?1049h", chunks)
                 self.assertIn(b"\x1b[?1049l", chunks)
                 self.assertIn(b"session entries", chunks)
-                self.assertIn(b"const ok", chunks)
-                for style in (b"\x1b[38;2;18;52;86m", b"\x1b[38;2;170;187;204m", b"\x1b[38;5;233m"):
+                import re
+                plain = re.sub(rb"\x1b\[[0-9;]*m", b"", bytes(chunks))
+                self.assertIn(b"const ok = 42;", plain)
+                self.assertIn(b"[label](file:never)", plain)
+                self.assertNotIn(b"\x1b]", chunks)
+                for style in (b"\x1b[38;2;18;52;86m", b"\x1b[38;2;170;187;204m", b"\x1b[38;5;233m",
+                              b"\x1b[38;5;221mconst", b"\x1b[38;5;88m[label]", b"\x1b[38;2;255;85;0m42"):
                     self.assertEqual(style in chunks, not no_color, chunks)
 
     @unittest.skipUnless(os.name == "nt", "Windows ConPTY Unicode editor")

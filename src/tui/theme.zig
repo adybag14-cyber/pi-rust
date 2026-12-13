@@ -18,6 +18,16 @@ pub const Palette = struct {
     toolOutput: []const u8 = "",
     mdHeading: []const u8 = ansi.blue,
     mdCode: []const u8 = ansi.magenta,
+    mdCodeBlock: []const u8 = "",
+    mdCodeBlockBorder: []const u8 = ansi.dim,
+    mdLink: []const u8 = ansi.cyan,
+    mdLinkUrl: []const u8 = ansi.dim,
+    syntaxComment: []const u8 = ansi.dim,
+    syntaxKeyword: []const u8 = ansi.cyan,
+    syntaxFunction: []const u8 = ansi.yellow,
+    syntaxString: []const u8 = ansi.green,
+    syntaxNumber: []const u8 = ansi.magenta,
+    syntaxType: []const u8 = ansi.blue,
     mdQuote: []const u8 = ansi.dim,
     mdListBullet: []const u8 = ansi.cyan,
 };
@@ -69,6 +79,8 @@ fn parse(a: Allocator, json: []const u8) !Palette {
         }
     }
     if (!palette.object.contains("toolTitle")) out.toolTitle = out.accent;
+    if (!palette.object.contains("mdCodeBlock")) out.mdCodeBlock = out.mdCode;
+    if (!palette.object.contains("mdCodeBlockBorder")) out.mdCodeBlockBorder = out.mdCode;
     return out;
 }
 

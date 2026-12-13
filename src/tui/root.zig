@@ -8,6 +8,7 @@ pub const input = @import("input.zig");
 pub const theme = @import("theme.zig");
 pub const colors = @import("colors.zig");
 pub const ansi = @import("ansi.zig");
+pub const markdown = @import("markdown.zig");
 pub const render = @import("render.zig");
 
 test {

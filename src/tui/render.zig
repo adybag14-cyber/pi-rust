@@ -138,19 +138,25 @@ pub fn renderToolResult(io: Io, name: []const u8, content: []const u8, is_error:
 pub fn renderAssistant(io: Io, text: []const u8) !void {
     if (text.len == 0) return;
     if (!color) return printLine(io, text);
-    // Preserve the literal markup and the original text under every palette.
+    const md = @import("markdown.zig");
+    var fmt: md.Formatter = .{};
+    var parsed: md.Line = .{};
+    var buf: [40960]u8 = undefined;
     var lines = std.mem.splitScalar(u8, text, '\n');
-    var fence: ?u8 = null;
-    while (lines.next()) |line| {
-        const body = std.mem.trimStart(u8, line, " \t");
-        const marker = std.mem.startsWith(u8, body, "~~~") or std.mem.startsWith(u8, body, "```");
-        const style = if (marker or fence != null) palette.mdCode else if (body.len > 0 and body[0] == '#') palette.mdHeading else if (body.len > 0 and body[0] == '>') palette.mdQuote else if (body.len > 1 and body[1] == ' ' and (body[0] == '-' or body[0] == '*')) palette.mdListBullet else "";
-        if (marker) {
-            if (fence == null) fence = body[0] else if (fence.? == body[0]) {
-                fence = null;
-            }
+    while (lines.next()) |raw| {
+        const line = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+        fmt.classify(&parsed, palette, line);
+        if (parsed.used == 0) {
+            try styled(io, parsed.base, line);
+        } else {
+            var rendered = Io.Writer.fixed(&buf);
+            parsed.draw(&rendered, line) catch {
+                // A future palette may exceed the bounded styled-line buffer.
+                try printLine(io, line);
+                continue;
+            };
+            try writeAll(io, rendered.buffered());
         }
-        try styled(io, style, line);
         try writeAll(io, "\n");
     }
 }
