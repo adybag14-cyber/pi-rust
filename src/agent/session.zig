@@ -490,12 +490,16 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Ses
     defer gpa.free(buf);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl") or !std.unicode.utf8ValidateSlice(entry.name)) continue;
         const file = dir.openFile(io, entry.name, .{}) catch continue;
         defer file.close(io);
         const stat = file.stat(io) catch continue;
         const n = file.readPositionalAll(io, buf, 0) catch continue;
         const first = std.mem.sliceTo(buf[0..n], '\n');
+        @import("../ai/wire.zig").checkJson(gpa, first) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
         var parsed = std.json.parseFromSlice(std.json.Value, gpa, first, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
@@ -551,7 +555,7 @@ pub fn generateSessionId(gpa: std.mem.Allocator, io: Io) ![]u8 {
 
 /// Resolve explicit paths, exact IDs and only unambiguous ID prefixes.
 pub fn resolvePath(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]u8 {
-    if (name.len == 0) return error.InvalidSession;
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidSession;
     if (std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.endsWith(u8, name, ".jsonl")) {
         return gpa.dupe(u8, name);
     }
@@ -595,6 +599,7 @@ pub const Store = struct {
     pub const Selection = struct {
         source: ?[]const u8 = null,
         latest: bool = false,
+        require_existing: bool = false,
         fork_source: ?[]const u8 = null,
         persist: bool = true,
     };
@@ -617,6 +622,7 @@ pub const Store = struct {
             if (path) |p| {
                 defer gpa.free(p);
                 if (try state.loadIfPresent(io, p, opts.persist)) return state;
+                if (opts.require_existing or opts.latest) return error.SelectedSessionNotFound;
                 if (opts.persist) state.path = try gpa.dupe(u8, p);
                 return state;
             }

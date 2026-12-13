@@ -23,6 +23,7 @@ pub const Args = struct {
     thinking: ?[]const u8 = null,
     continue_session: bool = false,
     resume_session: bool = false,
+    list_sessions: bool = false,
     name: ?[]const u8 = null,
     no_session: bool = false,
     session: ?[]const u8 = null,
@@ -100,6 +101,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             if (std.mem.eql(u8, raw_args[i], "text")) result.mode = .text else if (std.mem.eql(u8, raw_args[i], "json")) result.mode = .json else if (std.mem.eql(u8, raw_args[i], "rpc")) result.mode = .rpc else return error.UnknownMode;
         } else if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
             result.continue_session = true;
+        } else if (std.mem.eql(u8, arg, "--list-sessions")) {
+            result.list_sessions = true;
         } else if (std.mem.eql(u8, arg, "--resume") or std.mem.eql(u8, arg, "-r")) {
             result.resume_session = true;
         } else if (std.mem.eql(u8, arg, "--api")) {
@@ -251,6 +254,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.file_args.items.len != 0 or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
+    if ((result.list_sessions or result.resume_session) and
+        (result.session != null or result.fork != null or result.continue_session or result.mode == .rpc or
+            result.export_path != null or result.archive_path != null or result.print)) return error.ConflictingSessions;
+    if (result.list_sessions and (result.resume_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
     return result;
@@ -297,7 +304,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --max-turns <count>        Stop after 1..10000 provider calls (default 16)
         \\  --                         Remaining arguments are literal text
         \\  -c, --continue             Continue most recent session
-        \\  -r, --resume               List/resume sessions
+        \\  -r, --resume               Pick a session by number or ID
+        \\  --list-sessions            List saved sessions without a provider
         \\  --session <path|id>        Session file or id
         \\  --session-dir <dir>        Session storage directory
         \\  --fork <path|id>           Fork session into new file

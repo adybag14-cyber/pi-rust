@@ -1,4 +1,4 @@
-//! Read-only projection of Pi v3 JSONL into a native Zig session.
+//! Read-only projection of Pi v1/v2/v3 JSONL into a native Zig session.
 //! The source may contain extension state, private reasoning, and alternate
 //! branches. Import only the active, edited conversation, never the host state.
 const std = @import("std");
@@ -35,23 +35,30 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
     var rows: std.ArrayList(Row) = .empty;
     var index: std.StringHashMapUnmanaged(usize) = .empty;
     var header: ?Value = null;
+    var version: i64 = 1;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
         try @import("../ai/wire.zig").checkJson(arena, line);
         const data = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
-        const id = try string(data, "id");
-        if (id.len == 0) return error.InvalidSession;
         const kind = try string(data, "type");
         if (header == null) {
-            if (!eq(kind, "session")) return error.InvalidSession;
-            const version = try field(data, "version");
-            if (version != .integer or version.integer != 3) return error.UnsupportedSessionVersion;
+            if (!eq(kind, "session") or (try string(data, "id")).len == 0) return error.InvalidSession;
+            // Legacy Pi v1 did not require a version field or per-entry IDs.
+            if (data.object.get("version")) |v| {
+                if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
+                version = v.integer;
+            }
             header = data;
             continue;
         }
-        if (index.contains(id)) return error.InvalidSession;
-        const parent = switch (try field(data, "parentId")) {
+        if (eq(kind, "session")) return error.InvalidSession;
+        // These deterministic v1 IDs exist only in this read-only projection.
+        const id = if (version == 1) try std.fmt.allocPrint(arena, "legacy-{d}", .{rows.items.len + 1}) else try string(data, "id");
+        if (id.len == 0 or index.contains(id)) return error.InvalidSession;
+        const parent: ?usize = if (version == 1)
+            if (rows.items.len == 0) null else rows.items.len - 1
+        else switch (try field(data, "parentId")) {
             .null => null,
             .string => |p| index.get(p) orelse return error.InvalidSession,
             else => return error.InvalidSession,
@@ -86,13 +93,21 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
     var start: usize = 0;
     if (last_compaction) |i| {
         const compaction = branch.items[i].data;
-        const first = try string(compaction, "firstKeptEntryId");
-        start = i;
-        for (branch.items[0..i], 0..) |row, pos| {
-            if (eq(row.id, first)) {
-                start = pos;
-                break;
-            }
+        if (version == 1) {
+            // The original index counted the session header as entry zero.
+            const position = try field(compaction, "firstKeptEntryIndex");
+            if (position != .integer or position.integer <= 0 or position.integer > i + 1) return error.InvalidCompaction;
+            start = @intCast(position.integer - 1);
+        } else {
+            const first = try string(compaction, "firstKeptEntryId");
+            // A self-reference denotes an empty retained prefix. A missing or
+            // off-branch reference is not equivalent to "drop all history".
+            for (branch.items[0 .. i + 1], 0..) |row, pos| {
+                if (eq(row.id, first)) {
+                    start = pos;
+                    break;
+                }
+            } else return error.InvalidCompaction;
         }
         try addSummary(&session, arena, "Compaction", try string(compaction, "summary"));
     }
@@ -118,7 +133,8 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
             continue;
         }
         const message = if (custom) row.data else try field(row.data, "message");
-        const role = if (custom) "custom" else try string(message, "role");
+        const original_role = if (custom) "custom" else try string(message, "role");
+        const role = if (version <= 2 and eq(original_role, "hookMessage")) "custom" else original_role;
         // A prior model's system authority/tool permissions must not be inherited.
         if (eq(role, "system")) continue;
         if (eq(role, "bashExecution")) {
@@ -232,4 +248,31 @@ test "project the latest edited v3 branch without extension data or private bloc
         try std.testing.expect(std.mem.indexOf(u8, native, needle) == null);
     }
     try std.testing.expect(std.mem.indexOf(u8, native, "file.txt") != null);
+}
+
+test "v1 migration counts the header and v2 hookMessage is text, never executable" {
+    const gpa = std.testing.allocator;
+    const v1 =
+        \\{"type":"session","id":"legacy","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"hidden"}}
+        \\{"type":"message","message":{"role":"assistant","content":"keep this"}}
+        \\{"type":"compaction","summary":"short","firstKeptEntryIndex":2}
+        \\{"type":"message","message":{"role":"hookMessage","content":"hook result"}}
+    ;
+    var first = try project(gpa, v1);
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 3), first.entries.items.len);
+    try std.testing.expectEqualStrings("keep this", first.entries.items[1].content);
+    try std.testing.expectEqualStrings("hook result", first.entries.items[2].content);
+    const v2 =
+        \\{"type":"session","version":2,"id":"legacy","cwd":"."}
+        \\{"type":"message","id":"a","parentId":null,"message":{"role":"hookMessage","content":"inert"}}
+    ;
+    var second = try project(gpa, v2);
+    defer second.deinit();
+    try std.testing.expectEqualStrings("inert", second.entries.items[0].content);
+    try std.testing.expectEqualStrings("user", second.entries.items[0].role);
+    try std.testing.expectError(error.InvalidCompaction, project(gpa, v2 ++ "\n" ++
+        \\{"type":"compaction","id":"b","parentId":"a","firstKeptEntryId":"missing","summary":"x"}
+    ));
 }

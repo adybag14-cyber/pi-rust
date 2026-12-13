@@ -11,6 +11,7 @@ const Value = std.json.Value;
 pub const default_tools = [_][]const u8{ "read", "bash", "edit", "write" };
 pub const Settings = struct {
     model: ?[]const u8 = null,
+    session_dir: ?[]const u8 = null,
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     // The outer slice is owned; individual entries refer to static tool names.
@@ -22,6 +23,7 @@ pub const Settings = struct {
 
     pub fn deinit(self: *Settings, gpa: Allocator) void {
         if (self.model) |m| gpa.free(m);
+        if (self.session_dir) |d| gpa.free(d);
         if (self.provider) |p| gpa.free(p);
         if (self.tools) |t| gpa.free(t);
         if (self.enabled_models) |patterns| freePatterns(gpa, patterns);
@@ -88,6 +90,11 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettings;
     const obj = parsed.value.object;
+    if (obj.get("sessionDir")) |v| {
+        const path = try gpa.dupe(u8, try string(v));
+        if (s.session_dir) |old| gpa.free(old);
+        s.session_dir = path;
+    }
     if (obj.get("defaultModel") orelse obj.get("model")) |v| {
         const m = try gpa.dupe(u8, try string(v));
         if (s.model) |prev| gpa.free(prev);

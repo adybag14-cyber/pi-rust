@@ -51,8 +51,15 @@ pub fn sessionDirForCwd(
     cwd: []const u8,
     override_dir: ?[]const u8,
 ) ![]u8 {
-    if (override_dir) |d| return try gpa.dupe(u8, d);
-    if (environ.get(ENV_SESSION_DIR)) |d| return try gpa.dupe(u8, d);
+    if (override_dir orelse environ.get(ENV_SESSION_DIR)) |d| {
+        if (d.len == 0 or std.mem.indexOfAny(u8, d, "\r\n\x00") != null) return error.InvalidSessionDirectory;
+        if (d[0] == '~' and (d.len == 1 or d[1] == '/' or d[1] == '\\')) {
+            const home = homeDir(environ) orelse return error.NoHomeDir;
+            if (d.len <= 2) return gpa.dupe(u8, home);
+            return std.fs.path.join(gpa, &.{ home, d[2..] });
+        }
+        return gpa.dupe(u8, d);
+    }
     const agent = try agentDir(gpa, environ);
     defer gpa.free(agent);
     // Simple stable folder name from cwd (sanitized)

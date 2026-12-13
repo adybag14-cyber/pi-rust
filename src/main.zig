@@ -80,15 +80,6 @@ fn start(init: std.process.Init) !void {
         }
     }
 
-    if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
-        cli.print = true;
-        var input_buf: [8192]u8 = undefined;
-        var input = Io.File.Reader.init(.stdin(), io, &input_buf);
-        const text = try input.interface.allocRemaining(arena, .limited(8 * 1024 * 1024));
-        if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.BinaryInputNotSupported;
-        if (text.len > 0) try cli.messages.insert(arena, 0, text);
-    }
-
     // Agent dir
     const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch null;
 
@@ -98,6 +89,26 @@ fn start(init: std.process.Init) !void {
     // Settings
     var settings = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, trust_project);
     defer settings.deinit(gpa);
+
+    const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse environ.get(config.ENV_SESSION_DIR) orelse settings.session_dir);
+    var stdin_buf: [8192]u8 = undefined;
+    var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    if (cli.list_sessions or cli.resume_session) {
+        const sessions = try agent.session.listSessions(gpa, io, session_dir);
+        defer agent.session.freeSessions(gpa, sessions);
+        try printSessions(gpa, io, sessions, cli.mode == .json);
+        if (cli.list_sessions or sessions.len == 0) return;
+        if (cli.mode == .json or (!cli.interactive and !try Io.File.stdin().isTty(io))) {
+            if (cli.messages.items.len != 0 or cli.file_args.items.len != 0) return error.SessionSelectionRequiresInteractive;
+            return;
+        }
+        cli.session = try selectSession(gpa, io, &stdin_reader, sessions, arena) orelse return;
+    } else if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
+        cli.print = true;
+        const text = try stdin_reader.interface.allocRemaining(arena, .limited(8 * 1024 * 1024));
+        if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.BinaryInputNotSupported;
+        if (text.len > 0) try cli.messages.insert(arena, 0, text);
+    }
 
     // Catalogs are opt-in data, not credential or command sources. Only
     // an explicit CLI provider can select a configured custom destination.
@@ -180,11 +191,11 @@ fn start(init: std.process.Init) !void {
     if (api_key) |key| if (std.mem.trim(u8, key, " \t\r\n").len == 0) return error.EmptyApiKey;
 
     // Session directory
-    const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir);
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
         .fork_source = cli.fork,
         .latest = cli.continue_session,
+        .require_existing = cli.resume_session,
         .persist = !cli.no_session,
     });
     defer store.deinit();
@@ -419,26 +430,6 @@ fn start(init: std.process.Init) !void {
         try store.save(io);
     }
 
-    // --resume lists sessions then continues REPL
-    if (cli.resume_session) {
-        try tui.render.printLine(io, "Sessions:");
-        const sessions = try agent.session.listSessions(gpa, io, session_dir);
-        defer {
-            for (sessions) |*s| {
-                var mut = s.*;
-                mut.deinit(gpa);
-            }
-            gpa.free(sessions);
-        }
-        for (sessions) |s| {
-            const msg = try std.fmt.allocPrint(arena, "  {s}  {s}", .{ s.id, s.path });
-            try tui.render.printLine(io, msg);
-        }
-    }
-
-    var stdin_buf: [4096]u8 = undefined;
-    var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
-
     while (true) {
         try tui.render.writeAll(io, "> ");
         const line = readLine(&stdin_reader, gpa) catch |err| switch (err) {
@@ -582,6 +573,61 @@ fn runPackageCommand(
         } else {
             return error.PackageNotFound;
         }
+    }
+}
+
+fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session.SessionInfo, json: bool) !void {
+    if (sessions.len == 0 and !json) try tui.render.printLine(io, "(no sessions)");
+    for (sessions, 1..) |entry, index| {
+        if (json) {
+            const line = try std.json.Stringify.valueAlloc(gpa, .{
+                .type = "session",
+                .id = entry.id,
+                .name = entry.name,
+                .path = entry.path,
+                .modifiedMs = @divTrunc(entry.mtime_ns, 1_000_000),
+            }, .{});
+            defer gpa.free(line);
+            try tui.render.writeAll(io, line);
+            try tui.render.writeAll(io, "\n");
+        } else {
+            const line = try std.fmt.allocPrint(gpa, "{d}. {s}  {s}  {s}", .{ index, entry.id, entry.name, entry.path });
+            defer gpa.free(line);
+            try tui.render.printLine(io, line);
+        }
+    }
+}
+
+/// Keep the same buffered stdin reader for the picker and the REPL. Opening
+/// a second reader would lose already-buffered commands in interactive pipes.
+fn selectSession(
+    gpa: std.mem.Allocator,
+    io: Io,
+    reader: *Io.File.Reader,
+    sessions: []const agent.session.SessionInfo,
+    arena: std.mem.Allocator,
+) !?[]const u8 {
+    while (true) {
+        try tui.render.writeAll(io, "Resume number or ID (blank cancels)> ");
+        const raw = readLine(reader, gpa) catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => return err,
+        };
+        defer gpa.free(raw);
+        const token = std.mem.trim(u8, raw, " \r\n\t");
+        if (token.len == 0) return null;
+        if (std.fmt.parseInt(usize, token, 10)) |n| {
+            if (n > 0 and n <= sessions.len) return try arena.dupe(u8, sessions[n - 1].path);
+        } else |_| {}
+        var found: ?[]const u8 = null;
+        var ambiguous = false;
+        for (sessions) |entry| {
+            if (!std.mem.startsWith(u8, entry.id, token)) continue;
+            if (found != null) ambiguous = true;
+            found = entry.path;
+        }
+        if (!ambiguous) if (found) |path| return try arena.dupe(u8, path);
+        try tui.render.printLine(io, if (ambiguous) "Ambiguous ID. Choose a number." else "No matching session.");
     }
 }
 

@@ -248,6 +248,31 @@ class Cli(unittest.TestCase):
         self.pi("--session", "missing.jsonl", "-p", "hello", "@binary", ok=False)
         self.assertFalse((self.root / "missing.jsonl").exists())
 
+    def test_read_only_legacy_pi_session_migrations(self):
+        for version in [1, 2]:
+            with self.subTest(version=version):
+                session = self.root / f"legacy-{version}.jsonl"
+                source = [
+                    {"type": "session", "id": "legacy", "version": version, "cwd": str(self.root)},
+                    {"type": "message", "message": {"role": "user", "content": "old discard"}},
+                    {"type": "message", "message": {"role": "hookMessage", "content": "retained"}},
+                    {"type": "compaction", "firstKeptEntryIndex": 2, "summary": "short"},
+                    {"type": "message", "message": {"role": "user", "content": "last"}},
+                ]
+                if version == 2:
+                    for i, row in enumerate(source[1:], 1):
+                        row.update(id=f"v{i}", parentId=f"v{i-1}" if i > 1 else None)
+                    source[3]["firstKeptEntryId"] = "v2"
+                session.write_text("".join(json.dumps(item) + "\n" for item in source), encoding="utf-8")
+                before = session.read_bytes()
+                archive = self.root / f"migrated-{version}.jsonl"
+                self.pi("--export-jsonl", session, archive, mock=False)
+                self.assertEqual(self.rows(archive)[0]["version"], 3)
+                self.assertNotIn("old discard", archive.read_text(encoding="utf-8"))
+                self.assertIn("retained", archive.read_text(encoding="utf-8"))
+                self.pi("--session", session, "-p", "follow up")
+                self.assertEqual(before, session.read_bytes())
+
     def test_pi_v3_export_offline_round_trip_tools_and_unknown_usage(self):
         self.answers({"content": "", "tool_calls": [
             {"name": "read", "id": "f1", "arguments": '{"path":"absent.txt"}'}
@@ -433,6 +458,40 @@ class Cli(unittest.TestCase):
         events = [json.loads(line)["type"] for line in p.stdout.splitlines()]
         self.assertEqual(events[-1], "turn_limit")
         self.assertNotIn("done", events)
+
+    def test_resume_picker_uses_same_buffer_and_never_sends_selection(self):
+        self.pi("--name", "original", "-p", "start")
+        path, = self.store.glob("*.jsonl")
+        before = path.read_bytes()
+        listing = self.pi("--list-sessions", "--mode", "json", mock=False)
+        entry = json.loads(listing.stdout)
+        self.assertEqual(entry["name"], "original")
+        self.assertEqual(Path(entry["path"]), path)
+        self.assertGreater(entry["modifiedMs"], 0)
+        self.pi("--resume", stdin="unselected input\n", mock=False)
+        self.pi("--resume", "-i", stdin="\n", mock=False)
+        self.assertEqual(before, path.read_bytes())
+        result = self.pi("--resume", "-i", stdin="no-match\n1\nnext turn\n/quit\n")
+        self.assertIn("No matching session", result.stdout)
+        self.assertEqual(self.rows(path)[-2]["content"], "next turn")
+        self.pi("--resume", "-i", stdin=entry["id"][:12] + "\nagain\n/quit\n")
+        self.assertEqual(self.rows(path)[-2]["content"], "again")
+        self.assertEqual(len(list(self.store.glob("*.jsonl"))), 1)
+
+    def test_session_directory_settings_and_override_priority(self):
+        del self.env["PI_SESSION_DIR"]
+        self.markdown(self.agent / "settings.json", '{"sessionDir":"~/my-sessions"}')
+        self.pi("-p", "settings")
+        path, = (self.root / "my-sessions").glob("*.jsonl")
+        self.assertEqual(self.rows(path)[1]["content"], "settings")
+        self.env["PI_SESSION_DIR"] = str(self.root / "env")
+        self.pi("-p", "environment")
+        self.pi("--session-dir", str(self.root / "flags"), "-p", "flags")
+        for folder, prompt in [("env", "environment"), ("flags", "flags")]:
+            target, = (self.root / folder).glob("*.jsonl")
+            self.assertEqual(self.rows(target)[1]["content"], prompt)
+        for flags in [("--resume", "-p"), ("--resume", "--continue"), ("--list-sessions", "hello")]:
+            self.pi(*flags, ok=False)
 
     def test_auto_save_continue_and_fork_across_processes(self):
         self.pi("--continue", "-p", "first")
