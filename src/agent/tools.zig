@@ -276,6 +276,32 @@ fn shellOutput(gpa: std.mem.Allocator, code: i64, stdout: []const u8, stderr: []
     return result;
 }
 
+const WindowsShell = struct {
+    extern "kernel32" fn GetSystemDirectoryW(buf: [*]u16, len: u32) callconv(.winapi) u32;
+
+    /// Resolve directly from the OS, not the project, PATH, COMSPEC, where.exe
+    /// or another child process. Do not fall back to an ambiguous bare name.
+    fn path(a: std.mem.Allocator) ![]u8 {
+        var wide: [1024]u16 = undefined;
+        const n = GetSystemDirectoryW(&wide, wide.len);
+        if (n == 0 or n >= wide.len) return error.SystemDirectoryUnavailable;
+        const dir = try std.unicode.utf16LeToUtf8Alloc(a, wide[0..n]);
+        defer a.free(dir);
+        if (!std.fs.path.isAbsolute(dir)) return error.SystemDirectoryUnavailable;
+        return std.fs.path.join(a, &.{ dir, "cmd.exe" });
+    }
+};
+
+test "Windows interpreter is absolute and resolved directly from the OS" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const exe = try WindowsShell.path(std.testing.allocator);
+    defer std.testing.allocator.free(exe);
+    try std.testing.expect(std.fs.path.isAbsolute(exe));
+    try std.testing.expectEqualStrings("cmd.exe", std.fs.path.basename(exe));
+    const stat = try Io.Dir.cwd().statFile(std.testing.io, exe, .{});
+    try std.testing.expectEqual(.file, stat.kind);
+}
+
 fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const req = std.json.parseFromSlice(BashRequest, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "bash: invalid parameters ({s})", .{@errorName(err)});
     defer req.deinit();
@@ -284,8 +310,11 @@ fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
         return errMsg(ctx.gpa, "bash: invalid command", .{});
     const timeout = req.value.deadline(ctx.io) catch return errMsg(ctx.gpa, "bash: invalid timeout", .{});
 
-    const argv: []const []const u8 = if (builtin.os.tag == .windows)
-        &[_][]const u8{ "cmd.exe", "/D", "/C", command }
+    const interpreter: ?[]u8 = if (builtin.os.tag == .windows) WindowsShell.path(ctx.gpa) catch |err|
+        return errMsg(ctx.gpa, "bash: system shell unavailable ({s})", .{@errorName(err)}) else null;
+    defer if (interpreter) |exe| ctx.gpa.free(exe);
+    const argv: []const []const u8 = if (interpreter) |exe|
+        &[_][]const u8{ exe, "/D", "/C", command }
     else
         &[_][]const u8{ "sh", "-c", command };
 

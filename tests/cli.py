@@ -3167,6 +3167,21 @@ class Cli(unittest.TestCase):
         self.assertIn("foo()", plain["text"])
         self.assertTrue(invalid["isError"])
 
+    def test_leading_at_is_literal_in_file_tools_not_an_attachment(self):
+        path = self.root / "@types" / "global.d.ts"
+        self.markdown(path, "target")
+        read, edit, save = self.tool_batch(
+            ("read", {"path": "@types/global.d.ts"}),
+            ("edit", {"path": "@types/global.d.ts", "oldText": "target", "newText": "updated"}),
+            ("write", {"path": "@types/new.d.ts", "content": "new"}),
+        )
+        self.assertIn("target", read["text"])
+        self.assertFalse(edit["isError"])
+        self.assertFalse(save["isError"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "updated")
+        self.assertEqual((path.parent / "new.d.ts").read_text(encoding="utf-8"), "new")
+        self.assertFalse((self.root / "types").exists())
+
     def test_native_edit_preview_is_bounded_and_never_replayed_as_provider_output(self):
         path = self.root / "partial.txt"
         old = b"\xef\xbb\xbfuntouched\r\nkeep\nold\nprivate\r\nlast\n"
