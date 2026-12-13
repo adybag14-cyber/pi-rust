@@ -69,6 +69,52 @@ class Cli(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
 
+    def test_replay_partial_tool_branch_is_inert_and_completes_only_missing_links(self):
+        source = self.root / "pi-v3.jsonl"
+        rows = [
+            {"type": "session", "version": 3, "id": "example", "cwd": "/example"},
+            {"type": "message", "id": "q", "parentId": None, "message": {"role": "user", "content": "original"}},
+            {"type": "message", "id": "a", "parentId": "q", "message": {"role": "assistant", "content": [
+                {"type": "toolCall", "id": "one", "name": "read", "arguments": {"path": "a"}},
+                {"type": "toolCall", "id": "two", "name": "write", "arguments": {"path": "never.txt", "content": "no"}}]}},
+            {"type": "message", "id": "partial", "parentId": "a", "message": {
+                "role": "toolResult", "toolCallId": "one", "toolName": "read", "content": "existing"}},
+            {"type": "message", "id": "failed", "parentId": "partial", "message": {
+                "role": "assistant", "stopReason": "aborted", "content": "never forward"}},
+            {"type": "message", "id": "sibling", "parentId": "partial", "message": {
+                "role": "toolResult", "toolCallId": "two", "toolName": "write", "content": "other branch"}},
+        ]
+        self.markdown(source, "\n".join(map(json.dumps, rows)))
+        before = source.read_bytes()
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})])
+        self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                "--session-leaf", "failed", "--fork", source, "--session-id", "safe",
+                "--read-only", "-p", "continue", mock=False)
+        history = seen[0][2]["messages"]
+        self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "tool", "tool", "user"])
+        self.assertEqual([m["content"] for m in history[-3:]], ["existing", "No result provided", "continue"])
+        self.assertEqual(history[-2]["tool_call_id"], "two")
+        self.assertNotIn("never forward", json.dumps(history))
+        self.assertNotIn("other branch", json.dumps(history))
+        self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((self.root / "never.txt").exists())
+        branch, = self.store.glob("*.jsonl")
+        self.assertNotIn("No result provided", branch.read_text())
+
+    def test_replay_unmatched_result_stops_before_a_provider_request(self):
+        source = self.root / "bad.jsonl"
+        self.markdown(source, "\n".join(map(json.dumps, [
+            {"type": "header", "id": "q", "cwd": "."},
+            {"type": "message", "id": "x", "role": "tool", "toolCallId": "bad", "content": "rejected"},
+        ])))
+        before = source.read_bytes()
+        url, seen = self.endpoint([])
+        p = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy", "--session", source,
+                    "-p", "skip", mock=False, ok=False)
+        self.assertIn("UnmatchedToolResult", p.stderr)
+        self.assertEqual(seen, [])
+        self.assertEqual(source.read_bytes(), before)
+
     def test_pi_branch_listing_and_selection_keep_siblings_out_of_context(self):
         source = self.root / "upstream.jsonl"
         entries = [

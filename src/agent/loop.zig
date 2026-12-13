@@ -290,8 +290,9 @@ pub fn run(
 
     while (turns < config.max_turns) : (turns += 1) {
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
-        const chat = try buildChatMessages(gpa, sess, config, &media);
-        defer freeChatMessages(gpa, chat);
+        var request = std.heap.ArenaAllocator.init(gpa);
+        defer request.deinit();
+        const chat = try buildChatMessages(request.allocator(), sess, config, &media);
 
         var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox };
         var response = try complete(gpa, io, config, client, chat, schemas, &bridge, &turns);
@@ -395,49 +396,26 @@ fn emit(handler: ?EventHandler, ctx: ?*anyopaque, event: AgentEvent) void {
     if (handler) |h| h(ctx, event);
 }
 
-fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig, media: *const Attachments) ![]ai.ChatMessage {
-    var list: std.ArrayList(ai.ChatMessage) = .empty;
-    errdefer list.deinit(gpa);
-
+fn buildChatMessages(arena: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig, media: *const Attachments) ![]const ai.ChatMessage {
     const system_body = if (config.context_prompt.len > 0)
-        try std.fmt.allocPrint(gpa, "{s}\n\n{s}", .{ config.system_prompt, config.context_prompt })
+        try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ config.system_prompt, config.context_prompt })
     else
-        try gpa.dupe(u8, config.system_prompt);
-    errdefer gpa.free(system_body);
-    try list.append(gpa, .{
-        .role = "system",
-        .content = system_body,
-    });
-
-    // Prefer active branch if tree exists
-    const branch = try sess.branchEntries(gpa);
-    defer gpa.free(branch);
-    for (branch) |e| {
-        if (std.mem.eql(u8, e.role, "user") or std.mem.eql(u8, e.role, "assistant") or
-            std.mem.eql(u8, e.role, "tool") or std.mem.eql(u8, e.role, "system"))
-        {
-            const attached = media.by_id.get(e.id);
-            try list.append(gpa, .{
-                .role = e.role,
-                .content = if (attached) |input| e.content[0..input.text_len] else e.content,
-                .images = if (attached) |input| input.images else &.{},
-                .tool_call_id = e.tool_call_id,
-                .tool_calls_json = e.tool_calls_json,
-                .tool_name = e.tool_name,
-                .continuation = e.continuation,
-                .is_error = e.is_error,
-            });
-        }
+        config.system_prompt;
+    var history = try ai.replay.History.init(arena, system_body);
+    for (try sess.branchEntries(arena)) |e| {
+        const attached = media.by_id.get(e.id);
+        try history.append(.{
+            .role = e.role,
+            .content = if (attached) |input| e.content[0..input.text_len] else e.content,
+            .images = if (attached) |input| input.images else &.{},
+            .tool_call_id = e.tool_call_id,
+            .tool_calls_json = e.tool_calls_json,
+            .tool_name = e.tool_name,
+            .continuation = e.continuation,
+            .is_error = e.is_error,
+        });
     }
-
-    return try list.toOwnedSlice(gpa);
-}
-
-fn freeChatMessages(gpa: std.mem.Allocator, messages: []ai.ChatMessage) void {
-    if (messages.len > 0) {
-        gpa.free(messages[0].content);
-    }
-    gpa.free(messages);
+    return history.finish();
 }
 
 fn serializeToolCallsOpenAI(gpa: std.mem.Allocator, tcs: []const ai.ToolCall) ![]u8 {

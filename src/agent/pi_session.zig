@@ -141,6 +141,12 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
         const role = if (version <= 2 and eq(original_role, "hookMessage")) "custom" else original_role;
         // A prior model's system authority/tool permissions must not be inherited.
         if (eq(role, "system")) continue;
+        if (eq(role, "assistant")) {
+            if (message.object.get("stopReason")) |reason| {
+                if (reason != .string) return error.InvalidSession;
+                if (eq(reason.string, "aborted") or eq(reason.string, "error")) continue;
+            }
+        }
         if (eq(role, "bashExecution")) {
             if (message.object.get("excludeFromContext")) |v| {
                 if (v != .bool) return error.InvalidSession;

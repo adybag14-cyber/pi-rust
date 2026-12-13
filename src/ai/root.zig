@@ -4,6 +4,7 @@ const std = @import("std");
 pub const images = @import("images.zig");
 pub const sse = @import("sse.zig");
 pub const transport = @import("transport.zig");
+pub const replay = @import("replay.zig");
 pub const wire = @import("wire.zig");
 pub const providers = @import("providers.zig");
 pub const responses = @import("responses.zig");
