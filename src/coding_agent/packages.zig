@@ -1,184 +1,244 @@
-//! Local path packages: install / list / remove.
+//! Local-only package registry. Never execute package.json scripts, import
+//! JavaScript or silently replace upstream's settings.json.
 const std = @import("std");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const max_bytes = 1024 * 1024;
+const max_packages = 128;
 
 pub const Package = struct {
     name: []const u8,
     path: []const u8,
-
-    pub fn deinit(self: *Package, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Package, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.path);
         self.* = undefined;
     }
+    fn clone(self: Package, gpa: Allocator) !Package {
+        const name = try gpa.dupe(u8, self.name);
+        errdefer gpa.free(name);
+        return .{ .name = name, .path = try gpa.dupe(u8, self.path) };
+    }
 };
 
-fn packagesJsonPath(gpa: std.mem.Allocator, agent_dir: []const u8) ![]u8 {
-    return try std.fs.path.join(gpa, &.{ agent_dir, "packages.json" });
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn validate(s: []const u8) !void {
+    if (s.len == 0 or !std.unicode.utf8ValidateSlice(s)) return error.MalformedPackage;
+    for (s) |ch| if (std.ascii.isControl(ch)) return error.MalformedPackage;
 }
 
-pub fn list(gpa: std.mem.Allocator, io: Io, agent_dir: []const u8) ![]Package {
-    const path = try packagesJsonPath(gpa, agent_dir);
-    defer gpa.free(path);
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch {
-        return try gpa.alloc(Package, 0);
+fn read(a: Allocator, io: Io, path: []const u8) !?[]const u8 {
+    const dir = Io.Dir.cwd();
+    const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
     };
-    defer gpa.free(raw);
-    return try parsePackages(gpa, raw);
+    if (stat.kind != .file) return error.ExpectedRegularFile;
+    return try dir.readFileAlloc(io, path, a, .limited(max_bytes));
 }
 
-fn parsePackages(gpa: std.mem.Allocator, raw: []const u8) ![]Package {
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
-    defer parsed.deinit();
-    if (parsed.value != .array) return try gpa.alloc(Package, 0);
+const Registry = struct {
+    path: []const u8,
+    original: ?[]const u8,
+    items: std.ArrayList(Package) = .empty,
 
-    var list_out: std.ArrayList(Package) = .empty;
-    errdefer {
-        for (list_out.items) |*p| p.deinit(gpa);
-        list_out.deinit(gpa);
-    }
-    for (parsed.value.array.items) |item| {
-        if (item != .object) continue;
-        const name = item.object.get("name") orelse continue;
-        const pth = item.object.get("path") orelse continue;
-        if (name != .string or pth != .string) continue;
-        try list_out.append(gpa, .{
-            .name = try gpa.dupe(u8, name.string),
-            .path = try gpa.dupe(u8, pth.string),
-        });
-    }
-    return try list_out.toOwnedSlice(gpa);
-}
-
-fn savePackages(gpa: std.mem.Allocator, io: Io, agent_dir: []const u8, packages: []const Package) !void {
-    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try aw.writer.writeAll("[");
-    for (packages, 0..) |p, i| {
-        if (i > 0) try aw.writer.writeAll(",");
-        try aw.writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(p.name, .{}, &aw.writer);
-        try aw.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(p.path, .{}, &aw.writer);
-        try aw.writer.writeAll("}");
-    }
-    try aw.writer.writeAll("]");
-    const path = try packagesJsonPath(gpa, agent_dir);
-    defer gpa.free(path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
-}
-
-/// Install from source like `path:./local-pkg` or bare path.
-pub fn install(gpa: std.mem.Allocator, io: Io, agent_dir: []const u8, source: []const u8, cwd: []const u8) !Package {
-    var path_str = source;
-    if (std.mem.startsWith(u8, source, "path:")) {
-        path_str = source["path:".len..];
-    }
-    const abs = if (std.fs.path.isAbsolute(path_str))
-        try gpa.dupe(u8, path_str)
-    else
-        try std.fs.path.join(gpa, &.{ cwd, path_str });
-    defer gpa.free(abs);
-
-    // Resolve name from directory basename or package.json "pi" / name field
-    var name = std.fs.path.basename(abs);
-    // strip trailing sep
-    while (name.len > 0 and (name[name.len - 1] == '/' or name[name.len - 1] == '\\')) {
-        name = name[0 .. name.len - 1];
-        name = std.fs.path.basename(name);
-    }
-
-    // Validate path exists
-    std.Io.Dir.cwd().access(io, abs, .{}) catch return error.PackageNotFound;
-
-    const packages = try list(gpa, io, agent_dir);
-    defer {
-        for (packages) |*p| {
-            var mut = p.*;
-            mut.deinit(gpa);
+    fn load(a: Allocator, io: Io, agent_dir: []const u8) !Registry {
+        const path = try std.fs.path.join(a, &.{ agent_dir, "packages.json" });
+        const raw = try read(a, io, path);
+        var registry = Registry{ .path = path, .original = raw };
+        if (raw) |data| {
+            const entries = try std.json.parseFromSliceLeaky([]const Package, a, data, .{});
+            if (entries.len > max_packages) return error.TooManyPackages;
+            for (entries) |pkg| {
+                try validate(pkg.name);
+                try validate(pkg.path);
+                if (!std.fs.path.isAbsolute(pkg.path)) return error.ExpectedAbsolutePackagePath;
+                if (std.mem.startsWith(u8, pkg.path, "\\\\") or std.mem.startsWith(u8, pkg.path, "//")) return error.NonLocalPackage;
+                for (registry.items.items) |p| if (eq(pkg.name, p.name) or eq(pkg.path, p.path)) return error.DuplicatePackage;
+                try registry.items.append(a, pkg);
+            }
         }
-        gpa.free(packages);
+        return registry;
     }
 
-    // Replace if same name
-    var new_list: std.ArrayList(Package) = .empty;
-    defer {
-        // ownership transferred carefully
+    fn save(self: Registry, a: Allocator, io: Io) !void {
+        const bytes = try std.json.Stringify.valueAlloc(a, self.items.items, .{ .whitespace = .indent_2 });
+        if (bytes.len > max_bytes or self.items.items.len > max_packages) return error.TooManyPackages;
+        var tmp = try Io.Dir.cwd().createFileAtomic(io, self.path, .{ .make_path = true, .replace = self.original != null, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+        defer tmp.deinit(io);
+        try tmp.file.writePositionalAll(io, bytes, 0);
+        try tmp.file.sync(io);
+        if (self.original) |expected| {
+            const current = try read(a, io, self.path) orelse return error.PackageRegistryChanged;
+            if (!eq(current, expected)) return error.PackageRegistryChanged;
+            try tmp.replace(io);
+        } else try tmp.link(io);
     }
+};
+
+pub fn list(gpa: Allocator, io: Io, agent_dir: []const u8) ![]Package {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const registry = try Registry.load(scratch.allocator(), io, agent_dir);
+    const result = try gpa.alloc(Package, registry.items.items.len);
+    var copied: usize = 0;
     errdefer {
-        for (new_list.items) |*p| p.deinit(gpa);
-        new_list.deinit(gpa);
+        for (result[0..copied]) |*p| p.deinit(gpa);
+        gpa.free(result);
     }
-
-    for (packages) |p| {
-        if (std.mem.eql(u8, p.name, name)) continue;
-        try new_list.append(gpa, .{
-            .name = try gpa.dupe(u8, p.name),
-            .path = try gpa.dupe(u8, p.path),
-        });
+    for (registry.items.items) |pkg| {
+        result[copied] = try pkg.clone(gpa);
+        copied += 1;
     }
-    const installed: Package = .{
-        .name = try gpa.dupe(u8, name),
-        .path = try gpa.dupe(u8, abs),
-    };
-    try new_list.append(gpa, .{
-        .name = try gpa.dupe(u8, installed.name),
-        .path = try gpa.dupe(u8, installed.path),
-    });
-
-    try savePackages(gpa, io, agent_dir, new_list.items);
-    for (new_list.items) |*p| p.deinit(gpa);
-    new_list.deinit(gpa);
-
-    return installed;
+    return result;
 }
 
-pub fn remove(gpa: std.mem.Allocator, io: Io, agent_dir: []const u8, name: []const u8) !bool {
-    const packages = try list(gpa, io, agent_dir);
-    defer {
-        for (packages) |*p| {
-            var mut = p.*;
-            mut.deinit(gpa);
-        }
-        gpa.free(packages);
-    }
+pub const Resource = struct { path: []const u8, file: bool };
+pub const Manifest = struct {
+    name: []const u8,
+    prompts: []const Resource = &.{},
+    skills: []const Resource = &.{},
+};
 
-    var new_list: std.ArrayList(Package) = .empty;
-    errdefer {
-        for (new_list.items) |*p| p.deinit(gpa);
-        new_list.deinit(gpa);
+/// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
+/// paths, URL schemes, symlink components and unsupported glob constructs.
+fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
+    try validate(spec);
+    if (std.fs.path.isAbsolute(spec) or std.mem.indexOfAny(u8, spec, ":\\") != null) return error.UnsafeResourcePath;
+    const glob = !skill and (eq(spec, "*.md") or std.mem.endsWith(u8, spec, "/*.md"));
+    const relative = if (glob) spec[0 .. spec.len - 4] else spec;
+    if (std.mem.indexOfAny(u8, relative, "*?[]!") != null) return error.UnsupportedResourcePattern;
+    var parts = std.mem.tokenizeScalar(u8, relative, '/');
+    var current = base;
+    var kind: Io.File.Kind = .directory;
+    while (parts.next()) |part| {
+        if (eq(part, ".")) continue;
+        if (eq(part, "..") or std.mem.endsWith(u8, part, " ") or std.mem.endsWith(u8, part, ".")) return error.UnsafeResourcePath;
+        current = try std.fs.path.join(a, &.{ current, part });
+        const stat = Io.Dir.cwd().statFile(io, current, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return if (optional) null else err,
+            else => return err,
+        };
+        kind = stat.kind;
+        if (kind != .directory and kind != .file) return error.UnsafeResourcePath;
     }
-    var found = false;
-    for (packages) |p| {
-        if (std.mem.eql(u8, p.name, name)) {
-            found = true;
-            continue;
-        }
-        try new_list.append(gpa, .{
-            .name = try gpa.dupe(u8, p.name),
-            .path = try gpa.dupe(u8, p.path),
-        });
-    }
-    if (!found) return false;
-    try savePackages(gpa, io, agent_dir, new_list.items);
-    for (new_list.items) |*p| p.deinit(gpa);
-    new_list.deinit(gpa);
-    return true;
+    if (kind == .file and (glob or !std.mem.endsWith(u8, current, ".md"))) return error.ExpectedMarkdown;
+    return .{ .path = current, .file = kind == .file };
 }
 
-/// Collect skills/ dirs from installed packages.
-pub fn packageSkillDirs(gpa: std.mem.Allocator, packages: []const Package) ![]const []const u8 {
-    var list_out: std.ArrayList([]const u8) = .empty;
+fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool) ![]const Resource {
+    const key = if (skill) "skills" else "prompts";
+    var found: std.ArrayList(Resource) = .empty;
+    if (pi) |decl| {
+        const paths = decl.object.get(key) orelse return &.{};
+        if (paths != .array or paths.array.items.len > 128) return error.BadPackageManifest;
+        for (paths.array.items) |item| {
+            if (item != .string) return error.BadPackageManifest;
+            if (try resource(a, io, base, item.string, skill, false)) |r| try found.append(a, r);
+        }
+    } else if (try resource(a, io, base, key, skill, true)) |r| try found.append(a, r);
+    return found.items;
+}
+
+/// All returned strings are owned by the caller's scratch arena.
+pub fn manifest(a: Allocator, io: Io, base: []const u8) !Manifest {
+    if ((try Io.Dir.cwd().statFile(io, base, .{ .follow_symlinks = false })).kind != .directory) return error.PackageNotDirectory;
+    var name = std.fs.path.basename(base);
+    var pi: ?Value = null;
+    if (try read(a, io, try std.fs.path.join(a, &.{ base, "package.json" }))) |raw| {
+        const root = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
+        if (root != .object) return error.BadPackageManifest;
+        if (root.object.get("name")) |n| {
+            if (n != .string) return error.BadPackageManifest;
+            name = n.string;
+        }
+        if (root.object.get("pi")) |item| {
+            if (item != .object) return error.BadPackageManifest;
+            pi = item;
+        }
+    }
+    try validate(name);
+    return .{ .name = name, .prompts = try resources(a, io, base, pi, false), .skills = try resources(a, io, base, pi, true) };
+}
+
+fn resolve(a: Allocator, io: Io, cwd: []const u8, source: []const u8) ![]const u8 {
+    const path = if (std.mem.startsWith(u8, source, "path:")) source["path:".len..] else source;
+    try validate(path);
+    if (std.mem.startsWith(u8, path, "\\\\") or std.mem.startsWith(u8, path, "//")) return error.NonLocalPackage;
+    if (std.mem.indexOfScalar(u8, path, ':')) |colon| if (!std.fs.path.isAbsolute(path) or colon != 1) return error.NonLocalPackage;
+    const abs = try std.fs.path.resolve(a, &.{ cwd, path });
+    var dir = try Io.Dir.cwd().openDir(io, abs, .{});
+    defer dir.close(io);
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try dir.realPath(io, &buf);
+    return a.dupe(u8, buf[0..length]);
+}
+
+pub fn install(gpa: Allocator, io: Io, agent_dir: []const u8, source: []const u8, cwd: []const u8) !Package {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const path = try resolve(a, io, cwd, source);
+    const info = try manifest(a, io, path);
+    if (info.skills.len == 0 and info.prompts.len == 0) return error.NoNativePackageResources;
+    const pkg = Package{ .name = info.name, .path = path };
+    var registry = try Registry.load(a, io, agent_dir);
+    for (registry.items.items) |p| {
+        if (eq(p.path, path) and eq(p.name, pkg.name)) return pkg.clone(gpa);
+        if (eq(p.name, pkg.name) or eq(p.path, path)) return error.DuplicatePackage;
+    }
+    var result = try pkg.clone(gpa);
+    errdefer result.deinit(gpa);
+    try registry.items.append(a, pkg);
+    try registry.save(a, io);
+    return result;
+}
+
+pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !bool {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var registry = try Registry.load(a, io, agent_dir);
+    for (registry.items.items, 0..) |p, i| {
+        if (!eq(p.name, name) and !eq(p.path, name)) continue;
+        _ = registry.items.orderedRemove(i);
+        try registry.save(a, io);
+        return true;
+    }
+    return false;
+}
+
+/// Local packages are referenced by path, so update only revalidates them.
+pub fn verify(gpa: Allocator, io: Io, agent_dir: []const u8, name: ?[]const u8) !usize {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const registry = try Registry.load(a, io, agent_dir);
+    var count: usize = 0;
+    for (registry.items.items) |p| {
+        if (name != null and !eq(name.?, p.name) and !eq(name.?, p.path)) continue;
+        const info = try manifest(a, io, p.path);
+        if (!eq(info.name, p.name)) return error.PackageNameChanged;
+        if (info.skills.len == 0 and info.prompts.len == 0) return error.NoNativePackageResources;
+        count += 1;
+    }
+    if (count == 0 and name != null) return error.PackageNotFound;
+    return count;
+}
+
+/// Retained for existing native SDK callers using conventional skill folders.
+pub fn packageSkillDirs(gpa: Allocator, packages: []const Package) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
     errdefer {
-        for (list_out.items) |p| gpa.free(p);
-        list_out.deinit(gpa);
+        for (out.items) |path| gpa.free(path);
+        out.deinit(gpa);
     }
-    for (packages) |p| {
-        const skills = try std.fs.path.join(gpa, &.{ p.path, "skills" });
-        try list_out.append(gpa, skills);
-    }
-    return try list_out.toOwnedSlice(gpa);
+    try out.ensureTotalCapacity(gpa, packages.len);
+    for (packages) |pkg| out.appendAssumeCapacity(try std.fs.path.join(gpa, &.{ pkg.path, "skills" }));
+    return out.toOwnedSlice(gpa);
 }
 
 test "install list remove package" {

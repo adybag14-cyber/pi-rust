@@ -102,6 +102,20 @@ const Inventory = struct {
         if (!self.opts.no_skills) try self.scan(try std.fs.path.join(self.a, &.{ base, "skills" }), scope, pkg, true);
         if (!self.opts.no_prompt_templates) try self.scan(try std.fs.path.join(self.a, &.{ base, "prompts" }), scope, pkg, false);
     }
+    fn loadPackages(self: *Inventory, dir: []const u8, scope: []const u8) !void {
+        if (self.opts.no_skills and self.opts.no_prompt_templates) return;
+        for (try packages.list(self.a, self.io, dir)) |pkg| {
+            const info = try packages.manifest(self.a, self.io, pkg.path);
+            if (!eq(pkg.name, info.name)) return error.PackageNameChanged;
+            if (!self.opts.no_skills) for (info.skills) |skill| {
+                if (skill.file) try self.add(try skills.loadFile(self.a, self.io, skill.path), scope, pkg.name) else try self.scan(skill.path, scope, pkg.name, true);
+            };
+            if (!self.opts.no_prompt_templates) for (info.prompts) |template| {
+                if (template.file) try self.add(try prompts.loadFile(self.a, self.io, template.path), scope, pkg.name) else try self.scan(template.path, scope, pkg.name, false);
+            };
+        }
+    }
+
     fn explicit(self: *Inventory, cwd: []const u8, comptime skill: bool) !void {
         for (if (skill) self.opts.skill_args else self.opts.template_args) |arg| {
             if (!pathArg(arg)) continue;
@@ -146,14 +160,14 @@ pub const Snapshot = struct {
         try inv.explicit(cwd, true);
         try inv.explicit(cwd, false);
         if (opts.trusted) {
-            try inv.scanBase(try std.fs.path.join(a, &.{ cwd, ".pi" }), "project", null);
+            const project = try std.fs.path.join(a, &.{ cwd, ".pi" });
+            try inv.scanBase(project, "project", null);
+            try inv.loadPackages(project, "project");
             if (!opts.no_skills) try inv.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), "project", null, true);
         }
         if (agent_dir) |dir| {
             try inv.scanBase(dir, "user", null);
-            if (!opts.no_skills or !opts.no_prompt_templates) {
-                for (try packages.list(a, io, dir)) |pkg| try inv.scanBase(pkg.path, "user", pkg.name);
-            }
+            try inv.loadPackages(dir, "user");
         }
         for (opts.skill_args) |arg| {
             if (pathArg(arg)) continue;

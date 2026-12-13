@@ -466,23 +466,30 @@ fn runPackageCommand(
     cmd: []const u8,
     cmd_args: []const []const u8,
 ) !void {
-    const agent_dir = config.agentDir(arena, environ) catch {
-        try tui.render.printLine(io, "error: cannot resolve agent dir (set HOME/USERPROFILE or PI_AGENT_DIR)");
-        std.process.exit(2);
-    };
-    config.ensureDir(io, agent_dir) catch {};
     const cwd = try std.process.currentPathAlloc(io, arena);
-
-    if (std.mem.eql(u8, cmd, "install")) {
-        if (cmd_args.len == 0) {
-            try tui.render.printLine(io, "usage: pi install path:./local-pkg");
-            std.process.exit(2);
+    var local = false;
+    var source: ?[]const u8 = null;
+    for (cmd_args) |arg| {
+        if (std.mem.eql(u8, arg, "--local") or std.mem.eql(u8, arg, "-l")) {
+            local = true;
+        } else {
+            if (source != null or std.mem.startsWith(u8, arg, "-")) return error.InvalidPackageArguments;
+            source = arg;
         }
-        var installed = try coding.packages.install(gpa, io, agent_dir, cmd_args[0], cwd);
+    }
+    const agent_dir = if (local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
+    if (std.mem.eql(u8, cmd, "update")) {
+        const count = try coding.packages.verify(gpa, io, agent_dir, source);
+        try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Validated {d} local package(s). Their files are loaded directly; no downloads.", .{count}));
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "install")) {
+        var installed = try coding.packages.install(gpa, io, agent_dir, source orelse return error.MissingPackagePath, cwd);
         defer installed.deinit(gpa);
         const msg = try std.fmt.allocPrint(arena, "Installed package {s} -> {s}", .{ installed.name, installed.path });
         try tui.render.printLine(io, msg);
     } else if (std.mem.eql(u8, cmd, "list")) {
+        if (source != null) return error.InvalidPackageArguments;
         const packages = try coding.packages.list(gpa, io, agent_dir);
         defer {
             for (packages) |*p| {
@@ -500,14 +507,10 @@ fn runPackageCommand(
             }
         }
     } else if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall")) {
-        if (cmd_args.len == 0) {
-            try tui.render.printLine(io, "usage: pi remove <name>");
-            std.process.exit(2);
-        }
-        if (try coding.packages.remove(gpa, io, agent_dir, cmd_args[0])) {
+        if (try coding.packages.remove(gpa, io, agent_dir, source orelse return error.MissingPackageName)) {
             try tui.render.printLine(io, "Removed.");
         } else {
-            try tui.render.printLine(io, "Package not found.");
+            return error.PackageNotFound;
         }
     }
 }

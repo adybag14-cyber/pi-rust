@@ -161,6 +161,55 @@ class Cli(unittest.TestCase):
         self.pi("--session", "missing.jsonl", "-p", "hello", "@binary", ok=False)
         self.assertFalse((self.root / "missing.jsonl").exists())
 
+    def test_local_package_lifecycle_manifest_scope_and_no_execution(self):
+        pkg = self.root / "pkg"
+        self.markdown(pkg / "resources" / "checks" / "SKILL.md", "---\nname: sample\n---\nExplain this.")
+        self.markdown(pkg / "resources" / "templates" / "review.md", "review $1")
+        self.markdown(pkg / "prompts" / "unlisted.md", "must not be registered")
+        manifest = {
+            "name": "@example/package",
+            "scripts": {"postinstall": "echo NO > ran.txt"},
+            "pi": {"skills": ["./resources/checks"], "prompts": ["./resources/templates/*.md"]},
+        }
+        (pkg / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.pi("install", "./pkg", "--local", mock=False)
+        registry = self.root / ".pi" / "packages.json"
+        initial = registry.read_bytes()
+        self.pi("install", "-l", "path:./pkg/.", mock=False)
+        self.assertEqual(initial, registry.read_bytes())
+        self.assertIn("@example/package", self.pi("list", "--local", mock=False).stdout)
+        self.assertIn("no packages", self.pi("list", mock=False).stdout)
+        self.assertIn("Validated 1", self.pi("update", "--local", mock=False).stdout)
+        commands = {"type": "get_commands"}
+        self.assertEqual(self.rpc(commands, flags=("--no-session",))[0]["data"]["commands"], [])
+        entries = self.rpc(commands, flags=("--approve", "--no-session"))[0]["data"]["commands"]
+        self.assertEqual({c["name"] for c in entries}, {"review", "skill:sample"})
+        self.assertTrue(all(c["sourceInfo"]["origin"] == "package" for c in entries))
+        self.assertTrue(all(c["sourceInfo"]["scope"] == "project" for c in entries))
+        self.pi("--approve", "--session", "demo.jsonl", "-p", "/review topic")
+        self.assertEqual(self.rows(self.root / "demo.jsonl")[1]["content"], "review topic")
+        self.pi("remove", "--local", "@example/package", mock=False)
+        self.assertEqual(json.loads(registry.read_bytes()), [])
+        self.assertTrue((pkg / "package.json").is_file())
+        self.assertFalse(list(self.root.rglob("ran.txt")))
+
+    def test_rejects_bad_package_paths_and_preserves_registry(self):
+        self.markdown(self.root / "plain" / "prompts" / "one.md", "ok")
+        self.markdown(self.root / "bad" / "package.json",
+                      json.dumps({"pi": {"prompts": ["../plain/prompts/one.md"]}}))
+        self.pi("install", "./plain", mock=False)
+        reg = self.agent / "packages.json"
+        saved = reg.read_bytes()
+        for source in ("./bad", "npm:example", "git:example", "./not-found", "answers.json"):
+            self.pi("install", source, mock=False, ok=False)
+            self.assertEqual(reg.read_bytes(), saved)
+        self.pi("remove", "missing", mock=False, ok=False)
+        self.assertEqual(reg.read_bytes(), saved)
+        for broken in (b"{", b"{}", b'[{"path":"rel"}]', b"[null]"):
+            reg.write_bytes(broken)
+            self.pi("install", "./plain", mock=False, ok=False)
+            self.assertEqual(reg.read_bytes(), broken)
+
     def test_piped_stdin_strict_flags_and_literal_separator(self):
         self.pi("--session", "pipe.jsonl", stdin="inspect this\nsecond line")
         self.assertEqual(self.rows(self.root / "pipe.jsonl")[1]["content"].replace("\r\n", "\n"), "inspect this\nsecond line")

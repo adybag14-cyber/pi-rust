@@ -57,7 +57,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     // Detect package subcommands early
     if (i < raw_args.len) {
         const c = raw_args[i];
-        if (std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or
+        if (std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or
             std.mem.eql(u8, c, "remove") or std.mem.eql(u8, c, "uninstall"))
         {
             result.command = c;
@@ -240,8 +240,9 @@ pub fn printHelp(writer: anytype) !void {
         \\
         \\Usage:
         \\  pi [options] [@files...] [messages...]
-        \\  pi install path:./local-pkg
-        \\  pi list
+        \\  pi install path:./local-pkg [--local]
+        \\  pi list [--local]
+        \\  pi update [name] [--local] (local path validation only)
         \\  pi remove <name>
         \\
         \\Options:
