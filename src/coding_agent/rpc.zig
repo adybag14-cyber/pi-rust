@@ -535,7 +535,7 @@ pub const Server = struct {
             return req.ok(.{ .cancelled = false });
         }
         if (eq(cmd, "switch_session")) {
-            try self.store.resumeSession(io, try str(obj, "sessionPath"));
+            try self.store.resumeAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
             return req.ok(.{ .cancelled = false });
         }
         if (eq(cmd, "clone")) {

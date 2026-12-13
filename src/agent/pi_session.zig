@@ -29,6 +29,10 @@ const Row = struct {
 
 /// Staging allocations live only during import. Every saved field is copied.
 pub fn project(gpa: Allocator, raw: []const u8) !Session {
+    return projectAt(gpa, raw, null);
+}
+
+pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
     var temp = std.heap.ArenaAllocator.init(gpa);
     defer temp.deinit();
     const arena = temp.allocator();
@@ -72,7 +76,7 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
     session.foreign_source = true;
 
     var branch: std.ArrayList(Row) = .empty;
-    var current: ?usize = if (rows.items.len == 0) null else rows.items.len - 1;
+    var current: ?usize = if (leaf) |id| index.get(id) orelse return error.UnknownEntry else if (rows.items.len == 0) null else rows.items.len - 1;
     while (current) |i| {
         try branch.append(arena, rows.items[i]);
         current = rows.items[i].parent;

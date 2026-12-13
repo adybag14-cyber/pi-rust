@@ -58,9 +58,23 @@ fn start(init: std.process.Init) !void {
 
     const cwd = try std.process.currentPathAlloc(io, arena);
 
+    if (cli.list_branches) |path| {
+        const leaves = try agent.session.listBranches(arena, io, path);
+        for (leaves) |leaf| {
+            if (cli.mode == .json) {
+                try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(arena, leaf, .{}));
+                try tui.render.writeAll(io, "\n");
+            } else {
+                try tui.render.writeAll(io, if (leaf.active) "* " else "  ");
+                try tui.render.printLine(io, leaf.entryId);
+            }
+        }
+        return;
+    }
+
     if (cli.archive_path) |input| {
         if (cli.messages.items.len != 1) return error.ExpectedSingleOutputPath;
-        var archived = try agent.session.Session.load(gpa, io, input);
+        var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
         try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
         try tui.render.printLine(io, "Exported active branch in Pi v3 format.");
@@ -76,7 +90,7 @@ fn start(init: std.process.Init) !void {
             if (cli.messages.items.len > 1) return error.ExpectedSingleOutputPath;
             const input = if (upstream_export) ep else try agent.session.resolvePath(arena, io, try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir), cli.session.?);
             const output = if (local_export) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
-            var archived = try agent.session.Session.load(gpa, io, input);
+            var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
             defer archived.deinit();
             try coding.export_html.writeFile(gpa, io, &archived, input, output);
             try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Exported to: {s}", .{output}));
@@ -198,6 +212,7 @@ fn start(init: std.process.Init) !void {
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
         .session_id = cli.session_id,
+        .leaf_id = cli.session_leaf,
         .fork_source = cli.fork,
         .latest = cli.continue_session,
         .require_existing = cli.resume_session,

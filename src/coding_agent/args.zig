@@ -33,6 +33,8 @@ pub const Args = struct {
     no_session: bool = false,
     session: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
+    session_leaf: ?[]const u8 = null,
+    list_branches: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
     fork: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
@@ -178,6 +180,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.name = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             result.no_session = true;
+        } else if (std.mem.eql(u8, arg, "--session-leaf") or std.mem.eql(u8, arg, "--list-branches")) {
+            i += 1;
+            if (i >= raw_args.len or raw_args[i].len == 0 or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (std.mem.eql(u8, arg, "--session-leaf")) result.session_leaf = raw_args[i] else result.list_branches = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--session-id")) {
             i += 1;
             if (i >= raw_args.len) return error.MissingArg;
@@ -304,6 +310,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         (result.session != null or result.fork != null or result.continue_session or result.mode == .rpc or
             result.export_path != null or result.archive_path != null or result.print)) return error.ConflictingSessions;
     if (result.list_sessions and (result.resume_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive)) return error.ConflictingSessions;
+    if (result.list_branches != null and (result.mode == .rpc or result.list_sessions or result.resume_session or result.session_leaf != null or result.session_id != null or result.session != null or result.fork != null or result.continue_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive or result.export_path != null or result.archive_path != null)) return error.ConflictingSessions;
+    if (result.session_leaf != null and result.session == null and result.fork == null and result.archive_path == null and result.export_path == null) return error.MissingSessionSource;
     if (result.session_id != null and (result.session != null or result.continue_session or result.resume_session or result.list_sessions or result.archive_path != null or result.export_path != null)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
@@ -357,6 +365,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -r, --resume               Pick a session by number or ID
         \\  --list-sessions            List saved sessions without a provider
         \\  --session <path|id>        Session file or id
+        \\  --list-branches <file>     Show only branch IDs, not contents
+        \\  --session-leaf <entry>     Use one source ancestry in a derived session
         \\  --session-id <id>          Open exact ID or create it; can name a new fork
         \\  --session-dir <dir>        Session storage directory
         \\  --fork <path|id>           Fork session into new file

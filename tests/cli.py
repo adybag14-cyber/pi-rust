@@ -69,6 +69,70 @@ class Cli(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
 
+    def test_pi_branch_listing_and_selection_keep_siblings_out_of_context(self):
+        source = self.root / "upstream.jsonl"
+        entries = [
+            {"type": "session", "version": 3, "id": "external", "cwd": "/example"},
+            {"type": "message", "id": "q", "parentId": None, "message": {"role": "user", "content": "question"}},
+            {"type": "message", "id": "a", "parentId": "q", "message": {"role": "assistant", "content": "first"}},
+            {"type": "context_edit", "id": "picked", "parentId": "a", "targetId": "q",
+             "replacement": {"content": "edited only here"}},
+            {"type": "message", "id": "b", "parentId": "q",
+             "message": {"role": "assistant", "content": "other private branch"}},
+        ]
+        source.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+        before = source.read_bytes()
+        listing = self.pi("--list-branches", str(source), "--mode", "json", mock=False)
+        self.assertEqual([json.loads(row) for row in listing.stdout.splitlines()], [
+            {"entryId": "picked", "active": False, "leaf": True},
+            {"entryId": "b", "active": True, "leaf": True}])
+        self.assertNotIn("private", listing.stdout)
+        self.pi("--session-leaf", "picked", "--export-jsonl", str(source), "chosen.jsonl", mock=False)
+        chosen = (self.root / "chosen.jsonl").read_text(encoding="utf-8")
+        self.assertIn("edited only here", chosen)
+        self.assertNotIn("private", chosen)
+        self.assertNotIn("question", chosen)
+        self.pi("--session-leaf", "missing", "--session", str(source), "-p", "unused", ok=False)
+        switched, messages = self.rpc(
+            {"type": "switch_session", "sessionPath": str(source), "entryId": "picked"},
+            {"type": "get_messages"}, flags=("--no-session",))
+        self.assertTrue(switched["success"])
+        self.assertIn("edited only here", json.dumps(messages))
+        self.assertNotIn("other private branch", json.dumps(messages))
+        self.pi("--session-leaf", "picked", "--fork", str(source), "--session-id", "New.1", "-p", "more")
+        target, = self.store.glob("*.jsonl")
+        self.assertNotIn("private", target.read_text())
+        self.assertEqual(self.rows(target)[0]["id"], "New.1")
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_native_session_leaf_creates_a_derived_branch_not_an_inplace_overwrite(self):
+        self.pi("--session", "native.jsonl", "-i", stdin="parent\nleft\n/tree m2\nright\n/quit\n")
+        path = self.root / "native.jsonl"
+        original = path.read_bytes()
+        leaves = self.pi("--list-branches", str(path), mock=False)
+        self.assertIn("  m4", leaves.stdout)
+        self.assertIn("* m6", leaves.stdout)
+        self.pi("--session", str(path), "--session-leaf", "m4", "-p", "after selection")
+        derived, = self.store.glob("*.jsonl")
+        self.assertIn("left", derived.read_text())
+        self.assertNotIn("right", derived.read_text())
+        self.assertIn("after selection", derived.read_text())
+        self.assertEqual(path.read_bytes(), original)
+        self.pi("--session", "absent.jsonl", "--session-leaf", "m1", "-p", "skip", ok=False)
+        self.assertFalse((self.root / "absent.jsonl").exists())
+
+    def test_branch_listing_supports_legacy_ids_and_rejects_ambiguous_input(self):
+        path = self.root / "legacy.jsonl"
+        path.write_text('{"type":"session","id":"a","cwd":"."}\n'
+                        '{"type":"message","message":{"role":"user","content":"secret"}}\n',
+                        encoding="utf-8")
+        self.assertEqual(self.pi("--list-branches", path, mock=False).stdout.strip(), "* legacy-1")
+        path.write_text('{"type":"session","id":"a","cwd":".","version":3}\n'
+                        '{"type":"message","id":"x","parentId":"x"}\n', encoding="utf-8")
+        self.pi("--list-branches", path, mock=False, ok=False)
+        self.pi("--session-leaf", "x", "-p", "skip", ok=False)
+        self.pi("--list-branches", path, "--mode", "rpc", ok=False)
+
     def test_exact_session_ids_create_resume_and_fork_without_prefix_or_case_confusion(self):
         for name in ("Review-1.0", "Review", "review", "CON", "label.jsonl"):
             self.pi("--session-id", name, "-p", "first-" + name)

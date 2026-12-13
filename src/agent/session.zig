@@ -366,14 +366,22 @@ pub const Session = struct {
     const max_session_bytes = 32 * 1024 * 1024;
 
     pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
+        return loadAt(gpa, io, path, null);
+    }
+
+    pub fn loadAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !Session {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes));
         defer gpa.free(raw);
-        var loaded = try parseJsonl(gpa, raw);
+        var loaded = try parseAt(gpa, raw, leaf);
         loaded.saved_hash = digest(raw);
         return loaded;
     }
 
     pub fn parseJsonl(gpa: std.mem.Allocator, raw: []const u8) !Session {
+        return parseAt(gpa, raw, null);
+    }
+
+    fn parseAt(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
         var session: ?Session = null;
         errdefer if (session) |*s| s.deinit();
 
@@ -390,7 +398,7 @@ pub const Session = struct {
             const id = try string(obj, "id");
             if (id.len == 0) return error.InvalidSession;
             if (session == null and std.mem.eql(u8, typ, "session")) {
-                return @import("pi_session.zig").project(gpa, raw);
+                return @import("pi_session.zig").projectAt(gpa, raw, leaf);
             }
             if (std.mem.eql(u8, typ, "header")) {
                 if (session != null) return error.InvalidSession;
@@ -443,6 +451,15 @@ pub const Session = struct {
         if (session == null) return error.InvalidSession;
         const s = &session.?;
         if (s.tip_id) |tip| if (!s.index.contains(tip)) return error.InvalidSession;
+        if (leaf) |id| {
+            // Even a native source is read-only when an explicit ancestry
+            // is requested: never replace its other branches with this view.
+            var view = try s.forkThrough(gpa, s.id, id);
+            view.foreign_source = true;
+            view.dirty = false;
+            s.deinit();
+            return view;
+        }
         s.dirty = false;
         return s.*;
     }
@@ -612,6 +629,73 @@ fn newer(_: void, a: SessionInfo, b: SessionInfo) bool {
     return a.mtime_ns > b.mtime_ns;
 }
 
+pub const Branch = struct { entryId: []const u8, active: bool, leaf: bool };
+
+/// Explicit local inspection of native and Pi JSONL. Extract entry IDs only:
+/// neither message bodies nor prior prompts, commands or tool data are printed.
+/// The caller supplies a temporary arena to hold the index and its result.
+pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const Branch {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(Session.max_session_bytes));
+    var input = std.mem.splitScalar(u8, raw, '\n');
+    var header = false;
+    var legacy = false;
+    var nodes: std.ArrayList(Branch) = .empty;
+    var ids: std.StringHashMapUnmanaged(usize) = .empty;
+    var active: ?[]const u8 = null;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    while (input.next()) |bytes| {
+        const line = std.mem.trim(u8, bytes, " \r\t");
+        if (line.len == 0) continue;
+        // Temporary JSON values can be large; release them after each row.
+        defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const a = scratch.allocator();
+        try @import("../ai/wire.zig").checkJson(a, line);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+        if (row != .object) return error.InvalidSession;
+        const kind = try string(row.object, "type");
+        const is_pi = std.mem.eql(u8, kind, "session");
+        const native = std.mem.eql(u8, kind, "header");
+        if (!header) {
+            if (!is_pi and !native) return error.InvalidSession;
+            if ((try string(row.object, "id")).len == 0) return error.InvalidSession;
+            header = true;
+            if (is_pi) {
+                const v = row.object.get("version") orelse std.json.Value{ .integer = 1 };
+                if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
+                legacy = v.integer == 1;
+            } else if (try optionalString(row.object, "tipId")) |id| active = try arena.dupe(u8, id);
+            continue;
+        }
+        if (is_pi or native) return error.InvalidSession;
+        if (nodes.items.len >= 131072) return error.SessionTooLarge;
+        const id = if (legacy) try std.fmt.allocPrint(arena, "legacy-{d}", .{nodes.items.len + 1}) else try arena.dupe(u8, try string(row.object, "id"));
+        if (id.len == 0 or ids.contains(id)) return error.InvalidSession;
+        if (legacy) {
+            if (nodes.items.len > 0) nodes.items[nodes.items.len - 1].leaf = false;
+        } else if (try optionalString(row.object, "parentId")) |parent| {
+            const idx = ids.get(parent) orelse return error.InvalidSession;
+            nodes.items[idx].leaf = false;
+        }
+        try ids.put(arena, id, nodes.items.len);
+        try nodes.append(arena, .{ .entryId = id, .active = false, .leaf = true });
+    }
+    if (!header) return error.InvalidSession;
+    if (nodes.items.len == 0) {
+        if (active != null) return error.InvalidSession;
+        return &.{};
+    }
+    const selected = if (active) |id| ids.get(id) orelse return error.InvalidSession else nodes.items.len - 1;
+    nodes.items[selected].active = true;
+    var count: usize = 0;
+    for (nodes.items) |item| {
+        if (!item.leaf and !item.active) continue;
+        nodes.items[count] = item;
+        count += 1;
+    }
+    return nodes.items[0..count];
+}
+
 /// Newest first. Read the header, never the entire conversation, for discovery.
 pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]SessionInfo {
     var list: std.ArrayList(SessionInfo) = .empty;
@@ -762,6 +846,7 @@ pub const Store = struct {
 
     pub const Selection = struct {
         session_id: ?[]const u8 = null,
+        leaf_id: ?[]const u8 = null,
         source: ?[]const u8 = null,
         latest: bool = false,
         require_existing: bool = false,
@@ -770,6 +855,7 @@ pub const Store = struct {
     };
 
     pub fn open(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection) !Store {
+        if (opts.leaf_id != null and opts.source == null and opts.fork_source == null) return error.MissingSessionSource;
         if (opts.session_id) |key| {
             if (opts.source != null or opts.latest or opts.require_existing) return error.ConflictingSessions;
             try validateSessionId(key);
@@ -795,7 +881,7 @@ pub const Store = struct {
         if (opts.fork_source) |source| {
             const path = try resolvePath(gpa, io, dir, source);
             defer gpa.free(path);
-            var loaded = try Session.load(gpa, io, path);
+            var loaded = try Session.loadAt(gpa, io, path, opts.leaf_id);
             defer loaded.deinit();
             var cloned = try loaded.fork(gpa, id);
             errdefer cloned.deinit();
@@ -806,8 +892,8 @@ pub const Store = struct {
             const path = if (opts.source) |source| try resolvePath(gpa, io, dir, source) else if (opts.latest) try mostRecentSessionPath(gpa, io, dir) else null;
             if (path) |p| {
                 defer gpa.free(p);
-                if (try state.loadIfPresent(io, p, opts.persist)) return state;
-                if (opts.require_existing or opts.latest) return error.SelectedSessionNotFound;
+                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id)) return state;
+                if (opts.require_existing or opts.latest or opts.leaf_id != null) return error.SelectedSessionNotFound;
                 if (opts.persist) state.path = try gpa.dupe(u8, p);
                 return state;
             }
@@ -816,9 +902,9 @@ pub const Store = struct {
         return state;
     }
 
-    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool) !bool {
+    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8) !bool {
         const gpa = self.session.gpa;
-        var loaded = Session.load(gpa, io, path) catch |err| switch (err) {
+        var loaded = Session.loadAt(gpa, io, path, leaf) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -841,10 +927,14 @@ pub const Store = struct {
     }
 
     pub fn resumeSession(self: *Store, io: Io, name: []const u8) !void {
+        return self.resumeAt(io, name, null);
+    }
+
+    pub fn resumeAt(self: *Store, io: Io, name: []const u8, leaf: ?[]const u8) !void {
         const gpa = self.session.gpa;
         const path = try resolvePath(gpa, io, self.dir, name);
         defer gpa.free(path);
-        if (!try self.loadIfPresent(io, path, self.path != null)) return error.FileNotFound;
+        if (!try self.loadIfPresent(io, path, self.path != null, leaf)) return error.FileNotFound;
     }
 
     fn swap(self: *Store, session: Session, path: ?[]u8, exists: bool) void {
