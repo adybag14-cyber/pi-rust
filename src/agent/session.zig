@@ -3,7 +3,12 @@ const std = @import("std");
 const Io = std.Io;
 const Usage = @import("../ai/usage.zig").Usage;
 
+/// Compaction keeps the source branch for navigation. Its synthetic summary
+/// and retained copies are context, not new messages or provider requests.
+pub const EntryKind = enum { message, summary, replay };
+
 pub const SessionEntry = struct {
+    kind: EntryKind = .message,
     id: []const u8,
     parent_id: ?[]const u8,
     role: []const u8,
@@ -42,6 +47,7 @@ pub const SessionEntry = struct {
         const continuation = if (self.continuation) |v| try gpa.dupe(u8, v) else null;
         errdefer if (continuation) |v| gpa.free(v);
         return .{
+            .kind = self.kind,
             .api = api,
             .provider = provider,
             .model = model,
@@ -265,6 +271,7 @@ pub const Session = struct {
             try std.json.Stringify.value(e.role, .{}, &line.writer);
             try line.writer.writeAll(",\"content\":");
             try std.json.Stringify.value(e.content, .{}, &line.writer);
+            if (e.kind != .message) try line.writer.print(",\"piZigEntryKind\":\"{s}\"", .{@tagName(e.kind)});
             if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
             inline for (.{ "api", "provider", "model" }) |key| {
                 if (@field(e, key)) |value| {
@@ -372,7 +379,14 @@ pub const Session = struct {
                     break :blk try std.json.Stringify.valueAlloc(gpa, tc, .{});
                 } else null;
                 defer if (calls_json) |t| gpa.free(t);
+                const kind = if (try optionalString(obj, "piZigEntryKind")) |k|
+                    std.meta.stringToEnum(EntryKind, k) orelse return error.InvalidSession
+                else
+                    .message;
+                if (kind != .message and obj.contains("usage")) return error.InvalidSession;
+                if (kind == .summary and !std.mem.eql(u8, try string(obj, "role"), "user")) return error.InvalidSession;
                 try s.addEntry(.{
+                    .kind = kind,
                     .id = id,
                     .parent_id = try optionalString(obj, "parentId"),
                     .role = try string(obj, "role"),
@@ -431,10 +445,83 @@ pub const Session = struct {
         var i = chain.items.len;
         while (i > 0) {
             i -= 1;
-            try s.addEntry(chain.items[i].*);
+            var item = chain.items[i].*;
+            // forkThrough does not copy the original, inactive branch. Count
+            // retained messages once, without inventing missing usage.
+            if (item.kind == .replay) item.kind = .message;
+            try s.addEntry(item);
         }
         if (tip) |t| try s.setTip(t);
         return s;
+    }
+
+    pub const Stats = struct {
+        sessionId: []const u8,
+        sessionFile: ?[]const u8,
+        userMessages: usize = 0,
+        assistantMessages: usize = 0,
+        toolCalls: usize = 0,
+        toolResults: usize = 0,
+        totalMessages: usize = 0,
+        activeContextEntries: usize = 0,
+        projectionEntries: usize = 0,
+        tokens: struct {
+            input: u64 = 0,
+            output: u64 = 0,
+            cacheRead: u64 = 0,
+            cacheWrite: u64 = 0,
+            total: u64 = 0,
+        } = .{},
+        usageRecords: usize = 0,
+        usageComplete: bool = false,
+        cost: std.json.Value = .null,
+        costRecords: usize = 0,
+        providerBilledRecords: usize = 0,
+    };
+
+    /// Counts the whole original session tree, not just the current branch.
+    /// Context copies, summaries and incomplete pricing must not look like
+    /// additional billable completions or a zero-cost provider.
+    pub fn stats(self: *const Session, path: ?[]const u8) !Stats {
+        var result: Stats = .{ .sessionId = self.id, .sessionFile = path };
+        var tip = self.lastEntryId();
+        while (tip) |id| {
+            result.activeContextEntries += 1;
+            tip = (self.entry(id) orelse return error.InvalidSession).parent_id;
+        }
+        var usage = Usage{};
+        var cost: f64 = 0;
+        for (self.entries.items) |e| {
+            if (e.kind != .message) {
+                result.projectionEntries += 1;
+                continue;
+            }
+            result.totalMessages += 1;
+            const assistant = std.mem.eql(u8, e.role, "assistant");
+            if (assistant) result.assistantMessages += 1;
+            if (std.mem.eql(u8, e.role, "user")) result.userMessages += 1;
+            if (std.mem.eql(u8, e.role, "tool")) result.toolResults += 1;
+            if (e.tool_calls_json) |raw| {
+                const list = try std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{});
+                defer list.deinit();
+                if (list.value != .array) return error.InvalidToolCalls;
+                result.toolCalls += list.value.array.items.len;
+            }
+            if (!assistant) continue;
+            if (e.usage) |u| {
+                result.usageRecords += 1;
+                usage.add(u);
+                if (u.cost) |c| {
+                    result.costRecords += 1;
+                    cost += c.total;
+                    if (c.totalFromProvider) result.providerBilledRecords += 1;
+                }
+            }
+        }
+        result.usageComplete = result.usageRecords == result.assistantMessages;
+        if (result.costRecords == result.assistantMessages and result.assistantMessages != 0 and std.math.isFinite(cost)) result.cost = .{ .float = cost };
+        result.tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.totalTokens };
+        return result;
     }
 
     pub fn lastAssistantText(self: *const Session) ?[]const u8 {

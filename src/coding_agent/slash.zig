@@ -48,7 +48,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /cycle-model [previous]
-            \\  /compact /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
+            \\  /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
             \\  /tree [entry-id] /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
@@ -72,12 +72,12 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "session")) {
-        const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}", .{
-            ctx.sess.id,
-            if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)",
-            ctx.sess.entries.items.len,
-            ctx.sess.lastEntryId() orelse "none",
-        });
+        const stats = try ctx.sess.stats(if (ctx.store) |store| store.path else null);
+        var cost_buf: [80]u8 = undefined;
+        const cost = if (stats.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{stats.cost.float}) catch "out of range" else "unknown";
+        const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}\n" ++
+            "active context={d}  user={d} assistant={d}  tool calls={d} results={d}\n" ++
+            "tokens={d} (input={d} output={d} cache read={d} write={d}; usage reported={d}/{d})  cost={s}", .{ stats.sessionId, if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)", stats.totalMessages, ctx.sess.lastEntryId() orelse "none", stats.activeContextEntries, stats.userMessages, stats.assistantMessages, stats.toolCalls, stats.toolResults, stats.tokens.total, stats.tokens.input, stats.tokens.output, stats.tokens.cacheRead, stats.tokens.cacheWrite, stats.usageRecords, stats.assistantMessages, cost });
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);
         return .handled;
@@ -139,11 +139,12 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "compact")) {
-        try compaction.compact(ctx.sess, .{});
-        try tui_render.printLine(ctx.io, "Session compacted.");
+        const before = ctx.sess.entries.items.len;
+        try compaction.compact(ctx.sess, .{ .focus = arg });
+        try tui_render.printLine(ctx.io, if (ctx.sess.entries.items.len == before) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
         return .handled;
     }
-    if (std.mem.eql(u8, cmd, "export-jsonl")) {
+    if (std.mem.eql(u8, cmd, "export-jsonl") or (std.mem.eql(u8, cmd, "export") and std.ascii.endsWithIgnoreCase(arg, ".jsonl"))) {
         if (arg.len == 0) return error.MissingOutputPath;
         try @import("pi_archive.zig").writeFile(ctx.gpa, ctx.io, ctx.sess, arg);
         try tui_render.printLine(ctx.io, "Exported active branch in Pi v3 format.");

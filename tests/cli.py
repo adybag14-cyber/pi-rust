@@ -419,6 +419,55 @@ class Cli(unittest.TestCase):
         self.assertFalse(stats["data"]["usageComplete"])
         self.assertIsNone(stats["data"]["cost"])
 
+    def test_compaction_never_inflates_usage_messages_or_fork_choices(self):
+        cost = {"input": .05, "output": .05, "cacheRead": 0, "cacheWrite": 0,
+                "total": .1, "totalFromProvider": True}
+        self.answers(*[{"content": "ok", "usage": {"input": 3, "output": 4, "cost": cost}}] * 6)
+        calls = [{"type": "prompt", "message": "original-" + str(i)} for i in range(6)]
+        rows = self.rpc(*calls, {"type": "get_session_stats", "id": "before"}, {"type": "compact", "id": "c"},
+                        {"type": "get_session_stats", "id": "after"}, flags=("--session-id", "digest"))
+        results = {r.get("id"): r for r in rows if r.get("type") == "response"}
+        self.assertTrue(results["c"]["success"], results["c"])
+        state, options, messages = self.rpc(
+            {"type": "get_session_stats"}, {"type": "get_fork_messages"}, {"type": "get_messages"},
+            flags=("--session-id", "digest"))
+        for stats in [results["before"]["data"], results["after"]["data"], state["data"]]:
+            self.assertEqual(stats["totalMessages"], 12)
+            self.assertEqual(stats["assistantMessages"], 6)
+            self.assertEqual(stats["userMessages"], 6)
+            self.assertEqual(stats["tokens"]["total"], 42)
+            self.assertTrue(stats["usageComplete"])
+            self.assertEqual(stats["providerBilledRecords"], 6)
+            self.assertAlmostEqual(stats["cost"], .6)
+        self.assertEqual(state["data"]["activeContextEntries"], 7)
+        self.assertEqual(len(messages["data"]["messages"]), 7)
+        self.assertEqual(len(options["data"]["messages"]), 6)
+        self.assertEqual(state["data"]["projectionEntries"], 7)
+
+    def test_custom_compaction_is_local_and_preserves_utf8_keywords(self):
+        self.answers(*["ok"] * 5)
+        requests = [{"type": "prompt", "message": "abc" * 130 + "rocket-path \u2605"}]
+        requests.extend({"type": "prompt", "message": "more"} for _ in range(4))
+        rows = self.rpc(*requests,
+                        {"type": "compact", "id": "invalid", "customInstructions": True},
+                        {"type": "compact", "id": "ok", "customInstructions": "ROCKET-PATH"},
+                        flags=("--no-session",))
+        selected = {r.get("id"): r for r in rows if r.get("type") == "response"}
+        self.assertEqual(selected["invalid"]["error"], "ExpectedString")
+        self.assertIn("rocket-path \u2605", selected["ok"]["data"]["summary"])
+        self.assertEqual(selected["ok"]["data"]["strategy"], "local-keyword-extractive")
+
+    def test_interactive_session_stats_and_export_auto_format(self):
+        self.answers({"content": "ack", "usage": {"input": 6, "output": 3}})
+        p = self.pi("-i", "--no-session", stdin="hello\n/session\n/export test.JSONL\n/quit\n")
+        self.assertIn("tokens=9", p.stdout)
+        self.assertIn("usage reported=1/1", p.stdout)
+        self.assertIn("cost=unknown", p.stdout)
+        exported = self.rows(self.root / "test.JSONL")
+        self.assertEqual(exported[0]["type"], "session")
+        self.assertEqual(exported[0]["version"], 3)
+        self.assertIn("ack", json.dumps(exported[-1]))
+
     def test_rpc_exports_recorded_cost_and_model_changes(self):
         cost = {"input": 0.1, "output": 0.2, "cacheRead": 0, "cacheWrite": 0,
                 "total": 0.31, "totalFromProvider": True}

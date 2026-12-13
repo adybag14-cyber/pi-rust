@@ -507,11 +507,11 @@ pub const Server = struct {
         if (eq(cmd, "get_fork_messages")) {
             var messages: std.ArrayList(struct { entryId: []const u8, text: []const u8 }) = .empty;
             for (sess.entries.items) |e| {
-                if (eq(e.role, "user") and e.content.len > 0) try messages.append(arena, .{ .entryId = e.id, .text = e.content });
+                if (e.kind == .message and eq(e.role, "user") and e.content.len > 0) try messages.append(arena, .{ .entryId = e.id, .text = e.content });
             }
             return req.ok(.{ .messages = messages.items });
         }
-        if (eq(cmd, "get_session_stats")) return self.stats(arena, req);
+        if (eq(cmd, "get_session_stats")) return req.ok(try sess.stats(self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
         if (eq(cmd, "cycle_model")) {
             const target = try live_state.cycleModel(self.live, false) orelse return req.ok(@as(Value, .null));
@@ -546,17 +546,20 @@ pub const Server = struct {
         }
         if (eq(cmd, "fork")) {
             const e = sess.entry(try str(obj, "entryId")) orelse return error.UnknownEntry;
-            if (!eq(e.role, "user")) return error.ExpectedUserEntry;
+            if (e.kind == .summary or !eq(e.role, "user")) return error.ExpectedUserEntry;
             const text = try arena.dupe(u8, e.content);
             try self.store.switchTo(io, .{ .branch = e.parent_id });
             try self.store.save(io);
             return req.ok(.{ .text = text, .cancelled = false });
         }
         if (eq(cmd, "compact")) {
-            if (obj.object.contains("customInstructions")) return error.CustomSummarizerNotSupported;
+            const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
+                .string => item.string,
+                else => return error.ExpectedString,
+            } else "";
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
-            try agent.compaction.compact(sess, .{});
+            try agent.compaction.compact(sess, .{ .focus = focus });
             const after = try sess.branchEntries(arena);
             if (after.len >= before.len) return error.NoSafeCompactionBoundary;
             try self.store.save(io);
@@ -564,7 +567,7 @@ pub const Server = struct {
                 .summary = after[0].content,
                 .firstKeptEntryId = after[1].id,
                 .tokensBefore = @as(Value, .null),
-                .strategy = "local-extractive",
+                .strategy = if (focus.len > 0) "local-keyword-extractive" else "local-extractive",
             });
         }
         if (eq(cmd, "set_auto_retry")) {
@@ -592,54 +595,6 @@ pub const Server = struct {
             return req.ok(.{ .path = path });
         }
         return error.UnsupportedCommand;
-    }
-
-    fn stats(self: *Server, arena: Allocator, req: Request) !void {
-        const sess = &self.store.session;
-        var users: usize = 0;
-        var assistants: usize = 0;
-        var calls: usize = 0;
-        var results: usize = 0;
-        var reported: usize = 0;
-        var usage = ai.Usage{};
-        var cost: f64 = 0;
-        var priced: usize = 0;
-        var billed: usize = 0;
-        for (sess.entries.items) |e| {
-            if (eq(e.role, "user")) users += 1;
-            if (eq(e.role, "assistant")) assistants += 1;
-            if (eq(e.role, "tool")) results += 1;
-            if (e.tool_calls_json) |raw| {
-                const list = try std.json.parseFromSliceLeaky(Value, arena, raw, .{});
-                if (list != .array) return error.InvalidToolCalls;
-                calls += list.array.items.len;
-            }
-            if (e.usage) |u| {
-                if (!eq(e.role, "assistant")) continue;
-                reported += 1;
-                usage.add(u);
-                if (u.cost) |c| {
-                    priced += 1;
-                    cost += c.total;
-                    if (c.totalFromProvider) billed += 1;
-                }
-            }
-        }
-        return req.ok(.{
-            .sessionId = sess.id,
-            .sessionFile = self.store.path,
-            .userMessages = users,
-            .assistantMessages = assistants,
-            .toolCalls = calls,
-            .toolResults = results,
-            .totalMessages = sess.entries.items.len,
-            .tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.totalTokens },
-            .usageRecords = reported,
-            .usageComplete = reported == assistants,
-            .cost = if (priced == assistants and assistants > 0 and std.math.isFinite(cost)) Value{ .float = cost } else Value.null,
-            .costRecords = priced,
-            .providerBilledRecords = billed,
-        });
     }
 
     fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {

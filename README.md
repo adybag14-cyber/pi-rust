@@ -69,6 +69,8 @@ The default agent directory is `~/.pi/agent`. Set `PI_AGENT_DIR` and `PI_SESSION
 - Global `settings.json`, skills and prompts live under the agent directory. Project settings, instructions and resources are **off by default**. `--approve` trusts local resources, including ancestor instructions. This is not per-tool approval. Use `--no-context-files`, `--no-skills` or `--no-prompt-templates` as needed. Explicit `--skill` and `--prompt-template` accept local resources. `/reload` refreshes resources; `/commands` lists commands.
 - Local Markdown packages only: `pi install path:./my-package`, `pi list`, `pi update`, `pi remove NAME`. Add `--local` for project scope. Update validates references and does not download, run package scripts or execute extensions.
 
+`/session` and RPC `get_session_stats` report the source conversation across branches separately from the active context. Native compaction labels retained copies and summaries so they never count as new calls or inflate the usage total. Unknown pricing stays unknown. `/compact [focus terms]` and RPC `compact.customInstructions` select historical excerpts locally, using up to 12 case-insensitive keywords, not a paid summarization call or free-form instruction following. The original tree remains available. Interactive `/export PATH.jsonl` selects the Pi v3 archive format.
+
 ## Interactive terminal
 
 Regular mode keeps the terminal's scrollback. `--tui-mode fullscreen` (also `tuiMode` in settings) uses an alternate screen and a model/session status line on an interactive terminal, not a raw-mode editor. Redirected sessions never switch screens. With `NO_COLOR` set, output has no color styling.
