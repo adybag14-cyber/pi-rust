@@ -177,7 +177,18 @@ fn addMessage(s: *Session, arena: Allocator, role: []const u8, msg: Value, conte
     } else return error.InvalidSession;
     if (calls.written().len > 0) try calls.writer.writeByte(']');
     const normalized_role = if (tool) "tool" else if (assistant) "assistant" else "user";
-    _ = try s.appendMessage(s.lastEntryId(), normalized_role, text.written(), if (tool) try string(msg, "toolCallId") else null, if (calls.written().len > 0) calls.written() else null);
+    _ = try s.append(.{
+        .id = "",
+        .parent_id = s.lastEntryId(),
+        .role = normalized_role,
+        .content = text.written(),
+        .tool_call_id = if (tool) try string(msg, "toolCallId") else null,
+        .tool_calls_json = if (calls.written().len > 0) calls.written() else null,
+        .tool_name = if (tool and msg.object.contains("toolName")) try string(msg, "toolName") else null,
+        .is_error = if (msg.object.get("isError")) |v| v == .bool and v.bool else false,
+        .usage = @import("../ai/usage.zig").Usage.parse(msg.object.get("usage"), .pi),
+        .timestamp_ms = if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
+    });
 }
 
 test "project the latest edited v3 branch without extension data or private blocks" {

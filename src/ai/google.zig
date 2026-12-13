@@ -133,6 +133,7 @@ pub fn parseGoogleResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
 
     return .{
         .content = try text.toOwnedSlice(gpa),
+        .usage = ai.Usage.parse(parsed.value.object.get("usageMetadata"), .google),
         .tool_calls = try gpa.alloc(ai.ToolCall, 0),
     };
 }

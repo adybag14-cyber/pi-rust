@@ -50,6 +50,7 @@ pub const JsonEmitter = struct {
             .text = event.text,
             .name = event.name,
             .id = event.id,
+            .isError = event.is_error,
         }) catch {};
     }
 };
@@ -69,7 +70,7 @@ pub const PrintEmitter = struct {
                 if (self.verbose) tui_render.renderToolCall(self.io, event.name, event.text) catch {};
             },
             .tool_result => {
-                if (self.verbose) tui_render.renderToolResult(self.io, event.name, event.text, false) catch {};
+                if (self.verbose) tui_render.renderToolResult(self.io, event.name, event.text, event.is_error) catch {};
             },
             else => {},
         }

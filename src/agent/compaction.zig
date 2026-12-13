@@ -43,7 +43,11 @@ pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
     staged.saved_hash = sess.saved_hash;
     var parent = try staged.appendMessage(null, "user", summary.written(), null, null);
     for (branch[cut..]) |e| {
-        parent = try staged.appendMessage(parent, e.role, e.content, e.tool_call_id, e.tool_calls_json);
+        var kept = e.*;
+        kept.parent_id = parent;
+        // A repeated view of a past turn is not a second billable completion.
+        kept.usage = null;
+        parent = try staged.append(kept);
     }
     sess.deinit();
     sess.* = staged;

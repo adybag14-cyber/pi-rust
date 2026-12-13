@@ -32,6 +32,9 @@ pub const AgentEvent = struct {
     text: []const u8 = "",
     name: []const u8 = "",
     id: []const u8 = "",
+    is_error: bool = false,
+    /// Borrowed from the session and valid only during the callback.
+    entry: ?*const session_mod.SessionEntry = null,
 };
 
 pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
@@ -59,8 +62,14 @@ pub fn run(
     event_ctx: ?*anyopaque,
 ) !RunResult {
     const parent = sess.lastEntryId();
-    _ = try sess.appendMessage(parent, "user", user_message, null, null);
-    emit(on_event, event_ctx, .{ .kind = .user, .text = user_message });
+    const user_id = try sess.append(.{
+        .id = "",
+        .parent_id = parent,
+        .role = "user",
+        .content = user_message,
+        .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+    });
+    emit(on_event, event_ctx, .{ .kind = .user, .text = user_message, .entry = sess.entry(user_id) });
 
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
     defer gpa.free(schemas);
@@ -83,11 +92,20 @@ pub fn run(
         }
 
         const prev = sess.lastEntryId();
-        _ = try sess.appendMessage(prev, "assistant", response.content, null, tool_calls_json);
+        const assistant_id = try sess.append(.{
+            .id = "",
+            .parent_id = prev,
+            .role = "assistant",
+            .content = response.content,
+            .tool_calls_json = tool_calls_json,
+            .usage = response.usage,
+            .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+        });
 
+        const current_text = try gpa.dupe(u8, response.content);
         gpa.free(last_text);
-        last_text = try gpa.dupe(u8, response.content);
-        emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content });
+        last_text = current_text;
+        emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content, .entry = sess.entry(assistant_id) });
 
         if (response.tool_calls.len == 0) {
             emit(on_event, event_ctx, .{ .kind = .done, .text = last_text });
@@ -113,10 +131,17 @@ pub fn run(
             }
             defer result.deinit(gpa);
 
-            emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content });
-
-            const p = sess.lastEntryId();
-            _ = try sess.appendMessage(p, "tool", result.content, tc.id, null);
+            const result_id = try sess.append(.{
+                .id = "",
+                .parent_id = sess.lastEntryId(),
+                .role = "tool",
+                .content = result.content,
+                .tool_call_id = tc.id,
+                .tool_name = tc.name,
+                .is_error = result.is_error,
+                .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+            });
+            emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content, .is_error = result.is_error, .entry = sess.entry(result_id) });
         }
     }
 
@@ -140,6 +165,7 @@ fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config:
         try std.fmt.allocPrint(gpa, "{s}\n\n{s}", .{ config.system_prompt, config.context_prompt })
     else
         try gpa.dupe(u8, config.system_prompt);
+    errdefer gpa.free(system_body);
     try list.append(gpa, .{
         .role = "system",
         .content = system_body,
@@ -148,34 +174,18 @@ fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config:
     // Prefer active branch if tree exists
     const branch = try sess.branchEntries(gpa);
     defer gpa.free(branch);
-    if (branch.len > 0) {
-        for (branch) |e| {
-            if (std.mem.eql(u8, e.role, "user") or
-                std.mem.eql(u8, e.role, "assistant") or
-                std.mem.eql(u8, e.role, "tool") or
-                std.mem.eql(u8, e.role, "system"))
-            {
-                try list.append(gpa, .{
-                    .role = e.role,
-                    .content = e.content,
-                    .tool_call_id = e.tool_call_id,
-                    .tool_calls_json = e.tool_calls_json,
-                });
-            }
-        }
-    } else {
-        for (sess.entries.items) |e| {
-            if (std.mem.eql(u8, e.role, "user") or
-                std.mem.eql(u8, e.role, "assistant") or
-                std.mem.eql(u8, e.role, "tool"))
-            {
-                try list.append(gpa, .{
-                    .role = e.role,
-                    .content = e.content,
-                    .tool_call_id = e.tool_call_id,
-                    .tool_calls_json = e.tool_calls_json,
-                });
-            }
+    for (branch) |e| {
+        if (std.mem.eql(u8, e.role, "user") or std.mem.eql(u8, e.role, "assistant") or
+            std.mem.eql(u8, e.role, "tool") or std.mem.eql(u8, e.role, "system"))
+        {
+            try list.append(gpa, .{
+                .role = e.role,
+                .content = e.content,
+                .tool_call_id = e.tool_call_id,
+                .tool_calls_json = e.tool_calls_json,
+                .tool_name = e.tool_name,
+                .is_error = e.is_error,
+            });
         }
     }
 

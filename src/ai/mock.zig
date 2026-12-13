@@ -17,27 +17,21 @@ pub const MockModel = struct {
         _ = messages;
         _ = tools_json;
         const self: *MockModel = @ptrCast(@alignCast(ptr));
-        if (self.index >= self.responses.len) {
-            return .{
-                .content = try gpa.dupe(u8, "(mock exhausted)"),
-                .tool_calls = try gpa.alloc(ai.ToolCall, 0),
-            };
-        }
+        if (self.index >= self.responses.len) return error.MockExhausted;
         const src = self.responses[self.index];
         self.index += 1;
         var tcs = try gpa.alloc(ai.ToolCall, src.tool_calls.len);
+        var filled: usize = 0;
         errdefer {
-            for (tcs[0..]) |*tc| tc.deinit(gpa);
+            for (tcs[0..filled]) |*tc| tc.deinit(gpa);
             gpa.free(tcs);
         }
         for (src.tool_calls, 0..) |tc, i| {
-            tcs[i] = .{
-                .id = try gpa.dupe(u8, tc.id),
-                .name = try gpa.dupe(u8, tc.name),
-                .arguments = try gpa.dupe(u8, tc.arguments),
-            };
+            tcs[i] = try ai.ToolCall.init(gpa, tc.id, tc.name, tc.arguments);
+            filled += 1;
         }
         return .{
+            .usage = src.usage,
             .content = try gpa.dupe(u8, src.content),
             .tool_calls = tcs,
         };
@@ -80,18 +74,18 @@ pub const MockModel = struct {
                         const name = tc_item.object.get("name") orelse return error.InvalidMockScript;
                         const args = tc_item.object.get("arguments") orelse return error.InvalidMockScript;
                         if (id != .string or name != .string or args != .string) return error.InvalidMockScript;
-                        try tcs.append(gpa, .{
-                            .id = try gpa.dupe(u8, id.string),
-                            .name = try gpa.dupe(u8, name.string),
-                            .arguments = try gpa.dupe(u8, args.string),
-                        });
+                        try tcs.ensureUnusedCapacity(gpa, 1);
+                        tcs.appendAssumeCapacity(try ai.ToolCall.init(gpa, id.string, name.string, args.string));
                     }
-                }
+                } else return error.InvalidMockScript;
             }
-
-            try list.append(gpa, .{
-                .content = try gpa.dupe(u8, content_v.string),
+            try list.ensureUnusedCapacity(gpa, 1);
+            const content = try gpa.dupe(u8, content_v.string);
+            errdefer gpa.free(content);
+            list.appendAssumeCapacity(.{
+                .content = content,
                 .tool_calls = try tcs.toOwnedSlice(gpa),
+                .usage = ai.Usage.parse(item.object.get("usage"), .pi),
             });
         }
 

@@ -17,6 +17,14 @@ pub const ToolCall = struct {
     /// JSON object string for tool arguments.
     arguments: []const u8,
 
+    pub fn init(gpa: std.mem.Allocator, id: []const u8, name: []const u8, arguments: []const u8) !ToolCall {
+        const id_copy = try gpa.dupe(u8, id);
+        errdefer gpa.free(id_copy);
+        const name_copy = try gpa.dupe(u8, name);
+        errdefer gpa.free(name_copy);
+        return .{ .id = id_copy, .name = name_copy, .arguments = try gpa.dupe(u8, arguments) };
+    }
+
     pub fn deinit(self: *ToolCall, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
         gpa.free(self.name);
@@ -25,7 +33,10 @@ pub const ToolCall = struct {
     }
 };
 
+pub const Usage = @import("usage.zig").Usage;
+
 pub const ModelResponse = struct {
+    usage: ?Usage = null,
     content: []const u8,
     tool_calls: []ToolCall,
 
@@ -41,6 +52,8 @@ pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8,
     tool_call_id: ?[]const u8 = null,
+    tool_name: ?[]const u8 = null,
+    is_error: bool = false,
     tool_calls_json: ?[]const u8 = null,
 };
 

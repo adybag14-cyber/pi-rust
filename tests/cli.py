@@ -129,5 +129,31 @@ class Cli(unittest.TestCase):
         self.assertEqual(native[2]["content"], "carry on")
 
 
+    def test_disabled_tools_cannot_mutate_files_and_retain_error_metadata(self):
+        self.answers({
+            "content": "requesting write",
+            "usage": {"input": 10, "output": 5, "cacheRead": 2},
+            "tool_calls": [{"name": "write", "id": "w1", "arguments": json.dumps({
+                "path": "blocked.txt", "content": "no",
+            })}],
+        }, "denied")
+        for guard in (["--no-tools"], ["--tools", "read"], ["--exclude-tools", "write"]):
+            p = self.pi("--mode", "json", "--session", "guard.jsonl", *guard, "test")
+            self.assertFalse((self.root / "blocked.txt").exists())
+            events = [json.loads(line) for line in p.stdout.splitlines()]
+            self.assertEqual([event["type"] for event in events],
+                             ["user", "assistant", "tool_call", "tool_result", "assistant", "done"])
+            self.assertTrue(events[3]["isError"])
+            rows = self.rows(self.root / "guard.jsonl")
+            self.assertEqual(rows[-3]["usage"]["totalTokens"], 17)
+            self.assertGreater(rows[-3]["timestamp"], 0)
+            self.assertTrue(rows[-2]["isError"])
+            self.assertEqual(rows[-2]["toolName"], "write")
+
+    def test_exhausted_mock_provider_is_not_a_successful_completion(self):
+        self.answers()
+        self.pi("--no-session", "-p", "hello", ok=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

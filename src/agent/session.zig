@@ -1,6 +1,7 @@
 //! JSONL tree session: header + messages, fork, branch tip, auto-save dir.
 const std = @import("std");
 const Io = std.Io;
+const Usage = @import("../ai/usage.zig").Usage;
 
 pub const SessionEntry = struct {
     id: []const u8,
@@ -9,6 +10,10 @@ pub const SessionEntry = struct {
     content: []const u8,
     tool_call_id: ?[]const u8 = null,
     tool_calls_json: ?[]const u8 = null,
+    tool_name: ?[]const u8 = null,
+    is_error: bool = false,
+    usage: ?Usage = null,
+    timestamp_ms: ?i64 = null,
 
     fn clone(self: SessionEntry, gpa: std.mem.Allocator) !SessionEntry {
         const id = try gpa.dupe(u8, self.id);
@@ -21,7 +26,13 @@ pub const SessionEntry = struct {
         errdefer gpa.free(content);
         const tool_call_id = if (self.tool_call_id) |v| try gpa.dupe(u8, v) else null;
         errdefer if (tool_call_id) |v| gpa.free(v);
+        const tool_name = if (self.tool_name) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (tool_name) |v| gpa.free(v);
         return .{
+            .tool_name = tool_name,
+            .is_error = self.is_error,
+            .usage = self.usage,
+            .timestamp_ms = self.timestamp_ms,
             .id = id,
             .parent_id = parent_id,
             .role = role,
@@ -36,6 +47,7 @@ pub const SessionEntry = struct {
         if (self.parent_id) |p| gpa.free(p);
         gpa.free(self.role);
         gpa.free(self.content);
+        if (self.tool_name) |t| gpa.free(t);
         if (self.tool_call_id) |t| gpa.free(t);
         if (self.tool_calls_json) |t| gpa.free(t);
         self.* = undefined;
@@ -136,17 +148,16 @@ pub const Session = struct {
         tool_call_id: ?[]const u8,
         tool_calls_json: ?[]const u8,
     ) ![]const u8 {
+        return self.append(.{ .id = "", .parent_id = parent_id, .role = role, .content = content, .tool_call_id = tool_call_id, .tool_calls_json = tool_calls_json });
+    }
+
+    pub fn append(self: *Session, source: SessionEntry) ![]const u8 {
         if (self.next_seq >= std.math.maxInt(i64)) return error.SessionTooLarge;
         const id = try std.fmt.allocPrint(self.gpa, "m{d}", .{self.next_seq});
         errdefer self.gpa.free(id);
-        try self.addEntry(.{
-            .id = id,
-            .parent_id = parent_id,
-            .role = role,
-            .content = content,
-            .tool_call_id = tool_call_id,
-            .tool_calls_json = tool_calls_json,
-        });
+        var record = source;
+        record.id = id;
+        try self.addEntry(record);
         self.next_seq += 1;
         if (self.tip_id) |t| self.gpa.free(t);
         self.tip_id = id;
@@ -217,6 +228,16 @@ pub const Session = struct {
             try std.json.Stringify.value(e.role, .{}, &line.writer);
             try line.writer.writeAll(",\"content\":");
             try std.json.Stringify.value(e.content, .{}, &line.writer);
+            if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
+            if (e.usage) |usage| {
+                try line.writer.writeAll(",\"usage\":");
+                try std.json.Stringify.value(usage, .{}, &line.writer);
+            }
+            if (e.tool_name) |name| {
+                try line.writer.writeAll(",\"toolName\":");
+                try std.json.Stringify.value(name, .{}, &line.writer);
+            }
+            if (e.is_error) try line.writer.writeAll(",\"isError\":true");
             if (e.tool_call_id) |tid| {
                 try line.writer.writeAll(",\"toolCallId\":");
                 try std.json.Stringify.value(tid, .{}, &line.writer);
@@ -312,6 +333,10 @@ pub const Session = struct {
                     .role = try string(obj, "role"),
                     .content = try string(obj, "content"),
                     .tool_call_id = try optionalString(obj, "toolCallId"),
+                    .tool_name = try optionalString(obj, "toolName"),
+                    .is_error = if (obj.get("isError")) |v| if (v == .bool) v.bool else return error.InvalidSession else false,
+                    .usage = Usage.parse(obj.get("usage"), .pi),
+                    .timestamp_ms = if (obj.get("timestamp")) |v| if (v == .integer) v.integer else return error.InvalidSession else null,
                     .tool_calls_json = calls_json,
                 });
                 if (id.len >= 2 and id[0] == 'm') {

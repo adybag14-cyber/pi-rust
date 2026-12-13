@@ -176,6 +176,7 @@ pub fn parseAnthropicResponse(gpa: std.mem.Allocator, response_json: []const u8)
 
     return .{
         .content = try text_parts.toOwnedSlice(gpa),
+        .usage = ai.Usage.parse(parsed.value.object.get("usage"), .anthropic),
         .tool_calls = try tcs.toOwnedSlice(gpa),
     };
 }

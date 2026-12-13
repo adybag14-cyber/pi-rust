@@ -113,6 +113,7 @@ pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
 
     return .{
         .content = try gpa.dupe(u8, content),
+        .usage = ai.Usage.parse(parsed.value.object.get("usage"), .openai),
         .tool_calls = try tcs.toOwnedSlice(gpa),
     };
 }
