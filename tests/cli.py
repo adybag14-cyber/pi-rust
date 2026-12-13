@@ -714,6 +714,16 @@ class Cli(unittest.TestCase):
         users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
         self.assertEqual(users,["ab","e\u0301!z","x"],out[-1024:])
 
+    def test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals(self):
+        self.answers({"content":"one","usage":{"input":13,"output":6}},
+                     {"content":"two","usage":{"input":15,"output":8}})
+        out = self.run_fullscreen_keys(b"first\rsecond\r/tree m2\r/quit\r")
+        self.assertIn(b"session tokens=19",out)
+        self.assertIn(b"session tokens=42",out)
+        self.assertIn(b"active=2  ctx=19",out)
+        self.assertIn(b"cost=?",out)
+        self.assertEqual(sum(r.get("role")=="user" for r in self.rows(self.root/"windows.jsonl")),2)
+
     def test_fullscreen_model_order_is_applied_without_prompting(self):
         url, seen = self.endpoint([])
         keys = (b"/model gpt-4o\r"

@@ -610,7 +610,11 @@ fn start(init: std.process.Init) !void {
     @memcpy(command_names[0..reserved.len], reserved);
     while (true) {
         for (snapshot.commands, reserved.len..) |cmd, index| command_names[index] = cmd.name;
-        if (fullscreen) try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
+        if (fullscreen) {
+            try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
+            const active = try agent_cfg.contextUsage(gpa, sess);
+            try tui.render.sessionUsage(io, active, sess.usageTotals());
+        }
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);

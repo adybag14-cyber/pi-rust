@@ -28,6 +28,40 @@ pub fn status(io: Io, provider: []const u8, model: []const u8, count: usize) !vo
     try styled(io, palette.muted, try std.fmt.bufPrint(&buf, "  |  {d} session entries\n", .{count}));
 }
 
+const Context = @import("../agent/budget.zig").Usage;
+const Totals = @import("../agent/accounting.zig").Totals;
+
+fn usageLine(buf: []u8, active: Context, totals: Totals) ![]const u8 {
+    var out = Io.Writer.fixed(buf);
+    try out.print("active={d}  ctx=", .{active.activeMessages});
+    if (active.awaitingFreshUsage) {
+        try out.writeAll("pending");
+    } else {
+        const estimated = active.method == .text_estimate or active.estimatedTrailingTokens != 0;
+        try out.print("{s}{d}", .{ if (estimated) "~" else "", active.tokens });
+    }
+    if (active.contextWindow) |window| try out.print("/{d}", .{window});
+    try out.writeAll("  session tokens=");
+    if (totals.usageRecords == 0) {
+        try out.writeAll("?");
+    } else {
+        try out.print("{d}{s}", .{ totals.tokens.total, if (totals.usageComplete) "" else "+?" });
+    }
+    try out.writeAll("  cost=");
+    if (totals.cost == .float) {
+        var price: [48]u8 = undefined;
+        const amount = std.fmt.bufPrint(&price, "{d}", .{totals.cost.float}) catch "out of range";
+        try out.print("{s} ({s})", .{ amount, @tagName(totals.costBasis) });
+    } else try out.writeByte('?');
+    try out.writeByte('\n');
+    return out.buffered();
+}
+
+pub fn sessionUsage(io: Io, active: Context, totals: Totals) !void {
+    var buf: [256]u8 = undefined;
+    try styled(io, palette.muted, try usageLine(&buf, active, totals));
+}
+
 /// Explicit opt-in only: model IDs may expose local deployment names.
 pub fn modelUsage(io: Io, report: @import("../agent/accounting.zig").Models) !void {
     if (report.groups.len == 0) return printLine(io, "No recorded model usage.");
@@ -215,4 +249,30 @@ test "terminal output filters controls, C1, bidi, invalid bytes and keeps Unicod
     try std.testing.expectEqualStrings("�]52;���!\ntest\t☃�", out.written());
     try std.testing.expectEqualStrings("tag", preview("tag☃", 5));
     try std.testing.expectEqualStrings("tag☃", preview("tag☃!", 6));
+}
+
+test "footer distinguishes estimated context, unknown usage and known zero pricing" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    var context = @import("../agent/budget.zig").estimate(&.{}, .{
+        .policy = .{},
+        .system = "",
+        .context = "",
+        .schemas = "",
+        .provider = null,
+        .api = null,
+        .model = null,
+    });
+    context.tokens = 31;
+    context.contextWindow = 100;
+    var totals: Totals = .{};
+    const empty = try usageLine(&buf, context, totals);
+    try t.expectEqualStrings("active=0  ctx=~31/100  session tokens=?  cost=?\n", empty);
+    totals.add(.{ .input = 12, .output = 3, .cost = .{ .total = 0, .totalFromProvider = true } });
+    totals.finish();
+    context.awaitingFreshUsage = true;
+    try t.expectEqualStrings("active=0  ctx=pending/100  session tokens=15  cost=0 (reported)\n", try usageLine(&buf, context, totals));
+    totals.add(null);
+    totals.finish();
+    try t.expectEqualStrings("active=0  ctx=pending/100  session tokens=15+?  cost=?\n", try usageLine(&buf, context, totals));
 }

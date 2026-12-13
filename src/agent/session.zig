@@ -121,6 +121,13 @@ pub const SessionEntry = struct {
         };
     }
 
+    fn usageSource(self: *const SessionEntry) ?accounting.Source {
+        if (self.kind != .message) return null;
+        if (std.mem.eql(u8, self.role, "assistant")) return .assistant;
+        if (std.mem.eql(u8, self.role, "tool") and self.usage != null) return .toolResult;
+        return null;
+    }
+
     pub fn stopReason(self: *const SessionEntry) ?StopReason {
         if (!std.mem.eql(u8, self.role, "assistant")) return null;
         return self.stop_reason orelse if (self.tool_calls_json != null) StopReason.toolUse else StopReason.stop;
@@ -826,11 +833,10 @@ pub const Session = struct {
                 if (list.value != .array) return error.InvalidToolCalls;
                 result.toolCalls += list.value.array.items.len;
             }
-            if (assistant) {
-                if (e.usage != null) result.usageRecords += 1;
-                totals.add(e.usage);
-            } else if (std.mem.eql(u8, e.role, "tool") and e.usage != null) {
-                result.toolUsageRecords += 1;
+            if (e.usageSource()) |source| {
+                if (source == .toolResult) {
+                    result.toolUsageRecords += 1;
+                } else if (e.usage != null) result.usageRecords += 1;
                 totals.add(e.usage);
             }
         }
@@ -844,19 +850,24 @@ pub const Session = struct {
         return result;
     }
 
+    /// Lightweight footer accounting. Do not parse arbitrary historical
+    /// tool arguments on every redraw or count replay copies as calls.
+    pub fn usageTotals(self: *const Session) accounting.Totals {
+        var totals: accounting.Totals = .{};
+        for (self.entries.items) |*e| {
+            if (e.usageSource() != null) totals.add(e.usage);
+        }
+        totals.finish();
+        return totals;
+    }
+
     /// Same message scope as stats(), grouped only by identity explicitly
     /// recorded on each row. Tool traffic is not guessed from its parent.
     pub fn modelStats(self: *const Session, a: std.mem.Allocator) !accounting.Models {
         var builder = accounting.Builder.init(a);
         errdefer builder.memory.deinit();
         for (self.entries.items) |e| {
-            if (e.kind != .message) continue;
-            const source: accounting.Source = if (std.mem.eql(u8, e.role, "assistant"))
-                .assistant
-            else if (std.mem.eql(u8, e.role, "tool") and e.usage != null)
-                .toolResult
-            else
-                continue;
+            const source = e.usageSource() orelse continue;
             try builder.add(source, e.usage, e.provider, e.api, e.model);
         }
         return builder.finish();
