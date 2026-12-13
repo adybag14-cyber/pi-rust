@@ -2,6 +2,7 @@
 const std = @import("std");
 
 pub const Mode = enum { text, json, rpc };
+pub const EventFormat = enum { compact, pi };
 
 pub const Args = struct {
     help: bool = false,
@@ -10,6 +11,7 @@ pub const Args = struct {
     interactive: bool = false,
     max_turns: ?usize = null,
     mode: Mode = .text,
+    event_format: ?EventFormat = null,
     provider: ?[]const u8 = null,
     api: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -95,6 +97,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.help = true;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
             result.version = true;
+        } else if (std.mem.eql(u8, arg, "--event-format")) {
+            i += 1;
+            if (i >= raw_args.len) return error.MissingArg;
+            result.event_format = std.meta.stringToEnum(EventFormat, raw_args[i]) orelse return error.InvalidEventFormat;
         } else if (std.mem.eql(u8, arg, "--mode")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -250,6 +256,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         }
     }
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
+    if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
     if (result.rpc_async and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.file_args.items.len != 0 or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
@@ -299,6 +306,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --system-prompt <text>     Replace system prompt
         \\  --append-system-prompt <t> Append to system prompt (repeatable)
         \\  --mode text|json|rpc       Output mode
+        \\  --event-format pi|compact  JSON mode: Pi-style lifecycle or native events
         \\  -p, --print                One-shot (automatic with piped stdin)
         \\  -i, --interactive          Keep REPL when reading scripted commands
         \\  --max-turns <count>        Stop after 1..10000 provider calls (default 16)

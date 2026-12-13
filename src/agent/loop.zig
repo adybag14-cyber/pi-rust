@@ -13,6 +13,7 @@ pub const default_system_prompt =
 
 pub const AgentConfig = struct {
     max_turns: usize = 16,
+    checkpoint: ?*session_mod.Store = null,
     input_images: []const ai.images.Image = &.{},
     block_images: bool = false,
     auto_compact: bool = false,
@@ -112,6 +113,33 @@ fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, med
     defer batch.deinit();
     for (batch.items) |item| try appendUser(io, sess, item.text, item.images, media, on_event, ctx);
     return true;
+}
+
+/// Commit completed history before returning to any frontend. If a later
+/// provider request fails, an already-executed tool must not disappear from
+/// disk or appear to have never run. A rejected initial request alone does
+/// not create a new file.
+pub fn runStored(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: ai.ModelClient,
+    store: *session_mod.Store,
+    user_message: []const u8,
+    config: AgentConfig,
+    on_event: ?EventHandler,
+    event_ctx: ?*anyopaque,
+) !RunResult {
+    const before = store.session.next_seq;
+    var cfg = config;
+    cfg.checkpoint = store;
+    var result = run(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx) catch |err| {
+        if (store.session.next_seq > before +| 1) try store.save(io);
+        return err;
+    };
+    errdefer result.deinit(gpa);
+    try store.save(io);
+    return result;
 }
 
 pub fn run(
@@ -233,6 +261,9 @@ pub fn run(
             });
             emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content, .is_error = result.is_error, .entry = sess.entry(result_id) });
         }
+        // A complete tool batch is a provider-replayable boundary. Do not
+        // issue another request until its effects have a durable transcript.
+        if (config.checkpoint) |store| try store.save(io);
         if (config.inbox) |q| {
             if (q.aborted()) return error.Aborted;
             if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx);

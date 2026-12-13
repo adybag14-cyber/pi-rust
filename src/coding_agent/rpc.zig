@@ -143,6 +143,24 @@ pub const Server = struct {
     ready: Io.Event = .unset,
     current: ?Running = null,
 
+    /// One-shot Pi event stream, with a session header instead of RPC
+    /// command/response envelopes. Keep the same lifecycle and error events.
+    pub fn printEvents(self: *Server, arena: Allocator, prompt: []const u8) !void {
+        const io = self.live.io;
+        const sess = &self.store.session;
+        const active = try sess.branchEntries(arena);
+        const now: i64 = @intCast(Io.Timestamp.now(io, .real).toMilliseconds());
+        const stamp = try @import("pi_archive.zig").iso(arena, if (active.len == 0) now else active[0].timestamp_ms orelse now);
+        try send(io, .{ .type = "session", .version = @as(usize, 3), .id = sess.id, .cwd = sess.cwd, .timestamp = stamp });
+        self.queue.begin(active.len);
+        defer self.queue.finish();
+        self.runPrompt(arena, prompt, self.live.agent_cfg.input_images) catch |err| {
+            try send(io, .{ .type = "error", .@"error" = @errorName(err) });
+            try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+            return err;
+        };
+    }
+
     pub fn join(self: *Server) !void {
         if (self.worker) |*f| {
             defer {
@@ -275,7 +293,7 @@ pub const Server = struct {
                 try modes.writeRpcError(io, req.id, "empty prompt");
                 return true;
             }
-            var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, self.live.agent_cfg.*, null, null) catch |err| {
+            var result = agent.runStored(self.live.gpa, io, self.live.cwd, self.client, self.store, prompt, self.live.agent_cfg.*, null, null) catch |err| {
                 try modes.writeRpcError(io, req.id, @errorName(err));
                 return true;
             };
@@ -518,6 +536,7 @@ pub const Server = struct {
         var cfg = self.live.agent_cfg.*;
         cfg.inbox = &self.queue;
         cfg.input_images = images;
+        cfg.checkpoint = self.store;
         var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, cfg, Events.accept, &events) catch |err| {
             // Preserve completed calls and tool results across provider failures.
             try self.store.save(io);

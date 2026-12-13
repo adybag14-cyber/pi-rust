@@ -366,7 +366,7 @@ fn start(init: std.process.Init) !void {
         if (cli.messages.items.len > 0) {
             // run first then export
             const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
+            var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
             if (result.hit_turn_limit) {
                 try store.save(io);
@@ -378,8 +378,8 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
-    // RPC mode
-    if (cli.mode == .rpc) {
+    // RPC control mode and Pi-style one-shot JSON share an event codec.
+    if (cli.mode == .rpc or cli.event_format == .pi) {
         var server = coding.rpc.Server{
             .live = &live,
             .store = &store,
@@ -389,6 +389,11 @@ fn start(init: std.process.Init) !void {
             .concurrent = cli.rpc_async,
         };
         defer server.deinit();
+        if (cli.event_format == .pi) {
+            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+            if (std.mem.trim(u8, prompt, " \r\n\t").len == 0) return error.ExpectedPrompt;
+            return server.printEvents(arena, prompt);
+        }
         try runRpcMode(gpa, io, &server);
         try server.join();
         return;
@@ -401,12 +406,12 @@ fn start(init: std.process.Init) !void {
         var hit_limit = false;
         if (cli.mode == .json) {
             var emitter = coding.modes.JsonEmitter{ .io = io };
-            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
+            var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
             hit_limit = result.hit_turn_limit;
         } else {
             var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
-            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
+            var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
             hit_limit = result.hit_turn_limit;
             if (!cli.stream and !cli.verbose and !hit_limit) try tui.render.printLine(io, result.final_text);
@@ -425,7 +430,7 @@ fn start(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, sess, prompt, agent_cfg, cli.verbose);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, cli.verbose);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -475,7 +480,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, sess, expanded orelse trimmed, agent_cfg, cli.verbose);
+        try runOne(gpa, io, cwd, client, &store, expanded orelse trimmed, agent_cfg, cli.verbose);
         try store.save(io);
     }
 
@@ -487,13 +492,13 @@ fn runOne(
     io: Io,
     cwd: []const u8,
     client: ai.ModelClient,
-    sess: *agent.session.Session,
+    store: *agent.session.Store,
     prompt: []const u8,
     agent_cfg: agent.AgentConfig,
     verbose: bool,
 ) !void {
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
-    var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
+    var result = try agent.runStored(gpa, io, cwd, client, store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
     defer result.deinit(gpa);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");

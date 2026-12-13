@@ -61,7 +61,7 @@ pub const Message = struct {
     }
 };
 
-fn iso(a: Allocator, ms: i64) ![]const u8 {
+pub fn iso(a: Allocator, ms: i64) ![]const u8 {
     if (ms < 0 or ms > 253402300799999) return error.InvalidTimestamp;
     const positive: u64 = @intCast(ms);
     const seconds = std.time.epoch.EpochSeconds{ .secs = positive / 1000 };

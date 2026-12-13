@@ -18,6 +18,7 @@ pub const RunResult = loop.RunResult;
 pub const AgentEvent = loop.AgentEvent;
 pub const EventKind = loop.EventKind;
 pub const run = loop.run;
+pub const runStored = loop.runStored;
 pub const default_system_prompt = loop.default_system_prompt;
 
 pub const Session = session.Session;

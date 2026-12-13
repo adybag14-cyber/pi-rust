@@ -1195,6 +1195,51 @@ class Cli(unittest.TestCase):
         self.assertEqual(args["type"], "function_call")
         self.assertEqual(result, {"type": "function_call_output", "call_id": "x", "output": "offline fixture"})
 
+    def test_typed_json_lifecycle_and_streamed_message(self):
+        self.answers({"content": "", "tool_calls": [
+            {"name": "read", "id": "r1", "arguments": '{"path":"example.txt"}'},
+        ]}, "complete")
+        (self.root / "example.txt").write_text("small example", encoding="utf-8")
+        p = self.pi("--mode", "json", "--event-format", "pi", "--stream", "--no-session", "read")
+        rows = [json.loads(line) for line in p.stdout.splitlines()]
+        kinds = [item["type"] for item in rows]
+        self.assertEqual(kinds[:3], ["session", "agent_start", "turn_start"])
+        self.assertEqual(rows[0]["version"], 3)
+        self.assertEqual(kinds.count("turn_start"), 2)
+        self.assertEqual(kinds.count("turn_end"), 2)
+        self.assertLess(kinds.index("tool_execution_start"), kinds.index("tool_execution_end"))
+        self.assertIn("message_update", kinds)
+        self.assertEqual(kinds[-1], "agent_end")
+        self.assertEqual(rows[-1]["messages"][-1]["content"][0]["text"], "complete")
+        self.assertNotIn("response", kinds)
+        self.assertFalse(self.store.exists())
+        self.pi("--event-format", "pi", "hello", ok=False)
+
+    def test_tool_checkpoint_precedes_next_http_request_and_survives_failure(self):
+        checkpoint = self.root / "progress.jsonl"
+        evidence = []
+        call = {"choices": [{"message": {"tool_calls": [
+            {"id": "read1", "function": {"name": "read", "arguments": '{"path":"example.txt"}'}},
+        ]}}]}
+
+        def reject(handler):
+            evidence.append(self.rows(checkpoint) if checkpoint.exists() else [])
+            handler.send_response(503)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        (self.root / "example.txt").write_text("offline evidence", encoding="utf-8")
+        url, seen = self.endpoint([(200, call), (503, reject)])
+        p = self.pi("--mode", "json", "--event-format", "pi", "--provider", "openai",
+                    "--base-url", url, "--api-key", "dummy", "--session", checkpoint, "read",
+                    mock=False, ok=False)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(evidence[0][-1]["content"], "offline evidence")
+        self.assertEqual(evidence[0], self.rows(checkpoint))
+        last = json.loads(p.stdout.splitlines()[-1])
+        self.assertEqual(last["type"], "agent_end")
+        self.assertEqual(last["error"], "ProviderUnavailable")
+
     def test_provider_status_errors_do_not_leak_headers_or_misreport_success(self):
         for status, error in ((401, "ProviderUnauthorized"), (429, "ProviderRateLimited"),
                               (503, "ProviderUnavailable")):
