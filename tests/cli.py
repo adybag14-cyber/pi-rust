@@ -414,5 +414,80 @@ class Cli(unittest.TestCase):
         self.assertFalse((self.root / "bad.txt").exists())
 
 
+    def tool_batch(self, *calls, flags=()):
+        self.answers({"content": "", "tool_calls": [
+            {"id": str(i), "name": name, "arguments": json.dumps(args)}
+            for i, (name, args) in enumerate(calls)
+        ]}, "end")
+        result = self.pi("--mode", "json", "--no-session", *flags, "process fixture")
+        return [e for e in map(json.loads, result.stdout.splitlines()) if e["type"] == "tool_result"]
+
+    def test_regex_context_and_nested_ignore_rules(self):
+        src = self.root / "src"
+        src.mkdir()
+        (self.root / ".gitignore").write_text("*.tmp\nbuild/\n", encoding="utf-8")
+        (src / ".gitignore").write_text("*.zig\n!main.zig\n", encoding="utf-8")
+        (self.root / "build").mkdir()
+        for path in (src / "other.zig", src / "discard.tmp", self.root / "build" / "ignore.zig"):
+            path.write_text("pub fn ignored() {}", encoding="utf-8")
+        (src / "main.zig").write_text(
+            "first\npub fn foo() {}\nmiddle\npub fn bar() {}\nlast\n", encoding="utf-8",
+        )
+        grep, find, plain, invalid = self.tool_batch(
+            ("grep", {"pattern": r"^pub\s+fn\s+\w+\(", "glob": "**/*.zig", "context": 1}),
+            ("find", {"pattern": "**/*.zig"}),
+            ("grep", {"pattern": "FOO()", "ignoreCase": True, "literal": True, "path": "src/main.zig"}),
+            ("grep", {"pattern": "foo", "context": -1}),
+        )
+        self.assertEqual(grep["text"].count("middle"), 1)
+        self.assertIn(":2:pub fn foo", grep["text"])
+        self.assertIn("-5-last", grep["text"])
+        self.assertNotIn("ignored", grep["text"])
+        self.assertEqual(find["text"].strip().replace("\\", "/"), "src/main.zig")
+        self.assertIn("foo()", plain["text"])
+        self.assertTrue(invalid["isError"])
+
+    def test_edit_batch_is_atomic_and_read_window_is_one_indexed(self):
+        path = self.root / "f.txt"
+        original = b"\xef\xbb\xbfalpha\r\nbeta\r\ngamma\r\n"
+        path.write_bytes(original)
+        fail, = self.tool_batch(("edit", {"path": "f.txt", "edits": [
+            {"oldText": "alpha", "newText": "wrong"},
+            {"oldText": "bet", "newText": "bad"},
+            {"oldText": "eta", "newText": "bad"},
+        ]}))
+        self.assertTrue(fail["isError"])
+        self.assertIn("OverlappingEdits", fail["text"])
+        self.assertEqual(path.read_bytes(), original)
+        edit, read, invalid = self.tool_batch(
+            ("edit", {"path": "f.txt", "edits": [
+                {"oldText": "gamma", "newText": "beta"},
+                {"oldText": "beta", "newText": "one\ntwo"},
+            ]}),
+            ("read", {"path": "f.txt", "offset": 2, "limit": 2}),
+            ("read", {"path": "f.txt", "offset": 0}),
+        )
+        self.assertFalse(edit["isError"])
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfalpha\r\none\r\ntwo\r\nbeta\r\n")
+        self.assertTrue(read["text"].startswith("one\ntwo"))
+        self.assertIn("offset=4", read["text"])
+        self.assertTrue(invalid["isError"])
+
+    def test_read_only_and_wildcard_deny_win_over_allowlist(self):
+        write, edit, shell, grep, read = self.tool_batch(
+            ("write", {"path": "new.txt", "content": "no"}),
+            ("edit", {"path": "new.txt", "oldText": "a", "newText": "b"}),
+            ("bash", {"command": "echo hello"}),
+            ("grep", {"pattern": "query"}),
+            ("read", {"path": "missing.txt"}),
+            flags=("--read-only", "--tools", "*", "--exclude-tools", "gr*"),
+        )
+        self.assertFalse((self.root / "new.txt").exists())
+        for disabled in (write, edit, shell, grep):
+            self.assertTrue(disabled["isError"])
+            self.assertIn("tool disabled", disabled["text"])
+        self.assertNotIn("disabled", read["text"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

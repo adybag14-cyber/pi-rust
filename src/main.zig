@@ -251,6 +251,7 @@ pub fn main(init: std.process.Init) !void {
         .allow = cli.tools orelse settings.tools,
         .exclude = cli.exclude_tools,
         .no_tools = cli.no_tools or cli.no_builtin_tools,
+        .read_only = cli.read_only,
     };
 
     const max_turns = settings.max_turns;
