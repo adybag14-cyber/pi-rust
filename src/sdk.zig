@@ -11,6 +11,42 @@ const Io = std.Io;
 pub const fileUsage = agent.session.fileUsage;
 
 pub const ReadTool = enum { read, grep, find, ls };
+pub const ToolSet = std.enums.EnumSet(ReadTool);
+
+/// Injected client, not a provider lookup. Keep the client alive until
+/// replacement or deinit. All metadata and cost tiers are copied on success.
+pub const Model = struct {
+    client: ai.ModelClient,
+    provider: []const u8,
+    model: []const u8,
+    api: []const u8,
+    cost: ?ai.pricing.Rates = null,
+    model_window: ?usize = null,
+    supports_images: bool = false,
+};
+
+fn pricing(a: Allocator, rates: ?ai.pricing.Rates) !?ai.pricing.PriceBook {
+    var copy = rates orelse return null;
+    try copy.validate();
+    if (copy.tiers) |tiers| copy.tiers = try a.dupe(ai.pricing.Tier, tiers);
+    return .{ .rates = copy, .source = .local };
+}
+
+fn toolSet(requested: []const ReadTool) ToolSet {
+    var selected = ToolSet.initEmpty();
+    for (requested) |tool| selected.insert(tool);
+    return selected;
+}
+
+fn toolNames(buffer: [][]const u8, selected: ToolSet) []const []const u8 {
+    var i: usize = 0;
+    var it = selected.iterator();
+    while (it.next()) |tool| {
+        buffer[i] = @tagName(tool);
+        i += 1;
+    }
+    return buffer[0..i];
+}
 
 pub const QueueKind = agent.inbox.Kind;
 pub const QueueMode = agent.inbox.Mode;
@@ -34,7 +70,7 @@ pub const QueueSnapshot = struct {
 };
 
 pub const Options = struct {
-    /// Borrowed for the session's lifetime. Its transport is the caller's choice.
+    /// Borrowed until model replacement or session deinit. Its transport is the caller's choice.
     client: ai.ModelClient,
     /// Other option strings are copied. No transcript is saved by default.
     cwd: []const u8 = ".",
@@ -199,13 +235,10 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     errdefer owned.deinit();
     const a = owned.allocator();
     if (!options.retry.valid()) return error.InvalidRetryPolicy;
-    var prices: ?ai.pricing.PriceBook = null;
-    if (options.cost) |rates| {
-        try rates.validate();
-        var copy = rates;
-        if (rates.tiers) |tiers| copy.tiers = try a.dupe(ai.pricing.Tier, tiers);
-        prices = .{ .rates = copy, .source = .local };
-    }
+    var model_memory = std.heap.ArenaAllocator.init(gpa);
+    errdefer model_memory.deinit();
+    const ma = model_memory.allocator();
+    const prices = try pricing(ma, options.cost);
     const cwd = try a.dupe(u8, options.cwd);
     const dir = try a.dupe(u8, options.directory orelse "");
     var store = try agent.session.Store.open(gpa, io, cwd, dir, .{
@@ -213,14 +246,14 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .session_id = options.id,
     });
     errdefer store.deinit();
-    const allow = try a.alloc([]const u8, options.tools.len);
-    for (options.tools, allow) |tool, *item| item.* = @tagName(tool);
+    const granted = toolSet(options.tools);
+    const names = try a.alloc([]const u8, granted.count());
     const config = agent.AgentConfig{
         .system_prompt = try a.dupe(u8, options.system),
         .context_prompt = try a.dupe(u8, options.context),
-        .provider = try copied(a, options.provider),
-        .api = try copied(a, options.api),
-        .model = try copied(a, options.model),
+        .provider = try copied(ma, options.provider),
+        .api = try copied(ma, options.api),
+        .model = try copied(ma, options.model),
         .stream = options.stream,
         .block_images = !options.allow_images,
         .retry = options.retry,
@@ -228,12 +261,16 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .max_turns = options.max_turns,
         .auto_compact = options.auto_compact,
         .compaction = options.compaction,
-        .tool_filter = .{ .allow = allow, .read_only = true },
+        .tool_filter = .{ .allow = toolNames(names, granted), .read_only = true },
     };
     return .{
         .gpa = gpa,
         .io = io,
         .memory = owned,
+        .model_memory = model_memory,
+        .granted_tools = granted,
+        .active_tools = granted,
+        .tool_names = names,
         .cwd = cwd,
         .client = options.client,
         .store = store,
@@ -254,6 +291,10 @@ pub const AgentSession = struct {
     gpa: Allocator,
     io: Io,
     memory: std.heap.ArenaAllocator,
+    model_memory: std.heap.ArenaAllocator,
+    granted_tools: ToolSet,
+    active_tools: ToolSet,
+    tool_names: [][]const u8,
     cwd: []const u8,
     client: ai.ModelClient,
     config: agent.AgentConfig,
@@ -265,6 +306,7 @@ pub const AgentSession = struct {
         std.debug.assert(!self.running);
         self.queue.deinit();
         self.store.deinit();
+        self.model_memory.deinit();
         self.memory.deinit();
         self.* = undefined;
     }
@@ -277,7 +319,7 @@ pub const AgentSession = struct {
 
     fn prepare(self: *AgentSession, arena: Allocator, input: Input) ![]const ai.images.Image {
         if (input.images.len == 0 or input.text.len != 0) try validate(input.text);
-        if (input.images.len > 0 and self.config.block_images) return error.ImagesBlocked;
+        if (input.images.len > 0 and (self.config.block_images or self.config.model_blocks_images)) return error.ImagesBlocked;
         var builder: ai.images.Builder = .{};
         for (input.images) |bytes| try builder.add(arena, bytes);
         return builder.items.items;
@@ -386,6 +428,55 @@ pub const AgentSession = struct {
         if (self.pending() != 0) return error.PendingMessages;
     }
 
+    /// Keep the transcript and explicit session policy. Future prompts
+    /// send the active history to the newly supplied client. No network
+    /// probe, prompt or charge is triggered by this operation itself.
+    pub fn setModel(self: *AgentSession, model: Model) !void {
+        try self.ensureSwitchable();
+        for ([_][]const u8{ model.provider, model.api, model.model }) |field| {
+            if (!agent.session.validLabel(field)) return error.InvalidModelIdentity;
+        }
+        if (model.model_window == 0) return error.InvalidContextWindow;
+        var next = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer next.deinit();
+        const a = next.allocator();
+        var cfg = self.config;
+        cfg.provider = try a.dupe(u8, model.provider);
+        cfg.model = try a.dupe(u8, model.model);
+        cfg.api = try a.dupe(u8, model.api);
+        cfg.price_book = try pricing(a, model.cost);
+        cfg.compaction.model_window = model.model_window;
+        cfg.model_blocks_images = !model.supports_images;
+        self.config = cfg;
+        self.client = model.client;
+        self.model_memory.deinit();
+        self.model_memory = next;
+    }
+
+    pub fn getActiveTools(self: *const AgentSession) ToolSet {
+        return self.active_tools;
+    }
+
+    /// Only narrow or restore the read-tool grants from Options.tools.
+    /// An empty slice disables every tool. Never mutate policy on failure.
+    pub fn setActiveTools(self: *AgentSession, requested: []const ReadTool) !void {
+        try self.ensureSwitchable();
+        const selected = toolSet(requested);
+        if (!selected.subsetOf(self.granted_tools)) return error.ToolNotGranted;
+        self.config.tool_filter.allow = toolNames(self.tool_names, selected);
+        self.active_tools = selected;
+    }
+
+    pub fn setAutoCompaction(self: *AgentSession, enabled: bool) !void {
+        try self.ensureSwitchable();
+        self.config.auto_compact = enabled;
+    }
+
+    pub fn setStreaming(self: *AgentSession, enabled: bool) !void {
+        try self.ensureSwitchable();
+        self.config.stream = enabled;
+    }
+
     pub fn selectLeaf(self: *AgentSession, entry_id: []const u8) !void {
         try self.ensureSwitchable();
         try self.store.selectLeaf(self.io, entry_id);
@@ -484,6 +575,11 @@ const Probe = struct {
                 self.failed = true;
             };
             if (self.session.pending() != 2) self.failed = true;
+            if (self.session.setActiveTools(&.{})) |_| {
+                self.failed = true;
+            } else |err| if (err != error.AgentBusy) {
+                self.failed = true;
+            }
             if (self.session.prompt("re-enter", null)) |result| {
                 var unexpected = result;
                 unexpected.deinit(self.session.gpa);
@@ -772,4 +868,84 @@ test "SDK uses copied tier rates and reports opt-in retry facts" {
     const cost = history.entries[1].usage.?.cost.?;
     try t.expect(cost.estimateSource.? == .local);
     try t.expectApproxEqAbs(@as(f64, 0.00022), cost.total, 1e-10);
+}
+
+test "model changes are atomic, retain history, scope private replay and never widen grants" {
+    const a = std.testing.allocator;
+    var first = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":["ls","read"],"streaming":true},"content":"before","usage":{"input":55,"output":5}},
+        \\ {"expect":{"tools":["ls"],"continuations":1},"content":"original","usage":{"input":70,"output":6}}]
+    );
+    defer first.deinit(a);
+    var second = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":[],"streaming":false,"message_count":6,"continuations":0,"system_contains":"keep me"},
+        \\  "content":"after","usage":{"input":80,"output":7}},
+        \\ {"expect":{"tools":["read"],"streaming":true,"continuations":0},"chunks":["a","b"],"usage":{"input":90,"output":1}}]
+    );
+    defer second.deinit(a);
+    var session = try createAgentSession(a, std.testing.io, .{
+        .client = first.client(),
+        .provider = "first",
+        .api = "mock",
+        .model = "same",
+        .tools = &.{ .ls, .read, .ls },
+        .system = "keep me",
+        .compaction = .{ .context_window = 6000, .model_window = 8000 },
+        .cost = .{ .input = 1, .output = 2 },
+    });
+    defer session.deinit();
+    var one = try session.prompt("hello", null);
+    defer one.deinit(a);
+    session.store.session.entries.items[1].continuation = try a.dupe(u8, "private");
+    try session.setActiveTools(&.{.ls});
+    try std.testing.expectError(error.ToolNotGranted, session.setActiveTools(&.{ .read, .grep }));
+    try std.testing.expect(session.getActiveTools().contains(.ls));
+    try std.testing.expectEqual(1, session.getActiveTools().count());
+
+    var name = "second".*;
+    var tiers = [_]ai.pricing.Tier{.{ .inputTokensAbove = 75, .input = 10, .output = 20 }};
+    var replacement = Model{ .client = second.client(), .provider = &name, .api = "mock", .model = "same", .model_window = 3000, .supports_images = true };
+    replacement.api = "";
+    try std.testing.expectError(error.InvalidModelIdentity, session.setModel(replacement));
+    replacement.api = "mock";
+    replacement.model_window = 0;
+    try std.testing.expectError(error.InvalidContextWindow, session.setModel(replacement));
+    replacement.model_window = 3000;
+    replacement.cost = .{ .input = -1, .output = 0 };
+    try std.testing.expectError(error.InvalidModelCost, session.setModel(replacement));
+    try std.testing.expectEqual(6000, (try session.contextUsage()).contextWindow.?);
+    var two = try session.prompt("still here", null);
+    defer two.deinit(a);
+    try std.testing.expectEqual(76, (try session.contextUsage()).tokens);
+    try std.testing.expectEqual(0, second.index);
+
+    replacement.cost = .{ .input = 4, .output = 8, .tiers = &tiers };
+    try session.setModel(replacement);
+    tiers[0].input = -1;
+    name[0] = 'x';
+    try std.testing.expectEqual(3000, (try session.contextUsage()).contextWindow.?);
+    try std.testing.expect((try session.contextUsage()).lastUsageTokens == null);
+    try std.testing.expectError(error.ImagesBlocked, session.promptInput(.{ .images = &.{"bytes"} }, null));
+    try session.setActiveTools(&.{});
+    try session.setStreaming(false);
+    try session.setAutoCompaction(true);
+    var three = try session.prompt("next", null);
+    defer three.deinit(a);
+    try std.testing.expectEqualStrings("after", three.final_text);
+    try session.setModel(.{ .client = second.client(), .provider = "second", .model = "other", .api = "mock" });
+    try std.testing.expectEqual(6000, (try session.contextUsage()).contextWindow.?);
+    try session.setActiveTools(&.{.read});
+    try session.setStreaming(true);
+    var four = try session.prompt("finish", null);
+    defer four.deinit(a);
+    try std.testing.expectEqualStrings("ab", four.final_text);
+    var messages = try session.getMessages(a);
+    defer messages.deinit();
+    try std.testing.expectEqual(8, messages.entries.len);
+    try std.testing.expectEqualStrings("first", messages.entries[1].provider.?);
+    try std.testing.expectEqualStrings("second", messages.entries[5].provider.?);
+    try std.testing.expectEqualStrings("other", messages.entries[7].model.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 65e-6), messages.entries[1].usage.?.cost.?.total, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 940e-6), messages.entries[5].usage.?.cost.?.total, 1e-12);
+    try std.testing.expect(messages.entries[7].usage.?.cost == null);
 }

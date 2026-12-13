@@ -584,6 +584,20 @@ fn emit(handler: ?EventHandler, ctx: ?*anyopaque, event: AgentEvent) void {
     if (handler) |h| h(ctx, event);
 }
 
+fn sameField(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |v| return std.mem.eql(u8, v, b orelse return false);
+    return b == null;
+}
+
+// Opaque provider state (e.g. Gemini signatures) never travels across
+// providers, APIs or model IDs. Do this before handing history to an
+// injected client, not just in a particular transport serializer.
+fn continuationFor(e: *const session_mod.SessionEntry, config: AgentConfig) ?[]const u8 {
+    if (e.continuation == null or !std.mem.eql(u8, e.role, "assistant")) return null;
+    if (!sameField(e.provider, config.provider) or !sameField(e.model, config.model) or !sameField(e.api, config.api)) return null;
+    return e.continuation;
+}
+
 fn buildChatMessages(arena: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig, media: *const Attachments) ![]const ai.ChatMessage {
     const system_body = if (config.context_prompt.len > 0)
         try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ config.system_prompt, config.context_prompt })
@@ -599,7 +613,7 @@ fn buildChatMessages(arena: std.mem.Allocator, sess: *session_mod.Session, confi
             .tool_call_id = e.tool_call_id,
             .tool_calls_json = e.tool_calls_json,
             .tool_name = e.tool_name,
-            .continuation = e.continuation,
+            .continuation = continuationFor(e, config),
             .is_error = e.is_error,
         });
     }
