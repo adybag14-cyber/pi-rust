@@ -63,6 +63,9 @@ pub const RequestMonitor = struct {
 };
 
 pub const AgentConfig = struct {
+    /// Borrow the event context once per logical model turn, before history
+    /// construction, retries and deltas. A frontend may fail closed here.
+    before_request: ?*const fn (?*anyopaque) anyerror!void = null,
     request_monitor: ?RequestMonitor = null,
     retry: RetryPolicy = .{},
     price_book: ?ai.pricing.PriceBook = null,
@@ -457,6 +460,7 @@ pub fn run(
 
     while (turns < config.max_turns) : (turns += 1) {
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        if (config.before_request) |begin| try begin(event_ctx);
         var request = std.heap.ArenaAllocator.init(gpa);
         defer request.deinit();
         const chat = try buildChatMessages(request.allocator(), sess, config, &media);

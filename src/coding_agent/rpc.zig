@@ -640,15 +640,13 @@ pub const Server = struct {
         var cfg = self.live.agent_cfg.*;
         cfg.inbox = &self.queue;
         cfg.input_images = images;
-        cfg.checkpoint = self.store;
-        var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, cfg, Events.accept, &events) catch |err| {
-            // Preserve completed calls and tool results across provider failures.
-            try self.store.save(io);
-            if (events.err == null) try events.failed(err);
+        cfg.before_request = Events.beforeRequest;
+        var result = agent.runStored(self.live.gpa, io, self.live.cwd, self.client, self.store, prompt, cfg, Events.accept, &events) catch |err| {
+            if (events.err) |wire_error| return wire_error;
+            try events.failed(err);
             return err;
         };
         defer result.deinit(self.live.gpa);
-        try self.store.save(io);
         if (events.err) |err| return err;
         try events.endTurn();
         if (result.hit_turn_limit) return error.TurnLimit;
@@ -715,7 +713,27 @@ const Events = struct {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
         if (self.err == null) self.receive(event) catch |err| {
             self.err = err;
+            // Do not continue on to another model call or tool after losing
+            // the event stream. An already running tool cannot be undone.
+            _ = self.queue.abort();
         };
+    }
+
+    fn beforeRequest(ctx: ?*anyopaque) !void {
+        const self: *Events = @ptrCast(@alignCast(ctx.?));
+        if (self.err) |err| return err;
+        self.nextTurn() catch |err| {
+            self.err = err;
+            return err;
+        };
+    }
+
+    // Close the earlier tool turn even when the next provider call fails
+    // before the first delta. Queued input opens its turn a little earlier.
+    fn nextTurn(self: *Events) !void {
+        if (self.previous == null) return;
+        try self.endTurn();
+        try send(self.io, .{ .type = "turn_start" });
     }
 
     fn endTurn(self: *Events) !void {
@@ -783,10 +801,6 @@ const Events = struct {
                 self.sent = 0;
                 var block: [1]Block = undefined;
                 const msg = self.provisional("", &block);
-                if (self.previous != null) {
-                    try self.endTurn();
-                    try send(self.io, .{ .type = "turn_start" });
-                }
                 try send(self.io, .{ .type = "message_start", .message = msg });
                 self.streaming = true;
             }
@@ -801,17 +815,8 @@ const Events = struct {
         }
         const e = event.entry orelse return;
         _ = self.queue.message_count.fetchAdd(1, .release);
-        if (event.kind == .user and self.previous != null) {
-            try self.endTurn();
-            try send(self.io, .{ .type = "turn_start" });
-        }
-        if (event.kind == .assistant) {
-            if (self.previous != null) {
-                try self.endTurn();
-                try send(self.io, .{ .type = "turn_start" });
-            }
-            self.previous = self.messages.items.len;
-        }
+        if (event.kind == .user) try self.nextTurn();
+        if (event.kind == .assistant) self.previous = self.messages.items.len;
         const message = try Message.from(self.arena, e);
         try self.messages.append(self.arena, message);
         if (event.kind == .tool_result) {

@@ -1828,6 +1828,42 @@ class Cli(unittest.TestCase):
         self.assertEqual(responses[2]["error"], "MockExhausted")
         self.assertEqual(responses[3]["result"], "bye")
 
+    def test_rpc_following_tool_turn_opens_before_retry_or_rejection(self):
+        first = {"content": "checking", "tool_calls": [
+            {"id": "check", "name": "read", "arguments": {"path": "never-opened"}}]}
+        for options, steps, failure, turns in [
+            ([], [first], "MockExhausted", 2),
+            (["--stream"], [first, {"failure": "unavailable"}], "ProviderUnavailable", 2),
+            (["--retries", "1", "--retry-delay-ms", "10"],
+             [first, {"failure": "rate_limit"}, "done"], None, 2),
+            (["--max-turns", "1"], [first], "TurnLimit", 1),
+        ]:
+            with self.subTest(options=options):
+                self.answers(*steps)
+                out = self.rpc({"type": "prompt", "message": "read a file"},
+                               {"type": "get_messages"}, flags=("--no-session", "--no-tools", *options))
+                kinds = [row["type"] for row in out]
+                self.assertEqual(kinds.count("turn_start"), turns)
+                self.assertEqual(kinds.count("turn_end"), turns)
+                self.assertEqual(kinds.count("message_start"), kinds.count("message_end"))
+                end, = [row for row in out if row["type"] == "agent_end"]
+                self.assertEqual(end.get("error"), failure)
+                earlier = kinds.index("turn_end")
+                self.assertEqual(out[earlier]["toolResults"][0]["toolCallId"], "check")
+                if turns == 2:
+                    self.assertEqual(kinds[earlier + 1], "turn_start")
+                    last = out[kinds.index("turn_end", earlier + 1)]
+                    self.assertEqual(last["toolResults"], [])
+                    if failure:
+                        self.assertEqual(last["message"]["stopReason"], "error")
+                        self.assertEqual(last["message"]["errorMessage"], failure)
+                    else:
+                        self.assertEqual(kinds[earlier + 2], "auto_retry_start")
+                        self.assertEqual(last["message"]["stopReason"], "stop")
+                history = out[-1]["data"]["messages"]
+                self.assertEqual(len(history), 3 if failure else 4)
+                self.assertEqual(history[2]["toolCallId"], "check")
+
     def test_typed_rpc_turns_and_tree(self):
         self.answers({
             "content": "",
