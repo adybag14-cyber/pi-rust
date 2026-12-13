@@ -278,6 +278,7 @@ pub const Server = struct {
 
     fn start(self: *Server, req: Request, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, shell: ?DirectShell) !void {
         const sess = &self.store.session;
+        try self.store.ensureCurrent(self.live.io);
         self.queue.begin((try sess.branchEntries(arena)).len);
         if (shell != null) self.shell_phase.store(.running, .release);
         if (!self.concurrent) {
@@ -539,8 +540,7 @@ pub const Server = struct {
             return req.ok(self.model());
         }
         if (eq(cmd, "set_session_name")) {
-            try sess.setName(std.mem.trim(u8, try str(obj, "name"), " \r\n\t"));
-            try self.store.save(io);
+            try self.store.rename(io, std.mem.trim(u8, try str(obj, "name"), " \r\n\t"));
             return req.ok({});
         }
         if (eq(cmd, "new_session")) {
@@ -585,8 +585,7 @@ pub const Server = struct {
                     .willRetry = false,
                     .errorMessage = @errorName(err),
                 }) catch {};
-                const applied = try agent.compaction.compactWithResult(sess, .{ .focus = focus }, usage.tokens) orelse return error.NoSafeCompactionBoundary;
-                try self.store.save(io);
+                const applied = try agent.compaction.compactStored(self.store, io, .{ .focus = focus }, usage.tokens) orelse return error.NoSafeCompactionBoundary;
                 break :blk applied;
             };
             try send(io, .{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = result });

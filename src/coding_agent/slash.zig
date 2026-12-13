@@ -103,7 +103,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             try tui_render.printLine(ctx.io, "usage: /name <session-name>");
             return .handled;
         }
-        try ctx.sess.setName(arg);
+        if (ctx.store) |store| try store.rename(ctx.io, arg) else try ctx.sess.setName(arg);
         try tui_render.printLine(ctx.io, "Session named.");
         return .handled;
     }
@@ -161,7 +161,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "compact")) {
         const before = ctx.sess.entries.items.len;
-        try compaction.compact(ctx.sess, .{ .focus = arg });
+        if (ctx.store) |store| {
+            _ = try compaction.compactStored(store, ctx.io, .{ .focus = arg }, 0);
+        } else try compaction.compact(ctx.sess, .{ .focus = arg });
         try tui_render.printLine(ctx.io, if (ctx.sess.entries.items.len == before) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
         return .handled;
     }

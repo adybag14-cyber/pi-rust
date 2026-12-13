@@ -1432,6 +1432,50 @@ class Cli(unittest.TestCase):
         p = self.pi("--mode", "rpc", *flags, stdin=stream + "\n")
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    def test_external_edit_stops_stale_tool_batch_and_later_prompts_until_reload(self):
+        path = self.root / "shared.jsonl"
+        self.pi("--session", path, "--name", "first", "-i", stdin="a\nb\nc\nd\n/quit\n")
+        original = self.rows(path)
+        replacement = self.rows(path)
+        replacement[0]["name"] = "outside edit"
+        edited = "\n".join(map(json.dumps, replacement)) + "\n"
+
+        def racing_edit(handler):
+            self.markdown(path, edited)
+            tool = {"id": "create", "type": "function", "function": {
+                "name": "write", "arguments": json.dumps({"path": "unwanted.txt", "content": "x"})}}
+            data = json.dumps({"choices": [{"message": {"content": None, "tool_calls": [tool]}}]}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+
+        url, seen = self.endpoint([(200, racing_edit), (200, {"choices": [{"message": {"content": "ok"}}]})])
+        commands = [{"type": "prompt", "message": "first attempt"},
+                    {"type": "set_session_name", "name": "not committed"}, {"type": "compact"},
+                    {"type": "prompt", "message": "old context"}, {"type": "get_state"},
+                    {"type": "switch_session", "sessionPath": str(path)},
+                    {"type": "prompt", "message": "safe after reload"}, {"type": "get_state"}]
+        result = self.pi("--session", path, "--provider", "openai", "--api-key", "dummy", "--base-url", url,
+                         "--tools", "write", "--mode", "rpc", mock=False,
+                         stdin="\n".join(map(json.dumps, commands)) + "\n")
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        rows = [r for r in frames if r["type"] == "response"]
+        self.assertEqual(len(seen), 2)
+        self.assertFalse((self.root / "unwanted.txt").exists())
+        self.assertEqual([r["error"] for r in rows if not r["success"]], ["SessionChanged"] * 3)
+        self.assertIn("SessionChanged", [r.get("error") for r in frames if r["type"] == "agent_end"])
+        self.assertEqual(rows[4]["data"]["sessionName"], "first")
+        self.assertEqual(rows[4]["data"]["messageCount"], len(original) - 1)
+        self.assertEqual(rows[-1]["data"]["sessionName"], "outside edit")
+        self.assertEqual(rows[-1]["data"]["messageCount"], len(original) + 1)
+        final = self.rows(path)
+        self.assertEqual(final[-2]["content"], "safe after reload")
+        self.assertEqual(final[-1]["content"], "ok")
+        self.assertNotIn("first attempt", json.dumps(seen[1][2]))
+        self.assertNotIn("old context", json.dumps(seen[1][2]))
+
     def test_direct_rpc_shell_requires_opt_in_and_respects_tool_policy(self):
         for flags in ((), ("--rpc-shell", "--no-tools"), ("--rpc-shell", "--read-only", "--tools", "*"),
                       ("--rpc-shell", "--exclude-tools", "bash"), ("--rpc-shell", "--tools", "read")):

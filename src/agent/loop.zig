@@ -341,6 +341,10 @@ pub fn run(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
+    if (config.checkpoint) |store| {
+        if (&store.session != sess) return error.InvalidSessionCheckpoint;
+        try store.ensureCurrent(io);
+    }
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
     defer gpa.free(schemas);
     if (config.auto_compact and sess.entries.items.len >= 3) {
@@ -351,11 +355,13 @@ pub fn run(
             if (config.inbox) |queue| queue.compacting.store(true, .release);
             defer if (config.inbox) |queue| queue.compacting.store(false, .release);
             emit(on_event, event_ctx, .{ .kind = .compaction_start });
-            const compacted = @import("compaction.zig").compactWithResult(sess, .{
+            const compaction = @import("compaction.zig");
+            const options = compaction.CompactOptions{
                 .keep_recent = plan.keep,
                 .max_summary_bytes = plan.summary_bytes,
                 .only_if_smaller = usage.threshold != null,
-            }, usage.tokens) catch |err| {
+            };
+            const compacted = (if (config.checkpoint) |store| compaction.compactStored(store, io, options, usage.tokens) else compaction.compactWithResult(sess, options, usage.tokens)) catch |err| {
                 emit(on_event, event_ctx, .{ .kind = .compaction_end, .is_error = true, .text = @errorName(err) });
                 return err;
             };
@@ -393,6 +399,7 @@ pub fn run(
 
         var tool_calls_json: ?[]u8 = null;
         defer if (tool_calls_json) |t| gpa.free(t);
+        if (config.checkpoint) |store| try store.ensureCurrent(io);
         if (response.tool_calls.len > 0) {
             tool_calls_json = try serializeToolCallsOpenAI(gpa, response.tool_calls);
         }

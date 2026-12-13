@@ -91,8 +91,18 @@ pub const Result = struct {
 };
 
 pub fn compactWithResult(sess: *session_mod.Session, opts: CompactOptions, before: u64) !?Result {
+    return run(sess, null, opts, before);
+}
+
+const Sink = struct { store: *session_mod.Store, io: std.Io };
+
+pub fn compactStored(store: *session_mod.Store, io: std.Io, opts: CompactOptions, before: u64) !?Result {
+    return run(&store.session, .{ .store = store, .io = io }, opts, before);
+}
+
+fn run(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u64) !?Result {
     const start = sess.entries.items.len;
-    try compact(sess, opts);
+    try stage(sess, sink, opts);
     const added = sess.entries.items[start..];
     if (added.len == 0) return null;
     return .{
@@ -108,6 +118,10 @@ pub fn compactWithResult(sess: *session_mod.Session, opts: CompactOptions, befor
 /// untrusted conversation text to the provider's system role or split a tool
 /// request from its results. This is a local extractive summary, not an LLM call.
 pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
+    try stage(sess, null, opts);
+}
+
+fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions) !void {
     const gpa = sess.gpa;
     const focus = try Focus.parse(opts.focus);
     if (sess.entries.items.len <= opts.keep_recent) return;
@@ -144,6 +158,7 @@ pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
     var staged = try sess.fork(gpa, sess.id);
     errdefer staged.deinit();
     staged.saved_hash = sess.saved_hash;
+    staged.foreign_source = sess.foreign_source;
     var parent = try staged.append(.{ .id = "", .parent_id = null, .role = "user", .content = summary.written(), .kind = .summary });
     for (branch[cut..]) |e| {
         var kept = e.*;
@@ -156,6 +171,7 @@ pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
         if (kept.kind == .message) kept.kind = .replay;
         parent = try staged.append(kept);
     }
+    if (sink) |writer| return writer.store.commitProjection(writer.io, staged);
     sess.deinit();
     sess.* = staged;
 }

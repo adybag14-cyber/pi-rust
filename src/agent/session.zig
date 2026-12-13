@@ -987,7 +987,7 @@ pub const Store = struct {
             const path = if (opts.source) |source| try resolvePath(gpa, io, dir, source) else if (opts.latest) try mostRecentSessionPath(gpa, io, dir) else null;
             if (path) |p| {
                 defer gpa.free(p);
-                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id)) return state;
+                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id, false)) return state;
                 if (opts.require_existing or opts.latest or opts.leaf_id != null) return error.SelectedSessionNotFound;
                 if (opts.persist) state.path = try gpa.dupe(u8, p);
                 return state;
@@ -997,7 +997,7 @@ pub const Store = struct {
         return state;
     }
 
-    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8) !bool {
+    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool) !bool {
         const gpa = self.session.gpa;
         var loaded = Session.loadAt(gpa, io, path, leaf) catch |err| switch (err) {
             error.FileNotFound => return false,
@@ -1012,8 +1012,11 @@ pub const Store = struct {
             errdefer derived.deinit();
             try derived.setParent(path);
             const new_path = try newSessionPath(gpa, self.dir, id);
+            errdefer gpa.free(new_path);
+            var candidate = Store{ .session = derived, .path = new_path, .dir = self.dir };
+            if (save_derived) try candidate.save(io);
             loaded.deinit();
-            self.swap(derived, new_path, false);
+            self.swap(candidate.session, new_path, candidate.exists);
             return true;
         }
         const new_path = if (persist) try gpa.dupe(u8, path) else null;
@@ -1029,7 +1032,8 @@ pub const Store = struct {
         const gpa = self.session.gpa;
         const path = try resolvePath(gpa, io, self.dir, name);
         defer gpa.free(path);
-        if (!try self.loadIfPresent(io, path, self.path != null, leaf)) return error.FileNotFound;
+        try self.save(io);
+        if (!try self.loadIfPresent(io, path, self.path != null, leaf, true)) return error.FileNotFound;
     }
 
     fn swap(self: *Store, session: Session, path: ?[]u8, exists: bool) void {
@@ -1050,6 +1054,7 @@ pub const Store = struct {
     };
 
     pub fn switchTo(self: *Store, io: Io, target: Destination) !void {
+        try self.save(io);
         const gpa = self.session.gpa;
         const id = try generateSessionId(gpa, io);
         defer gpa.free(id);
@@ -1074,7 +1079,36 @@ pub const Store = struct {
             .fresh => {},
         }
         const new_path = if (self.path != null) try newSessionPath(gpa, self.dir, id) else null;
-        self.swap(s, new_path, false);
+        errdefer if (new_path) |p| gpa.free(p);
+        var candidate = Store{ .session = s, .path = new_path, .dir = self.dir };
+        try candidate.save(io);
+        self.swap(candidate.session, new_path, candidate.exists);
+    }
+
+    /// Accept ownership only on success. In particular, if the source file
+    /// changed, an unsaved compaction must not silently become active.
+    pub fn commitProjection(self: *Store, io: Io, replacement: Session) !void {
+        if (!std.mem.eql(u8, self.session.id, replacement.id)) return error.InvalidSession;
+        var candidate = Store{ .session = replacement, .dir = self.dir, .path = self.path, .exists = self.exists };
+        try candidate.save(io);
+        self.session.deinit();
+        self.session = candidate.session;
+        self.exists = candidate.exists;
+    }
+
+    pub fn rename(self: *Store, io: Io, name: []const u8) !void {
+        const sess = &self.session;
+        const old = sess.name;
+        const dirty = sess.dirty;
+        sess.name = try sess.gpa.dupe(u8, name);
+        sess.dirty = true;
+        errdefer {
+            sess.gpa.free(sess.name);
+            sess.name = old;
+            sess.dirty = dirty;
+        }
+        try self.save(io);
+        sess.gpa.free(old);
     }
 
     /// Keep the old label and leaf until the atomic write succeeds. A stale
@@ -1112,16 +1146,30 @@ pub const Store = struct {
         if (old) |v| sess.gpa.free(v);
     }
 
+    /// Best-effort optimistic check, not a lock. Fail before starting a
+    /// provider call or acting on its tools when we already know the local
+    /// transcript has changed. The atomic write checks again at commit.
+    pub fn ensureCurrent(self: *const Store, io: Io) !void {
+        const path = self.path orelse return;
+        if (!self.exists) {
+            Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            return error.SessionChanged;
+        }
+        const raw = Io.Dir.cwd().readFileAlloc(io, path, self.session.gpa, .limited(Session.max_session_bytes)) catch |err| switch (err) {
+            error.FileNotFound => return error.SessionChanged,
+            else => return err,
+        };
+        defer self.session.gpa.free(raw);
+        if (!std.mem.eql(u8, &Session.digest(raw), &(self.session.saved_hash orelse return error.SessionChanged))) return error.SessionChanged;
+    }
+
     pub fn save(self: *Store, io: Io) !void {
         const path = self.path orelse return;
         if (!self.session.dirty) return;
-        // Detect an external edit since this file was read. Atomic replacement
-        // avoids torn writes but does not by itself prevent stale overwrites.
-        if (self.exists) {
-            const raw = try Io.Dir.cwd().readFileAlloc(io, path, self.session.gpa, .limited(Session.max_session_bytes));
-            defer self.session.gpa.free(raw);
-            if (!std.mem.eql(u8, &Session.digest(raw), &(self.session.saved_hash orelse return error.SessionChanged))) return error.SessionChanged;
-        }
+        if (self.exists) try self.ensureCurrent(io);
         self.session.saved_hash = try self.session.write(io, path, self.exists);
         self.session.dirty = false;
         self.exists = true;
@@ -1282,6 +1330,10 @@ test "session selector handles big histories, ambiguous prefixes, and external e
     try b.setName("thread two");
     try b.save(io, path_b);
     try std.testing.expectError(error.SessionChanged, state.save(io));
+    try std.testing.expectError(error.SessionChanged, state.rename(io, "renamed"));
+    try std.testing.expectEqualStrings("thread one", state.session.name);
+    try std.testing.expectError(error.SessionChanged, state.switchTo(io, .{ .fresh = dir }));
+    try std.testing.expectEqualStrings(path_b, state.path.?);
     try std.testing.expectError(error.SessionChanged, state.bookmark(io, "m1", "new name"));
     try std.testing.expectError(error.SessionChanged, state.selectLeaf(io, "m1"));
     try std.testing.expectEqualStrings("old name", state.session.entry("m1").?.label.?);
@@ -1397,4 +1449,39 @@ test "labels survive native reload and forks without mutating tip or message cou
     try copy.setLabel(first, null, null);
     try std.testing.expect(copy.entry(first).?.label == null);
     try std.testing.expectEqualStrings("review ★", branch.entry(first).?.label.?);
+}
+
+test "failed fork destination and stale compaction leave active state intact" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..14) |i| _ = try store.session.appendMessage(store.session.lastEntryId(), if (i % 2 == 0) "user" else "assistant", "text", null, null);
+    try store.save(io);
+    const original = try a.dupe(u8, store.path.?);
+    defer a.free(original);
+    store.dir = original; // A regular file cannot contain our new session.
+    if (store.switchTo(io, .{ .branch = "m5" })) |_| return error.MissingDestinationError else |_| {}
+    store.dir = dir;
+    try std.testing.expectEqualStrings(original, store.path.?);
+    try std.testing.expectEqualStrings("m14", store.session.lastEntryId().?);
+    try std.testing.expect(store.exists and !store.session.dirty);
+    var other = try Session.load(a, io, original);
+    defer other.deinit();
+    try other.setName("external change");
+    try other.save(io, original);
+    try std.testing.expectError(error.SessionChanged, @import("compaction.zig").compactStored(&store, io, .{}, 200));
+    try std.testing.expectEqualStrings("m14", store.session.lastEntryId().?);
+    try std.testing.expectEqual(@as(usize, 14), store.session.entries.items.len);
+    try std.testing.expect(!store.session.dirty);
+    try store.resumeSession(io, original);
+    try std.testing.expectEqualStrings("external change", store.session.name);
+    try std.testing.expect((try @import("compaction.zig").compactStored(&store, io, .{}, 200)) != null);
+    var persisted = try Session.load(a, io, original);
+    defer persisted.deinit();
+    try std.testing.expectEqualStrings(store.session.lastEntryId().?, persisted.lastEntryId().?);
 }
