@@ -621,7 +621,15 @@ pub const Server = struct {
 
     fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
-        var events = Events{ .arena = arena, .io = io, .queue = &self.queue };
+        var events = Events{
+            .arena = arena,
+            .io = io,
+            .queue = &self.queue,
+            .api = self.live.agent_cfg.api orelse "unknown",
+            .provider = self.live.agent_cfg.provider orelse self.provider,
+            .model = self.live.agent_cfg.model orelse "unknown",
+        };
+        defer events.partial.deinit(events.queue.gpa);
         try send(io, .{ .type = "agent_start" });
         try send(io, .{ .type = "turn_start" });
         var cfg = self.live.agent_cfg.*;
@@ -652,6 +660,51 @@ const Events = struct {
     messages: std.ArrayList(Message) = .empty,
     previous: ?usize = null,
     streaming: bool = false,
+    api: []const u8,
+    provider: []const u8,
+    model: []const u8,
+    started_ms: ?i64 = null,
+    partial: std.ArrayList(u8) = .empty,
+    sent: usize = 0,
+
+    fn provisional(self: *const Events, text: []const u8, block: *[1]Block) Message {
+        block[0] = .{ .type = "text", .text = text };
+        return .{
+            .role = "assistant",
+            .api = self.api,
+            .provider = self.provider,
+            .model = self.model,
+            .timestamp = self.started_ms,
+            .content = block,
+            .stopReason = "stop",
+            .usage = .{ .cost = .{} },
+            .piZigUsageKnown = false,
+            .piZigCostKnown = false,
+        };
+    }
+
+    /// Pi clients may use either the cumulative message or incremental delta.
+    /// Send the first chunks immediately. After the first 256 bytes, grow
+    /// successive snapshots geometrically to bound total wire amplification.
+    fn update(self: *Events, flush: bool) !void {
+        const text = self.partial.items;
+        const delta = text[self.sent..];
+        if (delta.len == 0) return;
+        if (!flush and self.sent >= 256 and delta.len < self.sent / 4) return;
+        var block: [1]Block = undefined;
+        const msg = self.provisional(text, &block);
+        try send(self.io, .{
+            .type = "message_update",
+            .message = msg,
+            .assistantMessageEvent = .{
+                .type = "text_delta",
+                .contentIndex = @as(usize, 0),
+                .delta = delta,
+                .partial = msg,
+            },
+        });
+        self.sent = text.len;
+    }
 
     fn accept(ctx: ?*anyopaque, event: agent.AgentEvent) void {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
@@ -678,7 +731,10 @@ const Events = struct {
             .content = [_]Block{},
             .stopReason = if (interrupted) "aborted" else "error",
             .errorMessage = @errorName(cause),
-            .timestamp = Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            .api = self.api,
+            .model = self.model,
+            .provider = self.provider,
+            .timestamp = self.started_ms orelse Io.Timestamp.now(self.io, .real).toMilliseconds(),
         };
         if (!self.streaming) try send(self.io, .{ .type = "message_start", .message = msg });
         try send(self.io, .{ .type = "message_end", .message = msg });
@@ -716,8 +772,12 @@ const Events = struct {
             return;
         }
         if (event.kind == .text_delta) {
-            const msg = .{ .role = "assistant", .content = [_]Block{.{ .type = "text", .text = "" }} };
             if (!self.streaming) {
+                self.started_ms = event.request_timestamp_ms orelse Io.Timestamp.now(self.io, .real).toMilliseconds();
+                self.partial.clearRetainingCapacity();
+                self.sent = 0;
+                var block: [1]Block = undefined;
+                const msg = self.provisional("", &block);
                 if (self.previous != null) {
                     try self.endTurn();
                     try send(self.io, .{ .type = "turn_start" });
@@ -725,10 +785,9 @@ const Events = struct {
                 try send(self.io, .{ .type = "message_start", .message = msg });
                 self.streaming = true;
             }
-            // Delta-only updates keep wire traffic linear in the answer length.
-            // The canonical full message is emitted on message_end.
-            try send(self.io, .{ .type = "message_update", .message = msg, .assistantMessageEvent = .{ .type = "text_delta", .contentIndex = @as(usize, 0), .delta = event.text } });
-            return;
+            if (event.text.len > ai.transport.max_response_bytes - self.partial.items.len) return error.ResponseTooLarge;
+            try self.partial.appendSlice(self.queue.gpa, event.text);
+            return self.update(false);
         }
         if (event.kind == .tool_call) {
             const args = try ai.wire.arguments(self.arena, event.text);
@@ -754,7 +813,10 @@ const Events = struct {
             try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content }, .isError = event.is_error });
         }
         if (self.streaming and event.kind == .assistant) {
+            try self.update(true);
             self.streaming = false;
+            self.started_ms = null;
+            self.partial.clearRetainingCapacity();
         } else try send(self.io, .{ .type = "message_start", .message = message });
         try send(self.io, .{ .type = "message_end", .message = message });
     }

@@ -2536,6 +2536,32 @@ class Cli(unittest.TestCase):
         self.assertGreaterEqual(round(appended.timestamp() * 1000), answer["timestamp"])
         self.assertEqual(answer["usage"]["totalTokens"], 5)
 
+    def test_pi_streaming_reconstructs_cumulative_partials_with_bounded_line_count(self):
+        tokens = ["🌍"] + ["chunk λ\n"] * 2000 + ["end"]
+        self.answers({"chunks": tokens, "usage": {"input": 10, "output": 8}})
+        p = self.pi("--mode", "json", "--event-format", "pi", "--stream", "--no-session", "stream")
+        rows = [json.loads(line) for line in p.stdout.splitlines()]
+        updates = [e for e in rows if e["type"] == "message_update"]
+        start, = [e["message"] for e in rows if e["type"] == "message_start" and e["message"]["role"] == "assistant"]
+        end, = [e["message"] for e in rows if e["type"] == "message_end" and e["message"]["role"] == "assistant"]
+        self.assertLess(len(updates), 100)
+        self.assertEqual(updates[0]["assistantMessageEvent"]["delta"], tokens[0])
+        text = ""
+        for frame in updates:
+            event = frame["assistantMessageEvent"]
+            self.assertEqual(event["type"], "text_delta")
+            text += event["delta"]
+            self.assertEqual(event["partial"], frame["message"])
+            self.assertEqual(frame["message"]["content"][0]["text"], text)
+            self.assertFalse(frame["message"]["piZigUsageKnown"])
+            for key in ("timestamp", "api", "provider", "model"):
+                self.assertEqual(frame["message"][key], start[key])
+                self.assertEqual(start[key], end[key])
+        self.assertEqual(text, "".join(tokens))
+        self.assertEqual(end["content"][0]["text"], text)
+        self.assertEqual(end["usage"]["totalTokens"], 18)
+        self.assertGreaterEqual(end["durationMs"], 0)
+
     def test_stream_chat_fragments_and_no_partial_execution(self):
         def part(delta, reason=None):
             return {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
