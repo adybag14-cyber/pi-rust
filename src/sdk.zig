@@ -14,6 +14,12 @@ pub const fileUsage = agent.session.fileUsage;
 pub const fileUsageByModel = agent.session.fileUsageByModel;
 pub const fileUsageAt = agent.session.fileUsageAt;
 pub const fileUsageByModelAt = agent.session.fileUsageByModelAt;
+/// Pure, bounded equivalents for callers with no filesystem access.
+/// Null selects the whole archive; a non-null ID selects its ancestry.
+pub const jsonlUsage = agent.session.jsonlUsage;
+pub const jsonlUsageByModel = agent.session.jsonlUsageByModel;
+pub const jsonlBranches = agent.session.jsonlBranches;
+pub const BranchList = agent.session.BranchList;
 pub const ModelStats = @import("agent/accounting.zig").Models;
 pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;
@@ -1130,6 +1136,35 @@ test "embedded session can abort a delta, recover and reopen a named directory" 
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("resumed", result.final_text);
     try std.testing.expectEqual(4, (try session.stats()).totalMessages);
+}
+
+test "SDK in-memory audits own IDs and model labels without opening archived paths" {
+    const t = std.testing;
+    const a = t.allocator;
+    const archive =
+        \\{"type":"session","version":3,"id":"input","cwd":"archive-only"}
+        \\{"type":"message","id":"a","parentId":null,"message":{"role":"assistant","content":"private","model":"first","usage":{"input":8,"output":2}}}
+        \\{"type":"usage","id":"b","parentId":"a","model":"other","usage":{"input":30,"output":50}}
+        \\{"type":"usage","id":"c","parentId":"a","model":"active","usage":{"input":4,"output":6}}
+    ;
+    const raw = try a.dupe(u8, archive);
+    defer a.free(raw);
+    var branches = try jsonlBranches(a, raw);
+    defer branches.deinit();
+    const total = try jsonlUsage(a, raw, null);
+    try t.expectEqual(100, total.totals.tokens.total);
+    try t.expectEqual(2, branches.entries.len);
+    try t.expect(!branches.entries[0].active and branches.entries[1].active);
+    var report = try jsonlUsageByModel(a, raw, branches.entries[1].entryId);
+    defer report.deinit();
+    try t.expectEqual(20, report.file.totals.tokens.total);
+    try t.expectEqual(2, report.byModel.groups.len);
+    try t.expectError(error.UnknownEntry, jsonlUsageByModel(a, raw, "missing"));
+    @memset(raw, '?');
+    try t.expectEqualStrings("b", branches.entries[0].entryId);
+    try t.expectEqualStrings("c", branches.entries[1].entryId);
+    try t.expectEqualStrings("first", report.byModel.groups[0].model.?);
+    try t.expectEqualStrings("active", report.byModel.groups[1].model.?);
 }
 
 test "SDK guidance is copied, non-stacking, reversible and follows scoped model switches" {

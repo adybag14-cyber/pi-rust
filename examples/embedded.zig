@@ -53,6 +53,11 @@ pub fn main(init: std.process.Init) !void {
 
     // Inspect a caller-supplied transcript in memory before importing it.
     // Import gives the active branch a new ID and does not replay prompts.
+    var branches = try pi.sdk.jsonlBranches(a, archive);
+    defer branches.deinit();
+    if (branches.entries.len != 1 or !branches.entries[0].active) return error.BranchMismatch;
+    const usage = try pi.sdk.jsonlUsage(a, archive, branches.entries[0].entryId);
+    if (usage.byKind.assistant != 2) return error.UsageMismatch;
     var preview = try pi.sdk.inspectJsonl(a, archive, .active);
     defer preview.deinit();
     if (preview.entries.len != 4) return error.ArchiveMismatch;

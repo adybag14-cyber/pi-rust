@@ -997,7 +997,26 @@ pub const Branch = struct { entryId: []const u8, active: bool, leaf: bool };
 /// neither message bodies nor prior prompts, commands or tool data are printed.
 /// The caller supplies a temporary arena to hold the index and its result.
 pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const Branch {
-    return inspect(arena, io, path, .{});
+    return inspect(arena, try Session.readBytes(arena, io, path), .{});
+}
+
+pub const BranchList = struct {
+    memory: std.heap.ArenaAllocator,
+    entries: []const Branch,
+
+    pub fn deinit(self: *BranchList) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Scan the parent graph from caller-owned bytes. Keep a private copy of
+/// the IDs, never the input buffer or any message content.
+pub fn jsonlBranches(gpa: std.mem.Allocator, raw: []const u8) !BranchList {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const entries = try inspect(arena.allocator(), raw, .{});
+    return .{ .memory = arena, .entries = entries };
 }
 
 /// Inspect the source in place, including every sibling, before any
@@ -1009,10 +1028,16 @@ pub fn fileUsage(gpa: std.mem.Allocator, io: Io, path: []const u8) !accounting.F
 /// Select a source ancestry by exact entry ID, or null for the whole file.
 /// This follows recorded parent links before any context projection.
 pub fn fileUsageAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !accounting.File {
+    const raw = try Session.readBytes(gpa, io, path);
+    defer gpa.free(raw);
+    return jsonlUsage(gpa, raw, leaf);
+}
+
+pub fn jsonlUsage(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8) !accounting.File {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var file: accounting.File = .{};
-    _ = try inspect(arena.allocator(), io, path, .{ .usage = &file, .leaf = leaf });
+    _ = try inspect(arena.allocator(), raw, .{ .usage = &file, .leaf = leaf });
     file.totals.finish();
     return file;
 }
@@ -1033,12 +1058,18 @@ pub fn fileUsageByModel(gpa: std.mem.Allocator, io: Io, path: []const u8) !FileM
 }
 
 pub fn fileUsageByModelAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !FileModelUsage {
+    const raw = try Session.readBytes(gpa, io, path);
+    defer gpa.free(raw);
+    return jsonlUsageByModel(gpa, raw, leaf);
+}
+
+pub fn jsonlUsageByModel(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8) !FileModelUsage {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var groups = accounting.Builder.init(gpa);
     errdefer groups.memory.deinit();
     var file: accounting.File = .{};
-    _ = try inspect(arena.allocator(), io, path, .{ .usage = &file, .groups = &groups, .leaf = leaf });
+    _ = try inspect(arena.allocator(), raw, .{ .usage = &file, .groups = &groups, .leaf = leaf });
     file.totals.finish();
     return .{ .file = file, .byModel = groups.finish() };
 }
@@ -1055,9 +1086,9 @@ const BillingRow = struct {
     selected: bool = false,
 };
 
-fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, options: Inspection) ![]const Branch {
+fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]const Branch {
+    if (raw.len > Session.max_session_bytes) return error.SessionTooLarge;
     var records: std.ArrayList(BillingRow) = .empty;
-    const raw = try Session.readBytes(arena, io, path);
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
     var legacy = false;
