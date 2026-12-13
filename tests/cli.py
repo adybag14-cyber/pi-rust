@@ -1198,6 +1198,49 @@ class Cli(unittest.TestCase):
         self.assertFalse(stats["data"]["usageComplete"])
         self.assertIsNone(stats["data"]["cost"])
 
+    def test_importing_context_edits_and_compaction_keeps_accounting_but_resets_measurements(self):
+        raw = [{"type":"session","version":3,"id":"test","cwd":"."},
+               {"type":"message","id":"u","parentId":None,"message":{"role":"user","content":"before"}},
+               {"type":"message","id":"a","parentId":"u","message":{"role":"assistant","api":"mock",
+                "model":"test","provider":"mock","content":"reply","usage":{"input":901,"output":10}}}]
+        for barrier in ({"type":"context_edit","targetId":"u","replacement":{"content":"after"}},
+                        {"type":"compaction","firstKeptEntryId":"u","summary":"summary"}):
+            path = self.root / (barrier["type"] + ".jsonl")
+            path.write_text("".join(json.dumps(o) + "\n" for o in [*raw,dict(barrier,id="r",parentId="a")]),encoding="utf-8")
+            export = path.with_suffix(".out.jsonl")
+            self.pi("--export-jsonl", path, export, mock=False)
+            for source in (path,export):
+                self.answers({"content":"fresh","usage":{"input":110,"output":5}})
+                events = self.rpc({"type":"get_context_usage","id":"approx"},
+                                  {"type":"get_session_stats","id":"before"},
+                                  {"type":"prompt","message":"next"},
+                                  {"type":"get_session_stats","id":"after"},
+                                  flags=("--no-session","--session",str(source),"--model","mock/test","--context-window","2000"))
+                data = {r["id"]:r["data"] for r in events if r.get("id") and r.get("data")}
+                self.assertEqual(data["before"]["tokens"]["total"], 911)
+                self.assertEqual(data["before"]["contextUsage"],{"tokens":None,"percent":None,"contextWindow":2000})
+                self.assertEqual(data["approx"]["method"], "text_estimate")
+                self.assertEqual(data["after"]["contextUsage"],{"tokens":115,"percent":5.75,"contextWindow":2000})
+                self.assertEqual(data["after"]["tokens"]["total"], 1026)
+
+    def test_account_for_tool_result_usage_once_without_pricing_unknown_charges(self):
+        self.answers({"content": "", "tool_calls": [
+            {"name":"read","id":"r","arguments":{"path":"absent.txt"}}
+        ],"usage":{"input":10,"output":2}}, {"content":"ok","usage":{"input":11,"output":3}})
+        self.pi("--session","source.jsonl","--tools","read","-p","read")
+        self.pi("--export-jsonl","source.jsonl","exchange.jsonl",mock=False)
+        rows = self.rows(self.root / "exchange.jsonl")
+        result, = [r["message"] for r in rows if r.get("message",{}).get("role") == "toolResult"]
+        result["usage"] = {"input":5,"output":2,"cacheRead":3,"totalTokens":999}  # Pi totals use components
+        (self.root/"priced.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows),encoding="utf-8")
+        stats, = self.rpc({"type":"get_session_stats"},flags=("--no-session","--session","priced.jsonl"))
+        data = stats["data"]
+        self.assertEqual(data["tokens"]["total"],36)
+        self.assertEqual(data["toolUsageRecords"],1)
+        self.assertEqual(data["usageRecords"],2)
+        self.assertTrue(data["usageComplete"])
+        self.assertIsNone(data["cost"])
+
     def test_auto_compaction_context_budget_uses_active_path_without_extra_calls(self):
         self.markdown(self.agent / "settings.json", json.dumps({
             "compaction": {"enabled": True, "contextWindow": 1800, "reserveTokens": 128, "keepRecentTokens": 30}}))
@@ -1220,6 +1263,8 @@ class Cli(unittest.TestCase):
         self.assertIsNone(data["latest"].get("lastUsageTokens"))
         self.assertEqual(data["latest"]["method"], "text_estimate")
         self.assertEqual(data["totals"]["assistantMessages"], 3)
+        self.assertTrue(data["latest"]["awaitingFreshUsage"])
+        self.assertEqual(data["totals"]["contextUsage"], {"tokens":None, "contextWindow":1800, "percent":None})
         self.assertEqual(data["totals"]["totalMessages"], 6)
         self.assertEqual(data["latest"]["activeMessages"], 5)
         self.assertIn("Compacted conversation", json.dumps(data["active"]["messages"][0]))
@@ -1246,6 +1291,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(usage["lastUsageTokens"], 47)
         self.assertEqual(usage["threshold"], 3000)
         self.assertEqual(rows[-1]["data"]["tokens"]["total"], 54)
+        self.assertEqual(rows[-1]["data"]["contextUsage"], {"tokens":47, "contextWindow":4000, "percent":1.175})
         for value in ("0", "-1", "1000000001", "abc"):
             self.pi("--context-window", value, "-p", "no", ok=False)
         for invalid in ({"reserveTokens": -1}, {"keepRecentTokens": 0}, {"contextWindow": "small"}):

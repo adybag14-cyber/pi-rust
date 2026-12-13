@@ -50,6 +50,26 @@ pub const Inputs = struct {
     model: ?[]const u8,
 };
 
+/// Pi's optional stats field uses explicit nulls until there is a fresh
+/// measured context after compaction. The local estimate stays available
+/// separately for preflight budgeting even during that interval.
+pub const ContextUsage = struct {
+    tokens: ?u64,
+    contextWindow: usize,
+    percent: ?f64,
+
+    pub fn jsonStringify(self: ContextUsage, out: *std.json.Stringify) !void {
+        try out.beginObject();
+        try out.objectField("tokens");
+        try out.write(self.tokens);
+        try out.objectField("contextWindow");
+        try out.write(self.contextWindow);
+        try out.objectField("percent");
+        try out.write(self.percent);
+        try out.endObject();
+    }
+};
+
 pub const Usage = struct {
     tokens: u64,
     contextWindow: ?usize,
@@ -61,6 +81,17 @@ pub const Usage = struct {
     staticPromptEstimate: usize,
     activeMessages: usize,
     method: enum { usage_plus_tail, text_estimate },
+    awaitingFreshUsage: bool = false,
+
+    pub fn forStats(self: Usage) ?ContextUsage {
+        const window = self.contextWindow orelse return null;
+        if (window == 0) return null;
+        return .{
+            .tokens = if (self.awaitingFreshUsage) null else self.tokens,
+            .contextWindow = window,
+            .percent = if (self.awaitingFreshUsage) null else @as(f64, @floatFromInt(self.tokens)) * 100 / @as(f64, @floatFromInt(window)),
+        };
+    }
 };
 
 fn units(text: []const u8) usize {
@@ -100,14 +131,16 @@ pub fn estimate(path: []const *const Entry, config: Inputs) Usage {
     const system = tokens(units(config.system) +| units(config.context) +| units(config.schemas));
     var tail: usize = 0;
     var reported: ?u64 = null;
+    var reset = false;
     var i = path.len;
     while (i != 0) {
         i -= 1;
         const entry = path[i];
-        if (anchor(entry, config)) |observed| {
+        if (entry.context_reset or entry.kind == .summary) reset = true;
+        if (!reset) if (anchor(entry, config)) |observed| {
             reported = observed;
             break;
-        }
+        };
         tail +|= entryTokens(entry);
     }
     return .{
@@ -117,6 +150,7 @@ pub fn estimate(path: []const *const Entry, config: Inputs) Usage {
         .keepRecentTokens = limits.keep,
         .threshold = limits.threshold,
         .lastUsageTokens = reported,
+        .awaitingFreshUsage = reset,
         .estimatedTrailingTokens = tail,
         .staticPromptEstimate = system,
         .activeMessages = path.len,
@@ -186,4 +220,18 @@ test "planning uses requested reserve, model cap, UTF-16 units and tool-safe bou
     try std.testing.expect(plan(path, usage, 0) == null);
     try std.testing.expectEqual(2, plan(path, usage, 50).?.keep);
     try std.testing.expect(plan(path, usage, 2048) == null);
+}
+
+test "stale counts survive for accounting but not context measurement" {
+    const info = Inputs{ .policy = .{ .context_window = 2000 }, .system = "base", .context = "", .schemas = "", .model = null, .provider = null, .api = null };
+    const first = Entry{ .id = "a", .parent_id = null, .role = "assistant", .content = "abc", .usage = .{ .totalTokens = 1800 } };
+    const edit = Entry{ .id = "b", .parent_id = "a", .role = "user", .content = "next", .context_reset = true };
+    const stale = estimate(&.{ &first, &edit }, info);
+    try std.testing.expectEqual(3, stale.tokens);
+    try std.testing.expect(stale.forStats().?.tokens == null);
+    try std.testing.expect(stale.forStats().?.percent == null);
+    const fresh = Entry{ .id = "c", .parent_id = "b", .role = "assistant", .content = "abc", .usage = .{ .totalTokens = 100 } };
+    const restored = estimate(&.{ &first, &edit, &fresh }, info);
+    try std.testing.expectEqual(100, restored.forStats().?.tokens.?);
+    try std.testing.expectEqual(5, restored.forStats().?.percent.?);
 }

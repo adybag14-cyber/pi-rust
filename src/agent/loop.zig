@@ -101,6 +101,12 @@ pub const AgentConfig = struct {
         });
     }
 
+    pub fn sessionStats(config: AgentConfig, gpa: std.mem.Allocator, sess: *const session_mod.Session, path: ?[]const u8) !session_mod.Session.Stats {
+        var stats = try sess.stats(path);
+        if (config.compaction.window() != null) stats.contextUsage = (try config.contextUsage(gpa, sess)).forStats();
+        return stats;
+    }
+
     pub fn contextUsage(config: AgentConfig, gpa: std.mem.Allocator, sess: *const session_mod.Session) !context_budget.Usage {
         const active = try sess.branchEntries(gpa);
         defer gpa.free(active);

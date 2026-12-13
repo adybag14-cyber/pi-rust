@@ -28,6 +28,7 @@ pub const Message = struct {
     provider: ?[]const u8 = null,
     usage: ?ai.Usage,
     piZigUsageKnown: ?bool = null,
+    piZigContextReset: ?bool = null,
     piZigCostKnown: ?bool = null,
     piZigTimestampKnown: ?bool = null,
     stopReason: ?[]const u8 = null,
@@ -58,6 +59,7 @@ pub const Message = struct {
             .model = e.model,
             .provider = e.provider,
             .usage = e.usage,
+            .piZigContextReset = if (e.context_reset or e.kind == .summary) true else null,
             .stopReason = if (eq(e.role, "assistant")) if (e.tool_calls_json != null) "toolUse" else "stop" else null,
         };
     }

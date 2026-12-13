@@ -83,7 +83,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "session")) {
-        const stats = try ctx.sess.stats(if (ctx.store) |store| store.path else null);
+        const path = if (ctx.store) |store| store.path else null;
+        const stats = if (ctx.live) |live| try live.agent_cfg.sessionStats(ctx.gpa, ctx.sess, path) else try ctx.sess.stats(path);
         var cost_buf: [80]u8 = undefined;
         const cost = if (stats.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{stats.cost.float}) catch "out of range" else "unknown";
         const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}\n" ++
@@ -91,6 +92,18 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             "tokens={d} (input={d} output={d} cache read={d} write={d}; usage reported={d}/{d})  cost={s} ({s})", .{ stats.sessionId, if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)", stats.totalMessages, ctx.sess.lastEntryId() orelse "none", stats.activeContextEntries, stats.userMessages, stats.assistantMessages, stats.toolCalls, stats.toolResults, stats.tokens.total, stats.tokens.input, stats.tokens.output, stats.tokens.cacheRead, stats.tokens.cacheWrite, stats.usageRecords, stats.assistantMessages, cost, @tagName(stats.costBasis) });
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);
+        if (stats.toolUsageRecords != 0) {
+            var buf: [96]u8 = undefined;
+            try tui_render.printLine(ctx.io, try std.fmt.bufPrint(&buf, "Tool result usage records included: {d}", .{stats.toolUsageRecords}));
+        }
+        if (stats.contextUsage) |usage| {
+            var buf: [180]u8 = undefined;
+            const line_out = if (usage.tokens) |n|
+                try std.fmt.bufPrint(&buf, "Context estimate: {d} / {d} tokens ({d:.1}%)", .{ n, usage.contextWindow, usage.percent.? })
+            else
+                try std.fmt.bufPrint(&buf, "Context: awaiting fresh usage after projection (window {d}); /context for a local estimate.", .{usage.contextWindow});
+            try tui_render.printLine(ctx.io, line_out);
+        }
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "new")) {

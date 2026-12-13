@@ -80,6 +80,9 @@ pub const SessionEntry = struct {
     tool_name: ?[]const u8 = null,
     is_error: bool = false,
     usage: ?Usage = null,
+    /// Historical counts survive projection but no longer measure the active
+    /// prompt. A later completion can establish a fresh context anchor.
+    context_reset: bool = false,
     timestamp_ms: ?i64 = null,
     /// Monotonic request duration. Absent for legacy entries and non-assistants.
     duration_ms: ?f64 = null,
@@ -134,6 +137,7 @@ pub const SessionEntry = struct {
             .tool_name = tool_name,
             .is_error = self.is_error,
             .usage = self.usage,
+            .context_reset = self.context_reset,
             .timestamp_ms = self.timestamp_ms,
             .duration_ms = self.duration_ms,
             .source_stamp = self.source_stamp,
@@ -476,6 +480,7 @@ pub const Session = struct {
                     try std.json.Stringify.value(value, .{}, &line.writer);
                 }
             }
+            if (e.context_reset) try line.writer.writeAll(",\"piZigContextReset\":true");
             if (e.usage) |usage| {
                 try line.writer.writeAll(",\"usage\":");
                 try std.json.Stringify.value(usage, .{ .emit_null_optional_fields = false }, &line.writer);
@@ -619,6 +624,7 @@ pub const Session = struct {
                     .tool_name = try optionalString(obj, "toolName"),
                     .is_error = if (obj.get("isError")) |v| if (v == .bool) v.bool else return error.InvalidSession else false,
                     .usage = Usage.parse(obj.get("usage"), .pi),
+                    .context_reset = if (obj.get("piZigContextReset")) |v| if (v == .bool) v.bool else return error.InvalidSession else false,
                     .api = try optionalString(obj, "api"),
                     .provider = try optionalString(obj, "provider"),
                     .model = try optionalString(obj, "model"),
@@ -702,7 +708,9 @@ pub const Session = struct {
             cacheWrite: u64 = 0,
             total: u64 = 0,
         } = .{},
+        contextUsage: ?@import("budget.zig").ContextUsage = null,
         usageRecords: usize = 0,
+        toolUsageRecords: usize = 0,
         usageComplete: bool = false,
         cost: std.json.Value = .null,
         costRecords: usize = 0,
@@ -738,9 +746,9 @@ pub const Session = struct {
                 if (list.value != .array) return error.InvalidToolCalls;
                 result.toolCalls += list.value.array.items.len;
             }
-            if (!assistant) continue;
+            if (!assistant and !std.mem.eql(u8, e.role, "tool")) continue;
             if (e.usage) |u| {
-                result.usageRecords += 1;
+                if (assistant) result.usageRecords += 1 else result.toolUsageRecords += 1;
                 usage.add(u);
                 if (u.cost) |c| {
                     result.costRecords += 1;
@@ -750,11 +758,12 @@ pub const Session = struct {
             }
         }
         result.usageComplete = result.usageRecords == result.assistantMessages;
-        if (result.costRecords == result.assistantMessages and result.assistantMessages != 0 and std.math.isFinite(cost)) {
+        const chargeable = result.assistantMessages + result.toolUsageRecords;
+        if (result.costRecords == chargeable and chargeable != 0 and std.math.isFinite(cost)) {
             result.cost = .{ .float = cost };
             result.costBasis = if (result.providerBilledRecords == 0) .estimated else if (result.providerBilledRecords == result.costRecords) .reported else .mixed;
         }
-        result.tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.totalTokens };
+        result.tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.input +| usage.output +| usage.cacheRead +| usage.cacheWrite };
         return result;
     }
 

@@ -151,8 +151,10 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
     }
     // Only edits in the retained context apply; latest edit for a target wins.
     var edits: std.StringHashMapUnmanaged(Value) = .empty;
-    for (branch.items[start..]) |row| {
+    var reset_at = last_compaction;
+    for (branch.items[start..], start..) |row, i| {
         if (eq(row.kind, "context_edit")) {
+            reset_at = i;
             try edits.put(arena, try string(row.data, "targetId"), try field(row.data, "replacement"));
         }
     }
@@ -200,7 +202,12 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
             if (replacement == .null) continue;
             break :blk try field(replacement, "content");
         } else try field(message, "content");
-        try addMessage(&session, arena, row, parent_id, role, message, content);
+        const reset = message.object.get("piZigContextReset") orelse Value{ .bool = false };
+        if (reset != .bool) return error.InvalidSession;
+        // A retained pre-compaction response, or an edited prefix, no
+        // longer measures the projected conversation. Preserve its cost.
+        const stale = if (reset_at) |n| i <= n else false;
+        try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale);
         if (tree) retained[i] = row.id;
         if (labels.get(row.id)) |metadata| {
             const label = metadata.object.get("label") orelse Value.null;
@@ -223,7 +230,7 @@ fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: 
     try s.appendProjected(.{ .id = row.id, .parent_id = null, .kind = .summary, .role = "user", .content = summary, .source_stamp = row.stamp() });
 }
 
-fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, role: []const u8, msg: Value, content: Value) !void {
+fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, role: []const u8, msg: Value, content: Value, reset: bool) !void {
     const assistant = eq(role, "assistant");
     const tool = eq(role, "toolResult");
     if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
@@ -277,6 +284,7 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
         .tool_name = if (tool and msg.object.contains("toolName")) try string(msg, "toolName") else null,
         .is_error = if (msg.object.get("isError")) |v| v == .bool and v.bool else false,
         .usage = usage,
+        .context_reset = reset,
         .api = if (assistant and msg.object.contains("api")) try string(msg, "api") else null,
         .provider = if (assistant and msg.object.contains("provider")) try string(msg, "provider") else null,
         .model = if (assistant and msg.object.contains("model")) try string(msg, "model") else null,

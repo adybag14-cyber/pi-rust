@@ -132,6 +132,7 @@ pub const History = struct {
         api: ?[]const u8,
         model: ?[]const u8,
         usage: ?ai.Usage,
+        context_reset: bool,
         timestamp_ms: ?i64,
         duration_ms: ?f64,
         source_stamp: ?[24]u8,
@@ -153,6 +154,7 @@ pub const History = struct {
                 .api = try copied(a, e.api),
                 .model = try copied(a, e.model),
                 .usage = e.usage,
+                .context_reset = e.context_reset,
                 .timestamp_ms = e.timestamp_ms,
                 .duration_ms = e.duration_ms,
                 .source_stamp = e.source_stamp,
@@ -347,7 +349,7 @@ pub const AgentSession = struct {
     /// Stats strings borrow the session through its next mutation.
     pub fn stats(self: *AgentSession) !agent.Session.Stats {
         if (self.running) return error.AgentBusy;
-        return self.store.session.stats(self.store.path);
+        return self.config.sessionStats(self.gpa, &self.store.session, self.store.path);
     }
 
     pub fn label(self: *AgentSession, entry_id: []const u8, name: ?[]const u8) !void {

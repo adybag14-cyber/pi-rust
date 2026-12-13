@@ -529,7 +529,7 @@ pub const Server = struct {
             return req.ok(.{ .messages = messages.items });
         }
         if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
-        if (eq(cmd, "get_session_stats")) return req.ok(try sess.stats(self.store.path));
+        if (eq(cmd, "get_session_stats")) return req.ok(try self.live.agent_cfg.sessionStats(arena, sess, self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
         if (eq(cmd, "cycle_model")) {
             _ = try live_state.cycleModel(self.live, false) orelse return req.ok(@as(Value, .null));
