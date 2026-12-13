@@ -25,6 +25,70 @@ pub const Model = struct {
     cost: ?ai.pricing.Rates = null,
     model_window: ?usize = null,
     supports_images: bool = false,
+
+    fn owned(self: Model, a: Allocator) !Model {
+        for ([_][]const u8{ self.provider, self.api, self.model }) |field| {
+            if (!agent.session.validLabel(field)) return error.InvalidModelIdentity;
+        }
+        if (self.model_window == 0) return error.InvalidContextWindow;
+        var copy = self;
+        copy.provider = try a.dupe(u8, self.provider);
+        copy.api = try a.dupe(u8, self.api);
+        copy.model = try a.dupe(u8, self.model);
+        copy.cost = if (try pricing(a, self.cost)) |book| book.rates else null;
+        return copy;
+    }
+
+    fn identity(self: Model) ModelIdentity {
+        return .{ .provider = self.provider, .api = self.api, .model = self.model };
+    }
+};
+
+pub const ModelIdentity = struct {
+    provider: []const u8,
+    model: []const u8,
+    api: []const u8,
+
+    fn eql(self: ModelIdentity, other: ModelIdentity) bool {
+        return std.mem.eql(u8, self.provider, other.provider) and
+            std.mem.eql(u8, self.api, other.api) and std.mem.eql(u8, self.model, other.model);
+    }
+};
+
+pub const CycleDirection = enum { next, previous };
+
+const Scope = struct {
+    memory: std.heap.ArenaAllocator,
+    models: []const Model,
+    ids: []const ModelIdentity,
+
+    fn init(a: Allocator, requested: []const Model) !Scope {
+        if (requested.len > 64) return error.TooManyModels;
+        var memory = std.heap.ArenaAllocator.init(a);
+        errdefer memory.deinit();
+        const arena = memory.allocator();
+        const models = try arena.alloc(Model, requested.len);
+        const ids = try arena.alloc(ModelIdentity, requested.len);
+        for (requested, 0..) |item, i| {
+            models[i] = try item.owned(arena);
+            ids[i] = models[i].identity();
+            for (ids[0..i]) |earlier| if (earlier.eql(ids[i])) return error.DuplicateModel;
+        }
+        return .{ .memory = memory, .models = models, .ids = ids };
+    }
+
+    fn adjacent(self: Scope, current: ?ModelIdentity, direction: CycleDirection) ?usize {
+        const n = self.models.len;
+        if (n == 0) return null;
+        if (current) |id| {
+            for (self.ids, 0..) |candidate, i| {
+                if (!candidate.eql(id)) continue;
+                if (n == 1) return null;
+                return if (direction == .next) (i + 1) % n else (i + n - 1) % n;
+            }
+        }
+        return if (direction == .next) 0 else n - 1;
+    }
 };
 
 fn pricing(a: Allocator, rates: ?ai.pricing.Rates) !?ai.pricing.PriceBook {
@@ -376,6 +440,7 @@ pub const AgentSession = struct {
     io: Io,
     memory: std.heap.ArenaAllocator,
     model_memory: std.heap.ArenaAllocator,
+    scope: ?Scope = null,
     granted_tools: ToolSet,
     retry_granted: bool,
     active_tools: ToolSet,
@@ -392,6 +457,7 @@ pub const AgentSession = struct {
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
         self.observers.deinit(self.gpa);
+        if (self.scope) |*scope| scope.memory.deinit();
         self.queue.deinit();
         self.store.deinit();
         self.model_memory.deinit();
@@ -625,24 +691,61 @@ pub const AgentSession = struct {
     /// probe, prompt or charge is triggered by this operation itself.
     pub fn setModel(self: *AgentSession, model: Model) !void {
         try self.ensureSwitchable();
-        for ([_][]const u8{ model.provider, model.api, model.model }) |field| {
-            if (!agent.session.validLabel(field)) return error.InvalidModelIdentity;
-        }
-        if (model.model_window == 0) return error.InvalidContextWindow;
         var next = std.heap.ArenaAllocator.init(self.gpa);
         errdefer next.deinit();
-        const a = next.allocator();
+        const selected = try model.owned(next.allocator());
         var cfg = self.config;
-        cfg.provider = try a.dupe(u8, model.provider);
-        cfg.model = try a.dupe(u8, model.model);
-        cfg.api = try a.dupe(u8, model.api);
-        cfg.price_book = try pricing(a, model.cost);
-        cfg.compaction.model_window = model.model_window;
-        cfg.model_blocks_images = !model.supports_images;
+        cfg.provider = selected.provider;
+        cfg.model = selected.model;
+        cfg.api = selected.api;
+        cfg.price_book = if (selected.cost) |rates| .{ .rates = rates, .source = .local } else null;
+        cfg.compaction.model_window = selected.model_window;
+        cfg.model_blocks_images = !selected.supports_images;
+        // Never replay provider-private bytes across injected clients,
+        // even when their public provider/API/model identities coincide.
+        // Discard only after validating the replacement in full.
+        for (self.store.session.entries.items) |*entry| {
+            if (entry.continuation) |bytes| {
+                self.gpa.free(bytes);
+                entry.continuation = null;
+            }
+        }
         self.config = cfg;
-        self.client = model.client;
+        self.client = selected.client;
         self.model_memory.deinit();
         self.model_memory = next;
+    }
+
+    /// Replace the in-memory cycling order, not the active model. The owner
+    /// keeps the clients alive; all descriptors and rate tiers are copied.
+    pub fn setScopedModels(self: *AgentSession, models: []const Model) !void {
+        try self.ensureSwitchable();
+        const next = if (models.len == 0) null else try Scope.init(self.gpa, models);
+        if (self.scope) |*old| old.memory.deinit();
+        self.scope = next;
+    }
+
+    /// Borrowed until scope replacement or deinit. Never exposes callbacks.
+    pub fn getScopedModels(self: *const AgentSession) []const ModelIdentity {
+        return if (self.scope) |scope| scope.ids else &.{};
+    }
+
+    pub fn currentModel(self: *const AgentSession) ?ModelIdentity {
+        return .{
+            .provider = self.config.provider orelse return null,
+            .model = self.config.model orelse return null,
+            .api = self.config.api orelse return null,
+        };
+    }
+
+    /// Switch only to a client explicitly supplied by the owner. Returns
+    /// null if cycling has no alternative; never prompts or probes a model.
+    pub fn cycleModel(self: *AgentSession, direction: CycleDirection) !?ModelIdentity {
+        try self.ensureSwitchable();
+        const scope = self.scope orelse return null;
+        const index = scope.adjacent(self.currentModel(), direction) orelse return null;
+        try self.setModel(scope.models[index]);
+        return self.currentModel();
     }
 
     pub fn getGrantedTools(self: *const AgentSession) ToolSet {
@@ -1435,4 +1538,82 @@ test "SDK schema inspection respects grant narrowing and the listener limit is r
     const last = try s.subscribe(listener);
     try t.expect(tokens[3] != last and !s.unsubscribe(tokens[3]) and s.unsubscribe(last));
     try t.expectEqual(0, mock.index);
+}
+
+test "SDK scoped clients are copied atomically and cycle without requests or widening tools" {
+    const t = std.testing;
+    const a = t.allocator;
+    var left = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"one","expect":{"tools":["read"],"message_count":2}}]
+    );
+    defer left.deinit(a);
+    var right = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"two","expect":{"tools":["read"],"message_count":4,"continuations":0}}]
+    );
+    defer right.deinit(a);
+    var s = try createAgentSession(a, t.io, .{ .client = left.client(), .tools = &.{.read} });
+    defer s.deinit();
+    try t.expect(try s.cycleModel(.next) == null);
+    var name = "left".*;
+    var tiers = [_]ai.pricing.Tier{.{ .inputTokensAbove = 50, .input = 1, .output = 1 }};
+    const first = Model{ .client = left.client(), .provider = "test", .api = "mock", .model = &name };
+    const second = Model{
+        .client = right.client(),
+        .provider = "test",
+        .api = "mock",
+        .model = "right",
+        .cost = .{ .input = 4, .output = 5, .tiers = &tiers },
+        .model_window = 8192,
+    };
+    try s.setScopedModels(&.{ first, second });
+    try t.expect(s.currentModel() == null);
+    name[0] = 'x';
+    tiers[0].input = -1;
+    try t.expectEqualStrings("left", s.getScopedModels()[0].model);
+    try t.expectError(error.DuplicateModel, s.setScopedModels(&.{ first, first }));
+    try t.expectError(error.InvalidModelCost, s.setScopedModels(&.{second}));
+    try t.expectEqual(2, s.getScopedModels().len);
+    try t.expectEqualStrings("right", (try s.cycleModel(.previous)).?.model);
+    try t.expectEqualStrings("left", (try s.cycleModel(.next)).?.model);
+    try t.expectEqual(0, left.index + right.index);
+    var reply = try s.prompt("hello", null);
+    defer reply.deinit(a);
+    try t.expectEqualStrings("right", (try s.cycleModel(.previous)).?.model);
+    try s.setScopedModels(&.{});
+    try t.expectEqual(0, s.getScopedModels().len);
+    try t.expectEqualStrings("right", s.currentModel().?.model);
+    try t.expectEqual(8192, (try s.contextUsage()).contextWindow.?);
+    try t.expect(try s.cycleModel(.next) == null);
+    var next = try s.prompt("again", null);
+    defer next.deinit(a);
+    try t.expectEqualStrings("two", next.final_text);
+    try t.expectEqual(1, left.index);
+    try t.expectEqual(1, right.index);
+}
+
+test "explicit replacement evicts opaque continuation data even for identical model names" {
+    const t = std.testing;
+    const a = t.allocator;
+    var first = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"before"}]
+    );
+    defer first.deinit(a);
+    var other = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"after","expect":{"continuations":0,"message_count":4}}]
+    );
+    defer other.deinit(a);
+    var s = try createAgentSession(a, t.io, .{ .client = first.client(), .provider = "test", .api = "mock", .model = "shared" });
+    defer s.deinit();
+    var before = try s.prompt("first", null);
+    defer before.deinit(a);
+    s.store.session.entries.items[1].continuation = try a.dupe(u8, "do-not-forward");
+    const swap = Model{ .client = other.client(), .provider = "test", .api = "mock", .model = "shared" };
+    try s.setScopedModels(&.{swap});
+    try t.expect(try s.cycleModel(.next) == null);
+    try t.expect(s.store.session.entries.items[1].continuation != null);
+    try s.setModel(swap);
+    try t.expect(s.store.session.entries.items[1].continuation == null);
+    var after = try s.prompt("second", null);
+    defer after.deinit(a);
+    try t.expectEqualStrings("after", after.final_text);
 }
