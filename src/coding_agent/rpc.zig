@@ -473,6 +473,7 @@ const Events = struct {
     err: ?anyerror = null,
     messages: std.ArrayList(Message) = .empty,
     previous: ?usize = null,
+    streaming: bool = false,
 
     fn accept(ctx: ?*anyopaque, event: agent.AgentEvent) void {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
@@ -489,6 +490,21 @@ const Events = struct {
     }
 
     fn receive(self: *Events, event: agent.AgentEvent) !void {
+        if (event.kind == .text_delta) {
+            const msg = .{ .role = "assistant", .content = [_]Block{.{ .type = "text", .text = "" }} };
+            if (!self.streaming) {
+                if (self.previous != null) {
+                    try self.endTurn();
+                    try send(self.io, .{ .type = "turn_start" });
+                }
+                try send(self.io, .{ .type = "message_start", .message = msg });
+                self.streaming = true;
+            }
+            // Delta-only updates keep wire traffic linear in the answer length.
+            // The canonical full message is emitted on message_end.
+            try send(self.io, .{ .type = "message_update", .message = msg, .assistantMessageEvent = .{ .type = "text_delta", .contentIndex = @as(usize, 0), .delta = event.text } });
+            return;
+        }
         if (event.kind == .tool_call) {
             const args = try ai.wire.arguments(self.arena, event.text);
             try send(self.io, .{ .type = "tool_execution_start", .toolCallId = event.id, .toolName = event.name, .args = args });
@@ -507,7 +523,9 @@ const Events = struct {
         if (event.kind == .tool_result) {
             try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content }, .isError = event.is_error });
         }
-        try send(self.io, .{ .type = "message_start", .message = message });
+        if (self.streaming and event.kind == .assistant) {
+            self.streaming = false;
+        } else try send(self.io, .{ .type = "message_start", .message = message });
         try send(self.io, .{ .type = "message_end", .message = message });
     }
 };

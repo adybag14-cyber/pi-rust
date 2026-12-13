@@ -16,25 +16,31 @@ pub const GoogleClient = struct {
     model: []const u8,
 
     pub fn client(self: *GoogleClient) ai.ModelClient {
-        return .{ .ptr = self, .completeFn = completeImpl };
+        return .{ .ptr = self, .streamFn = streamImpl, .completeFn = completeImpl };
     }
 
     fn completeImpl(ptr: *anyopaque, gpa: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
         const self: *GoogleClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json);
+        return self.request(gpa, messages, tools_json, null);
+    }
+    fn streamImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ai.sse.Sink) anyerror!ai.ModelResponse {
+        const self: *GoogleClient = @ptrCast(@alignCast(ptr));
+        return self.request(gpa, messages, tools_json, sink);
     }
 
-    fn request(self: *GoogleClient, gpa: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) !ai.ModelResponse {
+    fn request(self: *GoogleClient, gpa: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         const model = if (std.mem.startsWith(u8, self.model, "models/")) self.model[7..] else self.model;
         if (model.len == 0) return error.InvalidModel;
         for (model) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-') return error.InvalidModel;
         const payload = try buildRequestBody(gpa, model, messages, tools_json);
         defer gpa.free(payload);
-        const suffix = try std.fmt.allocPrint(gpa, "models/{s}:generateContent", .{model});
+        const suffix = try std.fmt.allocPrint(gpa, "models/{s}:{s}", .{ model, if (sink == null) "generateContent" else "streamGenerateContent?alt=sse" });
         defer gpa.free(suffix);
         const url = try transport.endpoint(gpa, self.base_url, suffix);
         defer gpa.free(url);
-        const response = try transport.post(gpa, self.io, url, payload, &.{.{ .name = "x-goog-api-key", .value = self.api_key }});
+        const headers = [_]std.http.Header{.{ .name = "x-goog-api-key", .value = self.api_key }};
+        if (sink) |dst| return transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = .google, .sink = dst, .model = model, .turn = messages.len });
+        const response = try transport.post(gpa, self.io, url, payload, &headers);
         defer gpa.free(response);
         return parseForModel(gpa, response, model, messages.len);
     }

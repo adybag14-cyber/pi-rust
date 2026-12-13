@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const ai = @import("root.zig");
 
 pub const max_response_bytes = 16 * 1024 * 1024;
 
@@ -14,6 +15,12 @@ pub fn endpoint(gpa: Allocator, base: []const u8, suffix: []const u8) ![]u8 {
 }
 
 pub fn post(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header) ![]u8 {
+    return request(gpa, io, url, payload, sensitive, false, null);
+}
+pub fn postStream(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, config: ai.sse.Config) !ai.ModelResponse {
+    return request(gpa, io, url, payload, sensitive, true, config);
+}
+fn request(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, comptime streaming: bool, config: ?ai.sse.Config) !(if (streaming) ai.ModelResponse else []u8) {
     for (sensitive) |h| {
         if (h.value.len == 0 or std.mem.indexOfAny(u8, h.value, "\r\n\x00") != null) return error.InvalidHeader;
     }
@@ -53,6 +60,7 @@ pub fn post(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: [
     var transfer_buffer: [256]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, buffer);
+    if (streaming) return ai.sse.read(gpa, reader, config.?);
     return reader.allocRemaining(gpa, .limited(max_response_bytes)) catch |err| switch (err) {
         error.StreamTooLong => error.ResponseTooLarge,
         else => err,

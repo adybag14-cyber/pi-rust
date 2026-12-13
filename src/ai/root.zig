@@ -1,6 +1,7 @@
 //! AI package: multi-provider model clients.
 const std = @import("std");
 
+pub const sse = @import("sse.zig");
 pub const transport = @import("transport.zig");
 pub const wire = @import("wire.zig");
 pub const providers = @import("providers.zig");
@@ -65,8 +66,16 @@ pub const ChatMessage = struct {
 
 pub const ModelClient = struct {
     ptr: *anyopaque,
+    streamFn: ?*const fn (ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ChatMessage, tools_json: []const u8, sink: sse.Sink) anyerror!ModelResponse = null,
     completeFn: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ChatMessage, tools_json: []const u8) anyerror!ModelResponse,
 
+    pub fn stream(self: ModelClient, gpa: std.mem.Allocator, messages: []const ChatMessage, tools_json: []const u8, sink: sse.Sink) !ModelResponse {
+        if (self.streamFn) |f| return f(self.ptr, gpa, messages, tools_json, sink);
+        var result = try self.complete(gpa, messages, tools_json);
+        errdefer result.deinit(gpa);
+        try sink.emit(result.content);
+        return result;
+    }
     pub fn complete(self: ModelClient, gpa: std.mem.Allocator, messages: []const ChatMessage, tools_json: []const u8) !ModelResponse {
         return self.completeFn(self.ptr, gpa, messages, tools_json);
     }

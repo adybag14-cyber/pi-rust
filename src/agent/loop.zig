@@ -17,10 +17,12 @@ pub const AgentConfig = struct {
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
     verbose: bool = false,
+    stream: bool = false,
 };
 
 pub const EventKind = enum {
     user,
+    text_delta,
     assistant,
     tool_call,
     tool_result,
@@ -39,6 +41,15 @@ pub const AgentEvent = struct {
 };
 
 pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
+
+const DeltaBridge = struct {
+    handler: ?EventHandler,
+    ctx: ?*anyopaque,
+    fn receive(raw: ?*anyopaque, part: []const u8) anyerror!void {
+        const self: *DeltaBridge = @ptrCast(@alignCast(raw.?));
+        emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part });
+    }
+};
 
 pub const RunResult = struct {
     final_text: []u8,
@@ -88,7 +99,8 @@ pub fn run(
         const chat = try buildChatMessages(gpa, sess, config);
         defer freeChatMessages(gpa, chat);
 
-        var response = try client.complete(gpa, chat, schemas);
+        var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx };
+        var response = if (config.stream) try client.stream(gpa, chat, schemas, .{ .ptr = &bridge, .emitFn = DeltaBridge.receive }) else try client.complete(gpa, chat, schemas);
         defer response.deinit(gpa);
 
         var tool_calls_json: ?[]u8 = null;

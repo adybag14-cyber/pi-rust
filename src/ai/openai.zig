@@ -15,19 +15,24 @@ pub const OpenAIClient = struct {
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
             .ptr = self,
+            .streamFn = streamImpl,
             .completeFn = completeImpl,
         };
     }
 
     fn completeImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
         const self: *OpenAIClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json);
+        return self.request(gpa, messages, tools_json, null);
+    }
+    fn streamImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ai.sse.Sink) anyerror!ai.ModelResponse {
+        const self: *OpenAIClient = @ptrCast(@alignCast(ptr));
+        return self.request(gpa, messages, tools_json, sink);
     }
 
-    fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) !ai.ModelResponse {
+    fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         const payload = switch (self.api) {
-            .chat => try buildRequestBody(gpa, self.model, messages, tools_json),
-            .responses => try responses.buildRequestBody(gpa, self.model, messages, tools_json),
+            .chat => try requestBody(gpa, self.model, messages, tools_json, sink != null),
+            .responses => try responses.requestBody(gpa, self.model, messages, tools_json, sink != null),
         };
         defer gpa.free(payload);
         const path = if (self.api == .chat) "chat/completions" else "responses";
@@ -35,7 +40,9 @@ pub const OpenAIClient = struct {
         defer gpa.free(url);
         const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{self.api_key});
         defer gpa.free(authorization);
-        const result = try ai.transport.post(gpa, self.io, url, payload, &.{.{ .name = "authorization", .value = authorization }});
+        const headers = [_]std.http.Header{.{ .name = "authorization", .value = authorization }};
+        if (sink) |dst| return ai.transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = if (self.api == .chat) .chat else .responses, .sink = dst });
+        const result = try ai.transport.post(gpa, self.io, url, payload, &headers);
         defer gpa.free(result);
         return switch (self.api) {
             .chat => parseOpenAIResponse(gpa, result),
@@ -94,6 +101,9 @@ pub fn buildRequestBody(
     messages: []const ai.ChatMessage,
     tools_json: []const u8,
 ) ![]u8 {
+    return requestBody(gpa, model, messages, tools_json, false);
+}
+fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool) ![]u8 {
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     var body: std.Io.Writer.Allocating = .init(gpa);
@@ -102,6 +112,7 @@ pub fn buildRequestBody(
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
+    if (streaming) try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
     try w.writeAll(",\"messages\":[");
     for (messages, 0..) |msg, i| {
         if (i > 0) try w.writeAll(",");

@@ -13,25 +13,32 @@ pub const AnthropicClient = struct {
     pub fn client(self: *AnthropicClient) ai.ModelClient {
         return .{
             .ptr = self,
+            .streamFn = streamImpl,
             .completeFn = completeImpl,
         };
     }
 
     fn completeImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
         const self: *AnthropicClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json);
+        return self.request(gpa, messages, tools_json, null);
+    }
+    fn streamImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ai.sse.Sink) anyerror!ai.ModelResponse {
+        const self: *AnthropicClient = @ptrCast(@alignCast(ptr));
+        return self.request(gpa, messages, tools_json, sink);
     }
 
-    fn request(self: *AnthropicClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) !ai.ModelResponse {
-        const payload = try buildRequestBody(gpa, self.model, messages, tools_json);
+    fn request(self: *AnthropicClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
+        const payload = try requestBody(gpa, self.model, messages, tools_json, sink != null);
         defer gpa.free(payload);
 
         const url = try ai.transport.endpoint(gpa, self.base_url, "v1/messages");
         defer gpa.free(url);
-        const result = try ai.transport.post(gpa, self.io, url, payload, &.{
+        const headers = [_]std.http.Header{
             .{ .name = "x-api-key", .value = self.api_key },
             .{ .name = "anthropic-version", .value = "2023-06-01" },
-        });
+        };
+        if (sink) |dst| return ai.transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = .anthropic, .sink = dst });
+        const result = try ai.transport.post(gpa, self.io, url, payload, &headers);
         defer gpa.free(result);
         return parseAnthropicResponse(gpa, result);
     }
@@ -94,12 +101,16 @@ pub fn buildRequestBody(
     messages: []const ai.ChatMessage,
     tools_json: []const u8,
 ) ![]u8 {
+    return requestBody(gpa, model, messages, tools_json, false);
+}
+fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(gpa);
     errdefer body.deinit();
     const w = &body.writer;
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
+    if (streaming) try w.writeAll(",\"stream\":true");
     try w.writeAll(",\"max_tokens\":8192");
 
     var system_parts: std.ArrayList([]const u8) = .empty;

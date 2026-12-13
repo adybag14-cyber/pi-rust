@@ -40,6 +40,7 @@ pub const Args = struct {
     list_models_query: ?[]const u8 = null,
     offline: bool = false,
     verbose: bool = false,
+    stream: bool = false,
     approve: ?bool = null,
     mock_script: ?[]const u8 = null,
     file_args: std.ArrayList([]const u8) = .empty,
@@ -194,6 +195,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
                 i += 1;
             }
             result.list_models = true;
+        } else if (std.mem.eql(u8, arg, "--stream")) {
+            result.stream = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             result.verbose = true;
         } else if (std.mem.eql(u8, arg, "--approve") or std.mem.eql(u8, arg, "-a")) {
@@ -281,6 +284,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --no-prompt-templates      Disable prompt templates
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
+        \\  --stream                   Incremental provider text (SSE)
         \\  --verbose                  Verbose tool output
         \\  --offline                  Require --mock-script / PI_MOCK_SCRIPT
         \\  -a, --approve              Trust project-local .pi resources

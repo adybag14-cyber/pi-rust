@@ -40,6 +40,7 @@ pub const JsonEmitter = struct {
         const self: *JsonEmitter = @ptrCast(@alignCast(ctx.?));
         const kind = switch (event.kind) {
             .user => "user",
+            .text_delta => "text_delta",
             .assistant => "assistant",
             .tool_call => "tool_call",
             .tool_result => "tool_result",
@@ -58,13 +59,21 @@ pub const JsonEmitter = struct {
 pub const PrintEmitter = struct {
     io: Io,
     verbose: bool = false,
+    stream: bool = false,
+    has_text: bool = false,
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
         switch (event.kind) {
+            .text_delta => {
+                self.has_text = true;
+                tui_render.writeAll(self.io, event.text) catch {};
+            },
             .assistant => {
-                // Intermediate assistant turns only when verbose; final text is printed by caller.
-                if (self.verbose) tui_render.renderAssistant(self.io, event.text) catch {};
+                if (self.stream) {
+                    if (self.has_text) tui_render.writeAll(self.io, "\n") catch {};
+                    self.has_text = false;
+                } else if (self.verbose) tui_render.renderAssistant(self.io, event.text) catch {};
             },
             .tool_call => {
                 if (self.verbose) tui_render.renderToolCall(self.io, event.name, event.text) catch {};

@@ -504,6 +504,16 @@ class Cli(unittest.TestCase):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 seen.append((self.path, self.headers, json.loads(body)))
                 status, reply = replies.pop(0) if replies else (500, {})
+                if callable(reply):
+                    reply(self)
+                    return
+                if isinstance(reply, bytes):
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
                 data = json.dumps(reply).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -518,6 +528,157 @@ class Cli(unittest.TestCase):
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}/", seen
+
+    @staticmethod
+    def sse(*frames):
+        return "".join("data: " + (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
+                       + "\r\n\r\n" for v in frames).encode()
+
+    def test_chat_stream_releases_text_before_server_finishes(self):
+        first = self.sse({"choices": [{"delta": {"content": "early"}}]})
+        last = self.sse({"choices": [{"delta": {"content": " result"}, "finish_reason": "stop"}]},
+                        {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}, "[DONE]")
+        release = threading.Event()
+        observed = []
+
+        def gated(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(first) + len(last)))
+            handler.end_headers()
+            handler.wfile.write(first)
+            handler.wfile.flush()
+            # If the client buffers the entire body, this times out and the test fails.
+            observed.append(release.wait(4))
+            handler.wfile.write(last)
+
+        url, seen = self.endpoint([(200, gated)])
+        with subprocess.Popen([PI, "--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                               "--stream", "--session", "chat.jsonl", "-p", "hello"],
+                              cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            chunk = proc.stdout.read(5)
+            release.set()
+            rest, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(observed, [True])
+        self.assertEqual(chunk, b"early")
+        self.assertEqual(rest.strip(), b"result")
+        self.assertTrue(seen[0][2]["stream"])
+        self.assertTrue(seen[0][2]["stream_options"]["include_usage"])
+        answer = self.rows(self.root / "chat.jsonl")[-1]
+        self.assertEqual(answer["content"], "early result")
+        self.assertEqual(answer["usage"]["totalTokens"], 5)
+
+    def test_stream_chat_fragments_and_no_partial_execution(self):
+        def part(delta, reason=None):
+            return {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+
+        call = {"index": 0, "id": "c1", "type": "function",
+                "function": {"name": "wr", "arguments": '{"path":"safe.txt",'}}
+        rest = {"index": 0, "function": {"name": "ite", "arguments": '"content":"fixture"}'}}
+        start = part({"tool_calls": [call]})
+        end = part({"tool_calls": [rest]}, "tool_calls")
+        for bad in (self.sse(start, end), self.sse(start, end, {"error": {"message": "not-public"}}),
+                    self.sse(start, part({}, "length"), "[DONE]"), self.sse(start, "[DONE]")):
+            url, _ = self.endpoint([(200, bad)])
+            p = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                        "--stream", "--no-session", "-p", "hello", mock=False, ok=False)
+            self.assertFalse((self.root / "safe.txt").exists())
+            self.assertNotIn("not-public", p.stderr + p.stdout)
+        url, seen = self.endpoint([
+            (200, self.sse(start, end, "[DONE]")),
+            (200, self.sse(part({"content": "do"}), part({"content": "ne"}, "stop"), "[DONE]")),
+        ])
+        p = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                    "--stream", "--mode", "rpc", "--no-session", mock=False,
+                    stdin='{"type":"prompt","message":"hello"}\n')
+        self.assertEqual((self.root / "safe.txt").read_text(), "fixture")
+        self.assertEqual(seen[1][2]["messages"][-1]["tool_call_id"], "c1")
+        events = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([e["assistantMessageEvent"]["delta"] for e in events
+                          if e["type"] == "message_update"], ["do", "ne"])
+        self.assertEqual(sum(e["type"] == "message_start" for e in events), 4)
+        self.assertEqual(sum(e["type"] == "message_end" for e in events), 4)
+        self.assertEqual(events[-1]["type"], "agent_end")
+        self.assertEqual(events[-1]["messages"][-1]["content"][0]["text"], "done")
+
+    def test_stream_responses_uses_authoritative_completion_only(self):
+        call = {"type": "function_call", "call_id": "id1", "name": "read",
+                "status": "completed", "arguments": '{"path":"input.txt"}'}
+        message = {"type": "message", "content": [{"type": "output_text", "text": "olé!"}]}
+
+        def finish(item):
+            return {"type": "response.completed", "response": {
+                "status": "completed", "output": [item], "usage": {"input_tokens": 11, "output_tokens": 3},
+            }}
+
+        (self.root / "input.txt").write_text("fixture")
+        url, seen = self.endpoint([
+            (200, self.sse({"type": "response.created"}, finish(call))),
+            (200, self.sse({"type": "response.output_text.delta", "delta": "olé"},
+                           {"type": "response.output_text.delta", "delta": "!"}, finish(message))),
+        ])
+        p = self.pi("--provider", "openai", "--api", "openai-responses", "--base-url", url,
+                    "--stream", "--api-key", "dummy", "--mode", "json", "--session", "answer.jsonl",
+                    "hey", mock=False)
+        self.assertTrue(seen[0][2]["stream"])
+        self.assertFalse(seen[0][2]["store"])
+        self.assertEqual(seen[-1][2]["input"][-1]["output"], "fixture")
+        events = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([e["text"] for e in events if e["type"] == "text_delta"], ["olé", "!"])
+        self.assertEqual(self.rows(self.root / "answer.jsonl")[-1]["usage"]["totalTokens"], 14)
+
+    def test_anthropic_stream_reassembles_tool_arguments_and_usage(self):
+        begin = {"type": "message_start", "message": {"usage": {"input_tokens": 17, "output_tokens": 1}}}
+        stop = {"type": "content_block_stop", "index": 0}
+        done = {"type": "message_stop"}
+
+        def start(block):
+            return {"type": "content_block_start", "index": 0, "content_block": block}
+
+        def piece(delta):
+            return {"type": "content_block_delta", "index": 0, "delta": delta}
+
+        def finish(reason):
+            return {"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 4}}
+
+        (self.root / "input.txt").write_text("data")
+        first = self.sse(begin, start({"type": "tool_use", "id": "x", "name": "read", "input": {}}),
+                         piece({"type": "input_json_delta", "partial_json": '{"path":"in'}),
+                         piece({"type": "input_json_delta", "partial_json": 'put.txt"}'}),
+                         stop, finish("tool_use"), done)
+        last = self.sse(begin, start({"type": "text", "text": ""}), {"type": "ping"},
+                        piece({"type": "text_delta", "text": "fin"}), stop, finish("end_turn"), done)
+        url, seen = self.endpoint([(200, first), (200, last)])
+        p = self.pi("--provider", "anthropic", "--base-url", url, "--api-key", "dummy", "--stream",
+                    "--session", "anthropic.jsonl", "-p", "hello", mock=False)
+        self.assertEqual(p.stdout.strip(), "fin")
+        self.assertTrue(seen[0][2]["stream"])
+        self.assertEqual(seen[1][2]["messages"][-1]["content"][0]["tool_use_id"], "x")
+        self.assertEqual(self.rows(self.root / "anthropic.jsonl")[-1]["usage"]["totalTokens"], 21)
+
+    def test_google_stream_visible_text_and_opaque_signatures(self):
+        def chunk(parts, final=False):
+            candidate = {"content": {"parts": parts}}
+            if final:
+                candidate["finishReason"] = "STOP"
+            return {"candidates": [candidate]}
+
+        first = self.sse(chunk([{"functionCall": {"name": "read", "args": {"path": "answers.json"}},
+                                  "thoughtSignature": "opaque-fixture"}], True))
+        last = self.sse(chunk([{"thought": True, "text": "not-for-display"}]),
+                        chunk([{"text": "go"}]), chunk([{"text": "od"}], True))
+        url, seen = self.endpoint([(200, first), (200, last)])
+        p = self.pi("--provider", "google", "--base-url", url, "--api-key", "dummy",
+                    "--model", "gemini-3-fixture", "--stream", "--session", "google.jsonl",
+                    "-p", "hello", mock=False)
+        self.assertEqual(p.stdout.strip(), "good")
+        self.assertEqual(seen[0][0], "/models/gemini-3-fixture:streamGenerateContent?alt=sse")
+        self.assertIn("opaque-fixture", json.dumps(seen[1][2]))
+        stored = (self.root / "google.jsonl").read_text()
+        self.assertNotIn("not-for-display", stored)
+        self.assertNotIn("opaque-fixture", stored)
 
     def provider_turn(self, provider, replies, *extra):
         url, seen = self.endpoint([(200, reply) for reply in replies])

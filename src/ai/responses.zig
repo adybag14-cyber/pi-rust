@@ -28,6 +28,9 @@ const Function = struct {
 };
 
 pub fn buildRequestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8) ![]u8 {
+    return requestBody(gpa, model, messages, tools_json, false);
+}
+pub fn requestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool) ![]u8 {
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     const arena = tmp.allocator();
@@ -69,7 +72,7 @@ pub fn buildRequestBody(gpa: Allocator, model: []const u8, messages: []const ai.
     return std.json.Stringify.valueAlloc(gpa, .{
         .model = model,
         .store = false,
-        .stream = false,
+        .stream = streaming,
         .instructions = if (instructions.items.len == 0) null else try std.mem.join(arena, "\n\n", instructions.items),
         .input = input.items,
         .tools = if (tools.items.len == 0) null else tools.items,

@@ -267,6 +267,7 @@ fn start(init: std.process.Init) !void {
         .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
         .verbose = cli.verbose,
+        .stream = cli.stream,
     };
 
     var live = coding.live_state.LiveState{
@@ -325,11 +326,11 @@ fn start(init: std.process.Init) !void {
             defer result.deinit(gpa);
             hit_limit = result.hit_turn_limit;
         } else {
-            var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose };
+            var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
             hit_limit = result.hit_turn_limit;
-            if (!cli.verbose and !hit_limit) try tui.render.printLine(io, result.final_text);
+            if (!cli.stream and !cli.verbose and !hit_limit) try tui.render.printLine(io, result.final_text);
         }
 
         try store.save(io);
@@ -431,14 +432,14 @@ fn runOne(
     agent_cfg: agent.AgentConfig,
     verbose: bool,
 ) !void {
-    var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose };
+    var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
     var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
     defer result.deinit(gpa);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
     }
-    if (!verbose) try tui.render.printLine(io, result.final_text);
+    if (!agent_cfg.stream and !verbose) try tui.render.printLine(io, result.final_text);
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
