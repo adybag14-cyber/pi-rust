@@ -481,18 +481,17 @@ fn start(init: std.process.Init) !void {
         var hit_limit = false;
         if (cli.mode == .json) {
             var emitter = coding.modes.JsonEmitter{ .io = io };
-            var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
+            var result = try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &emitter);
             defer result.deinit(gpa);
             hit_limit = result.hit_turn_limit;
         } else {
             var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
-            var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
+            var result = try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &emitter);
             defer result.deinit(gpa);
             hit_limit = result.hit_turn_limit;
             if (!cli.stream and !cli.verbose and !hit_limit) try tui.render.printLine(io, result.final_text);
         }
 
-        try store.save(io);
         if (hit_limit) return error.TurnLimit;
         return;
     }
@@ -647,7 +646,7 @@ fn runOne(
         return;
     }
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
-    var result = agent.runStored(gpa, io, cwd, client, store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter) catch |err| switch (err) {
+    var result = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter) catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             if (emitter.has_text) try tui.render.writeAll(io, "\n");
             try tui.render.printLine(io, "Model request cancelled.");

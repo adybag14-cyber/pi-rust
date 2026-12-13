@@ -1648,6 +1648,28 @@ class Cli(unittest.TestCase):
         p = self.pi("--mode", "rpc", *flags, stdin=stream + "\n")
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    def test_broken_output_stops_tool_dispatch_and_never_redirects_private_output(self):
+        self.answers({"chunks": ["private-turn-value"],
+                      "tool_calls": [{"id": "c", "name": "write",
+                                      "arguments": {"path": "must-not-exist", "content": "x"}}]}, "finished")
+        for flags in (("--mode", "json"), ("--mode", "json", "--event-format", "pi"),
+                      ("-p", "--verbose"), ("-p", "--stream"), ("-p", "--stream", "--request-timeout-ms", "2000")):
+            with self.subTest(flags=flags):
+                read, sink = os.pipe()
+                os.close(read)
+                try:
+                    result = subprocess.run([PI, "--offline", "--mock-script", str(self.script),
+                                             "--no-session", "--tools", "write", *flags, "private-input-value"],
+                                            cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, stdout=sink,
+                                            stderr=subprocess.PIPE, timeout=10)
+                finally:
+                    os.close(sink)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "must-not-exist").exists())
+                self.assertNotIn(b"private-turn-value", result.stderr)
+                self.assertNotIn(b"private-input-value", result.stderr)
+                self.assertNotIn(b"panic", result.stderr.lower())
+
     def test_external_edit_stops_stale_tool_batch_and_later_prompts_until_reload(self):
         path = self.root / "shared.jsonl"
         self.pi("--session", path, "--name", "first", "-i", stdin="a\nb\nc\nd\n/quit\n")

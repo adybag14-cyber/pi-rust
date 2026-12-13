@@ -303,7 +303,10 @@ fn complete(
             if (err != error.ProviderRateLimited and err != error.ProviderUnavailable) return @as(anyerror!ai.ModelResponse, err);
             attempt += 1;
             const delay = policy.delay(attempt);
-            if (config.inbox) |q| try q.beginRetry();
+            // A foreground terminal may also have an inbox solely for
+            // cancelling failed output. Keep its keyboard driver active.
+            const retry_queue = if (config.request_monitor == null) config.inbox else null;
+            if (retry_queue) |q| try q.beginRetry();
             emit(bridge.handler, bridge.ctx, .{
                 .kind = .auto_retry_start,
                 .attempt = attempt,
@@ -311,9 +314,10 @@ fn complete(
                 .delay_ms = delay,
                 .text = @errorName(err),
             });
-            if (config.inbox) |q| {
+            if (retry_queue) |q| {
                 try q.waitRetry(delay);
             } else if (config.request_monitor) |monitor| {
+                if (config.inbox) |q| if (q.aborted()) return error.Aborted;
                 try monitor.delay(io, delay);
             } else try io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
             turns.* += 1;

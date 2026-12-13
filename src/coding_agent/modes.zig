@@ -4,7 +4,49 @@ const Io = std.Io;
 const agent_loop = @import("../agent/loop.zig");
 const tui_render = @import("../tui/render.zig");
 
+const Inbox = @import("../agent/inbox.zig").Inbox;
+
+/// The ordinary CLI has no input queue, but uses the same cooperative abort
+/// path as RPC if its output disappears. Do not continue a tool loop after an
+/// observed write failure or redirect sensitive output to stderr.
+pub fn runVisible(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: agent_loop.AgentConfig,
+    emitter: anytype,
+) !agent_loop.RunResult {
+    std.debug.assert(config.inbox == null);
+    var queue = Inbox{ .io = io, .gpa = gpa };
+    defer queue.deinit();
+    queue.begin(0);
+    defer queue.finish();
+    var cfg = config;
+    cfg.inbox = &queue;
+    emitter.delivery = .{ .queue = &queue };
+    defer emitter.delivery.queue = null;
+    const Handler = @TypeOf(emitter.*);
+    var result = agent_loop.runStored(gpa, io, cwd, client, store, prompt, cfg, Handler.onEvent, emitter) catch |err| return emitter.delivery.err orelse err;
+    errdefer result.deinit(gpa);
+    if (emitter.delivery.err) |err| return err;
+    return result;
+}
+
+const Delivery = struct {
+    queue: ?*Inbox = null,
+    err: ?anyerror = null,
+
+    fn failed(self: *Delivery, err: anyerror) void {
+        self.err = err;
+        if (self.queue) |q| _ = q.abort();
+    }
+};
+
 pub const JsonEmitter = struct {
+    delivery: Delivery = .{},
     io: Io,
 
     pub fn emit(self: JsonEmitter, kind: []const u8, fields: anytype) !void {
@@ -38,34 +80,38 @@ pub const JsonEmitter = struct {
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *JsonEmitter = @ptrCast(@alignCast(ctx.?));
+        if (self.delivery.err == null) self.render(event) catch |err| self.delivery.failed(err);
+    }
+
+    fn render(self: *JsonEmitter, event: agent_loop.AgentEvent) !void {
         const kind = switch (event.kind) {
             .user => "user",
             .text_delta => "text_delta",
             .assistant => "assistant",
             .tool_call => "tool_call",
             .tool_result => "tool_result",
-            .compaction_start => return self.emit("compaction_start", .{ .reason = @as([]const u8, "threshold") }) catch {},
+            .compaction_start => return self.emit("compaction_start", .{ .reason = @as([]const u8, "threshold") }),
             .compaction_end => return self.emit("compaction_end", .{
                 .reason = @as([]const u8, "threshold"),
                 .changed = event.compacted != null,
                 .isError = event.is_error,
-            }) catch {},
+            }),
             .auto_retry_start => return self.emit("auto_retry_start", .{
                 .attempt = event.attempt,
                 .maxAttempts = event.max_attempts,
                 .delayMs = event.delay_ms,
                 .errorMessage = event.text,
-            }) catch {},
+            }),
             .auto_retry_end => return self.emit("auto_retry_end", .{
                 .success = !event.is_error,
                 .attempt = event.attempt,
                 .finalError = event.text,
-            }) catch {},
+            }),
             .done => "done",
             .turn_limit => "turn_limit",
         };
         if (event.details) |details| {
-            self.emit(kind, .{
+            try self.emit(kind, .{
                 .text = event.text,
                 .name = event.name,
                 .id = event.id,
@@ -73,19 +119,20 @@ pub const JsonEmitter = struct {
                 .diff = details.diff,
                 .firstChangedLine = details.firstChangedLine,
                 .truncated = details.truncated,
-            }) catch {};
+            });
             return;
         }
-        self.emit(kind, .{
+        try self.emit(kind, .{
             .text = event.text,
             .name = event.name,
             .id = event.id,
             .isError = event.is_error,
-        }) catch {};
+        });
     }
 };
 
 pub const PrintEmitter = struct {
+    delivery: Delivery = .{},
     io: Io,
     verbose: bool = false,
     stream: bool = false,
@@ -93,29 +140,33 @@ pub const PrintEmitter = struct {
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
+        if (self.delivery.err == null) self.render(event) catch |err| self.delivery.failed(err);
+    }
+
+    fn render(self: *PrintEmitter, event: agent_loop.AgentEvent) !void {
         switch (event.kind) {
             .auto_retry_start => std.debug.print("pi: retry {d}/{d} after {d} ms ({s})\n", .{
                 event.attempt, event.max_attempts, event.delay_ms, event.text,
             }),
             .text_delta => {
                 self.has_text = true;
-                tui_render.writeText(self.io, event.text) catch {};
+                try tui_render.writeText(self.io, event.text);
             },
             .assistant => {
                 if (self.stream) {
-                    if (self.has_text) tui_render.writeAll(self.io, "\n") catch {};
+                    if (self.has_text) try tui_render.writeAll(self.io, "\n");
                     self.has_text = false;
-                } else if (self.verbose) tui_render.renderAssistant(self.io, event.text) catch {};
+                } else if (self.verbose) try tui_render.renderAssistant(self.io, event.text);
             },
             .tool_call => {
-                if (self.verbose) tui_render.renderToolCall(self.io, event.name, event.text) catch {};
+                if (self.verbose) try tui_render.renderToolCall(self.io, event.name, event.text);
             },
             .tool_result => {
                 if (self.verbose) {
-                    tui_render.renderToolResult(self.io, event.name, event.text, event.is_error) catch {};
+                    try tui_render.renderToolResult(self.io, event.name, event.text, event.is_error);
                     if (event.details) |details| {
-                        tui_render.writeText(self.io, details.diff) catch {};
-                        if (details.truncated) tui_render.printLine(self.io, "[edit preview truncated]") catch {};
+                        try tui_render.writeText(self.io, details.diff);
+                        if (details.truncated) try tui_render.printLine(self.io, "[edit preview truncated]");
                     }
                 }
             },
@@ -145,6 +196,7 @@ pub fn parseRpcLine(gpa: std.mem.Allocator, line: []const u8) !RpcRequest {
     errdefer gpa.free(id);
     if (method_v != .string) return error.InvalidRpc;
     var prompt: ?[]const u8 = null;
+    errdefer if (prompt) |p| gpa.free(p);
     if (parsed.value.object.get("params")) |params| {
         if (params == .object) {
             if (params.object.get("prompt") orelse params.object.get("text")) |p| {
