@@ -14,6 +14,9 @@ pub const SessionEntry = struct {
     is_error: bool = false,
     usage: ?Usage = null,
     timestamp_ms: ?i64 = null,
+    api: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
     /// Provider-specific opaque replay data. Never saved, exported or sent over RPC.
     continuation: ?[]const u8 = null,
 
@@ -30,9 +33,18 @@ pub const SessionEntry = struct {
         errdefer if (tool_call_id) |v| gpa.free(v);
         const tool_name = if (self.tool_name) |v| try gpa.dupe(u8, v) else null;
         errdefer if (tool_name) |v| gpa.free(v);
+        const api = if (self.api) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (api) |v| gpa.free(v);
+        const provider = if (self.provider) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (provider) |v| gpa.free(v);
+        const model = if (self.model) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (model) |v| gpa.free(v);
         const continuation = if (self.continuation) |v| try gpa.dupe(u8, v) else null;
         errdefer if (continuation) |v| gpa.free(v);
         return .{
+            .api = api,
+            .provider = provider,
+            .model = model,
             .continuation = continuation,
             .tool_name = tool_name,
             .is_error = self.is_error,
@@ -52,6 +64,9 @@ pub const SessionEntry = struct {
         if (self.parent_id) |p| gpa.free(p);
         gpa.free(self.role);
         gpa.free(self.content);
+        if (self.api) |v| gpa.free(v);
+        if (self.provider) |v| gpa.free(v);
+        if (self.model) |v| gpa.free(v);
         if (self.continuation) |t| gpa.free(t);
         if (self.tool_name) |t| gpa.free(t);
         if (self.tool_call_id) |t| gpa.free(t);
@@ -235,9 +250,15 @@ pub const Session = struct {
             try line.writer.writeAll(",\"content\":");
             try std.json.Stringify.value(e.content, .{}, &line.writer);
             if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
+            inline for (.{ "api", "provider", "model" }) |key| {
+                if (@field(e, key)) |value| {
+                    try line.writer.writeAll(",\"" ++ key ++ "\":");
+                    try std.json.Stringify.value(value, .{}, &line.writer);
+                }
+            }
             if (e.usage) |usage| {
                 try line.writer.writeAll(",\"usage\":");
-                try std.json.Stringify.value(usage, .{}, &line.writer);
+                try std.json.Stringify.value(usage, .{ .emit_null_optional_fields = false }, &line.writer);
             }
             if (e.tool_name) |name| {
                 try line.writer.writeAll(",\"toolName\":");
@@ -343,6 +364,9 @@ pub const Session = struct {
                     .tool_name = try optionalString(obj, "toolName"),
                     .is_error = if (obj.get("isError")) |v| if (v == .bool) v.bool else return error.InvalidSession else false,
                     .usage = Usage.parse(obj.get("usage"), .pi),
+                    .api = try optionalString(obj, "api"),
+                    .provider = try optionalString(obj, "provider"),
+                    .model = try optionalString(obj, "model"),
                     .timestamp_ms = if (obj.get("timestamp")) |v| if (v == .integer) v.integer else return error.InvalidSession else null,
                     .tool_calls_json = calls_json,
                 });

@@ -51,6 +51,15 @@ fn start(init: std.process.Init) !void {
 
     const cwd = try std.process.currentPathAlloc(io, arena);
 
+    if (cli.archive_path) |input| {
+        if (cli.messages.items.len != 1) return error.ExpectedSingleOutputPath;
+        var archived = try agent.session.Session.load(gpa, io, input);
+        defer archived.deinit();
+        try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
+        try tui.render.printLine(io, "Exported active branch in Pi v3 format.");
+        return;
+    }
+
     // Upstream export is a local file operation, not a model request. Preserve
     // the older --session INPUT --export OUTPUT spelling as well.
     if (cli.export_path) |ep| {
@@ -261,6 +270,14 @@ fn start(init: std.process.Init) !void {
 
     // Mutable agent config so /reload can update prompts for subsequent turns
     var agent_cfg = agent.AgentConfig{
+        .api = switch (provider) {
+            .mock => "mock",
+            .openai => if (responses_api) "openai-responses" else "openai-completions",
+            .anthropic => "anthropic-messages",
+            .google => "google-generative-ai",
+        },
+        .model = model,
+        .provider = provider.name(),
         .max_turns = max_turns,
         .auto_compact = settings.auto_compaction,
         .system_prompt = owned_system.?,

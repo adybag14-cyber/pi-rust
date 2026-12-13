@@ -59,57 +59,9 @@ const Request = struct {
     }
 };
 
-const Block = struct {
-    type: []const u8,
-    text: ?[]const u8 = null,
-    id: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    arguments: ?Value = null,
-};
-
-const Message = struct {
-    role: []const u8,
-    content: []const Block,
-    timestamp: ?i64,
-    usage: ?ai.Usage,
-    stopReason: ?[]const u8 = null,
-    toolCallId: ?[]const u8 = null,
-    toolName: ?[]const u8 = null,
-    isError: ?bool = null,
-
-    fn from(arena: Allocator, e: *const session.SessionEntry) !Message {
-        var blocks: std.ArrayList(Block) = .empty;
-        if (e.content.len != 0 or e.tool_calls_json == null) {
-            try blocks.append(arena, .{ .type = "text", .text = e.content });
-        }
-        if (e.tool_calls_json) |raw| {
-            const calls = try std.json.parseFromSliceLeaky(Value, arena, raw, .{});
-            if (calls != .array) return error.InvalidToolCalls;
-            for (calls.array.items) |call| {
-                const f = try field(call, "function");
-                const args = try ai.wire.arguments(arena, try str(f, "arguments"));
-                if (args != .object) return error.InvalidToolArguments;
-                try blocks.append(arena, .{
-                    .type = "toolCall",
-                    .id = try str(call, "id"),
-                    .name = try str(f, "name"),
-                    .arguments = args,
-                });
-            }
-        }
-        const tool = eq(e.role, "tool");
-        return .{
-            .role = if (tool) "toolResult" else e.role,
-            .content = blocks.items,
-            .toolCallId = e.tool_call_id,
-            .toolName = e.tool_name,
-            .isError = if (tool) e.is_error else null,
-            .timestamp = e.timestamp_ms,
-            .usage = e.usage,
-            .stopReason = if (eq(e.role, "assistant")) if (e.tool_calls_json != null) "toolUse" else "stop" else null,
-        };
-    }
-};
+const archive = @import("pi_archive.zig");
+const Block = archive.Block;
+const Message = archive.Message;
 
 const Entry = struct {
     type: []const u8 = "message",
@@ -406,6 +358,11 @@ pub const Server = struct {
             self.live.agent_cfg.auto_compact = enabled.bool;
             return req.ok({});
         }
+        if (eq(cmd, "export_jsonl")) {
+            const path = try str(obj, "outputPath");
+            try archive.writeFile(self.live.gpa, io, sess, path);
+            return req.ok(.{ .path = path, .version = @as(usize, 3), .activeBranchOnly = true });
+        }
         if (eq(cmd, "export_html")) {
             const path = if (obj.object.contains("outputPath")) try str(obj, "outputPath") else "session.html";
             try html.writeFile(arena, io, sess, self.store.path, path);
@@ -423,6 +380,9 @@ pub const Server = struct {
         var results: usize = 0;
         var reported: usize = 0;
         var usage = ai.Usage{};
+        var cost: f64 = 0;
+        var priced: usize = 0;
+        var billed: usize = 0;
         for (sess.entries.items) |e| {
             if (eq(e.role, "user")) users += 1;
             if (eq(e.role, "assistant")) assistants += 1;
@@ -433,8 +393,14 @@ pub const Server = struct {
                 calls += list.array.items.len;
             }
             if (e.usage) |u| {
+                if (!eq(e.role, "assistant")) continue;
                 reported += 1;
                 usage.add(u);
+                if (u.cost) |c| {
+                    priced += 1;
+                    cost += c.total;
+                    if (c.totalFromProvider) billed += 1;
+                }
             }
         }
         return req.ok(.{
@@ -448,7 +414,9 @@ pub const Server = struct {
             .tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.totalTokens },
             .usageRecords = reported,
             .usageComplete = reported == assistants,
-            .cost = @as(Value, .null),
+            .cost = if (priced == assistants and assistants > 0 and std.math.isFinite(cost)) Value{ .float = cost } else Value.null,
+            .costRecords = priced,
+            .providerBilledRecords = billed,
         });
     }
 

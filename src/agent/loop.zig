@@ -18,6 +18,9 @@ pub const AgentConfig = struct {
     tool_filter: tools.ToolFilter = .{},
     verbose: bool = false,
     stream: bool = false,
+    api: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
 };
 
 pub const EventKind = enum {
@@ -116,6 +119,9 @@ pub fn run(
             .role = "assistant",
             .content = response.content,
             .tool_calls_json = tool_calls_json,
+            .api = config.api,
+            .provider = config.provider,
+            .model = config.model,
             .usage = response.usage,
             .continuation = response.continuation,
             .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),

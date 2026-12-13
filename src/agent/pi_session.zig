@@ -177,6 +177,15 @@ fn addMessage(s: *Session, arena: Allocator, role: []const u8, msg: Value, conte
         }
     } else return error.InvalidSession;
     if (calls.written().len > 0) try calls.writer.writeByte(']');
+    const usage_known = msg.object.get("piZigUsageKnown") orelse Value{ .bool = true };
+    const time_known = msg.object.get("piZigTimestampKnown") orelse Value{ .bool = true };
+    if (time_known != .bool) return error.InvalidSession;
+    const cost_known = msg.object.get("piZigCostKnown") orelse Value{ .bool = true };
+    if (usage_known != .bool or cost_known != .bool) return error.InvalidSession;
+    var usage = if (usage_known.bool) @import("../ai/usage.zig").Usage.parse(msg.object.get("usage"), .pi) else null;
+    if (!cost_known.bool) if (usage) |*u| {
+        u.cost = null;
+    };
     const normalized_role = if (tool) "tool" else if (assistant) "assistant" else "user";
     _ = try s.append(.{
         .id = "",
@@ -187,8 +196,11 @@ fn addMessage(s: *Session, arena: Allocator, role: []const u8, msg: Value, conte
         .tool_calls_json = if (calls.written().len > 0) calls.written() else null,
         .tool_name = if (tool and msg.object.contains("toolName")) try string(msg, "toolName") else null,
         .is_error = if (msg.object.get("isError")) |v| v == .bool and v.bool else false,
-        .usage = @import("../ai/usage.zig").Usage.parse(msg.object.get("usage"), .pi),
-        .timestamp_ms = if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
+        .usage = usage,
+        .api = if (assistant and msg.object.contains("api")) try string(msg, "api") else null,
+        .provider = if (assistant and msg.object.contains("provider")) try string(msg, "provider") else null,
+        .model = if (assistant and msg.object.contains("model")) try string(msg, "model") else null,
+        .timestamp_ms = if (!time_known.bool) null else if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
     });
 }
 

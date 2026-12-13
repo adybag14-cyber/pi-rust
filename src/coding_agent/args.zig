@@ -31,6 +31,7 @@ pub const Args = struct {
     read_only: bool = false,
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
+    archive_path: ?[]const u8 = null,
     no_skills: bool = false,
     skills: std.ArrayList([]const u8) = .empty,
     prompt_templates: std.ArrayList([]const u8) = .empty,
@@ -171,6 +172,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
                     i += 1;
                 }
             }
+        } else if (std.mem.eql(u8, arg, "--export-jsonl")) {
+            i += 1;
+            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            result.archive_path = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--export")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -219,6 +224,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             try result.messages.append(arena, arg);
         }
     }
+    if (result.archive_path != null and (result.export_path != null or result.session != null or result.file_args.items.len != 0 or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
@@ -276,6 +282,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nt, --no-tools            Disable all tools
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt
+        \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
         \\  --export <in.jsonl> [out]  Offline active-branch HTML export
         \\  --session IN --export OUT  Also supports the native spelling
         \\  --skill <name|path>        Filter by name or add a Markdown file/directory

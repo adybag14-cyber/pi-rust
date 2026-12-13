@@ -38,6 +38,7 @@ pub fn applyModel(state: *LiveState, new_id: []const u8) !void {
         if (state.model_display.*) |old| state.gpa.free(old);
     }
     state.model_display.* = owned;
+    state.agent_cfg.model = owned;
     state.model_display_owned.* = true;
 
     if (state.active_model) |am| {

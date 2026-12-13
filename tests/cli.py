@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PI = ROOT / "zig-out" / "bin" / ("pi.exe" if os.name == "nt" else "pi")
+DEFAULT_PI = ROOT / "zig-out" / "bin" / ("pi.exe" if os.name == "nt" else "pi")
+PI = Path(os.environ.get("PI_TEST_BIN", DEFAULT_PI)).resolve()
 
 
 class Cli(unittest.TestCase):
@@ -160,6 +161,65 @@ class Cli(unittest.TestCase):
         (self.root / "binary").write_bytes(b"\0test")
         self.pi("--session", "missing.jsonl", "-p", "hello", "@binary", ok=False)
         self.assertFalse((self.root / "missing.jsonl").exists())
+
+    def test_pi_v3_export_offline_round_trip_tools_and_unknown_usage(self):
+        self.answers({"content": "", "tool_calls": [
+            {"name": "read", "id": "f1", "arguments": '{"path":"absent.txt"}'}
+        ], "usage": {"input": 13, "output": 4, "reasoning": 1}}, "complete")
+        self.pi("--session", "native.jsonl", "--name", "sample", "--model", "mock/test",
+                "-p", "read missing file")
+        native = self.root / "native.jsonl"
+        source = native.read_bytes()
+        self.pi("--export-jsonl", native, "archive.jsonl", mock=False)
+        self.assertEqual(source, native.read_bytes())
+        archive = self.root / "archive.jsonl"
+        header, user, call, result, answer, info = self.rows(archive)
+        self.assertEqual((header["type"], header["version"]), ("session", 3))
+        self.assertIsNone(user["parentId"])
+        self.assertEqual(call["parentId"], user["id"])
+        self.assertEqual(call["message"]["content"][0]["arguments"], {"path": "absent.txt"})
+        self.assertEqual(call["message"]["stopReason"], "toolUse")
+        self.assertEqual(call["message"]["usage"]["reasoning"], 1)
+        self.assertEqual(result["message"]["toolCallId"], "f1")
+        self.assertTrue(result["message"]["isError"])
+        self.assertEqual(answer["message"]["model"], "test")
+        self.assertEqual(answer["message"]["api"], "mock")
+        self.assertFalse(answer["message"]["piZigUsageKnown"])
+        self.assertFalse(answer["message"]["piZigCostKnown"])
+        self.assertEqual(info["name"], "sample")
+        original = archive.read_bytes()
+        self.pi("--export-jsonl", native, archive, ok=False, mock=False)
+        self.pi("--export-jsonl", native, native, ok=False, mock=False)
+        self.assertEqual(original, archive.read_bytes())
+        self.assertEqual(source, native.read_bytes())
+        messages, stats = self.rpc(
+            {"type":"get_messages"}, {"type":"get_session_stats"},
+            flags=("--session", "archive.jsonl", "--no-session"),
+        )
+        self.assertEqual(messages["data"]["messages"][-1]["provider"], "mock")
+        self.assertEqual(stats["data"]["usageRecords"], 1)
+        self.assertEqual(stats["data"]["tokens"]["total"], 17)
+        self.assertFalse(stats["data"]["usageComplete"])
+        self.assertIsNone(stats["data"]["cost"])
+
+    def test_rpc_exports_recorded_cost_and_model_changes(self):
+        cost = {"input": 0.1, "output": 0.2, "cacheRead": 0, "cacheWrite": 0,
+                "total": 0.31, "totalFromProvider": True}
+        self.answers(*[{"content": "x", "usage": {"input": 1, "output": 3, "cost": cost}}] * 2)
+        events = self.rpc(
+            {"type":"prompt", "message":"first"},
+            {"type":"set_model", "provider":"mock", "modelId":"updated"},
+            {"type":"prompt", "message":"second"},
+            {"type":"export_jsonl", "outputPath":"priced.jsonl"},
+            {"type":"get_session_stats"},
+            flags=("--no-session",),
+        )
+        self.assertAlmostEqual(events[-1]["data"]["cost"], 0.62)
+        self.assertEqual(events[-1]["data"]["providerBilledRecords"], 2)
+        replies = [x["message"] for x in self.rows(self.root / "priced.jsonl")
+                   if x.get("message", {}).get("role") == "assistant"]
+        self.assertEqual([x["model"] for x in replies], ["mock", "updated"])
+        self.assertEqual(replies[-1]["usage"]["cost"], cost)
 
     def test_local_package_lifecycle_manifest_scope_and_no_execution(self):
         pkg = self.root / "pkg"

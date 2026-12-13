@@ -47,7 +47,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id>
-            \\  /compact /export [path] /import <path> /fork [entry-id] /clone
+            \\  /compact /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
             \\  /tree [entry-id] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
@@ -103,6 +103,12 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "compact")) {
         try compaction.compact(ctx.sess, .{});
         try tui_render.printLine(ctx.io, "Session compacted.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "export-jsonl")) {
+        if (arg.len == 0) return error.MissingOutputPath;
+        try @import("pi_archive.zig").writeFile(ctx.gpa, ctx.io, ctx.sess, arg);
+        try tui_render.printLine(ctx.io, "Exported active branch in Pi v3 format.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "export")) {
