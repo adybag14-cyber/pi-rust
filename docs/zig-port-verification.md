@@ -42,8 +42,11 @@ With separate copies of the reference data, run these optional checks:
 
 ```sh
 python3 -I -B tools/check_rpc_commands.py /path/to/earendil-works/pi
+python3 -I -B tools/check_cli_options.py /path/to/earendil-works/pi
 python3 -I -B tools/project_pi_models.py --check /path/to/pi-ai-1.10.0.tgz
 ```
+
+The CLI checker audits 58 literal named switches (aliases included) in the pinned `parseArgs` function against `tests/cli-options.json`. The CLI fixture passes each one separately alongside `--help`. It checks parser acceptance and help text for 56, and explicit refusal of `--extension` and `-e` without loading a module. This does not test every combination or imply identical behavior. For safety, the native CLI rejects unknown options and duplicate tool allowlists, accumulates exclusions, and treats everything following `--` as literal text, including `@files`.
 
 The RPC checker compares the normalized SHA-256 of `rpc-types.ts` and all command names to `tests/rpc-commands.json`. The separate `test_pinned_pi_rpc_commands_round_trip` feeds every name to one native executable over JSONL, matches response IDs and validates representative state transitions and output. The fixture uses an isolated transcript, scripted provider and one trusted `echo` command. It never evaluates the TypeScript source.
 

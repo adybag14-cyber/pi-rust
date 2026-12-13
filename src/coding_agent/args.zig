@@ -88,8 +88,30 @@ fn takeAgentDir(result: *Args, argv: []const []const u8, index: *usize) !bool {
     return true;
 }
 
+/// Do not let a missing option value turn a following restriction such as
+/// -nt or -nc into a session name, path or prompt. A leading dash is legal
+/// for values like a "-bash" tool modifier or a literal bullet list.
+fn looksLikeFlag(word: []const u8) bool {
+    if (std.mem.startsWith(u8, word, "--")) return true;
+    if (word.len < 2 or word[0] != '-') return false;
+    const short = [_][]const u8{
+        "-a",  "-c",  "-e",  "-h", "-i", "-n", "-na", "-nbt", "-nc", "-ne",
+        "-np", "-ns", "-nt", "-p", "-r", "-t", "-v",  "-xt",
+    };
+    for (short) |flag| if (std.mem.eql(u8, word, flag)) return true;
+    return false;
+}
+
+fn printMessage(word: []const u8) bool {
+    if (std.mem.startsWith(u8, word, "@")) return false;
+    if (!std.mem.startsWith(u8, word, "-")) return true;
+    // Accept Markdown front matter, but never treat ---no-tools as a prompt.
+    return std.mem.eql(u8, word, "---") or std.mem.startsWith(u8, word, "---\n") or std.mem.startsWith(u8, word, "---\r\n");
+}
+
 pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     var result: Args = .{};
+    var denials: std.ArrayList([]const u8) = .empty;
     // skip argv[0]
     var i: usize = if (raw_args.len > 0) 1 else 0;
 
@@ -131,7 +153,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.max_request_bytes = n;
         } else if (std.mem.eql(u8, arg, "--request-timeout-ms")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             const ms = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidRequestTimeout;
             if (ms == 0 or ms > 3_600_000) return error.InvalidRequestTimeout;
             result.request_timeout_ms = ms;
@@ -148,7 +170,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             }
         } else if (std.mem.eql(u8, arg, "--context-window")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidContextWindow;
             if (n == 0 or n > 1_000_000_000) return error.InvalidContextWindow;
             result.context_window = n;
@@ -156,13 +178,13 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.auto_compact = std.mem.eql(u8, arg, "--auto-compact");
         } else if (std.mem.eql(u8, arg, "--max-turns")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidTurnLimit;
             if (n == 0 or n > 10000) return error.InvalidTurnLimit;
             result.max_turns = n;
         } else if (std.mem.eql(u8, arg, "--max-output-tokens")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidOutputLimit;
             if (n == 0 or n > 1_000_000_000) return error.InvalidOutputLimit;
             result.max_output_tokens = n;
@@ -176,7 +198,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.event_format = std.meta.stringToEnum(EventFormat, raw_args[i]) orelse return error.InvalidEventFormat;
         } else if (std.mem.eql(u8, arg, "--mode")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             if (std.mem.eql(u8, raw_args[i], "text")) result.mode = .text else if (std.mem.eql(u8, raw_args[i], "json")) result.mode = .json else if (std.mem.eql(u8, raw_args[i], "rpc")) result.mode = .rpc else return error.UnknownMode;
         } else if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
             result.continue_session = true;
@@ -186,19 +208,19 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.resume_session = true;
         } else if (std.mem.eql(u8, arg, "--api")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.api = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--provider")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.provider = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--models")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.models = try splitCsv(arena, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--models-file")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.models_file = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--api-key-env")) {
             i += 1;
@@ -207,33 +229,33 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.key_env = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--model")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.model = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--api-key")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.api_key = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--base-url")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.base_url = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--system-prompt")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.system_prompt = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--append-system-prompt")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             try result.append_system_prompt.append(arena, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--name") or std.mem.eql(u8, arg, "-n")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.name = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             result.no_session = true;
         } else if (std.mem.eql(u8, arg, "--session-leaf") or std.mem.eql(u8, arg, "--list-branches")) {
             i += 1;
-            if (i >= raw_args.len or raw_args[i].len == 0 or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or raw_args[i].len == 0 or looksLikeFlag(raw_args[i])) return error.MissingArg;
             if (std.mem.eql(u8, arg, "--session-leaf")) result.session_leaf = raw_args[i] else result.list_branches = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--session-id")) {
             i += 1;
@@ -243,15 +265,15 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.session_id = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--session")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.session = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--session-dir")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.session_dir = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--fork")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.fork = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--read-only")) {
             result.read_only = true;
@@ -264,37 +286,46 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.no_tools = true;
         } else if (std.mem.eql(u8, arg, "--tools") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            if (result.tools != null) return error.DuplicateToolSelection;
             result.tools = try splitCsv(arena, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--exclude-tools") or std.mem.eql(u8, arg, "-xt")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
-            result.exclude_tools = try splitCsv(arena, raw_args[i]);
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            const builtin = @import("../agent/tools.zig");
+            const excluded = try splitCsv(arena, raw_args[i]);
+            for (excluded) |pattern| {
+                for (builtin.all_tool_names) |name| {
+                    if (builtin.matchGlob(pattern, name)) break;
+                } else return error.UnknownToolExclusion;
+            }
+            try denials.appendSlice(arena, excluded);
+            result.exclude_tools = denials.items;
         } else if (std.mem.eql(u8, arg, "--thinking")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.thinking = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--print") or std.mem.eql(u8, arg, "-p")) {
             result.print = true;
             // optional next message if not a flag
             if (i + 1 < raw_args.len) {
                 const next = raw_args[i + 1];
-                if (!std.mem.startsWith(u8, next, "-") and !std.mem.startsWith(u8, next, "@")) {
+                if (printMessage(next)) {
                     try result.messages.append(arena, next);
                     i += 1;
                 }
             }
         } else if (std.mem.eql(u8, arg, "--export-jsonl")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.archive_path = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--export")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.export_path = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--skill")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             try result.skills.append(arena, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--theme") or std.mem.eql(u8, arg, "--use-theme") or std.mem.eql(u8, arg, "--tui-mode")) {
             i += 1;
@@ -305,6 +336,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             } else if (std.mem.eql(u8, arg, "--use-theme")) {
                 result.use_theme = raw_args[i];
             } else result.tui_mode = std.meta.stringToEnum(TuiMode, raw_args[i]) orelse return error.InvalidTuiMode;
+        } else if (std.mem.eql(u8, arg, "--extension") or std.mem.eql(u8, arg, "-e")) {
+            // Never load a supplied module or reinterpret it as prompt text.
+            return error.ExtensionRuntimeUnavailable;
         } else if (std.mem.eql(u8, arg, "--no-mcp") or std.mem.eql(u8, arg, "--no-extensions") or std.mem.eql(u8, arg, "-ne")) {
             result.no_mcp = true;
         } else if (std.mem.eql(u8, arg, "--keybindings")) {
@@ -315,7 +349,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.no_themes = true;
         } else if (std.mem.eql(u8, arg, "--prompt-template")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             try result.prompt_templates.append(arena, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--no-skills") or std.mem.eql(u8, arg, "-ns")) {
             result.no_skills = true;
@@ -345,7 +379,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.offline = true;
         } else if (std.mem.eql(u8, arg, "--mock-script")) {
             i += 1;
-            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.mock_script = raw_args[i];
         } else if (std.mem.startsWith(u8, arg, "--mock-script=")) {
             result.mock_script = arg["--mock-script=".len..];
@@ -438,7 +472,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --no-session               Do not persist session
         \\  -n, --name <name>          Session name
         \\  -t, --tools <list>         Allowlist or modifiers, e.g. +grep,-bash
-        \\  -xt, --exclude-tools <l>   Comma-separated exclude list
+        \\  -xt, --exclude-tools <l>   Deny matching built-ins; repeatable
         \\  --read-only                Disable write, edit and shell tools
         \\  -nt, --no-tools            Disable all tools
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
@@ -448,16 +482,16 @@ pub fn printHelp(writer: anytype) !void {
         \\  -p MSG --export OUT.html   Run a prompt, then export the result
         \\  --session IN --export OUT  Also supports the native spelling
         \\  --skill <name|path>        Filter by name or add a Markdown file/directory
-        \\  --no-skills                Disable skill discovery
+        \\  -ns, --no-skills           Disable skill discovery
         \\  --theme <file|dir>          Register interactive JSON themes; repeatable
         \\  --use-theme <name>          Select an interactive color scheme
         \\  --no-mcp                    Disable interactive MCP inspection
-        \\  --no-extensions, -ne        Disable MCP; no executable extensions loaded
+        \\  --no-extensions, -ne        Disable MCP; executable -e/--extension unavailable
         \\  --no-themes                 Do not read theme files
         \\  --keybindings <file>       Interactive named-action keys (JSON)
         \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path
-        \\  --no-prompt-templates      Disable prompt templates
+        \\  -np, --no-prompt-templates Disable prompt templates
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
         \\  --stream                   Incremental provider text (SSE)

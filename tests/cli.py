@@ -1654,6 +1654,43 @@ class Cli(unittest.TestCase):
         p = self.pi("--mode", "rpc", *flags, stdin=stream + "\n")
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    def test_pinned_pi_cli_options_parse_with_help_without_running_providers(self):
+        """One parser invocation per literal upstream switch, not a semantic equivalence test."""
+        import re
+        pin = json.loads((ROOT / "tests" / "cli-options.json").read_text(encoding="utf-8"))
+        self.assertEqual(pin["rejected"], ["--extension", "-e"])
+        self.assertFalse(set(pin["accepted"]).intersection(pin["rejected"]))
+        for switch, value in pin["accepted"].items():
+            with self.subTest(switch=switch):
+                args = [] if value is None else [value]
+                result = self.pi("--help", switch, *args, mock=False)
+                self.assertRegex(result.stdout, r"(?<![\w-])" + re.escape(switch) + r"(?![\w-])")
+                self.assertNotIn("dummy-value-not-a-credential", result.stdout + result.stderr)
+        for switch in pin["rejected"]:
+            result = self.pi("--help", switch, "ignored.ts", ok=False, mock=False)
+            self.assertIn("ExtensionRuntimeUnavailable", result.stderr)
+        self.assertEqual(list(self.root.glob("*.jsonl")), [])
+
+    def test_option_arguments_never_swallow_short_restrictions(self):
+        self.answers({"content": "unsafe", "tool_calls": [
+            {"name": "write", "id": "never", "arguments": {"path": "unexpected", "content": "no"}}]}, "ok")
+        for args in (("--name", "-nt"), ("-n", "-nbt"), ("--system-prompt", "-nc"),
+                     ("--append-system-prompt", "-na"), ("--exclude-tools", "-nt"),
+                     ("--tools", "read", "-t", "*"), ("--exclude-tools", "wrtie"),
+                     ("--api-key", "-nt"), ("--name", "-xt"), ("-e", "unread.ts"),
+                     ("--extension", "unread.ts"), ("-p", "---no-tools")):
+            with self.subTest(args=args):
+                p = self.pi("--no-session", *args, "-p", "test", ok=False)
+                self.assertFalse((self.root / "unexpected").exists())
+                self.assertNotIn("unsafe", p.stdout)
+                if args[0] in ("-e", "--extension"):
+                    self.assertIn("ExtensionRuntimeUnavailable", p.stderr)
+        self.answers({"content": "checked", "expect": {"tools": ["read", "edit"],
+                                                     "last_contains": "front matter"}})
+        p = self.pi("--no-session", "--tools", "-bash", "-xt", "write", "--exclude-tools", "grep",
+                    "-p", "---\nfront matter\n---\ntext")
+        self.assertEqual(p.stdout.strip(), "checked")
+
     def test_broken_output_stops_tool_dispatch_and_never_redirects_private_output(self):
         self.answers({"chunks": ["private-turn-value"],
                       "tool_calls": [{"id": "c", "name": "write",
