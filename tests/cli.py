@@ -1511,6 +1511,52 @@ class Cli(unittest.TestCase):
         self.assertNotIn("first attempt", json.dumps(seen[1][2]))
         self.assertNotIn("old context", json.dumps(seen[1][2]))
 
+    def test_pinned_pi_rpc_commands_round_trip(self):
+        """One correlated response per upstream command in a single offline process."""
+        pin = json.loads((ROOT / "tests" / "rpc-commands.json").read_text(encoding="utf-8"))
+        self.pi("--session", "seed.jsonl", "-i", stdin="one\ntwo\nthree\nfour\n/quit\n")
+        seed = (self.root / "seed.jsonl").read_bytes()
+        commands = [
+            ("steer", {"message": "clear me"}), ("follow_up", {"message": "clear me too"}),
+            ("clear_queue", {}), ("abort", {}), ("abort_retry", {}), ("abort_bash", {}),
+            ("set_auto_compaction", {"enabled": True}), ("set_auto_retry", {"enabled": False}),
+            ("set_steering_mode", {"mode": "all"}), ("set_follow_up_mode", {"mode": "one-at-a-time"}),
+            ("set_model", {"provider": "mock", "modelId": "mock"}), ("cycle_model", {}),
+            ("get_available_models", {}), ("get_available_thinking_levels", {}),
+            ("set_thinking_level", {"level": "low"}), ("cycle_thinking_level", {}),
+            ("get_commands", {}), ("set_session_name", {"name": "Protocol test"}), ("get_state", {}),
+            ("prompt", {"message": "test"}), ("get_last_assistant_text", {}), ("get_messages", {}),
+            ("get_tree", {}), ("get_entries", {"since": "m1"}), ("get_session_stats", {}),
+            ("get_fork_messages", {}), ("bash", {"command": "echo rpc-fixture"}),
+            ("export_html", {"outputPath": "rpc.html"}), ("compact", {}), ("clone", {}),
+            ("switch_session", {"sessionPath": "seed.jsonl"}), ("fork", {"entryId": "m3"}),
+            ("new_session", {}),
+        ]
+        self.assertCountEqual([name for name, _ in commands], pin["commands"])
+        requests = [{"id": "case-" + name, "type": name, **fields} for name, fields in commands]
+        events = self.rpc(*requests, flags=("--session", "seed.jsonl", "--no-session", "--rpc-shell"))
+        responses = [e for e in events if e["type"] == "response"]
+        self.assertEqual([(e["command"], e["id"]) for e in responses],
+                         [(r["type"], r["id"]) for r in requests])
+        self.assertEqual([e for e in events if e["type"] == "error" or not e.get("success", True)], [])
+        data = {e["command"]: e.get("data") for e in responses}
+        state = data["get_state"]
+        self.assertTrue(state["autoCompactionEnabled"])
+        self.assertFalse(state["autoRetryEnabled"])
+        self.assertEqual(state["sessionName"], "Protocol test")
+        self.assertEqual(state["pendingMessageCount"], 0)
+        self.assertEqual(data["prompt"]["disposition"], "started")
+        self.assertEqual(data["get_last_assistant_text"]["text"], "hello")
+        self.assertEqual(len(data["get_messages"]["messages"]), 10)
+        self.assertEqual(len(data["get_entries"]["entries"]), 9)
+        self.assertEqual(data["get_tree"]["leafId"], data["get_entries"]["leafId"])
+        self.assertEqual(data["get_session_stats"]["totalMessages"], 10)
+        self.assertEqual(len(data["get_fork_messages"]["messages"]), 5)
+        self.assertEqual(data["fork"]["text"], "two")
+        self.assertIn("rpc-fixture", data["bash"]["output"])
+        self.assertNotIn("rpc-fixture", (self.root / "rpc.html").read_text(encoding="utf-8"))
+        self.assertEqual((self.root / "seed.jsonl").read_bytes(), seed)
+
     def test_direct_rpc_shell_requires_opt_in_and_respects_tool_policy(self):
         for flags in ((), ("--rpc-shell", "--no-tools"), ("--rpc-shell", "--read-only", "--tools", "*"),
                       ("--rpc-shell", "--exclude-tools", "bash"), ("--rpc-shell", "--tools", "read")):
