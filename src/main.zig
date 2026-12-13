@@ -165,10 +165,29 @@ fn start(init: std.process.Init) !void {
     const vendor = if (provider == .mock) provider.name() else if (endpoint) |ep| ep.provider else provider.name();
     var provider_name: ?[]const u8 = vendor;
     const available = try catalog.providerModels(arena, vendor);
+    const has_custom = endpoint != null and provider != .mock;
+    const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
+    const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
+        if (provider != .openai) return error.ProviderMismatch;
+        if (std.mem.eql(u8, api, "openai-responses")) break :blk true;
+        if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
+        return error.UnknownApi;
+    } else custom_base == null;
+    const api_name: []const u8 = switch (provider) {
+        .mock => "mock",
+        .openai => if (responses_api) "openai-responses" else "openai-completions",
+        .anthropic => "anthropic-messages",
+        .google => "google-generative-ai",
+    };
+    for (available) |*item| {
+        // A user-supplied URL may use the same IDs but has no obligation
+        // to implement the first-party provider's prices or capabilities.
+        if (custom_base != null and !has_custom) item.* = .{ .provider = item.provider, .id = item.id, .name = item.name };
+        item.api = api_name;
+    }
     const patterns = cli.models orelse settings.enabled_models;
     const choices = try coding.models.scope(arena, available, patterns);
     const scoped = if (patterns) |items| items.len != 0 else false;
-    const has_custom = endpoint != null and provider != .mock;
     const selected_id = cli.model orelse if (has_custom or scoped)
         choices[0].model.id
     else
@@ -189,7 +208,6 @@ fn start(init: std.process.Init) !void {
     }
     cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse settings.thinking;
 
-    const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
     if (provider != .mock) {
         if (custom_base) |base| try coding.models.validateBase(base);
         if (cli.key_env != null and cli.provider == null) return error.KeyVariableRequiresExplicitProvider;
@@ -212,12 +230,6 @@ fn start(init: std.process.Init) !void {
     }
 
     const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
-    const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
-        if (provider != .openai) return error.ProviderMismatch;
-        if (std.mem.eql(u8, api, "openai-responses")) break :blk true;
-        if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
-        return error.UnknownApi;
-    } else custom_base == null;
 
     if (api_key) |key| if (std.mem.trim(u8, key, " \t\r\n").len == 0) return error.EmptyApiKey;
 
@@ -302,6 +314,7 @@ fn start(init: std.process.Init) !void {
     var anthropic_storage: ?ai.anthropic.AnthropicClient = null;
     var google_storage: ?ai.google.GoogleClient = null;
     var active_model_field: ?*[]const u8 = null;
+    var output_field: ?*?usize = null;
     var model_display_owned: bool = false;
     defer if (model_display_owned) gpa.free(model.?);
 
@@ -324,6 +337,7 @@ fn start(init: std.process.Init) !void {
                 .model = model.?,
             };
             active_model_field = &anthropic_storage.?.model;
+            output_field = &anthropic_storage.?.max_output_tokens;
             break :blk anthropic_storage.?.client();
         } else if (provider == .google) {
             const key = api_key orelse {
@@ -338,6 +352,7 @@ fn start(init: std.process.Init) !void {
                 .model = model.?,
             };
             active_model_field = &google_storage.?.model;
+            output_field = &google_storage.?.max_output_tokens;
             break :blk google_storage.?.client();
         } else if (api_key) |key| {
             openai_storage = .{
@@ -349,6 +364,7 @@ fn start(init: std.process.Init) !void {
                 .model = model.?,
             };
             active_model_field = &openai_storage.?.model;
+            output_field = &openai_storage.?.max_output_tokens;
             break :blk openai_storage.?.client();
         } else {
             try tui.render.printLine(io, "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
@@ -359,12 +375,7 @@ fn start(init: std.process.Init) !void {
 
     // Mutable agent config so /reload can update prompts for subsequent turns
     var agent_cfg = agent.AgentConfig{
-        .api = switch (provider) {
-            .mock => "mock",
-            .openai => if (responses_api) "openai-responses" else "openai-completions",
-            .anthropic => "anthropic-messages",
-            .google => "google-generative-ai",
-        },
+        .api = api_name,
         .model = model,
         .provider = vendor,
         .max_turns = max_turns,
@@ -384,17 +395,7 @@ fn start(init: std.process.Init) !void {
         .stream = cli.stream,
     };
 
-    for (available) |*item| {
-        // A user-supplied URL may use the same IDs but has no obligation
-        // to implement the first-party provider's prices or capabilities.
-        if (custom_base != null and !has_custom) item.* = .{ .provider = item.provider, .id = item.id, .name = item.name };
-        item.api = agent_cfg.api;
-    }
     if (cli.context_window) |n| agent_cfg.compaction.context_window = n;
-    if (coding.models.find(available, ref.id)) |metadata| {
-        agent_cfg.compaction.model_window = metadata.contextWindow;
-        agent_cfg.price_book = metadata.priceBook();
-    }
     var live = coding.live_state.LiveState{
         .gpa = gpa,
         .io = io,
@@ -413,9 +414,12 @@ fn start(init: std.process.Init) !void {
         .owned_context = &owned_context,
         .model_display = &model,
         .active_model = active_model_field,
+        .active_output_limit = output_field,
+        .requested_output_limit = cli.max_output_tokens orelse settings.max_output_tokens,
         .model_display_owned = &model_display_owned,
     };
 
+    live.applyMetadata(ref.id);
     defer coding.live_state.resetScope(&live);
 
     // Explicit print-and-export mode

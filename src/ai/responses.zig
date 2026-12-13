@@ -58,6 +58,10 @@ pub fn buildRequestBody(gpa: Allocator, model: []const u8, messages: []const ai.
     return requestBody(gpa, model, messages, tools_json, false);
 }
 pub fn requestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool) ![]u8 {
+    return requestBodyLimited(gpa, model, messages, tools_json, streaming, null);
+}
+
+pub fn requestBodyLimited(gpa: Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize) ![]u8 {
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     const arena = tmp.allocator();
@@ -100,6 +104,7 @@ pub fn requestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatM
         .model = model,
         .store = false,
         .stream = streaming,
+        .max_output_tokens = max_output,
         .instructions = if (instructions.items.len == 0) null else try std.mem.join(arena, "\n\n", instructions.items),
         .input = input.items,
         .tools = if (tools.items.len == 0) null else tools.items,

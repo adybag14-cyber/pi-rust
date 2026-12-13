@@ -35,6 +35,21 @@ pub const LiveState = struct {
 
     /// Set true when /model allocated model_display (so we free on replace).
     model_display_owned: *bool,
+    active_output_limit: ?*?usize = null,
+    requested_output_limit: ?usize = null,
+
+    /// Keep all derived metadata tied to the actual model at startup and
+    /// after /model, cycling or RPC selection. Never inherit another price.
+    pub fn applyMetadata(self: *LiveState, id: []const u8) void {
+        const selected = models.find(self.available, id);
+        self.agent_cfg.model_blocks_images = models.blocksImages(self.available, id);
+        self.agent_cfg.compaction.model_window = if (selected) |m| m.contextWindow else null;
+        self.agent_cfg.price_book = if (selected) |m| m.priceBook() else null;
+        if (self.active_output_limit) |field| {
+            const cap = if (selected) |m| m.maxTokens else null;
+            field.* = if (self.requested_output_limit) |n| @min(n, cap orelse n) else null;
+        }
+    }
 };
 
 pub fn resetScope(state: *LiveState) void {
@@ -117,10 +132,7 @@ fn applyChoice(state: *LiveState, id: []const u8, thinking: ?[]const u8) !void {
     }
     state.model_display.* = owned;
     state.agent_cfg.model = owned;
-    state.agent_cfg.model_blocks_images = models.blocksImages(state.available, owned);
-    const metadata = models.find(state.available, owned);
-    state.agent_cfg.compaction.model_window = if (metadata) |selected| selected.contextWindow else null;
-    state.agent_cfg.price_book = if (metadata) |selected| selected.priceBook() else null;
+    state.applyMetadata(owned);
     state.model_display_owned.* = true;
 
     if (state.active_model) |am| {

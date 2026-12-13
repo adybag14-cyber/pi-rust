@@ -44,6 +44,8 @@ pi --offline --mock-script examples/offline-read.json --tools read --no-session 
 
 Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. The CLI omits its five provider-key variables and the selected key variable from the child environment, but the shell can still access other environment variables and local files. The optional `timeout` in seconds covers waiting for command output; it is not a process-tree lifetime guarantee. Each stream has a 1 MiB capture limit, with a bounded text tail returned to the model. Text-mode output replaces unsafe control characters. `NO_COLOR` or `TERM=dumb` disables renderer colors.
 
+`--max-output-tokens 500` or global `{"maxOutputTokens":500}` requests a ceiling for each provider call, limited by the selected catalog model’s `maxTokens`. The CLI takes precedence over global settings; projects cannot raise the limit. The request uses `max_output_tokens` (Responses), `max_completion_tokens` (Chat Completions), `max_tokens` (Messages) or `generationConfig.maxOutputTokens` (Gemini). Without a setting, Messages still requests 8192 and the others retain provider defaults. Older compatible gateways may reject the field. This is not a spending limit: it does not cap input, the number of calls, or what a service bills. Scripted replies are never truncated.
+
 ## Retry policy
 
 `--request-timeout-ms 30000` asks Pi to cancel an individual model attempt after 30 seconds. The optional limit is 1 to 3,600,000 ms; it is not a total turn deadline. Timeouts are not retried. Cancellation joins the current request before the next one can start. OS, client or output operations that cannot be interrupted may delay the return. Cancelling cannot retract transmitted data or guarantee that a provider stops billing.

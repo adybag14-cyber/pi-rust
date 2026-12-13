@@ -9,6 +9,7 @@ pub const AnthropicClient = struct {
     api_key: []const u8,
     base_url: []const u8,
     model: []const u8,
+    max_output_tokens: ?usize = null,
 
     pub fn client(self: *AnthropicClient) ai.ModelClient {
         return .{
@@ -28,7 +29,7 @@ pub const AnthropicClient = struct {
     }
 
     fn request(self: *AnthropicClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
-        const payload = try requestBody(gpa, self.model, messages, tools_json, sink != null);
+        const payload = try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens);
         defer gpa.free(payload);
 
         const url = try ai.transport.endpoint(gpa, self.base_url, "v1/messages");
@@ -101,9 +102,9 @@ pub fn buildRequestBody(
     messages: []const ai.ChatMessage,
     tools_json: []const u8,
 ) ![]u8 {
-    return requestBody(gpa, model, messages, tools_json, false);
+    return requestBody(gpa, model, messages, tools_json, false, null);
 }
-fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool) ![]u8 {
+fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(gpa);
     errdefer body.deinit();
     const w = &body.writer;
@@ -111,7 +112,7 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
     if (streaming) try w.writeAll(",\"stream\":true");
-    try w.writeAll(",\"max_tokens\":8192");
+    try w.print(",\"max_tokens\":{d}", .{max_output orelse @as(usize, 8192)});
 
     var system_parts: std.ArrayList([]const u8) = .empty;
     defer system_parts.deinit(gpa);

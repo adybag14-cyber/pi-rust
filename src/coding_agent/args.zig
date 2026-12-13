@@ -11,6 +11,7 @@ pub const Args = struct {
     print: bool = false,
     interactive: bool = false,
     max_turns: ?usize = null,
+    max_output_tokens: ?usize = null,
     context_window: ?usize = null,
     auto_compact: ?bool = null,
     retries: ?usize = null,
@@ -152,6 +153,12 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidTurnLimit;
             if (n == 0 or n > 10000) return error.InvalidTurnLimit;
             result.max_turns = n;
+        } else if (std.mem.eql(u8, arg, "--max-output-tokens")) {
+            i += 1;
+            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidOutputLimit;
+            if (n == 0 or n > 1_000_000_000) return error.InvalidOutputLimit;
+            result.max_output_tokens = n;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             result.help = true;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
@@ -407,6 +414,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --retry-delay-ms <n>       Base delay (10..60000, default 2000)
         \\  --context-window <n>       Override or lower the estimated context budget
         \\  --[no-]auto-compact        Toggle local compaction before a prompt
+        \\  --max-output-tokens <n>    Request an output ceiling per call (also limited by catalog)
         \\  --max-turns <count>        Stop after 1..10000 provider calls (default 16)
         \\  --                         Remaining arguments are literal text
         \\  --agent-dir <path>         Global profile (settings, resources, credentials)

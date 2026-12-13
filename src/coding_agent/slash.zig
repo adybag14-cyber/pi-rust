@@ -401,13 +401,13 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             defer ctx.gpa.free(tools);
             const line_out = try std.fmt.allocPrint(ctx.gpa,
                 \\Current session:
-                \\model={s} provider={s} thinking={s} max_turns={d}
+                \\model={s} provider={s} thinking={s} max_turns={d} max_output_tokens={?d}
                 \\tools={s} read_only={} stream={} tool_output={}
                 \\auto_compaction={} context_window={?d} retry={} trust_project={}
             , .{
-                cfg.model orelse "(default)",            cfg.provider orelse "(default)", live.thinking orelse "off", cfg.max_turns,
-                if (tools.len == 0) "(none)" else tools, cfg.tool_filter.read_only,       cfg.stream,                 cfg.verbose,
-                cfg.auto_compact,                        cfg.compaction.window(),         cfg.retry.enabled,          ctx.trust_project,
+                cfg.model orelse "(default)",            cfg.provider orelse "(default)", live.thinking orelse "off", cfg.max_turns, if (live.active_output_limit) |limit| limit.* else null,
+                if (tools.len == 0) "(none)" else tools, cfg.tool_filter.read_only,       cfg.stream,                 cfg.verbose,   cfg.auto_compact,
+                cfg.compaction.window(),                 cfg.retry.enabled,               ctx.trust_project,
             });
             defer ctx.gpa.free(line_out);
             try tui_render.printLine(ctx.io, line_out);

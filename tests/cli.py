@@ -663,6 +663,45 @@ class Cli(unittest.TestCase):
         self.pi(*opts, "--system-prompt", "@missing.md", "-p", "skip", mock=False, ok=False)
         self.assertEqual(len(seen), 3)
 
+    def test_explicit_output_ceiling_across_four_protocols(self):
+        cases = [
+            (["openai"], {"choices": [{"message": {"content": "ok"}}]}, "max_completion_tokens"),
+            (["openai", "--api", "openai-responses"], {"status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}, "max_output_tokens"),
+            (["anthropic"], {"content": [{"type": "text", "text": "ok"}]}, "max_tokens"),
+            (["google"], {"candidates": [
+                {"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}, "maxOutputTokens"),
+        ]
+        for opts, reply, key in cases:
+            with self.subTest(protocol=opts):
+                url, seen = self.endpoint([(200, reply), (200, reply)])
+                args = ("--provider", *opts, "--base-url", url, "--api-key", "dummy", "--no-session")
+                self.pi(*args, "-p", "plain", mock=False)
+                self.pi(*args, "--max-output-tokens", "95", "-p", "limited", mock=False)
+                before, after = [r[2] for r in seen]
+                if opts[0] == "google":
+                    before, after = before.get("generationConfig", {}), after["generationConfig"]
+                self.assertEqual(after[key], 95)
+                self.assertEqual(before.get(key), 8192 if opts[0] == "anthropic" else None)
+        for value in ["0", "-1", "1.5", "1000000001"]:
+            self.pi(*args, "--max-output-tokens", value, "-p", "bad", mock=False, ok=False)
+        self.assertEqual(len(seen), 2)
+
+    def test_output_ceiling_recomputed_on_switch_and_not_raised_by_project(self):
+        reply = {"choices": [{"message": {"content": "ok"}}]}
+        url, seen = self.endpoint([(200, reply)] * 4)
+        catalog = {"providers": {"local": {"baseUrl": url, "api": "openai-completions", "models": [
+            {"id": "small", "maxTokens": 31}, {"id": "large", "maxTokens": 900}]}}}
+        self.markdown(self.root / "fixture.json", json.dumps(catalog))
+        self.markdown(self.agent / "settings.json", '{"maxOutputTokens": 63}')
+        self.markdown(self.root / ".pi" / "settings.json", '{"maxOutputTokens": 800}')
+        opts = ("--models-file", "fixture.json", "--provider", "local", "--api-key", "dummy",
+                "--no-session", "--approve", "-i")
+        for flags, expected in (([], 63), (["--max-output-tokens", "43"], 43)):
+            out = self.pi(*opts, *flags, stdin="first\n/model large\n/settings\nsecond\n/quit\n", mock=False)
+            self.assertIn(f"max_output_tokens={expected}", out.stdout)
+        self.assertEqual([r[2]["max_completion_tokens"] for r in seen], [31, 63, 31, 43])
+
     def test_image_routing_and_transcript_redaction(self):
         (self.root / "pixel.png").write_bytes(base64.b64decode(PIXEL))
         cases = [

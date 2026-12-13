@@ -20,6 +20,7 @@ pub const Settings = struct {
     tools: ?[]const []const u8 = null,
     enabled_models: ?[]const []const u8 = null,
     max_turns: usize = 16,
+    max_output_tokens: ?usize = null,
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
@@ -126,6 +127,10 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         if (v != .integer or v.integer <= 0 or v.integer > 10000) return error.InvalidTurnLimit;
         s.max_turns = @intCast(v.integer);
     }
+    if (obj.get("maxOutputTokens")) |v| {
+        if (v != .integer or v.integer <= 0 or v.integer > 1_000_000_000) return error.InvalidOutputLimit;
+        s.max_output_tokens = @intCast(v.integer);
+    }
     if (obj.get("retry")) |v| {
         if (v != .object) return error.InvalidRetryPolicy;
         var policy = s.retry;
@@ -212,8 +217,10 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         defer gpa.free(path);
         // Project trust does not grant permission for extra provider calls.
         const global_retry = settings.retry;
+        const global_output = settings.max_output_tokens;
         try fileLayer(gpa, io, &settings, path);
         settings.retry = global_retry;
+        settings.max_output_tokens = global_output;
     }
     return settings;
 }

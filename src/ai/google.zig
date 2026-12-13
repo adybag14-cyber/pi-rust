@@ -14,6 +14,7 @@ pub const GoogleClient = struct {
     api_key: []const u8,
     base_url: []const u8,
     model: []const u8,
+    max_output_tokens: ?usize = null,
 
     pub fn client(self: *GoogleClient) ai.ModelClient {
         return .{ .ptr = self, .streamFn = streamImpl, .completeFn = completeImpl };
@@ -32,7 +33,7 @@ pub const GoogleClient = struct {
         const model = if (std.mem.startsWith(u8, self.model, "models/")) self.model[7..] else self.model;
         if (model.len == 0) return error.InvalidModel;
         for (model) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-') return error.InvalidModel;
-        const payload = try buildRequestBody(gpa, model, messages, tools_json);
+        const payload = try requestBody(gpa, model, messages, tools_json, self.max_output_tokens);
         defer gpa.free(payload);
         const suffix = try std.fmt.allocPrint(gpa, "models/{s}:{s}", .{ model, if (sink == null) "generateContent" else "streamGenerateContent?alt=sse" });
         defer gpa.free(suffix);
@@ -61,6 +62,9 @@ fn requiresId(model: []const u8) bool {
 }
 
 pub fn buildRequestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8) ![]u8 {
+    return requestBody(gpa, model, messages, tools_json, null);
+}
+fn requestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, max_output: ?usize) ![]u8 {
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     const arena = tmp.allocator();
@@ -74,6 +78,7 @@ pub fn buildRequestBody(gpa: Allocator, model: []const u8, messages: []const ai.
         if (std.mem.eql(u8, msg.role, "system")) try system.append(arena, .{ .text = msg.content });
     }
     try w.writeByte('{');
+    if (max_output) |n| try w.print("\"generationConfig\":{{\"maxOutputTokens\":{d}}},", .{n});
     if (system.items.len != 0) {
         try w.writeAll("\"systemInstruction\":");
         try std.json.Stringify.value(.{ .parts = system.items }, opts, w);
