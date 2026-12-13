@@ -196,8 +196,33 @@ pub const SessionInfo = struct {
     id: []const u8,
     name: []const u8,
     mtime_ns: i96 = 0,
+    /// Populated by explicit content discovery, never by header listing.
+    message_count: ?usize = null,
+    first_message: ?[]const u8 = null,
+
+    pub const Display = struct {
+        type: []const u8 = "session",
+        id: []const u8,
+        name: []const u8,
+        path: []const u8,
+        modifiedMs: i96,
+        messageCount: ?usize,
+        firstMessage: ?[]const u8,
+    };
+
+    pub fn display(self: SessionInfo) Display {
+        return .{
+            .id = self.id,
+            .name = self.name,
+            .path = self.path,
+            .modifiedMs = @divTrunc(self.mtime_ns, 1_000_000),
+            .messageCount = self.message_count,
+            .firstMessage = self.first_message,
+        };
+    }
 
     pub fn deinit(self: *SessionInfo, gpa: std.mem.Allocator) void {
+        if (self.first_message) |text| gpa.free(text);
         gpa.free(self.path);
         gpa.free(self.id);
         gpa.free(self.name);
@@ -566,7 +591,7 @@ pub const Session = struct {
         return digest(data);
     }
 
-    const max_session_bytes = 32 * 1024 * 1024;
+    pub const max_session_bytes = 32 * 1024 * 1024;
 
     pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
         return loadAt(gpa, io, path, null);

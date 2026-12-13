@@ -510,6 +510,21 @@ pub const Server = struct {
         }
         if (eq(cmd, "cycle_thinking_level")) return req.ok(.{ .level = try live_state.cycleThinking(self.live) });
         if (eq(cmd, "get_last_assistant_text")) return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
+        if (eq(cmd, "search_sessions")) {
+            if (self.store.path == null) return error.PersistenceDisabled;
+            const preview = if (obj.object.get("preview")) |v| switch (v) {
+                .bool => v.bool,
+                else => return error.ExpectedBoolean,
+            } else false;
+            var hits = try agent.discovery.search(self.live.gpa, io, self.store.dir, self.live.cwd, .{
+                .query = if (obj.object.contains("query")) try str(obj, "query") else null,
+                .preview = preview,
+            });
+            defer hits.deinit();
+            const rows = try arena.alloc(session.SessionInfo.Display, hits.entries.len);
+            for (rows, hits.entries) |*row, entry| row.* = entry.display();
+            return req.ok(.{ .sessions = rows, .scanned = hits.scanned, .skipped = hits.skipped, .truncated = hits.truncated });
+        }
         if (eq(cmd, "get_messages")) {
             const branch = try sess.branchEntries(arena);
             const messages = try arena.alloc(Message, branch.len);

@@ -161,7 +161,19 @@ fn start(init: std.process.Init) !void {
     var wide_console = tui.input.consoleReader(&console_buffer);
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
     if (cli.list_sessions or cli.resume_session) {
-        const sessions = try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
+        const sessions = if (cli.search_sessions != null or cli.session_previews) blk: {
+            var results = try agent.discovery.search(gpa, io, session_dir, cwd, .{
+                .query = cli.search_sessions,
+                .preview = cli.session_previews,
+            });
+            errdefer results.deinit();
+            if (results.skipped != 0 or results.truncated) {
+                std.debug.print("pi: partial session scan: {d} examined, {d} skipped, limit reached: {any}\n", .{
+                    results.scanned, results.skipped, results.truncated,
+                });
+            }
+            break :blk results.entries;
+        } else try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
         defer agent.session.freeSessions(gpa, sessions);
         const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or
             (!cli.interactive and !try Io.File.stdin().isTty(io));
@@ -789,13 +801,7 @@ fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session
     if (sessions.len == 0 and !json) try tui.render.printLine(io, "(no sessions)");
     for (sessions, 1..) |entry, index| {
         if (json) {
-            const line = try std.json.Stringify.valueAlloc(gpa, .{
-                .type = "session",
-                .id = entry.id,
-                .name = entry.name,
-                .path = entry.path,
-                .modifiedMs = @divTrunc(entry.mtime_ns, 1_000_000),
-            }, .{});
+            const line = try std.json.Stringify.valueAlloc(gpa, entry.display(), .{ .emit_null_optional_fields = false });
             defer gpa.free(line);
             try tui.render.writeAll(io, line);
             try tui.render.writeAll(io, "\n");
@@ -803,6 +809,13 @@ fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session
             const line = try std.fmt.allocPrint(gpa, "{d}. {s}  {s}  {s}", .{ index, entry.id, entry.name, entry.path });
             defer gpa.free(line);
             try tui.render.printLine(io, line);
+            if (entry.message_count) |count| {
+                const details = try std.fmt.allocPrint(gpa, "   {d} messages{s}{s}", .{
+                    count, if (entry.first_message != null) ": " else "", entry.first_message orelse "",
+                });
+                defer gpa.free(details);
+                try tui.render.printLine(io, details);
+            }
         }
     }
 }

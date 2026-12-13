@@ -129,6 +129,20 @@ Provider replay follows the selected branch only. If a leaf cuts through a tool 
 
 `/context` and RPC `get_context_usage` estimate **current context**, not lifetime billed tokens. A matching assistant usage record anchors the estimate; subsequent text is counted at approximately four UTF-16 units/token. Without such a record the estimate also includes the system text and tool schemas. Pending images count as approximately 1,200 tokens each. This is not a tokenizer, and provider framing, cached context, tool formatting and changed system prompts can all affect the true count.
 
+### Find a saved conversation
+
+```sh
+pi --search-sessions "parser bug" --mode json
+pi --list-sessions --session-previews
+pi --resume --search-sessions "parser bug" --session-previews
+```
+
+Plain `--list-sessions` remains a header scan. Search explicitly reads saved conversations in the current project, newest files first. A single literal phrase (ASCII case-insensitive, up to 256 UTF-8 bytes) matches the ID, latest name or a user/assistant message on the active branch. It uses the importer's edited view, not raw JSON. Inactive turns, summaries, hidden reasoning, structured tool arguments, tool results and labelled shell output are not searched. A reply may still quote sensitive content. Only `--session-previews` displays the beginning of the first active user turn (single line, up to 160 bytes). `messageCount` counts active non-summary entries, including tool results but excluding labelled local shell records. It is not an invoice or a count of all branches.
+
+The optional content pass covers up to 128 matching-project headers and 64 MiB of raw transcript data, using the normal per-session size bound. Incomplete scans warn on stderr; files skipped by the initial header listing are not counted. No transcript index is persisted. Listing and search do not call a model; `--resume` opens the chosen session for normal use.
+
+Native RPC extension: `{"type":"search_sessions","query":"parser bug","preview":false}` returns `sessions`, `scanned`, `skipped` and `truncated`, without switching sessions. In the embedded API use `session.searchSessions(allocator, .{ .query = "parser bug", .preview = false })`, check `skipped` and `truncated`, and call `deinit()` on the result. Both require persistence and at least a query or explicit previews.
+
 To audit the original file before projecting it, run `pi --session-stats FILE.jsonl`, optionally with `--mode json`. The same report is available via `sdk.fileUsage(allocator, io, path)`. This is local and read-only. It validates the entry graph and totals **all branches**, counting Pi assistant usage, tool-result usage, separate usage rows, compactions and branch summaries. Native projection copies are excluded. It prints counts and costs only, never entry text, IDs, notes, model arguments or paths. Missing assistant counts, incomplete prices and archive placeholders do not become zero-priced work. This is accounting over recorded rows, not validation of a provider invoice. An ordinary message projection can omit old rows, inactive branches and separate usage events, so audit the source for the full recorded total.
 
 With a known context window, `get_session_stats` and SDK `stats()` include `contextUsage` with `tokens`, `contextWindow` and `percent`. After compaction or projected Pi context edits, `tokens` and `percent` are null until fresh, matching assistant usage arrives. This avoids treating a historical bill as a measurement of the edited prompt. `/context` and RPC `get_context_usage` still return a local estimate for planning. `awaitingFreshUsage` identifies this interval. Session totals add the four token categories once for each original assistant and each tool result with reported usage (`toolUsageRecords`). A missing price for either kind makes total cost unknown. The totals cover retained records, not an account, quota, or deleted history.

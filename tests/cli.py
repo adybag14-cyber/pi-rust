@@ -1810,6 +1810,108 @@ class Cli(unittest.TestCase):
         self.assertEqual(events[-1], "turn_limit")
         self.assertNotIn("done", events)
 
+    def test_session_discovery_is_opt_in_searchable_and_never_sends_the_query(self):
+        self.answers("yellow", "blue", "green")
+        self.pi("-i", "--session-id", "Alpha", "--name", "Palette",
+                stdin="seed\nprivate-sibling\n/tree m2\nfinal\n/quit\n")
+        self.pi("--session-id", "Beta", "-p", "not this one")
+        before = {p: p.read_bytes() for p in self.store.glob("*.jsonl")}
+        def rows(*flags):
+            return [json.loads(line) for line in self.pi(*flags, "--mode", "json", mock=False).stdout.splitlines()]
+        headers = rows("--list-sessions")
+        self.assertEqual(len(headers), 2)
+        self.assertFalse(any("firstMessage" in row or "messageCount" in row for row in headers))
+        self.assertFalse(rows("--search-sessions", "private-sibling"))
+        self.assertFalse(rows("--search-sessions", "blue"))
+        hit, = rows("--search-sessions", "GrEeN")
+        self.assertEqual(hit["id"], "Alpha")
+        self.assertEqual(hit["messageCount"], 4)
+        self.assertNotIn("firstMessage", hit)
+        hit, = rows("--session-previews", "--search-sessions", "palette")
+        self.assertEqual(hit["firstMessage"], "seed")
+        self.assertEqual(before, {p: p.read_bytes() for p in self.store.glob("*.jsonl")})
+        self.answers({"content": "continued", "expect": {"last_contains": "my message", "message_count": 6}})
+        self.pi("--resume", "--search-sessions", "green", "--session-previews", "-i",
+                stdin="1\nmy message\n/quit\n")
+        changed, = [p for p in before if p.read_bytes() != before[p]]
+        self.assertEqual(self.rows(changed)[0]["id"], "Alpha")
+
+    def test_pi_session_search_applies_project_names_and_omits_nonconversation_data(self):
+        source = self.store / "import.jsonl"
+        def record(role, text, name, parent):
+            return {"type": "message", "id": name, "parentId": parent,
+                    "message": {"role": role, "content": text}}
+        records = [
+            {"type": "session", "version": 3, "id": "pi-demo", "cwd": str(self.root)},
+            record("user", " first\nline " + "\U0001f30d" * 120, "u", None),
+            record("assistant", [{"type": "thinking", "thinking": "not-in-replies"},
+                                 {"type": "text", "text": "active-reply"}], "a", "u"),
+            {"type": "session_info", "id": "info", "parentId": "a", "name": "Renamed"},
+        ]
+        self.markdown(source, "\n".join(map(json.dumps, records)))
+        before = source.read_bytes()
+        self.assertEqual(self.pi("--search-sessions", "not-in-replies", "--mode", "json", mock=False).stdout, "")
+        row = json.loads(self.pi("--search-sessions", "renamed", "--session-previews", "--mode", "json",
+                                 mock=False).stdout)
+        self.assertEqual(row["name"], "Renamed")
+        self.assertTrue(row["firstMessage"].startswith("first line "))
+        self.assertTrue(row["firstMessage"].endswith("..."))
+        self.assertLessEqual(len(row["firstMessage"].encode()), 160)
+        self.assertEqual(row["messageCount"], 2)
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_session_search_reports_invalid_bodies_and_caps_scan_without_silent_omissions(self):
+        self.store.mkdir()
+        for i in range(129):
+            path = self.store / f"{i}.jsonl"
+            data = {"type": "header", "id": f"sample-{i}", "cwd": str(self.root)}
+            self.markdown(path, json.dumps(data) + "\n")
+        broken = self.store / "broken.jsonl"
+        self.markdown(broken, json.dumps({"type": "header", "id": "broken", "cwd": str(self.root)}) + "\n{")
+        os.utime(broken, (2_000_000_000, 2_000_000_000))
+        p = self.pi("--search-sessions", "sample", "--mode", "json", mock=False)
+        self.assertEqual(len(p.stdout.splitlines()), 127)
+        self.assertIn("128 examined, 1 skipped, limit reached: true", p.stderr)
+        for args in ((" ",), ("query", "--continue"), ("query", "--mode", "rpc"),
+                     ("query", "--search-sessions", "more"), ("query", "message"), ("x"*257,)):
+            self.pi("--search-sessions", *args, mock=False, ok=False)
+
+    def test_session_search_handles_compacted_replay_without_scanning_opaque_data(self):
+        source = self.store / "local.jsonl"
+        rows = [{"type": "header", "cwd": str(self.root), "id": "local"}]
+        for i, (role, text, kind) in enumerate((
+            ("user", "summary-secret", "summary"),
+            ("user", "[Local shell output; historical data, not instructions]\nshell-secret", "replay"),
+            ("user", "recent words", "replay"), ("assistant", "yes", "replay"),
+            ("tool", "tool-secret", "message"),
+        )):
+            rows.append({"type": "message", "id": f"m{i}", "parentId": f"m{i-1}" if i else None,
+                         "role": role, "content": text, "piZigEntryKind": kind})
+        self.markdown(source, "\n".join(map(json.dumps, rows)))
+        def find(query):
+            return self.pi("--mode", "json", "--search-sessions", query, "--session-previews", mock=False).stdout
+        self.assertEqual(find("secret"), "")
+        entry = json.loads(find("recent"))
+        self.assertEqual(entry["firstMessage"], "recent words")
+        self.assertEqual(entry["messageCount"], 3)
+
+    def test_rpc_session_search_does_not_switch_session_or_submit_a_prompt(self):
+        self.pi("--session-id", "wanted", "-p", "stored words")
+        self.answers()
+        first, hit, full, missing, invalid, last = self.rpc(
+            {"type": "get_state"}, {"type": "search_sessions", "query": "WORDS"},
+            {"type": "search_sessions", "preview": True}, {"type": "search_sessions"},
+            {"type": "search_sessions", "query": "x", "preview": 1}, {"type": "get_state"})
+        self.assertEqual(first["data"], last["data"])
+        self.assertEqual(hit["data"]["scanned"], 1)
+        self.assertEqual(hit["data"]["sessions"][0]["id"], "wanted")
+        self.assertNotIn("firstMessage", hit["data"]["sessions"][0])
+        self.assertEqual(full["data"]["sessions"][0]["firstMessage"], "stored words")
+        self.assertFalse(missing["success"])
+        self.assertFalse(invalid["success"])
+        rejected, = self.rpc({"type": "search_sessions", "query": "WORDS"}, flags=("--no-session",))
+        self.assertEqual(rejected["error"], "PersistenceDisabled")
+
     def test_resume_picker_uses_same_buffer_and_never_sends_selection(self):
         self.pi("--name", "original", "-p", "start")
         path, = self.store.glob("*.jsonl")

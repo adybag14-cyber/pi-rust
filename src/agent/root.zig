@@ -1,6 +1,7 @@
 //! Agent package: loop, tools, session, compaction.
 const std = @import("std");
 
+pub const discovery = @import("discovery.zig");
 pub const inbox = @import("inbox.zig");
 pub const tools = @import("tools.zig");
 pub const loop = @import("loop.zig");

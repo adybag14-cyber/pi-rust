@@ -9,6 +9,8 @@ const Io = std.Io;
 /// Read-only accounting of an explicit native or Pi JSONL file. No client,
 /// prompt, tool, file mutation or persistent session required.
 pub const fileUsage = agent.session.fileUsage;
+pub const SearchOptions = agent.discovery.Options;
+pub const SearchResults = agent.discovery.Results;
 
 pub const ReadTool = enum { read, grep, find, ls };
 pub const ToolSet = std.enums.EnumSet(ReadTool);
@@ -600,6 +602,14 @@ pub const AgentSession = struct {
             .allocator = allocator,
             .entries = try agent.session.listSessionsForCwd(allocator, self.io, self.store.dir, self.cwd),
         };
+    }
+
+    /// Explicitly read saved transcripts in the current project. Returns a
+    /// caller-owned snapshot; check skipped/truncated and call deinit().
+    pub fn searchSessions(self: *AgentSession, allocator: Allocator, opts: SearchOptions) !SearchResults {
+        if (self.running) return error.AgentBusy;
+        if (self.store.path == null) return error.PersistenceDisabled;
+        return agent.discovery.search(allocator, self.io, self.store.dir, self.cwd, opts);
     }
 
     /// Only exact native IDs in the directory supplied at creation. Do not
@@ -1215,5 +1225,10 @@ test "imported SDK history is discoverable only under its local project" {
     try session.switchSession(list.entries[0].id);
     try t.expect(session.store.session.parent_session == null);
     try t.expectEqualStrings("local", session.store.session.cwd);
+    var hits = try session.searchSessions(a, .{ .query = "PRIVATE", .preview = true });
+    defer hits.deinit();
+    try t.expectEqual(1, hits.entries.len);
+    try t.expectEqualStrings("private", hits.entries[0].first_message.?);
+    try t.expect(!hits.truncated and hits.skipped == 0);
     try t.expectEqual(0, mock.index);
 }

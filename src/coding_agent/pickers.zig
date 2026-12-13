@@ -36,7 +36,10 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
     const a = memory.allocator();
     const labels = try a.alloc([]const u8, rows.len);
     for (rows, 0..) |row, i| {
-        labels[i] = try std.fmt.allocPrint(a, "{s}  {s}  {s}", .{ preview(row.name), preview(row.id), preview(std.fs.path.basename(row.path)) });
+        labels[i] = try std.fmt.allocPrint(a, "{s}  {s}{s}{s}  {s}", .{
+            preview(row.name),           preview(row.id),                         if (row.first_message != null) "  " else "",
+            row.first_message orelse "", preview(std.fs.path.basename(row.path)),
+        });
     }
     return picker.select(gpa, io, reader, "Resume a saved session", labels, 0);
 }
