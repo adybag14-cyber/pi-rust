@@ -124,16 +124,23 @@ fn start(init: std.process.Init) !void {
     const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse settings.session_dir);
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
+    const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
+    var console_buffer: [4096]u8 = undefined;
+    var wide_console = tui.input.consoleReader(&console_buffer);
+    const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
     if (cli.list_sessions or cli.resume_session) {
         const sessions = try agent.session.listSessions(gpa, io, session_dir);
         defer agent.session.freeSessions(gpa, sessions);
-        try printSessions(gpa, io, sessions, cli.mode == .json);
-        if (cli.list_sessions or sessions.len == 0) return;
-        if (cli.mode == .json or (!cli.interactive and !try Io.File.stdin().isTty(io))) {
-            if (cli.messages.items.len != 0 or cli.file_args.items.len != 0) return error.SessionSelectionRequiresInteractive;
+        const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or
+            (!cli.interactive and !try Io.File.stdin().isTty(io));
+        if (list_only) {
+            try printSessions(gpa, io, sessions, cli.mode == .json);
+            if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
             return;
         }
-        cli.session = try selectSession(gpa, io, &stdin_reader, sessions, arena) orelse return;
+        cli.session = try selectSession(gpa, io, prompt_reader, sessions, arena, fullscreen) orelse return;
     } else if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
         cli.print = true;
         const text = try stdin_reader.interface.allocRemaining(arena, .limited(8 * 1024 * 1024));
@@ -500,9 +507,6 @@ fn start(init: std.process.Init) !void {
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
     var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
-    const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
-        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
-    const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
     if (interactive_terminal) try tui.render.writeAll(io, tui.input.enable_paste);
     defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
     if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
@@ -510,9 +514,6 @@ fn start(init: std.process.Init) !void {
     try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
     try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
-    var console_buffer: [4096]u8 = undefined;
-    var wide_console = if (stdin_reader.interface.bufferedLen() == 0) tui.input.consoleReader(&console_buffer) else null;
-    const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
     var foreground = tui.input.Foreground{ .reader = prompt_reader };
     if (fullscreen and provider != .mock) {
         agent_cfg.request_monitor = foreground.monitor();
@@ -765,13 +766,24 @@ fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session
 fn selectSession(
     gpa: std.mem.Allocator,
     io: Io,
-    reader: *Io.File.Reader,
+    reader: *Io.Reader,
     sessions: []const agent.session.SessionInfo,
     arena: std.mem.Allocator,
+    fullscreen: bool,
 ) !?[]const u8 {
+    if (fullscreen and sessions.len <= 20000) select: {
+        try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
+        defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
+        const choice = coding.pickers.savedSession(gpa, io, reader, sessions) catch |err| switch (err) {
+            error.PickerUnavailable => break :select,
+            else => return err,
+        };
+        return try arena.dupe(u8, sessions[choice orelse return null].path);
+    }
+    try printSessions(gpa, io, sessions, false);
     while (true) {
         try tui.render.writeAll(io, "Resume number or ID (blank cancels)> ");
-        const raw = readLine(reader, gpa) catch |err| switch (err) {
+        const raw = tui.input.line(reader, gpa) catch |err| switch (err) {
             error.EndOfStream => return null,
             else => return err,
         };

@@ -27,6 +27,20 @@ fn preview(text: []const u8) []const u8 {
     return text[0..i];
 }
 
+/// Both startup and slash commands select by position in the original
+/// snapshot. An imported ID or display name need not be unique.
+pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo) !?usize {
+    if (rows.len > 20000) return error.TooManyEntriesForPicker;
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const labels = try a.alloc([]const u8, rows.len);
+    for (rows, 0..) |row, i| {
+        labels[i] = try std.fmt.allocPrint(a, "{s}  {s}  {s}", .{ preview(row.name), preview(row.id), preview(std.fs.path.basename(row.path)) });
+    }
+    return picker.select(gpa, io, reader, "Resume a saved session", labels, 0);
+}
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
     const fork = eq(command, "/fork");
     const tree = eq(command, "/tree");
@@ -59,12 +73,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         // than an ID prefix resolved again against the live directory.
         const rows = try session.listSessions(ctx.gpa, ctx.io, store.dir);
         defer session.freeSessions(ctx.gpa, rows);
-        if (rows.len > 20000) return error.TooManyEntriesForPicker;
-        const labels = try a.alloc([]const u8, rows.len);
-        for (rows, 0..) |row, i| {
-            labels[i] = try std.fmt.allocPrint(a, "{s}  {s}  {s}", .{ preview(row.name), preview(row.id), preview(std.fs.path.basename(row.path)) });
-        }
-        const choice = try picker.select(ctx.gpa, ctx.io, reader, "Resume a saved session", labels, 0) orelse return .handled;
+        const choice = try savedSession(ctx.gpa, ctx.io, reader, rows) orelse return .handled;
         try store.resumeSession(ctx.io, rows[choice].path);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };

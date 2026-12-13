@@ -46,7 +46,7 @@ def check(ok):
         raise c.WinError(c.get_last_error())
 
 
-def run_editor(pi, path, env, keys, fixture_url=None):
+def run_editor(pi, path, env, keys, fixture_url=None, resume=False):
     void, number, size, handle = c.c_void_p, wt.DWORD, c.c_size_t, wt.HANDLE
     create = bind("CreatePseudoConsole", wt.LONG, Coord, handle, handle, number, c.POINTER(handle))
     close = bind("ClosePseudoConsole", None, handle)
@@ -71,7 +71,7 @@ def run_editor(pi, path, env, keys, fixture_url=None):
                 return
             if len(output) < 1024 * 1024:
                 output.extend(chunk)
-                if b">" in output and b"session entries" in output:
+                if (b"Filter:" in output if resume else b">" in output and b"session entries" in output):
                     ready.set()
 
     with ExitStack() as cleanup:
@@ -109,8 +109,9 @@ def run_editor(pi, path, env, keys, fixture_url=None):
                 raise ValueError("loopback provider only")
             provider = ["--provider", "openai", "--base-url", fixture_url, "--api-key", "dummy",
                         "--no-tools", "--stream", "--request-timeout-ms", "6000"]
+        session = ["--resume"] if resume else ["--session", "windows.jsonl"]
         command = c.create_unicode_buffer(subprocess.list2cmdline([
-            str(pi), *provider, "-i", "--session", "windows.jsonl", "--tui-mode", "fullscreen",
+            str(pi), *provider, "-i", *session, "--tui-mode", "fullscreen",
         ]))
         block = c.create_unicode_buffer("\0".join(k + "=" + v for k, v in sorted(env.items()))+"\0")
         # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT

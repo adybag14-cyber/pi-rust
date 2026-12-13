@@ -495,33 +495,28 @@ class Cli(unittest.TestCase):
         self.assertIn(b"Tool output: expanded", output)
         self.assertIn(b"\x1b[?1049l", output)
 
-    def test_fullscreen_pickers_model_tree_fork_draft_and_saved_session(self):
+    def run_fullscreen_keys(self, keys, *, resume=False):
         env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
-        self.pi("--name", "archived-turn", "-p", "previous")
-        keys = (b"\x0cMocK\r"                        # typed, case-insensitive model filter
-                b"one\rsecond\r/tree\rone\r"         # select a prior user
-                b"/fork\rseco!\x7fnd\r revised\r"   # draft becomes "second revised"
-                b"/resume\rarchived-turn\rfinal\r/quit\r")
-        self.answers("ack-one", "ack-two", "ack-draft", "ack-final")
         if os.name == "nt":
             import runpy
             import sys
             if sys.getwindowsversion().build < 17763:
                 self.skipTest("ConPTY requires Windows 10 build 17763+")
             run = runpy.run_path(str(ROOT / "tests" / "windows_console.py"))["run_editor"]
-            code, output = run(PI, self.root, env, keys)
+            code, output = run(PI, self.root, env, keys, resume=resume)
             self.assertEqual(code, 0, output[-1024:])
         else:
             import pty
             import select
             import termios
             import time
+            session = ["--resume"] if resume else ["--session", "windows.jsonl"]
             master, slave = pty.openpty()
             before = termios.tcgetattr(slave)
             output = bytearray()
             try:
                 with subprocess.Popen([PI, "--offline", "--mock-script", str(self.script), "-i",
-                                       "--session", "windows.jsonl", "--tui-mode", "fullscreen"],
+                                       *session, "--tui-mode", "fullscreen"],
                                       cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
                     try:
                         deadline = time.monotonic() + 8
@@ -529,7 +524,8 @@ class Cli(unittest.TestCase):
                         while child.poll() is None and time.monotonic() < deadline:
                             if select.select([master], [], [], .05)[0]:
                                 output.extend(os.read(master, 4096))
-                            if (not sent and output.endswith(b"> ") and b"session entries" in output
+                            ready = b"Filter:" in output if resume else output.endswith(b"> ") and b"session entries" in output
+                            if (not sent and ready
                                     and not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)):
                                 os.write(master, keys)
                                 sent = True
@@ -543,6 +539,35 @@ class Cli(unittest.TestCase):
                 os.close(slave)
                 if master is not None:
                     os.close(master)
+        return bytes(output)
+
+    def test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text(self):
+        self.pi("--name", "target-λ", "-p", "start")
+        target, = self.store.glob("*.jsonl")
+        self.pi("--name", "other", "-p", "wrong file")
+        before = {p: p.read_bytes() for p in self.store.glob("*.jsonl")}
+        out = self.run_fullscreen_keys(b"\x03", resume=True)
+        self.assertIn(b"Resume a saved session", out)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.store.glob("*.jsonl")})
+        keys = b"\x1b[200~other\r/quit\r\x1b[201~" + "λ\ractual prompt\r/quit\r".encode()
+        out = self.run_fullscreen_keys(keys, resume=True)
+        self.assertIn(b"Filter:", out)
+        self.assertNotIn(b"Resume number", out)
+        self.assertEqual([r["content"] for r in self.rows(target) if r.get("role") == "user"],
+                         ["start", "actual prompt"], out[-800:])
+        self.assertEqual(set(before), set(self.store.glob("*.jsonl")))
+        for path in before:
+            if path != target:
+                self.assertEqual(path.read_bytes(), before[path])
+
+    def test_fullscreen_pickers_model_tree_fork_draft_and_saved_session(self):
+        self.pi("--name", "archived-turn", "-p", "previous")
+        keys = (b"\x0cMocK\r"                        # typed, case-insensitive model filter
+                b"one\rsecond\r/tree\rone\r"         # select a prior user
+                b"/fork\rseco!\x7fnd\r revised\r"   # draft becomes "second revised"
+                b"/resume\rarchived-turn\rfinal\r/quit\r")
+        self.answers("ack-one", "ack-two", "ack-draft", "ack-final")
+        output = self.run_fullscreen_keys(keys)
         def users(path):
             return [e["content"] for e in self.rows(path) if e.get("role") == "user"]
         self.assertEqual(users(self.root / "windows.jsonl"), ["one", "second"])
