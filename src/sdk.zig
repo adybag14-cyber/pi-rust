@@ -3,6 +3,8 @@
 const std = @import("std");
 const agent = @import("agent/root.zig");
 const ai = @import("ai/root.zig");
+const resources = @import("coding_agent/resources.zig");
+const prompt_builder = @import("coding_agent/system_prompt.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -30,6 +32,9 @@ pub const Model = struct {
     cost: ?ai.pricing.Rates = null,
     model_window: ?usize = null,
     supports_images: bool = false,
+    /// Optional prompt guidance to apply when selecting this model.
+    /// Null preserves the session's current setting.
+    thinking_level: ?[]const u8 = null,
 
     fn owned(self: Model, a: Allocator) !Model {
         for ([_][]const u8{ self.provider, self.api, self.model }) |field| {
@@ -40,6 +45,7 @@ pub const Model = struct {
         copy.provider = try a.dupe(u8, self.provider);
         copy.api = try a.dupe(u8, self.api);
         copy.model = try a.dupe(u8, self.model);
+        if (self.thinking_level) |level| copy.thinking_level = try resources.thinkingLevel(level);
         copy.cost = if (try pricing(a, self.cost)) |book| book.rates else null;
         return copy;
     }
@@ -161,6 +167,8 @@ pub const Options = struct {
     model: ?[]const u8 = null,
     api: ?[]const u8 = null,
     system: []const u8 = agent.default_system_prompt,
+    /// Same system-prompt guidance as the CLI; not a provider reasoning token budget.
+    thinking_level: []const u8 = "off",
     context: []const u8 = "",
     /// Only opt in for trusted data. Read-only does not sandbox the filesystem.
     tools: []const ReadTool = &.{},
@@ -234,6 +242,7 @@ pub const State = struct {
     provider: ?[]const u8,
     model: ?[]const u8,
     api: ?[]const u8,
+    thinking_level: []const u8,
     streaming_enabled: bool,
     running: bool,
     compacting: bool,
@@ -391,7 +400,13 @@ pub const ForkMessages = struct {
     }
 };
 
+fn guidedPrompt(a: Allocator, base: []const u8, level: []const u8) !?[]u8 {
+    if (std.mem.eql(u8, level, "off")) return null;
+    return try prompt_builder.assemble(a, .{ .base_prompt = base, .thinking_level = level });
+}
+
 pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSession {
+    const level = try resources.thinkingLevel(options.thinking_level);
     if (options.max_turns == 0 or options.max_turns > 10000) return error.InvalidTurnLimit;
     if (options.cwd.len == 0) return error.InvalidWorkingDirectory;
     if (options.directory) |d| if (d.len == 0) return error.InvalidSessionDirectory;
@@ -412,8 +427,11 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     errdefer store.deinit();
     const granted = toolSet(options.tools);
     const names = try a.alloc([]const u8, granted.count());
+    const base = try a.dupe(u8, options.system);
+    const system = try guidedPrompt(gpa, base, level);
+    errdefer if (system) |bytes| gpa.free(bytes);
     const config = agent.AgentConfig{
-        .system_prompt = try a.dupe(u8, options.system),
+        .system_prompt = system orelse base,
         .context_prompt = try a.dupe(u8, options.context),
         .provider = try copied(ma, options.provider),
         .api = try copied(ma, options.api),
@@ -432,6 +450,9 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .io = io,
         .memory = owned,
         .model_memory = model_memory,
+        .base_system = base,
+        .guided_system = system,
+        .thinking_level = level,
         .granted_tools = granted,
         .retry_granted = options.retry.enabled and options.retry.max_retries != 0,
         .active_tools = granted,
@@ -454,6 +475,9 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
 /// (except clearQueue), state, unsubscribe, abort, isRetrying and abortRetry.
 /// Do not mutate fields directly.
 pub const AgentSession = struct {
+    base_system: []const u8,
+    guided_system: ?[]u8,
+    thinking_level: []const u8,
     gpa: Allocator,
     io: Io,
     memory: std.heap.ArenaAllocator,
@@ -475,6 +499,7 @@ pub const AgentSession = struct {
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
         self.observers.deinit(self.gpa);
+        if (self.guided_system) |system| self.gpa.free(system);
         if (self.scope) |*scope| scope.memory.deinit();
         self.queue.deinit();
         self.store.deinit();
@@ -529,6 +554,7 @@ pub const AgentSession = struct {
             .provider = self.config.provider,
             .model = self.config.model,
             .api = self.config.api,
+            .thinking_level = self.thinking_level,
             .streaming_enabled = self.config.stream,
             .running = self.running,
             .compacting = self.queue.compacting.load(.acquire),
@@ -742,6 +768,38 @@ pub const AgentSession = struct {
         if (self.pending() != 0) return error.PendingMessages;
     }
 
+    /// Valid prompt guidance values. Injected clients do not advertise
+    /// or receive a separate native reasoning-effort control.
+    pub fn getAvailableThinkingLevels(_: *const AgentSession) []const []const u8 {
+        return &resources.thinking_levels;
+    }
+
+    pub fn setThinkingLevel(self: *AgentSession, level: []const u8) !void {
+        try self.ensureSwitchable();
+        const stable = try resources.thinkingLevel(level);
+        if (std.mem.eql(u8, stable, self.thinking_level)) return;
+        // Always rebuild from the immutable base, never from an older hint.
+        const next = try guidedPrompt(self.gpa, self.base_system, stable);
+        if (self.guided_system) |old| self.gpa.free(old);
+        self.guided_system = next;
+        self.config.system_prompt = next orelse self.base_system;
+        self.thinking_level = stable;
+    }
+
+    pub fn cycleThinkingLevel(self: *AgentSession, direction: CycleDirection) ![]const u8 {
+        const levels = self.getAvailableThinkingLevels();
+        for (levels, 0..) |level, i| {
+            if (!std.mem.eql(u8, self.thinking_level, level)) continue;
+            const next = switch (direction) {
+                .next => (i + 1) % levels.len,
+                .previous => (i + levels.len - 1) % levels.len,
+            };
+            try self.setThinkingLevel(levels[next]);
+            return self.thinking_level;
+        }
+        return error.InvalidThinkingLevel;
+    }
+
     /// Keep the transcript and explicit session policy. Future prompts
     /// send the active history to the newly supplied client. No network
     /// probe, prompt or charge is triggered by this operation itself.
@@ -750,6 +808,8 @@ pub const AgentSession = struct {
         var next = std.heap.ArenaAllocator.init(self.gpa);
         errdefer next.deinit();
         const selected = try model.owned(next.allocator());
+        // Final fallible step; model and guidance must change together.
+        if (selected.thinking_level) |level| try self.setThinkingLevel(level);
         var cfg = self.config;
         cfg.provider = selected.provider;
         cfg.model = selected.model;
@@ -1072,6 +1132,59 @@ test "embedded session can abort a delta, recover and reopen a named directory" 
     try std.testing.expectEqual(4, (try session.stats()).totalMessages);
 }
 
+test "SDK guidance is copied, non-stacking, reversible and follows scoped model switches" {
+    const a = std.testing.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"first","expect":{"system_contains":"BASE\n\nThinking level: low. Reason carefully at this depth.\n\nFACTS"}},
+        \\ {"content":"second","expect":{"system_contains":"BASE\n\nThinking level: max. Reason carefully at this depth.\n\nFACTS"}},
+        \\ {"content":"third","expect":{"system_contains":"BASE\n\nFACTS"}}]
+    );
+    defer mock.deinit(a);
+    try std.testing.expectError(error.InvalidThinkingLevel, createAgentSession(a, std.testing.io, .{ .client = mock.client(), .thinking_level = "unknown" }));
+    var raw = "low".*;
+    var session = try createAgentSession(a, std.testing.io, .{
+        .client = mock.client(),
+        .system = "BASE",
+        .context = "FACTS",
+        .thinking_level = &raw,
+        .provider = "test",
+        .api = "api",
+        .model = "one",
+    });
+    defer session.deinit();
+    @memset(&raw, 'x');
+    try std.testing.expectEqualStrings("low", session.state().thinking_level);
+    try std.testing.expectEqual(7, session.getAvailableThinkingLevels().len);
+    var first = try session.prompt("one", null);
+    defer first.deinit(a);
+    try session.setThinkingLevel("high");
+    try session.setThinkingLevel("off");
+    try std.testing.expectEqualStrings("BASE", session.config.system_prompt);
+    try std.testing.expectEqualStrings("max", try session.cycleThinkingLevel(.previous));
+    try std.testing.expectEqualStrings("off", try session.cycleThinkingLevel(.next));
+    var level = "max".*;
+    const model = Model{ .client = mock.client(), .model = "one", .provider = "test", .api = "api", .thinking_level = "off" };
+    var other = model;
+    other.model = "two";
+    other.thinking_level = &level;
+    try session.setScopedModels(&.{ model, other });
+    @memset(&level, 'x');
+    _ = try session.cycleModel(.next);
+    try std.testing.expectEqualStrings("max", session.state().thinking_level);
+    try std.testing.expectError(error.InvalidThinkingLevel, session.setThinkingLevel("bad"));
+    try std.testing.expectError(error.InvalidThinkingLevel, session.setScopedModels(&.{other}));
+    other.model = "invalid";
+    try std.testing.expectError(error.InvalidThinkingLevel, session.setModel(other));
+    try std.testing.expectEqualStrings("two", session.currentModel().?.model);
+    var second = try session.prompt("two", null);
+    defer second.deinit(a);
+    _ = try session.cycleModel(.previous);
+    try std.testing.expectEqualStrings("off", session.state().thinking_level);
+    var third = try session.prompt("three", null);
+    defer third.deinit(a);
+    try std.testing.expectEqualStrings("third", third.final_text);
+}
+
 test "SDK idle custom messages append atomically, copy input and never trigger the provider" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1231,6 +1344,7 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
     try std.testing.expectError(error.PendingMessages, session.selectLeaf("m1"));
     try std.testing.expectError(error.PendingMessages, session.forkBefore(a, "m1"));
     try std.testing.expectError(error.PendingMessages, session.switchSession("unused"));
+    try std.testing.expectError(error.PendingMessages, session.setThinkingLevel("low"));
     try std.testing.expectError(error.PendingMessages, session.sendCustomMessage(.{ .custom_type = "note", .content = "hold", .display = false }));
     try session.clearQueue();
     try session.newSession();
