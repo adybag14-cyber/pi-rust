@@ -60,17 +60,14 @@ pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
     defer tmp.deinit();
     const arena = tmp.allocator();
     const raw = try std.json.parseFromSliceLeaky(std.json.Value, arena, response_json, .{});
-    if (raw != .object) return error.InvalidResponse;
+    try ai.wire.checkEnvelope(raw);
     const choices = raw.object.get("choices") orelse return error.InvalidResponse;
-    if (choices != .array or choices.array.items.len == 0) return error.InvalidResponse;
+    if (choices != .array or choices.array.items.len != 1) return error.InvalidResponse;
     const first = choices.array.items[0];
     if (first != .object) return error.InvalidResponse;
-    if (first.object.get("finish_reason")) |reason| {
-        if (reason == .string and std.mem.eql(u8, reason.string, "length")) return error.OutputTruncated;
-        if (reason == .string and std.mem.eql(u8, reason.string, "content_filter")) return error.ProviderStopped;
-    }
+    if (first.object.get("index")) |index| if (index != .integer or index.integer != 0) return error.InvalidResponse;
     const msg = first.object.get("message") orelse return error.InvalidResponse;
-    if (msg != .object) return error.InvalidResponse;
+    try ai.wire.checkRole(msg, "assistant");
     var out = ai.wire.Completion{ .gpa = gpa };
     defer out.deinit();
     if (msg.object.get("content")) |text| switch (text) {
@@ -94,6 +91,8 @@ pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
             }
         }
     }
+    try ai.wire.checkFinish(.chat, first.object.get("finish_reason"), out.calls.items.len);
+    if (msg.object.get("refusal")) |refusal| if (refusal != .null and out.calls.items.len > 0) return error.ProviderStopped;
     return out.finish(ai.Usage.parse(raw.object.get("usage"), .openai));
 }
 
@@ -188,7 +187,7 @@ test "mutating OpenAIClient.model changes subsequent request body model" {
 test "parseOpenAIResponse extracts tool calls" {
     const gpa = std.testing.allocator;
     const sample =
-        \\{"choices":[{"message":{"role":"assistant","content":"hi","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f\"}"}}]}}]}
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"hi","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f\"}"}}]}}]}
     ;
     var resp = try parseOpenAIResponse(gpa, sample);
     defer resp.deinit(gpa);
@@ -203,10 +202,10 @@ test "reject ambiguous or incomplete tool batches before execution" {
         \\{"choices":[{"finish_reason":"length","message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
     ));
     try std.testing.expectError(error.DuplicateToolCall, parseOpenAIResponse(gpa,
-        \\{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}},{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}},{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
     ));
     try std.testing.expectError(error.InvalidToolArguments, parseOpenAIResponse(gpa,
-        \\{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"[]"}}]}}]}
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"[]"}}]}}]}
     ));
 }
 
@@ -214,7 +213,7 @@ test "provider parsing is leak-free at each allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn exercise(gpa: std.mem.Allocator) !void {
             var resp = try parseOpenAIResponse(gpa,
-                \\{"choices":[{"message":{"content":"hello","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+                \\{"choices":[{"finish_reason":"tool_calls","message":{"content":"hello","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
             );
             defer resp.deinit(gpa);
         }

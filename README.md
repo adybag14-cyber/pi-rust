@@ -48,6 +48,8 @@ Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. On Window
 
 `--max-output-tokens 500` or global `{"maxOutputTokens":500}` requests a ceiling for each provider call, limited by the selected catalog model’s `maxTokens`. The CLI takes precedence over global settings; projects cannot raise the limit. The request uses `max_output_tokens` (Responses), `max_completion_tokens` (Chat Completions), `max_tokens` (Messages) or `generationConfig.maxOutputTokens` (Gemini). Without a setting, Messages still requests 8192 and the others retain provider defaults. Older compatible gateways may reject the field. This is not a spending limit: it does not cap input, the number of calls, or what a service bills. Scripted replies are never truncated.
 
+For HTTP model responses, tool calls require an unambiguous completion marker: Chat `finish_reason: tool_calls`, Responses `status: completed`, Anthropic `stop_reason: tool_use` or Google `finishReason: STOP`. A text-only compatibility response may omit its marker. Partial, conflicting, refused or failed completions do not release tool calls. This validates protocol framing, not the intent of a well-formed request. Restrict tools before using a model.
+
 ## Retry policy
 
 `--request-timeout-ms 30000` asks Pi to cancel an individual model attempt after 30 seconds. The optional limit is 1 to 3,600,000 ms; it is not a total turn deadline. Timeouts are not retried. Cancellation joins the current request before the next one can start. OS, client or output operations that cannot be interrupted may delay the return. Cancelling cannot retract transmitted data or guarantee that a provider stops billing.

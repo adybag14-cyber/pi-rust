@@ -2043,7 +2043,7 @@ class Cli(unittest.TestCase):
             self.markdown(path, edited)
             tool = {"id": "create", "type": "function", "function": {
                 "name": "write", "arguments": json.dumps({"path": "unwanted.txt", "content": "x"})}}
-            data = json.dumps({"choices": [{"message": {"content": None, "tool_calls": [tool]}}]}).encode()
+            data = json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [tool]}}]}).encode()
             handler.send_response(200)
             handler.send_header("Content-Type", "application/json")
             handler.send_header("Content-Length", str(len(data)))
@@ -3219,7 +3219,7 @@ class Cli(unittest.TestCase):
 
     def test_anthropic_parallel_results_and_tool_filter(self):
         first, second = self.provider_turn("anthropic", [
-            {"content": [
+            {"stop_reason": "tool_use", "content": [
                 {"type": "tool_use", "id": "x", "name": "read", "input": {"path": "input.txt"}},
                 {"type": "tool_use", "id": "y", "name": "write", "input": {}},
             ]},
@@ -3237,7 +3237,7 @@ class Cli(unittest.TestCase):
 
     def test_openai_chat_completions(self):
         first, second = self.provider_turn("openai", [
-            {"choices": [{"message": {"content": None, "tool_calls": [{
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [{
                 "id": "x", "type": "function", "function": {
                     "name": "read", "arguments": json.dumps({"path": "input.txt"}),
                 },
@@ -3406,7 +3406,7 @@ class Cli(unittest.TestCase):
     def test_tool_checkpoint_precedes_next_http_request_and_survives_failure(self):
         checkpoint = self.root / "progress.jsonl"
         evidence = []
-        call = {"choices": [{"message": {"tool_calls": [
+        call = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
             {"id": "read1", "function": {"name": "read", "arguments": '{"path":"example.txt"}'}},
         ]}}]}
 
@@ -3534,12 +3534,53 @@ class Cli(unittest.TestCase):
             self.assertNotIn("private fixture", p.stdout + p.stderr)
 
 
+    def test_ambiguous_completions_never_release_provider_tool_calls(self):
+        args = {"path": "must-not-exist.txt", "content": "blocked"}
+        call = {"id": "one", "type": "function", "function": {"name": "write", "arguments": json.dumps(args)}}
+        message = {"role": "assistant", "tool_calls": [call]}
+        complete = {"message": message, "finish_reason": "tool_calls"}
+        claude = {"content": [{"type": "tool_use", "id": "one", "name": "write", "input": args}]}
+        action = {"type": "function_call", "call_id": "one", "name": "write", "arguments": json.dumps(args)}
+        fn = {"name": "write", "args": args}
+        g = {"content": {"parts": [{"functionCall": fn}]}}
+        responses = ("--api", "openai-responses")
+        tool_delta = {"tool_calls": [{"index": 0, **call}]}
+        cases = [
+            ("openai", (), {"choices": [{"message": message}]}, "MissingToolCompletion"),
+            ("openai", (), {"choices": [{**complete, "finish_reason": "stop"}]}, "InvalidToolCalls"),
+            ("openai", (), {"choices": [{**complete, "finish_reason": "blocked"}]}, "ProviderStopped"),
+            ("openai", (), {"choices": [complete, complete]}, "InvalidResponse"),
+            ("openai", (), {"choices": [{**complete, "message": {**message, "role": "user"}}]}, "InvalidResponse"),
+            ("openai", (), {"choices": [complete], "error": "private-failure"}, "ProviderStopped"),
+            ("openai", (), {"choices": [{**complete, "message": {**message, "refusal": "no"}}]}, "ProviderStopped"),
+            ("anthropic", (), claude, "MissingToolCompletion"),
+            ("anthropic", (), {**claude, "stop_reason": "end_turn"}, "InvalidToolCalls"),
+            ("anthropic", (), {**claude, "stop_reason": "model_context_window_exceeded"}, "OutputTruncated"),
+            ("google", (), {"candidates": [g]}, "MissingToolCompletion"),
+            ("google", (), {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"functionCall": {**fn, "willContinue": True}}]}}]}, "PartialToolCallNotSupported"),
+            ("openai", responses, {"output": [action]}, "MissingToolCompletion"),
+            ("openai", responses, {"status": "completed", "output": [
+                {"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}, action]}, "ProviderStopped"),
+            ("openai", ("--stream",), self.sse({"choices": [{"delta": {"refusal": "no"}}]},
+                {"choices": [{"delta": tool_delta, "finish_reason": "tool_calls"}]}, "[DONE]"), "ProviderStopped"),
+        ]
+        url, seen = self.endpoint([(200, body) for _, _, body, _ in cases])
+        for index, (vendor, flags, _, reason) in enumerate(cases):
+            with self.subTest(vendor=vendor, index=index):
+                p = self.pi("--base-url", url, "--provider", vendor, "--api-key", "dummy", "--no-session",
+                            "--tools", "write", *flags, "-p", "test", mock=False, ok=False)
+                self.assertIn(reason, p.stderr)
+                self.assertNotIn("private-failure", p.stdout + p.stderr)
+                self.assertEqual(len(seen), index + 1)
+                self.assertFalse((self.root / args["path"]).exists())
+
     def test_malformed_tool_batch_runs_nothing(self):
         calls = [
             {"id": "one", "function": {"name": "write", "arguments": json.dumps({"path": "bad.txt", "content": "no"})}},
             {"id": "two", "function": {"name": "read", "arguments": "[]"}},
         ]
-        url, seen = self.endpoint([(200, {"choices": [{"message": {"tool_calls": calls}}]})])
+        url, seen = self.endpoint([(200, {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": calls}}]})])
         self.pi("--base-url", url, "--provider", "openai", "--api-key", "NOT-A-KEY",
                 "--no-session", "-p", "test", mock=False, ok=False)
         self.assertEqual(len(seen), 1)

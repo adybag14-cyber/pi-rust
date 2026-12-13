@@ -70,10 +70,8 @@ pub fn parseAnthropicResponse(gpa: std.mem.Allocator, response_json: []const u8)
     try ai.wire.checkJson(gpa, response_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, response_json, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidResponse;
-    if (parsed.value.object.get("stop_reason")) |v| {
-        if (v == .string and std.mem.eql(u8, v.string, "max_tokens")) return error.OutputTruncated;
-    }
+    try ai.wire.checkEnvelope(parsed.value);
+    try ai.wire.checkRole(parsed.value, "assistant");
     const content = parsed.value.object.get("content") orelse return error.InvalidResponse;
     if (content != .array) return error.InvalidResponse;
     var out = ai.wire.Completion{ .gpa = gpa };
@@ -94,6 +92,7 @@ pub fn parseAnthropicResponse(gpa: std.mem.Allocator, response_json: []const u8)
             try out.addCall(id.string, name.string, input);
         }
     }
+    try ai.wire.checkFinish(.anthropic, parsed.value.object.get("stop_reason"), out.calls.items.len);
     return out.finish(ai.Usage.parse(parsed.value.object.get("usage"), .anthropic));
 }
 
@@ -269,7 +268,7 @@ test "mutating client.model changes subsequent buildRequestBody" {
 test "parseAnthropicResponse extracts text and tool_use" {
     const gpa = std.testing.allocator;
     const sample =
-        \\{"content":[{"type":"text","text":"Working"},{"type":"tool_use","id":"tu1","name":"read","input":{"path":"a.txt"}}]}
+        \\{"stop_reason":"tool_use","content":[{"type":"text","text":"Working"},{"type":"tool_use","id":"tu1","name":"read","input":{"path":"a.txt"}}]}
     ;
     var resp = try parseAnthropicResponse(gpa, sample);
     defer resp.deinit(gpa);

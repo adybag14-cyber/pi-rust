@@ -68,6 +68,7 @@ const Decoder = struct {
     signatures: std.ArrayList(?[]const u8) = .empty,
     signed: bool = false,
     usage: ?ai.Usage = null,
+    refused: bool = false,
     stopped: bool = false,
     finished: bool = false,
     final_response: ?ai.ModelResponse = null,
@@ -98,7 +99,10 @@ const Decoder = struct {
         const first = choices[0];
         if (get(first, "index") != null and try index(first) != 0) return error.InvalidStreamIndex;
         if (get(first, "delta")) |d| {
-            if (d != .object) return error.InvalidStream;
+            try ai.wire.checkRole(d, "assistant");
+            if (get(d, "refusal")) |v| if (v != .null) {
+                self.refused = true;
+            };
             for ([_][]const u8{ "content", "refusal" }) |key| {
                 if (get(d, key)) |t| if (t != .null) try self.delta(try asString(t));
             }
@@ -120,10 +124,8 @@ const Decoder = struct {
         }
         if (get(first, "finish_reason")) |v| {
             if (v == .null) return;
-            const reason = try asString(v);
-            if (eq(reason, "length")) return error.OutputTruncated;
-            if (!eq(reason, "tool_calls") and !eq(reason, "stop")) return error.ProviderStopped;
-            if (eq(reason, "tool_calls") != (self.calls.items.len != 0)) return error.InvalidToolCalls;
+            try ai.wire.checkFinish(.chat, v, self.calls.items.len);
+            if (self.refused and self.calls.items.len > 0) return error.ProviderStopped;
             self.stopped = true;
         }
     }
@@ -131,6 +133,7 @@ const Decoder = struct {
     fn responses(self: *Decoder, obj: Value) !void {
         const event = try str(obj, "type");
         if (eq(event, "response.output_text.delta") or eq(event, "response.refusal.delta")) {
+            if (eq(event, "response.refusal.delta")) self.refused = true;
             // Response parts map to separate text blocks in parseResponse.
             // Do not let streamed words silently fuse across block boundaries.
             if (get(obj, "output_index") != null or get(obj, "content_index") != null) {
@@ -145,6 +148,7 @@ const Decoder = struct {
         } else if (eq(event, "response.completed")) {
             const raw = try std.json.Stringify.valueAlloc(self.a, try field(obj, "response"), .{});
             self.final_response = try ai.responses.parseResponse(self.out.gpa, raw);
+            if (self.refused and self.final_response.?.tool_calls.len != 0) return error.ProviderStopped;
             const text = self.final_response.?.content;
             // A provider may send a partial text stream then include a final
             // suffix only in the completion. A conflicting transcript must
@@ -163,6 +167,7 @@ const Decoder = struct {
         if (eq(event, "ping")) return;
         if (eq(event, "message_start")) {
             if (self.message_started) return error.InvalidStream;
+            try ai.wire.checkRole(try field(obj, "message"), "assistant");
             self.message_started = true;
             self.usage = ai.Usage.parse(get(try field(obj, "message"), "usage"), .anthropic);
             return;
@@ -220,10 +225,7 @@ const Decoder = struct {
             self.block_index += 1;
         } else if (eq(event, "message_delta")) {
             if (self.block != null) return error.IncompleteStream;
-            const reason = try str(try field(obj, "delta"), "stop_reason");
-            if (eq(reason, "max_tokens") or eq(reason, "model_context_window_exceeded")) return error.OutputTruncated;
-            if (!eq(reason, "end_turn") and !eq(reason, "stop_sequence") and !eq(reason, "tool_use")) return error.ProviderStopped;
-            if (eq(reason, "tool_use") != (self.calls.items.len != 0)) return error.InvalidToolCalls;
+            try ai.wire.checkFinish(.anthropic, try field(try field(obj, "delta"), "stop_reason"), self.calls.items.len);
             self.stopped = true;
             if (get(obj, "usage")) |usage| {
                 if (ai.Usage.parse(usage, .anthropic)) |total| self.usage = total else if (self.usage) |*u| {
@@ -249,6 +251,7 @@ const Decoder = struct {
         const first = list[0];
         if (get(first, "index") != null and try index(first) != 0) return error.InvalidStreamIndex;
         if (get(first, "content")) |content| {
+            try ai.wire.checkRole(content, "model");
             if (get(content, "parts")) |parts| for (try array(parts)) |part| {
                 if (part != .object) return error.InvalidStream;
                 if (get(part, "thought")) |t| {
@@ -268,9 +271,7 @@ const Decoder = struct {
             };
         }
         if (get(first, "finishReason")) |v| {
-            const reason = try asString(v);
-            if (eq(reason, "MAX_TOKENS")) return error.OutputTruncated;
-            if (!eq(reason, "STOP")) return error.ProviderStopped;
+            try ai.wire.checkFinish(.google, v, self.out.calls.items.len);
             self.stopped = true;
         }
     }

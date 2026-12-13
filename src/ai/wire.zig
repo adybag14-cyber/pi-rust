@@ -4,6 +4,53 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ai = @import("root.zig");
 
+pub const Protocol = enum { chat, responses, anthropic, google };
+
+fn equal(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// A plain text answer from a compatibility server may omit a finish
+/// marker. Never release a batch of side effects on such an assumption.
+pub fn checkFinish(protocol: Protocol, marker: ?Value, calls: usize) !void {
+    const raw = marker orelse {
+        if (calls != 0) return error.MissingToolCompletion;
+        return;
+    };
+    if (raw != .string) return error.InvalidResponse;
+    const reason = raw.string;
+    switch (protocol) {
+        .chat => {
+            if (equal(reason, "length")) return error.OutputTruncated;
+            if (!equal(reason, "tool_calls") and !equal(reason, "stop")) return error.ProviderStopped;
+            if (equal(reason, "tool_calls") != (calls != 0)) return error.InvalidToolCalls;
+        },
+        .anthropic => {
+            if (equal(reason, "max_tokens") or equal(reason, "model_context_window_exceeded")) return error.OutputTruncated;
+            if (!equal(reason, "end_turn") and !equal(reason, "stop_sequence") and !equal(reason, "tool_use")) return error.ProviderStopped;
+            if (equal(reason, "tool_use") != (calls != 0)) return error.InvalidToolCalls;
+        },
+        .google => {
+            if (equal(reason, "MAX_TOKENS")) return error.OutputTruncated;
+            if (!equal(reason, "STOP")) return error.ProviderStopped;
+        },
+        .responses => {
+            if (equal(reason, "incomplete")) return error.OutputTruncated;
+            if (!equal(reason, "completed")) return error.ProviderStopped;
+        },
+    }
+}
+
+pub fn checkEnvelope(obj: Value) !void {
+    if (obj != .object) return error.InvalidResponse;
+    if (obj.object.get("error")) |v| if (v != .null) return error.ProviderStopped;
+}
+
+pub fn checkRole(obj: Value, role: []const u8) !void {
+    if (obj != .object) return error.InvalidResponse;
+    if (obj.object.get("role")) |v| if (v != .string or !equal(v.string, role)) return error.InvalidResponse;
+}
+
 pub const ToolSpec = struct {
     function: struct { name: []const u8, description: []const u8 = "", parameters: Value },
 };

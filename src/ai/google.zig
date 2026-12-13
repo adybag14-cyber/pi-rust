@@ -174,19 +174,15 @@ fn parseForModel(gpa: Allocator, response_json: []const u8, model: []const u8, t
     try wire.checkJson(gpa, response_json);
     var parsed = try std.json.parseFromSlice(Value, gpa, response_json, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidResponse;
+    try wire.checkEnvelope(parsed.value);
     const obj = parsed.value.object;
     const candidates = obj.get("candidates") orelse return error.InvalidResponse;
-    if (candidates != .array or candidates.array.items.len == 0) return error.InvalidResponse;
+    if (candidates != .array or candidates.array.items.len != 1) return error.InvalidResponse;
     const first = candidates.array.items[0];
     if (first != .object) return error.InvalidResponse;
-    if (first.object.get("finishReason")) |reason| {
-        if (reason != .string) return error.InvalidResponse;
-        if (std.mem.eql(u8, reason.string, "MAX_TOKENS")) return error.OutputTruncated;
-        if (!std.mem.eql(u8, reason.string, "STOP")) return error.ProviderStopped;
-    }
+    if (first.object.get("index")) |index| if (index != .integer or index.integer != 0) return error.InvalidResponse;
     const content = first.object.get("content") orelse return error.InvalidResponse;
-    if (content != .object) return error.InvalidResponse;
+    try wire.checkRole(content, "model");
     const parts = content.object.get("parts") orelse return error.InvalidResponse;
     if (parts != .array) return error.InvalidResponse;
 
@@ -207,6 +203,7 @@ fn parseForModel(gpa: Allocator, response_json: []const u8, model: []const u8, t
         }
         if (part.object.get("functionCall")) |call| {
             if (call != .object) return error.InvalidToolCall;
+            if (call.object.contains("partialArgs") or call.object.contains("willContinue")) return error.PartialToolCallNotSupported;
             const name = call.object.get("name") orelse return error.InvalidToolCall;
             if (name != .string) return error.InvalidToolCall;
             var buf: [80]u8 = undefined;
@@ -224,6 +221,7 @@ fn parseForModel(gpa: Allocator, response_json: []const u8, model: []const u8, t
             try signatures.append(gpa, signature);
         }
     }
+    try wire.checkFinish(.google, first.object.get("finishReason"), out.calls.items.len);
     var result = try out.finish(ai.Usage.parse(obj.get("usageMetadata"), .google));
     errdefer result.deinit(gpa);
     if (signed) result.continuation = try std.json.Stringify.valueAlloc(gpa, Replay{ .model = model, .signatures = signatures.items }, .{});
@@ -233,7 +231,7 @@ fn parseForModel(gpa: Allocator, response_json: []const u8, model: []const u8, t
 test "Google signed calls, usage and parallel error results" {
     const gpa = std.testing.allocator;
     const raw =
-        \\{"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"checking"},{"functionCall":{"name":"read","args":{"path":"a.txt"}},"thoughtSignature":"test_signature"},{"functionCall":{"name":"ls","id":"c2","args":{}}}]}}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":2,"candidatesTokenCount":4,"thoughtsTokenCount":3}}
+        \\{"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"private"},{"text":"checking"},{"functionCall":{"name":"read","args":{"path":"a.txt"}},"thoughtSignature":"test_signature"},{"functionCall":{"name":"ls","id":"c2","args":{}}}]}}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":2,"candidatesTokenCount":4,"thoughtsTokenCount":3}}
     ;
     var resp = try parseForModel(gpa, raw, "gemini-3-sample", 2);
     defer resp.deinit(gpa);

@@ -123,16 +123,13 @@ pub fn parseResponse(gpa: Allocator, json: []const u8) !ai.ModelResponse {
     defer tmp.deinit();
     const arena = tmp.allocator();
     const root = try std.json.parseFromSliceLeaky(Value, arena, json, .{});
-    if (root != .object) return error.InvalidResponse;
-    if (root.object.get("status")) |status| {
-        if (status != .string) return error.InvalidResponse;
-        if (eq(status.string, "incomplete")) return error.OutputTruncated;
-        if (!eq(status.string, "completed")) return error.ProviderStopped;
-    }
+    try ai.wire.checkEnvelope(root);
+    try ai.wire.checkFinish(.responses, root.object.get("status"), 0);
     const items = root.object.get("output") orelse return error.InvalidResponse;
     if (items != .array) return error.InvalidResponse;
     var out = ai.wire.Completion{ .gpa = gpa };
     defer out.deinit();
+    var refused = false;
     for (items.array.items) |item| {
         const typ = try text(item, "type");
         if (eq(typ, "message")) {
@@ -147,12 +144,19 @@ pub fn parseResponse(gpa: Allocator, json: []const u8) !ai.ModelResponse {
             for (parts.array.items) |part| {
                 const kind = try text(part, "type");
                 if (eq(kind, "output_text")) try out.addText(try text(part, "text"));
-                if (eq(kind, "refusal")) try out.addText(try text(part, "refusal"));
+                if (eq(kind, "refusal")) {
+                    refused = true;
+                    try out.addText(try text(part, "refusal"));
+                }
             }
         } else if (eq(typ, "function_call")) {
             if (item.object.get("status")) |v| if (v != .string or !eq(v.string, "completed")) return error.InvalidToolCall;
             try out.addCall(try text(item, "call_id"), try text(item, "name"), try ai.wire.arguments(arena, try text(item, "arguments")));
         }
+    }
+    if (out.calls.items.len > 0) {
+        if (refused) return error.ProviderStopped;
+        if (!root.object.contains("status")) return error.MissingToolCompletion;
     }
     return out.finish(ai.Usage.parse(root.object.get("usage"), .openai));
 }
