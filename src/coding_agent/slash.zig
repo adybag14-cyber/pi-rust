@@ -48,6 +48,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id>
             \\  /compact /export [path] /import <path> /fork [entry-id] /clone
+            \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
             \\  /tree [entry-id] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout /settings /resume [id-or-path]
         );
@@ -158,6 +159,26 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         const tree = try ctx.sess.treeSummary(ctx.gpa);
         defer ctx.gpa.free(tree);
         try tui_render.writeAll(ctx.io, tree);
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "commands")) {
+        if (ctx.live) |live| if (live.snapshot) |snap| {
+            if (snap.commands.len == 0) try tui_render.printLine(ctx.io, "No Markdown commands loaded.");
+            for (snap.commands) |command| {
+                const line_out = try std.fmt.allocPrint(ctx.gpa, "/{s} [{s}] {s}", .{ command.name, command.sourceInfo.scope, command.description });
+                defer ctx.gpa.free(line_out);
+                try tui_render.printLine(ctx.io, line_out);
+            }
+        };
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "thinking")) {
+        if (ctx.live) |live| {
+            if (arg.len != 0) try live_state.applyThinking(live, arg);
+            const msg = try std.fmt.allocPrint(ctx.gpa, "Thinking (prompt guidance): {s}", .{live.thinking orelse "off"});
+            defer ctx.gpa.free(msg);
+            try tui_render.printLine(ctx.io, msg);
+        }
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "reload")) {

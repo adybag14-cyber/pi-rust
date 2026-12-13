@@ -1,6 +1,8 @@
 //! Discover SKILL.md under skills directories.
 const std = @import("std");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const markdown = @import("markdown.zig");
 
 pub const Skill = struct {
     name: []const u8,
@@ -70,80 +72,96 @@ pub fn discoverTrusted(
     return try skills.toOwnedSlice(gpa);
 }
 
-fn scanSkillsDir(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)) !void {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const skill_path = try std.fs.path.join(gpa, &.{ dir_path, entry.name, "SKILL.md" });
-        defer gpa.free(skill_path);
-        const content = std.Io.Dir.cwd().readFileAlloc(io, skill_path, gpa, .limited(512 * 1024)) catch continue;
-        errdefer gpa.free(content);
-        try out.append(gpa, .{
-            .name = try gpa.dupe(u8, entry.name),
-            .path = try gpa.dupe(u8, skill_path),
-            .content = content,
-        });
-    }
+pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Skill {
+    if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
+    const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
+    errdefer gpa.free(content);
+    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidSkillEncoding;
+    const doc = markdown.parse(content);
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const name = doc.name orelse if (std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) std.fs.path.basename(parent) else std.fs.path.stem(path);
+    if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, " \t\r\n/\\:") != null) return error.InvalidSkillName;
+    const owned = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned);
+    return .{ .name = owned, .path = try gpa.dupe(u8, path), .content = content };
 }
 
-/// Keep only skills whose names appear in `allow`. Empty `allow` keeps all.
-/// Takes ownership of `skills` slice and frees non-matching entries.
-pub fn filterByNames(gpa: std.mem.Allocator, skills: []Skill, allow: []const []const u8) ![]Skill {
-    if (allow.len == 0) return skills;
-    var kept: std.ArrayList(Skill) = .empty;
-    errdefer {
-        for (kept.items) |*s| s.deinit(gpa);
-        kept.deinit(gpa);
+pub fn scanSkillsDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)) !void {
+    var budget: usize = 16384;
+    try scan(gpa, io, dir_path, out, 0, &budget);
+}
+
+fn scan(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill), depth: usize, budget: *usize) !void {
+    if (depth > 12) return;
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    // A SKILL.md terminates discovery: its examples are not standalone skills.
+    var dirs: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (dirs.items) |d| gpa.free(d);
+        dirs.deinit(gpa);
     }
-    for (skills) |s| {
-        var match = false;
+    while (try it.next(io)) |entry| {
+        if (budget.* == 0) return error.SkillDirectoryTooLarge;
+        budget.* -= 1;
+        if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "node_modules")) continue;
+        if (entry.kind == .file and std.mem.eql(u8, entry.name, "SKILL.md")) {
+            if (out.items.len >= 512) return error.TooManySkills;
+            const file_path = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
+            defer gpa.free(file_path);
+            var skill = try loadFile(gpa, io, file_path);
+            errdefer skill.deinit(gpa);
+            try out.append(gpa, skill);
+            return;
+        }
+        if (entry.kind == .directory) {
+            const child = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
+            errdefer gpa.free(child);
+            try dirs.append(gpa, child);
+        }
+    }
+    std.mem.sort([]const u8, dirs.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    for (dirs.items) |child| try scan(gpa, io, child, out, depth + 1, budget);
+}
+
+/// Takes ownership, including on allocation failure.
+pub fn filterByNames(gpa: Allocator, skills: []Skill, allow: []const []const u8) ![]Skill {
+    if (allow.len == 0) return skills;
+    var count: usize = 0;
+    for (skills) |*s| {
         for (allow) |name| {
-            if (std.mem.eql(u8, s.name, name)) {
-                match = true;
+            if (std.mem.eql(u8, name, s.name)) {
+                skills[count] = s.*;
+                count += 1;
                 break;
             }
-        }
-        if (match) {
-            try kept.append(gpa, s);
-        } else {
-            var mut = s;
-            mut.deinit(gpa);
-        }
+        } else s.deinit(gpa);
     }
-    gpa.free(skills);
-    return try kept.toOwnedSlice(gpa);
+    defer gpa.free(skills);
+    errdefer for (skills[0..count]) |*skill| skill.deinit(gpa);
+    return gpa.dupe(Skill, skills[0..count]);
 }
 
-/// Build a short skills summary for the system prompt.
-pub fn summarize(gpa: std.mem.Allocator, skills: []const Skill) ![]u8 {
-    if (skills.len == 0) return try gpa.dupe(u8, "");
+pub fn summarize(gpa: Allocator, skills: []const Skill) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, "# Available skills\n");
     for (skills) |s| {
-        // First non-empty line as description
-        var desc: []const u8 = s.name;
-        var lines = std.mem.splitScalar(u8, s.content, '\n');
-        while (lines.next()) |line| {
-            const t = std.mem.trim(u8, line, " \t\r#");
-            if (t.len > 0) {
-                desc = t;
-                break;
-            }
-        }
-        const line = try std.fmt.allocPrint(gpa, "- **{s}**: {s}\n", .{ s.name, truncate(desc, 120) });
-        defer gpa.free(line);
-        try out.appendSlice(gpa, line);
+        const doc = markdown.parse(s.content);
+        if (doc.manual_only) continue;
+        if (out.items.len == 0) try out.appendSlice(gpa, "# Available skills\nRead the corresponding SKILL.md only when applicable.\n");
+        var end = @min(doc.description.len, 320);
+        while (end != 0 and end < doc.description.len and doc.description[end] & 0xc0 == 0x80) end -= 1;
+        try out.print(gpa, "- **{s}**: {s} ({s})\n", .{ s.name, doc.description[0..end], s.path });
     }
-    return try out.toOwnedSlice(gpa);
-}
-
-fn truncate(s: []const u8, max: usize) []const u8 {
-    if (s.len <= max) return s;
-    return s[0..max];
+    return out.toOwnedSlice(gpa);
 }
 
 test "discover skills from temp dir" {

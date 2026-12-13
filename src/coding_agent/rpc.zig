@@ -9,6 +9,7 @@ const ai = @import("../ai/root.zig");
 const agent = @import("../agent/root.zig");
 const session = agent.session;
 const live_state = @import("live_state.zig");
+const resources = @import("resources.zig");
 const modes = @import("modes.zig");
 const html = @import("export_html.zig");
 
@@ -236,7 +237,10 @@ pub const Server = struct {
         if (eq(req.method, "ping")) {
             try modes.writeRpcResult(io, req.id, "pong");
         } else if (eq(req.method, "prompt")) {
-            const prompt = req.params_prompt orelse "";
+            const prompt = live_state.expand(self.live, arena, req.params_prompt orelse "", self.provider) catch |err| {
+                try modes.writeRpcError(io, req.id, @errorName(err));
+                return true;
+            };
             if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) {
                 try modes.writeRpcError(io, req.id, "empty prompt");
                 return true;
@@ -259,7 +263,8 @@ pub const Server = struct {
         const io = self.live.io;
         const sess = &self.store.session;
         if (eq(cmd, "prompt")) {
-            const prompt = try str(obj, "message");
+            const prompt = try live_state.expand(self.live, arena, try str(obj, "message"), self.provider);
+            if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return error.EmptyPrompt;
             if (obj.object.get("images")) |images| {
                 if (images != .array or images.array.items.len > 0) return error.ImagesNotSupported;
             }
@@ -274,6 +279,29 @@ pub const Server = struct {
                 try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
             };
             return;
+        }
+        if (eq(cmd, "get_commands")) {
+            const commands: []const resources.Command = if (self.live.snapshot) |snap| snap.commands else &.{};
+            return req.ok(.{ .commands = commands });
+        }
+        if (eq(cmd, "reload")) {
+            const summary = try live_state.applyReload(self.live);
+            defer self.live.gpa.free(summary);
+            return req.ok(.{ .summary = summary });
+        }
+        if (eq(cmd, "get_available_thinking_levels")) return req.ok(.{ .levels = resources.thinking_levels, .mode = "prompt-guidance" });
+        if (eq(cmd, "set_thinking_level")) {
+            try live_state.applyThinking(self.live, try str(obj, "level"));
+            return req.ok({});
+        }
+        if (eq(cmd, "cycle_thinking_level")) {
+            for (resources.thinking_levels, 0..) |level, i| {
+                if (!eq(level, self.live.thinking orelse "off")) continue;
+                const next = resources.thinking_levels[(i + 1) % resources.thinking_levels.len];
+                try live_state.applyThinking(self.live, next);
+                return req.ok(.{ .level = next });
+            }
+            return error.InvalidThinkingLevel;
         }
         if (eq(cmd, "get_state")) {
             const branch = try sess.branchEntries(arena);

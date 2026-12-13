@@ -252,16 +252,16 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export <path.html>       Export session to HTML
-        \\  --skill <name>             Enable skill by name (repeatable filter)
+        \\  --skill <name|path>        Filter by name or add a Markdown file/directory
         \\  --no-skills                Disable skill discovery
-        \\  --prompt-template <name>   Load prompt template
+        \\  --prompt-template <n|path> Append a named template or register Markdown path
         \\  --no-prompt-templates      Disable prompt templates
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
         \\  --verbose                  Verbose tool output
         \\  --offline                  Require --mock-script / PI_MOCK_SCRIPT
         \\  -a, --approve              Trust project-local .pi resources
-        \\  -na, --no-approve          Ignore project-local .pi resources
+        \\  -na, --no-approve          Ignore project-local resources (default)
         \\  --mock-script <file>       Scripted mock model JSON
         \\  @file                      Include file contents in prompt
         \\

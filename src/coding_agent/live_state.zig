@@ -2,9 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const agent_loop = @import("../agent/loop.zig");
-const context_mod = @import("context.zig");
-const skills_mod = @import("skills.zig");
-const system_prompt = @import("system_prompt.zig");
+const resources = @import("resources.zig");
 
 /// Live knobs shared by the interactive loop and slash handlers.
 pub const LiveState = struct {
@@ -12,7 +10,8 @@ pub const LiveState = struct {
     io: Io,
     cwd: []const u8,
     agent_dir: ?[]const u8,
-    trust_project: bool = true,
+    trust_project: bool = false,
+    snapshot: ?*resources.Snapshot = null,
     thinking: ?[]const u8 = null,
 
     /// Agent loop config used on every turn (updated in place).
@@ -49,44 +48,41 @@ pub fn applyModel(state: *LiveState, new_id: []const u8) !void {
 /// Re-read context/skills from disk and update agent_cfg for subsequent turns.
 /// Returns a short status line (caller frees).
 pub fn applyReload(state: *LiveState) ![]u8 {
-    var bundle = try context_mod.discoverTrusted(state.gpa, state.io, state.cwd, state.agent_dir, state.trust_project);
-    defer bundle.deinit(state.gpa);
-
-    const skills = try skills_mod.discoverTrusted(state.gpa, state.io, state.cwd, state.agent_dir, &.{}, state.trust_project);
-    defer {
-        for (skills) |*s| {
-            var mut = s.*;
-            mut.deinit(state.gpa);
-        }
-        state.gpa.free(skills);
-    }
-    const skills_summary = try skills_mod.summarize(state.gpa, skills);
-    defer state.gpa.free(skills_summary);
-
-    // Context block
-    if (state.owned_context.*) |old| state.gpa.free(old);
-    const new_ctx = try context_mod.assembleContextPrompt(state.gpa, bundle.files);
-    state.owned_context.* = new_ctx;
-    state.agent_cfg.context_prompt = new_ctx;
-
-    // System prompt reassembly (keep base from current system unless SYSTEM.md override)
+    var snap = try resources.Snapshot.load(state.gpa, state.io, state.cwd, state.agent_dir, if (state.snapshot) |prev| prev.opts else .{ .trusted = state.trust_project });
+    var moved = false;
+    defer if (!moved) snap.deinit();
+    const sys = try snap.systemPrompt(state.gpa, state.thinking);
+    errdefer state.gpa.free(sys);
+    const ctx = try state.gpa.dupe(u8, snap.context_prompt);
+    errdefer state.gpa.free(ctx);
+    const status = try std.fmt.allocPrint(state.gpa, "Reloaded: {d} context file(s), {d} skill(s), {d} template(s)", .{ snap.context_count, snap.found.len, snap.templates.len });
     if (state.owned_system.*) |old| state.gpa.free(old);
-    const new_sys = try system_prompt.assemble(state.gpa, .{
-        .base_prompt = agent_loop.default_system_prompt,
-        .system_override = bundle.system_override,
-        .append_system = bundle.append_system,
-        .context_prompt = "", // context stays in agent_cfg.context_prompt
-        .skills_summary = skills_summary,
-        .thinking_level = state.thinking,
-    });
-    state.owned_system.* = new_sys;
-    state.agent_cfg.system_prompt = new_sys;
+    if (state.owned_context.*) |old| state.gpa.free(old);
+    state.owned_system.* = sys;
+    state.agent_cfg.system_prompt = sys;
+    state.owned_context.* = ctx;
+    state.agent_cfg.context_prompt = ctx;
+    if (state.snapshot) |prev| {
+        prev.deinit();
+        prev.* = snap;
+        moved = true;
+    }
+    return status;
+}
 
-    return try std.fmt.allocPrint(
-        state.gpa,
-        "Reloaded: {d} context file(s), {d} skill(s) — applied to subsequent turns",
-        .{ bundle.files.len, skills.len },
-    );
+pub fn applyThinking(state: *LiveState, level: []const u8) !void {
+    const snapshot = state.snapshot orelse return error.NoResources;
+    const stable = try resources.thinkingLevel(level);
+    const sys = try snapshot.systemPrompt(state.gpa, stable);
+    if (state.owned_system.*) |old| state.gpa.free(old);
+    state.owned_system.* = sys;
+    state.agent_cfg.system_prompt = sys;
+    state.thinking = stable;
+}
+
+pub fn expand(state: *const LiveState, arena: std.mem.Allocator, raw: []const u8, provider: []const u8) ![]const u8 {
+    const snapshot = state.snapshot orelse return raw;
+    return try snapshot.expand(arena, raw, state.model_display.* orelse "", provider) orelse raw;
 }
 
 test "applyModel mutates active client model field" {
@@ -118,7 +114,7 @@ test "applyModel mutates active client model field" {
     try std.testing.expectEqualStrings("new-model-id", display.?);
     try std.testing.expectEqualStrings("new-model-id", client_model);
     // Same pointer so OpenAI/Anthropic client.model field sees the change
-    try std.testing.expect(display.? .ptr == client_model.ptr);
+    try std.testing.expect(display.?.ptr == client_model.ptr);
 }
 
 test "applyReload updates agent_cfg context from AGENTS.md" {
@@ -165,4 +161,7 @@ test "applyReload updates agent_cfg context from AGENTS.md" {
     defer gpa.free(msg2);
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "agents-v2-UNIQUE-TOKEN") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "agents-v1-token") == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "\xff" });
+    try std.testing.expectError(error.InvalidContextEncoding, applyReload(&state));
+    try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "agents-v2-UNIQUE-TOKEN") != null);
 }

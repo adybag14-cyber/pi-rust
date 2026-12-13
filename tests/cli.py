@@ -56,6 +56,111 @@ class Cli(unittest.TestCase):
     def rows(path):
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
+    @staticmethod
+    def markdown(path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", newline="\n")
+
+    def test_markdown_commands_trust_precedence_and_arguments(self):
+        self.markdown(self.agent / "prompts" / "demo.md",
+                      "---\ndescription: 'user template'\n---\nglobal $1")
+        self.markdown(self.root / ".pi" / "prompts" / "demo.md",
+                      "---\ndescription: project template\n---\nlocal $1|${2:-fallback}|${@:2:2}|$@")
+        self.markdown(self.root / ".pi" / "prompts" / "quit.md", "should not override")
+        self.markdown(self.root / ".agents" / "skills" / "nested" / "sample" / "SKILL.md",
+                      "---\nname: chosen\ndescription: sample skill\ndisable-model-invocation: true\n---\nDo the thing.")
+        self.pi("--session", "user.jsonl", "-p", "/demo 'two words'")
+        self.assertEqual(self.rows(self.root / "user.jsonl")[1]["content"], "global two words")
+        self.pi("--no-approve", "--prompt-template", "demo", "-p", "--session", "legacy.jsonl")
+        self.assertEqual(self.rows(self.root / "legacy.jsonl")[1]["content"], "global ")
+        self.pi("--approve", "--session", "local.jsonl", stdin=(
+            "/demo \"one two\" three four five\n/reload\n/demo 'one two'\n"
+            "/skill:chosen extra context\n/quit\n"))
+        rows = self.rows(self.root / "local.jsonl")
+        self.assertEqual(rows[1]["content"], "local one two|three|three four|one two three four five")
+        self.assertEqual(rows[3]["content"], "local one two|fallback||one two")
+        self.assertIn('name="chosen"', rows[5]["content"])
+        self.assertIn("Do the thing.", rows[5]["content"])
+        self.assertNotIn("disable-model-invocation", rows[5]["content"])
+        self.assertTrue(rows[5]["content"].endswith("extra context"))
+        self.assertEqual(len(rows), 7)
+        self.pi("--no-approve", "--no-session", "-p", "/skill:chosen", ok=False)
+
+    def test_rpc_discovery_and_thinking_state(self):
+        self.markdown(self.agent / "prompts" / "user.md", "global $1")
+        self.markdown(self.root / ".pi" / "prompts" / "demo.md", "project $1")
+        self.markdown(self.root / "review.md", "---\ndescription: check this\n---\ncheck: $1")
+        self.markdown(self.root / "notes" / "SKILL.md", "---\nname: quick\n---\nRead first.")
+        out = self.rpc(
+            {"type": "get_commands"},
+            {"type": "set_thinking_level", "level": "medium"},
+            {"type": "get_state"},
+            {"type": "cycle_thinking_level"},
+            {"type": "reload"},
+            {"type": "get_commands"},
+            {"type": "get_available_thinking_levels"},
+            {"type": "set_thinking_level", "level": "impossible"},
+            {"type": "get_state"},
+            {"type": "prompt", "message": "/review one"},
+            {"type": "prompt", "message": "/skill:missing"},
+            {"type": "prompt", "message": "/skill:quick details"},
+            flags=("--approve", "--no-prompt-templates", "--no-skills", "--no-context-files",
+                   "--prompt-template", "review.md", "--skill", "./notes", "--session", "rpc.jsonl"),
+        )
+        resp = [e for e in out if e["type"] == "response"]
+        commands = resp[0]["data"]["commands"]
+        self.assertEqual(commands, resp[5]["data"]["commands"])
+        self.assertEqual({x["name"] for x in commands}, {"review", "skill:quick"})
+        self.assertTrue(all(x["sourceInfo"]["scope"] == "temporary" for x in commands))
+        self.assertEqual(resp[2]["data"]["thinkingLevel"], "medium")
+        self.assertEqual(resp[3]["data"]["level"], "high")
+        self.assertEqual(resp[6]["data"]["mode"], "prompt-guidance")
+        self.assertIn("off", resp[6]["data"]["levels"])
+        self.assertFalse(resp[7]["success"])
+        self.assertEqual(resp[8]["data"]["thinkingLevel"], "high")
+        self.assertFalse(resp[10]["success"])
+        rows = self.rows(self.root / "rpc.jsonl")
+        self.assertEqual(rows[1]["content"], "check: one")
+        self.assertIn("Read first.", rows[3]["content"])
+        self.assertEqual(len(rows), 5)
+
+    def test_system_prompt_survives_reload_and_context_flag(self):
+        self.markdown(self.agent / "AGENTS.md", "user-context-token")
+        self.markdown(self.agent / "CLAUDE.md", "fallback-only-token")
+        self.markdown(self.agent / "SYSTEM.md", "user-system-token")
+        self.markdown(self.root / "AGENTS.md", "local-context-token")
+        self.markdown(self.root / ".pi" / "SYSTEM.md", "local-system-token")
+        self.markdown(self.root / ".pi" / "APPEND_SYSTEM.md", "local-append-token")
+        self.markdown(self.root / ".pi" / "skills" / "auto" / "SKILL.md",
+                      "---\ndescription: auto-skill-token\n---\nbody-not-system-token")
+        self.markdown(self.root / ".pi" / "skills" / "manual" / "SKILL.md",
+                      "---\ndescription: manual-skill-token\ndisable-model-invocation: true\n---\nmanual")
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "complete"}}]})] * 4)
+        opts = ("--provider", "openai", "--base-url", url, "--api-key", "NOT-A-KEY", "--no-session")
+        self.pi(*opts, "-p", "default", mock=False)
+        self.pi(*opts, "--approve", "-p", "project", mock=False)
+        self.pi(*opts, "--approve", "--system-prompt", "override", "--append-system-prompt", "extra",
+                "--no-context-files", "--thinking", "low", stdin="first\n/reload\nsecond\n/quit\n", mock=False)
+        a, b, c, d = [payload["messages"][0]["content"] for _, _, payload in seen]
+        self.assertIn("user-system-token", a)
+        self.assertIn("user-context-token", a)
+        self.assertNotIn("fallback-only-token", a)
+        self.assertNotIn("local-", a)
+        self.assertLess(b.index("user-context-token"), b.index("local-context-token"))
+        self.assertIn("local-system-token", b)
+        self.assertNotIn("user-system-token", b)
+        self.assertEqual(c, d)
+        for token in ("override", "extra", "local-append-token", "auto-skill-token", "Thinking level: low"):
+            self.assertIn(token, c)
+        for token in ("context-token", "manual-skill-token", "body-not-system-token", "local-system-token"):
+            self.assertNotIn(token, c)
+
+    def test_explicit_bad_attachment_does_not_send_incomplete_prompt(self):
+        self.pi("--session", "missing.jsonl", "-p", "hello", "@missing.txt", ok=False)
+        (self.root / "binary").write_bytes(b"\0test")
+        self.pi("--session", "missing.jsonl", "-p", "hello", "@binary", ok=False)
+        self.assertFalse((self.root / "missing.jsonl").exists())
+
     def test_auto_save_continue_and_fork_across_processes(self):
         self.pi("--continue", "-p", "first")
         original, = self.store.glob("*.jsonl")

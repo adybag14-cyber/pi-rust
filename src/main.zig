@@ -58,8 +58,8 @@ pub fn main(init: std.process.Init) !void {
     // Agent dir
     const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch null;
 
-    // Project trust: default true; --no-approve disables project .pi resources
-    const trust_project = cli.approve orelse true;
+    // Noninteractive sessions cannot grant trust on the user's behalf.
+    const trust_project = cli.approve orelse false;
 
     // Settings
     var settings = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, trust_project);
@@ -137,113 +137,33 @@ pub fn main(init: std.process.Init) !void {
 
     if (cli.name) |n| try sess.setName(n);
 
-    // Context / skills / prompts
-    var context_count: usize = 0;
-    var skills_count: usize = 0;
-    var system_body: []const u8 = agent.default_system_prompt;
-    var context_prompt: []const u8 = "";
-    var owned_system: ?[]u8 = null;
-    defer if (owned_system) |s| gpa.free(s);
+    var snapshot = try coding.resources.Snapshot.load(gpa, io, cwd, agent_dir, .{
+        .trusted = trust_project,
+        .no_context_files = cli.no_context_files,
+        .no_skills = cli.no_skills,
+        .no_prompt_templates = cli.no_prompt_templates,
+        .skill_args = cli.skills.items,
+        .template_args = cli.prompt_templates.items,
+        .system_prompt = cli.system_prompt,
+        .append_system = cli.append_system_prompt.items,
+    });
+    defer snapshot.deinit();
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, cli.thinking);
+    defer if (owned_system) |p| gpa.free(p);
     var owned_context: ?[]u8 = null;
-    defer if (owned_context) |c| gpa.free(c);
+    defer if (owned_context) |p| gpa.free(p);
 
-    if (!cli.no_context_files) {
-        var bundle = try coding.context.discoverTrusted(gpa, io, cwd, agent_dir, trust_project);
-        defer bundle.deinit(gpa);
-        context_count = bundle.files.len;
-        owned_context = try coding.context.assembleContextPrompt(gpa, bundle.files);
-        context_prompt = owned_context.?;
-
-        // packages skills dirs
-        var pkg_skill_dirs: []const []const u8 = &.{};
-        var pkg_dirs_owned: ?[]const []const u8 = null;
-        defer if (pkg_dirs_owned) |dirs| {
-            for (dirs) |d| gpa.free(d);
-            gpa.free(dirs);
-        };
-        if (agent_dir) |ad| {
-            const pkgs = try coding.packages.list(gpa, io, ad);
-            defer {
-                for (pkgs) |*p| {
-                    var mut = p.*;
-                    mut.deinit(gpa);
-                }
-                gpa.free(pkgs);
-            }
-            pkg_dirs_owned = try coding.packages.packageSkillDirs(gpa, pkgs);
-            pkg_skill_dirs = pkg_dirs_owned.?;
-        }
-
-        var skills_summary: []const u8 = "";
-        var owned_skills_sum: ?[]u8 = null;
-        defer if (owned_skills_sum) |s| gpa.free(s);
-
-        if (!cli.no_skills) {
-            var skills_list = try coding.skills.discoverTrusted(gpa, io, cwd, agent_dir, pkg_skill_dirs, trust_project);
-            if (cli.skills.items.len > 0) {
-                skills_list = try coding.skills.filterByNames(gpa, skills_list, cli.skills.items);
-            }
-            defer {
-                for (skills_list) |*s| {
-                    var mut = s.*;
-                    mut.deinit(gpa);
-                }
-                gpa.free(skills_list);
-            }
-            skills_count = skills_list.len;
-            owned_skills_sum = try coding.skills.summarize(gpa, skills_list);
-            skills_summary = owned_skills_sum.?;
-        }
-
-        // CLI system prompt overrides + optional thinking guidance
-        const base = cli.system_prompt orelse bundle.system_override orelse agent.default_system_prompt;
-        owned_system = try coding.system_prompt.assemble(gpa, .{
-            .base_prompt = base,
-            .system_override = if (cli.system_prompt != null) cli.system_prompt else bundle.system_override,
-            .append_system = bundle.append_system,
-            .context_prompt = "", // context passed separately to agent as context_prompt
-            .skills_summary = skills_summary,
-            .extra_appends = cli.append_system_prompt.items,
-            .thinking_level = cli.thinking,
-        });
-        system_body = owned_system.?;
-    } else if (cli.system_prompt) |sp| {
-        if (cli.thinking) |level| {
-            owned_system = try std.fmt.allocPrint(gpa, "{s}\n\nThinking level: {s}. Reason carefully at this depth.", .{ sp, level });
-            system_body = owned_system.?;
-        } else {
-            system_body = sp;
-        }
-    } else if (cli.thinking) |level| {
-        owned_system = try std.fmt.allocPrint(gpa, "{s}\n\nThinking level: {s}. Reason carefully at this depth.", .{ agent.default_system_prompt, level });
-        system_body = owned_system.?;
-    }
-
-    // File args @file into messages
+    // Explicit attachments must not silently disappear.
     for (cli.file_args.items) |fp| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024)) catch continue;
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024));
+        if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.BinaryAttachmentNotSupported;
         const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ fp, data });
         try cli.messages.append(arena, labeled);
     }
 
-    // Prompt templates
-    if (!cli.no_prompt_templates and cli.prompt_templates.items.len > 0) {
-        const templates = try coding.prompts.discover(gpa, io, cwd, agent_dir);
-        defer {
-            for (templates) |*t| {
-                var mut = t.*;
-                mut.deinit(gpa);
-            }
-            gpa.free(templates);
-        }
-        for (cli.prompt_templates.items) |tn| {
-            if (coding.prompts.findByName(templates, tn)) |t| {
-                const keys = [_][]const u8{ "cwd", "model", "provider" };
-                const values = [_][]const u8{ cwd, model orelse "", provider_name orelse "" };
-                const expanded = try coding.prompts.expand(arena, t.content, &keys, &values);
-                try cli.messages.append(arena, expanded);
-            }
-        }
+    // Legacy bare names append a template; paths register commands only.
+    for (cli.prompt_templates.items) |arg| {
+        if (try snapshot.initialTemplate(arena, arg, model orelse "", provider.name())) |text| try cli.messages.append(arena, text);
     }
 
     // Tool filter (--no-builtin-tools disables the built-in suite)
@@ -321,8 +241,8 @@ pub fn main(init: std.process.Init) !void {
     // Mutable agent config so /reload can update prompts for subsequent turns
     var agent_cfg = agent.AgentConfig{
         .max_turns = max_turns,
-        .system_prompt = system_body,
-        .context_prompt = context_prompt,
+        .system_prompt = owned_system.?,
+        .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
         .verbose = cli.verbose,
     };
@@ -335,6 +255,7 @@ pub fn main(init: std.process.Init) !void {
         .trust_project = trust_project,
         .thinking = cli.thinking,
         .agent_cfg = &agent_cfg,
+        .snapshot = &snapshot,
         .owned_system = &owned_system,
         .owned_context = &owned_context,
         .model_display = &model,
@@ -346,7 +267,7 @@ pub fn main(init: std.process.Init) !void {
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
             // run first then export
-            const prompt = try joinMessages(arena, cli.messages.items);
+            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
         }
@@ -369,7 +290,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Print / one-shot
     if (cli.print or cli.mode == .json) {
-        const prompt = try joinMessages(arena, cli.messages.items);
+        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
         if (prompt.len == 0) {
             try tui.render.printLine(io, "error: print mode requires a prompt message");
             std.process.exit(2);
@@ -392,13 +313,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Interactive REPL
-    try tui.render.renderHeader(io, config.version, context_count, skills_count);
+    try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
     try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session");
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
 
     if (cli.messages.items.len > 0) {
-        const prompt = try joinMessages(arena, cli.messages.items);
+        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
         try runOne(gpa, io, cwd, client, sess, prompt, agent_cfg, cli.verbose);
         try store.save(io);
     }
@@ -433,7 +354,12 @@ pub fn main(init: std.process.Init) !void {
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
 
-        if (trimmed[0] == '/') {
+        const expanded = snapshot.expand(gpa, trimmed, model orelse "", provider.name()) catch |err| {
+            try tui.render.printLine(io, @errorName(err));
+            continue;
+        };
+        defer if (expanded) |msg| gpa.free(msg);
+        if (expanded == null and trimmed[0] == '/') {
             const slash_ctx = coding.slash.SlashContext{
                 .gpa = gpa,
                 .io = io,
@@ -448,7 +374,10 @@ pub fn main(init: std.process.Init) !void {
                 .trust_project = trust_project,
                 .live = &live,
             };
-            const sr = try coding.slash.handle(slash_ctx, trimmed);
+            const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
+                try tui.render.printLine(io, @errorName(err));
+                continue;
+            };
             switch (sr) {
                 .quit => break,
                 .handled => {
@@ -460,7 +389,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, sess, trimmed, agent_cfg, cli.verbose);
+        try runOne(gpa, io, cwd, client, sess, expanded orelse trimmed, agent_cfg, cli.verbose);
         try store.save(io);
     }
 

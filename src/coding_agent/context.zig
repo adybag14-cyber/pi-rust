@@ -32,9 +32,7 @@ pub const ContextBundle = struct {
     }
 };
 
-/// Discover context files.
-/// 1. global agent dir: AGENTS.md, CLAUDE.md, SYSTEM.md, APPEND_SYSTEM.md
-/// 2. walk cwd→root (when trust_project): AGENTS.md prefer over CLAUDE.md; SYSTEM.md; APPEND_SYSTEM.md
+/// User context first; explicit project trust enables root-to-cwd context.
 pub fn discover(
     gpa: std.mem.Allocator,
     io: Io,
@@ -51,6 +49,10 @@ pub fn discoverTrusted(
     global_dir: ?[]const u8,
     trust_project: bool,
 ) !ContextBundle {
+    return discoverOptions(gpa, io, cwd, global_dir, trust_project, true);
+}
+
+pub fn discoverOptions(gpa: std.mem.Allocator, io: Io, cwd: []const u8, global_dir: ?[]const u8, trusted: bool, include_files: bool) !ContextBundle {
     var files: std.ArrayList(ContextFile) = .empty;
     errdefer {
         for (files.items) |*f| f.deinit(gpa);
@@ -66,63 +68,52 @@ pub fn discoverTrusted(
     }
 
     if (global_dir) |gdir| {
-        _ = try tryLoad(gpa, io, gdir, "AGENTS.md", .agents, &files);
-        _ = try tryLoad(gpa, io, gdir, "CLAUDE.md", .claude, &files);
-        if (try loadOptional(gpa, io, gdir, "SYSTEM.md")) |s| {
-            if (system_override) |old| gpa.free(old);
-            system_override = s;
-        }
-        if (try loadOptional(gpa, io, gdir, "APPEND_SYSTEM.md")) |a| {
-            try append_parts.append(gpa, a);
-        }
+        if (include_files) try tryContext(gpa, io, gdir, &files);
+        try systemFiles(gpa, io, gdir, &system_override, &append_parts);
     }
-
-    if (trust_project) {
-        var current = try gpa.dupe(u8, cwd);
-        defer gpa.free(current);
-        var depth: usize = 0;
-
-        while (depth < 64) : (depth += 1) {
-            const loaded_agents = try tryLoad(gpa, io, current, "AGENTS.md", .agents, &files);
-            if (!loaded_agents) {
-                _ = try tryLoad(gpa, io, current, "CLAUDE.md", .claude, &files);
+    if (trusted) {
+        if (include_files) {
+            var ancestors: [128][]const u8 = undefined;
+            var count: usize = 0;
+            var current = cwd;
+            while (count < ancestors.len) {
+                ancestors[count] = current;
+                count += 1;
+                const parent = std.fs.path.dirname(current) orelse break;
+                if (parent.len == 0 or parent.len >= current.len) break;
+                current = parent;
             }
-            // Project SYSTEM.md overrides global
-            if (try loadOptional(gpa, io, current, "SYSTEM.md")) |s| {
-                if (system_override) |old| gpa.free(old);
-                system_override = s;
+            while (count > 0) {
+                count -= 1;
+                const path = ancestors[count];
+                if (global_dir != null and std.mem.eql(u8, path, global_dir.?)) continue;
+                try tryContext(gpa, io, path, &files);
             }
-            if (try loadOptional(gpa, io, current, "APPEND_SYSTEM.md")) |a| {
-                try append_parts.append(gpa, a);
-            }
-
-            const parent = std.fs.path.dirname(current) orelse break;
-            if (parent.len == 0) break;
-            if (std.mem.eql(u8, parent, current)) break;
-            if (parent.len >= current.len) break;
-            const next = try gpa.dupe(u8, parent);
-            gpa.free(current);
-            current = next;
         }
+        // Legacy cwd files are lower priority than Pi's .pi/ directory.
+        try systemFiles(gpa, io, cwd, &system_override, &append_parts);
+        const local = try std.fs.path.join(gpa, &.{ cwd, ".pi" });
+        defer gpa.free(local);
+        try systemFiles(gpa, io, local, &system_override, &append_parts);
     }
+    const joined = try std.mem.join(gpa, "\n\n", append_parts.items);
+    errdefer gpa.free(joined);
+    return .{ .files = try files.toOwnedSlice(gpa), .system_override = system_override, .append_system = joined };
+}
 
-    var append_joined: []u8 = try gpa.dupe(u8, "");
-    if (append_parts.items.len > 0) {
-        gpa.free(append_joined);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(gpa);
-        for (append_parts.items, 0..) |p, i| {
-            if (i > 0) try out.appendSlice(gpa, "\n\n");
-            try out.appendSlice(gpa, p);
-        }
-        append_joined = try out.toOwnedSlice(gpa);
+fn tryContext(gpa: std.mem.Allocator, io: Io, dir: []const u8, out: *std.ArrayList(ContextFile)) !void {
+    if (!try tryLoad(gpa, io, dir, "AGENTS.md", .agents, out)) _ = try tryLoad(gpa, io, dir, "CLAUDE.md", .claude, out);
+}
+
+fn systemFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8, system: *?[]u8, parts: *std.ArrayList([]const u8)) !void {
+    if (try loadOptional(gpa, io, dir, "SYSTEM.md")) |value| {
+        if (system.*) |old| gpa.free(old);
+        system.* = value;
     }
-
-    return .{
-        .files = try files.toOwnedSlice(gpa),
-        .system_override = system_override,
-        .append_system = append_joined,
-    };
+    if (try loadOptional(gpa, io, dir, "APPEND_SYSTEM.md")) |value| {
+        errdefer gpa.free(value);
+        try parts.append(gpa, value);
+    }
 }
 
 fn tryLoad(
@@ -140,8 +131,11 @@ fn tryLoad(
         else => return err,
     };
     errdefer gpa.free(data);
+    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidContextEncoding;
+    const owned = try gpa.dupe(u8, path);
+    errdefer gpa.free(owned);
     try out.append(gpa, .{
-        .path = try gpa.dupe(u8, path),
+        .path = owned,
         .content = data,
         .kind = kind,
     });
@@ -155,6 +149,8 @@ fn loadOptional(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u
         error.FileNotFound => return null,
         else => return err,
     };
+    errdefer gpa.free(data);
+    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidContextEncoding;
     return data;
 }
 
