@@ -2962,6 +2962,28 @@ class Cli(unittest.TestCase):
         listing, = self.tool_batch(("ls", {"path": "content", "limit": 3}), flags=("--tools", "ls"))
         self.assertEqual(listing["text"].splitlines(), ["f .dot", "f Alpha", "f beta", "... (limit reached)"])
 
+    def test_counted_regex_against_independent_line_matches(self):
+        import itertools
+        import re
+        lines = ["".join(row) for n in range(1, 6) for row in itertools.product("ab", repeat=n)]
+        lines += ["a123", "λ", "λλ", "λλλ", "id:0", "id:03", "id:044"]
+        self.markdown(self.root / "sample.txt", "\n".join(lines))
+        patterns = [r"^(?:a|bb){2,4}?$", r"^(a?b){1,}$", r"\Bba{1,2}", r"^λ{2,}$",
+                    r"^(?:ab{0,2}){1,2}$", r"\d{2,3}$", r"a{2}b?", r"^(?:x{0}){2,}a$"]
+        results = self.tool_batch(
+            *(("grep", {"pattern": q, "path": "sample.txt", "limit": 500}) for q in patterns),
+            ("grep", {"pattern": "x{3,1}", "path": "sample.txt"}),
+            ("grep", {"pattern": "(?:ab){900}", "path": "sample.txt"}),
+            flags=("--read-only", "--tools", "grep"),
+        )
+        for q, result in zip(patterns, results):
+            self.assertFalse(result["isError"], (q, result))
+            expected = [n for n, text in enumerate(lines, 1) if re.search(q, text, re.ASCII)]
+            numbers = [int(row.split(":", 2)[1]) for row in result["text"].splitlines() if row.startswith("sample.txt:")]
+            self.assertEqual(numbers, expected, q)
+        for result in results[-2:]:
+            self.assertTrue(result["isError"], result)
+
     def test_regex_context_and_nested_ignore_rules(self):
         src = self.root / "src"
         src.mkdir()

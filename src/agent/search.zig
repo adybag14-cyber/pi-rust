@@ -20,6 +20,7 @@ const Output = struct {
     gpa: Allocator,
     max_matches: usize,
     matches: usize = 0,
+    remaining_regex_states: usize = 128 * 1024 * 1024,
     clipped: bool = false,
     skipped: usize = 0,
     buf: std.ArrayList(u8) = .empty,
@@ -194,7 +195,7 @@ fn scan(ctx: tool.ToolContext, dir: Io.Dir, path: []const u8, display: []const u
         if (line.len == 0 and lines.index == null) break;
         number += 1;
         const text = std.mem.trimEnd(u8, line, "\r");
-        const hit = out.matches < out.max_matches and matcher.matches(text);
+        const hit = out.matches < out.max_matches and try matcher.search(text, &out.remaining_regex_states);
         if (hit) {
             var start = @max(previous + 1, number -| context);
             while (start < number) : (start += 1) try out.line(display, start, history[start % history.len], false);
