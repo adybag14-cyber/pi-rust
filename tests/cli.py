@@ -1439,6 +1439,58 @@ class Cli(unittest.TestCase):
         self.assertEqual(args["type"], "function_call")
         self.assertEqual(result, {"type": "function_call_output", "call_id": "x", "output": "offline fixture"})
 
+    def test_read_demo_runs_real_tool_and_verifies_history_with_offline_chunks(self):
+        demo = Path(__file__).resolve().parents[1] / "examples" / "offline-read.json"
+        (self.root / "README.md").write_text("# pi-zig\nSecond line", encoding="utf-8")
+        args = ["--offline", "--mock-script", str(demo), "--tools", "read", "--no-session"]
+        text = self.pi(*args, "-p", "title?", mock=False)
+        self.assertEqual(text.stdout.strip(), "Verified the title: pi-zig.")
+        streamed = self.pi(*args, "--stream", "--mode", "json", "title?", mock=False)
+        rows = [json.loads(line) for line in streamed.stdout.splitlines()]
+        self.assertEqual([row["text"] for row in rows if row["type"] == "text_delta"],
+                         ["Checking ", "README.md", "Verified the title: ", "pi-zig."])
+        (self.root / "README.md").write_text("unrelated-source-do-not-log", encoding="utf-8")
+        mismatch = self.pi(*args, "-p", "title?", mock=False, ok=False)
+        self.assertIn("MockMessageMismatch", mismatch.stderr)
+        self.assertNotIn("unrelated-source-do-not-log", mismatch.stderr + mismatch.stdout)
+        disabled = self.pi(*args, "--no-tools", "-p", "title?", mock=False, ok=False)
+        self.assertIn("MockToolSetMismatch", disabled.stderr)
+
+    def test_scripted_stream_retries_only_before_first_delta(self):
+        self.answers({"failure": "rate_limit"}, {"chunks": ["it ", "works \u2605"]})
+        p = self.pi("--no-session", "--no-tools", "--stream", "--retries", "1",
+                    "--retry-delay-ms", "10", "-p", "retry")
+        self.assertEqual(p.stdout.strip(), "it works \u2605")
+        self.assertIn("retry 1/1", p.stderr)
+        self.answers({"chunks": ["provisional"], "failure": "unavailable",
+                      "tool_calls": [{"id": "a", "name": "write",
+                                      "arguments": {"path": "bad.txt", "content": "never"}}]},
+                     {"content": "must-not-retry"})
+        p = self.pi("--session", "partial.jsonl", "--stream", "--retries", "2",
+                    "--retry-delay-ms", "10", "-p", "stop", ok=False)
+        self.assertIn("ProviderUnavailable", p.stderr)
+        self.assertEqual(p.stdout, "provisional")
+        self.assertFalse((self.root / "bad.txt").exists())
+        self.assertFalse((self.root / "partial.jsonl").exists())
+
+    def test_scripted_batch_is_validated_entirely_before_first_write(self):
+        call = {"id": "a", "name": "write", "arguments": {"path": "bad.txt", "content": "never"}}
+        for bad in ({"tool_calls": [call, call]}, {"tool_calls": [{**call, "arguments": "[]"}]},
+                    {"content": "x", "chunks": ["mismatch"]}, {"expect": {"unknown": "x"}, "content": "x"}):
+            self.answers({"tool_calls": [call]}, bad)
+            self.pi("--no-session", "-p", "title?", ok=False)
+            self.assertFalse((self.root / "bad.txt").exists())
+
+    def test_offline_script_checks_denied_tool_status_and_roles(self):
+        self.answers({"expect": {"roles": ["user"], "tools": []}, "tool_calls": [{
+            "id": "c1", "name": "write", "arguments": {"path": "not.txt", "content": "no"}}]},
+            {"expect": {"roles": ["assistant", "tool"], "last_is_error": True,
+                        "last_tool_call_id": "c1", "last_contains": "disabled", "last_images": 0},
+             "chunks": ["correct ", "denial"]})
+        p = self.pi("-p", "--no-tools", "--no-session", "test")
+        self.assertEqual(p.stdout.strip(), "correct denial")
+        self.assertFalse((self.root / "not.txt").exists())
+
     def test_typed_json_lifecycle_and_streamed_message(self):
         self.answers({"content": "", "tool_calls": [
             {"name": "read", "id": "r1", "arguments": '{"path":"example.txt"}'},

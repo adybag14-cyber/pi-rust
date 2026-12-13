@@ -25,6 +25,14 @@ pi --help
 
 `PI_OFFLINE=1`, `true` or `yes` is equivalent to `--offline` in this port: provider calls require a script. A scripted response is consumed per model turn. Running out of answers is an error. **Offline selects a mock provider, not a sandbox.** The default tools are `read,bash,edit,write`. They run automatically with the OS privileges of the process, including absolute paths and shell access. Do not run untrusted scripts or prompts with these defaults. `--no-tools` disables built-in tools. `--read-only --tools '*'` enables only `read,grep,find,ls`; this does not restrict file paths, prevent session saves, or keep file contents out of a request. Use an isolated account or sandbox when appropriate.
 
+From this repository root, try an offline tool round trip that checks the result rather than only printing a scripted success:
+
+```sh
+pi --offline --mock-script examples/offline-read.json --tools read --no-session --stream -p "Check the title"
+```
+
+[The example](examples/offline-read.json) requires exactly one advertised tool, inspects the first line of this README and verifies the tool-call ID and returned content. Scripts are bounded to 4 MiB and validated in full before the first tool executes. Per turn use `content` or `chunks` (joined unless streaming), optional `tool_calls` with object or JSON-string arguments, and optional `usage`. The `expect` fields check an ordered role suffix, last-message text, `last_tool_call_id`, `last_is_error`, `last_images` or the exact advertised `tools`. Mismatches report a category, not the private request. A scripted `failure` can simulate `rate_limit`, `unavailable` or `interrupted` after provisional chunks, without network access. Such a step never releases tool calls.
+
 ## Models and input
 
 - Choose `--provider openai|anthropic|google` and `--model ID`, or a combined `--model provider/ID`. The bundled catalog is a short list, not a live query. Switching models within a session stays on the same provider.

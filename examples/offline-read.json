@@ -1,0 +1,19 @@
+[
+  {
+    "expect": { "roles": ["user"], "tools": ["read"] },
+    "chunks": ["Checking ", "README.md"],
+    "tool_calls": [
+      { "id": "title", "name": "read", "arguments": { "path": "README.md", "limit": 1 } }
+    ]
+  },
+  {
+    "expect": {
+      "roles": ["user", "assistant", "tool"],
+      "last_tool_call_id": "title",
+      "last_is_error": false,
+      "last_contains": "# pi-zig",
+      "tools": ["read"]
+    },
+    "chunks": ["Verified the title: ", "pi-zig."]
+  }
+]
