@@ -854,6 +854,55 @@ class Cli(unittest.TestCase):
         self.assertIn("rocket-path \u2605", selected["ok"]["data"]["summary"])
         self.assertEqual(selected["ok"]["data"]["strategy"], "local-keyword-extractive")
 
+    def test_offline_html_reader_links_and_counts_only_the_selected_branch(self):
+        from html.parser import HTMLParser
+        class Markup(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+            def handle_starttag(self, tag, attrs):
+                self.tags.append((tag, dict(attrs)))
+        bad = '</time><script>ignored()</script><img src="https://example.invalid/t">'
+        data = [
+            {"type": "header", "id": "s", "cwd": "local-private-path", "tipId": "a2", "name": bad,
+             "parentSession": "private-parent.jsonl"},
+            {"type": "message", "id": "u", "role": "user", "content": "<style>not css</style>",
+             "piZigLabel": "mark " + bad},
+            {"type": "message", "id": "off", "parentId": "u", "role": "assistant", "content": "other side",
+             "usage": {"input": 9999, "output": 255}, "piZigLabel": "wrong branch"},
+            {"type": "message", "id": "a", "parentId": "u", "role": "assistant", "model": bad,
+             "content": "First\n~~~zig\nx < 3\n  <script>\n~~~\nlast", "timestamp": 1000,
+             "usage": {"input": 7, "output": 9, "cacheRead": 2}},
+            {"type": "message", "id": "a2", "parentId": "a", "role": "assistant", "content": "no usage"},
+        ]
+        src = self.root / "test.jsonl"
+        self.markdown(src, "\n".join(map(json.dumps, data)))
+        self.pi("--export", src, "reader.html", mock=False)
+        html = (self.root / "reader.html").read_text(encoding="utf-8")
+        parser = Markup()
+        parser.feed(html)
+        parser.close()
+        self.assertNotIn("other side", html)
+        self.assertNotIn("wrong branch", html)
+        self.assertNotIn("local-private-path", html)
+        self.assertNotIn("private-parent", html)
+        self.assertIn("18 <small>partial</small>", html)
+        self.assertIn("1 of 2 assistant replies", html)
+        self.assertIn("1970-01-01T00:00:01.000Z", html)
+        self.assertIn("x &lt; 3", html)
+        self.assertIn("default-src 'none'", html)
+        self.assertIn("@media print", html)
+        tags = [tag for tag, _ in parser.tags]
+        self.assertEqual(tags.count("style"), 1)
+        self.assertEqual(tags.count("code"), 1)
+        self.assertEqual(tags.count("article"), 3)
+        self.assertFalse({"script", "iframe", "img", "form", "link"}.intersection(tags))
+        ids = {attrs["id"] for _, attrs in parser.tags if "id" in attrs}
+        links = [attrs["href"] for tag, attrs in parser.tags if tag == "a"]
+        self.assertTrue(all(ref.startswith("#") and ref[1:] in ids for ref in links))
+        self.assertEqual(links.count("#entry-1"), 3)  # first, bookmark, self
+        self.assertIn("Display filters do not remove data", html)
+
     def test_export_selects_format_and_uses_saved_profile_without_a_provider(self):
         self.env.pop("PI_SESSION_DIR")
         self.markdown(self.agent / "settings.json", json.dumps({"sessionDir": "settings-store"}))
