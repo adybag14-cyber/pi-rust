@@ -460,6 +460,63 @@ class Cli(unittest.TestCase):
         self.assertIn(b"Tool output: expanded", output)
         self.assertIn(b"\x1b[?1049l", output)
 
+    def test_fullscreen_pickers_model_tree_fork_draft_and_saved_session(self):
+        env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
+        self.pi("--name", "archived-turn", "-p", "previous")
+        keys = (b"\x0cMocK\r"                        # typed, case-insensitive model filter
+                b"one\rsecond\r/tree\rone\r"         # select a prior user
+                b"/fork\rseco!\x7fnd\r revised\r"   # draft becomes "second revised"
+                b"/resume\rarchived-turn\rfinal\r/quit\r")
+        self.answers("ack-one", "ack-two", "ack-draft", "ack-final")
+        if os.name == "nt":
+            import runpy
+            import sys
+            if sys.getwindowsversion().build < 17763:
+                self.skipTest("ConPTY requires Windows 10 build 17763+")
+            run = runpy.run_path(str(ROOT / "tests" / "windows_console.py"))["run_editor"]
+            code, output = run(PI, self.root, env, keys)
+            self.assertEqual(code, 0, output[-1024:])
+        else:
+            import pty
+            import select
+            import termios
+            import time
+            master, slave = pty.openpty()
+            before = termios.tcgetattr(slave)
+            output = bytearray()
+            try:
+                with subprocess.Popen([PI, "--offline", "--mock-script", str(self.script), "-i",
+                                       "--session", "windows.jsonl", "--tui-mode", "fullscreen"],
+                                      cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
+                    try:
+                        deadline = time.monotonic() + 8
+                        sent = False
+                        while child.poll() is None and time.monotonic() < deadline:
+                            if select.select([master], [], [], .05)[0]:
+                                output.extend(os.read(master, 4096))
+                            if (not sent and output.endswith(b"> ") and b"session entries" in output
+                                    and not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)):
+                                os.write(master, keys)
+                                sent = True
+                        self.assertEqual(child.poll(), 0, output[-1024:])
+                    finally:
+                        if child.poll() is None:
+                            os.close(master)
+                            master = None
+                self.assertEqual(termios.tcgetattr(slave), before)
+            finally:
+                os.close(slave)
+                if master is not None:
+                    os.close(master)
+        def users(path):
+            return [e["content"] for e in self.rows(path) if e.get("role") == "user"]
+        self.assertEqual(users(self.root / "windows.jsonl"), ["one", "second"])
+        self.assertCountEqual([users(p) for p in self.store.glob("*.jsonl")],
+                              [["one", "second revised"], ["previous", "final"]], output[-1024:])
+        self.assertIn(b"Select model", output)
+        self.assertIn(b"Branch selected", output)
+        self.assertIn(b"Session resumed", output)
+
     def test_keymap_theme_and_prompt_reload_commit_together(self):
         self.markdown(self.root / "keys.json", '{"pi.help":"f8"}')
         self.markdown(self.root / "theme.json", '{"name":"original","colors":{"accent":"#123"}}')
@@ -523,7 +580,7 @@ class Cli(unittest.TestCase):
                                        "app.model.cycleForward": "f9", "pi.reload": []}))
         p = self.pi("-i", "--no-session", "--keybindings", path,
                     stdin="/hotkeys\n/thinking next\n/tool-output\n/tool-output off\n/quit\n")
-        for line in ("f2 -> /models", "ctrl+p -> /models", "f9 -> /cycle-model",
+        for line in ("f2 -> /model", "ctrl+p -> /model", "f9 -> /cycle-model",
                      "Thinking (prompt guidance): minimal", "Tool output: expanded", "Tool output: collapsed"):
             self.assertIn(line, p.stdout)
         self.assertNotIn("ctrl+r -> /reload", p.stdout)

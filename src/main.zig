@@ -522,6 +522,8 @@ fn start(init: std.process.Init) !void {
     var console_buffer: [4096]u8 = undefined;
     var wide_console = if (stdin_reader.interface.bufferedLen() == 0) tui.input.consoleReader(&console_buffer) else null;
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
+    var next_draft: ?[]u8 = null;
+    defer if (next_draft) |draft| gpa.free(draft);
     var history: tui.editor.History = .{};
     defer history.clear(gpa);
     var command_names: [coding.resources.builtins.len + coding.resources.max_commands][]const u8 = undefined;
@@ -530,7 +532,10 @@ fn start(init: std.process.Init) !void {
     while (true) {
         for (snapshot.commands, reserved.len..) |cmd, index| command_names[index] = cmd.name;
         if (fullscreen) try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
-        const input = tui.input.readInteractive(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len], keymap) catch |err| switch (err) {
+        const draft = next_draft;
+        next_draft = null;
+        defer if (draft) |text| gpa.free(text);
+        const input = tui.input.readWithDraft(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len], keymap, draft) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -567,6 +572,26 @@ fn start(init: std.process.Init) !void {
                 .keybindings_path = cli.keybindings,
             };
             if (fullscreen) {
+                const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
+                    // Do not interpret trailing bytes of a malformed or oversized
+                    // paste as commands after returning from a selector.
+                    error.EndOfStream => break,
+                    error.InvalidPaste, error.InvalidInput, error.UnterminatedPaste, error.LineTooLong, error.TerminalRestoreFailed, error.ReadFailed, error.WriteFailed => return err,
+                    else => {
+                        try tui.render.printLine(io, @errorName(err));
+                        continue;
+                    },
+                };
+                switch (result) {
+                    .skip => {},
+                    .handled => continue,
+                    .switched => |prefill| {
+                        next_draft = prefill;
+                        history.clear(gpa);
+                        try store.save(io);
+                        continue;
+                    },
+                }
                 const cmd = std.mem.sliceTo(trimmed, ' ');
                 for ([_][]const u8{ "/new", "/resume", "/import", "/fork", "/clone", "/tree" }) |action| {
                     if (std.mem.eql(u8, cmd, action)) history.clear(gpa);

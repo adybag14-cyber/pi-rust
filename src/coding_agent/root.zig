@@ -9,6 +9,7 @@ pub const resources = @import("resources.zig");
 pub const prompts = @import("prompts.zig");
 pub const models = @import("models.zig");
 pub const settings = @import("settings.zig");
+pub const pickers = @import("pickers.zig");
 pub const slash = @import("slash.zig");
 pub const live_state = @import("live_state.zig");
 pub const rpc = @import("rpc.zig");

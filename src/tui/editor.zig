@@ -38,6 +38,7 @@ pub const Options = struct {
     commands: []const []const u8,
     columns: usize = 80,
     bindings: keys.Bindings = .{},
+    initial_literal: ?[]const u8 = null,
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -208,9 +209,9 @@ const Buffer = struct {
     }
 };
 
-const Action = enum { left, right, home, end, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
+pub const Action = enum { left, right, home, end, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
 
-fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
+pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
         '\r', '\n' => return .literal_newline,
@@ -247,7 +248,7 @@ fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     return error.InvalidInput;
 }
 
-fn pasted(reader: *Io.Reader, a: Allocator, budget: usize) ![]u8 {
+pub fn pasted(reader: *Io.Reader, a: Allocator, budget: usize) ![]u8 {
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(a);
     var cr = false;
@@ -275,12 +276,22 @@ fn pasted(reader: *Io.Reader, a: Allocator, budget: usize) ![]u8 {
     return result.toOwnedSlice(a);
 }
 
+pub fn validDraft(text: []const u8) bool {
+    return text.len <= 65536 and std.mem.indexOfAny(u8, text, "\x00\x1b") == null and
+        std.unicode.utf8ValidateSlice(text) and !input.containsLogin(text);
+}
+
 /// Work against a reader, not individual OS events. File-reader buffering
 /// allows adjacent commands and split escape/UTF-8 sequences on one tty.
 pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: usize, block: bool) ![]u8 {
     var buf: Buffer = .{};
     defer buf.deinit(a);
-    if (block) try buf.paint(io, opts.columns, true);
+    if (!block) if (opts.initial_literal) |initial| {
+        if (!validDraft(initial)) return error.InvalidDraft;
+        try buf.insert(a, initial, budget);
+        buf.literal = true;
+    };
+    if (block or buf.literal) try buf.paint(io, opts.columns, block);
     while (true) {
         const b = try reader.takeByte();
         var shortcut = keys.Key.control(b);
@@ -386,7 +397,7 @@ test "editor preserves scalar boundaries, draft history, editing keys and slash 
         .{ .typed = "\x12", .want = "/reload" },
         .{ .typed = "\x1bp", .want = "/cycle-model previous" },
         .{ .typed = "\x1b[Z", .want = "/thinking next" },
-        .{ .typed = "\x0c", .want = "/models" },
+        .{ .typed = "\x0c", .want = "/model" },
         .{ .typed = "\x0f", .want = "/tool-output" },
         .{ .typed = "\x1bOP", .want = "/help" },
         .{ .typed = "text\x0f\x10\x1b[Z\r", .want = "text" },
@@ -414,4 +425,19 @@ test "editor renders only safe text and does not replay local login commands" {
     try std.testing.expectEqual(0, history.len);
     buf.cut(0, 8);
     try std.testing.expectError(error.CredentialsInPaste, buf.submit(a));
+}
+
+test "archived draft needs confirmation and never enters the slash command path" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    const opts = Options{ .history = &history, .commands = &.{}, .initial_literal = "/new" };
+    var enter = Io.Reader.fixed("!\r");
+    const raw = try edit(&enter, a, null, opts, 100, false);
+    defer a.free(raw);
+    try std.testing.expectEqualStrings(input.start ++ "/new!" ++ input.end, raw);
+    var cancel = Io.Reader.fixed("\x03");
+    const discarded = try edit(&cancel, a, null, opts, 100, false);
+    defer a.free(discarded);
+    try std.testing.expectEqual(@as(usize, 0), discarded.len);
+    for ([_][]const u8{ "secret\n/login openai example", "\x1b[201~\r/quit", "a\x00b", "\xff" }) |bad| try std.testing.expect(!validDraft(bad));
 }

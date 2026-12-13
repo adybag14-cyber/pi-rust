@@ -47,7 +47,12 @@ pub fn read(reader: *Io.Reader, a: Allocator, io: ?Io) !Message {
 /// Keys are active only during foreground reads, never while a command or
 /// provider is running. If a tty lacks VT keyboard mode, keep line input.
 pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings) !Message {
+    return readWithDraft(reader, a, io, enabled, history, commands, bindings, null);
+}
+
+pub fn readWithDraft(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8) !Message {
     const keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
+        if (initial_literal != null) try render.printLine(io, "Cannot edit here; no draft was sent.");
         try render.prompt(io);
         return read(reader, a, io);
     };
@@ -59,6 +64,7 @@ pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, 
         .bindings = bindings,
         .commands = commands,
         .columns = keyboard.columns,
+        .initial_literal = initial_literal,
     });
     errdefer a.free(message.text);
     try keyboard.restore();

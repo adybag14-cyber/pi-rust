@@ -76,7 +76,7 @@ const Action = enum {
         return switch (self) {
             .@"app.model.cycleForward" => "/cycle-model",
             .@"app.model.cycleBackward" => "/cycle-model previous",
-            .@"app.model.select" => "/models",
+            .@"app.model.select" => "/model",
             .@"app.thinking.cycle" => "/thinking next",
             .@"app.tools.expand" => "/tool-output",
             .@"app.session.tree" => "/tree",
@@ -172,7 +172,7 @@ test "keymap editing changes only named non-executable actions and cannot mask c
     const corrected = try Bindings.parse(a,
         \\{"app.model.cycleForward":["f5","ctrl+l"],"app.model.select":"ctrl+p","pi.reload":[]}
     );
-    try std.testing.expectEqualStrings("/models", corrected.lookup(.@"ctrl+p").?);
+    try std.testing.expectEqualStrings("/model", corrected.lookup(.@"ctrl+p").?);
     try std.testing.expectEqualStrings("/cycle-model", corrected.lookup(.@"ctrl+l").?);
     try std.testing.expectEqualStrings("/cycle-model", corrected.lookup(.f5).?);
     try std.testing.expect(corrected.lookup(.@"ctrl+r") == null);
