@@ -119,18 +119,22 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const live = ctx.live orelse return .skip;
         const labels = try a.alloc([]const u8, live.available.len);
         const enabled = try a.alloc(bool, live.available.len);
-        var ids: std.StringHashMapUnmanaged(void) = .empty;
-        for (live.choices) |choice| try ids.put(a, choice.model.id, {});
-        for (live.available, labels, enabled) |m, *label, *flag| {
+        const order = try live_state.scopeOrder(live, a);
+        const before_order = try a.dupe(usize, order);
+        @memset(enabled, false);
+        for (order[0..live.choices.len]) |row| enabled[row] = true;
+        for (live.available, labels) |m, *label| {
             label.* = try std.fmt.allocPrint(a, "{s}  {s}", .{ m.id, m.name });
-            flag.* = ids.contains(m.id);
         }
         const before = try a.dupe(bool, enabled);
-        _ = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{ .checklist = enabled }) orelse return .handled;
+        _ = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{
+            .models = .{ .enabled = enabled, .order = order },
+        }) orelse return .handled;
         if (std.mem.indexOfScalar(bool, enabled, true) == null) {
             try render.printLine(ctx.io, "Keep at least one model. Scope unchanged.");
         } else {
-            if (!std.mem.eql(bool, before, enabled)) try live_state.chooseScope(live, enabled);
+            if (!std.mem.eql(bool, before, enabled) or !std.mem.eql(usize, before_order, order))
+                try live_state.chooseOrderedScope(live, enabled, order);
             try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Cycling scope: {d} models", .{live.choices.len}));
         }
         return .handled;

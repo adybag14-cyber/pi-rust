@@ -622,7 +622,7 @@ class Cli(unittest.TestCase):
         self.assertIn(b"Tool output: expanded", output)
         self.assertIn(b"\x1b[?1049l", output)
 
-    def run_fullscreen_keys(self, keys, *, resume=False):
+    def run_fullscreen_keys(self, keys, *, resume=False, fixture_url=None):
         env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
         if os.name == "nt":
             import runpy
@@ -630,7 +630,7 @@ class Cli(unittest.TestCase):
             if sys.getwindowsversion().build < 17763:
                 self.skipTest("ConPTY requires Windows 10 build 17763+")
             run = runpy.run_path(str(ROOT / "tests" / "windows_console.py"))["run_editor"]
-            code, output = run(PI, self.root, env, keys, resume=resume)
+            code, output = run(PI, self.root, env, keys, resume=resume, fixture_url=fixture_url)
             self.assertEqual(code, 0, output[-1024:])
         else:
             import pty
@@ -648,8 +648,11 @@ class Cli(unittest.TestCase):
             before = termios.tcgetattr(slave)
             output = bytearray()
             try:
-                with subprocess.Popen([PI, "--offline", "--mock-script", str(self.script), "-i",
-                                       *session, "--tui-mode", "fullscreen"],
+                provider = ["--offline", "--mock-script", str(self.script)]
+                if fixture_url is not None:
+                    self.assertTrue(fixture_url.startswith("http://127.0.0.1:"))
+                    provider = ["--provider", "openai", "--base-url", fixture_url, "--api-key", "dummy", "--no-tools"]
+                with subprocess.Popen([PI, *provider, "-i", *session, "--tui-mode", "fullscreen"],
                                       cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
                     try:
                         deadline = time.monotonic() + 8
@@ -701,6 +704,18 @@ class Cli(unittest.TestCase):
         self.assertFalse((self.agent / "settings.json").exists())
         users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
         self.assertEqual(users, ["actual prompt"], out[-1024:])
+
+    def test_fullscreen_model_order_is_applied_without_prompting(self):
+        url, seen = self.endpoint([])
+        keys = (b"/model gpt-4o\r"
+                b"/scoped-models gpt-4o:high,gpt-4o-mini:low,gpt-4.1-mini:medium\r"
+                b"/scoped-models\r\x1b[B\x1b[1;3B\r"  # move the second below the third
+                b"/cycle-model\r/settings\r\r/quit\r")
+        out = self.run_fullscreen_keys(keys,fixture_url=url)
+        self.assertIn(b"Cycling scope: 3 models",out)
+        self.assertIn(b"thinking=medium",out)
+        self.assertEqual(seen,[])
+        self.assertFalse((self.agent / "settings.json").exists())
 
     def test_fullscreen_tree_filters_select_original_turns_across_branches(self):
         self.answers("root answer", "first", "other", "final")

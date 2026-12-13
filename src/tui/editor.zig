@@ -438,7 +438,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, ignore };
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
@@ -469,6 +469,8 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (eq(key, "F") or eq(key, "4~") or eq(key, "8~")) return .end;
         if (eq(key, "1;5H") or eq(key, "1;5~")) return .buffer_home;
         if (eq(key, "1;5F") or eq(key, "4;5~")) return .buffer_end;
+        if (eq(key, "1;3A")) return .reorder_up;
+        if (eq(key, "1;3B")) return .reorder_down;
         if (eq(key, "5~")) return .page_up;
         if (eq(key, "6~")) return .page_down;
         if (eq(key, "3~")) return .delete;
@@ -619,7 +621,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         if (action != .yank_pop) edits.yanked = null;
         if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
         switch (action) {
-            .ignore, .page_up, .page_down => {},
+            .ignore, .page_up, .page_down, .reorder_up, .reorder_down => {},
             .undo => edits.restore(a, &buf),
             .yank, .yank_pop => try edits.yank(a, &buf, budget, action == .yank_pop),
             .left => buf.cursor = previous(buf.bytes.items, buf.cursor),

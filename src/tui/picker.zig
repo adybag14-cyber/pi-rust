@@ -68,6 +68,7 @@ const Menu = struct {
     by_match: bool = false,
     mode: Filter = .all,
     checked: ?[]bool = null,
+    order: ?[]usize = null,
     page: usize = 3,
     count: usize = 0,
     pos: usize = 0,
@@ -78,7 +79,9 @@ const Menu = struct {
         self.pos = 0;
         self.count = 0;
         var hidden_until: usize = 0;
-        for (self.labels, 0..) |label, i| {
+        for (0..self.labels.len) |slot| {
+            const i = if (self.order) |order| order[slot] else slot;
+            const label = self.labels[i];
             if (i < hidden_until) continue;
             // Search the entire transcript, including collapsed branches.
             if (self.tree) |nodes| {
@@ -96,6 +99,28 @@ const Menu = struct {
         if (self.saved) |rows| {
             if (self.by_match and self.len != 0) std.mem.sortUnstable(usize, self.matches[0..self.count], @as([]const Saved, rows), Saved.earlier);
         }
+    }
+
+    fn reorder(self: *Menu, up: bool) void {
+        const order = self.order orelse return;
+        const checked = self.checked orelse return;
+        // Only swap adjacent enabled models in the full, visible order.
+        // Never change a hidden selection while filtering.
+        if (self.len != 0 or self.count == 0 or !checked[order[self.pos]]) return;
+        var target = self.pos;
+        while (true) {
+            if (up) {
+                if (target == 0) return;
+                target -= 1;
+            } else {
+                if (target + 1 >= self.count) return;
+                target += 1;
+            }
+            if (checked[order[target]]) break;
+        }
+        std.mem.swap(usize, &order[self.pos], &order[target]);
+        self.filter();
+        self.pos = target;
     }
 
     fn toggleNamed(self: *Menu) void {
@@ -219,6 +244,18 @@ const Menu = struct {
                 first = false;
             }
             const b = try reader.takeByte();
+            if (self.order != null) switch (b) {
+                0x10 => { // This menu contains only the active provider.
+                    const checked = self.checked.?;
+                    @memset(checked, std.mem.indexOfScalar(bool, checked, false) != null);
+                    continue;
+                },
+                0x13 => {
+                    if (self.count > 0) return self.matches[self.pos];
+                    continue;
+                },
+                else => {},
+            };
             if (self.saved != null) switch (b) {
                 0x0e => {
                     self.toggleNamed();
@@ -271,6 +308,7 @@ const Menu = struct {
                         .newer => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
                         .home, .buffer_home => self.pos = 0,
                         .end, .buffer_end => self.pos = self.count -| 1,
+                        .reorder_up, .reorder_down => self.reorder(action == .reorder_up),
                         .page_up => self.pos -|= self.page,
                         .page_down => self.pos = @min(self.pos + self.page, self.count -| 1),
                         .left, .right, .previous_word, .next_word => self.branch(action == .right or action == .next_word),
@@ -319,13 +357,29 @@ pub const Layout = union(enum) {
     saved: []Saved,
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
+    models: struct { enabled: []bool, order: []usize },
 };
 
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
     const tree = if (layout == .tree) layout.tree else null;
     const saved = if (layout == .saved) layout.saved else null;
     if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
-    const checked = if (layout == .checklist) layout.checklist else null;
+    const checked = switch (layout) {
+        .checklist => layout.checklist,
+        .models => layout.models.enabled,
+        else => null,
+    };
+    const order = if (layout == .models) layout.models.order else null;
+    if (order) |rows| {
+        if (rows.len != labels.len) return error.InvalidPickerSelection;
+        const seen = try a.alloc(bool, rows.len);
+        defer a.free(seen);
+        @memset(seen, false);
+        for (rows) |i| {
+            if (i >= seen.len or seen[i]) return error.InvalidPickerSelection;
+            seen[i] = true;
+        }
+    }
     if (checked) |marks| if (marks.len != labels.len) return error.InvalidPickerSelection;
     if (tree) |nodes| {
         if (nodes.len != labels.len) return error.InvalidPickerTree;
@@ -341,12 +395,16 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     }
     const matches = try a.alloc(usize, labels.len);
     defer a.free(matches);
-    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked, .saved = saved };
+    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked, .saved = saved, .order = order };
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
     menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
     try render.printLine(io, title);
+    if (order != null) {
+        try render.printLine(io, "Alt+Up/Down reorder (clear filter) | Ctrl+P toggle provider | Ctrl+S apply");
+        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
+    }
     if (saved != null) {
         try render.printLine(io, "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
@@ -488,4 +546,24 @@ test "saved session toggles preserve identity, rank literal matches and never se
     try t.expect(std.mem.indexOf(u8, w.buffered(), "match paths") != null);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "three") != null);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2J") == null);
+}
+
+test "model order skips disabled choices, cannot reorder hidden rows and rejects pasted controls" {
+    const t = std.testing;
+    var indices: [4]usize = undefined;
+    var flags = [_]bool{ true, false, true, true };
+    var order = [_]usize{ 2, 1, 0, 3 };
+    var menu = Menu{ .labels = &.{ "a", "b", "c", "d" }, .matches = &indices, .checked = &flags, .order = &order };
+    var keys = Io.Reader.fixed("\x1b[1;3B\x13");
+    try t.expectEqual(@as(?usize, 2), try menu.choose(t.allocator, &keys, null, 80, 0));
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, &order);
+    keys = Io.Reader.fixed("\x1b[200~\x10\x13\x1b[201~\r");
+    try t.expectError(error.InvalidPaste, menu.choose(t.allocator, &keys, null, 80, 0));
+    keys = Io.Reader.fixed("d\x1b[1;3A\x1b[200~ \r\x1b[201~\r");
+    try t.expectEqual(@as(?usize, 3), try menu.choose(t.allocator, &keys, null, 80, 0));
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, &order);
+    try t.expect(!flags[1]);
+    keys = Io.Reader.fixed("\x10\x10\r");
+    _ = try menu.choose(t.allocator, &keys, null, 80, 0);
+    try t.expectEqualSlices(bool, &.{ false, false, false, false }, &flags);
 }

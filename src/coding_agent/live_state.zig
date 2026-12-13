@@ -128,35 +128,63 @@ pub fn scopeEntries(state: *const LiveState, a: std.mem.Allocator) ![]ScopeEntry
     return entries;
 }
 
-/// Build a stable, exact-ID scope without parsing model labels as patterns.
-/// Existing members keep their order and thinking suffix; new members follow
-/// catalog order. Selection never switches the active model or credentials.
-pub fn chooseScope(state: *LiveState, enabled: []const bool) !void {
-    if (enabled.len != state.available.len) return error.InvalidPickerSelection;
+/// Return a permutation over catalog indexes: existing cycle members in
+/// their current order, then remaining descriptors in catalog order.
+pub fn scopeOrder(state: *const LiveState, a: std.mem.Allocator) ![]usize {
+    const order = try a.alloc(usize, state.available.len);
+    errdefer a.free(order);
+    var indices: std.StringHashMapUnmanaged(usize) = .empty;
+    defer indices.deinit(a);
+    for (state.available, 0..) |m, i| {
+        if (indices.contains(m.id)) return error.InvalidPickerSelection;
+        try indices.put(a, m.id, i);
+    }
+    var n: usize = 0;
+    for (state.choices) |choice| {
+        const row = indices.fetchRemove(choice.model.id) orelse return error.InvalidPickerSelection;
+        order[n] = row.value;
+        n += 1;
+    }
+    for (state.available, 0..) |m, i| {
+        if (!indices.contains(m.id)) continue;
+        order[n] = i;
+        n += 1;
+    }
+    return order;
+}
+
+/// Validate the whole permutation and keep each model's thinking suffix by
+/// identity, not by its new position. The active model remains untouched.
+pub fn chooseOrderedScope(state: *LiveState, enabled: []const bool, order: []const usize) !void {
+    if (enabled.len != state.available.len or order.len != enabled.len) return error.InvalidPickerSelection;
     const count = std.mem.countScalar(bool, enabled, true);
     if (count == 0) return error.NoModelsMatched;
-    var storage = std.heap.ArenaAllocator.init(state.gpa);
-    errdefer storage.deinit();
-    const a = storage.allocator();
-    const selected = try a.alloc(models.Choice, count);
-    var indices: std.StringHashMapUnmanaged(usize) = .empty;
-    for (state.available, enabled, 0..) |m, include, i| {
-        if (include) try indices.put(a, m.id, i);
-    }
+    var scratch = std.heap.ArenaAllocator.init(state.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const selected = try a.alloc(ScopeEntry, count);
+    const seen = try a.alloc(bool, order.len);
+    @memset(seen, false);
+    var levels: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (state.choices) |choice| if (choice.thinking) |v| {
+        try levels.put(a, choice.model.id, v);
+    };
     var used: usize = 0;
-    for (state.choices) |choice| {
-        const index = indices.fetchRemove(choice.model.id) orelse continue;
-        const level = if (choice.thinking) |v| try resources.thinkingLevel(v) else null;
-        selected[used] = .{ .model = state.available[index.value], .thinking = level };
+    for (order) |row| {
+        if (row >= order.len or seen[row]) return error.InvalidPickerSelection;
+        seen[row] = true;
+        if (!enabled[row]) continue;
+        const id = state.available[row].id;
+        selected[used] = .{ .modelId = id, .thinkingLevel = levels.get(id) };
         used += 1;
     }
-    for (state.available) |m| {
-        if (!indices.remove(m.id)) continue;
-        selected[used] = .{ .model = m };
-        used += 1;
-    }
-    if (used != count) return error.InvalidPickerSelection;
-    installScope(state, storage, selected, true);
+    try replaceScope(state, selected);
+}
+
+pub fn chooseScope(state: *LiveState, enabled: []const bool) !void {
+    const order = try scopeOrder(state, state.gpa);
+    defer state.gpa.free(order);
+    try chooseOrderedScope(state, enabled, order);
 }
 
 fn installScope(state: *LiveState, storage: std.heap.ArenaAllocator, choices: []const models.Choice, scoped: bool) void {
@@ -372,6 +400,17 @@ test "scope checklist is exact, transactional and keeps suffixes after replacing
     try std.testing.expectEqualStrings("medium", live.choices[1].thinking.?);
     try std.testing.expectEqualStrings("a:low", live.choices[2].model.id);
     try std.testing.expect(live.choices[2].thinking == null);
+    const order = try scopeOrder(&live, a);
+    defer a.free(order);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0, 2 }, order);
+    try std.testing.expectError(error.InvalidPickerSelection, chooseOrderedScope(&live, &.{ true, true, true }, &.{ 0, 0, 2 }));
+    try std.testing.expectError(error.InvalidPickerSelection, chooseOrderedScope(&live, &.{ false, true, true }, &.{ 0, 3, 2 }));
+    try std.testing.expectEqualStrings("b", live.choices[0].model.id);
+    try chooseOrderedScope(&live, &.{ true, true, true }, &.{ 2, 0, 1 });
+    try std.testing.expectEqualStrings("a:low", live.choices[0].model.id);
+    try std.testing.expect(live.choices[0].thinking == null);
+    try std.testing.expectEqualStrings("high", live.choices[2].thinking.?);
+    try std.testing.expectEqualStrings("medium", live.choices[1].thinking.?);
     try chooseScope(&live, &.{ false, false, true });
     try std.testing.expectError(error.NoModelsMatched, chooseScope(&live, &.{ false, false, false }));
     try std.testing.expectEqualStrings("a:low", live.choices[0].model.id);
