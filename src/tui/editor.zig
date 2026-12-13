@@ -93,8 +93,12 @@ const Buffer = struct {
     masked: bool = false,
     draft: ?[]u8 = null,
     recalled: usize = 0,
+    // Borrow only the already validated command tokens from Options.
+    suggestions: std.ArrayList([]const u8) = .empty,
+    selected: usize = 0,
 
     fn deinit(self: *Buffer, a: Allocator) void {
+        self.suggestions.deinit(a);
         self.bytes.deinit(a);
         if (self.draft) |d| a.free(d);
     }
@@ -163,18 +167,22 @@ const Buffer = struct {
         try self.insert(a, line, budget);
     }
 
-    fn complete(self: *Buffer, a: Allocator, names: []const []const u8, budget: usize) !void {
+    fn complete(self: *Buffer, a: Allocator, opts: Options, budget: usize) !void {
+        const show = opts.rows >= 8 and opts.columns >= 12;
+        self.suggestions.clearRetainingCapacity();
+        self.selected = 0;
         const text = self.bytes.items;
-        if (self.literal or self.cursor != text.len or text.len < 2 or text[0] != '/') return;
+        if (self.literal or self.masked or self.cursor != text.len or text.len < @as(usize, if (show) 1 else 2) or text[0] != '/') return;
         const prefix = text[1..];
         var common: ?[]const u8 = null;
         var matches: usize = 0;
-        for (names) |name| {
-            if (!std.mem.startsWith(u8, name, prefix) or name.len > 256) continue;
+        for (opts.commands) |name| {
+            if (name.len == 0 or name.len > 256 or !std.mem.startsWith(u8, name, prefix)) continue;
             for (name) |b| {
                 if (b < 33 or b > 126) break;
             } else {
                 matches += 1;
+                if (show) try self.suggestions.append(a, name);
                 if (common) |last| {
                     var n: usize = prefix.len;
                     while (n < last.len and n < name.len and last[n] == name[n]) n += 1;
@@ -184,8 +192,34 @@ const Buffer = struct {
         }
         if (common) |found| {
             try self.insert(a, found[prefix.len..], budget);
-            if (matches == 1) try self.insert(a, " ", budget);
+            if (matches == 1) {
+                self.suggestions.clearRetainingCapacity();
+                try self.insert(a, " ", budget);
+            }
         }
+    }
+
+    fn accept(self: *Buffer, a: Allocator, budget: usize) !void {
+        // A highlighted name first becomes editable input; never dispatch
+        // it directly. This matters for /login, /logout and local actions.
+        const name = self.suggestions.items[self.selected];
+        self.suggestions.clearRetainingCapacity();
+        self.cut(1, self.bytes.items.len);
+        try self.insert(a, name, budget);
+        try self.insert(a, " ", budget);
+    }
+
+    fn moveSuggestion(self: *Buffer, action: Action) bool {
+        const count = self.suggestions.items.len;
+        if (count == 0) return false;
+        switch (action) {
+            .older => self.selected = if (self.selected == 0) count - 1 else self.selected - 1,
+            .newer => self.selected = (self.selected + 1) % count,
+            .page_up => self.selected -|= 4,
+            .page_down => self.selected = @min(count - 1, self.selected + 4),
+            else => return false,
+        }
+        return true;
     }
 
     fn submit(self: *Buffer, a: Allocator) ![]u8 {
@@ -348,12 +382,20 @@ const Frame = struct {
                 bottom = lineEnd(text, bottom + 1);
             }
         }
+        const matches = if (!block and !buf.literal and !buf.masked) buf.suggestions.items.len else 0;
+        const first_match = if (matches == 0) 0 else @min(buf.selected -| 1, matches -| 4);
+        if (matches > 0) height = 1 + @min(matches, 4);
         const total = @max(height, self.height);
         var pos = top;
         for (0..total) |i| {
             if (i != 0) try writer.writeAll("\r\n");
             if (i >= height) {
                 try writer.writeAll("\r\x1b[2K");
+                continue;
+            }
+            if (matches > 0 and i > 0) {
+                const index = first_match + i - 1;
+                try Buffer.drawRow(writer, buf.suggestions.items[index], null, opts.columns, if (index == buf.selected) ">/" else " /", false);
                 continue;
             }
             // Paint the active row after all scrolling has finished.
@@ -365,7 +407,7 @@ const Frame = struct {
             pos = bound + 1;
         }
         if (total - 1 > above) try writer.print("\x1b[{d}A", .{total - 1 - above});
-        if (height == 1) {
+        if (height == 1 or matches > 0) {
             try buf.draw(writer, opts.columns, block);
         } else {
             try Buffer.drawRow(writer, text[start..end], buf.cursor - start, opts.columns, "| ", false);
@@ -492,6 +534,15 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         const b = try reader.takeByte();
         const prior_typed = edits.typed;
         edits.typed = 0;
+        const had_suggestions = buf.suggestions.items.len > 0;
+        if (had_suggestions and (b == '\r' or b == '\n' or b == '\t')) {
+            try edits.save(a, &buf);
+            try buf.accept(a, budget);
+            edits.yanked = null;
+            if (buf.masked) edits.clear(a);
+            if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
+            continue;
+        }
         var shortcut = keys.Key.control(b);
         const action: Action = switch (b) {
             0x1b => try escape(reader, &shortcut),
@@ -528,7 +579,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             '\t' => blk: {
                 if (!block) {
                     try edits.save(a, &buf);
-                    try buf.complete(a, opts.commands, budget);
+                    try buf.complete(a, opts, budget);
                 }
                 break :blk .ignore;
             },
@@ -549,6 +600,13 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 break :blk .ignore;
             },
         };
+        if (had_suggestions) {
+            if (buf.moveSuggestion(action)) {
+                if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
+                continue;
+            }
+            buf.suggestions.clearRetainingCapacity();
+        }
         if (shortcut) |key| {
             if (!block and !buf.literal and !buf.masked and buf.bytes.items.len == 0) {
                 if (opts.bindings.lookup(key)) |command| {
@@ -630,6 +688,37 @@ test "editor preserves scalar boundaries, draft history, editing keys and slash 
         defer a.free(line);
         try std.testing.expectEqualStrings(item.want, line);
     }
+}
+
+test "ambiguous fullscreen suggestions remain editable and never dispatch on selection" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{ "model", "models", "mode\x1b[1m", "help", "login", "logout", "quit" }, .rows = 20 };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "/mo\t\x1b[B\rarg\r", "/models arg" },
+        .{ "/mo\t\x1b[A\t\r", "/models " },
+        .{ "/mo\t\x1b[B\r\x03", "" },
+        .{ "/mo\ts\r", "/models" },
+        .{ "/lo\t\x1b[B\r\x03", "" },
+        .{ "/\t\x1b[A\r\x03", "" },
+        .{ "/lo\t\x1b[B" ++ input.start ++ "x" ++ input.end ++ "\r", input.start ++ "/logx" ++ input.end },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+    var buf = Buffer{};
+    defer buf.deinit(a);
+    try buf.insert(a, "/mo", 100);
+    try buf.complete(a, opts, 100);
+    var storage: [8192]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    var frame = Frame{};
+    try frame.draw(&writer, &buf, opts, false);
+    try std.testing.expectEqual(3, frame.height);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), ">/model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), " /models") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\x1b[1m") == null);
 }
 
 test "draft-local cut ring, undo, and literal protection after editing" {

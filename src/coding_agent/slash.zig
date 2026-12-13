@@ -354,7 +354,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\Fullscreen on a supported terminal:
             \\  Left/right, Home/end, Ctrl+A/E, Ctrl+left/right. Ctrl+Home/End jump across a draft.
             \\  Up/down move between literal lines or recall typed prompts. Page Up/Down move in menus.
-            \\  Tab completes slash names. Alt+Enter inserts a literal newline. Ctrl+C discards input.
+            \\  Tab completes slash names. In the suggestions, Up/Down select, Enter/Tab fills the draft.
+            \\  Alt+Enter inserts a literal newline. Ctrl+C discards input.
             \\  Ctrl+U/K/W cut before/after/previous word. Ctrl+D exits on empty input.
             \\  Ctrl+Y restores a cut, Alt+Y cycles cuts, Ctrl+- undoes within this draft.
             \\All modes:

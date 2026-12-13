@@ -607,6 +607,10 @@ class Cli(unittest.TestCase):
             master, slave = pty.openpty()
             if hasattr(termios, "tcsetwinsize"):
                 termios.tcsetwinsize(slave, (24, 80))
+            else:  # Python 3.10
+                import fcntl
+                import struct
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             before = termios.tcgetattr(slave)
             output = bytearray()
             try:
@@ -635,6 +639,16 @@ class Cli(unittest.TestCase):
                 if master is not None:
                     os.close(master)
         return bytes(output)
+
+    def test_fullscreen_command_suggestions_complete_without_immediate_dispatch(self):
+        self.markdown(self.agent / "prompts" / "flavor-a.md", "First $1")
+        self.markdown(self.agent / "prompts" / "flavor-b.md", "Second $1")
+        keys = (b"/flav\t\x1b[B\rjuice\r"     # accept, add argument, then submit
+                b"/lo\t\x1b[B\r\x03"          # a selected local command can still be cancelled
+                b"/quit\r")
+        out = self.run_fullscreen_keys(keys)
+        users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
+        self.assertEqual(users, ["Second juice"], out[-1024:])
 
     def test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist(self):
         self.answers("streamed-reply")
