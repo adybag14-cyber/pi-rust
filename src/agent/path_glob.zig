@@ -158,6 +158,25 @@ const Rule = struct {
     }
 };
 
+/// Matching primitives for Markdown skill discovery, not tool permissions.
+/// One pattern, no search-specific braces, negation or smartcase. Caller
+/// handles anchoring, directory rules, scope and a shared work limit.
+pub const SkillPattern = struct {
+    rule: Rule,
+
+    pub fn init(arena: Allocator, text: []const u8, anchored: bool) !SkillPattern {
+        if (text.len == 0 or text.len > 2048 or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidGlob;
+        const parts = try arena.alloc(Part, 1 + std.mem.countScalar(u8, text, '/'));
+        var pieces = std.mem.splitScalar(u8, text, '/');
+        for (parts) |*part| part.* = try compilePart(arena, pieces.next().?, false);
+        return .{ .rule = .{ .parts = parts, .path_mode = anchored or parts.len > 1 } };
+    }
+
+    pub fn matches(self: SkillPattern, path: []const u8, budget: *usize) !bool {
+        return self.rule.matches(path, false, budget);
+    }
+};
+
 pub const Glob = struct {
     storage: std.heap.ArenaAllocator,
     rules: std.ArrayList(Rule) = .empty,

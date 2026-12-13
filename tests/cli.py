@@ -941,6 +941,31 @@ class Cli(unittest.TestCase):
         self.assertIn("Read first.", rows[3]["content"])
         self.assertEqual(len(rows), 5)
 
+    def test_skill_root_flat_markdown_and_scoped_ignore_files(self):
+        root = self.root / ".agents" / "skills"
+        for name in ("hidden","one/both","two/both","nested/drop","nested/deeper/drop","nested/keep",
+                     "inside","inside/examples","normal","blocked"):
+            self.markdown(root / name / "SKILL.md",
+                          f"---\nname: {name.replace('/','-')}\ndescription: {name}\n---\nfixture")
+        for name in ["flat","other","ignored1","ignored2","ignored3"]:
+            self.markdown(root / (name + ".md"),f"---\ndescription: {name}\n---\nflat body {name}")
+        self.markdown(root / "README.md","just documentation")
+        self.markdown(root / "nested" / "extra.md","---\ndescription: nested arbitrary markdown\n---\nnot a skill")
+        self.markdown(root / ".gitignore","# comment\n/hidden/\nnested/**/drop/\nignored[12].md\nother.md\n")
+        self.markdown(root / ".ignore","blocked/SKILL.md\n!other.md\n")
+        self.markdown(root / ".fdignore","/ignored3.md\n")
+        self.markdown(root / "one" / ".ignore","both/\n")
+        for flags in (("--approve",),("--no-skills","--skill",str(root))):
+            result, = self.rpc({"type":"get_commands"},flags=("--no-session",*flags))
+            names = {e["name"] for e in result["data"]["commands"]}
+            self.assertEqual(names,{"skill:"+s for s in ("flat","other","two-both","nested-keep","inside","normal")})
+        self.pi("--approve","--session","flat.jsonl","-p","/skill:flat")
+        self.assertIn("flat body flat",self.rows(self.root / "flat.jsonl")[1]["content"])
+        disabled, = self.rpc({"type":"get_commands"},flags=("--no-session",))
+        self.assertEqual(disabled["data"]["commands"],[])
+        self.markdown(root / ".ignore","x" * (256*1024+1))
+        self.pi("--approve","-p","never",ok=False)
+
     def test_folded_resource_descriptions_and_commented_manual_controls(self):
         self.markdown(self.agent / "skills" / "visible" / "SKILL.md",
                       "---\ndescription: >- # folded\n  Review C#\n  with examples\n---\nactual skill body")
