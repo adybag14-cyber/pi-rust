@@ -44,6 +44,12 @@ pub const JsonEmitter = struct {
             .assistant => "assistant",
             .tool_call => "tool_call",
             .tool_result => "tool_result",
+            .compaction_start => return self.emit("compaction_start", .{ .reason = @as([]const u8, "threshold") }) catch {},
+            .compaction_end => return self.emit("compaction_end", .{
+                .reason = @as([]const u8, "threshold"),
+                .changed = event.compacted != null,
+                .isError = event.is_error,
+            }) catch {},
             .auto_retry_start => return self.emit("auto_retry_start", .{
                 .attempt = event.attempt,
                 .maxAttempts = event.max_attempts,

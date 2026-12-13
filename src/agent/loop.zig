@@ -72,6 +72,8 @@ pub const AgentConfig = struct {
 pub const EventKind = enum {
     user,
     text_delta,
+    compaction_start,
+    compaction_end,
     auto_retry_start,
     auto_retry_end,
     assistant,
@@ -83,6 +85,7 @@ pub const EventKind = enum {
 
 pub const AgentEvent = struct {
     kind: EventKind,
+    compacted: ?@import("compaction.zig").Result = null,
     attempt: usize = 0,
     max_attempts: usize = 0,
     delay_ms: usize = 0,
@@ -259,16 +262,19 @@ pub fn run(
         if (context_budget.plan(active, usage, context_budget.pendingTokens(user_message, config.input_images.len))) |plan| {
             if (config.inbox) |queue| queue.compacting.store(true, .release);
             defer if (config.inbox) |queue| queue.compacting.store(false, .release);
-            try @import("compaction.zig").compact(sess, .{
+            emit(on_event, event_ctx, .{ .kind = .compaction_start });
+            const compacted = @import("compaction.zig").compactWithResult(sess, .{
                 .keep_recent = plan.keep,
                 .max_summary_bytes = plan.summary_bytes,
                 .only_if_smaller = usage.threshold != null,
-            });
-            if (config.inbox) |queue| {
-                const compacted = try sess.branchEntries(gpa);
-                defer gpa.free(compacted);
-                queue.message_count.store(compacted.len, .release);
+            }, usage.tokens) catch |err| {
+                emit(on_event, event_ctx, .{ .kind = .compaction_end, .is_error = true, .text = @errorName(err) });
+                return err;
+            };
+            if (compacted) |result| {
+                if (config.inbox) |queue| queue.message_count.store(result.activeMessages, .release);
             }
+            emit(on_event, event_ctx, .{ .kind = .compaction_end, .compacted = compacted });
         }
     }
     var scratch = std.heap.ArenaAllocator.init(gpa);

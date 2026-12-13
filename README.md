@@ -113,6 +113,8 @@ Use `/theme` to list colors, `/theme NAME` to switch or `--use-theme NAME` to se
 
 ## JSONL RPC
 
+RPC emits paired `compaction_start` / `compaction_end` records for attempted manual and threshold digests. A successful result includes the local summary and an estimated token count; a skipped cut has no result. Interrupted Pi streams close their open message/turn with an empty, transient `error` or `aborted` assistant record. This is not a model answer or a saved message. Use `get_messages` for the committed context.
+
 Run `pi --mode rpc --no-session --no-tools --offline --mock-script answers.json` and send one object per line:
 
 ```json

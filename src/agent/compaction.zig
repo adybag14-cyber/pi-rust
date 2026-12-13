@@ -79,6 +79,31 @@ fn excerpt(w: *std.Io.Writer, e: *const Entry, offset: usize) !void {
     try w.print("- {s}: {s}{s}{s}\n", .{ e.role, if (begin == 0) "" else "...", e.content[begin..end], if (end == e.content.len) "" else "..." });
 }
 
+/// Borrowed from the new active branch. Callers must serialize a result
+/// before replacing or closing the session. No provider completion is made.
+pub const Result = struct {
+    summary: []const u8,
+    firstKeptEntryId: []const u8,
+    tokensBefore: u64,
+    tokensBeforeEstimated: bool = true,
+    strategy: []const u8,
+    activeMessages: usize,
+};
+
+pub fn compactWithResult(sess: *session_mod.Session, opts: CompactOptions, before: u64) !?Result {
+    const start = sess.entries.items.len;
+    try compact(sess, opts);
+    const added = sess.entries.items[start..];
+    if (added.len == 0) return null;
+    return .{
+        .summary = added[0].content,
+        .firstKeptEntryId = if (added.len > 1) added[1].id else added[0].id,
+        .tokensBefore = before,
+        .strategy = if (opts.focus.len > 0) "local-keyword-extractive" else "local-extractive",
+        .activeMessages = added.len,
+    };
+}
+
 /// Keep the original tree and create a shorter active branch. Never promote
 /// untrusted conversation text to the provider's system role or split a tool
 /// request from its results. This is a local extractive summary, not an LLM call.

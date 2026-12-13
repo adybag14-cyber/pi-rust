@@ -553,17 +553,21 @@ pub const Server = struct {
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
             const usage = try self.live.agent_cfg.contextUsage(arena, sess);
-            try agent.compaction.compact(sess, .{ .focus = focus });
-            const after = try sess.branchEntries(arena);
-            if (after.len >= before.len) return error.NoSafeCompactionBoundary;
-            try self.store.save(io);
-            return req.ok(.{
-                .summary = after[0].content,
-                .firstKeptEntryId = after[1].id,
-                .tokensBefore = usage.tokens,
-                .tokensBeforeEstimated = true,
-                .strategy = if (focus.len > 0) "local-keyword-extractive" else "local-extractive",
-            });
+            try send(io, .{ .type = "compaction_start", .reason = "manual" });
+            const result = blk: {
+                errdefer |err| send(io, .{
+                    .type = "compaction_end",
+                    .reason = "manual",
+                    .aborted = false,
+                    .willRetry = false,
+                    .errorMessage = @errorName(err),
+                }) catch {};
+                const applied = try agent.compaction.compactWithResult(sess, .{ .focus = focus }, usage.tokens) orelse return error.NoSafeCompactionBoundary;
+                try self.store.save(io);
+                break :blk applied;
+            };
+            try send(io, .{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = result });
+            return req.ok(result);
         }
         if (eq(cmd, "set_auto_retry")) {
             const enabled = try field(obj, "enabled");
@@ -604,6 +608,7 @@ pub const Server = struct {
         var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, cfg, Events.accept, &events) catch |err| {
             // Preserve completed calls and tool results across provider failures.
             try self.store.save(io);
+            if (events.err == null) try events.failed(err);
             return err;
         };
         defer result.deinit(self.live.gpa);
@@ -639,7 +644,35 @@ const Events = struct {
         }
     }
 
+    fn failed(self: *Events, cause: anyerror) !void {
+        // A partial stream is not a completed answer. Close open event pairs
+        // with an ephemeral error, never replay the rejected input or deltas.
+        // Discarded user messages may already have been freed by the loop.
+        if (self.previous != null) return self.endTurn();
+        const interrupted = cause == error.Aborted or cause == error.RetryCancelled;
+        const msg = .{
+            .role = "assistant",
+            .content = [_]Block{},
+            .stopReason = if (interrupted) "aborted" else "error",
+            .errorMessage = @errorName(cause),
+            .timestamp = Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        };
+        if (!self.streaming) try send(self.io, .{ .type = "message_start", .message = msg });
+        try send(self.io, .{ .type = "message_end", .message = msg });
+        try send(self.io, .{ .type = "turn_end", .message = msg, .toolResults = [_]Message{} });
+        self.streaming = false;
+    }
+
     fn receive(self: *Events, event: agent.AgentEvent) !void {
+        if (event.kind == .compaction_start) return send(self.io, .{ .type = "compaction_start", .reason = "threshold" });
+        if (event.kind == .compaction_end) return send(self.io, .{
+            .type = "compaction_end",
+            .reason = "threshold",
+            .aborted = false,
+            .willRetry = false,
+            .result = event.compacted,
+            .errorMessage = if (event.is_error) event.text else null,
+        });
         if (event.kind == .auto_retry_start) {
             try send(self.io, .{
                 .type = "auto_retry_start",

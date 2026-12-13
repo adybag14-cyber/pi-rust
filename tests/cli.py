@@ -660,6 +660,11 @@ class Cli(unittest.TestCase):
                         {"type": "get_session_stats", "id": "totals"},
                         {"type": "get_messages", "id": "active"}, flags=("--no-tools", "--session-id", "budget"))
         data = {r["id"]: r["data"] for r in rows if r.get("id") and r["type"] == "response"}
+        compactions = [r for r in rows if r["type"].startswith("compaction_")]
+        self.assertEqual([r["type"] for r in compactions], ["compaction_start", "compaction_end"])
+        self.assertEqual([r["reason"] for r in compactions], ["threshold", "threshold"])
+        self.assertEqual(compactions[1]["result"]["activeMessages"], 3)
+        self.assertFalse(compactions[1]["willRetry"])
         self.assertEqual(data["first"]["threshold"], 1672)
         self.assertEqual(data["first"]["keepRecentTokens"], 30)
         self.assertGreater(data["first"]["tokens"], 1800)
@@ -708,6 +713,10 @@ class Cli(unittest.TestCase):
                         {"type": "get_session_stats", "id": "after"}, flags=("--session-id", "digest"))
         results = {r.get("id"): r for r in rows if r.get("type") == "response"}
         self.assertTrue(results["c"]["success"], results["c"])
+        start, end = [r for r in rows if r["type"].startswith("compaction_")]
+        self.assertEqual(start["reason"], "manual")
+        self.assertEqual(end["result"], results["c"]["data"])
+        self.assertFalse(end["aborted"])
         self.assertEqual(results["c"]["data"]["tokensBefore"], 7)
         self.assertTrue(results["c"]["data"]["tokensBeforeEstimated"])
         state, options, messages = self.rpc(
@@ -1727,6 +1736,9 @@ class Cli(unittest.TestCase):
                 self.assertEqual(state["pendingMessageCount"], 0)
                 if cancel:
                     self.assertEqual(done["error"], "Aborted")
+                    failed, = [e for e in events if e["type"] == "turn_end"]
+                    self.assertEqual(failed["message"]["stopReason"], "aborted")
+                    self.assertEqual(failed["message"]["content"], [])
                     self.assertEqual(len(seen), 1)
                     # The provisional prompt was visible while running.
                     # After abort it must not enter the next provider request.
@@ -2026,6 +2038,13 @@ class Cli(unittest.TestCase):
         replies = {row.get("id"): row for row in rows if row["type"] == "response"}
         self.assertEqual(len(replies["after"]["data"]["messages"]), 2)
         self.assertEqual(len(replies["last"]["data"]["messages"]), 4)
+        for kind in ("turn", "message"):
+            self.assertEqual(sum(r["type"] == kind + "_start" for r in rows),
+                             sum(r["type"] == kind + "_end" for r in rows))
+        failed, = [r["message"] for r in rows
+                   if r["type"] == "turn_end" and r["message"].get("stopReason") == "error"]
+        self.assertEqual(failed["content"], [])
+        self.assertNotIn("unfinished", json.dumps(failed))
         path, = self.store.glob("*.jsonl")
         log = path.read_text(encoding="utf-8")
         self.assertNotIn("not-for-replay", log)
