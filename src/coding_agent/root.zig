@@ -1,6 +1,7 @@
 //! Coding agent package: CLI args, context, skills, modes, packages.
 const std = @import("std");
 
+pub const mcp = @import("mcp.zig");
 pub const args = @import("args.zig");
 pub const context = @import("context.zig");
 pub const skills = @import("skills.zig");

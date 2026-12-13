@@ -1134,6 +1134,106 @@ class Cli(unittest.TestCase):
             p = self.pi("--models-file", path, "--list-models", mock=False, ok=False)
             self.assertNotIn("NOT-A-KEY", p.stdout + p.stderr)
 
+    def test_mcp_inventory_is_redacted_and_never_auto_connects_or_executes(self):
+        base, seen = self.endpoint([])
+        path = self.agent / "mcp.json"
+        self.markdown(path, json.dumps({"mcpServers": {
+            "local": {"url": base + "mcp"},
+            "script": {"command": "never-run-fixture", "env": {"X": "PRIVATE_MARKER"}},
+            "external": {"url": "https://example.invalid/mcp?key=PRIVATE_MARKER"},
+            "secure": {"url": base + "mcp", "headers": {"Authorization": "PRIVATE_MARKER"}},
+            "off": {"enabled": False, "url": base + "mcp"},
+        }}))
+        p = self.pi("mcp", "list", "--json", mock=False)
+        rows = [json.loads(row) for row in p.stdout.splitlines()]
+        self.assertEqual([item["kind"] for item in rows], ["loopback", "stdio", "http", "http", "loopback"])
+        self.assertIsNone(rows[3]["port"])
+        self.assertNotIn("PRIVATE_MARKER", p.stdout + p.stderr)
+        self.assertNotIn("never-run-fixture", p.stdout + p.stderr)
+        display = self.pi("-i", "--no-session", stdin="/mcp\n/quit\n")
+        self.assertIn("(not connected)", display.stdout)
+        for flag in ("--no-mcp", "--no-extensions", "-ne"):
+            p = self.pi("-i", flag, "--no-session", stdin="/mcp\n/quit\n")
+            self.assertIn("McpDisabled", p.stdout)
+            self.assertNotIn("(not connected)", p.stdout)
+        port = str(rows[0]["port"])
+        for name in ("script", "external", "secure", "off", "unknown"):
+            self.pi("mcp", "list", "--config", str(path), "--probe", name, "--port", port, mock=False, ok=False)
+        for extras in (["--probe", "local", "--port", "1122"],
+                       ["--probe", "local", "--port", port, "--no-mcp"],
+                       ["--probe", "local", "--port", port, "--offline"]):
+            self.pi("mcp", "list", "--config", str(path), *extras, mock=False, ok=False)
+        self.pi("mcp", "list", "--probe", "local", "--port", port, mock=False, ok=False)
+        self.env["PI_OFFLINE"] = "1"
+        self.pi("mcp", "list", "--config", str(path), "--probe", "local", "--port", port, mock=False, ok=False)
+        self.assertEqual(seen, [])
+
+    def test_mcp_explicit_loopback_handshake_and_paginated_read_only_inventory(self):
+        def send(handler, code, body, **headers):
+            handler.send_response(code)
+            for key, value in headers.items():
+                handler.send_header(key.replace("_", "-"), value)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        def begin(handler):
+            data = {"jsonrpc": "2.0", "id": 1, "result": {
+                "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1.0"}, "instructions": "DO-NOT-PRINT"}}
+            send(handler, 200, json.dumps(data).encode(), Content_Type="application/json; charset=utf-8",
+                 Mcp_Session_Id="opaque-fixture")
+
+        def ready(handler):
+            send(handler, 202, b"")
+
+        def page(i, name, **fields):
+            return {"jsonrpc": "2.0", "id": i, "result": {"tools": [
+                {"name": name, "description": "DO-NOT-PRINT", "inputSchema": {"type": "object"}},
+            ], **fields}}
+
+        base, seen = self.endpoint([(200, begin), (202, ready),
+                                    (200, self.sse(page(2, "search", nextCursor="cursor-a"))),
+                                    (200, page(3, "read.data"))])
+        port = base.rsplit(":", 1)[-1].strip("/")
+        self.markdown(self.root / "fixture.json", json.dumps({"mcpServers": {"demo": {"url": base + "mcp"}}}))
+        self.env["PI_API_KEY"] = "PRIVATE_MARKER"
+        p = self.pi("mcp", "list", "--config", "fixture.json", "--probe", "demo", "--port", port,
+                    "--json", mock=False)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["tools"], ["search", "read.data"])
+        self.assertNotIn("DO-NOT-PRINT", p.stdout + p.stderr)
+        self.assertNotIn("opaque-fixture", p.stdout + p.stderr)
+        self.assertEqual([req["method"] for _, _, req in seen],
+                         ["initialize", "notifications/initialized", "tools/list", "tools/list"])
+        self.assertNotIn("id", seen[1][2])
+        self.assertEqual(seen[3][2]["params"]["cursor"], "cursor-a")
+        for i, (path, headers, request) in enumerate(seen):
+            self.assertEqual(path, "/mcp")
+            self.assertIn("text/event-stream", headers["Accept"])
+            self.assertNotIn("Authorization", headers)
+            self.assertNotIn("PRIVATE_MARKER", str(headers) + json.dumps(request))
+            if i:
+                self.assertEqual(headers["Mcp-Session-Id"], "opaque-fixture")
+                self.assertEqual(headers["MCP-Protocol-Version"], "2025-11-25")
+
+    def test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed(self):
+        def redirect(handler):
+            handler.send_response(307)
+            handler.send_header("Location", "/do-not-follow")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        for reply in (redirect, {"jsonrpc": "2.0", "id": 22, "result": {}},
+                      {"jsonrpc": "2.0", "id": 1, "error": {"message": "PRIVATE_MARKER"}}):
+            base, seen = self.endpoint([(200, reply)])
+            port = base.rsplit(":", 1)[-1].strip("/")
+            self.markdown(self.root / "fixture.json", json.dumps({"mcpServers": {"demo": {"url": base + "mcp"}}}))
+            p = self.pi("mcp", "list", "--config", "fixture.json", "--probe", "demo", "--port", port,
+                        mock=False, ok=False)
+            self.assertEqual(len(seen), 1)
+            self.assertNotIn("PRIVATE_MARKER", p.stdout + p.stderr)
+
     def endpoint(self, replies):
         """A loopback-only fixture, recording request JSON but never real credentials."""
         seen = []

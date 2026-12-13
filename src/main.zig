@@ -52,6 +52,7 @@ fn start(init: std.process.Init) !void {
 
     // Package manager subcommands
     if (cli.command) |cmd| {
+        if (std.mem.eql(u8, cmd, "mcp")) return coding.mcp.run(gpa, io, config.agentDir(arena, environ) catch null, cli.command_args.items, cli.offline);
         try runPackageCommand(gpa, io, environ, arena, cmd, cli.command_args.items);
         return;
     }
@@ -520,6 +521,7 @@ fn start(init: std.process.Init) !void {
                 .trust_project = trust_project,
                 .live = &live,
                 .themes = &themes,
+                .mcp_disabled = cli.no_mcp,
             };
             const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
                 try tui.render.printLine(io, @errorName(err));

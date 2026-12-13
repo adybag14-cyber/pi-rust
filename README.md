@@ -82,6 +82,12 @@ The default agent directory is `~/.pi/agent`. Set `PI_AGENT_DIR` and `PI_SESSION
 
 `/session` and RPC `get_session_stats` report the source conversation across branches separately from the active context. Native compaction labels retained copies and summaries so they never count as new calls or inflate the usage total. Unknown pricing stays unknown. `/compact [focus terms]` and RPC `compact.customInstructions` select historical excerpts locally, using up to 12 case-insensitive keywords, not a paid summarization call or free-form instruction following. The original tree remains available. Interactive `/export PATH.jsonl` selects the Pi v3 archive format.
 
+## Read-only MCP diagnostics
+
+`pi mcp list` inspects **names and configuration status only** in the agent's `mcp.json`; use `--config FILE` to select another file or `--json` for JSONL. `/mcp` is the interactive equivalent. No server starts or connects automatically. `--no-mcp` and `--no-extensions` disable interactive inspection. This build has no JavaScript extension runtime.
+
+To inspect a trusted local test server, explicitly supply both its configured name and port, e.g. `pi mcp list --config fixture.json --probe demo --port 8080`. Only a matching `{"mcpServers":{"demo":{"url":"http://127.0.0.1:8080/mcp"}}}` entry is eligible. The port must be 1024–65535. The [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) subset sends `initialize`, `notifications/initialized` and paginated `tools/list` only. It accepts JSON or single-response SSE, with a five-second probe deadline, 256 KiB per response, eight pages and 256 tool names. No external hosts, redirects, credentials, stdio processes, resource content, model exposure, tools/call or server-supplied instructions. Offline mode disables probing.
+
 ## Interactive terminal
 
 Use `/paste` to enter a literal multi-line prompt. Finish with `/send` or discard with `/cancel` on their own lines. On supporting terminals, bracketed paste also groups a multi-line block into one literal message. Slash commands inside the block are not run locally. Pasted `/login` commands are rejected to avoid forwarding a key; this is not a general secret detector.

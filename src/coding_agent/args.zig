@@ -52,6 +52,7 @@ pub const Args = struct {
     themes: std.ArrayList([]const u8) = .empty,
     use_theme: ?[]const u8 = null,
     no_themes: bool = false,
+    no_mcp: bool = false,
     tui_mode: ?TuiMode = null,
     no_context_files: bool = false,
     list_models: bool = false,
@@ -78,7 +79,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     // Detect package subcommands early
     if (i < raw_args.len) {
         const c = raw_args[i];
-        if (std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or
+        if (std.mem.eql(u8, c, "mcp") or std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or
             std.mem.eql(u8, c, "remove") or std.mem.eql(u8, c, "uninstall"))
         {
             result.command = c;
@@ -254,6 +255,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             } else if (std.mem.eql(u8, arg, "--use-theme")) {
                 result.use_theme = raw_args[i];
             } else result.tui_mode = std.meta.stringToEnum(TuiMode, raw_args[i]) orelse return error.InvalidTuiMode;
+        } else if (std.mem.eql(u8, arg, "--no-mcp") or std.mem.eql(u8, arg, "--no-extensions") or std.mem.eql(u8, arg, "-ne")) {
+            result.no_mcp = true;
         } else if (std.mem.eql(u8, arg, "--no-themes")) {
             result.no_themes = true;
         } else if (std.mem.eql(u8, arg, "--prompt-template")) {
@@ -336,6 +339,7 @@ pub fn printHelp(writer: anytype) !void {
         \\Usage:
         \\  pi [options] [@files...] [messages...]
         \\  pi install path:./local-pkg [--local]
+        \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N]
         \\  pi list [--local]
         \\  pi update [name] [--local] (local path validation only)
         \\  pi remove <name>
@@ -385,6 +389,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --no-skills                Disable skill discovery
         \\  --theme <file|dir>          Register interactive JSON themes; repeatable
         \\  --use-theme <name>          Select an interactive color scheme
+        \\  --no-mcp                    Disable interactive MCP inspection
+        \\  --no-extensions, -ne        Disable MCP; no executable extensions loaded
         \\  --no-themes                 Do not read theme files
         \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path

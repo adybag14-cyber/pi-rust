@@ -35,6 +35,7 @@ pub const SlashContext = struct {
     /// When set, /model and /reload mutate live agent/client state for subsequent turns.
     live: ?*live_state.LiveState = null,
     themes: ?*theme.Snapshot = null,
+    mcp_disabled: bool = false,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -51,13 +52,19 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
-            \\  /tree [entry-id] /paste /theme [name] /reload /hotkeys /changelog /copy
+            \\  /tree [entry-id] /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
         );
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit")) {
         return .quit;
+    }
+    if (std.mem.eql(u8, cmd, "mcp")) {
+        if (ctx.mcp_disabled) return error.McpDisabled;
+        if (arg.len != 0) return error.InvalidMcpArguments;
+        try @import("mcp.zig").run(ctx.gpa, ctx.io, ctx.agent_dir, &.{"list"}, true);
+        return .handled;
     }
     if (std.mem.eql(u8, cmd, "theme")) {
         const themes = &(ctx.themes orelse return error.NoThemeRegistry).registry;
