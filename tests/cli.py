@@ -1491,6 +1491,17 @@ class Cli(unittest.TestCase):
                 self.assertEqual(messages["data"]["messages"], [])
         self.pi("--rpc-shell", "-p", "hello", ok=False)
 
+    @unittest.skipUnless(os.name == "nt", "Windows shell child environment")
+    def test_windows_normal_shell_child_telemetry_default_and_override(self):
+        key = "POWERSHELL_TELEMETRY_OPTOUT"
+        for choice in (None, "0", "1"):
+            if choice is not None:
+                self.env[key] = choice
+            row, = self.rpc({"type": "bash", "command": "echo marker=%POWERSHELL_TELEMETRY_OPTOUT%"},
+                            flags=("--no-session", "--rpc-shell"))
+            self.assertIn("marker=" + (choice if choice is not None else "1"), row["data"]["output"])
+            self.assertEqual(self.env.get(key), choice)
+
     def test_direct_rpc_shell_is_private_by_default_and_validates_before_running(self):
         private, messages, public, after, state, bad_flag, bad_command = self.rpc(
             {"type": "bash", "command": "echo private-fixture"},

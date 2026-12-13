@@ -28,6 +28,11 @@ pub const ToolContext = struct {
 /// Defense in depth only: a shell running as the current user is not a sandbox.
 pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
     var map = try source.clone(gpa);
+    errdefer map.deinit();
+    // The native tool uses cmd.exe on Windows. If a command invokes pwsh,
+    // mirror Pi's child-only default without changing the parent environment.
+    const telemetry = "POWERSHELL_TELEMETRY_OPTOUT";
+    if (builtin.os.tag == .windows and map.get(telemetry) == null) try map.put(telemetry, "1");
     for ([_][]const u8{
         config.ENV_API_KEY,    config.ENV_OPENAI_KEY, config.ENV_ANTHROPIC_KEY,
         config.ENV_GOOGLE_KEY, config.ENV_GEMINI_KEY,
@@ -410,6 +415,26 @@ test "do not inherit Pi credential variables in CLI shell tools" {
     try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
     try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
     try std.testing.expect(env.get("PI_API_KEY") != null);
+}
+
+test "PowerShell telemetry stays a Windows child default, preserving explicit choices" {
+    const a = std.testing.allocator;
+    const key = "POWERSHELL_TELEMETRY_OPTOUT";
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var child = try shellEnvironment(a, &env);
+    defer child.deinit();
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqualStrings("1", child.get(key).?);
+    } else try std.testing.expect(child.get(key) == null);
+    try std.testing.expect(env.get(key) == null);
+    for ([_][]const u8{ "", "0", "false", "1" }) |choice| {
+        try env.put(key, choice);
+        var explicit = try shellEnvironment(a, &env);
+        defer explicit.deinit();
+        try std.testing.expectEqualStrings(choice, explicit.get(key).?);
+        try std.testing.expectEqualStrings(choice, env.get(key).?);
+    }
 }
 
 test "read write edit tools on temp fixture" {
