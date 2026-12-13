@@ -94,6 +94,8 @@ pub const Session = struct {
     id: []const u8,
     cwd: []const u8,
     name: []const u8,
+    /// Metadata only. Never resolve or open a parent automatically.
+    parent_session: ?[]const u8 = null,
     /// Active leaf tip for tree navigation (entry id).
     tip_id: ?[]const u8 = null,
     entries: std.ArrayList(SessionEntry),
@@ -127,8 +129,18 @@ pub const Session = struct {
         self.gpa.free(self.id);
         self.gpa.free(self.cwd);
         self.gpa.free(self.name);
+        if (self.parent_session) |p| self.gpa.free(p);
         if (self.tip_id) |t| self.gpa.free(t);
         self.* = undefined;
+    }
+
+    pub fn setParent(self: *Session, path: []const u8) !void {
+        if (path.len == 0 or path.len > 32768 or std.mem.indexOfAny(u8, path, "\x00\r\n") != null or
+            !std.unicode.utf8ValidateSlice(path)) return error.InvalidParentSession;
+        const copy = try self.gpa.dupe(u8, path);
+        if (self.parent_session) |p| self.gpa.free(p);
+        self.parent_session = copy;
+        self.dirty = true;
     }
 
     pub fn setName(self: *Session, name: []const u8) !void {
@@ -223,6 +235,10 @@ pub const Session = struct {
             try std.json.Stringify.value(self.cwd, .{}, &line.writer);
             try line.writer.writeAll(",\"name\":");
             try std.json.Stringify.value(self.name, .{}, &line.writer);
+            if (self.parent_session) |path| {
+                try line.writer.writeAll(",\"parentSession\":");
+                try std.json.Stringify.value(path, .{}, &line.writer);
+            }
             try line.writer.writeAll(",\"next_seq\":");
             try line.writer.print("{d}", .{self.next_seq});
             if (self.tip_id) |t| {
@@ -342,6 +358,7 @@ pub const Session = struct {
                 session = try Session.init(gpa, id, try string(obj, "cwd"));
                 const s = &session.?;
                 if (try optionalString(obj, "name")) |name| try s.setName(name);
+                if (try optionalString(obj, "parentSession")) |parent| try s.setParent(parent);
                 if (obj.get("next_seq")) |ns| {
                     if (ns != .integer or ns.integer < 1) return error.InvalidSession;
                     s.next_seq = @intCast(ns.integer);
@@ -389,6 +406,7 @@ pub const Session = struct {
         var s = try Session.init(gpa, new_id, self.cwd);
         errdefer s.deinit();
         try s.setName(self.name);
+        if (self.parent_session) |path| try s.setParent(path);
         s.next_seq = self.next_seq;
         for (self.entries.items) |e| try s.addEntry(e);
         if (self.tip_id) |t| try s.setTip(t);
@@ -400,6 +418,7 @@ pub const Session = struct {
         var s = try Session.init(gpa, new_id, self.cwd);
         errdefer s.deinit();
         try s.setName(self.name);
+        if (self.parent_session) |path| try s.setParent(path);
         s.next_seq = self.next_seq;
         var chain: std.ArrayList(*const SessionEntry) = .empty;
         defer chain.deinit(gpa);
@@ -614,7 +633,9 @@ pub const Store = struct {
             defer gpa.free(path);
             var loaded = try Session.load(gpa, io, path);
             defer loaded.deinit();
-            const cloned = try loaded.fork(gpa, id);
+            var cloned = try loaded.fork(gpa, id);
+            errdefer cloned.deinit();
+            if (opts.persist) try cloned.setParent(path);
             state.session.deinit();
             state.session = cloned;
         } else {
@@ -644,6 +665,7 @@ pub const Store = struct {
             defer gpa.free(id);
             var derived = try loaded.fork(gpa, id);
             errdefer derived.deinit();
+            try derived.setParent(path);
             const new_path = try newSessionPath(gpa, self.dir, id);
             loaded.deinit();
             self.swap(derived, new_path, false);
@@ -672,6 +694,7 @@ pub const Store = struct {
 
     pub const Destination = union(enum) {
         fresh: []const u8,
+        linked: struct { cwd: []const u8, parent: []const u8 },
         clone,
         branch: ?[]const u8,
         import_file: []const u8,
@@ -683,6 +706,7 @@ pub const Store = struct {
         defer gpa.free(id);
         var s = switch (target) {
             .fresh => |cwd| try Session.init(gpa, id, cwd),
+            .linked => |link| try Session.init(gpa, id, link.cwd),
             .clone => try self.session.fork(gpa, id),
             .branch => |tip| try self.session.forkThrough(gpa, id, tip),
             .import_file => |path| blk: {
@@ -692,6 +716,14 @@ pub const Store = struct {
             },
         };
         errdefer s.deinit();
+        switch (target) {
+            .linked => |link| try s.setParent(link.parent),
+            .import_file => |path| if (self.path != null) try s.setParent(path),
+            .clone, .branch => if (self.exists) {
+                if (self.path) |p| try s.setParent(p);
+            },
+            .fresh => {},
+        }
         const new_path = if (self.path != null) try newSessionPath(gpa, self.dir, id) else null;
         self.swap(s, new_path, false);
     }
@@ -907,4 +939,19 @@ test "session allocation failures leave reusable state and release partial clone
             defer branch.deinit();
         }
     }.exercise, .{});
+}
+
+test "parent-session metadata survives local save and compaction, invalid updates are atomic" {
+    const gpa = std.testing.allocator;
+    var sess = try Session.init(gpa, "leaf", ".");
+    defer sess.deinit();
+    try sess.setParent("missing-parent.jsonl");
+    try std.testing.expectError(error.InvalidParentSession, sess.setParent("\x00bad"));
+    for (0..10) |i| _ = try sess.appendMessage(sess.lastEntryId(), if (i % 2 == 0) "user" else "assistant", "sample", null, null);
+    try @import("compaction.zig").compact(&sess, .{});
+    const text = try sess.toJsonl(gpa);
+    defer gpa.free(text);
+    var restored = try Session.parseJsonl(gpa, text);
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("missing-parent.jsonl", restored.parent_session.?);
 }

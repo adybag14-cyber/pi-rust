@@ -663,6 +663,30 @@ class Cli(unittest.TestCase):
         self.assertEqual(r[8]["error"], "UnknownEntry")
         self.assertIsNone(r[-1]["data"]["text"])
 
+    def test_session_parent_is_metadata_not_an_open_or_share_instruction(self):
+        path = self.root / "never-open-this.jsonl"
+        parent = str(path)
+        events = self.rpc(
+            {"type": "new_session", "parentSession": parent},
+            {"type": "get_state"},
+            {"type": "prompt", "message": "child"},
+            {"type": "new_session", "parentSession": "bad\x00parent"},
+            {"type": "get_state"},
+            {"type": "export_jsonl", "outputPath": "portable.jsonl"},
+            {"type": "clone"},
+            {"type": "get_state"},
+        )
+        responses = [r for r in events if r["type"] == "response"]
+        self.assertTrue(responses[0]["success"])
+        self.assertEqual(responses[1]["data"]["parentSession"], parent)
+        self.assertFalse(responses[3]["success"])
+        self.assertEqual(responses[4]["data"]["sessionId"], responses[1]["data"]["sessionId"])
+        source = Path(responses[1]["data"]["sessionFile"])
+        self.assertEqual(self.rows(source)[0]["parentSession"], parent)
+        self.assertEqual(responses[-1]["data"]["parentSession"], str(source))
+        self.assertNotIn("never-open-this", (self.root / "portable.jsonl").read_text(encoding="utf-8"))
+        self.assertFalse(path.exists())
+
     def test_typed_rpc_sessions_are_persistent_and_fork_before_selection(self):
         items = self.rpc(
             {"type": "prompt", "message": "first"},

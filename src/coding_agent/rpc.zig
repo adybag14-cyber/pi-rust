@@ -130,6 +130,7 @@ const Running = struct {
     id: []const u8,
     name: []const u8,
     path: ?[]const u8,
+    parent: ?[]const u8,
 };
 pub const Server = struct {
     live: *live_state.LiveState,
@@ -212,7 +213,8 @@ pub const Server = struct {
             const id = try a.dupe(u8, sess.id);
             const name = try a.dupe(u8, sess.name);
             const path = if (self.store.path) |p| try a.dupe(u8, p) else null;
-            self.current = .{ .storage = storage, .prompt = owned, .images = owned_images, .id = id, .name = name, .path = path };
+            const parent = if (sess.parent_session) |p| try a.dupe(u8, p) else null;
+            self.current = .{ .storage = storage, .prompt = owned, .images = owned_images, .id = id, .name = name, .path = path, .parent = parent };
             errdefer self.current = null;
             self.ready.reset();
             self.worker = try self.live.io.concurrent(background, .{self});
@@ -317,6 +319,7 @@ pub const Server = struct {
                 .model = self.model(),
                 .sessionFile = if (curr) |c| c.path else self.store.path,
                 .sessionId = if (curr) |c| c.id else self.store.session.id,
+                .parentSession = if (curr) |c| c.parent else self.store.session.parent_session,
                 .sessionName = if (name.len == 0) null else name,
                 .isStreaming = running,
                 .isCompacting = false,
@@ -427,8 +430,10 @@ pub const Server = struct {
             return req.ok({});
         }
         if (eq(cmd, "new_session")) {
-            if (obj.object.contains("parentSession")) return error.ParentSessionNotSupported;
-            try self.store.switchTo(io, .{ .fresh = self.live.cwd });
+            if (obj.object.contains("parentSession")) {
+                try self.store.switchTo(io, .{ .linked = .{ .cwd = self.live.cwd, .parent = try str(obj, "parentSession") } });
+                try self.store.save(io);
+            } else try self.store.switchTo(io, .{ .fresh = self.live.cwd });
             return req.ok(.{ .cancelled = false });
         }
         if (eq(cmd, "switch_session")) {
