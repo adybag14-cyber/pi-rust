@@ -6,6 +6,7 @@ pub const context = @import("context.zig");
 pub const skills = @import("skills.zig");
 pub const resources = @import("resources.zig");
 pub const prompts = @import("prompts.zig");
+pub const models = @import("models.zig");
 pub const settings = @import("settings.zig");
 pub const slash = @import("slash.zig");
 pub const live_state = @import("live_state.zig");

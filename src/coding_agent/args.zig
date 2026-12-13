@@ -13,6 +13,9 @@ pub const Args = struct {
     provider: ?[]const u8 = null,
     api: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    models: ?[]const []const u8 = null,
+    models_file: ?[]const u8 = null,
+    key_env: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     system_prompt: ?[]const u8 = null,
@@ -106,6 +109,19 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
             result.provider = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--models")) {
+            i += 1;
+            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            result.models = try splitCsv(arena, raw_args[i]);
+        } else if (std.mem.eql(u8, arg, "--models-file")) {
+            i += 1;
+            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            result.models_file = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--api-key-env")) {
+            i += 1;
+            if (i >= raw_args.len or raw_args[i].len == 0) return error.MissingArg;
+            for (raw_args[i]) |ch| if (ch != '_' and !std.ascii.isAlphanumeric(ch)) return error.InvalidKeyVariable;
+            result.key_env = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--model")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -227,6 +243,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             try result.messages.append(arena, arg);
         }
     }
+    if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.rpc_async and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.file_args.items.len != 0 or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
@@ -263,9 +280,12 @@ pub fn printHelp(writer: anytype) !void {
         \\  -v, --version              Show version
         \\  --provider <name>          openai | anthropic | google | mock
         \\  --api <name>               openai-responses or openai-completions
-        \\  --model <id>               Model id
+        \\  --model <id>               [provider/]ID[:thinking]
+        \\  --models <patterns>        Ordered comma-separated cycling patterns
+        \\  --models-file <file>       Inert custom Pi providers JSON, no credentials
+        \\  --api-key-env <NAME>       Explicit environment variable for provider key
         \\  --api-key <key>            API key (or env vars)
-        \\  --base-url <url>           Custom URL requires an explicit --api-key
+        \\  --base-url <url>           Custom URL requires an explicit key or key env
         \\  --system-prompt <text>     Replace system prompt
         \\  --append-system-prompt <t> Append to system prompt (repeatable)
         \\  --mode text|json|rpc       Output mode
@@ -310,7 +330,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  PI_AGENT_DIR, PI_SESSION_DIR
         \\
         \\Interactive slash commands:
-        \\  /help /quit /exit /session /new /name /model /compact /export /export-jsonl
+        \\  /help /quit /exit /session /new /name /model /models /cycle-model /compact /export /export-jsonl
         \\  /import /fork /clone /tree /reload /hotkeys /changelog /copy
         \\  /login /logout /settings /resume /commands /thinking /skill:<name>
         \\

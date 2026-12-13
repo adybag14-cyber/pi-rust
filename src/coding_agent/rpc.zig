@@ -121,11 +121,7 @@ const Tree = struct {
     }
 };
 
-const Model = struct {
-    provider: []const u8,
-    id: []const u8,
-    name: []const u8,
-};
+const Model = @import("models.zig").Model;
 
 const Running = struct {
     storage: std.heap.ArenaAllocator,
@@ -210,8 +206,8 @@ pub const Server = struct {
 
     fn model(self: *Server) Model {
         const id = self.live.model_display.* orelse "";
-        for (ai.providers.known_models) |m| {
-            if (eq(self.provider, m.provider.name()) and eq(id, m.id)) return .{ .provider = self.provider, .id = id, .name = m.display };
+        for (self.live.available) |m| {
+            if (eq(id, m.id)) return m;
         }
         return .{ .provider = self.provider, .id = id, .name = id };
     }
@@ -387,19 +383,10 @@ pub const Server = struct {
             return req.ok(.{ .messages = messages.items });
         }
         if (eq(cmd, "get_session_stats")) return self.stats(arena, req);
-        if (eq(cmd, "get_available_models") or eq(cmd, "cycle_model")) {
-            var list: std.ArrayList(Model) = .empty;
-            var next: usize = 0;
-            for (ai.providers.known_models) |m| {
-                if (!eq(m.provider.name(), self.provider)) continue;
-                try list.append(arena, .{ .provider = self.provider, .name = m.display, .id = m.id });
-                if (eq(m.id, self.model().id)) next = list.items.len;
-            }
-            if (eq(cmd, "get_available_models")) return req.ok(.{ .models = list.items });
-            if (list.items.len < 2) return req.ok(@as(Value, .null));
-            const target = list.items[next % list.items.len];
-            try live_state.applyModel(self.live, target.id);
-            return req.ok(.{ .model = target, .thinkingLevel = self.live.thinking orelse "off", .isScoped = true });
+        if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
+        if (eq(cmd, "cycle_model")) {
+            const target = try live_state.cycleModel(self.live, false) orelse return req.ok(@as(Value, .null));
+            return req.ok(.{ .model = target, .thinkingLevel = self.live.thinking orelse "off", .isScoped = self.live.scoped });
         }
         if (eq(cmd, "set_model")) {
             if (!eq(self.provider, try str(obj, "provider"))) return error.ProviderSwitchRequiresRestart;

@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const agent_loop = @import("../agent/loop.zig");
+const models = @import("models.zig");
 const resources = @import("resources.zig");
 
 /// Live knobs shared by the interactive loop and slash handlers.
@@ -13,6 +14,11 @@ pub const LiveState = struct {
     trust_project: bool = false,
     snapshot: ?*resources.Snapshot = null,
     thinking: ?[]const u8 = null,
+    catalog: models.Catalog = .{},
+    available: []const models.Model = &.{},
+    choices: []const models.Choice = &.{},
+    scoped: bool = false,
+    custom: bool = false,
 
     /// Agent loop config used on every turn (updated in place).
     agent_cfg: *agent_loop.AgentConfig,
@@ -31,8 +37,39 @@ pub const LiveState = struct {
 
 /// Apply `/model <id>` to display + live client storage.
 pub fn applyModel(state: *LiveState, new_id: []const u8) !void {
-    const owned = try state.gpa.dupe(u8, new_id);
+    const input = if (models.find(state.available, new_id) == null) blk: {
+        if (state.catalog.qualified(new_id)) |qualified| {
+            if (!std.mem.eql(u8, qualified.provider, state.agent_cfg.provider orelse "")) return error.ProviderSwitchRequiresRestart;
+            break :blk qualified.id;
+        }
+        break :blk new_id;
+    } else new_id;
+    const ref = if (models.find(state.available, input) != null) models.Reference{ .id = input } else models.reference(input);
+    try applyChoice(state, ref.id, ref.thinking);
+}
+
+pub fn cycleModel(state: *LiveState, previous: bool) !?models.Model {
+    if (state.choices.len == 0) return null;
+    const n = state.choices.len;
+    var next: usize = if (previous) n - 1 else 0;
+    for (state.choices, 0..) |choice, index| {
+        if (std.mem.eql(u8, state.model_display.* orelse "", choice.model.id)) {
+            if (n < 2) return null;
+            next = if (previous) (index + n - 1) % n else (index + 1) % n;
+            break;
+        }
+    }
+    const selected = state.choices[next];
+    try applyChoice(state, selected.model.id, selected.thinking);
+    return selected.model;
+}
+
+fn applyChoice(state: *LiveState, id: []const u8, thinking: ?[]const u8) !void {
+    try models.validateId(id);
+    if (state.custom and models.find(state.available, id) == null) return error.UnknownCustomModel;
+    const owned = try state.gpa.dupe(u8, id);
     errdefer state.gpa.free(owned);
+    if (thinking) |level| try applyThinking(state, level);
 
     if (state.model_display_owned.*) {
         if (state.model_display.*) |old| state.gpa.free(old);

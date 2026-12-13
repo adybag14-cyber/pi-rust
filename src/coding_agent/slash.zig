@@ -46,7 +46,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
-            \\  /help /quit /exit /session /new /name <n> /model <id>
+            \\  /help /quit /exit /session /new /name <n> /model <id> /models /cycle-model [previous]
             \\  /compact /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
             \\  /tree [entry-id] /reload /hotkeys /changelog /copy
@@ -81,6 +81,30 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         }
         try ctx.sess.setName(arg);
         try tui_render.printLine(ctx.io, "Session named.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "models")) {
+        const live = ctx.live orelse return error.NoModelState;
+        for (live.choices) |entry| {
+            var buf: [380]u8 = undefined;
+            const label = try std.fmt.bufPrint(&buf, "{s} {s}/{s}{s}{s}", .{
+                if (std.mem.eql(u8, ctx.model.* orelse "", entry.model.id)) "*" else " ",
+                entry.model.provider,
+                entry.model.id,
+                if (entry.thinking != null) ":" else "",
+                entry.thinking orelse "",
+            });
+            try tui_render.printLine(ctx.io, label);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "cycle-model")) {
+        const live = ctx.live orelse return error.NoModelState;
+        const previous = std.mem.eql(u8, arg, "previous");
+        if (arg.len != 0 and !previous and !std.mem.eql(u8, arg, "next")) return error.InvalidCycleDirection;
+        if (try live_state.cycleModel(live, previous)) |target| {
+            try tui_render.printLine(ctx.io, target.id);
+        } else try tui_render.printLine(ctx.io, "No alternate model in scope.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "model")) {

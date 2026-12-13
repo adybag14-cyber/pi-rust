@@ -42,7 +42,7 @@ fn start(init: std.process.Init) !void {
     }
 
     if (cli.list_models) {
-        try listModels(io, cli.list_models_query);
+        try listModels(arena, io, cli);
         return;
     }
 
@@ -98,43 +98,64 @@ fn start(init: std.process.Init) !void {
     // Settings
     var settings = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, trust_project);
     defer settings.deinit(gpa);
-    cli.thinking = cli.thinking orelse settings.thinking;
 
-    // Resolve provider / model / keys
-    // Parse provider/id only for recognized Pi providers; other model names may
-    // contain slashes on an OpenAI-compatible custom host.
+    // Catalogs are opt-in data, not credential or command sources. Only
+    // an explicit CLI provider can select a configured custom destination.
+    const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    if (cli.provider) |p| cli.provider = catalog.providerName(p) orelse return error.UnknownProvider;
     if (cli.model) |model_id| {
-        if (std.mem.indexOfScalar(u8, model_id, '/')) |slash| {
-            const prefix = model_id[0..slash];
-            if (ai.Provider.fromString(prefix)) |specified| {
-                if (cli.provider) |p| if (ai.Provider.fromString(p) != specified) return error.ProviderMismatch;
-                cli.provider = prefix;
-                cli.model = model_id[slash + 1 ..];
-            }
+        if (catalog.qualified(model_id)) |ref| {
+            if (cli.provider) |p| if (!std.mem.eql(u8, p, ref.provider)) return error.ProviderMismatch;
+            cli.provider = ref.provider;
+            cli.model = ref.id;
         }
-        if (cli.model.?.len == 0) return error.InvalidModel;
     }
     const chosen_provider = cli.provider orelse settings.provider orelse environ.get(config.ENV_PROVIDER);
-    if (chosen_provider) |p| if (ai.Provider.fromString(p) == null) return error.UnknownProvider;
-    var provider = ai.resolveProvider(chosen_provider, environ);
-    if (cli.mock_script == null) {
-        if (environ.get(config.ENV_MOCK_SCRIPT)) |p| {
-            cli.mock_script = p;
+    const endpoint = if (chosen_provider) |p| catalog.endpointFor(p) else null;
+    if (chosen_provider) |p| if (catalog.providerName(p) == null) return error.UnknownProvider;
+    if (endpoint != null and cli.provider == null) return error.CustomProviderRequiresExplicitSelection;
+    if (endpoint != null and (cli.base_url != null or cli.api != null)) return error.ConflictingEndpoint;
+    var provider = if (endpoint) |ep| ep.backend else ai.resolveProvider(chosen_provider, environ);
+    if (cli.mock_script == null) cli.mock_script = environ.get(config.ENV_MOCK_SCRIPT);
+    if (cli.mock_script != null) provider = .mock;
+    if ((cli.offline or provider == .mock) and cli.mock_script == null) return error.ExpectedMockScript;
+
+    const vendor = if (provider == .mock) provider.name() else if (endpoint) |ep| ep.provider else provider.name();
+    var provider_name: ?[]const u8 = vendor;
+    const available = try catalog.providerModels(arena, vendor);
+    const patterns = cli.models orelse settings.enabled_models;
+    const choices = try coding.models.scope(arena, available, patterns);
+    const scoped = if (patterns) |items| items.len != 0 else false;
+    const has_custom = endpoint != null and provider != .mock;
+    const selected_id = cli.model orelse if (has_custom or scoped)
+        choices[0].model.id
+    else
+        settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
+    const ref = if (coding.models.find(available, selected_id) != null)
+        coding.models.Reference{ .id = selected_id }
+    else
+        coding.models.reference(selected_id);
+    try coding.models.validateId(ref.id);
+    if (has_custom and coding.models.find(available, ref.id) == null) return error.UnknownCustomModel;
+    var model: ?[]const u8 = ref.id;
+    var scoped_thinking: ?[]const u8 = null;
+    for (choices) |choice| {
+        if (std.mem.eql(u8, choice.model.id, ref.id)) {
+            scoped_thinking = choice.thinking;
+            break;
         }
     }
-    if (cli.mock_script != null) provider = .mock;
-    if ((cli.offline or provider == .mock) and cli.mock_script == null) {
-        try tui.render.printLine(io, "error: --offline requires --mock-script <file> or PI_MOCK_SCRIPT");
-        std.process.exit(2);
+    cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse settings.thinking;
+
+    const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
+    if (provider != .mock) {
+        if (custom_base) |base| try coding.models.validateBase(base);
+        if (cli.key_env != null and cli.provider == null) return error.KeyVariableRequiresExplicitProvider;
+        if (cli.key_env != null and custom_base != null and !has_custom and cli.base_url == null) return error.KeyVariableRequiresExplicitBase;
     }
-
-    var model: ?[]const u8 = cli.model orelse settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
-    var provider_name: ?[]const u8 = try arena.dupe(u8, provider.name());
-
-    // Never forward an ambient key to an arbitrary custom host.
-    const custom_base = cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
-    if (provider != .mock and custom_base != null and cli.api_key == null) return error.CustomBaseRequiresExplicitKey;
-    var api_key = if (provider == .mock) null else ai.resolveApiKey(provider, cli.api_key, environ);
+    const explicit_key = if (provider == .mock) null else if (cli.key_env) |name| environ.get(name) orelse return error.MissingKeyVariable else cli.api_key;
+    if (provider != .mock and custom_base != null and explicit_key == null) return error.CustomBaseRequiresExplicitKey;
+    var api_key = if (provider == .mock) null else ai.resolveApiKey(provider, explicit_key, environ);
     // credentials file fallback
     if (provider != .mock and api_key == null and agent_dir != null) {
         const key_name = switch (provider) {
@@ -149,12 +170,14 @@ fn start(init: std.process.Init) !void {
     }
 
     const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
-    const responses_api = if (cli.api) |api| blk: {
+    const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
         if (provider != .openai) return error.ProviderMismatch;
         if (std.mem.eql(u8, api, "openai-responses")) break :blk true;
         if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
         return error.UnknownApi;
     } else custom_base == null;
+
+    if (api_key) |key| if (std.mem.trim(u8, key, " \t\r\n").len == 0) return error.EmptyApiKey;
 
     // Session directory
     const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir);
@@ -195,7 +218,7 @@ fn start(init: std.process.Init) !void {
 
     // Legacy bare names append a template; paths register commands only.
     for (cli.prompt_templates.items) |arg| {
-        if (try snapshot.initialTemplate(arena, arg, model orelse "", provider.name())) |text| try cli.messages.append(arena, text);
+        if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| try cli.messages.append(arena, text);
     }
 
     // Tool filter (--no-builtin-tools disables the built-in suite)
@@ -209,6 +232,9 @@ fn start(init: std.process.Init) !void {
 
     var shell_env = if (tool_filter.isEnabled("bash")) try agent.tools.shellEnvironment(gpa, environ) else null;
     defer if (shell_env) |*env| env.deinit();
+    if (shell_env) |*env| {
+        if (cli.key_env) |name| _ = env.swapRemove(name);
+    }
     const max_turns = cli.max_turns orelse settings.max_turns;
 
     // Model client storage (fields remain live so /model can mutate `.model`)
@@ -282,7 +308,7 @@ fn start(init: std.process.Init) !void {
             .google => "google-generative-ai",
         },
         .model = model,
-        .provider = provider.name(),
+        .provider = vendor,
         .max_turns = max_turns,
         .auto_compact = settings.auto_compaction,
         .system_prompt = owned_system.?,
@@ -300,6 +326,11 @@ fn start(init: std.process.Init) !void {
         .agent_dir = agent_dir,
         .trust_project = trust_project,
         .thinking = cli.thinking,
+        .catalog = catalog,
+        .available = available,
+        .choices = choices,
+        .scoped = scoped,
+        .custom = has_custom,
         .agent_cfg = &agent_cfg,
         .snapshot = &snapshot,
         .owned_system = &owned_system,
@@ -313,7 +344,7 @@ fn start(init: std.process.Init) !void {
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
             // run first then export
-            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
+            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
             if (result.hit_turn_limit) {
@@ -332,7 +363,7 @@ fn start(init: std.process.Init) !void {
             .live = &live,
             .store = &store,
             .client = client,
-            .provider = provider.name(),
+            .provider = vendor,
             .queue = .{ .gpa = gpa, .io = io },
             .concurrent = cli.rpc_async,
         };
@@ -344,7 +375,7 @@ fn start(init: std.process.Init) !void {
 
     // Print / one-shot
     if (cli.print or cli.mode == .json) {
-        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
+        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
         if (std.mem.trim(u8, prompt, " \r\n\t").len == 0) return error.ExpectedPrompt;
         var hit_limit = false;
         if (cli.mode == .json) {
@@ -372,7 +403,7 @@ fn start(init: std.process.Init) !void {
     const settings_text = try coding.settings.formatSettings(arena, settings);
 
     if (cli.messages.items.len > 0) {
-        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
+        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
         try runOne(gpa, io, cwd, client, sess, prompt, agent_cfg, cli.verbose);
         try store.save(io);
     }
@@ -407,7 +438,7 @@ fn start(init: std.process.Init) !void {
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
 
-        const expanded = snapshot.expand(gpa, trimmed, model orelse "", provider.name()) catch |err| {
+        const expanded = snapshot.expand(gpa, trimmed, model orelse "", vendor) catch |err| {
             try tui.render.printLine(io, @errorName(err));
             continue;
         };
@@ -543,13 +574,16 @@ fn runPackageCommand(
     }
 }
 
-fn listModels(io: Io, query: ?[]const u8) !void {
-    for (ai.providers.known_models) |m| {
-        if (query) |q| {
-            if (std.mem.indexOf(u8, m.id, q) == null and std.mem.indexOf(u8, m.display, q) == null) continue;
-        }
-        var buf: [256]u8 = undefined;
-        const line = try std.fmt.bufPrint(&buf, "{s}/{s}\t{s}", .{ m.provider.name(), m.id, m.display });
+fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
+    const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    const provider = if (cli.provider) |name| catalog.providerName(name) orelse return error.UnknownProvider else null;
+    const list = try catalog.providerModels(arena, provider);
+    const choices = try coding.models.scope(arena, list, cli.models);
+    for (choices) |choice| {
+        const m = choice.model;
+        if (cli.list_models_query) |q| if (!coding.models.matches(m, q)) continue;
+        var buf: [640]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "{s}/{s}\t{s}", .{ m.provider, m.id, m.name });
         try tui.render.printLine(io, line);
     }
 }

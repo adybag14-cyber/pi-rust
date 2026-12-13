@@ -565,6 +565,68 @@ class Cli(unittest.TestCase):
         self.assertTrue(r[-1]["success"])
 
 
+    def test_model_patterns_case_order_and_scoped_rpc(self):
+        log = self.pi("--list-models", "--models", "gpt-4o:low,OPENAI/gpt-4o*:high", mock=False)
+        self.assertEqual([line.split("\t")[0] for line in log.stdout.splitlines()],
+                         ["openai/gpt-4o", "openai/gpt-4o-mini"])
+        self.assertIn("claude", self.pi("--list-models", "SONNET", mock=False).stdout)
+        self.pi("--list-models", "--models", "bad-*", mock=False, ok=False)
+        settings = {"enabledModels": ["openai/gpt-4o:high", "gpt-4o-mini:low"]}
+        self.markdown(self.agent / "settings.json", json.dumps(settings))
+        url, seen = self.endpoint([])
+        result = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                         "--mode", "rpc", "--no-session", mock=False,
+                         stdin='{"type":"get_state"}\n{"type":"cycle_model"}\n'
+                               '{"type":"cycle_model"}\n{"type":"set_model","provider":"openai","modelId":"google/test"}\n'
+                               '{"type":"get_state"}\n')
+        rows = [json.loads(row) for row in result.stdout.splitlines()]
+        self.assertEqual([row["data"]["model"]["id"] for row in rows[:3]],
+                         ["gpt-4o", "gpt-4o-mini", "gpt-4o"])
+        self.assertEqual([row["data"]["thinkingLevel"] for row in rows[:3]], ["high", "low", "high"])
+        self.assertTrue(rows[1]["data"]["isScoped"])
+        self.assertFalse(rows[3]["success"])
+        self.assertEqual(rows[4]["data"]["model"]["id"], "gpt-4o")
+        self.assertEqual(seen, [])
+
+    def test_explicit_catalog_uses_scoped_key_and_model(self):
+        answer = {"choices": [{"message": {"content": "local only"}}]}
+        url, seen = self.endpoint([(200, answer), (200, answer)])
+        catalog = {"providers": {"lab": {"baseUrl": url, "api": "openai-completions", "models": [
+            {"id": "alpaca:8b", "name": "Alpaca"}, {"id": "tools/mini"},
+        ]}}}
+        path = self.root / "models.json"
+        path.write_text(json.dumps(catalog), encoding="utf-8")
+        self.env["PI_API_KEY"] = "ambient-dummy"
+        self.env["LOCAL_FIXTURE_KEY"] = "explicit-dummy"
+        flags = ("--models-file", path, "--provider", "lab")
+        listing = self.pi(*flags, "--list-models", mock=False)
+        self.assertIn("lab/alpaca:8b\tAlpaca", listing.stdout)
+        for extra in [(), ("--base-url", url), ("--api-key-env", "UNSET_FIXTURE"),
+                      ("--api-key", "test", "--model", "unlisted")]:
+            err = self.pi(*flags, *extra, "-p", "hello", ok=False, mock=False)
+            self.assertNotIn("ambient-dummy", err.stdout + err.stderr)
+        self.assertFalse(seen)
+        lines = self.pi(*flags, "--api-key-env", "LOCAL_FIXTURE_KEY", "--no-session", "-i",
+                        "--models", "lab/alpaca:8b:medium,tools/*:high", mock=False,
+                        stdin="/models\none\n/cycle-model previous\ntwo\n/model unknown\n/model\n/quit\n")
+        self.assertIn("lab/alpaca:8b:medium", lines.stdout)
+        self.assertIn("model=tools/mini", lines.stdout)
+        self.assertEqual([r[2]["model"] for r in seen], ["alpaca:8b", "tools/mini"])
+        for path, headers, _ in seen:
+            self.assertEqual(path, "/chat/completions")
+            self.assertEqual(headers["Authorization"], "Bearer explicit-dummy")
+        self.assertNotIn("explicit-dummy", lines.stdout + lines.stderr)
+
+    def test_catalog_credentials_and_dangerous_overrides_are_rejected(self):
+        base = {"baseUrl": "http://127.0.0.1:1", "api": "openai-completions", "models": [{"id": "one"}]}
+        for provider, override in [("openai", {}), ("custom", {"apiKey": "NOT-A-KEY"}),
+                                   ("custom", {"headers": {"x-test": "abc"}}),
+                                   ("custom", {"models": [{"id": "test", "baseUrl": "unused"}]})]:
+            path = self.root / "test.json"
+            path.write_text(json.dumps({"providers": {provider: {**base, **override}}}), encoding="utf-8")
+            p = self.pi("--models-file", path, "--list-models", mock=False, ok=False)
+            self.assertNotIn("NOT-A-KEY", p.stdout + p.stderr)
+
     def endpoint(self, replies):
         """A loopback-only fixture, recording request JSON but never real credentials."""
         seen = []

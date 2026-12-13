@@ -15,6 +15,7 @@ pub const Settings = struct {
     thinking: ?[]const u8 = null,
     // The outer slice is owned; individual entries refer to static tool names.
     tools: ?[]const []const u8 = null,
+    enabled_models: ?[]const []const u8 = null,
     max_turns: usize = 16,
     auto_compaction: bool = false,
 
@@ -22,6 +23,7 @@ pub const Settings = struct {
         if (self.model) |m| gpa.free(m);
         if (self.provider) |p| gpa.free(p);
         if (self.tools) |t| gpa.free(t);
+        if (self.enabled_models) |patterns| freePatterns(gpa, patterns);
         self.* = undefined;
     }
 };
@@ -58,6 +60,28 @@ fn string(v: Value) ![]const u8 {
     if (v != .string or v.string.len == 0 or std.mem.indexOfAny(u8, v.string, "\r\n\x00") != null) return error.InvalidSetting;
     return v.string;
 }
+fn freePatterns(gpa: Allocator, items: []const []const u8) void {
+    for (items) |item| gpa.free(item);
+    gpa.free(items);
+}
+
+fn copyPatterns(gpa: Allocator, v: Value) ![]const []const u8 {
+    if (v != .array or v.array.items.len > 256) return error.InvalidModelPattern;
+    const patterns = try gpa.alloc([]const u8, v.array.items.len);
+    var count: usize = 0;
+    errdefer {
+        for (patterns[0..count]) |owned| gpa.free(owned);
+        gpa.free(patterns);
+    }
+    for (v.array.items, 0..) |item, idx| {
+        const label = try string(item);
+        if (label.len > 384) return error.InvalidModelPattern;
+        patterns[idx] = try gpa.dupe(u8, label);
+        count += 1;
+    }
+    return patterns;
+}
+
 fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     var parsed = try std.json.parseFromSlice(Value, gpa, raw, .{});
     defer parsed.deinit();
@@ -72,6 +96,11 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         const p = try gpa.dupe(u8, try string(v));
         if (s.provider) |prev| gpa.free(prev);
         s.provider = p;
+    }
+    if (obj.get("enabledModels")) |v| {
+        const patterns = try copyPatterns(gpa, v);
+        if (s.enabled_models) |old| freePatterns(gpa, old);
+        s.enabled_models = patterns;
     }
     if (obj.get("defaultThinkingLevel") orelse obj.get("thinking")) |v| s.thinking = try resources.thinkingLevel(try string(v));
     if (obj.get("maxTurns") orelse obj.get("max_turns")) |v| {
@@ -145,6 +174,14 @@ pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
     });
     defer gpa.free(header);
     try out.appendSlice(gpa, header);
+    if (s.enabled_models) |patterns| {
+        try out.appendSlice(gpa, "enabledModels=");
+        for (patterns, 0..) |name, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, name);
+        }
+        try out.append(gpa, '\n');
+    }
     try out.print(gpa, "thinking={s}\nauto_compaction={}\n", .{ s.thinking orelse "off", s.auto_compaction });
     {
         const t = s.tools orelse &default_tools;
@@ -352,4 +389,20 @@ test "parse and merge settings" {
     try std.testing.expectEqualStrings("gpt-4o", s.model.?);
     try std.testing.expectEqual(@as(usize, 8), s.max_turns);
     try std.testing.expectEqual(@as(usize, 2), s.tools.?.len);
+}
+
+test "enabledModels settings replace rather than extend ordered scopes" {
+    const gpa = std.testing.allocator;
+    var s = try parse(gpa,
+        \\{"enabledModels":["gpt-*","mock/mock:low"]}
+    );
+    defer s.deinit(gpa);
+    try layer(gpa, &s,
+        \\{"enabledModels":["x"]}
+    );
+    try std.testing.expectEqualStrings("x", s.enabled_models.?[0]);
+    try std.testing.expectError(error.InvalidSetting, layer(gpa, &s,
+        \\{"enabledModels":["test",1]}
+    ));
+    try std.testing.expectEqualStrings("x", s.enabled_models.?[0]);
 }

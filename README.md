@@ -29,12 +29,24 @@ A scripted response is consumed per model turn. Running out of answers is an err
 
 - Choose `--provider openai|anthropic|google` and `--model ID`, or a combined `--model provider/ID`. The bundled catalog is a short list, not a live query. Switching models within a session stays on the same provider.
 - Use the matching `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`. The generic override `PI_API_KEY` applies across providers; prefer provider-specific keys. `PI_PROVIDER` and `PI_MODEL` supply defaults. `PI_MOCK_SCRIPT` overrides provider selection.
-- OpenAI defaults to Responses. OpenAI-compatible custom URLs default to Chat Completions. Override via `--api openai-responses` or `--api openai-completions`. A custom `--base-url` or `OPENAI_BASE_URL` requires a separate explicit `--api-key`: never pass real credentials on a shared command line. Requests do not follow redirects.
+- OpenAI defaults to Responses. OpenAI-compatible custom URLs default to Chat Completions. Override via `--api openai-responses` or `--api openai-completions`. Custom endpoints require HTTPS or loopback and an explicit key. Prefer `--provider openai --base-url URL --api-key-env MY_LOCAL_KEY` to supplying credentials on the command line. With `OPENAI_BASE_URL` in the environment, a key variable also requires an explicit `--base-url`. Requests do not follow redirects.
 - `-p` runs once. Piped stdin is prepended to the prompt; use `-i` for a scripted interactive session. Attach UTF-8 text with `@file`. Put literal option-like text after `--`. `--stream` emits incremental text from provider SSE. `--mode json` emits native JSONL events. `--max-turns N` caps provider calls, not wall time or token cost.
 - `--tools +grep,+find,+ls` extends the selected set. `--exclude-tools bash` excludes tools after selection. Tool filters apply to both advertised schemas and execution.
 - `read` supports one-based offset and limit. `edit` accepts `edits:[{oldText,newText}]` against one original file; changes must be unique and non-overlapping. `grep` supports `literal`, `ignoreCase`, `glob`, `context` and a bounded byte-oriented regex subset. `find` supports path globs with `**`.
 
-Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. The CLI omits its five provider-key variables from the child environment, but the shell can still access other environment variables and local files. The optional `timeout` in seconds covers waiting for command output; it is not a process-tree lifetime guarantee. Each stream has a 1 MiB capture limit, with a bounded text tail returned to the model. Text-mode output replaces unsafe control characters. `NO_COLOR` or `TERM=dumb` disables renderer colors.
+Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. The CLI omits its five provider-key variables and the selected key variable from the child environment, but the shell can still access other environment variables and local files. The optional `timeout` in seconds covers waiting for command output; it is not a process-tree lifetime guarantee. Each stream has a 1 MiB capture limit, with a bounded text tail returned to the model. Text-mode output replaces unsafe control characters. `NO_COLOR` or `TERM=dumb` disables renderer colors.
+
+## Local model catalog and cycling
+
+`--models 'gpt-4o:low,gpt-4o-mini:high'` or the `enabledModels` array in settings defines an ordered, deduplicated cycle on the active provider. Use `/models`, `/cycle-model [previous]`, or RPC `cycle_model`. Exact IDs, `provider/id`, simple `*` / `?` globs and case-insensitive partial matches are supported. A nonempty scope with no match fails. Model choices can append a prompt-guidance level; an explicit `--thinking` wins at startup. `--list-models` is a local query and does not check entitlement.
+
+To use your own compatible service, provide an **explicit** `--models-file`. Example `models.json`:
+
+```json
+{"providers":{"lab":{"baseUrl":"http://127.0.0.1:8080/v1","api":"openai-completions","models":[{"id":"local-8b","name":"Local 8B"}]}}}
+```
+
+Use `pi --models-file models.json --provider lab --list-models` to inspect it. Select `--model lab/local-8b --api-key-env LOCAL_LAB_KEY` with the same file for a request. Explicit provider selection is required. One API per configured provider: `openai-completions`, `openai-responses`, `anthropic-messages` or `google-generative-ai`. Built-ins cannot be replaced. Inline credentials, extra headers and routing overrides are rejected. Other metadata such as prices and token limits is not used. The file is not executed or automatically discovered.
 
 ## Sessions and project resources
 
