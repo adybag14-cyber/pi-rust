@@ -44,6 +44,17 @@ pub const JsonEmitter = struct {
             .assistant => "assistant",
             .tool_call => "tool_call",
             .tool_result => "tool_result",
+            .auto_retry_start => return self.emit("auto_retry_start", .{
+                .attempt = event.attempt,
+                .maxAttempts = event.max_attempts,
+                .delayMs = event.delay_ms,
+                .errorMessage = event.text,
+            }) catch {},
+            .auto_retry_end => return self.emit("auto_retry_end", .{
+                .success = !event.is_error,
+                .attempt = event.attempt,
+                .finalError = event.text,
+            }) catch {},
             .done => "done",
             .turn_limit => "turn_limit",
         };
@@ -65,6 +76,9 @@ pub const PrintEmitter = struct {
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
         switch (event.kind) {
+            .auto_retry_start => std.debug.print("pi: retry {d}/{d} after {d} ms ({s})\n", .{
+                event.attempt, event.max_attempts, event.delay_ms, event.text,
+            }),
             .text_delta => {
                 self.has_text = true;
                 tui_render.writeText(self.io, event.text) catch {};

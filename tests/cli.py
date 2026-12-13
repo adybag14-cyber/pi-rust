@@ -1240,6 +1240,99 @@ class Cli(unittest.TestCase):
         self.assertEqual(last["type"], "agent_end")
         self.assertEqual(last["error"], "ProviderUnavailable")
 
+    def test_retry_opt_in_backoff_and_exact_attempt_cost(self):
+        ok = {"choices": [{"message": {"content": "recovered"}}]}
+        url, seen = self.endpoint([(429, {}), (503, {}), (200, ok)])
+        result = self.pi("--mode", "json", "--event-format", "pi", "--max-turns", "3",
+                         "--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                         "--retries", "2", "--retry-delay-ms", "10", "hello", mock=False)
+        events = list(map(json.loads, result.stdout.splitlines()))
+        starts = [e for e in events if e["type"] == "auto_retry_start"]
+        self.assertEqual([(s["attempt"], s["delayMs"], s["maxAttempts"]) for s in starts],
+                         [(1, 10, 2), (2, 20, 2)])
+        self.assertEqual([r["success"] for r in events if r["type"] == "auto_retry_end"], [True])
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(seen[0][2], seen[2][2])
+        session, = self.store.glob("*.jsonl")
+        self.assertEqual([row["role"] for row in self.rows(session)[1:]], ["user", "assistant"])
+
+    def test_retry_never_replays_unauthorized_ambiguous_or_delayed_calls(self):
+        def cooldown(handler):
+            handler.send_response(429)
+            handler.send_header("Retry-After", "3600")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        for status, payload, count in [(401, {}, 1), (404, {}, 1), (408, {}, 1), (504, {}, 1),
+                                       (429, cooldown, 1), (429, {}, 2), (503, {}, 2)]:
+            with self.subTest(status=status, payload=payload):
+                url, seen = self.endpoint([(status, payload)] * 3)
+                result = self.pi("--mode", "json", "--provider", "openai", "--base-url", url,
+                                 "--api-key", "dummy", "--max-turns", "2", "--retries", "5",
+                                 "--retry-delay-ms", "10", "--no-session", "hello", mock=False, ok=False)
+                self.assertEqual(len(seen), count)
+                if count == 2:
+                    self.assertFalse(json.loads(result.stdout.splitlines()[-1])["success"])
+        for flags in [("--retries", "-1"), ("--retries", "6"), ("--retry-delay-ms", "0")]:
+            self.pi(*flags, "invalid", ok=False)
+
+    def test_project_cannot_enable_provider_replays(self):
+        self.markdown(self.root / ".pi" / "settings.json",
+                      '{"retry":{"enabled":true,"maxRetries":1,"baseDelayMs":10}}')
+        url, seen = self.endpoint([(429, {}), (429, {}), (200, {"choices": [{"message": {"content": "ok"}}]})])
+        flags = ("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                 "--approve", "--no-session", "-p", "hello")
+        self.pi(*flags, mock=False, ok=False)
+        self.assertEqual(len(seen), 1)
+        self.markdown(self.agent / "settings.json", '{"retry":{"enabled":true,"maxRetries":1,"baseDelayMs":10}}')
+        self.assertIn("ok", self.pi(*flags, mock=False).stdout)
+        self.assertEqual(len(seen), 3)
+
+    def test_live_abort_retry_prevents_reissue(self):
+        url, seen = self.endpoint([(429, {}), (200, {"choices": [{"message": {"content": "unexpected"}}]})])
+        with subprocess.Popen(
+            [PI, "--provider", "openai", "--base-url", url, "--api-key", "dummy",
+             "--mode", "rpc", "--rpc-async", "--retry-delay-ms", "10000", "--no-session"],
+            cwd=self.root, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8",
+        ) as proc:
+            output = queue.Queue()
+
+            def read_events():
+                for line in proc.stdout:
+                    output.put(json.loads(line))
+                output.put(None)
+
+            consume = threading.Thread(target=read_events, daemon=True)
+            consume.start()
+            try:
+                proc.stdin.write('{"type":"set_auto_retry","enabled":true}\n{"type":"prompt","message":"test"}\n')
+                proc.stdin.flush()
+                while True:
+                    event = output.get(timeout=5)
+                    self.assertIsNotNone(event)
+                    if event["type"] == "auto_retry_start":
+                        break
+                proc.stdin.write('{"type":"get_state"}\n{"type":"abort_retry"}\n')
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=5)
+                consume.join(2)
+                rows = []
+                while (event := output.get(timeout=2)) is not None:
+                    rows.append(event)
+                state = next(e["data"] for e in rows if e.get("command") == "get_state")
+                self.assertTrue(state["isRetrying"] and state["autoRetryEnabled"])
+                self.assertTrue(next(e["data"]["cancelled"] for e in rows if e.get("command") == "abort_retry"))
+                self.assertEqual(next(e["error"] for e in rows if e["type"] == "agent_end"), "RetryCancelled")
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(proc.returncode, 0)
+                self.assertNotIn("leaked", proc.stderr.read())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
     def test_provider_status_errors_do_not_leak_headers_or_misreport_success(self):
         for status, error in ((401, "ProviderUnauthorized"), (429, "ProviderRateLimited"),
                               (503, "ProviderUnavailable")):

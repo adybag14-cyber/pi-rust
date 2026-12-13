@@ -61,6 +61,8 @@ pub const Inbox = struct {
     bytes: usize = 0,
     active: std.atomic.Value(bool) = .init(false),
     canceled: std.atomic.Value(bool) = .init(false),
+    retrying: std.atomic.Value(bool) = .init(false),
+    retry_cancel: Io.Event = .unset,
     message_count: std.atomic.Value(usize) = .init(0),
 
     pub fn deinit(self: *Inbox) void {
@@ -97,8 +99,40 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         if (!self.busy()) return false;
         self.canceled.store(true, .release);
+        if (self.retrying.load(.acquire)) self.retry_cancel.set(self.io);
         self.discard();
         return true;
+    }
+    pub fn beginRetry(self: *Inbox) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.aborted()) return error.Aborted;
+        self.retry_cancel.reset();
+        self.retrying.store(true, .release);
+    }
+    pub fn abortRetry(self: *Inbox) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.retrying.load(.acquire)) return false;
+        self.retry_cancel.set(self.io);
+        return true;
+    }
+    pub fn waitRetry(self: *Inbox, delay_ms: usize) !void {
+        const delay: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(delay_ms)) } };
+        const until = delay.toDeadline(self.io);
+        defer self.retrying.store(false, .release);
+        while (until.deadline.durationFromNow(self.io).raw.toNanoseconds() > 0) {
+            self.retry_cancel.waitTimeout(self.io, until) catch |err| switch (err) {
+                error.Timeout => continue, // permit spurious wakes, keep the original deadline
+                else => return err,
+            };
+            break;
+        }
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.retrying.store(false, .release);
+        if (self.aborted()) return error.Aborted;
+        if (self.retry_cancel.isSet()) return error.RetryCancelled;
     }
     pub fn count(self: *Inbox) usize {
         self.mu.lockUncancelable(self.io);
@@ -203,4 +237,19 @@ test "abort clears pending input and leaves independent runs reusable" {
     queue.finish();
     queue.begin(0);
     try std.testing.expect(!queue.aborted());
+}
+
+test "retry cancellation may arrive before waiting and does not poison another attempt" {
+    var queue = Inbox{ .gpa = std.testing.allocator, .io = std.testing.io };
+    defer queue.deinit();
+    queue.begin(0);
+    defer queue.finish();
+    try std.testing.expect(!queue.abortRetry());
+    try queue.beginRetry();
+    try std.testing.expect(queue.abortRetry());
+    try std.testing.expectError(error.RetryCancelled, queue.waitRetry(10));
+    try queue.beginRetry();
+    try std.testing.expect(queue.abort());
+    try std.testing.expectError(error.Aborted, queue.waitRetry(10));
+    try std.testing.expect(!queue.retrying.load(.acquire));
 }

@@ -11,7 +11,24 @@ pub const default_system_prompt =
     \\Be concise. Prefer tools over inventing file contents.
 ;
 
+pub const RetryPolicy = struct {
+    // No implicit replay/billing. Only explicit transient status responses,
+    // never transport failures, ambiguous timeouts, partial streams or tools.
+    enabled: bool = false,
+    max_retries: usize = 3,
+    base_delay_ms: usize = 2000,
+
+    pub fn valid(self: RetryPolicy) bool {
+        return self.max_retries <= 5 and self.base_delay_ms >= 10 and self.base_delay_ms <= 60_000;
+    }
+    pub fn delay(self: RetryPolicy, attempt: usize) usize {
+        std.debug.assert(self.valid() and attempt > 0 and attempt <= 5);
+        return @min(60_000, self.base_delay_ms << @intCast(attempt - 1));
+    }
+};
+
 pub const AgentConfig = struct {
+    retry: RetryPolicy = .{},
     max_turns: usize = 16,
     checkpoint: ?*session_mod.Store = null,
     input_images: []const ai.images.Image = &.{},
@@ -32,6 +49,8 @@ pub const AgentConfig = struct {
 pub const EventKind = enum {
     user,
     text_delta,
+    auto_retry_start,
+    auto_retry_end,
     assistant,
     tool_call,
     tool_result,
@@ -41,6 +60,9 @@ pub const EventKind = enum {
 
 pub const AgentEvent = struct {
     kind: EventKind,
+    attempt: usize = 0,
+    max_attempts: usize = 0,
+    delay_ms: usize = 0,
     text: []const u8 = "",
     name: []const u8 = "",
     id: []const u8 = "",
@@ -52,15 +74,67 @@ pub const AgentEvent = struct {
 pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
 
 const DeltaBridge = struct {
+    started: bool = false,
     handler: ?EventHandler,
     inbox: ?*Inbox,
     ctx: ?*anyopaque,
     fn receive(raw: ?*anyopaque, part: []const u8) anyerror!void {
         const self: *DeltaBridge = @ptrCast(@alignCast(raw.?));
         if (self.inbox) |q| if (q.aborted()) return error.Aborted;
+        self.started = true;
         emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part });
     }
 };
+
+fn complete(
+    gpa: std.mem.Allocator,
+    io: Io,
+    config: AgentConfig,
+    client: ai.ModelClient,
+    chat: []const ai.ChatMessage,
+    schemas: []const u8,
+    bridge: *DeltaBridge,
+    turns: *usize,
+) anyerror!ai.ModelResponse {
+    const policy = config.retry;
+    if (!policy.valid()) return error.InvalidRetryPolicy;
+    const budget = @min(policy.max_retries, (config.max_turns -| turns.*) -| 1);
+    var attempt: usize = 0;
+    errdefer |err| if (attempt != 0) emit(bridge.handler, bridge.ctx, .{
+        .kind = .auto_retry_end,
+        .attempt = attempt,
+        .is_error = true,
+        .text = @errorName(err),
+    });
+    while (true) {
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        const response = (if (config.stream)
+            client.stream(gpa, chat, schemas, .{ .ptr = bridge, .emitFn = DeltaBridge.receive })
+        else
+            client.complete(gpa, chat, schemas)) catch |err| {
+            if (!policy.enabled or bridge.started or attempt >= budget)
+                return @as(anyerror!ai.ModelResponse, err);
+            if (err != error.ProviderRateLimited and err != error.ProviderUnavailable) return @as(anyerror!ai.ModelResponse, err);
+            attempt += 1;
+            const delay = policy.delay(attempt);
+            if (config.inbox) |q| try q.beginRetry();
+            emit(bridge.handler, bridge.ctx, .{
+                .kind = .auto_retry_start,
+                .attempt = attempt,
+                .max_attempts = budget,
+                .delay_ms = delay,
+                .text = @errorName(err),
+            });
+            if (config.inbox) |q| {
+                try q.waitRetry(delay);
+            } else try io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+            turns.* += 1;
+            continue;
+        };
+        if (attempt != 0) emit(bridge.handler, bridge.ctx, .{ .kind = .auto_retry_end, .attempt = attempt });
+        return response;
+    }
+}
 
 pub const RunResult = struct {
     final_text: []u8,
@@ -183,7 +257,7 @@ pub fn run(
         defer freeChatMessages(gpa, chat);
 
         var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox };
-        var response = if (config.stream) try client.stream(gpa, chat, schemas, .{ .ptr = &bridge, .emitFn = DeltaBridge.receive }) else try client.complete(gpa, chat, schemas);
+        var response = try complete(gpa, io, config, client, chat, schemas, &bridge, &turns);
         defer response.deinit(gpa);
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
 
@@ -440,4 +514,14 @@ test "updated agent_cfg.context_prompt appears in next chat system message" {
     var result2 = try run(gpa, io, tmp_path, recorder.client(), &sess, "again", cfg, null, null);
     defer result2.deinit(gpa);
     try std.testing.expect(std.mem.indexOf(u8, recorder.last_system.?, "CONTEXT-V2-RELOADED") != null);
+}
+
+test "retry policy backoff is capped and never changes the turn limit" {
+    const ordinary = RetryPolicy{};
+    try std.testing.expect(!ordinary.enabled);
+    try std.testing.expectEqual(@as(usize, 2000), ordinary.delay(1));
+    try std.testing.expectEqual(@as(usize, 8000), ordinary.delay(3));
+    const large = RetryPolicy{ .base_delay_ms = 30000 };
+    try std.testing.expectEqual(@as(usize, 60000), large.delay(5));
+    try std.testing.expect(!(RetryPolicy{ .max_retries = 6 }).valid());
 }

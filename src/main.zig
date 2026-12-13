@@ -255,6 +255,11 @@ fn start(init: std.process.Init) !void {
         if (cli.key_env) |name| _ = env.swapRemove(name);
     }
     const max_turns = cli.max_turns orelse settings.max_turns;
+    if (cli.retries) |n| {
+        settings.retry.enabled = n != 0;
+        settings.retry.max_retries = n;
+    }
+    if (cli.retry_delay_ms) |delay| settings.retry.base_delay_ms = delay;
 
     // Model client storage (fields remain live so /model can mutate `.model`)
     var mock_storage: ?ai.mock.MockModel = null;
@@ -329,6 +334,7 @@ fn start(init: std.process.Init) !void {
         .model = model,
         .provider = vendor,
         .max_turns = max_turns,
+        .retry = settings.retry,
         .auto_compact = settings.auto_compaction,
         .system_prompt = owned_system.?,
         .context_prompt = snapshot.context_prompt,

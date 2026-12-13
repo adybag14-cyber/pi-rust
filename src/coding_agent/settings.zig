@@ -18,6 +18,7 @@ pub const Settings = struct {
     tools: ?[]const []const u8 = null,
     enabled_models: ?[]const []const u8 = null,
     max_turns: usize = 16,
+    retry: @import("../agent/loop.zig").RetryPolicy = .{},
     auto_compaction: bool = false,
     block_images: bool = false,
 
@@ -115,6 +116,24 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         if (v != .integer or v.integer <= 0 or v.integer > 10000) return error.InvalidTurnLimit;
         s.max_turns = @intCast(v.integer);
     }
+    if (obj.get("retry")) |v| {
+        if (v != .object) return error.InvalidRetryPolicy;
+        var policy = s.retry;
+        if (v.object.get("enabled")) |enabled| {
+            if (enabled != .bool) return error.InvalidRetryPolicy;
+            policy.enabled = enabled.bool;
+        }
+        if (v.object.get("maxRetries")) |maximum| {
+            if (maximum != .integer or maximum.integer < 0 or maximum.integer > 5) return error.InvalidRetryPolicy;
+            policy.max_retries = @intCast(maximum.integer);
+        }
+        if (v.object.get("baseDelayMs")) |delay| {
+            if (delay != .integer or delay.integer < 10 or delay.integer > 60000) return error.InvalidRetryPolicy;
+            policy.base_delay_ms = @intCast(delay.integer);
+        }
+        if (policy.max_retries == 0) policy.enabled = false;
+        s.retry = policy;
+    }
     if (obj.get("images")) |v| {
         if (v != .object) return error.InvalidImagesSetting;
         if (v.object.get("blockImages")) |item| {
@@ -175,7 +194,10 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
     if (trust_project) {
         const path = try std.fs.path.join(gpa, &.{ cwd, ".pi", "settings.json" });
         defer gpa.free(path);
+        // Project trust does not grant permission for extra provider calls.
+        const global_retry = settings.retry;
         try fileLayer(gpa, io, &settings, path);
+        settings.retry = global_retry;
     }
     return settings;
 }
@@ -198,6 +220,7 @@ pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
         }
         try out.append(gpa, '\n');
     }
+    try out.print(gpa, "retry={} max_retries={d} base_delay_ms={d}\n", .{ s.retry.enabled, s.retry.max_retries, s.retry.base_delay_ms });
     try out.print(gpa, "thinking={s}\nauto_compaction={}\n", .{ s.thinking orelse "off", s.auto_compaction });
     {
         const t = s.tools orelse &default_tools;

@@ -36,6 +36,10 @@ A scripted response is consumed per model turn. Running out of answers is an err
 
 Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. The CLI omits its five provider-key variables and the selected key variable from the child environment, but the shell can still access other environment variables and local files. The optional `timeout` in seconds covers waiting for command output; it is not a process-tree lifetime guarantee. Each stream has a 1 MiB capture limit, with a bounded text tail returned to the model. Text-mode output replaces unsafe control characters. `NO_COLOR` or `TERM=dumb` disables renderer colors.
 
+## Retry policy
+
+No automatic provider retries by default. Opt in with `--retries 2 --retry-delay-ms 2000`, global `{"retry":{"enabled":true,"maxRetries":2,"baseDelayMs":2000}}`, or RPC `set_auto_retry`. Trusted project settings cannot turn retries on. Attempts count against `--max-turns`. Retrying a request can increase cost. The limit is five retries per model call with exponential backoff capped at 60 seconds. Only explicit 429 and provider-unavailable status responses are eligible. Timeouts, authorization errors, partial streams and malformed responses are not replayed. A service-specified `Retry-After` stops automatic replay; the caller should respect that cooldown. During async RPC backoff, `abort_retry` cancels the pending attempt without starting another request.
+
 ## Explicit image input
 
 Attach a local PNG, JPEG, GIF or WebP on the command line (`@picture.png`), or use the Pi `images` array on `prompt`, `steer` or `follow_up` RPC requests. For each item, supply `type: "image"`, `mimeType` and standard base64 `data`. No URLs are fetched. The transport checks the encoded data, MIME signature and limits, not full image validity. The service and selected model must support the format. No resizing or metadata stripping occurs: send only images you intend the selected provider to see.

@@ -10,6 +10,8 @@ pub const Args = struct {
     print: bool = false,
     interactive: bool = false,
     max_turns: ?usize = null,
+    retries: ?usize = null,
+    retry_delay_ms: ?usize = null,
     mode: Mode = .text,
     event_format: ?EventFormat = null,
     provider: ?[]const u8 = null,
@@ -87,6 +89,17 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             break;
         } else if (std.mem.eql(u8, arg, "--interactive") or std.mem.eql(u8, arg, "-i")) {
             result.interactive = true;
+        } else if (std.mem.eql(u8, arg, "--retries") or std.mem.eql(u8, arg, "--retry-delay-ms")) {
+            i += 1;
+            if (i >= raw_args.len) return error.MissingArg;
+            const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidRetryPolicy;
+            if (std.mem.eql(u8, arg, "--retries")) {
+                if (n > 5) return error.InvalidRetryPolicy;
+                result.retries = n;
+            } else {
+                if (n < 10 or n > 60_000) return error.InvalidRetryPolicy;
+                result.retry_delay_ms = n;
+            }
         } else if (std.mem.eql(u8, arg, "--max-turns")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -309,6 +322,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --event-format pi|compact  JSON mode: Pi-style lifecycle or native events
         \\  -p, --print                One-shot (automatic with piped stdin)
         \\  -i, --interactive          Keep REPL when reading scripted commands
+        \\  --retries <n>              Retry explicit transient responses (0..5, opt-in)
+        \\  --retry-delay-ms <n>       Base delay (10..60000, default 2000)
         \\  --max-turns <count>        Stop after 1..10000 provider calls (default 16)
         \\  --                         Remaining arguments are literal text
         \\  -c, --continue             Continue most recent session

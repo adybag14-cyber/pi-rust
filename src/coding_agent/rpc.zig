@@ -324,12 +324,15 @@ pub const Server = struct {
                 .followUpMode = @tagName(self.queue.modeFor(.followUp)),
                 .thinkingLevel = self.live.thinking orelse "off",
                 .autoCompactionEnabled = self.live.agent_cfg.auto_compact,
+                .autoRetryEnabled = self.live.agent_cfg.retry.enabled,
+                .isRetrying = self.queue.retrying.load(.acquire),
                 .messageCount = if (running) self.queue.message_count.load(.acquire) else (try self.store.session.branchEntries(arena)).len,
                 .pendingMessageCount = self.queue.count(),
             });
         }
         if (eq(cmd, "clear_queue")) return req.ok(try self.queue.snapshot(arena, true));
         if (eq(cmd, "get_queue")) return req.ok(try self.queue.snapshot(arena, false));
+        if (eq(cmd, "abort_retry")) return req.ok(.{ .cancelled = self.queue.abortRetry() });
         if (eq(cmd, "abort")) {
             const requested = self.queue.abort();
             return req.ok(.{ .abortRequested = requested, .mode = "cooperative" });
@@ -461,6 +464,14 @@ pub const Server = struct {
                 .strategy = "local-extractive",
             });
         }
+        if (eq(cmd, "set_auto_retry")) {
+            const enabled = try field(obj, "enabled");
+            if (enabled != .bool) return error.ExpectedBoolean;
+            const retry = &self.live.agent_cfg.retry;
+            if (enabled.bool and retry.max_retries == 0) return error.RetryBudgetDisabled;
+            retry.enabled = enabled.bool;
+            return req.ok({});
+        }
         if (eq(cmd, "set_auto_compaction")) {
             const enabled = try field(obj, "enabled");
             if (enabled != .bool) return error.ExpectedBoolean;
@@ -576,6 +587,25 @@ const Events = struct {
     }
 
     fn receive(self: *Events, event: agent.AgentEvent) !void {
+        if (event.kind == .auto_retry_start) {
+            try send(self.io, .{
+                .type = "auto_retry_start",
+                .attempt = event.attempt,
+                .maxAttempts = event.max_attempts,
+                .delayMs = event.delay_ms,
+                .errorMessage = event.text,
+            });
+            return;
+        }
+        if (event.kind == .auto_retry_end) {
+            try send(self.io, .{
+                .type = "auto_retry_end",
+                .success = !event.is_error,
+                .attempt = event.attempt,
+                .finalError = if (event.is_error) event.text else null,
+            });
+            return;
+        }
         if (event.kind == .text_delta) {
             const msg = .{ .role = "assistant", .content = [_]Block{.{ .type = "text", .text = "" }} };
             if (!self.streaming) {

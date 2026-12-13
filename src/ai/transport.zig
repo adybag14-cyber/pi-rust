@@ -38,6 +38,14 @@ fn request(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []
     try req.sendBodyComplete(payload);
     var response = try req.receiveHead(&.{});
     const code = @intFromEnum(response.head.status);
+    // If the service declares its own cooldown, do not substitute our local
+    // backoff or resend early. Leave scheduling of that case to the caller.
+    if (code == 429 or code >= 500) {
+        var headers = response.head.iterateHeaders();
+        while (headers.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "Retry-After")) return error.ProviderRetryAfter;
+        }
+    }
     switch (code) {
         200...299 => {},
         401, 403 => return error.ProviderUnauthorized,
