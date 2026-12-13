@@ -572,6 +572,32 @@ pub fn generateSessionId(gpa: std.mem.Allocator, io: Io) ![]u8 {
     });
 }
 
+/// IDs are identifiers, not paths, globs, abbreviations or filenames.
+pub fn validateSessionId(id: []const u8) !void {
+    if (id.len == 0 or id.len > 128 or !std.ascii.isAlphanumeric(id[0]) or !std.ascii.isAlphanumeric(id[id.len - 1])) return error.InvalidSessionId;
+    for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '-' and ch != '_') return error.InvalidSessionId;
+}
+
+fn findById(gpa: std.mem.Allocator, io: Io, dir: []const u8, id: []const u8) !?[]u8 {
+    const entries = try listSessions(gpa, io, dir);
+    defer freeSessions(gpa, entries);
+    var match: ?[]const u8 = null;
+    for (entries) |info| {
+        if (!std.mem.eql(u8, info.id, id)) continue;
+        if (match != null) return error.AmbiguousSession;
+        match = info.path;
+    }
+    return if (match) |path| try gpa.dupe(u8, path) else null;
+}
+
+fn idPath(gpa: std.mem.Allocator, dir: []const u8, id: []const u8) ![]u8 {
+    // A deterministic path makes concurrent first saves compete via atomic
+    // no-replace. Hashing avoids Windows devices and case-folding collisions.
+    const hex = std.fmt.bytesToHex(Session.digest(id), .lower);
+    const file = "sid-" ++ hex ++ ".jsonl";
+    return std.fs.path.join(gpa, &.{ dir, file });
+}
+
 /// Resolve explicit paths, exact IDs and only unambiguous ID prefixes.
 pub fn resolvePath(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidSession;
@@ -616,6 +642,7 @@ pub const Store = struct {
     exists: bool = false,
 
     pub const Selection = struct {
+        session_id: ?[]const u8 = null,
         source: ?[]const u8 = null,
         latest: bool = false,
         require_existing: bool = false,
@@ -624,10 +651,28 @@ pub const Store = struct {
     };
 
     pub fn open(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection) !Store {
-        const id = try generateSessionId(gpa, io);
+        if (opts.session_id) |key| {
+            if (opts.source != null or opts.latest or opts.require_existing) return error.ConflictingSessions;
+            try validateSessionId(key);
+        }
+        const id = if (opts.session_id) |key| try gpa.dupe(u8, key) else try generateSessionId(gpa, io);
         defer gpa.free(id);
         var state: Store = .{ .session = try Session.init(gpa, id, cwd), .dir = dir };
         errdefer state.deinit();
+        if (opts.session_id != null and opts.persist) {
+            if (try findById(gpa, io, dir, id)) |path| {
+                defer gpa.free(path);
+                if (opts.fork_source != null) return error.SessionIdTaken;
+                var loaded = try Session.load(gpa, io, path);
+                errdefer loaded.deinit();
+                if (!std.mem.eql(u8, id, loaded.id)) return error.SessionChanged;
+                // An upstream archive cannot be updated in place; choose a
+                // fresh --session-id and --fork the source explicitly.
+                if (loaded.foreign_source) return error.ForeignSessionIdNeedsFork;
+                state.swap(loaded, try gpa.dupe(u8, path), true);
+                return state;
+            }
+        }
         if (opts.fork_source) |source| {
             const path = try resolvePath(gpa, io, dir, source);
             defer gpa.free(path);
@@ -648,7 +693,7 @@ pub const Store = struct {
                 return state;
             }
         }
-        if (opts.persist) state.path = try newSessionPath(gpa, dir, id);
+        if (opts.persist) state.path = if (opts.session_id != null) try idPath(gpa, dir, id) else try newSessionPath(gpa, dir, id);
         return state;
     }
 
@@ -954,4 +999,9 @@ test "parent-session metadata survives local save and compaction, invalid update
     var restored = try Session.parseJsonl(gpa, text);
     defer restored.deinit();
     try std.testing.expectEqualStrings("missing-parent.jsonl", restored.parent_session.?);
+}
+
+test "session IDs are portable ASCII labels, not path fragments" {
+    for ([_][]const u8{ "a", "my-id.17_z", "foo.jsonl", "CON", "1" }) |id| try validateSessionId(id);
+    for ([_][]const u8{ "", ".a", "a.", "-id", "a_", "../x", "a\\b", "bad name", "x" ** 129 }) |id| try std.testing.expectError(error.InvalidSessionId, validateSessionId(id));
 }

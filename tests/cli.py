@@ -69,6 +69,47 @@ class Cli(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
 
+    def test_exact_session_ids_create_resume_and_fork_without_prefix_or_case_confusion(self):
+        for name in ("Review-1.0", "Review", "review", "CON", "label.jsonl"):
+            self.pi("--session-id", name, "-p", "first-" + name)
+        sessions = {self.rows(path)[0]["id"]: path for path in self.store.glob("*.jsonl")}
+        self.assertEqual(set(sessions), {"Review-1.0", "Review", "review", "CON", "label.jsonl"})
+        self.assertFalse((self.root / "label.jsonl").exists())
+        self.pi("--session-id", "Review", "-p", "new-turn")
+        self.assertIn("new-turn", sessions["Review"].read_text())
+        for name in ("Review-1.0", "review"):
+            self.assertNotIn("new-turn", sessions[name].read_text())
+        before = sessions["Review"].read_bytes()
+        self.pi("--session-id", "Branch.A", "--fork", "Review", "-p", "fork-turn")
+        branch = next(path for path in self.store.glob("*.jsonl") if self.rows(path)[0]["id"] == "Branch.A")
+        self.assertIn("new-turn", branch.read_text())
+        self.assertIn("fork-turn", branch.read_text())
+        self.assertIn("SessionIdTaken", self.pi("--session-id", "Review", "--fork", "review",
+                                                "-p", "should-fail", ok=False).stderr)
+        state, history = self.rpc({"type": "get_state"}, {"type": "get_messages"},
+                                  flags=("--no-session", "--session-id", "Review"))
+        self.assertEqual(state["data"]["sessionId"], "Review")
+        self.assertEqual(history["data"]["messages"], [])
+        self.assertNotIn("sessionFile", state["data"])
+        self.assertEqual(sessions["Review"].read_bytes(), before)
+        (self.store / "duplicate.jsonl").write_bytes(before)
+        self.assertIn("AmbiguousSession", self.pi("--session-id", "Review", "-p", "skip", ok=False).stderr)
+
+    def test_exact_session_id_rejects_unsafe_names_and_conflicting_selection(self):
+        for name in ("../out", ".thing", "foo:", "A B", "a" * 129):
+            self.assertIn("InvalidSessionId", self.pi("--session-id", name, "-p", "x", ok=False).stderr)
+        for flags in (("--continue",), ("--session", "s"), ("--resume",), ("--session-id", "s")):
+            self.pi("--session-id", "a", *flags, "-p", "x", ok=False)
+        self.assertEqual(list(self.root.rglob("*.jsonl")), [])
+
+    def test_offline_env_requires_script_even_when_provider_configured(self):
+        for v in ("1", "YES", " true "):
+            self.env["PI_OFFLINE"] = v
+            p = self.pi("--provider", "openai", "--no-session", "-p", "no script", mock=False, ok=False)
+            self.assertIn("ExpectedMockScript", p.stderr)
+            self.assertIn("hello", self.pi("--mock-script", str(self.script), "--no-session",
+                                           "-p", "scripted", mock=False).stdout)
+
     def test_interactive_themes_are_inert_trust_scoped_and_tty_gated(self):
         def color(name):
             return json.dumps({"name": name, "vars": {"x": "#123"},

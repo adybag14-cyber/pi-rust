@@ -32,6 +32,7 @@ pub const Args = struct {
     name: ?[]const u8 = null,
     no_session: bool = false,
     session: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
     fork: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
@@ -177,6 +178,12 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.name = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             result.no_session = true;
+        } else if (std.mem.eql(u8, arg, "--session-id")) {
+            i += 1;
+            if (i >= raw_args.len) return error.MissingArg;
+            if (result.session_id != null) return error.ConflictingSessions;
+            try @import("../agent/session.zig").validateSessionId(raw_args[i]);
+            result.session_id = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--session")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -297,6 +304,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         (result.session != null or result.fork != null or result.continue_session or result.mode == .rpc or
             result.export_path != null or result.archive_path != null or result.print)) return error.ConflictingSessions;
     if (result.list_sessions and (result.resume_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive)) return error.ConflictingSessions;
+    if (result.session_id != null and (result.session != null or result.continue_session or result.resume_session or result.list_sessions or result.archive_path != null or result.export_path != null)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
     return result;
@@ -349,6 +357,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -r, --resume               Pick a session by number or ID
         \\  --list-sessions            List saved sessions without a provider
         \\  --session <path|id>        Session file or id
+        \\  --session-id <id>          Open exact ID or create it; can name a new fork
         \\  --session-dir <dir>        Session storage directory
         \\  --fork <path|id>           Fork session into new file
         \\  --no-session               Do not persist session

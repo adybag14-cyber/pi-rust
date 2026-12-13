@@ -28,6 +28,10 @@ fn start(init: std.process.Init) !void {
 
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
+    if (environ.get("PI_OFFLINE")) |offline| {
+        const flag = std.mem.trim(u8, offline, " \t\r\n");
+        if (std.mem.eql(u8, flag, "1") or std.ascii.eqlIgnoreCase(flag, "true") or std.ascii.eqlIgnoreCase(flag, "yes")) cli.offline = true;
+    }
 
     if (cli.help) {
         var buf: [64]u8 = undefined;
@@ -193,6 +197,7 @@ fn start(init: std.process.Init) !void {
     // Session directory
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
+        .session_id = cli.session_id,
         .fork_source = cli.fork,
         .latest = cli.continue_session,
         .require_existing = cli.resume_session,
