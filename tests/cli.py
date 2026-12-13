@@ -358,6 +358,43 @@ class Cli(unittest.TestCase):
         for token in ("context-token", "manual-skill-token", "body-not-system-token", "local-system-token"):
             self.assertNotIn(token, c)
 
+    def test_system_file_inputs_reload_and_never_guess_literal_filenames(self):
+        self.markdown(self.root / "policy.md", "\ufefffirst-policy")
+        self.markdown(self.root / "append.md", "\ufeffadditional-policy")
+        self.markdown(self.root / "literal.md", "sensitive-file-must-not-send")
+        self.markdown(self.agent / "AGENTS.override.md", "\ufeffoverride-context")
+        self.markdown(self.agent / "AGENTS.md", "unselected-context")
+
+        def update(text):
+            def respond(handler):
+                self.markdown(self.root / "policy.md", text)
+                data = b'{"choices":[{"message":{"content":"accepted"}}]}'
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
+            return respond
+
+        url, seen = self.endpoint([(200, update("second-policy")), (200, update("bad\x00input")),
+                                   (200, update("done"))])
+        opts = ("--provider", "openai", "--base-url", url, "--api-key", "NOT-A-KEY", "--no-session")
+        p = self.pi("-i", *opts, "--system-prompt", "@policy.md", "--append-system-prompt", "@append.md",
+                    "--append-system-prompt", "literal.md", "--append-system-prompt", "@@literal-marker",
+                    stdin="one\n/reload\ntwo\n/reload\nthree\n/quit\n", mock=False)
+        self.assertIn("InvalidContextEncoding", p.stdout)
+        a, b, c = [payload["messages"][0]["content"] for _, _, payload in seen]
+        self.assertIn("first-policy", a)
+        self.assertIn("second-policy", b)
+        self.assertEqual(b, c)
+        for system in (a, b, c):
+            for token in ("override-context", "additional-policy", "literal.md", "@literal-marker"):
+                self.assertIn(token, system)
+            for token in ("\ufeff", "sensitive-file-must-not-send", "unselected-context"):
+                self.assertNotIn(token, system)
+        self.pi(*opts, "--system-prompt", "@missing.md", "-p", "skip", mock=False, ok=False)
+        self.assertEqual(len(seen), 3)
+
     def test_image_routing_and_transcript_redaction(self):
         (self.root / "pixel.png").write_bytes(base64.b64decode(PIXEL))
         cases = [

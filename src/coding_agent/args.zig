@@ -373,8 +373,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --api-key-env <NAME>       Explicit environment variable for provider key
         \\  --api-key <key>            API key (or env vars)
         \\  --base-url <url>           Custom URL requires an explicit key or key env
-        \\  --system-prompt <text>     Replace system prompt
-        \\  --append-system-prompt <t> Append to system prompt (repeatable)
+        \\  --system-prompt <text>     Replace system prompt (text or @path)
+        \\  --append-system-prompt <t> Append text or @path; repeatable
         \\  --mode text|json|rpc       Output mode
         \\  --event-format pi|compact  JSON mode: Pi-style lifecycle or native events
         \\  -p, --print                One-shot (automatic with piped stdin)

@@ -102,7 +102,12 @@ pub fn discoverOptions(gpa: std.mem.Allocator, io: Io, cwd: []const u8, global_d
 }
 
 fn tryContext(gpa: std.mem.Allocator, io: Io, dir: []const u8, out: *std.ArrayList(ContextFile)) !void {
-    if (!try tryLoad(gpa, io, dir, "AGENTS.md", .agents, out)) _ = try tryLoad(gpa, io, dir, "CLAUDE.md", .claude, out);
+    for ([_][]const u8{ "AGENTS.override.md", "AGENTS.md", "AGENTS.MD" }) |name| {
+        if (try tryLoad(gpa, io, dir, name, .agents, out)) return;
+    }
+    for ([_][]const u8{ "CLAUDE.md", "CLAUDE.MD" }) |name| {
+        if (try tryLoad(gpa, io, dir, name, .claude, out)) return;
+    }
 }
 
 fn systemFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8, system: *?[]u8, parts: *std.ArrayList([]const u8)) !void {
@@ -126,12 +131,8 @@ fn tryLoad(
 ) !bool {
     const path = try std.fs.path.join(gpa, &.{ dir, name });
     defer gpa.free(path);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
+    const data = try readContext(gpa, io, path, false) orelse return false;
     errdefer gpa.free(data);
-    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidContextEncoding;
     const owned = try gpa.dupe(u8, path);
     errdefer gpa.free(owned);
     try out.append(gpa, .{
@@ -145,13 +146,38 @@ fn tryLoad(
 fn loadOptional(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) !?[]u8 {
     const path = try std.fs.path.join(gpa, &.{ dir, name });
     defer gpa.free(path);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return null,
+    return readContext(gpa, io, path, false);
+}
+
+fn readContext(gpa: std.mem.Allocator, io: Io, path: []const u8, required: bool) !?[]u8 {
+    const dir = Io.Dir.cwd();
+    const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => if (required) return err else return null,
         else => return err,
     };
+    if (stat.kind != .file) {
+        if (required) return error.ExpectedPromptFile;
+        return null;
+    }
+    const data = try dir.readFileAlloc(io, path, gpa, .limited(1024 * 1024));
     errdefer gpa.free(data);
-    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidContextEncoding;
+    if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidContextEncoding;
+    if (std.mem.startsWith(u8, data, "\xef\xbb\xbf")) {
+        const stripped = try gpa.dupe(u8, data[3..]);
+        gpa.free(data);
+        return stripped;
+    }
     return data;
+}
+
+/// Explicit @path file syntax prevents literal instructions from silently
+/// uploading a same-named file in an untrusted working directory.
+pub fn promptInput(arena: std.mem.Allocator, io: Io, cwd: []const u8, input: []const u8) ![]const u8 {
+    if (input.len == 0 or input[0] != '@') return input;
+    if (input.len == 1) return error.ExpectedPromptFile;
+    if (input[1] == '@') return input[1..];
+    const path = try std.fs.path.resolve(arena, &.{ cwd, input[1..] });
+    return (try readContext(arena, io, path, true)).?;
 }
 
 pub fn assembleContextPrompt(gpa: std.mem.Allocator, files: []const ContextFile) ![]u8 {
@@ -198,4 +224,28 @@ test "discover AGENTS and SYSTEM" {
     try std.testing.expect(bundle.system_override != null);
     try std.testing.expectEqualStrings("custom system", bundle.system_override.?);
     try std.testing.expect(std.mem.indexOf(u8, bundle.append_system, "append me") != null);
+}
+
+test "context override wins, BOM is stripped and prompt files require explicit syntax" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "other" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.override.md", .data = "\xef\xbb\xbfpriority" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.md", .data = "invalid\x00text" });
+    var bundle = try discoverOptions(std.testing.allocator, io, dir, dir, false, true);
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, bundle.files.len);
+    try std.testing.expectEqualStrings("priority", bundle.files[0].content);
+    try std.testing.expectEqualStrings("AGENTS.md", try promptInput(a, io, dir, "AGENTS.md"));
+    try std.testing.expectEqualStrings("@AGENTS.md", try promptInput(a, io, dir, "@@AGENTS.md"));
+    try std.testing.expectEqualStrings("other", try promptInput(a, io, dir, "@AGENTS.md"));
+    try std.testing.expectError(error.InvalidContextEncoding, promptInput(a, io, dir, "@bad.md"));
+    try std.testing.expectError(error.ExpectedPromptFile, promptInput(a, io, dir, "@."));
+    try std.testing.expectError(error.FileNotFound, promptInput(a, io, dir, "@absent.md"));
 }

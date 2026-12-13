@@ -176,10 +176,21 @@ pub const Snapshot = struct {
             } else return error.UnknownSkill;
         }
         const ctx = try context.assembleContextPrompt(a, bundle.files);
+        // Keep file inputs in the resource snapshot so a failed reload leaves
+        // the previously verified prompt intact.
+        const override = if (opts.system_prompt) |text| try context.promptInput(a, io, cwd, text) else bundle.system_override;
+        if (opts.append_system.len > 128) return error.TooManyPromptInputs;
+        const extra = try a.alloc([]const u8, opts.append_system.len);
+        var size: usize = if (override) |text| text.len else 0;
+        for (opts.append_system, extra) |text, *append| {
+            append.* = try context.promptInput(a, io, cwd, text);
+            size += append.*.len;
+            if (size > 4 * 1024 * 1024) return error.SystemPromptTooLarge;
+        }
         const base = try system.assemble(a, .{
-            .system_override = opts.system_prompt orelse bundle.system_override,
+            .system_override = override,
             .append_system = bundle.append_system,
-            .extra_appends = opts.append_system,
+            .extra_appends = extra,
             .skills_summary = try skills.summarize(a, inv.found.items),
         });
         return .{ .arena = arena, .opts = opts, .cwd = cwd, .agent_dir = agent_dir, .commands = inv.commands.items, .templates = inv.templates.items, .found = inv.found.items, .context_count = bundle.files.len, .context_prompt = ctx, .base = base };
