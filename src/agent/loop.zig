@@ -30,6 +30,8 @@ pub const RetryPolicy = struct {
 
 pub const AgentConfig = struct {
     retry: RetryPolicy = .{},
+    request_timeout_ms: ?usize = null,
+    interruptible_requests: bool = false,
     max_turns: usize = 16,
     checkpoint: ?*session_mod.Store = null,
     input_images: []const ai.images.Image = &.{},
@@ -112,6 +114,94 @@ const DeltaBridge = struct {
     }
 };
 
+/// The cancellation boundary is one model request, never the surrounding
+/// turn, a tool process or persistence. The caller joins the exact request
+/// before reclaiming borrowed arguments or touching stream state again.
+const Request = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    client: ai.ModelClient,
+    chat: []const ai.ChatMessage,
+    schemas: []const u8,
+    stream: bool,
+    bridge: *DeltaBridge,
+    wake: *Io.Event,
+
+    fn perform(self: *Request) anyerror!ai.ModelResponse {
+        defer self.wake.set(self.io);
+        if (self.bridge.inbox) |q| if (q.aborted()) return error.Aborted;
+        if (self.stream) return self.client.stream(self.gpa, self.chat, self.schemas, .{
+            .ptr = self,
+            .emitFn = emitPart,
+        });
+        return self.client.complete(self.gpa, self.chat, self.schemas);
+    }
+
+    fn emitPart(ctx: ?*anyopaque, part: []const u8) anyerror!void {
+        const self: *Request = @ptrCast(@alignCast(ctx.?));
+        // A cancellation must not truncate a JSONL record in the output pipe.
+        const previous = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(previous);
+        return DeltaBridge.receive(self.bridge, part);
+    }
+
+    fn submit(
+        gpa: std.mem.Allocator,
+        io: Io,
+        config: AgentConfig,
+        client: ai.ModelClient,
+        chat: []const ai.ChatMessage,
+        schemas: []const u8,
+        bridge: *DeltaBridge,
+    ) anyerror!ai.ModelResponse {
+        if (!config.interruptible_requests and config.request_timeout_ms == null) {
+            if (config.stream) return client.stream(gpa, chat, schemas, .{ .ptr = bridge, .emitFn = DeltaBridge.receive });
+            return client.complete(gpa, chat, schemas);
+        }
+        var event: Io.Event = .unset;
+        const wake = if (bridge.inbox) |q| try q.requestEvent() else &event;
+        const timeout: Io.Timeout = if (config.request_timeout_ms) |ms| blk: {
+            if (ms == 0 or ms > 3_600_000) return error.InvalidRequestTimeout;
+            break :blk .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) } };
+        } else .none;
+        const until = timeout.toDeadline(io);
+        var task = Request{
+            .gpa = gpa,
+            .io = io,
+            .client = client,
+            .chat = chat,
+            .schemas = schemas,
+            .stream = config.stream,
+            .bridge = bridge,
+            .wake = wake,
+        };
+        var future = try io.concurrent(perform, .{&task});
+        // Cancellation can race a completed response. Free a winning response
+        // rather than leaking it or executing tools from a rejected turn.
+        var joined = false;
+        defer if (!joined) {
+            if (future.cancel(io)) |response| {
+                var removed = response;
+                removed.deinit(gpa);
+            } else |_| {}
+        };
+        while (true) {
+            if (wake.isSet()) {
+                // Abort also sets wake. Read the flag after the acquire, never
+                // enter an unbounded await because abort raced this check.
+                if (bridge.inbox) |q| if (q.aborted()) return error.Aborted;
+                joined = true;
+                return future.await(io);
+            }
+            if (until == .deadline and until.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.ProviderTimeout;
+            wake.waitTimeout(io, until) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
+        }
+    }
+};
+
 fn complete(
     gpa: std.mem.Allocator,
     io: Io,
@@ -134,10 +224,7 @@ fn complete(
     });
     while (true) {
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
-        const response = (if (config.stream)
-            client.stream(gpa, chat, schemas, .{ .ptr = bridge, .emitFn = DeltaBridge.receive })
-        else
-            client.complete(gpa, chat, schemas)) catch |err| {
+        const response = Request.submit(gpa, io, config, client, chat, schemas, bridge) catch |err| {
             if (!policy.enabled or bridge.started or attempt >= budget)
                 return @as(anyerror!ai.ModelResponse, err);
             if (err != error.ProviderRateLimited and err != error.ProviderUnavailable) return @as(anyerror!ai.ModelResponse, err);

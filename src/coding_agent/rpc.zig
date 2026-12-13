@@ -416,6 +416,7 @@ pub const Server = struct {
                 .parentSession = if (curr) |c| c.parent else self.store.session.parent_session,
                 .sessionName = if (name.len == 0) null else name,
                 .isStreaming = running and !shell_running,
+                .requestTimeoutMs = self.live.agent_cfg.request_timeout_ms,
                 .isBashRunning = shell_running,
                 .isCompacting = self.queue.compacting.load(.acquire),
                 .steeringMode = @tagName(self.queue.modeFor(.steer)),

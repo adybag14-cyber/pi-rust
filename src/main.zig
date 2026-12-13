@@ -369,6 +369,8 @@ fn start(init: std.process.Init) !void {
         .provider = vendor,
         .max_turns = max_turns,
         .retry = settings.retry,
+        .request_timeout_ms = cli.request_timeout_ms,
+        .interruptible_requests = cli.rpc_async,
         .auto_compact = cli.auto_compact orelse settings.auto_compaction,
         .compaction = settings.compaction,
         .system_prompt = owned_system.?,

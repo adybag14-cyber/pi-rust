@@ -62,6 +62,7 @@ pub const Inbox = struct {
     active: std.atomic.Value(bool) = .init(false),
     canceled: std.atomic.Value(bool) = .init(false),
     retrying: std.atomic.Value(bool) = .init(false),
+    request_wake: Io.Event = .unset,
     retry_cancel: Io.Event = .unset,
     compacting: std.atomic.Value(bool) = .init(false),
     message_count: std.atomic.Value(usize) = .init(0),
@@ -100,10 +101,21 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         if (!self.busy()) return false;
         self.canceled.store(true, .release);
+        self.request_wake.set(self.io);
         if (self.retrying.load(.acquire)) self.retry_cancel.set(self.io);
         self.discard();
         return true;
     }
+    // Reset under the same lock as abort, only after the preceding request
+    // future has joined. The event belongs to the inbox, not a worker stack.
+    pub fn requestEvent(self: *Inbox) !*Io.Event {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.aborted()) return error.Aborted;
+        self.request_wake.reset();
+        return &self.request_wake;
+    }
+
     pub fn beginRetry(self: *Inbox) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);

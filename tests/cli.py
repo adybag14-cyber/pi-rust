@@ -1867,6 +1867,60 @@ class Cli(unittest.TestCase):
         self.assertEqual(out[8]["data"], {"steering": [], "followUp": []})
         self.assertEqual(out[9]["data"]["pendingMessageCount"], 0)
 
+    def test_request_deadline_does_not_retry_or_save_an_incomplete_turn(self):
+        for streaming in (False, True):
+            with self.subTest(stream=streaming):
+                released = threading.Event()
+                expired = threading.Event()
+                def silent(handler):
+                    if streaming:
+                        head = self.sse({"choices": [{"delta": {"content": "partial"}}]})
+                        handler.send_response(200)
+                        handler.send_header("Content-Type", "text/event-stream")
+                        handler.send_header("Content-Length", str(len(head) + 100))
+                        handler.end_headers()
+                        handler.wfile.write(head)
+                        handler.wfile.flush()
+                    if not released.wait(5):
+                        expired.set()
+                url, seen = self.endpoint([(200, silent)])
+                flags = ["--stream"] if streaming else []
+                try:
+                    result = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                                     "--session", "deadline.jsonl", "--request-timeout-ms", "500",
+                                     "--retries", "2", "--retry-delay-ms", "10",
+                                     "--mode", "json", "--event-format", "pi", *flags, "bounded",
+                                     mock=False, ok=False)
+                finally:
+                    released.set()
+                self.assertFalse(expired.is_set(), "provider worker waited for the remote to close")
+                self.assertEqual(len(seen), 1)
+                self.assertIn("ProviderTimeout", result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual(events[-1]["error"], "ProviderTimeout")
+                self.assertFalse(any(e["type"] == "auto_retry_start" for e in events))
+                self.assertFalse((self.root / "deadline.jsonl").exists())
+                if streaming:
+                    self.assertIn("partial", result.stdout)
+        for value in ("0", "-10", "3600001", "not-a-number"):
+            self.pi("--request-timeout-ms", value, "-p", "not sent", ok=False)
+
+    def test_request_deadline_joins_each_successful_turn_and_retry(self):
+        answer = {"choices": [{"message": {"content": "finished"}}]}
+        url, seen = self.endpoint([(503, {}), (200, answer), (200, answer)])
+        output = self.pi("--mode", "rpc", "--no-tools", "--provider", "openai",
+                         "--base-url", url, "--api-key", "dummy", "--request-timeout-ms", "3000",
+                         "--retries", "1", "--retry-delay-ms", "10",
+                         stdin='\n'.join(json.dumps(req) for req in (
+                             {"type": "prompt", "message": "first"},
+                             {"type": "prompt", "message": "second"},
+                             {"type": "get_state"})) + "\n", mock=False)
+        self.assertEqual(len(seen), 3)
+        events = [json.loads(line) for line in output.stdout.splitlines()]
+        self.assertEqual(sum(r["type"] == "agent_end" for r in events), 2)
+        self.assertEqual(events[-1]["data"]["requestTimeoutMs"], 3000)
+        self.assertEqual(events[-1]["data"]["messageCount"], 4)
+
     def live_rpc(self, cancel):
         gate = threading.Event()
 
@@ -1886,7 +1940,8 @@ class Cli(unittest.TestCase):
             handler.wfile.write(head)
             handler.wfile.flush()
             gate.wait(8)
-            handler.wfile.write(tail)
+            if not cancel:
+                handler.wfile.write(tail)
 
         url, seen = self.endpoint([
             (200, gated),
@@ -1940,8 +1995,12 @@ class Cli(unittest.TestCase):
                 if cancel:
                     submit("abort")
                     self.assertTrue(wait_for("response", "abort")["data"]["abortRequested"])
-                gate.set()
+                if not cancel:
+                    gate.set()
+                # Aborting must interrupt the blocked response, not wait for
+                # the next server byte. Release only after the terminal event.
                 done = wait_for("agent_end")
+                gate.set()
                 submit("get_state")
                 state = wait_for("response", "get_state")["data"]
                 self.assertFalse(state["isStreaming"])
