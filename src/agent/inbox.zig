@@ -186,11 +186,16 @@ pub const Inbox = struct {
         try self.channel(kind).pending.append(self.gpa, .{ .text = owned, .images = copy });
         self.bytes += amount;
     }
-    pub fn snapshot(self: *Inbox, arena: Allocator, clear: bool) !Snapshot {
+    pub fn clear(self: *Inbox) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.discard();
+    }
+    pub fn snapshot(self: *Inbox, arena: Allocator, discard_after_copy: bool) !Snapshot {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
-        if (clear) self.discard();
+        if (discard_after_copy) self.discard();
         return result;
     }
 

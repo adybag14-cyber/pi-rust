@@ -8,6 +8,27 @@ const Io = std.Io;
 
 pub const ReadTool = enum { read, grep, find, ls };
 
+pub const QueueKind = agent.inbox.Kind;
+pub const QueueMode = agent.inbox.Mode;
+
+/// Binary attachments, not paths or URLs. Bytes need only outlive the call.
+pub const Input = struct {
+    text: []const u8 = "",
+    images: []const []const u8 = &.{},
+};
+
+/// Only queued text is copied here. Image-only inputs have empty text.
+pub const QueueSnapshot = struct {
+    memory: std.heap.ArenaAllocator,
+    steering: []const []const u8,
+    follow_up: []const []const u8,
+
+    pub fn deinit(self: *QueueSnapshot) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const Options = struct {
     /// Borrowed for the session's lifetime. Its transport is the caller's choice.
     client: ai.ModelClient,
@@ -25,6 +46,12 @@ pub const Options = struct {
     tools: []const ReadTool = &.{},
     max_turns: usize = 16,
     stream: bool = true,
+    allow_images: bool = false,
+    retry: agent.loop.RetryPolicy = .{},
+    /// Optional USD per million tokens. A copy is validated at construction.
+    cost: ?ai.pricing.Rates = null,
+    steering_mode: QueueMode = .@"one-at-a-time",
+    follow_up_mode: QueueMode = .@"one-at-a-time",
     auto_compact: bool = false,
     compaction: agent.budget.Policy = .{},
 };
@@ -42,6 +69,9 @@ pub const Event = struct {
     is_error: bool,
     usage: ?ai.Usage,
     compaction: ?agent.compaction.Result,
+    attempt: usize = 0,
+    max_attempts: usize = 0,
+    delay_ms: usize = 0,
 };
 
 pub const Listener = struct {
@@ -61,6 +91,9 @@ pub const Listener = struct {
             .is_error = value.is_error,
             .usage = if (value.entry) |e| e.usage else null,
             .compaction = value.compacted,
+            .attempt = value.attempt,
+            .max_attempts = value.max_attempts,
+            .delay_ms = value.delay_ms,
         });
     }
 };
@@ -159,6 +192,14 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     var owned = std.heap.ArenaAllocator.init(gpa);
     errdefer owned.deinit();
     const a = owned.allocator();
+    if (!options.retry.valid()) return error.InvalidRetryPolicy;
+    var prices: ?ai.pricing.PriceBook = null;
+    if (options.cost) |rates| {
+        try rates.validate();
+        var copy = rates;
+        if (rates.tiers) |tiers| copy.tiers = try a.dupe(ai.pricing.Tier, tiers);
+        prices = .{ .rates = copy, .source = .local };
+    }
     const cwd = try a.dupe(u8, options.cwd);
     const dir = try a.dupe(u8, options.directory orelse "");
     var store = try agent.session.Store.open(gpa, io, cwd, dir, .{
@@ -175,6 +216,9 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .api = try copied(a, options.api),
         .model = try copied(a, options.model),
         .stream = options.stream,
+        .block_images = !options.allow_images,
+        .retry = options.retry,
+        .price_book = prices,
         .max_turns = options.max_turns,
         .auto_compact = options.auto_compact,
         .compaction = options.compaction,
@@ -188,13 +232,18 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .client = options.client,
         .store = store,
         .config = config,
-        .queue = .{ .gpa = gpa, .io = io },
+        .queue = .{
+            .gpa = gpa,
+            .io = io,
+            .steering = .{ .mode = options.steering_mode },
+            .follow = .{ .mode = options.follow_up_mode },
+        },
     };
 }
 
 /// One owner. Do not copy, move or deinitialize while running. This synchronous
-/// facade does not spawn threads. From a listener, use only steer, followUp,
-/// abort or pending; do not mutate session fields directly.
+/// facade does not spawn threads. From a listener, use only queue operations
+/// (except clearQueue) and abort. Do not mutate session fields directly.
 pub const AgentSession = struct {
     gpa: Allocator,
     io: Io,
@@ -217,8 +266,22 @@ pub const AgentSession = struct {
     /// The caller owns the returned RunResult; call result.deinit(gpa).
     /// Prompt text is literal. Slash commands and file references are not run.
     pub fn prompt(self: *AgentSession, text: []const u8, listener: ?Listener) !agent.RunResult {
+        return self.promptInput(.{ .text = text }, listener);
+    }
+
+    fn prepare(self: *AgentSession, arena: Allocator, input: Input) ![]const ai.images.Image {
+        if (input.images.len == 0 or input.text.len != 0) try validate(input.text);
+        if (input.images.len > 0 and self.config.block_images) return error.ImagesBlocked;
+        var builder: ai.images.Builder = .{};
+        for (input.images) |bytes| try builder.add(arena, bytes);
+        return builder.items.items;
+    }
+
+    pub fn promptInput(self: *AgentSession, input: Input, listener: ?Listener) !agent.RunResult {
         if (self.running) return error.AgentBusy;
-        try validate(text);
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const images = try self.prepare(scratch.allocator(), input);
         self.running = true;
         defer self.running = false;
         const branch = try self.store.session.branchEntries(self.gpa);
@@ -227,19 +290,40 @@ pub const AgentSession = struct {
         defer self.queue.finish();
         var config = self.config;
         config.inbox = &self.queue;
+        config.input_images = images;
         var observer = listener;
         const ctx: ?*anyopaque = if (observer) |*value| value else null;
-        return agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, text, config, if (listener != null) Listener.dispatch else null, ctx);
+        return agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (listener != null) Listener.dispatch else null, ctx);
     }
 
     pub fn steer(self: *AgentSession, text: []const u8) !void {
-        try validate(text);
-        try self.queue.push(.steer, text, true);
+        try self.queueInput(.steer, .{ .text = text });
     }
 
     pub fn followUp(self: *AgentSession, text: []const u8) !void {
-        try validate(text);
-        try self.queue.push(.followUp, text, true);
+        try self.queueInput(.followUp, .{ .text = text });
+    }
+
+    pub fn queueInput(self: *AgentSession, kind: QueueKind, input: Input) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const images = try self.prepare(scratch.allocator(), input);
+        try self.queue.pushInput(kind, input.text, images, true);
+    }
+
+    pub fn setQueueMode(self: *AgentSession, kind: QueueKind, mode: QueueMode) void {
+        self.queue.setMode(kind, mode);
+    }
+
+    pub fn queueMode(self: *AgentSession, kind: QueueKind) QueueMode {
+        return self.queue.modeFor(kind);
+    }
+
+    pub fn getQueue(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const snapshot = try self.queue.snapshot(memory.allocator(), false);
+        return .{ .memory = memory, .steering = snapshot.steering, .follow_up = snapshot.followUp };
     }
 
     pub fn abort(self: *AgentSession) bool {
@@ -252,9 +336,7 @@ pub const AgentSession = struct {
 
     pub fn clearQueue(self: *AgentSession) !void {
         if (self.running) return error.AgentBusy;
-        var temp = std.heap.ArenaAllocator.init(self.gpa);
-        defer temp.deinit();
-        _ = try self.queue.snapshot(temp.allocator(), true);
+        self.queue.clear();
     }
 
     pub fn contextUsage(self: *AgentSession) !agent.budget.Usage {
@@ -580,4 +662,97 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
     try session.clearQueue();
     try session.newSession();
     try std.testing.expect(try session.compact(.{}) == null);
+}
+
+test "SDK validates opt-ins and copies an image queue without exposing payloads" {
+    const Fixture = struct {
+        session: *AgentSession,
+        queued: ?QueueSnapshot = null,
+        err: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, e: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (e.kind != .user or self.queued != null or self.err != null) return;
+            self.add() catch |err| {
+                self.err = err;
+            };
+        }
+
+        fn add(self: *@This()) !void {
+            try self.session.steer("one");
+            try self.session.queueInput(.steer, .{ .text = "two", .images = &.{"GIF89a0000"} });
+            try self.session.followUp("after");
+            self.queued = try self.session.getQueue(std.testing.allocator);
+        }
+    };
+    const t = std.testing;
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator,
+        \\[{"content":"first","expect":{"last_images":1}},
+        \\ {"content":"second","expect":{"last_images":1,"last_contains":"two","roles":["assistant","user","user"]}},
+        \\ {"content":"third","expect":{"last_images":0,"last_contains":"after"}}]
+    );
+    defer mock.deinit(t.allocator);
+    const input = Input{ .images = &.{"GIF89a0000"} };
+    var plain = try createAgentSession(t.allocator, t.io, .{ .client = mock.client() });
+    defer plain.deinit();
+    try t.expectError(error.ImagesBlocked, plain.promptInput(input, null));
+    try t.expectError(error.ImagesBlocked, plain.queueInput(.followUp, input));
+    var s = try createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .allow_images = true, .steering_mode = .all });
+    defer s.deinit();
+    try t.expectError(error.UnsupportedImage, s.promptInput(.{ .images = &.{"abc"} }, null));
+    try t.expectEqual(QueueMode.all, s.queueMode(.steer));
+    try t.expectEqual(QueueMode.@"one-at-a-time", s.queueMode(.followUp));
+    var fixture = Fixture{ .session = &s };
+    defer if (fixture.queued) |*snapshot| snapshot.deinit();
+    var result = try s.promptInput(input, .{ .context = &fixture, .receive = Fixture.receive });
+    defer result.deinit(t.allocator);
+    if (fixture.err) |err| return err;
+    try t.expectEqual(3, result.turns);
+    try t.expectEqualStrings("third", result.final_text);
+    try t.expectEqual(0, s.pending());
+    s.setQueueMode(.steer, .@"one-at-a-time");
+    try t.expectEqual(QueueMode.@"one-at-a-time", s.queueMode(.steer));
+    try t.expectEqualStrings("two", fixture.queued.?.steering[1]);
+    try t.expectEqualStrings("after", fixture.queued.?.follow_up[0]);
+    const json = try s.exportJsonl(t.allocator);
+    defer t.allocator.free(json);
+    try t.expectEqual(2, std.mem.count(u8, json, "omitted from history"));
+    try t.expect(std.mem.indexOf(u8, json, "R0lGODlh") == null);
+}
+
+test "SDK uses copied tier rates and reports opt-in retry facts" {
+    const Fixture = struct {
+        started: bool = false,
+        done: bool = false,
+        fn receive(raw: ?*anyopaque, e: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (e.kind == .auto_retry_start) self.started = e.attempt == 1 and e.max_attempts == 1 and e.delay_ms == 10;
+            if (e.kind == .auto_retry_end) self.done = self.started and e.attempt == 1 and !e.is_error;
+        }
+    };
+    const t = std.testing;
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator,
+        \\[{"failure":"rate_limit"},{"content":"ok","usage":{"input":100,"output":5}}]
+    );
+    defer mock.deinit(t.allocator);
+    try t.expectError(error.InvalidModelCost, createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .cost = .{ .input = -1, .output = 1 } }));
+    try t.expectError(error.InvalidRetryPolicy, createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .retry = .{ .max_retries = 10 } }));
+    var tiers = [_]ai.pricing.Tier{.{ .inputTokensAbove = 99, .input = 2, .output = 4 }};
+    var s = try createAgentSession(t.allocator, t.io, .{
+        .client = mock.client(),
+        .cost = .{ .input = 1, .output = 1, .tiers = &tiers },
+        .retry = .{ .enabled = true, .max_retries = 1, .base_delay_ms = 10 },
+    });
+    defer s.deinit();
+    tiers[0].input = 99;
+    var state: Fixture = .{};
+    var result = try s.prompt("hi", .{ .context = &state, .receive = Fixture.receive });
+    defer result.deinit(t.allocator);
+    try t.expect(state.done);
+    try t.expectEqual(2, result.turns);
+    var history = try s.getMessages(t.allocator);
+    defer history.deinit();
+    const cost = history.entries[1].usage.?.cost.?;
+    try t.expect(cost.estimateSource.? == .local);
+    try t.expectApproxEqAbs(@as(f64, 0.00022), cost.total, 1e-10);
 }
