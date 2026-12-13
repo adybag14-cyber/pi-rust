@@ -31,6 +31,7 @@ pub const Args = struct {
     tools: ?[]const []const u8 = null,
     exclude_tools: ?[]const []const u8 = null,
     no_tools: bool = false,
+    no_images: bool = false,
     read_only: bool = false,
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
@@ -162,6 +163,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.fork = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--read-only")) {
             result.read_only = true;
+        } else if (std.mem.eql(u8, arg, "--no-images")) {
+            result.no_images = true;
         } else if (std.mem.eql(u8, arg, "--no-tools") or std.mem.eql(u8, arg, "-nt")) {
             result.no_tools = true;
         } else if (std.mem.eql(u8, arg, "--no-builtin-tools") or std.mem.eql(u8, arg, "-nbt")) {
@@ -322,7 +325,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -a, --approve              Trust project-local .pi resources
         \\  -na, --no-approve          Ignore project-local resources (default)
         \\  --mock-script <file>       Scripted mock model JSON
-        \\  @file                      Include file contents in prompt
+        \\  --no-images                Reject image attachments
+        \\  @file                      Attach UTF-8 text or PNG/JPEG/GIF/WebP
         \\
         \\Env:
         \\  OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY, GEMINI_API_KEY,

@@ -209,8 +209,15 @@ fn start(init: std.process.Init) !void {
     defer if (owned_context) |p| gpa.free(p);
 
     // Explicit attachments must not silently disappear.
+    const block_images = cli.no_images or settings.block_images;
+    var pictures = ai.images.Builder{};
     for (cli.file_args.items) |fp| {
         const data = try std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024));
+        if (ai.images.identify(data) != null) {
+            if (block_images) return error.ImagesBlocked;
+            try pictures.add(arena, data);
+            continue;
+        }
         if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.BinaryAttachmentNotSupported;
         const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ fp, data });
         try cli.messages.append(arena, labeled);
@@ -221,6 +228,7 @@ fn start(init: std.process.Init) !void {
         if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| try cli.messages.append(arena, text);
     }
 
+    if (pictures.items.items.len != 0 and cli.messages.items.len == 0) try cli.messages.append(arena, "Describe the attached image(s).");
     // Tool filter (--no-builtin-tools disables the built-in suite)
     const selected = settings.tools orelse &coding.settings.default_tools;
     const tool_filter = agent.tools.ToolFilter{
@@ -314,6 +322,8 @@ fn start(init: std.process.Init) !void {
         .system_prompt = owned_system.?,
         .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
+        .input_images = pictures.items.items,
+        .block_images = block_images,
         .shell_env = if (shell_env) |*env| env else null,
         .verbose = cli.verbose,
         .stream = cli.stream,
@@ -405,6 +415,7 @@ fn start(init: std.process.Init) !void {
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
         try runOne(gpa, io, cwd, client, sess, prompt, agent_cfg, cli.verbose);
+        agent_cfg.input_images = &.{};
         try store.save(io);
     }
 

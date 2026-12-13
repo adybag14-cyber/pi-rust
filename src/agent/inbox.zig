@@ -3,17 +3,31 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const List = std.ArrayList([]const u8);
+const media = @import("../ai/images.zig");
+const List = std.ArrayList(Pending);
+
+pub const Pending = struct {
+    text: []const u8,
+    images: []const media.Image,
+
+    fn size(self: Pending) usize {
+        return self.text.len +| media.encodedSize(self.images);
+    }
+    fn deinit(self: Pending, a: Allocator) void {
+        a.free(self.text);
+        media.free(a, self.images);
+    }
+};
 
 pub const Mode = enum { all, @"one-at-a-time" };
 pub const Kind = enum { steer, followUp };
 
 pub const Batch = struct {
-    items: []const []const u8,
+    items: []const Pending,
     allocator: Allocator,
 
     pub fn deinit(self: Batch) void {
-        for (self.items) |item| self.allocator.free(item);
+        for (self.items) |item| item.deinit(self.allocator);
         self.allocator.free(self.items);
     }
 };
@@ -28,12 +42,12 @@ const Channel = struct {
     mode: Mode = .@"one-at-a-time",
 
     fn discard(self: *Channel, a: Allocator) void {
-        for (self.pending.items) |item| a.free(item);
+        for (self.pending.items) |item| item.deinit(a);
         self.pending.clearRetainingCapacity();
     }
     fn copy(self: *Channel, arena: Allocator) ![]const []const u8 {
         const items = try arena.alloc([]const u8, self.pending.items.len);
-        for (self.pending.items, 0..) |item, i| items[i] = try arena.dupe(u8, item);
+        for (self.pending.items, 0..) |item, i| items[i] = try arena.dupe(u8, item.text);
         return items;
     }
 };
@@ -108,16 +122,22 @@ pub const Inbox = struct {
         return if (kind == .steer) &self.steering else &self.follow;
     }
     pub fn push(self: *Inbox, kind: Kind, text: []const u8, require_busy: bool) !void {
+        return self.pushInput(kind, text, &.{}, require_busy);
+    }
+    pub fn pushInput(self: *Inbox, kind: Kind, text: []const u8, images: []const media.Image, require_busy: bool) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (require_busy and !self.busy()) return error.TurnAlreadyFinished;
         if (self.busy() and self.aborted()) return error.Aborting;
-        if (text.len == 0) return error.EmptyPrompt;
-        if (self.len() >= 64 or text.len > 8 * 1024 * 1024 - self.bytes) return error.QueueFull;
+        if (text.len == 0 and images.len == 0) return error.EmptyPrompt;
+        const amount = text.len +| media.encodedSize(images);
+        if (self.len() >= 64 or amount > 8 * 1024 * 1024 - self.bytes) return error.QueueFull;
         const owned = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(owned);
-        try self.channel(kind).pending.append(self.gpa, owned);
-        self.bytes += text.len;
+        const copy = try media.clone(self.gpa, images);
+        errdefer media.free(self.gpa, copy);
+        try self.channel(kind).pending.append(self.gpa, .{ .text = owned, .images = copy });
+        self.bytes += amount;
     }
     pub fn snapshot(self: *Inbox, arena: Allocator, clear: bool) !Snapshot {
         self.mu.lockUncancelable(self.io);
@@ -140,10 +160,10 @@ pub const Inbox = struct {
             return null;
         }
         const n = if (selected.mode == .all) selected.pending.items.len else 1;
-        const batch = try self.gpa.alloc([]const u8, n);
+        const batch = try self.gpa.alloc(Pending, n);
         for (batch) |*item| {
             item.* = selected.pending.orderedRemove(0);
-            self.bytes -= item.len;
+            self.bytes -= item.size();
         }
         return .{ .allocator = self.gpa, .items = batch };
     }
@@ -161,7 +181,7 @@ test "steering precedes follow-up, drains by mode, clear copies into request mem
     queue.setMode(.steer, .all);
     const batch = (try queue.pop(false)).?;
     defer batch.deinit();
-    try std.testing.expectEqualStrings("second", batch.items[1]);
+    try std.testing.expectEqualStrings("second", batch.items[1].text);
     try std.testing.expect(try queue.pop(false) == null);
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();

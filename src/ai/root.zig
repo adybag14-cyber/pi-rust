@@ -1,6 +1,7 @@
 //! AI package: multi-provider model clients.
 const std = @import("std");
 
+pub const images = @import("images.zig");
 pub const sse = @import("sse.zig");
 pub const transport = @import("transport.zig");
 pub const wire = @import("wire.zig");
@@ -55,6 +56,7 @@ pub const ModelResponse = struct {
 };
 
 pub const ChatMessage = struct {
+    images: []const images.Image = &.{},
     role: []const u8,
     content: []const u8,
     tool_call_id: ?[]const u8 = null,

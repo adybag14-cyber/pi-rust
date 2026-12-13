@@ -13,6 +13,8 @@ pub const default_system_prompt =
 
 pub const AgentConfig = struct {
     max_turns: usize = 16,
+    input_images: []const ai.images.Image = &.{},
+    block_images: bool = false,
     auto_compact: bool = false,
     inbox: ?*Inbox = null,
     system_prompt: []const u8 = default_system_prompt,
@@ -70,22 +72,45 @@ pub const RunResult = struct {
     }
 };
 
-fn appendUser(io: Io, sess: *session_mod.Session, user_message: []const u8, on_event: ?EventHandler, event_ctx: ?*anyopaque) !void {
+/// Live image payloads stay outside Session. Associate them with the exact
+/// user entry throughout a tool loop/steering run and release at agent_end.
+const Attachments = struct {
+    const Input = struct { text_len: usize, images: []const ai.images.Image };
+    arena: std.mem.Allocator,
+    by_id: std.StringHashMapUnmanaged(Input) = .empty,
+    bytes: usize = 0,
+    blocked: bool,
+};
+
+fn appendUser(io: Io, sess: *session_mod.Session, user_message: []const u8, images: []const ai.images.Image, media: *Attachments, on_event: ?EventHandler, event_ctx: ?*anyopaque) !void {
+    var content = user_message;
+    var copied: []const ai.images.Image = &.{};
+    if (images.len != 0) {
+        if (media.blocked) return error.ImagesBlocked;
+        const n = ai.images.encodedSize(images);
+        if (n > ai.images.max_session_bytes - media.bytes) return error.ImageLimitExceeded;
+        media.bytes += n;
+        try media.by_id.ensureUnusedCapacity(media.arena, 1);
+        copied = try ai.images.clone(media.arena, images);
+        content = try std.fmt.allocPrint(media.arena, "{s}{s}[{d} image attachment(s) omitted from history]", .{ user_message, if (user_message.len > 0) "\n" else "", images.len });
+    }
     const parent = sess.lastEntryId();
     const user_id = try sess.append(.{
         .id = "",
         .parent_id = parent,
         .role = "user",
-        .content = user_message,
+        .content = content,
         .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
     });
-    emit(on_event, event_ctx, .{ .kind = .user, .text = user_message, .entry = sess.entry(user_id) });
+    const entry = sess.entry(user_id).?;
+    if (copied.len != 0) media.by_id.putAssumeCapacityNoClobber(entry.id, .{ .text_len = user_message.len, .images = copied });
+    emit(on_event, event_ctx, .{ .kind = .user, .text = content, .entry = entry });
 }
 
-fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, on_event: ?EventHandler, ctx: ?*anyopaque) !bool {
+fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, media: *Attachments, on_event: ?EventHandler, ctx: ?*anyopaque) !bool {
     const batch = try q.pop(final) orelse return false;
     defer batch.deinit();
-    for (batch.items) |text| try appendUser(io, sess, text, on_event, ctx);
+    for (batch.items) |item| try appendUser(io, sess, item.text, item.images, media, on_event, ctx);
     return true;
 }
 
@@ -112,7 +137,10 @@ pub fn run(
             }
         }
     }
-    try appendUser(io, sess, user_message, on_event, event_ctx);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images };
+    try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
 
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
     defer gpa.free(schemas);
@@ -123,7 +151,7 @@ pub fn run(
 
     while (turns < config.max_turns) : (turns += 1) {
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
-        const chat = try buildChatMessages(gpa, sess, config);
+        const chat = try buildChatMessages(gpa, sess, config, &media);
         defer freeChatMessages(gpa, chat);
 
         var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox };
@@ -166,7 +194,7 @@ pub fn run(
                         turns += 1;
                         break;
                     }
-                } else if (try receiveQueued(io, sess, q, true, on_event, event_ctx)) continue;
+                } else if (try receiveQueued(io, sess, q, true, &media, on_event, event_ctx)) continue;
             }
             emit(on_event, event_ctx, .{ .kind = .done, .text = last_text });
             return .{
@@ -207,7 +235,7 @@ pub fn run(
         }
         if (config.inbox) |q| {
             if (q.aborted()) return error.Aborted;
-            if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, on_event, event_ctx);
+            if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx);
         }
     }
 
@@ -223,7 +251,7 @@ fn emit(handler: ?EventHandler, ctx: ?*anyopaque, event: AgentEvent) void {
     if (handler) |h| h(ctx, event);
 }
 
-fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig) ![]ai.ChatMessage {
+fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig, media: *const Attachments) ![]ai.ChatMessage {
     var list: std.ArrayList(ai.ChatMessage) = .empty;
     errdefer list.deinit(gpa);
 
@@ -244,9 +272,11 @@ fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config:
         if (std.mem.eql(u8, e.role, "user") or std.mem.eql(u8, e.role, "assistant") or
             std.mem.eql(u8, e.role, "tool") or std.mem.eql(u8, e.role, "system"))
         {
+            const attached = media.by_id.get(e.id);
             try list.append(gpa, .{
                 .role = e.role,
-                .content = e.content,
+                .content = if (attached) |input| e.content[0..input.text_len] else e.content,
+                .images = if (attached) |input| input.images else &.{},
                 .tool_call_id = e.tool_call_id,
                 .tool_calls_json = e.tool_calls_json,
                 .tool_name = e.tool_name,

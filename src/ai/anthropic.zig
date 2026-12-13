@@ -176,6 +176,19 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
                 }, .{}, w);
             }
             try w.writeAll("]}");
+        } else if (msg.images.len != 0) {
+            if (!std.mem.eql(u8, msg.role, "user")) return error.InvalidImageRole;
+            try w.writeAll("{\"role\":\"user\",\"content\":[");
+            if (msg.content.len != 0) try std.json.Stringify.value(.{ .type = "text", .text = msg.content }, .{}, w);
+            for (msg.images, 0..) |img, j| {
+                if (msg.content.len != 0 or j > 0) try w.writeByte(',');
+                try std.json.Stringify.value(.{ .type = "image", .source = .{
+                    .type = "base64",
+                    .media_type = img.format.mime(),
+                    .data = img.data,
+                } }, .{}, w);
+            }
+            try w.writeAll("]}");
         } else {
             try std.json.Stringify.value(.{ .role = msg.role, .content = msg.content }, .{}, w);
         }

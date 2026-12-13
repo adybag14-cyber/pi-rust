@@ -10,10 +10,37 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+const Part = struct {
+    type: []const u8,
+    text: ?[]const u8 = null,
+    image_url: ?[]const u8 = null,
+};
+
+const Content = union(enum) {
+    text: []const u8,
+    parts: []const Part,
+
+    pub fn jsonStringify(self: Content, out: *std.json.Stringify) !void {
+        switch (self) {
+            .text => |plain| try out.write(plain),
+            .parts => |parts| try out.write(parts),
+        }
+    }
+
+    fn fromMessage(arena: Allocator, msg: ai.ChatMessage) !Content {
+        if (msg.images.len == 0) return .{ .text = msg.content };
+        if (!eq(msg.role, "user")) return error.InvalidImageRole;
+        var parts: std.ArrayList(Part) = .empty;
+        if (msg.content.len > 0) try parts.append(arena, .{ .type = "input_text", .text = msg.content });
+        for (msg.images) |img| try parts.append(arena, .{ .type = "input_image", .image_url = try img.url(arena) });
+        return .{ .parts = parts.items };
+    }
+};
+
 const Item = struct {
     type: []const u8,
     role: ?[]const u8 = null,
-    content: ?[]const u8 = null,
+    content: ?Content = null,
     call_id: ?[]const u8 = null,
     output: ?[]const u8 = null,
     name: ?[]const u8 = null,
@@ -50,7 +77,7 @@ pub fn requestBody(gpa: Allocator, model: []const u8, messages: []const ai.ChatM
             if (m.content.len != 0 or m.tool_calls_json == null) try input.append(arena, .{
                 .type = "message",
                 .role = m.role,
-                .content = m.content,
+                .content = try Content.fromMessage(arena, m),
             });
             if (m.tool_calls_json) |json| {
                 if (!eq(m.role, "assistant")) return error.InvalidToolRole;

@@ -126,6 +126,7 @@ const Model = @import("models.zig").Model;
 const Running = struct {
     storage: std.heap.ArenaAllocator,
     prompt: []const u8,
+    images: []const ai.images.Image,
     id: []const u8,
     name: []const u8,
     path: ?[]const u8,
@@ -162,24 +163,24 @@ pub const Server = struct {
         defer self.queue.finish();
         var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
         defer scratch.deinit();
-        try self.executePrompt(scratch.allocator(), self.current.?.prompt);
+        try self.executePrompt(scratch.allocator(), self.current.?.prompt, self.current.?.images);
     }
-    fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8) !void {
+    fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
-        self.runPrompt(arena, prompt) catch |err| {
+        self.runPrompt(arena, prompt, images) catch |err| {
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
             try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
         };
     }
 
-    fn start(self: *Server, req: Request, arena: Allocator, prompt: []const u8) !void {
+    fn start(self: *Server, req: Request, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const sess = &self.store.session;
         self.queue.begin((try sess.branchEntries(arena)).len);
         if (!self.concurrent) {
             defer self.queue.finish();
             try req.ok(.{ .disposition = "started" });
-            return self.executePrompt(arena, prompt);
+            return self.executePrompt(arena, prompt, images);
         }
         // Preflight may fail, so do not acknowledge until a worker exists. Its
         // gate orders the response before the first emitted agent event.
@@ -189,10 +190,11 @@ pub const Server = struct {
             errdefer storage.deinit();
             const a = storage.allocator();
             const owned = try a.dupe(u8, prompt);
+            const owned_images = try ai.images.clone(a, images);
             const id = try a.dupe(u8, sess.id);
             const name = try a.dupe(u8, sess.name);
             const path = if (self.store.path) |p| try a.dupe(u8, p) else null;
-            self.current = .{ .storage = storage, .prompt = owned, .id = id, .name = name, .path = path };
+            self.current = .{ .storage = storage, .prompt = owned, .images = owned_images, .id = id, .name = name, .path = path };
             errdefer self.current = null;
             self.ready.reset();
             self.worker = try self.live.io.concurrent(background, .{self});
@@ -320,17 +322,22 @@ pub const Server = struct {
             return req.ok({});
         }
         if (eq(cmd, "prompt") or eq(cmd, "steer") or eq(cmd, "follow_up")) {
-            const prompt = try live_state.expand(self.live, arena, try str(obj, "message"), self.provider);
-            if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return error.EmptyPrompt;
-            if (obj.object.get("images")) |images| if (images != .array or images.array.items.len > 0) return error.ImagesNotSupported;
+            const images = if (obj.object.get("images")) |value|
+                try ai.images.fromRpc(arena, value, self.live.agent_cfg.block_images)
+            else
+                &[_]ai.images.Image{};
+            const text = try field(obj, "message");
+            if (text != .string) return error.ExpectedNonEmptyString;
+            const prompt = try live_state.expand(self.live, arena, text.string, self.provider);
+            if (images.len == 0 and std.mem.trim(u8, prompt, " \t\r\n").len == 0) return error.EmptyPrompt;
             const is_prompt = eq(cmd, "prompt");
             const behavior = if (obj.object.contains("streamingBehavior"))
                 std.meta.stringToEnum(agent.inbox.Kind, try str(obj, "streamingBehavior")) orelse return error.InvalidQueueBehavior
             else
                 null;
-            if (is_prompt and !running) return self.start(req, arena, prompt);
+            if (is_prompt and !running) return self.start(req, arena, prompt, images);
             const kind: agent.inbox.Kind = if (is_prompt) behavior orelse return error.AlreadyStreaming else if (eq(cmd, "steer")) .steer else .followUp;
-            try self.queue.push(kind, prompt, is_prompt);
+            try self.queue.pushInput(kind, prompt, images, is_prompt);
             return req.ok(.{ .disposition = "queued" });
         }
         // No other handler may access the mutable session/client while the
@@ -503,13 +510,14 @@ pub const Server = struct {
         });
     }
 
-    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8) !void {
+    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
         var events = Events{ .arena = arena, .io = io, .queue = &self.queue };
         try send(io, .{ .type = "agent_start" });
         try send(io, .{ .type = "turn_start" });
         var cfg = self.live.agent_cfg.*;
         cfg.inbox = &self.queue;
+        cfg.input_images = images;
         var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, cfg, Events.accept, &events) catch |err| {
             // Preserve completed calls and tool results across provider failures.
             try self.store.save(io);

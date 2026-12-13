@@ -119,7 +119,18 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
         try w.writeAll("{\"role\":");
         try std.json.Stringify.value(msg.role, .{}, w);
         try w.writeAll(",\"content\":");
-        try std.json.Stringify.value(msg.content, .{}, w);
+        if (msg.images.len == 0) {
+            try std.json.Stringify.value(msg.content, .{}, w);
+        } else {
+            if (!std.mem.eql(u8, msg.role, "user")) return error.InvalidImageRole;
+            try w.writeByte('[');
+            if (msg.content.len != 0) try std.json.Stringify.value(.{ .type = "text", .text = msg.content }, .{}, w);
+            for (msg.images, 0..) |img, j| {
+                if (msg.content.len != 0 or j > 0) try w.writeByte(',');
+                try std.json.Stringify.value(.{ .type = "image_url", .image_url = .{ .url = try img.url(tmp.allocator()) } }, .{}, w);
+            }
+            try w.writeByte(']');
+        }
         if (msg.tool_call_id) |tid| {
             try w.writeAll(",\"tool_call_id\":");
             try std.json.Stringify.value(tid, .{}, w);

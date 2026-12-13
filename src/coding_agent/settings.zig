@@ -18,6 +18,7 @@ pub const Settings = struct {
     enabled_models: ?[]const []const u8 = null,
     max_turns: usize = 16,
     auto_compaction: bool = false,
+    block_images: bool = false,
 
     pub fn deinit(self: *Settings, gpa: Allocator) void {
         if (self.model) |m| gpa.free(m);
@@ -106,6 +107,14 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     if (obj.get("maxTurns") orelse obj.get("max_turns")) |v| {
         if (v != .integer or v.integer <= 0 or v.integer > 10000) return error.InvalidTurnLimit;
         s.max_turns = @intCast(v.integer);
+    }
+    if (obj.get("images")) |v| {
+        if (v != .object) return error.InvalidImagesSetting;
+        if (v.object.get("blockImages")) |item| {
+            if (item != .bool) return error.InvalidImagesSetting;
+            // A project cannot undo a global no-images rule.
+            s.block_images = s.block_images or item.bool;
+        }
     }
     if (obj.get("compaction")) |v| {
         if (v != .object) return error.InvalidCompaction;

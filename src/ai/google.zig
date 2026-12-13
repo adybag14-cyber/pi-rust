@@ -114,8 +114,12 @@ pub fn buildRequestBody(gpa: Allocator, model: []const u8, messages: []const ai.
         }
         const assistant = std.mem.eql(u8, msg.role, "assistant");
         try w.writeAll(if (assistant) "{\"role\":\"model\",\"parts\":[" else "{\"role\":\"user\",\"parts\":[");
-        if (msg.content.len > 0 or msg.tool_calls_json == null) {
-            try std.json.Stringify.value(.{ .text = msg.content }, opts, w);
+        const emit_text = msg.content.len > 0 or (msg.tool_calls_json == null and msg.images.len == 0);
+        if (emit_text) try std.json.Stringify.value(.{ .text = msg.content }, opts, w);
+        if (msg.images.len > 0 and !std.mem.eql(u8, msg.role, "user")) return error.InvalidImageRole;
+        for (msg.images, 0..) |img, j| {
+            if (emit_text or j > 0) try w.writeByte(',');
+            try std.json.Stringify.value(.{ .inlineData = .{ .mimeType = img.format.mime(), .data = img.data } }, opts, w);
         }
         if (msg.tool_calls_json) |raw| {
             if (!assistant) return error.InvalidToolRole;

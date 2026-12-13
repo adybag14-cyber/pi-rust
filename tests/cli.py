@@ -1,5 +1,6 @@
 """Black-box, offline checks (loopback fixtures only). Run: zig build test-cli."""
 
+import base64
 import http.server
 import json
 import os
@@ -13,6 +14,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PI = ROOT / "zig-out" / "bin" / ("pi.exe" if os.name == "nt" else "pi")
 PI = Path(os.environ.get("PI_TEST_BIN", DEFAULT_PI)).resolve()
+
+
+# A one-pixel PNG. Deliberately a data fixture rather than a URL or a user file.
+PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+IMAGE = {"type": "image", "mimeType": "image/png", "data": PIXEL}
 
 
 class Cli(unittest.TestCase):
@@ -156,6 +162,85 @@ class Cli(unittest.TestCase):
             self.assertIn(token, c)
         for token in ("context-token", "manual-skill-token", "body-not-system-token", "local-system-token"):
             self.assertNotIn(token, c)
+
+    def test_image_routing_and_transcript_redaction(self):
+        (self.root / "pixel.png").write_bytes(base64.b64decode(PIXEL))
+        cases = [
+            (("openai",), {"choices": [{"message": {"content": "done"}}]}),
+            (("openai", "--api", "openai-responses"),
+             {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}]}),
+            (("anthropic",), {"content": [{"type": "text", "text": "done"}]}),
+            (("google",), {"candidates": [{"content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"}]}),
+        ]
+        for i, (provider, reply) in enumerate(cases):
+            with self.subTest(provider=provider):
+                url, seen = self.endpoint([(200, reply), (200, reply)])
+                path = self.root / f"image-{i}.jsonl"
+                out = self.pi("--provider", *provider, "--base-url", url, "--api-key", "dummy",
+                              "--session", path, "-i", "describe", "@pixel.png",
+                              stdin="second prompt\n/quit\n", mock=False)
+                self.assertNotIn(PIXEL, out.stdout + out.stderr)
+                self.assertNotIn(PIXEL, path.read_text(encoding="utf-8"))
+                self.assertIn("omitted from history", self.rows(path)[1]["content"])
+                first, second = [entry[2] for entry in seen]
+                self.assertNotIn(PIXEL, json.dumps(second))
+                data_url = "data:image/png;base64," + PIXEL
+                if i == 0:
+                    text, image = first["messages"][-1]["content"]
+                    self.assertEqual(image, {"type": "image_url", "image_url": {"url": data_url}})
+                elif i == 1:
+                    text, image = first["input"][0]["content"]
+                    self.assertEqual(image, {"type": "input_image", "image_url": data_url})
+                elif i == 2:
+                    text, image = first["messages"][-1]["content"]
+                    self.assertEqual(image["source"], {"type": "base64", "media_type": "image/png", "data": PIXEL})
+                else:
+                    text, image = first["contents"][-1]["parts"]
+                    self.assertEqual(image["inlineData"], {"mimeType": "image/png", "data": PIXEL})
+                self.assertEqual(text["text"], "describe")
+
+    def test_rpc_image_queue_replay_and_end_of_turn_redaction(self):
+        answer = {"choices": [{"message": {"content": "ok"}}]}
+        url, seen = self.endpoint([(200, answer)] * 3)
+        requests = [
+            {"type": "follow_up", "message": "follow", "images": [IMAGE]},
+            {"type": "prompt", "message": "initial", "images": [IMAGE]},
+            {"type": "get_messages"},
+            {"type": "prompt", "message": "independent"},
+        ]
+        result = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                         "--no-session", "--mode", "rpc", mock=False, stdin="".join(json.dumps(r) + "\n" for r in requests))
+        self.assertNotIn(PIXEL, result.stdout + result.stderr)
+        self.assertEqual([json.dumps(row[2]).count(PIXEL) for row in seen], [1, 2, 0])
+
+    def test_rpc_async_image_only_prompt_owns_bytes_until_worker_exits(self):
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})])
+        result = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                         "--no-session", "--mode", "rpc", "--rpc-async", mock=False,
+                         stdin=json.dumps({"type": "prompt", "message": "", "images": [IMAGE]}) + "\n")
+        self.assertNotIn(PIXEL, result.stdout + result.stderr)
+        self.assertEqual(seen[0][2]["messages"][-1]["content"][0]["image_url"]["url"],
+                         "data:image/png;base64," + PIXEL)
+
+    def test_reject_bad_and_blocked_images_before_provider(self):
+        (self.root / "pixel.png").write_bytes(base64.b64decode(PIXEL))
+        url, seen = self.endpoint([])
+        flags = ("--provider", "openai", "--base-url", url, "--api-key", "dummy", "--no-session")
+        invalid = [[{**IMAGE, "mimeType": "image/jpeg"}], [{**IMAGE, "data": "bad%%"}],
+                   [{**IMAGE, "data": "YWJj"}], [IMAGE] * 5, [{"type": "image", "url": "not-loaded"}]]
+        def send(blocks, *extra):
+            return self.pi(*flags, "--mode", "rpc", *extra, mock=False,
+                           stdin="".join(json.dumps({"type": "prompt", "message": "test", "images": b}) + "\n"
+                                         for b in blocks))
+        bad = send(invalid)
+        self.assertEqual([json.loads(x)["success"] for x in bad.stdout.splitlines()], [False] * len(invalid))
+        self.assertNotIn(PIXEL, bad.stdout + bad.stderr)
+        self.assertIn("ImagesBlocked", send([[IMAGE]], "--no-images").stdout)
+        self.markdown(self.agent / "settings.json", '{"images":{"blockImages":true}}')
+        self.markdown(self.root / ".pi" / "settings.json", '{"images":{"blockImages":false}}')
+        self.assertIn("ImagesBlocked", send([[IMAGE]], "--approve").stdout)
+        self.pi(*flags, "-p", "@pixel.png", "--approve", ok=False, mock=False)
+        self.assertFalse(seen)
 
     def test_explicit_bad_attachment_does_not_send_incomplete_prompt(self):
         self.pi("--session", "missing.jsonl", "-p", "hello", "@missing.txt", ok=False)
