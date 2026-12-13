@@ -87,53 +87,14 @@ pub fn main(init: std.process.Init) !void {
 
     // Session directory
     const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir);
-    if (!cli.no_session) {
-        config.ensureDir(io, session_dir) catch {};
-    }
-
-    // Session load / create
-    var sess = try agent.session.Session.init(gpa, "pending", cwd);
-    defer sess.deinit();
-    var session_path: ?[]const u8 = null;
-
-    if (cli.fork) |fork_src| {
-        const src_path = try resolveSessionPath(arena, io, session_dir, fork_src);
-        var loaded = agent.session.Session.load(gpa, io, src_path) catch {
-            try tui.render.printLine(io, "error: could not fork session");
-            std.process.exit(2);
-        };
-        defer loaded.deinit();
-        sess.deinit();
-        const new_id = try agent.session.generateSessionId(arena);
-        sess = try loaded.fork(gpa, new_id);
-        session_path = try agent.session.newSessionPath(arena, session_dir, new_id);
-    } else if (cli.session) |sp| {
-        const path = try resolveSessionPath(arena, io, session_dir, sp);
-        if (agent.session.Session.load(gpa, io, path)) |loaded| {
-            sess.deinit();
-            sess = loaded;
-            session_path = path;
-        } else |_| {
-            // new session at path
-            const id = try agent.session.generateSessionId(arena);
-            gpa.free(sess.id);
-            sess.id = try gpa.dupe(u8, id);
-            session_path = path;
-        }
-    } else if (cli.continue_session) {
-        if (try agent.session.mostRecentSessionPath(arena, io, session_dir)) |path| {
-            if (agent.session.Session.load(gpa, io, path)) |loaded| {
-                sess.deinit();
-                sess = loaded;
-                session_path = path;
-            } else |_| {}
-        }
-    } else if (!cli.no_session) {
-        const id = try agent.session.generateSessionId(arena);
-        gpa.free(sess.id);
-        sess.id = try gpa.dupe(u8, id);
-        session_path = try agent.session.newSessionPath(arena, session_dir, id);
-    }
+    var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
+        .source = cli.session,
+        .fork_source = cli.fork,
+        .latest = cli.continue_session,
+        .persist = !cli.no_session,
+    });
+    defer store.deinit();
+    const sess = &store.session;
 
     if (cli.name) |n| try sess.setName(n);
 
@@ -263,6 +224,7 @@ pub fn main(init: std.process.Init) !void {
     var google_storage: ?ai.google.GoogleClient = null;
     var active_model_field: ?*[]const u8 = null;
     var model_display_owned: bool = false;
+    defer if (model_display_owned) gpa.free(model.?);
 
     const client: ai.ModelClient = blk: {
         if (cli.mock_script) |path| {
@@ -345,21 +307,19 @@ pub fn main(init: std.process.Init) !void {
         if (cli.messages.items.len > 0) {
             // run first then export
             const prompt = try joinMessages(arena, cli.messages.items);
-            var result = try agent.run(gpa, io, cwd, client, &sess, prompt, agent_cfg, null, null);
+            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
         }
-        const html = try coding.export_html.exportHtml(gpa, &sess);
+        const html = try coding.export_html.exportHtml(gpa, sess);
         defer gpa.free(html);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ep, .data = html });
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        try store.save(io);
         return;
     }
 
     // RPC mode
     if (cli.mode == .rpc) {
-        try runRpcMode(gpa, io, arena, cwd, client, &sess, agent_cfg, session_path, cli.no_session);
+        try runRpcMode(gpa, io, cwd, client, &store, agent_cfg);
         return;
     }
 
@@ -373,19 +333,17 @@ pub fn main(init: std.process.Init) !void {
 
         if (cli.mode == .json) {
             var emitter = coding.modes.JsonEmitter{ .io = io };
-            var result = try agent.run(gpa, io, cwd, client, &sess, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
+            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
             // done event already emitted by agent loop
         } else {
             var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose };
-            var result = try agent.run(gpa, io, cwd, client, &sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
+            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
             if (!cli.verbose) try tui.render.printLine(io, result.final_text);
         }
 
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        try store.save(io);
         return;
     }
 
@@ -397,10 +355,8 @@ pub fn main(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try joinMessages(arena, cli.messages.items);
-        try runOne(gpa, io, cwd, client, &sess, prompt, agent_cfg, cli.verbose);
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        try runOne(gpa, io, cwd, client, sess, prompt, agent_cfg, cli.verbose);
+        try store.save(io);
     }
 
     // --resume lists sessions then continues REPL
@@ -425,10 +381,11 @@ pub fn main(init: std.process.Init) !void {
 
     while (true) {
         try tui.render.writeAll(io, "> ");
-        const line = readLine(&stdin_reader, arena) catch |err| switch (err) {
+        const line = readLine(&stdin_reader, gpa) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
         };
+        defer gpa.free(line);
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
 
@@ -437,8 +394,8 @@ pub fn main(init: std.process.Init) !void {
                 .gpa = gpa,
                 .io = io,
                 .cwd = cwd,
-                .sess = &sess,
-                .session_path = session_path,
+                .sess = sess,
+                .store = &store,
                 .session_dir = session_dir,
                 .agent_dir = agent_dir,
                 .model = &model,
@@ -451,9 +408,7 @@ pub fn main(init: std.process.Init) !void {
             switch (sr) {
                 .quit => break,
                 .handled => {
-                    if (session_path) |sp| {
-                        if (!cli.no_session) try sess.save(io, sp);
-                    }
+                    try store.save(io);
                     continue;
                 },
                 .not_command, .run_prompt => {},
@@ -461,15 +416,11 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &sess, trimmed, agent_cfg, cli.verbose);
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        try runOne(gpa, io, cwd, client, sess, trimmed, agent_cfg, cli.verbose);
+        try store.save(io);
     }
 
-    if (session_path) |sp| {
-        if (!cli.no_session) try sess.save(io, sp);
-    }
+    try store.save(io);
 }
 
 fn runOne(
@@ -491,22 +442,21 @@ fn runOne(
 fn runRpcMode(
     gpa: std.mem.Allocator,
     io: Io,
-    arena: std.mem.Allocator,
     cwd: []const u8,
     client: ai.ModelClient,
-    sess: *agent.session.Session,
+    store: *agent.session.Store,
     agent_cfg: agent.AgentConfig,
-    session_path: ?[]const u8,
-    no_session: bool,
 ) !void {
+    const sess = &store.session;
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
 
     while (true) {
-        const line = readLine(&stdin_reader, arena) catch |err| switch (err) {
+        const line = readLine(&stdin_reader, gpa) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
         };
+        defer gpa.free(line);
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
 
@@ -529,9 +479,7 @@ fn runRpcMode(
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
             try coding.modes.writeRpcResult(io, req.id, result.final_text);
-            if (session_path) |sp| {
-                if (!no_session) try sess.save(io, sp);
-            }
+            try store.save(io);
             continue;
         }
         try coding.modes.writeRpcError(io, req.id, "unknown method");
@@ -603,26 +551,6 @@ fn listModels(io: Io, query: ?[]const u8) !void {
     }
 }
 
-fn resolveSessionPath(arena: std.mem.Allocator, io: Io, session_dir: []const u8, path_or_id: []const u8) ![]const u8 {
-    // Absolute or exists as path
-    if (std.mem.indexOfScalar(u8, path_or_id, '/') != null or std.mem.indexOfScalar(u8, path_or_id, '\\') != null or std.mem.endsWith(u8, path_or_id, ".jsonl")) {
-        return path_or_id;
-    }
-    // try as file in session dir
-    const candidate = try agent.session.newSessionPath(arena, session_dir, path_or_id);
-    std.Io.Dir.cwd().access(io, candidate, .{}) catch {
-        // partial id match
-        const sessions = try agent.session.listSessions(arena, io, session_dir);
-        for (sessions) |s| {
-            if (std.mem.indexOf(u8, s.id, path_or_id) != null or std.mem.startsWith(u8, s.id, path_or_id)) {
-                return s.path;
-            }
-        }
-        return candidate;
-    };
-    return candidate;
-}
-
 fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 {
     if (msgs.len == 0) return "";
     if (msgs.len == 1) return msgs[0];
@@ -647,6 +575,7 @@ fn readLine(reader: *Io.File.Reader, arena: std.mem.Allocator) ![]u8 {
         };
         if (n == '\n') break;
         if (n == '\r') continue;
+        if (list.items.len >= 8 * 1024 * 1024) return error.LineTooLong;
         try list.append(arena, n);
     }
     return try list.toOwnedSlice(arena);

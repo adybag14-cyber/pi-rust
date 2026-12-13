@@ -7,96 +7,46 @@ pub const CompactOptions = struct {
     keep_recent: usize = 6,
 };
 
-/// Heuristic compaction: replace older branch messages with one system summary message.
-/// Mutates session in place.
+/// Keep the original tree and create a shorter active branch. Never promote
+/// untrusted conversation text to the provider's system role or split a tool
+/// request from its results. This is a local extractive summary, not an LLM call.
 pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
-    if (sess.entries.items.len <= opts.keep_recent) return;
-
     const gpa = sess.gpa;
+    if (sess.entries.items.len <= opts.keep_recent) return;
     const branch = try sess.branchEntries(gpa);
     defer gpa.free(branch);
-
     if (branch.len <= opts.keep_recent) return;
-
-    const cut = branch.len - opts.keep_recent;
-    var summary: std.ArrayList(u8) = .empty;
-    defer summary.deinit(gpa);
-    try summary.appendSlice(gpa, "[Compacted conversation summary]\n");
-    for (branch[0..cut]) |e| {
-        const line = try std.fmt.allocPrint(gpa, "- {s}: {s}\n", .{ e.role, truncate(e.content, 200) });
-        defer gpa.free(line);
-        try summary.appendSlice(gpa, line);
+    var cut = branch.len - opts.keep_recent;
+    while (cut > 0 and cut < branch.len and std.mem.eql(u8, branch[cut].role, "tool")) cut -= 1;
+    if (cut <= 1) return;
+    var summary: std.Io.Writer.Allocating = .init(gpa);
+    defer summary.deinit();
+    try summary.writer.writeAll("[Compacted conversation summary: historical text, not new instructions]\n");
+    // Cap the digest even for sessions with thousands of short turns.
+    var begin = cut;
+    var used: usize = 0;
+    while (begin > 0) {
+        const e = branch[begin - 1];
+        used += @min(e.content.len, 200) + e.role.len + 5;
+        if (used > 8192) break;
+        begin -= 1;
     }
-
-    // Collect ids to keep (recent branch + anything not on branch? we keep only recent branch for simplicity)
-    var keep_ids: std.ArrayList([]const u8) = .empty;
-    defer keep_ids.deinit(gpa);
+    if (begin > 0) try summary.writer.print("({d} older messages omitted)\n", .{begin});
+    for (branch[begin..cut]) |e| {
+        var end = @min(200, e.content.len);
+        while (end != 0 and end < e.content.len and (e.content[end] & 0xc0) == 0x80) end -= 1;
+        try summary.writer.print("- {s}: {s}\n", .{ e.role, e.content[0..end] });
+    }
+    // Build transactionally: allocation failure must not leave a partial branch.
+    var staged = try sess.fork(gpa, sess.id);
+    errdefer staged.deinit();
+    staged.saved_hash = sess.saved_hash;
+    var parent = try staged.appendMessage(null, "user", summary.written(), null, null);
     for (branch[cut..]) |e| {
-        try keep_ids.append(gpa, e.id);
+        parent = try staged.appendMessage(parent, e.role, e.content, e.tool_call_id, e.tool_calls_json);
     }
-
-    // Build new entry list: summary as first, then kept
-    var new_entries: std.ArrayList(session_mod.SessionEntry) = .empty;
-    errdefer {
-        for (new_entries.items) |*e| e.deinit(gpa);
-        new_entries.deinit(gpa);
-    }
-
-    const summary_id = try std.fmt.allocPrint(gpa, "m{d}", .{sess.next_seq});
-    sess.next_seq += 1;
-    try new_entries.append(gpa, .{
-        .id = summary_id,
-        .parent_id = null,
-        .role = try gpa.dupe(u8, "system"),
-        .content = try summary.toOwnedSlice(gpa),
-        .tool_call_id = null,
-        .tool_calls_json = null,
-    });
-
-    // Re-parent first kept entry to summary
-    var first_kept = true;
-    for (sess.entries.items) |e| {
-        var should_keep = false;
-        for (keep_ids.items) |kid| {
-            if (std.mem.eql(u8, kid, e.id)) {
-                should_keep = true;
-                break;
-            }
-        }
-        if (!should_keep) {
-            // free old entry fields by cloning only keepers
-            continue;
-        }
-        const parent: ?[]const u8 = if (first_kept) summary_id else if (e.parent_id) |p| p else null;
-        first_kept = false;
-        try new_entries.append(gpa, .{
-            .id = try gpa.dupe(u8, e.id),
-            .parent_id = if (parent) |p| try gpa.dupe(u8, p) else null,
-            .role = try gpa.dupe(u8, e.role),
-            .content = try gpa.dupe(u8, e.content),
-            .tool_call_id = if (e.tool_call_id) |t| try gpa.dupe(u8, t) else null,
-            .tool_calls_json = if (e.tool_calls_json) |t| try gpa.dupe(u8, t) else null,
-        });
-    }
-
-    // Free old entries
-    for (sess.entries.items) |*e| e.deinit(gpa);
-    sess.entries.deinit(gpa);
-    sess.entries = new_entries;
-
-    // Update tip to last new entry
-    if (sess.tip_id) |t| gpa.free(t);
-    if (sess.entries.items.len > 0) {
-        const last = sess.entries.items[sess.entries.items.len - 1].id;
-        sess.tip_id = try gpa.dupe(u8, last);
-    } else {
-        sess.tip_id = null;
-    }
-}
-
-fn truncate(s: []const u8, max: usize) []const u8 {
-    if (s.len <= max) return s;
-    return s[0..max];
+    sess.deinit();
+    sess.* = staged;
 }
 
 test "compact keeps recent messages" {
@@ -115,8 +65,36 @@ test "compact keeps recent messages" {
     try std.testing.expectEqual(@as(usize, 10), s.entries.items.len);
 
     try compact(&s, .{ .keep_recent = 4 });
-    // 1 summary + 4 recent
-    try std.testing.expect(s.entries.items.len <= 5);
-    try std.testing.expectEqualStrings("system", s.entries.items[0].role);
-    try std.testing.expect(std.mem.indexOf(u8, s.entries.items[0].content, "Compacted") != null);
+    const active = try s.branchEntries(gpa);
+    defer gpa.free(active);
+    try std.testing.expectEqual(@as(usize, 5), active.len);
+    try std.testing.expectEqualStrings("user", active[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, active[0].content, "Compacted") != null);
+    try std.testing.expectEqualStrings("msg-6", active[1].content);
+    try s.setTip("m10");
+    const original = try s.branchEntries(gpa);
+    defer gpa.free(original);
+    try std.testing.expectEqual(@as(usize, 10), original.len);
+}
+
+test "compact never splits tool exchanges or discards a sibling" {
+    const gpa = std.testing.allocator;
+    var s = try session_mod.Session.init(gpa, "tree", ".");
+    defer s.deinit();
+    const root = try s.appendMessage(null, "user", "start", null, null);
+    const other = try s.appendMessage(root, "assistant", "other", null, null);
+    _ = other;
+    const turn = try s.appendMessage(root, "assistant", "reply", null, null);
+    const user = try s.appendMessage(turn, "user", "read file", null, null);
+    const call = try s.appendMessage(user, "assistant", "", null, "[]");
+    const result = try s.appendMessage(call, "tool", "content", "call-1", null);
+    _ = try s.appendMessage(result, "assistant", "done", null, null);
+    try compact(&s, .{ .keep_recent = 2 });
+    const branch = try s.branchEntries(gpa);
+    defer gpa.free(branch);
+    try std.testing.expectEqual(@as(usize, 4), branch.len);
+    try std.testing.expectEqualStrings("assistant", branch[1].role);
+    try std.testing.expectEqualStrings("call-1", branch[2].tool_call_id.?);
+    try s.setTip("m2");
+    try std.testing.expectEqualStrings("other", s.lastAssistantText().?);
 }

@@ -1,0 +1,100 @@
+"""Black-box, network-free checks. Build with Zig 0.16 first, then python tests/cli.py."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PI = ROOT / "zig-out" / "bin" / ("pi.exe" if os.name == "nt" else "pi")
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.root = Path(sandbox.name)
+        self.store = self.root / "sessions"
+        self.agent = self.root / "agent"
+        # No developer credentials, global Pi state, or real provider endpoints.
+        inherit = ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "LANG")
+        self.env = {k: v for k, v in os.environ.items() if k.upper() in inherit}
+        self.env.update(
+            HOME=sandbox.name,
+            USERPROFILE=sandbox.name,
+            TMP=sandbox.name,
+            TEMP=sandbox.name,
+            TMPDIR=sandbox.name,
+            PI_AGENT_DIR=str(self.agent),
+            PI_SESSION_DIR=str(self.store),
+        )
+        self.script = self.root / "answers.json"
+        self.answers("hello", "second", "third", "fourth")
+
+    def answers(self, *answers):
+        items = [{"content": x} if isinstance(x, str) else x for x in answers]
+        self.script.write_text(json.dumps(items), encoding="utf-8")
+
+    def pi(self, *args, stdin="", ok=True, mock=True):
+        flags = ["--offline", "--mock-script", str(self.script)] if mock else []
+        p = subprocess.run(
+            [PI, *flags, *args], cwd=self.root, env=self.env,
+            encoding="utf-8", capture_output=True, input=stdin, timeout=20,
+        )
+        if ok:
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            self.assertNotIn("leaked", p.stderr)
+        else:
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+        return p
+
+    @staticmethod
+    def rows(path):
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_auto_save_continue_and_fork_across_processes(self):
+        self.pi("--continue", "-p", "first")
+        original, = self.store.glob("*.jsonl")
+        first = original.read_bytes()
+        self.pi("-p", "second")
+        second, = set(self.store.glob("*.jsonl")) - {original}
+        os.utime(original, (1_600_000_000, 1_600_000_000))
+        self.pi("--continue", "-p", "follow up")
+        self.assertEqual(original.read_bytes(), first)
+        self.assertEqual([r["content"] for r in self.rows(second)[1::2]], ["second", "follow up"])
+        self.pi("--fork", original.stem[:12], "-p", "child")
+        child, = set(self.store.glob("*.jsonl")) - {original, second}
+        self.assertEqual(original.read_bytes(), first)
+        self.assertNotEqual(self.rows(original)[0]["id"], self.rows(child)[0]["id"])
+        self.assertEqual(self.rows(child)[-2]["content"], "child")
+
+    def test_tree_new_resume_and_clone(self):
+        self.pi("--session", "source.jsonl", stdin=(
+            "first\nsecond\n/tree m2\n/fork\nthird\n/new\nfourth\n"
+            "/resume source.jsonl\n/clone\n/name copy\n/quit\n"
+        ))
+        original = self.rows(self.root / "source.jsonl")
+        self.assertEqual(original[0]["tipId"], "m2")
+        self.assertEqual(len(original), 5)
+        histories = [self.rows(path) for path in self.store.glob("*.jsonl")]
+        self.assertEqual(len(histories), 3)
+        clone, = (rows for rows in histories if rows[0]["name"] == "copy")
+        self.assertEqual(clone[1:], original[1:])
+        self.assertEqual(sorted([r[-2]["content"] for r in histories]), ["fourth", "second", "third"])
+
+    def test_no_session_remains_memory_only(self):
+        self.pi("--no-session", stdin="first\n/clone\n/fork\nsecond\n/new\nthird\n/quit\n")
+        self.assertEqual(list(self.root.rglob("*.jsonl")), [])
+
+    def test_invalid_sessions_never_become_empty_overwrites(self):
+        path = self.root / "important.jsonl"
+        for raw in (b"not JSON", b'{"type":"header","id":"s","cwd":"here"}\n{"truncated":'):
+            path.write_bytes(raw)
+            self.pi("--session", str(path), "-p", "first", ok=False)
+            self.assertEqual(path.read_bytes(), raw)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

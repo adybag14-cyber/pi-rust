@@ -24,7 +24,7 @@ pub const SlashContext = struct {
     io: Io,
     cwd: []const u8,
     sess: *session_mod.Session,
-    session_path: ?[]const u8,
+    store: ?*session_mod.Store = null,
     session_dir: ?[]const u8,
     agent_dir: ?[]const u8,
     model: *?[]const u8,
@@ -47,9 +47,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id>
-            \\  /compact /export [path] /import <path> /fork /clone
-            \\  /tree /reload /hotkeys /changelog /copy
-            \\  /login <provider> <key> /logout /settings /resume
+            \\  /compact /export [path] /import <path> /fork [entry-id] /clone
+            \\  /tree [entry-id] /reload /hotkeys /changelog /copy
+            \\  /login <provider> <key> /logout /settings /resume [id-or-path]
         );
         return .handled;
     }
@@ -68,15 +68,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "new")) {
-        for (ctx.sess.entries.items) |*e| e.deinit(ctx.gpa);
-        ctx.sess.entries.clearRetainingCapacity();
-        ctx.gpa.free(ctx.sess.id);
-        ctx.sess.id = try session_mod.generateSessionId(ctx.gpa);
-        ctx.sess.next_seq = 1;
-        if (ctx.sess.tip_id) |t| {
-            ctx.gpa.free(t);
-            ctx.sess.tip_id = null;
-        }
+        const store = ctx.store orelse return error.NoSessionStore;
+        try store.switchTo(ctx.io, .{ .fresh = ctx.cwd });
         try tui_render.printLine(ctx.io, "Started new session.");
         return .handled;
     }
@@ -126,34 +119,41 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             try tui_render.printLine(ctx.io, "usage: /import <session.jsonl>");
             return .handled;
         }
-        const loaded = session_mod.Session.load(ctx.gpa, ctx.io, arg) catch {
-            try tui_render.printLine(ctx.io, "import failed");
+        const store = ctx.store orelse return error.NoSessionStore;
+        store.switchTo(ctx.io, .{ .import_file = arg }) catch {
+            try tui_render.printLine(ctx.io, "import failed; original session unchanged");
             return .handled;
         };
-        ctx.sess.deinit();
-        ctx.sess.* = loaded;
         try tui_render.printLine(ctx.io, "Session imported.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "fork") or std.mem.eql(u8, cmd, "clone")) {
-        const new_id = try session_mod.generateSessionId(ctx.gpa);
-        defer ctx.gpa.free(new_id);
-        var forked = try ctx.sess.fork(ctx.gpa, new_id);
-        if (ctx.session_dir) |sd| {
-            const path = try session_mod.newSessionPath(ctx.gpa, sd, new_id);
-            defer ctx.gpa.free(path);
-            try forked.save(ctx.io, path);
-            const msg = try std.fmt.allocPrint(ctx.gpa, "Forked to {s}", .{path});
-            defer ctx.gpa.free(msg);
-            try tui_render.printLine(ctx.io, msg);
-        } else {
-            try tui_render.printLine(ctx.io, "Forked in-memory (no session-dir).");
-        }
-        ctx.sess.deinit();
-        ctx.sess.* = forked;
+        const store = ctx.store orelse return error.NoSessionStore;
+        const is_clone = std.mem.eql(u8, cmd, "clone");
+        const target: session_mod.Store.Destination = if (is_clone)
+            .clone
+        else
+            .{ .branch = if (arg.len > 0) arg else ctx.sess.lastEntryId() };
+        store.switchTo(ctx.io, target) catch |err| switch (err) {
+            error.UnknownEntry => {
+                try tui_render.printLine(ctx.io, "Unknown entry. Use /tree to list entry IDs.");
+                return .handled;
+            },
+            else => return err,
+        };
+        try tui_render.printLine(ctx.io, if (is_clone) "Session cloned." else "Branch forked.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "tree")) {
+        if (arg.len > 0) {
+            ctx.sess.setTip(arg) catch |err| switch (err) {
+                error.UnknownEntry => {
+                    try tui_render.printLine(ctx.io, "Unknown entry. Use /tree to list entry IDs.");
+                    return .handled;
+                },
+                else => return err,
+            };
+        }
         const tree = try ctx.sess.treeSummary(ctx.gpa);
         defer ctx.gpa.free(tree);
         try tui_render.writeAll(ctx.io, tree);
@@ -247,6 +247,15 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "resume")) {
+        if (arg.len > 0) {
+            const store = ctx.store orelse return error.NoSessionStore;
+            store.resumeSession(ctx.io, arg) catch |err| {
+                try tui_render.printLine(ctx.io, @errorName(err));
+                return .handled;
+            };
+            try tui_render.printLine(ctx.io, "Session resumed.");
+            return .handled;
+        }
         if (ctx.session_dir) |sd| {
             const sessions = try session_mod.listSessions(ctx.gpa, ctx.io, sd);
             defer {
@@ -287,8 +296,9 @@ test "slash session new model quit drive real session state" {
     const n = try tmp.dir.realPath(io, &path_buf);
     const tmp_path = path_buf[0..n];
 
-    var sess = try session_mod.Session.init(gpa, "slash-test", tmp_path);
-    defer sess.deinit();
+    var store = try session_mod.Store.open(gpa, io, tmp_path, tmp_path, .{ .persist = false });
+    defer store.deinit();
+    const sess = &store.session;
     _ = try sess.appendMessage(null, "user", "hello", null, null);
     _ = try sess.appendMessage(sess.lastEntryId(), "assistant", "hi there", null, null);
 
@@ -320,8 +330,8 @@ test "slash session new model quit drive real session state" {
         .gpa = gpa,
         .io = io,
         .cwd = tmp_path,
-        .sess = &sess,
-        .session_path = null,
+        .sess = sess,
+        .store = &store,
         .session_dir = null,
         .agent_dir = null,
         .model = &model,
@@ -388,7 +398,7 @@ test "handle /reload applies AGENTS.md into live agent_cfg" {
         .io = io,
         .cwd = tmp_path,
         .sess = &sess,
-        .session_path = null,
+        .store = null,
         .session_dir = null,
         .agent_dir = null,
         .model = &model,

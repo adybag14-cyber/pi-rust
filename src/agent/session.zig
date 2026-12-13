@@ -10,6 +10,27 @@ pub const SessionEntry = struct {
     tool_call_id: ?[]const u8 = null,
     tool_calls_json: ?[]const u8 = null,
 
+    fn clone(self: SessionEntry, gpa: std.mem.Allocator) !SessionEntry {
+        const id = try gpa.dupe(u8, self.id);
+        errdefer gpa.free(id);
+        const parent_id = if (self.parent_id) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (parent_id) |v| gpa.free(v);
+        const role = try gpa.dupe(u8, self.role);
+        errdefer gpa.free(role);
+        const content = try gpa.dupe(u8, self.content);
+        errdefer gpa.free(content);
+        const tool_call_id = if (self.tool_call_id) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (tool_call_id) |v| gpa.free(v);
+        return .{
+            .id = id,
+            .parent_id = parent_id,
+            .role = role,
+            .content = content,
+            .tool_call_id = tool_call_id,
+            .tool_calls_json = if (self.tool_calls_json) |v| try gpa.dupe(u8, v) else null,
+        };
+    }
+
     pub fn deinit(self: *SessionEntry, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
         if (self.parent_id) |p| gpa.free(p);
@@ -25,13 +46,12 @@ pub const SessionInfo = struct {
     path: []const u8,
     id: []const u8,
     name: []const u8,
-    mtime_hint: []const u8 = "",
+    mtime_ns: i96 = 0,
 
     pub fn deinit(self: *SessionInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.path);
         gpa.free(self.id);
         gpa.free(self.name);
-        if (self.mtime_hint.len > 0) gpa.free(self.mtime_hint);
         self.* = undefined;
     }
 };
@@ -45,12 +65,20 @@ pub const Session = struct {
     tip_id: ?[]const u8 = null,
     entries: std.ArrayList(SessionEntry),
     next_seq: u64 = 1,
+    /// Keys borrow stable ID allocations, not the movable ArrayList storage.
+    index: std.StringHashMapUnmanaged(usize) = .empty,
+    dirty: bool = false,
+    saved_hash: ?[32]u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, id: []const u8, cwd: []const u8) !Session {
+        const id_copy = try gpa.dupe(u8, id);
+        errdefer gpa.free(id_copy);
+        const cwd_copy = try gpa.dupe(u8, cwd);
+        errdefer gpa.free(cwd_copy);
         return .{
             .gpa = gpa,
-            .id = try gpa.dupe(u8, id),
-            .cwd = try gpa.dupe(u8, cwd),
+            .id = id_copy,
+            .cwd = cwd_copy,
             .name = try gpa.dupe(u8, ""),
             .tip_id = null,
             .entries = .empty,
@@ -59,6 +87,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        self.index.deinit(self.gpa);
         for (self.entries.items) |*e| e.deinit(self.gpa);
         self.entries.deinit(self.gpa);
         self.gpa.free(self.id);
@@ -69,22 +98,33 @@ pub const Session = struct {
     }
 
     pub fn setName(self: *Session, name: []const u8) !void {
+        const copy = try self.gpa.dupe(u8, name);
         self.gpa.free(self.name);
-        self.name = try self.gpa.dupe(u8, name);
+        self.name = copy;
+        self.dirty = true;
+    }
+
+    pub fn entry(self: *const Session, id: []const u8) ?*const SessionEntry {
+        return &self.entries.items[self.index.get(id) orelse return null];
     }
 
     pub fn setTip(self: *Session, entry_id: []const u8) !void {
-        // Verify entry exists
-        var found = false;
-        for (self.entries.items) |e| {
-            if (std.mem.eql(u8, e.id, entry_id)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return error.UnknownEntry;
+        if (!self.index.contains(entry_id)) return error.UnknownEntry;
+        const copy = try self.gpa.dupe(u8, entry_id);
         if (self.tip_id) |t| self.gpa.free(t);
-        self.tip_id = try self.gpa.dupe(u8, entry_id);
+        self.tip_id = copy;
+        self.dirty = true;
+    }
+
+    /// Require parents to have been written first. This also rules out cycles.
+    fn addEntry(self: *Session, source: SessionEntry) !void {
+        if (source.id.len == 0 or self.index.contains(source.id)) return error.InvalidSession;
+        if (source.parent_id) |id| if (!self.index.contains(id)) return error.InvalidSession;
+        try self.entries.ensureUnusedCapacity(self.gpa, 1);
+        try self.index.ensureUnusedCapacity(self.gpa, 1);
+        const copy = try source.clone(self.gpa);
+        self.index.putAssumeCapacityNoClobber(copy.id, self.entries.items.len);
+        self.entries.appendAssumeCapacity(copy);
     }
 
     pub fn appendMessage(
@@ -95,21 +135,23 @@ pub const Session = struct {
         tool_call_id: ?[]const u8,
         tool_calls_json: ?[]const u8,
     ) ![]const u8 {
+        if (self.next_seq >= std.math.maxInt(i64)) return error.SessionTooLarge;
         const id = try std.fmt.allocPrint(self.gpa, "m{d}", .{self.next_seq});
-        self.next_seq += 1;
         errdefer self.gpa.free(id);
-
-        try self.entries.append(self.gpa, .{
+        try self.addEntry(.{
             .id = id,
-            .parent_id = if (parent_id) |p| try self.gpa.dupe(u8, p) else null,
-            .role = try self.gpa.dupe(u8, role),
-            .content = try self.gpa.dupe(u8, content),
-            .tool_call_id = if (tool_call_id) |t| try self.gpa.dupe(u8, t) else null,
-            .tool_calls_json = if (tool_calls_json) |t| try self.gpa.dupe(u8, t) else null,
+            .parent_id = parent_id,
+            .role = role,
+            .content = content,
+            .tool_call_id = tool_call_id,
+            .tool_calls_json = tool_calls_json,
         });
+        self.next_seq += 1;
         if (self.tip_id) |t| self.gpa.free(t);
-        self.tip_id = try self.gpa.dupe(u8, id);
-        return id;
+        self.tip_id = id;
+        self.dirty = true;
+        // Callers may use the returned reference after changing the active tip.
+        return self.entries.items[self.entries.items.len - 1].id;
     }
 
     pub fn lastEntryId(self: *const Session) ?[]const u8 {
@@ -126,18 +168,11 @@ pub const Session = struct {
 
         var current: ?[]const u8 = tip;
         while (current) |cid| {
-            var found: ?*const SessionEntry = null;
-            for (self.entries.items) |*e| {
-                if (std.mem.eql(u8, e.id, cid)) {
-                    found = e;
-                    break;
-                }
-            }
-            const e = found orelse break;
+            const e = self.entry(cid) orelse return error.InvalidSession;
+            if (chain.items.len >= self.entries.items.len) return error.InvalidSession;
             try chain.append(gpa, e);
             current = e.parent_id;
         }
-        // reverse to root→tip
         std.mem.reverse(*const SessionEntry, chain.items);
         return try chain.toOwnedSlice(gpa);
     }
@@ -198,18 +233,39 @@ pub const Session = struct {
     }
 
     pub fn save(self: *const Session, io: Io, path: []const u8) !void {
-        const data = try self.toJsonl(self.gpa);
-        defer self.gpa.free(data);
-        if (std.fs.path.dirname(path)) |parent| {
-            if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
-        }
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+        _ = try self.write(io, path, true);
     }
 
+    fn digest(data: []const u8) [32]u8 {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &hash, .{});
+        return hash;
+    }
+
+    fn write(self: *const Session, io: Io, path: []const u8, replace: bool) ![32]u8 {
+        const data = try self.toJsonl(self.gpa);
+        defer self.gpa.free(data);
+        if (data.len > max_session_bytes) return error.SessionTooLarge;
+        var file = try Io.Dir.cwd().createFileAtomic(io, path, .{
+            .make_path = true,
+            .replace = replace,
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+        });
+        defer file.deinit(io);
+        try file.file.writePositionalAll(io, data, 0);
+        try file.file.sync(io);
+        if (replace) try file.replace(io) else try file.link(io);
+        return digest(data);
+    }
+
+    const max_session_bytes = 32 * 1024 * 1024;
+
     pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
-        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(32 * 1024 * 1024));
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_session_bytes));
         defer gpa.free(raw);
-        return try parseJsonl(gpa, raw);
+        var loaded = try parseJsonl(gpa, raw);
+        loaded.saved_hash = digest(raw);
+        return loaded;
     }
 
     pub fn parseJsonl(gpa: std.mem.Allocator, raw: []const u8) !Session {
@@ -217,97 +273,96 @@ pub const Session = struct {
         errdefer if (session) |*s| s.deinit();
 
         var it = std.mem.splitScalar(u8, raw, '\n');
-        while (it.next()) |line| {
+        while (it.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
             var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidSession;
-
-            const typ = parsed.value.object.get("type") orelse return error.InvalidSession;
-            if (typ != .string) return error.InvalidSession;
-
-            if (std.mem.eql(u8, typ.string, "header")) {
-                const id = parsed.value.object.get("id") orelse return error.InvalidSession;
-                const cwd = parsed.value.object.get("cwd") orelse return error.InvalidSession;
-                if (id != .string or cwd != .string) return error.InvalidSession;
-                var s = try Session.init(gpa, id.string, cwd.string);
-                if (parsed.value.object.get("name")) |nm| {
-                    if (nm == .string) {
-                        gpa.free(s.name);
-                        s.name = try gpa.dupe(u8, nm.string);
-                    }
+            const obj = parsed.value.object;
+            const typ = try string(obj, "type");
+            const id = try string(obj, "id");
+            if (id.len == 0) return error.InvalidSession;
+            if (std.mem.eql(u8, typ, "header")) {
+                if (session != null) return error.InvalidSession;
+                session = try Session.init(gpa, id, try string(obj, "cwd"));
+                const s = &session.?;
+                if (try optionalString(obj, "name")) |name| try s.setName(name);
+                if (obj.get("next_seq")) |ns| {
+                    if (ns != .integer or ns.integer < 1) return error.InvalidSession;
+                    s.next_seq = @intCast(ns.integer);
                 }
-                if (parsed.value.object.get("next_seq")) |ns| {
-                    if (ns == .integer) s.next_seq = @intCast(ns.integer);
-                }
-                if (parsed.value.object.get("tipId")) |tip| {
-                    if (tip == .string) s.tip_id = try gpa.dupe(u8, tip.string);
-                }
-                session = s;
-            } else if (std.mem.eql(u8, typ.string, "message")) {
-                const s = &(session orelse return error.InvalidSession);
-                const id = parsed.value.object.get("id") orelse return error.InvalidSession;
-                const role = parsed.value.object.get("role") orelse return error.InvalidSession;
-                const content = parsed.value.object.get("content") orelse return error.InvalidSession;
-                if (id != .string or role != .string or content != .string) return error.InvalidSession;
-
-                var parent_id: ?[]const u8 = null;
-                if (parsed.value.object.get("parentId")) |p| {
-                    if (p == .string) parent_id = p.string;
-                }
-                var tool_call_id: ?[]const u8 = null;
-                if (parsed.value.object.get("toolCallId")) |t| {
-                    if (t == .string) tool_call_id = t.string;
-                }
-                var tool_calls_json: ?[]u8 = null;
-                if (parsed.value.object.get("toolCalls")) |tc| {
-                    var aw: std.Io.Writer.Allocating = .init(gpa);
-                    defer aw.deinit();
-                    try std.json.Stringify.value(tc, .{}, &aw.writer);
-                    tool_calls_json = try aw.toOwnedSlice();
-                }
-                defer if (tool_calls_json) |t| gpa.free(t);
-
-                try s.entries.append(gpa, .{
-                    .id = try gpa.dupe(u8, id.string),
-                    .parent_id = if (parent_id) |p| try gpa.dupe(u8, p) else null,
-                    .role = try gpa.dupe(u8, role.string),
-                    .content = try gpa.dupe(u8, content.string),
-                    .tool_call_id = if (tool_call_id) |t| try gpa.dupe(u8, t) else null,
-                    .tool_calls_json = if (tool_calls_json) |t| try gpa.dupe(u8, t) else null,
+                if (try optionalString(obj, "tipId")) |tip| s.tip_id = try gpa.dupe(u8, tip);
+            } else if (std.mem.eql(u8, typ, "message")) {
+                if (session == null) return error.InvalidSession;
+                const s = &session.?;
+                const calls_json = if (obj.get("toolCalls")) |tc| blk: {
+                    if (tc != .array) return error.InvalidSession;
+                    break :blk try std.json.Stringify.valueAlloc(gpa, tc, .{});
+                } else null;
+                defer if (calls_json) |t| gpa.free(t);
+                try s.addEntry(.{
+                    .id = id,
+                    .parent_id = try optionalString(obj, "parentId"),
+                    .role = try string(obj, "role"),
+                    .content = try string(obj, "content"),
+                    .tool_call_id = try optionalString(obj, "toolCallId"),
+                    .tool_calls_json = calls_json,
                 });
-            }
+                if (id.len >= 2 and id[0] == 'm') {
+                    const seq = std.fmt.parseInt(u64, id[1..], 10) catch continue;
+                    if (seq >= std.math.maxInt(i64)) return error.InvalidSession;
+                    s.next_seq = @max(s.next_seq, seq + 1);
+                }
+            } else return error.UnsupportedSession;
         }
-
-        return session orelse error.InvalidSession;
+        if (session == null) return error.InvalidSession;
+        const s = &session.?;
+        if (s.tip_id) |tip| if (!s.index.contains(tip)) return error.InvalidSession;
+        s.dirty = false;
+        return s.*;
     }
 
-    /// Deep-copy session as a new fork with new id.
+    /// A clone preserves other branches and the selected tip.
     pub fn fork(self: *const Session, gpa: std.mem.Allocator, new_id: []const u8) !Session {
         var s = try Session.init(gpa, new_id, self.cwd);
         errdefer s.deinit();
         try s.setName(self.name);
         s.next_seq = self.next_seq;
-        for (self.entries.items) |e| {
-            try s.entries.append(gpa, .{
-                .id = try gpa.dupe(u8, e.id),
-                .parent_id = if (e.parent_id) |p| try gpa.dupe(u8, p) else null,
-                .role = try gpa.dupe(u8, e.role),
-                .content = try gpa.dupe(u8, e.content),
-                .tool_call_id = if (e.tool_call_id) |t| try gpa.dupe(u8, t) else null,
-                .tool_calls_json = if (e.tool_calls_json) |t| try gpa.dupe(u8, t) else null,
-            });
+        for (self.entries.items) |e| try s.addEntry(e);
+        if (self.tip_id) |t| try s.setTip(t);
+        return s;
+    }
+
+    /// Copy only the specified ancestry (null is a new root).
+    pub fn forkThrough(self: *const Session, gpa: std.mem.Allocator, new_id: []const u8, tip: ?[]const u8) !Session {
+        var s = try Session.init(gpa, new_id, self.cwd);
+        errdefer s.deinit();
+        try s.setName(self.name);
+        s.next_seq = self.next_seq;
+        var chain: std.ArrayList(*const SessionEntry) = .empty;
+        defer chain.deinit(gpa);
+        var current = tip;
+        while (current) |id| {
+            const e = self.entry(id) orelse return error.UnknownEntry;
+            try chain.append(gpa, e);
+            current = e.parent_id;
         }
-        if (self.tip_id) |t| s.tip_id = try gpa.dupe(u8, t);
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            try s.addEntry(chain.items[i].*);
+        }
+        if (tip) |t| try s.setTip(t);
         return s;
     }
 
     pub fn lastAssistantText(self: *const Session) ?[]const u8 {
-        var i = self.entries.items.len;
-        while (i > 0) {
-            i -= 1;
-            const e = self.entries.items[i];
+        var current = self.lastEntryId();
+        while (current) |id| {
+            const e = self.entry(id) orelse return null;
             if (std.mem.eql(u8, e.role, "assistant") and e.content.len > 0) return e.content;
+            current = e.parent_id;
         }
         return null;
     }
@@ -335,87 +390,85 @@ pub const Session = struct {
 
 fn truncate(s: []const u8, max: usize) []const u8 {
     if (s.len <= max) return s;
-    return s[0..max];
+    var end = max;
+    while (end > 0 and s[end] & 0xc0 == 0x80) end -= 1;
+    return s[0..end];
 }
 
-/// List session JSONL files in a directory.
+fn string(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {
+    return try optionalString(obj, key) orelse error.InvalidSession;
+}
+
+fn optionalString(obj: std.json.ObjectMap, key: []const u8) !?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .string => v.string,
+        .null => null,
+        else => error.InvalidSession,
+    };
+}
+
+fn newer(_: void, a: SessionInfo, b: SessionInfo) bool {
+    if (a.mtime_ns == b.mtime_ns) return std.mem.lessThan(u8, a.path, b.path);
+    return a.mtime_ns > b.mtime_ns;
+}
+
+/// Newest first. Read the header, never the entire conversation, for discovery.
 pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]SessionInfo {
     var list: std.ArrayList(SessionInfo) = .empty;
     errdefer {
         for (list.items) |*s| s.deinit(gpa);
         list.deinit(gpa);
     }
-
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch {
-        return try list.toOwnedSlice(gpa);
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return try list.toOwnedSlice(gpa),
+        else => return err,
     };
     defer dir.close(io);
-
+    const buf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(buf);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+        const file = dir.openFile(io, entry.name, .{}) catch continue;
+        defer file.close(io);
+        const stat = file.stat(io) catch continue;
+        const n = file.readPositionalAll(io, buf, 0) catch continue;
+        const first = std.mem.sliceTo(buf[0..n], '\n');
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, first, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const typ = string(obj, "type") catch continue;
+        if (!std.mem.eql(u8, typ, "header")) continue;
+        const id = string(obj, "id") catch continue;
+        if (id.len == 0) continue;
+        const name = (optionalString(obj, "name") catch continue) orelse "";
         const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
         errdefer gpa.free(full);
-
-        // Peek header for id/name
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(64 * 1024)) catch {
-            gpa.free(full);
-            continue;
-        };
-        defer gpa.free(raw);
-
-        var id_owned = try gpa.dupe(u8, entry.name);
-        errdefer gpa.free(id_owned);
-        var name_owned = try gpa.dupe(u8, "");
-        errdefer gpa.free(name_owned);
-        if (std.mem.indexOfScalar(u8, raw, '\n')) |nl| {
-            var parsed = std.json.parseFromSlice(std.json.Value, gpa, raw[0..nl], .{}) catch {
-                try list.append(gpa, .{
-                    .path = full,
-                    .id = id_owned,
-                    .name = name_owned,
-                });
-                continue;
-            };
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("id")) |v| {
-                    if (v == .string) {
-                        gpa.free(id_owned);
-                        id_owned = try gpa.dupe(u8, v.string);
-                    }
-                }
-                if (parsed.value.object.get("name")) |v| {
-                    if (v == .string) {
-                        gpa.free(name_owned);
-                        name_owned = try gpa.dupe(u8, v.string);
-                    }
-                }
-            }
-        }
-        try list.append(gpa, .{
-            .path = full,
-            .id = id_owned,
-            .name = name_owned,
-        });
+        const id_copy = try gpa.dupe(u8, id);
+        errdefer gpa.free(id_copy);
+        const name_copy = try gpa.dupe(u8, name);
+        errdefer gpa.free(name_copy);
+        try list.append(gpa, .{ .path = full, .id = id_copy, .name = name_copy, .mtime_ns = stat.mtime.nanoseconds });
     }
+    std.mem.sort(SessionInfo, list.items, {}, newer);
     return try list.toOwnedSlice(gpa);
 }
 
-/// Most recently modified-looking session path (last in list for simplicity; name order).
+pub fn freeSessions(gpa: std.mem.Allocator, items: []SessionInfo) void {
+    for (items) |*info| info.deinit(gpa);
+    gpa.free(items);
+}
+
 pub fn mostRecentSessionPath(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) !?[]u8 {
     const sessions = try listSessions(gpa, io, dir_path);
-    defer {
-        for (sessions) |*s| {
-            var mut = s.*;
-            mut.deinit(gpa);
-        }
-        gpa.free(sessions);
-    }
+    defer freeSessions(gpa, sessions);
     if (sessions.len == 0) return null;
-    // Pick last by path name (sessions are often timestamp-named)
-    return try gpa.dupe(u8, sessions[sessions.len - 1].path);
+    return try gpa.dupe(u8, sessions[0].path);
 }
 
 pub fn newSessionPath(gpa: std.mem.Allocator, session_dir: []const u8, id: []const u8) ![]u8 {
@@ -424,15 +477,168 @@ pub fn newSessionPath(gpa: std.mem.Allocator, session_dir: []const u8, id: []con
     return try std.fs.path.join(gpa, &.{ session_dir, file });
 }
 
-var session_id_counter: u64 = 1;
-
-pub fn generateSessionId(gpa: std.mem.Allocator) ![]u8 {
-    // Unique-enough id without depending on wall clock API.
-    const n = session_id_counter;
-    session_id_counter +%= 1;
-    const mix: u64 = n *% 0x9e3779b97f4a7c15;
-    return try std.fmt.allocPrint(gpa, "s{d}-{x}", .{ n, mix });
+pub fn generateSessionId(gpa: std.mem.Allocator, io: Io) ![]u8 {
+    var bytes: [16]u8 = undefined;
+    try io.randomSecure(&bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    return std.fmt.allocPrint(gpa, "{s}-{s}-{s}-{s}-{s}", .{
+        hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..],
+    });
 }
+
+/// Resolve explicit paths, exact IDs and only unambiguous ID prefixes.
+pub fn resolvePath(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]u8 {
+    if (name.len == 0) return error.InvalidSession;
+    if (std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.endsWith(u8, name, ".jsonl")) {
+        return gpa.dupe(u8, name);
+    }
+    const candidate = try newSessionPath(gpa, dir, name);
+    errdefer gpa.free(candidate);
+    Io.Dir.cwd().access(io, candidate, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            const sessions = try listSessions(gpa, io, dir);
+            defer freeSessions(gpa, sessions);
+            var exact: ?[]const u8 = null;
+            var prefix: ?[]const u8 = null;
+            var ambiguous = false;
+            for (sessions) |info| {
+                if (std.mem.eql(u8, info.id, name)) {
+                    if (exact != null) return error.AmbiguousSession;
+                    exact = info.path;
+                } else if (std.mem.startsWith(u8, info.id, name)) {
+                    if (prefix != null) ambiguous = true;
+                    prefix = info.path;
+                }
+            }
+            if (exact == null and ambiguous) return error.AmbiguousSession;
+            const path = exact orelse prefix orelse return candidate;
+            const copy = try gpa.dupe(u8, path);
+            gpa.free(candidate);
+            return copy;
+        },
+        else => return err,
+    };
+    return candidate;
+}
+
+/// One owner for the session *and its save destination*. A switch must replace
+/// both together; otherwise /new and /fork silently overwrite the old file.
+pub const Store = struct {
+    session: Session,
+    dir: []const u8,
+    path: ?[]u8 = null,
+    exists: bool = false,
+
+    pub const Selection = struct {
+        source: ?[]const u8 = null,
+        latest: bool = false,
+        fork_source: ?[]const u8 = null,
+        persist: bool = true,
+    };
+
+    pub fn open(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection) !Store {
+        const id = try generateSessionId(gpa, io);
+        defer gpa.free(id);
+        var state: Store = .{ .session = try Session.init(gpa, id, cwd), .dir = dir };
+        errdefer state.deinit();
+        if (opts.fork_source) |source| {
+            const path = try resolvePath(gpa, io, dir, source);
+            defer gpa.free(path);
+            var loaded = try Session.load(gpa, io, path);
+            defer loaded.deinit();
+            const cloned = try loaded.fork(gpa, id);
+            state.session.deinit();
+            state.session = cloned;
+        } else {
+            const path = if (opts.source) |source| try resolvePath(gpa, io, dir, source) else if (opts.latest) try mostRecentSessionPath(gpa, io, dir) else null;
+            if (path) |p| {
+                defer gpa.free(p);
+                if (try state.loadIfPresent(io, p, opts.persist)) return state;
+                if (opts.persist) state.path = try gpa.dupe(u8, p);
+                return state;
+            }
+        }
+        if (opts.persist) state.path = try newSessionPath(gpa, dir, id);
+        return state;
+    }
+
+    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool) !bool {
+        const gpa = self.session.gpa;
+        var loaded = Session.load(gpa, io, path) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        errdefer loaded.deinit();
+        const new_path = if (persist) try gpa.dupe(u8, path) else null;
+        self.swap(loaded, new_path, true);
+        return true;
+    }
+
+    pub fn resumeSession(self: *Store, io: Io, name: []const u8) !void {
+        const gpa = self.session.gpa;
+        const path = try resolvePath(gpa, io, self.dir, name);
+        defer gpa.free(path);
+        if (!try self.loadIfPresent(io, path, self.path != null)) return error.FileNotFound;
+    }
+
+    fn swap(self: *Store, session: Session, path: ?[]u8, exists: bool) void {
+        const gpa = self.session.gpa;
+        self.session.deinit();
+        if (self.path) |p| gpa.free(p);
+        self.session = session;
+        self.path = path;
+        self.exists = exists;
+    }
+
+    pub const Destination = union(enum) {
+        fresh: []const u8,
+        clone,
+        branch: ?[]const u8,
+        import_file: []const u8,
+    };
+
+    pub fn switchTo(self: *Store, io: Io, target: Destination) !void {
+        const gpa = self.session.gpa;
+        const id = try generateSessionId(gpa, io);
+        defer gpa.free(id);
+        var s = switch (target) {
+            .fresh => |cwd| try Session.init(gpa, id, cwd),
+            .clone => try self.session.fork(gpa, id),
+            .branch => |tip| try self.session.forkThrough(gpa, id, tip),
+            .import_file => |path| blk: {
+                var loaded = try Session.load(gpa, io, path);
+                defer loaded.deinit();
+                break :blk try loaded.fork(gpa, id);
+            },
+        };
+        errdefer s.deinit();
+        const new_path = if (self.path != null) try newSessionPath(gpa, self.dir, id) else null;
+        self.swap(s, new_path, false);
+    }
+
+    pub fn save(self: *Store, io: Io) !void {
+        const path = self.path orelse return;
+        if (!self.session.dirty) return;
+        // Detect an external edit since this file was read. Atomic replacement
+        // avoids torn writes but does not by itself prevent stale overwrites.
+        if (self.exists) {
+            const raw = try Io.Dir.cwd().readFileAlloc(io, path, self.session.gpa, .limited(Session.max_session_bytes));
+            defer self.session.gpa.free(raw);
+            if (!std.mem.eql(u8, &Session.digest(raw), &(self.session.saved_hash orelse return error.SessionChanged))) return error.SessionChanged;
+        }
+        self.session.saved_hash = try self.session.write(io, path, self.exists);
+        self.session.dirty = false;
+        self.exists = true;
+    }
+
+    pub fn deinit(self: *Store) void {
+        if (self.path) |p| self.session.gpa.free(p);
+        self.session.deinit();
+        self.* = undefined;
+    }
+};
 
 test "session save then load roundtrip" {
     const gpa = std.testing.allocator;
@@ -512,4 +718,115 @@ test "listSessions and mostRecentSessionPath" {
     defer if (recent) |r| gpa.free(r);
     try std.testing.expect(recent != null);
     try std.testing.expect(std.mem.indexOf(u8, recent.?, "list-me") != null);
+}
+
+test "sessions move their save destination without mutating history" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try Store.open(gpa, io, dir, dir, .{ .latest = true });
+    defer store.deinit();
+    const original = try gpa.dupe(u8, store.path.?);
+    defer gpa.free(original);
+    _ = try store.session.appendMessage(null, "user", "hello", null, null);
+    _ = try store.session.appendMessage("m1", "assistant", "a", null, null);
+    _ = try store.session.appendMessage("m1", "assistant", "b", null, null);
+    try store.session.setTip("m2");
+    try std.testing.expectEqualStrings("a", store.session.lastAssistantText().?);
+    try store.save(io);
+    const initial = try tmp.dir.readFileAlloc(io, original, gpa, .limited(4096));
+    defer gpa.free(initial);
+    try store.switchTo(io, .{ .branch = "m2" });
+    try std.testing.expectEqual(@as(usize, 2), store.session.entries.items.len);
+    _ = try store.session.appendMessage("m2", "user", "follow up", null, null);
+    try store.save(io);
+    try std.testing.expect(!std.mem.eql(u8, store.path.?, original));
+    try store.switchTo(io, .{ .fresh = dir });
+    try store.session.setName("brand new");
+    try store.save(io);
+    const after = try tmp.dir.readFileAlloc(io, original, gpa, .limited(4096));
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(initial, after);
+    try store.resumeSession(io, original);
+    try std.testing.expectEqualStrings("m2", store.session.lastEntryId().?);
+    const all = try listSessions(gpa, io, dir);
+    defer freeSessions(gpa, all);
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+}
+
+test "session selector handles big histories, ambiguous prefixes, and external edits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var a = try Session.init(gpa, "prefix-A", dir);
+    defer a.deinit();
+    var b = try Session.init(gpa, "prefix-B", dir);
+    defer b.deinit();
+    const bytes = try gpa.alloc(u8, 96 * 1024);
+    defer gpa.free(bytes);
+    @memset(bytes, 'x');
+    _ = try b.appendMessage(null, "user", bytes, null, null);
+    const path_a = try newSessionPath(gpa, dir, "first");
+    defer gpa.free(path_a);
+    const path_b = try newSessionPath(gpa, dir, "second");
+    defer gpa.free(path_b);
+    try a.save(io, path_a);
+    try b.save(io, path_b);
+    try std.testing.expectError(error.AmbiguousSession, resolvePath(gpa, io, dir, "prefix"));
+    var state = try Store.open(gpa, io, dir, dir, .{ .source = "prefix-B" });
+    defer state.deinit();
+    try std.testing.expectEqualStrings(path_b, state.path.?);
+    try state.session.setName("thread one");
+    try b.setName("thread two");
+    try b.save(io, path_b);
+    try std.testing.expectError(error.SessionChanged, state.save(io));
+    var on_disk = try Session.load(gpa, io, path_b);
+    defer on_disk.deinit();
+    try std.testing.expectEqualStrings("thread two", on_disk.name);
+}
+
+test "parser rejects corrupt trees and recovers legacy missing sequence" {
+    const gpa = std.testing.allocator;
+    const header = "{\"type\":\"header\",\"id\":\"test\",\"cwd\":\".\"}\n";
+    const line = "{\"type\":\"message\",\"id\":\"m8\",\"parentId\":null,\"role\":\"user\",\"content\":\"ok\"}\n";
+    try std.testing.expectError(error.InvalidSession, Session.parseJsonl(gpa, header ++ header));
+    try std.testing.expectError(error.InvalidSession, Session.parseJsonl(gpa, header ++ line ++ line));
+    try std.testing.expectError(error.InvalidSession, Session.parseJsonl(gpa, header ++
+        \\{"type":"message","id":"a","parentId":"a","role":"user","content":"cycle"}
+    ));
+    try std.testing.expectError(error.InvalidSession, Session.parseJsonl(gpa,
+        \\{"type":"header","id":"a","cwd":".","next_seq":-1}
+    ));
+    try std.testing.expectError(error.InvalidSession, Session.parseJsonl(gpa,
+        \\{"type":"header","id":"a","cwd":".","tipId":"absent"}
+    ));
+    var s = try Session.parseJsonl(gpa, header ++ line);
+    defer s.deinit();
+    try std.testing.expectEqualStrings("m9", try s.appendMessage("m8", "assistant", "ok", null, null));
+    try std.testing.expectError(error.InvalidSession, s.appendMessage("missing", "user", "bad", null, null));
+    try std.testing.expectEqual(@as(u64, 10), s.next_seq);
+}
+
+test "session allocation failures leave reusable state and release partial clones" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn exercise(gpa: std.mem.Allocator) !void {
+            var s = try Session.init(gpa, "owned", "cwd");
+            defer s.deinit();
+            _ = try s.appendMessage(null, "assistant", "one", null, "[]");
+            _ = try s.appendMessage("m1", "tool", "two", "id", null);
+            try s.setTip(s.tip_id.?);
+            try s.setName("new name");
+            try s.setName(s.name);
+            var copy = try s.fork(gpa, "copy");
+            defer copy.deinit();
+            var branch = try s.forkThrough(gpa, "branch", "m2");
+            defer branch.deinit();
+        }
+    }.exercise, .{});
 }
