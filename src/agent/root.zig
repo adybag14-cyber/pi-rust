@@ -5,6 +5,7 @@ pub const inbox = @import("inbox.zig");
 pub const tools = @import("tools.zig");
 pub const loop = @import("loop.zig");
 pub const session = @import("session.zig");
+pub const budget = @import("budget.zig");
 pub const compaction = @import("compaction.zig");
 
 pub const ToolResult = tools.ToolResult;

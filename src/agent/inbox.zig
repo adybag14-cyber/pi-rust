@@ -63,6 +63,7 @@ pub const Inbox = struct {
     canceled: std.atomic.Value(bool) = .init(false),
     retrying: std.atomic.Value(bool) = .init(false),
     retry_cancel: Io.Event = .unset,
+    compacting: std.atomic.Value(bool) = .init(false),
     message_count: std.atomic.Value(usize) = .init(0),
 
     pub fn deinit(self: *Inbox) void {

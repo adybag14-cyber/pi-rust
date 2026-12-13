@@ -22,6 +22,7 @@ pub const Settings = struct {
     max_turns: usize = 16,
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
     auto_compaction: bool = false,
+    compaction: @import("../agent/budget.zig").Policy = .{},
     block_images: bool = false,
 
     pub fn deinit(self: *Settings, gpa: Allocator) void {
@@ -156,6 +157,12 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         if (v.object.get("enabled")) |enabled| {
             if (enabled != .bool) return error.InvalidCompaction;
             s.auto_compaction = enabled.bool;
+        }
+        inline for (.{ .{ "contextWindow", "context_window", 1 }, .{ "reserveTokens", "reserve_tokens", 0 }, .{ "keepRecentTokens", "keep_recent_tokens", 1 } }) |pair| {
+            if (v.object.get(pair[0])) |limit| {
+                if (limit != .integer or limit.integer < pair[2] or limit.integer > 1_000_000_000) return error.InvalidCompaction;
+                @field(s.compaction, pair[1]) = @intCast(limit.integer);
+            }
         }
     }
     if (obj.get("defaultTools") orelse obj.get("tools")) |v| {

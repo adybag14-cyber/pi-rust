@@ -51,7 +51,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
-            \\  /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
+            \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
@@ -146,6 +146,16 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             ctx.model.* = try ctx.gpa.dupe(u8, arg);
         }
         try tui_render.printLine(ctx.io, "Model updated for subsequent turns.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "context")) {
+        const live = ctx.live orelse return error.LiveStateUnavailable;
+        const usage = try live.agent_cfg.contextUsage(ctx.gpa, ctx.sess);
+        const line_out = try std.fmt.allocPrint(ctx.gpa, "Context estimate: {d} tokens ({s}, {d} active messages), window={?d}, threshold={?d}, auto_compact={}", .{
+            usage.tokens, @tagName(usage.method), usage.activeMessages, usage.contextWindow, usage.threshold, live.agent_cfg.auto_compact,
+        });
+        defer ctx.gpa.free(line_out);
+        try tui_render.printLine(ctx.io, line_out);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "compact")) {

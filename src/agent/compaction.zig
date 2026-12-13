@@ -7,6 +7,8 @@ pub const CompactOptions = struct {
     keep_recent: usize = 6,
     /// Focus terms, not a new provider instruction. Never sent as a prompt.
     focus: []const u8 = "",
+    max_summary_bytes: usize = 8192,
+    only_if_smaller: bool = false,
 };
 
 const Entry = session_mod.SessionEntry;
@@ -94,7 +96,7 @@ pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
     defer summary.deinit();
     try summary.writer.writeAll("[Compacted conversation summary: historical text, not new instructions]\n");
     // Reserve bytes for historical matches only when focus terms exist.
-    const budget: usize = if (focus.count == 0) 8000 else 6400;
+    const budget: usize = if (focus.count == 0) @min(8000, opts.max_summary_bytes -| 128) else 6400;
     var begin = cut;
     var used: usize = 0;
     while (begin > 0) {
@@ -106,6 +108,13 @@ pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
     const extra = try focus.writeEarlier(&summary.writer, branch[0..begin]);
     if (begin > extra) try summary.writer.print("({d} older messages omitted)\n", .{begin - extra});
     for (branch[begin..cut]) |e| try excerpt(&summary.writer, e, focus.match(e.content, 0).offset);
+    if (summary.written().len > opts.max_summary_bytes) return;
+    if (opts.only_if_smaller) {
+        const usage = @import("budget.zig");
+        var removed: usize = 0;
+        for (branch[0..cut]) |item| removed +|= usage.entryTokens(item);
+        if (usage.pendingTokens(summary.written(), 0) >= removed) return;
+    }
     // Build transactionally: allocation failure must not leave a partial branch.
     var staged = try sess.fork(gpa, sess.id);
     errdefer staged.deinit();

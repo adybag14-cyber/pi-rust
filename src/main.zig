@@ -369,7 +369,8 @@ fn start(init: std.process.Init) !void {
         .provider = vendor,
         .max_turns = max_turns,
         .retry = settings.retry,
-        .auto_compact = settings.auto_compaction,
+        .auto_compact = cli.auto_compact orelse settings.auto_compaction,
+        .compaction = settings.compaction,
         .system_prompt = owned_system.?,
         .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
@@ -387,6 +388,8 @@ fn start(init: std.process.Init) !void {
         if (custom_base != null and !has_custom) item.* = .{ .provider = item.provider, .id = item.id, .name = item.name };
         item.api = agent_cfg.api;
     }
+    if (cli.context_window) |n| agent_cfg.compaction.context_window = n;
+    if (coding.models.find(available, ref.id)) |metadata| agent_cfg.compaction.model_window = metadata.contextWindow;
     var live = coding.live_state.LiveState{
         .gpa = gpa,
         .io = io,

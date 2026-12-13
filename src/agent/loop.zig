@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const tools = @import("tools.zig");
 const session_mod = @import("session.zig");
+const context_budget = @import("budget.zig");
 const Inbox = @import("inbox.zig").Inbox;
 const ai = @import("../ai/root.zig");
 
@@ -34,6 +35,7 @@ pub const AgentConfig = struct {
     input_images: []const ai.images.Image = &.{},
     block_images: bool = false,
     model_blocks_images: bool = false,
+    compaction: context_budget.Policy = .{},
     auto_compact: bool = false,
     inbox: ?*Inbox = null,
     system_prompt: []const u8 = default_system_prompt,
@@ -45,6 +47,26 @@ pub const AgentConfig = struct {
     api: ?[]const u8 = null,
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
+
+    fn usage(config: AgentConfig, path: []const *const session_mod.SessionEntry, schemas: []const u8) context_budget.Usage {
+        return context_budget.estimate(path, .{
+            .policy = config.compaction,
+            .system = config.system_prompt,
+            .context = config.context_prompt,
+            .provider = config.provider,
+            .api = config.api,
+            .model = config.model,
+            .schemas = schemas,
+        });
+    }
+
+    pub fn contextUsage(config: AgentConfig, gpa: std.mem.Allocator, sess: *const session_mod.Session) !context_budget.Usage {
+        const active = try sess.branchEntries(gpa);
+        defer gpa.free(active);
+        const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
+        defer gpa.free(schemas);
+        return config.usage(active, schemas);
+    }
 };
 
 pub const EventKind = enum {
@@ -228,11 +250,20 @@ pub fn run(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
-    if (config.auto_compact and sess.entries.items.len >= 80) {
+    const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
+    defer gpa.free(schemas);
+    if (config.auto_compact and sess.entries.items.len >= 3) {
         const active = try sess.branchEntries(gpa);
         defer gpa.free(active);
-        if (active.len >= 80) {
-            try @import("compaction.zig").compact(sess, .{ .keep_recent = 20 });
+        const usage = config.usage(active, schemas);
+        if (context_budget.plan(active, usage, context_budget.pendingTokens(user_message, config.input_images.len))) |plan| {
+            if (config.inbox) |queue| queue.compacting.store(true, .release);
+            defer if (config.inbox) |queue| queue.compacting.store(false, .release);
+            try @import("compaction.zig").compact(sess, .{
+                .keep_recent = plan.keep,
+                .max_summary_bytes = plan.summary_bytes,
+                .only_if_smaller = usage.threshold != null,
+            });
             if (config.inbox) |queue| {
                 const compacted = try sess.branchEntries(gpa);
                 defer gpa.free(compacted);
@@ -246,9 +277,6 @@ pub fn run(
     var pending = sess.beforeInput();
     errdefer sess.discardRejectedInput(pending);
     try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
-
-    const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
-    defer gpa.free(schemas);
 
     var turns: usize = 0;
     var last_text: []u8 = try gpa.dupe(u8, "");

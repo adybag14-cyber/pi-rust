@@ -650,6 +650,55 @@ class Cli(unittest.TestCase):
         self.assertFalse(stats["data"]["usageComplete"])
         self.assertIsNone(stats["data"]["cost"])
 
+    def test_auto_compaction_context_budget_uses_active_path_without_extra_calls(self):
+        self.markdown(self.agent / "settings.json", json.dumps({
+            "compaction": {"enabled": True, "contextWindow": 1800, "reserveTokens": 128, "keepRecentTokens": 30}}))
+        self.answers("one", "two", "three")
+        prompts = [{"type": "prompt", "message": msg} for msg in ("x"*8500, "y"*300, "final")]
+        rows = self.rpc(*prompts[:2], {"type": "get_context_usage", "id": "first"}, prompts[2],
+                        {"type": "get_context_usage", "id": "latest"},
+                        {"type": "get_session_stats", "id": "totals"},
+                        {"type": "get_messages", "id": "active"}, flags=("--no-tools", "--session-id", "budget"))
+        data = {r["id"]: r["data"] for r in rows if r.get("id") and r["type"] == "response"}
+        self.assertEqual(data["first"]["threshold"], 1672)
+        self.assertEqual(data["first"]["keepRecentTokens"], 30)
+        self.assertGreater(data["first"]["tokens"], 1800)
+        self.assertLess(data["latest"]["tokens"], 400)
+        self.assertIsNone(data["latest"].get("lastUsageTokens"))
+        self.assertEqual(data["latest"]["method"], "text_estimate")
+        self.assertEqual(data["totals"]["assistantMessages"], 3)
+        self.assertEqual(data["totals"]["totalMessages"], 6)
+        self.assertEqual(data["latest"]["activeMessages"], 5)
+        self.assertIn("Compacted conversation", json.dumps(data["active"]["messages"][0]))
+        self.assertIn("three", json.dumps(data["active"]["messages"][-1]))
+        text = self.pi("--session-id", "budget", "--interactive", stdin="/context\n/quit\n").stdout
+        self.assertIn("Context estimate:", text)
+        self.assertIn("window=1800", text)
+        self.assertNotIn("xxxx", text)
+        self.assertNotIn("yyyy", text)
+        second = self.rpc(*prompts, {"type": "get_context_usage"}, flags=(
+            "--no-tools", "--no-session", "--context-window", "2048", "--no-auto-compact"))
+        self.assertEqual(second[-1]["data"]["activeMessages"], 6)
+        self.assertEqual(second[-1]["data"]["contextWindow"], 2048)
+
+    def test_context_usage_observed_not_lifetime_and_invalid_budget_settings(self):
+        self.answers({"content": "ok", "usage": {"input": 3, "output": 4}},
+                     {"content": "ok", "usage": {"input": 30, "output": 8, "cacheRead": 9}})
+        rows = self.rpc({"type": "prompt", "message": "a"}, {"type": "prompt", "message": "b"},
+                        {"type": "get_context_usage"}, {"type": "get_session_stats"},
+                        flags=("--no-session", "--auto-compact", "--context-window", "4000"))
+        usage = rows[-2]["data"]
+        self.assertEqual(usage["tokens"], 47)
+        self.assertEqual(usage["method"], "usage_plus_tail")
+        self.assertEqual(usage["lastUsageTokens"], 47)
+        self.assertEqual(usage["threshold"], 3000)
+        self.assertEqual(rows[-1]["data"]["tokens"]["total"], 54)
+        for value in ("0", "-1", "1000000001", "abc"):
+            self.pi("--context-window", value, "-p", "no", ok=False)
+        for invalid in ({"reserveTokens": -1}, {"keepRecentTokens": 0}, {"contextWindow": "small"}):
+            self.markdown(self.agent / "settings.json", json.dumps({"compaction": invalid}))
+            self.pi("-p", "no", ok=False)
+
     def test_compaction_never_inflates_usage_messages_or_fork_choices(self):
         cost = {"input": .05, "output": .05, "cacheRead": 0, "cacheWrite": 0,
                 "total": .1, "totalFromProvider": True}
@@ -659,6 +708,8 @@ class Cli(unittest.TestCase):
                         {"type": "get_session_stats", "id": "after"}, flags=("--session-id", "digest"))
         results = {r.get("id"): r for r in rows if r.get("type") == "response"}
         self.assertTrue(results["c"]["success"], results["c"])
+        self.assertEqual(results["c"]["data"]["tokensBefore"], 7)
+        self.assertTrue(results["c"]["data"]["tokensBeforeEstimated"])
         state, options, messages = self.rpc(
             {"type": "get_session_stats"}, {"type": "get_fork_messages"}, {"type": "get_messages"},
             flags=("--session-id", "digest"))

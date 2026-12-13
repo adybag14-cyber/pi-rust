@@ -11,6 +11,8 @@ pub const Args = struct {
     print: bool = false,
     interactive: bool = false,
     max_turns: ?usize = null,
+    context_window: ?usize = null,
+    auto_compact: ?bool = null,
     retries: ?usize = null,
     retry_delay_ms: ?usize = null,
     mode: Mode = .text,
@@ -129,6 +131,14 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
                 if (n < 10 or n > 60_000) return error.InvalidRetryPolicy;
                 result.retry_delay_ms = n;
             }
+        } else if (std.mem.eql(u8, arg, "--context-window")) {
+            i += 1;
+            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
+            const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidContextWindow;
+            if (n == 0 or n > 1_000_000_000) return error.InvalidContextWindow;
+            result.context_window = n;
+        } else if (std.mem.eql(u8, arg, "--auto-compact") or std.mem.eql(u8, arg, "--no-auto-compact")) {
+            result.auto_compact = std.mem.eql(u8, arg, "--auto-compact");
         } else if (std.mem.eql(u8, arg, "--max-turns")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -387,6 +397,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -i, --interactive          Keep REPL when reading scripted commands
         \\  --retries <n>              Retry explicit transient responses (0..5, opt-in)
         \\  --retry-delay-ms <n>       Base delay (10..60000, default 2000)
+        \\  --context-window <n>       Override or lower the estimated context budget
+        \\  --[no-]auto-compact        Toggle local compaction before a prompt
         \\  --max-turns <count>        Stop after 1..10000 provider calls (default 16)
         \\  --                         Remaining arguments are literal text
         \\  --agent-dir <path>         Global profile (settings, resources, credentials)

@@ -411,7 +411,7 @@ pub const Server = struct {
                 .sessionName = if (name.len == 0) null else name,
                 .isStreaming = running and !shell_running,
                 .isBashRunning = shell_running,
-                .isCompacting = false,
+                .isCompacting = self.queue.compacting.load(.acquire),
                 .steeringMode = @tagName(self.queue.modeFor(.steer)),
                 .followUpMode = @tagName(self.queue.modeFor(.followUp)),
                 .thinkingLevel = self.live.thinking orelse "off",
@@ -503,6 +503,7 @@ pub const Server = struct {
             }
             return req.ok(.{ .messages = messages.items });
         }
+        if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
         if (eq(cmd, "get_session_stats")) return req.ok(try sess.stats(self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
         if (eq(cmd, "cycle_model")) {
@@ -551,6 +552,7 @@ pub const Server = struct {
             } else "";
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
+            const usage = try self.live.agent_cfg.contextUsage(arena, sess);
             try agent.compaction.compact(sess, .{ .focus = focus });
             const after = try sess.branchEntries(arena);
             if (after.len >= before.len) return error.NoSafeCompactionBoundary;
@@ -558,7 +560,8 @@ pub const Server = struct {
             return req.ok(.{
                 .summary = after[0].content,
                 .firstKeptEntryId = after[1].id,
-                .tokensBefore = @as(Value, .null),
+                .tokensBefore = usage.tokens,
+                .tokensBeforeEstimated = true,
                 .strategy = if (focus.len > 0) "local-keyword-extractive" else "local-extractive",
             });
         }
