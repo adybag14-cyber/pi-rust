@@ -227,6 +227,28 @@ pub const History = struct {
     }
 };
 
+/// Native and Pi JSONL views. The tree variant includes private siblings
+/// and refuses Pi archives that require context edits or compaction.
+pub const ArchiveView = agent.Session.ArchiveView;
+
+/// Parse caller-supplied bytes without opening any path or model. The
+/// resulting transcript is independent of the input. Call History.deinit.
+pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !History {
+    var loaded = try agent.Session.parseArchive(gpa, bytes, view);
+    defer loaded.deinit();
+    return History.snapshot(gpa, &loaded, false);
+}
+
+pub const ForkMessages = struct {
+    messages: []const agent.Session.ForkMessage,
+    memory: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *ForkMessages) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
 pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSession {
     if (options.max_turns == 0 or options.max_turns > 10000) return error.InvalidTurnLimit;
     if (options.cwd.len == 0) return error.InvalidWorkingDirectory;
@@ -416,6 +438,29 @@ pub const AgentSession = struct {
         return History.snapshot(allocator, &self.store.session, true);
     }
 
+    /// Return an owned copy of the active branch's most recent nonempty
+    /// assistant text. Free with the supplied allocator.
+    pub fn getLastAssistantText(self: *AgentSession, allocator: Allocator) !?[]u8 {
+        if (self.running) return error.AgentBusy;
+        const value = self.store.session.lastAssistantText() orelse return null;
+        return try allocator.dupe(u8, value);
+    }
+
+    /// All branches including inactive private user turns. No hidden
+    /// system prompts or provider continuations. Call ForkMessages.deinit.
+    pub fn getUserMessagesForForking(self: *AgentSession, allocator: Allocator) !ForkMessages {
+        if (self.running) return error.AgentBusy;
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const messages = try self.store.session.forkMessages(a);
+        for (messages) |*msg| {
+            msg.entryId = try a.dupe(u8, msg.entryId);
+            msg.text = try a.dupe(u8, msg.text);
+        }
+        return .{ .messages = messages, .memory = memory };
+    }
+
     pub fn setSessionName(self: *AgentSession, raw: []const u8) !void {
         if (self.running) return error.AgentBusy;
         const name = std.mem.trim(u8, raw, " \t\r\n");
@@ -519,6 +564,17 @@ pub const AgentSession = struct {
         if (!next.exists) return error.SelectedSessionNotFound;
         self.store.deinit();
         self.store = next;
+    }
+
+    /// Switch to a copy with a generated ID. This never calls the model
+    /// or follows paths in the archive. A persistent session saves the
+    /// selected history in its configured directory. Future turns send
+    /// active context to the existing client: review untrusted text first.
+    pub fn importJsonl(self: *AgentSession, bytes: []const u8, view: ArchiveView) !void {
+        try self.ensureSwitchable();
+        var loaded = try agent.Session.parseArchive(self.gpa, bytes, view);
+        defer loaded.deinit();
+        try self.store.switchTo(self.io, .{ .archive = &loaded });
     }
 
     /// A local projection. Null means no safe compaction was possible. Like
@@ -948,4 +1004,51 @@ test "model changes are atomic, retain history, scope private replay and never w
     try std.testing.expectApproxEqAbs(@as(f64, 65e-6), messages.entries[1].usage.?.cost.?.total, 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 940e-6), messages.entries[5].usage.?.cost.?.total, 1e-12);
     try std.testing.expect(messages.entries[7].usage.?.cost == null);
+}
+
+test "SDK archive views isolate siblings, copy drafts, reset authority and never request on import" {
+    const a = std.testing.allocator;
+    const native =
+        \\{"type":"header","id":"untrusted","cwd":"not-a-real-dir","parentSession":"other.jsonl","tipId":"m2"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"origin"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"visible"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"user","content":"/quit"}
+    ;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":[],"roles":["system","user","assistant","user"],"message_count":4},"content":"new"}]
+    );
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, std.testing.io, .{ .client = mock.client(), .id = "original" });
+    defer session.deinit();
+    try std.testing.expect(try session.getLastAssistantText(a) == null);
+    try std.testing.expectError(error.UnknownEntry, session.importJsonl(native, .{ .leaf = "missing" }));
+    try std.testing.expectEqualStrings("original", (try session.stats()).sessionId);
+    var active = try inspectJsonl(a, native, .active);
+    defer active.deinit();
+    try std.testing.expectEqual(2, active.entries.len);
+    try std.testing.expectEqualStrings("visible", active.entries[1].content);
+    var alt = try inspectJsonl(a, native, .{ .leaf = "m3" });
+    defer alt.deinit();
+    try std.testing.expectEqual(2, alt.entries.len);
+    try std.testing.expectEqualStrings("/quit", alt.entries[1].content);
+    try session.importJsonl(native, .tree);
+    try std.testing.expect(session.store.session.parent_session == null);
+    try std.testing.expect(!std.mem.eql(u8, "untrusted", (try session.stats()).sessionId));
+    try std.testing.expectEqualStrings(".", session.cwd);
+    var forks = try session.getUserMessagesForForking(a);
+    defer forks.deinit();
+    const last = (try session.getLastAssistantText(a)).?;
+    defer a.free(last);
+    const pi = try session.exportTreeJsonl(a);
+    defer a.free(pi);
+    try session.importJsonl(pi, .active);
+    try std.testing.expectEqual(0, mock.index);
+    try std.testing.expectEqual(2, (try session.stats()).totalMessages);
+    var result = try session.prompt("more", null);
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("new", result.final_text);
+    try std.testing.expectEqualStrings("visible", last);
+    try std.testing.expectEqual(2, forks.messages.len);
+    try std.testing.expectEqualStrings("m3", forks.messages[1].entryId);
+    try std.testing.expectEqualStrings("/quit", forks.messages[1].text);
 }

@@ -521,13 +521,7 @@ pub const Server = struct {
             return req.ok(.{ .leafId = id });
         }
         if (eq(cmd, "get_tree")) return req.ok(.{ .tree = try Tree.build(arena, sess), .leafId = nullable(sess.lastEntryId()) });
-        if (eq(cmd, "get_fork_messages")) {
-            var messages: std.ArrayList(struct { entryId: []const u8, text: []const u8 }) = .empty;
-            for (sess.entries.items) |e| {
-                if (e.kind == .message and eq(e.role, "user") and e.content.len > 0) try messages.append(arena, .{ .entryId = e.id, .text = e.content });
-            }
-            return req.ok(.{ .messages = messages.items });
-        }
+        if (eq(cmd, "get_fork_messages")) return req.ok(.{ .messages = try sess.forkMessages(arena) });
         if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
         if (eq(cmd, "get_session_stats")) return req.ok(try self.live.agent_cfg.sessionStats(arena, sess, self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });

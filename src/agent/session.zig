@@ -559,6 +559,30 @@ pub const Session = struct {
         return parseAt(gpa, raw, null, false);
     }
 
+    /// A caller must explicitly opt into inactive history. Never infer a
+    /// path or permissions from archive metadata.
+    pub const ArchiveView = union(enum) {
+        active,
+        leaf: []const u8,
+        tree,
+    };
+
+    pub fn parseArchive(gpa: std.mem.Allocator, raw: []const u8, view: ArchiveView) !Session {
+        if (raw.len > max_session_bytes) return error.SessionTooLarge;
+        var loaded = try parseAt(gpa, raw, if (view == .leaf) view.leaf else null, view == .tree);
+        if (view == .active and !loaded.foreign_source) {
+            // Ordinary native loading preserves all siblings; archive
+            // exchange defaults to a projected ancestry instead.
+            defer loaded.deinit();
+            var active = try loaded.forkThrough(gpa, loaded.id, loaded.lastEntryId());
+            active.foreign_source = true;
+            active.dirty = false;
+            return active;
+        }
+        loaded.foreign_source = true;
+        return loaded;
+    }
+
     /// Explicit conversion only. Unlike regular session loading, this reads
     /// all branches of a Pi archive. Never use it for automatic resume.
     pub fn loadTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !Session {
@@ -756,6 +780,21 @@ pub const Session = struct {
         result.providerBilledRecords = totals.providerBilledRecords;
         result.costBasis = totals.costBasis;
         return result;
+    }
+
+    pub const ForkMessage = struct { entryId: []const u8, text: []const u8 };
+
+    /// All branches, in file order, without projection copies or summaries.
+    /// Free the array with the supplied allocator. Its strings are borrowed.
+    pub fn forkMessages(self: *const Session, a: std.mem.Allocator) ![]ForkMessage {
+        var entries: std.ArrayList(ForkMessage) = .empty;
+        errdefer entries.deinit(a);
+        for (self.entries.items) |e| {
+            if (e.kind == .message and std.mem.eql(u8, e.role, "user") and e.content.len > 0) {
+                try entries.append(a, .{ .entryId = e.id, .text = e.content });
+            }
+        }
+        return entries.toOwnedSlice(a);
     }
 
     pub fn lastAssistantText(self: *const Session) ?[]const u8 {
@@ -1186,6 +1225,7 @@ pub const Store = struct {
         clone,
         branch: ?[]const u8,
         import_file: []const u8,
+        archive: *const Session,
     };
 
     pub fn switchTo(self: *Store, io: Io, target: Destination) !void {
@@ -1197,6 +1237,7 @@ pub const Store = struct {
             .fresh => |cwd| try Session.init(gpa, id, cwd),
             .linked => |link| try Session.init(gpa, id, link.cwd),
             .clone => try self.session.fork(gpa, id),
+            .archive => |archive| try archive.fork(gpa, id),
             .branch => |tip| try self.session.forkThrough(gpa, id, tip),
             .import_file => |path| blk: {
                 var loaded = try Session.load(gpa, io, path);
@@ -1210,6 +1251,11 @@ pub const Store = struct {
             .import_file => |path| if (self.path != null) try s.setParent(path),
             .clone, .branch => if (self.exists) {
                 if (self.path) |p| try s.setParent(p);
+            },
+            .archive => {
+                // A caller-supplied payload has no trusted path of origin.
+                if (s.parent_session) |path| gpa.free(path);
+                s.parent_session = null;
             },
             .fresh => {},
         }
