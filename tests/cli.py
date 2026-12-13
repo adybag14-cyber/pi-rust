@@ -3260,6 +3260,23 @@ class Cli(unittest.TestCase):
         disabled = self.pi(*args, "--no-tools", "-p", "title?", mock=False, ok=False)
         self.assertIn("MockToolSetMismatch", disabled.stderr)
 
+    def test_offline_expectations_cover_the_transport_and_private_envelope(self):
+        expected = {"streaming": True, "message_count": 2, "system_contains": "private-policy",
+                    "roles": ["system", "user"], "tools": [], "continuations": 0}
+        args = ("--system-prompt", "private-policy-1234", "--no-session", "--stream", "--no-tools", "-p", "hello")
+        self.answers({"chunks": ["one", "two"], "expect": expected})
+        self.assertIn("onetwo", self.pi(*args).stdout)
+        for key, value, message in (("streaming", False, "MockStreamMismatch"),
+                                    ("message_count", 3, "MockMessageCountMismatch"),
+                                    ("system_contains", "unseen", "MockSystemMismatch"),
+                                    ("continuations", 1, "MockContinuationCountMismatch")):
+            with self.subTest(key=key):
+                self.answers({"chunks": ["forbidden-output"], "expect": {**expected, key: value}})
+                p = self.pi(*args, ok=False)
+                self.assertIn(message, p.stderr)
+                self.assertNotIn("private-policy", p.stderr + p.stdout)
+                self.assertNotIn("forbidden-output", p.stderr + p.stdout)
+
     def test_rpc_rejected_input_rolls_back_active_leaf_without_resending(self):
         self.answers("previous", {"chunks": ["unfinished"], "failure": "interrupted"},
                      {"expect": {"roles": ["user", "assistant", "user"], "last_contains": "fresh"},

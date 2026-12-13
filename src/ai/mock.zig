@@ -39,13 +39,28 @@ const Step = struct {
 /// printing a request (it may include private context).
 const Expectation = struct {
     roles: []const []const u8 = &.{},
+    message_count: ?usize = null,
+    streaming: ?bool = null,
+    system_contains: ?[]const u8 = null,
+    continuations: ?usize = null,
     last_contains: ?[]const u8 = null,
     last_tool_call_id: ?[]const u8 = null,
     last_is_error: ?bool = null,
     last_images: ?usize = null,
     tools: ?[]const []const u8 = null,
 
-    fn check(self: Expectation, gpa: Allocator, messages: []const ai.ChatMessage, schemas: []const u8) !void {
+    fn check(self: Expectation, gpa: Allocator, messages: []const ai.ChatMessage, schemas: []const u8, streaming: bool) !void {
+        if (self.streaming) |flag| if (flag != streaming) return error.MockStreamMismatch;
+        if (self.message_count) |count| if (count != messages.len) return error.MockMessageCountMismatch;
+        if (self.system_contains) |part| {
+            if (messages.len == 0 or !std.mem.eql(u8, messages[0].role, "system") or
+                std.mem.indexOf(u8, messages[0].content, part) == null) return error.MockSystemMismatch;
+        }
+        if (self.continuations) |count| {
+            var found: usize = 0;
+            for (messages) |message| found += @intFromBool(message.continuation != null);
+            if (found != count) return error.MockContinuationCountMismatch;
+        }
         if (self.roles.len > messages.len) return error.MockRolesMismatch;
         for (self.roles, messages[messages.len - self.roles.len ..]) |role, message| {
             if (!std.mem.eql(u8, role, message.role)) return error.MockRolesMismatch;
@@ -98,7 +113,7 @@ pub const MockModel = struct {
         const src = self.responses[self.index];
         const step = if (self.script) |script| script.value[self.index] else Step{};
         self.index += 1;
-        if (step.expect) |expectation| try expectation.check(gpa, messages, tools_json);
+        if (step.expect) |expectation| try expectation.check(gpa, messages, tools_json, sink != null);
         if (sink) |dst| {
             if (step.chunks) |parts| {
                 for (parts) |part| try dst.emit(part);
