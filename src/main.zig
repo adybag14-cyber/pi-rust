@@ -317,7 +317,6 @@ pub fn main(init: std.process.Init) !void {
         .active_model = active_model_field,
         .model_display_owned = &model_display_owned,
     };
-    _ = &live;
 
     // Export only mode
     if (cli.export_path) |ep| {
@@ -334,7 +333,13 @@ pub fn main(init: std.process.Init) !void {
 
     // RPC mode
     if (cli.mode == .rpc) {
-        try runRpcMode(gpa, io, cwd, client, &store, agent_cfg);
+        var server = coding.rpc.Server{
+            .live = &live,
+            .store = &store,
+            .client = client,
+            .provider = provider.name(),
+        };
+        try runRpcMode(gpa, io, &server);
         return;
     }
 
@@ -454,15 +459,7 @@ fn runOne(
     if (!verbose) try tui.render.printLine(io, result.final_text);
 }
 
-fn runRpcMode(
-    gpa: std.mem.Allocator,
-    io: Io,
-    cwd: []const u8,
-    client: ai.ModelClient,
-    store: *agent.session.Store,
-    agent_cfg: agent.AgentConfig,
-) !void {
-    const sess = &store.session;
+fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
 
@@ -475,29 +472,7 @@ fn runRpcMode(
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
 
-        var req = coding.modes.parseRpcLine(gpa, trimmed) catch {
-            try coding.modes.writeRpcError(io, "?", "invalid request");
-            continue;
-        };
-        defer coding.modes.freeRpcRequest(gpa, &req);
-
-        if (std.mem.eql(u8, req.method, "quit") or std.mem.eql(u8, req.method, "exit")) {
-            try coding.modes.writeRpcResult(io, req.id, "bye");
-            break;
-        }
-        if (std.mem.eql(u8, req.method, "ping")) {
-            try coding.modes.writeRpcResult(io, req.id, "pong");
-            continue;
-        }
-        if (std.mem.eql(u8, req.method, "prompt")) {
-            const prompt = req.params_prompt orelse "";
-            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
-            defer result.deinit(gpa);
-            try coding.modes.writeRpcResult(io, req.id, result.final_text);
-            try store.save(io);
-            continue;
-        }
-        try coding.modes.writeRpcError(io, req.id, "unknown method");
+        if (!try server.line(trimmed)) break;
     }
 }
 

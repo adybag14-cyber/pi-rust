@@ -1,0 +1,502 @@
+//! Pi-shaped JSONL control plane alongside the earlier {id,method,params} protocol.
+//! A request owns a short-lived arena. The session and live client own all state
+//! surviving a response; no pointer may borrow the reader's next line.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const ai = @import("../ai/root.zig");
+const agent = @import("../agent/root.zig");
+const session = agent.session;
+const live_state = @import("live_state.zig");
+const modes = @import("modes.zig");
+const html = @import("export_html.zig");
+
+const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn nullable(text: ?[]const u8) Value {
+    return if (text) |s| .{ .string = s } else .null;
+}
+
+fn field(obj: Value, key: []const u8) !Value {
+    if (obj != .object) return error.ExpectedObject;
+    return obj.object.get(key) orelse error.MissingField;
+}
+
+fn str(obj: Value, key: []const u8) ![]const u8 {
+    const v = try field(obj, key);
+    if (v != .string or std.mem.trim(u8, v.string, " \t\r\n").len == 0) return error.ExpectedNonEmptyString;
+    return v.string;
+}
+
+fn send(io: Io, data: anytype) !void {
+    var out: Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer out.deinit();
+    try std.json.Stringify.value(data, options, &out.writer);
+    try out.writer.writeByte('\n');
+    try Io.File.stdout().writeStreamingAll(io, out.written());
+}
+
+const Request = struct {
+    io: Io,
+    id: ?Value,
+    command: []const u8,
+
+    fn ok(self: Request, data: anytype) !void {
+        if (@TypeOf(data) == void) {
+            return send(self.io, .{ .id = self.id, .type = "response", .command = self.command, .success = true });
+        }
+        return send(self.io, .{ .id = self.id, .type = "response", .command = self.command, .success = true, .data = data });
+    }
+
+    fn fail(self: Request, why: []const u8) !void {
+        return send(self.io, .{ .id = self.id, .type = "response", .command = self.command, .success = false, .@"error" = why });
+    }
+};
+
+const Block = struct {
+    type: []const u8,
+    text: ?[]const u8 = null,
+    id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    arguments: ?Value = null,
+};
+
+const Message = struct {
+    role: []const u8,
+    content: []const Block,
+    timestamp: ?i64,
+    usage: ?ai.Usage,
+    stopReason: ?[]const u8 = null,
+    toolCallId: ?[]const u8 = null,
+    toolName: ?[]const u8 = null,
+    isError: ?bool = null,
+
+    fn from(arena: Allocator, e: *const session.SessionEntry) !Message {
+        var blocks: std.ArrayList(Block) = .empty;
+        if (e.content.len != 0 or e.tool_calls_json == null) {
+            try blocks.append(arena, .{ .type = "text", .text = e.content });
+        }
+        if (e.tool_calls_json) |raw| {
+            const calls = try std.json.parseFromSliceLeaky(Value, arena, raw, .{});
+            if (calls != .array) return error.InvalidToolCalls;
+            for (calls.array.items) |call| {
+                const f = try field(call, "function");
+                const args = try std.json.parseFromSliceLeaky(Value, arena, try str(f, "arguments"), .{});
+                if (args != .object) return error.InvalidToolArguments;
+                try blocks.append(arena, .{
+                    .type = "toolCall",
+                    .id = try str(call, "id"),
+                    .name = try str(f, "name"),
+                    .arguments = args,
+                });
+            }
+        }
+        const tool = eq(e.role, "tool");
+        return .{
+            .role = if (tool) "toolResult" else e.role,
+            .content = blocks.items,
+            .toolCallId = e.tool_call_id,
+            .toolName = e.tool_name,
+            .isError = if (tool) e.is_error else null,
+            .timestamp = e.timestamp_ms,
+            .usage = e.usage,
+            .stopReason = if (eq(e.role, "assistant")) if (e.tool_calls_json != null) "toolUse" else "stop" else null,
+        };
+    }
+};
+
+const Entry = struct {
+    type: []const u8 = "message",
+    id: []const u8,
+    parentId: Value,
+    message: Message,
+
+    fn from(arena: Allocator, e: *const session.SessionEntry) !Entry {
+        return .{ .id = e.id, .parentId = nullable(e.parent_id), .message = try Message.from(arena, e) };
+    }
+};
+
+/// Iterative DFS: a real coding session can have thousands of turns and exceed
+/// both the platform call stack and the standard JSON writer's nesting limit.
+const Tree = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(self: Tree, jws: *std.json.Stringify) !void {
+        try jws.beginWriteRaw();
+        try jws.writer.writeAll(self.bytes);
+        jws.endWriteRaw();
+    }
+
+    fn build(arena: Allocator, sess: *const session.Session) !Tree {
+        const n = sess.entries.items.len;
+        const lists = try arena.alloc(std.ArrayList(usize), n + 1);
+        @memset(lists, .empty);
+        for (sess.entries.items, 0..) |e, i| {
+            const parent = if (e.parent_id) |id| sess.index.get(id) orelse return error.InvalidSession else n;
+            try lists[parent].append(arena, i);
+        }
+        const Frame = struct { node: usize, next: usize = 0 };
+        var stack: std.ArrayList(Frame) = .empty;
+        try stack.append(arena, .{ .node = n });
+        var out: Io.Writer.Allocating = .init(arena);
+        try out.writer.writeByte('[');
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const children = lists[top.node].items;
+            if (top.next == children.len) {
+                try out.writer.writeAll(if (top.node == n) "]" else "]}");
+                _ = stack.pop();
+            } else {
+                if (top.next != 0) try out.writer.writeByte(',');
+                const i = children[top.next];
+                top.next += 1;
+                try out.writer.writeAll("{\"entry\":");
+                try std.json.Stringify.value(try Entry.from(arena, &sess.entries.items[i]), options, &out.writer);
+                try out.writer.writeAll(",\"children\":[");
+                try stack.append(arena, .{ .node = i });
+            }
+        }
+        return .{ .bytes = out.written() };
+    }
+};
+
+const Model = struct {
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8,
+};
+
+pub const Server = struct {
+    live: *live_state.LiveState,
+    store: *session.Store,
+    client: ai.ModelClient,
+    provider: []const u8,
+    auto_compact: bool = false,
+
+    fn model(self: *Server) Model {
+        const id = self.live.model_display.* orelse "";
+        for (ai.providers.known_models) |m| {
+            if (eq(self.provider, m.provider.name()) and eq(id, m.id)) return .{ .provider = self.provider, .id = id, .name = m.display };
+        }
+        return .{ .provider = self.provider, .id = id, .name = id };
+    }
+
+    /// Returns false only for an explicit quit.
+    pub fn line(self: *Server, text: []const u8) !bool {
+        var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const io = self.live.io;
+        var req = Request{ .io = io, .id = null, .command = "unknown" };
+        const obj = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch {
+            try req.fail("invalid JSON");
+            return true;
+        };
+        if (obj == .object and obj.object.contains("method") and !obj.object.contains("type")) {
+            return self.legacy(arena, text);
+        }
+        if (obj != .object) {
+            try req.fail("expected a command object");
+            return true;
+        }
+        if (obj.object.get("id")) |id| {
+            if (id != .string and id != .integer) {
+                try req.fail("invalid request id");
+                return true;
+            }
+            req.id = id;
+        }
+        req.command = str(obj, "type") catch {
+            try req.fail("expected type");
+            return true;
+        };
+        if (eq(req.command, "quit") or eq(req.command, "exit")) {
+            try req.ok({});
+            return false;
+        }
+        self.dispatch(arena, req, obj) catch |err| try req.fail(@errorName(err));
+        return true;
+    }
+
+    fn legacy(self: *Server, arena: Allocator, text: []const u8) !bool {
+        const io = self.live.io;
+        const req = modes.parseRpcLine(arena, text) catch {
+            try modes.writeRpcError(io, "?", "invalid request");
+            return true;
+        };
+        if (eq(req.method, "quit") or eq(req.method, "exit")) {
+            try modes.writeRpcResult(io, req.id, "bye");
+            return false;
+        }
+        if (eq(req.method, "ping")) {
+            try modes.writeRpcResult(io, req.id, "pong");
+        } else if (eq(req.method, "prompt")) {
+            const prompt = req.params_prompt orelse "";
+            if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) {
+                try modes.writeRpcError(io, req.id, "empty prompt");
+                return true;
+            }
+            var result = agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, self.live.agent_cfg.*, null, null) catch |err| {
+                try modes.writeRpcError(io, req.id, @errorName(err));
+                return true;
+            };
+            defer result.deinit(self.live.gpa);
+            try self.store.save(io);
+            if (result.hit_turn_limit) {
+                try modes.writeRpcError(io, req.id, "turn limit reached");
+            } else try modes.writeRpcResult(io, req.id, result.final_text);
+        } else try modes.writeRpcError(io, req.id, "unknown method");
+        return true;
+    }
+
+    fn dispatch(self: *Server, arena: Allocator, req: Request, obj: Value) !void {
+        const cmd = req.command;
+        const io = self.live.io;
+        const sess = &self.store.session;
+        if (eq(cmd, "prompt")) {
+            const prompt = try str(obj, "message");
+            if (obj.object.get("images")) |images| {
+                if (images != .array or images.array.items.len > 0) return error.ImagesNotSupported;
+            }
+            // One request at a time. An acknowledged prompt always finishes with
+            // an agent_end event, including model errors, never a second reply.
+            if (self.auto_compact and (try sess.branchEntries(arena)).len >= 80) {
+                try agent.compaction.compact(sess, .{ .keep_recent = 20 });
+            }
+            try req.ok(.{ .disposition = "started" });
+            self.runPrompt(arena, prompt) catch |err| {
+                try send(io, .{ .type = "error", .@"error" = @errorName(err) });
+                try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+            };
+            return;
+        }
+        if (eq(cmd, "get_state")) {
+            const branch = try sess.branchEntries(arena);
+            return req.ok(.{
+                .model = self.model(),
+                .sessionFile = self.store.path,
+                .sessionId = sess.id,
+                .sessionName = if (sess.name.len == 0) null else sess.name,
+                .isStreaming = false,
+                .isCompacting = false,
+                .steeringMode = "one-at-a-time",
+                .followUpMode = "one-at-a-time",
+                .thinkingLevel = self.live.thinking orelse "off",
+                .autoCompactionEnabled = self.auto_compact,
+                .messageCount = branch.len,
+                .pendingMessageCount = @as(usize, 0),
+            });
+        }
+        if (eq(cmd, "get_last_assistant_text")) return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
+        if (eq(cmd, "get_messages")) {
+            const branch = try sess.branchEntries(arena);
+            const messages = try arena.alloc(Message, branch.len);
+            for (branch, messages) |e, *message| message.* = try Message.from(arena, e);
+            return req.ok(.{ .messages = messages });
+        }
+        if (eq(cmd, "get_entries")) {
+            const begin = if (obj.object.contains("since")) (sess.index.get(try str(obj, "since")) orelse return error.UnknownEntry) + 1 else 0;
+            const entries = try arena.alloc(Entry, sess.entries.items.len - begin);
+            for (sess.entries.items[begin..], entries) |*e, *item| item.* = try Entry.from(arena, e);
+            return req.ok(.{ .entries = entries, .leafId = nullable(sess.lastEntryId()) });
+        }
+        if (eq(cmd, "get_tree")) return req.ok(.{ .tree = try Tree.build(arena, sess), .leafId = nullable(sess.lastEntryId()) });
+        if (eq(cmd, "get_fork_messages")) {
+            var messages: std.ArrayList(struct { entryId: []const u8, text: []const u8 }) = .empty;
+            for (sess.entries.items) |e| {
+                if (eq(e.role, "user") and e.content.len > 0) try messages.append(arena, .{ .entryId = e.id, .text = e.content });
+            }
+            return req.ok(.{ .messages = messages.items });
+        }
+        if (eq(cmd, "get_session_stats")) return self.stats(arena, req);
+        if (eq(cmd, "get_available_models") or eq(cmd, "cycle_model")) {
+            var list: std.ArrayList(Model) = .empty;
+            var next: usize = 0;
+            for (ai.providers.known_models) |m| {
+                if (!eq(m.provider.name(), self.provider)) continue;
+                try list.append(arena, .{ .provider = self.provider, .name = m.display, .id = m.id });
+                if (eq(m.id, self.model().id)) next = list.items.len;
+            }
+            if (eq(cmd, "get_available_models")) return req.ok(.{ .models = list.items });
+            if (list.items.len < 2) return req.ok(@as(Value, .null));
+            const target = list.items[next % list.items.len];
+            try live_state.applyModel(self.live, target.id);
+            return req.ok(.{ .model = target, .thinkingLevel = self.live.thinking orelse "off", .isScoped = true });
+        }
+        if (eq(cmd, "set_model")) {
+            if (!eq(self.provider, try str(obj, "provider"))) return error.ProviderSwitchRequiresRestart;
+            try live_state.applyModel(self.live, try str(obj, "modelId"));
+            return req.ok(self.model());
+        }
+        if (eq(cmd, "set_session_name")) {
+            try sess.setName(std.mem.trim(u8, try str(obj, "name"), " \r\n\t"));
+            try self.store.save(io);
+            return req.ok({});
+        }
+        if (eq(cmd, "new_session")) {
+            if (obj.object.contains("parentSession")) return error.ParentSessionNotSupported;
+            try self.store.switchTo(io, .{ .fresh = self.live.cwd });
+            return req.ok(.{ .cancelled = false });
+        }
+        if (eq(cmd, "switch_session")) {
+            try self.store.resumeSession(io, try str(obj, "sessionPath"));
+            return req.ok(.{ .cancelled = false });
+        }
+        if (eq(cmd, "clone")) {
+            const id = sess.lastEntryId() orelse return error.EmptySession;
+            try self.store.switchTo(io, .{ .branch = id });
+            try self.store.save(io);
+            return req.ok(.{ .cancelled = false });
+        }
+        if (eq(cmd, "fork")) {
+            const e = sess.entry(try str(obj, "entryId")) orelse return error.UnknownEntry;
+            if (!eq(e.role, "user")) return error.ExpectedUserEntry;
+            const text = try arena.dupe(u8, e.content);
+            try self.store.switchTo(io, .{ .branch = e.parent_id });
+            try self.store.save(io);
+            return req.ok(.{ .text = text, .cancelled = false });
+        }
+        if (eq(cmd, "compact")) {
+            if (obj.object.contains("customInstructions")) return error.CustomSummarizerNotSupported;
+            const before = try sess.branchEntries(arena);
+            if (before.len <= 7) return error.SessionTooShort;
+            try agent.compaction.compact(sess, .{});
+            const after = try sess.branchEntries(arena);
+            if (after.len >= before.len) return error.NoSafeCompactionBoundary;
+            try self.store.save(io);
+            return req.ok(.{
+                .summary = after[0].content,
+                .firstKeptEntryId = after[1].id,
+                .tokensBefore = @as(Value, .null),
+                .strategy = "local-extractive",
+            });
+        }
+        if (eq(cmd, "set_auto_compaction")) {
+            const enabled = try field(obj, "enabled");
+            if (enabled != .bool) return error.ExpectedBoolean;
+            self.auto_compact = enabled.bool;
+            return req.ok({});
+        }
+        if (eq(cmd, "export_html")) {
+            const path = if (obj.object.contains("outputPath")) try str(obj, "outputPath") else "session.html";
+            try html.writeFile(arena, io, sess, self.store.path, path);
+            return req.ok(.{ .path = path });
+        }
+        if (eq(cmd, "clear_queue")) return req.ok(.{ .steering = [_][]const u8{}, .followUp = [_][]const u8{} });
+        return error.UnsupportedCommand;
+    }
+
+    fn stats(self: *Server, arena: Allocator, req: Request) !void {
+        const sess = &self.store.session;
+        var users: usize = 0;
+        var assistants: usize = 0;
+        var calls: usize = 0;
+        var results: usize = 0;
+        var reported: usize = 0;
+        var usage = ai.Usage{};
+        for (sess.entries.items) |e| {
+            if (eq(e.role, "user")) users += 1;
+            if (eq(e.role, "assistant")) assistants += 1;
+            if (eq(e.role, "tool")) results += 1;
+            if (e.tool_calls_json) |raw| {
+                const list = try std.json.parseFromSliceLeaky(Value, arena, raw, .{});
+                if (list != .array) return error.InvalidToolCalls;
+                calls += list.array.items.len;
+            }
+            if (e.usage) |u| {
+                reported += 1;
+                usage.add(u);
+            }
+        }
+        return req.ok(.{
+            .sessionId = sess.id,
+            .sessionFile = self.store.path,
+            .userMessages = users,
+            .assistantMessages = assistants,
+            .toolCalls = calls,
+            .toolResults = results,
+            .totalMessages = sess.entries.items.len,
+            .tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.totalTokens },
+            .usageRecords = reported,
+            .usageComplete = reported == assistants,
+            .cost = @as(Value, .null),
+        });
+    }
+
+    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8) !void {
+        const io = self.live.io;
+        var events = Events{ .arena = arena, .io = io };
+        try send(io, .{ .type = "agent_start" });
+        try send(io, .{ .type = "turn_start" });
+        var result = try agent.run(self.live.gpa, io, self.live.cwd, self.client, &self.store.session, prompt, self.live.agent_cfg.*, Events.accept, &events);
+        defer result.deinit(self.live.gpa);
+        try self.store.save(io);
+        if (events.err) |err| return err;
+        try events.endTurn();
+        if (result.hit_turn_limit) return error.TurnLimit;
+        try send(io, .{ .type = "agent_end", .messages = events.messages.items });
+    }
+};
+
+const Events = struct {
+    arena: Allocator,
+    io: Io,
+    err: ?anyerror = null,
+    messages: std.ArrayList(Message) = .empty,
+    previous: ?usize = null,
+
+    fn accept(ctx: ?*anyopaque, event: agent.AgentEvent) void {
+        const self: *Events = @ptrCast(@alignCast(ctx.?));
+        if (self.err == null) self.receive(event) catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn endTurn(self: *Events) !void {
+        if (self.previous) |i| {
+            try send(self.io, .{ .type = "turn_end", .message = self.messages.items[i], .toolResults = self.messages.items[i + 1 ..] });
+            self.previous = null;
+        }
+    }
+
+    fn receive(self: *Events, event: agent.AgentEvent) !void {
+        if (event.kind == .tool_call) {
+            const args = try std.json.parseFromSliceLeaky(Value, self.arena, event.text, .{ .allocate = .alloc_always });
+            try send(self.io, .{ .type = "tool_execution_start", .toolCallId = event.id, .toolName = event.name, .args = args });
+            return;
+        }
+        const e = event.entry orelse return;
+        if (event.kind == .assistant) {
+            if (self.previous != null) {
+                try self.endTurn();
+                try send(self.io, .{ .type = "turn_start" });
+            }
+            self.previous = self.messages.items.len;
+        }
+        const message = try Message.from(self.arena, e);
+        try self.messages.append(self.arena, message);
+        if (event.kind == .tool_result) {
+            try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content }, .isError = event.is_error });
+        }
+        try send(self.io, .{ .type = "message_start", .message = message });
+        try send(self.io, .{ .type = "message_end", .message = message });
+    }
+};
+
+test "iterative RPC tree serialization supports long linear histories" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var s = try session.Session.init(std.testing.allocator, "long", ".");
+    defer s.deinit();
+    for (0..300) |_| _ = try s.appendMessage(s.lastEntryId(), "user", "hello", null, null);
+    const tree = try Tree.build(arena, &s);
+    const json = try std.json.Stringify.valueAlloc(arena, .{ .tree = tree }, options);
+    try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, json, "\"entry\""));
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"parentId\":null") != null);
+}

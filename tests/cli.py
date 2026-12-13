@@ -155,5 +155,120 @@ class Cli(unittest.TestCase):
         self.pi("--no-session", "-p", "hello", ok=False)
 
 
+    def rpc(self, *requests, flags=()):
+        stream = "\n".join(x if isinstance(x, str) else json.dumps(x) for x in requests)
+        p = self.pi("--mode", "rpc", *flags, stdin=stream + "\n")
+        return [json.loads(line) for line in p.stdout.splitlines()]
+
+    def test_legacy_rpc_works_and_rejects_invalid_or_exhausted_requests(self):
+        self.answers("ok")
+        responses = self.rpc(
+            {"method": "ping", "id": 12},
+            {"method": "prompt", "params": {"text": "hi"}, "id": "a"},
+            {"method": "prompt", "params": "more", "id": "b"},
+            {"method": "quit", "id": "c"},
+            flags=("--no-session",),
+        )
+        self.assertEqual(responses[0], {"result": "pong", "id": "12"})
+        self.assertEqual(responses[1]["result"], "ok")
+        self.assertEqual(responses[2]["error"], "MockExhausted")
+        self.assertEqual(responses[3]["result"], "bye")
+
+    def test_typed_rpc_turns_and_tree(self):
+        self.answers({
+            "content": "",
+            "usage": {"input": 5, "output": 2},
+            "tool_calls": [{"name": "write", "id": "blocked", "arguments": json.dumps({
+                "path": "never.txt", "content": "no",
+            })}],
+        }, {"content": "tool disabled", "usage": {"input": 9, "output": 4}})
+        out = self.rpc(
+            {"type": "prompt", "message": "hello", "id": "run"},
+            {"type": "get_state", "id": 2},
+            {"type": "get_last_assistant_text"},
+            {"type": "get_session_stats"},
+            {"type": "get_tree"},
+            {"type": "get_messages"},
+            {"type": "get_entries", "since": "m2"},
+            {"type": "get_fork_messages"},
+            {"type": "get_entries", "since": "missing"},
+            {"type": "new_session"},
+            {"type": "get_last_assistant_text", "id": "last"},
+            flags=("--no-session", "--no-tools"),
+        )
+        self.assertEqual(out[0], {"type": "response", "command": "prompt", "id": "run",
+                                  "success": True, "data": {"disposition": "started"}})
+        events = [x for x in out if x["type"] != "response"]
+        self.assertEqual(events[0]["type"], "agent_start")
+        self.assertEqual(sum(x["type"] == "turn_end" for x in events), 2)
+        tool, = [e for e in events if e["type"] == "tool_execution_end"]
+        self.assertTrue(tool["isError"])
+        self.assertEqual(events[-1]["type"], "agent_end")
+        self.assertFalse((self.root / "never.txt").exists())
+        r = [x for x in out if x["type"] == "response"]
+        self.assertEqual(r[1]["id"], 2)
+        self.assertEqual(r[1]["data"]["messageCount"], 4)
+        self.assertNotIn("sessionFile", r[1]["data"])
+        self.assertEqual(r[2]["data"]["text"], "tool disabled")
+        self.assertEqual(r[3]["data"]["tokens"]["total"], 20)
+        self.assertTrue(r[3]["data"]["usageComplete"])
+        self.assertEqual(r[3]["data"]["toolResults"], 1)
+        self.assertIsNone(r[3]["data"]["cost"])
+        root, = r[4]["data"]["tree"]
+        self.assertIsNone(root["entry"]["parentId"])
+        self.assertEqual(root["children"][0]["entry"]["id"], "m2")
+        self.assertEqual(r[5]["data"]["messages"], events[-1]["messages"])
+        self.assertEqual(r[5]["data"]["messages"][1]["content"][0]["arguments"]["path"], "never.txt")
+        self.assertEqual(r[6]["data"]["entries"][0]["message"]["role"], "toolResult")
+        self.assertEqual(r[7]["data"]["messages"], [{"entryId": "m1", "text": "hello"}])
+        self.assertEqual(r[8]["error"], "UnknownEntry")
+        self.assertIsNone(r[-1]["data"]["text"])
+
+    def test_typed_rpc_sessions_are_persistent_and_fork_before_selection(self):
+        items = self.rpc(
+            {"type": "prompt", "message": "first"},
+            {"type": "prompt", "message": "second"},
+            {"type": "set_session_name", "name": " original "},
+            {"type": "fork", "entryId": "m3"},
+            {"type": "get_entries"},
+            {"type": "set_session_name", "name": "edited"},
+            {"type": "clone"},
+            {"type": "switch_session", "sessionPath": "source.jsonl"},
+            {"type": "get_state"},
+            {"type": "export_html", "outputPath": "dump.html"},
+            flags=("--session", "source.jsonl"),
+        )
+        replies = [item for item in items if item["type"] == "response"]
+        self.assertEqual(replies[3]["data"]["text"], "second")
+        self.assertEqual(replies[4]["data"]["leafId"], "m2")
+        self.assertEqual(replies[8]["data"]["sessionName"], "original")
+        self.assertEqual(replies[8]["data"]["messageCount"], 4)
+        self.assertEqual(len(list(self.store.glob("*.jsonl"))), 2)
+        self.assertEqual(self.rows(self.root / "source.jsonl")[0]["name"], "original")
+        self.assertIn("second", (self.root / "dump.html").read_text(encoding="utf-8"))
+
+    def test_typed_rpc_recovery_no_silent_success(self):
+        self.answers()
+        out = self.rpc(
+            "{oops",
+            {"type": "prompt", "message": " "},
+            {"type": "set_model", "provider": "google", "modelId": "wrong"},
+            {"type": "set_model", "provider": "mock", "modelId": "scripted"},
+            {"type": "get_state"},
+            {"type": "prompt", "id": "run", "message": "hello"},
+            {"type": "unknown"},
+            {"type": "get_available_models"},
+            flags=("--no-session",),
+        )
+        r = [x for x in out if x["type"] == "response"]
+        self.assertEqual(len(r), 8)
+        self.assertFalse(any(item["success"] for item in r[:3]))
+        self.assertTrue(r[3]["success"])
+        self.assertEqual(r[4]["data"]["model"]["id"], "scripted")
+        self.assertEqual([x.get("error") for x in out if x["type"] == "agent_end"], ["MockExhausted"])
+        self.assertFalse(r[-2]["success"])
+        self.assertTrue(r[-1]["success"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
