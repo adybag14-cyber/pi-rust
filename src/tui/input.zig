@@ -4,11 +4,14 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const render = @import("render.zig");
+const editor = @import("editor.zig");
+const Keyboard = @import("terminal.zig").Keyboard;
+pub const consoleReader = @import("terminal.zig").consoleReader;
 
 pub const enable_paste = "\x1b[?2004h";
 pub const disable_paste = "\x1b[?2004l";
-const start = "\x1b[200~";
-const end = "\x1b[201~";
+pub const start = "\x1b[200~";
+pub const end = "\x1b[201~";
 const limit = 8 * 1024 * 1024;
 
 pub const Message = struct {
@@ -38,10 +41,50 @@ fn readLine(reader: *Io.Reader, a: Allocator, budget: *usize) ![]u8 {
 }
 
 pub fn read(reader: *Io.Reader, a: Allocator, io: ?Io) !Message {
-    return readBounded(reader, a, io, limit);
+    return readBounded(reader, a, io, limit, null);
 }
 
-fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize) !Message {
+/// Keys are active only during foreground reads, never while a command or
+/// provider is running. If a tty lacks VT keyboard mode, keep line input.
+pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8) !Message {
+    const keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
+        try render.prompt(io);
+        return read(reader, a, io);
+    };
+    var restore = true;
+    defer if (restore) keyboard.restore() catch {};
+    try render.prompt(io);
+    const message = try readBounded(reader, a, io, limit, .{
+        .history = history,
+        .commands = commands,
+        .columns = keyboard.columns,
+    });
+    errdefer a.free(message.text);
+    try keyboard.restore();
+    restore = false;
+    try history.remember(a, message);
+    return message;
+}
+
+fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool) ![]u8 {
+    const config = opts orelse return readLine(reader, a, budget);
+    const text = try editor.edit(reader, a, io, config, budget.*, block);
+    errdefer a.free(text);
+    if (text.len > budget.*) return error.LineTooLong;
+    budget.* -= text.len;
+    return text;
+}
+
+pub fn containsLogin(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |item| {
+        const trimmed = std.mem.trimStart(u8, item, " \t");
+        if (trimmed.len > 6 and std.mem.eql(u8, trimmed[0..6], "/login") and std.ascii.isWhitespace(trimmed[6])) return true;
+    }
+    return false;
+}
+
+fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?editor.Options) !Message {
     var remaining = max;
     var block = false;
     var pasted = false;
@@ -50,7 +93,7 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize) !Message {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     while (true) {
-        const raw = readLine(reader, a, &remaining) catch |err| switch (err) {
+        const raw = physical(reader, a, io, &remaining, opts, block) catch |err| switch (err) {
             error.EndOfStream => if (block or open) return error.UnterminatedPaste else return err,
             else => return err,
         };
@@ -101,16 +144,7 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize) !Message {
 
     const literal = block or pasted;
     if (!std.unicode.utf8ValidateSlice(out.items) or std.mem.indexOfScalar(u8, out.items, 0) != null) return error.InvalidInput;
-    if (literal) {
-        // Do not forward text that looks like an attempted local API-key
-        // login to a model simply because it came via the clipboard.
-        var lines = std.mem.splitScalar(u8, out.items, '\n');
-        while (lines.next()) |item| {
-            const text = std.mem.trimStart(u8, item, " \t");
-            if (text.len > 6 and std.mem.eql(u8, text[0..6], "/login") and std.ascii.isWhitespace(text[6]))
-                return error.CredentialsInPaste;
-        }
-    }
+    if (literal and containsLogin(out.items)) return error.CredentialsInPaste;
     return .{ .text = try out.toOwnedSlice(a), .literal = literal };
 }
 
@@ -145,7 +179,26 @@ test "discard, fail closed on malformed framing, enforce one aggregate budget" {
     var orphan = Io.Reader.fixed(end ++ "\n");
     try std.testing.expectError(error.InvalidPaste, read(&orphan, a, null));
     var many = Io.Reader.fixed("/paste\naaaa\nbbbb\n/send\n");
-    try std.testing.expectError(error.LineTooLong, readBounded(&many, a, null, 14));
+    try std.testing.expectError(error.LineTooLong, readBounded(&many, a, null, 14, null));
     var secret = Io.Reader.fixed("/paste\n /login demo fixture\n/send\n");
     try std.testing.expectError(error.CredentialsInPaste, read(&secret, a, null));
+}
+
+test "key editor shares multiline framing and protects pasted local commands" {
+    const a = std.testing.allocator;
+    const history = editor.History{};
+    const opts = editor.Options{ .history = &history, .commands = &.{} };
+    var source = Io.Reader.fixed(start ++ "/new\r\n/quit" ++ end ++ "\r/paste\r/quit\r/send\rfirst\x1b\rsecond\r");
+    for ([_][]const u8{ "/new\n/quit", "/quit", "first\nsecond" }) |item| {
+        const result = try readBounded(&source, a, null, 1024, opts);
+        defer a.free(result.text);
+        try std.testing.expect(result.literal);
+        try std.testing.expectEqualStrings(item, result.text);
+    }
+    var secret = Io.Reader.fixed(start ++ "example\n/login provider fake" ++ end ++ "\r");
+    try std.testing.expectError(error.CredentialsInPaste, readBounded(&secret, a, null, 1024, opts));
+    var unfinished = Io.Reader.fixed(start ++ "never forward\n");
+    try std.testing.expectError(error.UnterminatedPaste, readBounded(&unfinished, a, null, 1024, opts));
+    var short = Io.Reader.fixed("prompt is too long\r");
+    try std.testing.expectError(error.LineTooLong, readBounded(&short, a, null, 9, opts));
 }

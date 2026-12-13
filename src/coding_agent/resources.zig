@@ -45,8 +45,9 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn pathArg(arg: []const u8) bool {
     return std.mem.endsWith(u8, arg, ".md") or std.mem.indexOfAny(u8, arg, "/\\") != null or std.fs.path.isAbsolute(arg) or eq(arg, ".");
 }
+pub const max_commands = 512;
+pub const builtins = [_][]const u8{ "help", "mcp", "theme", "paste", "send", "cancel", "cycle-model", "models", "scoped-models", "?", "quit", "exit", "session", "new", "name", "model", "compact", "export", "export-jsonl", "import", "fork", "clone", "tree", "reload", "hotkeys", "changelog", "copy", "login", "logout", "settings", "resume", "commands", "thinking" };
 fn reserved(name: []const u8) bool {
-    const builtins = [_][]const u8{ "help", "mcp", "theme", "paste", "send", "cancel", "cycle-model", "models", "scoped-models", "?", "quit", "exit", "session", "new", "name", "model", "compact", "export", "export-jsonl", "import", "fork", "clone", "tree", "reload", "hotkeys", "changelog", "copy", "login", "logout", "settings", "resume", "commands", "thinking" };
     for (builtins) |builtin| if (eq(name, builtin)) return true;
     return std.mem.startsWith(u8, name, "skill:");
 }
@@ -72,7 +73,7 @@ const Inventory = struct {
         }
         const name = if (is_skill) try std.mem.concat(self.a, u8, &.{ "skill:", item.name }) else item.name;
         for (self.commands.items) |other| if (eq(name, other.name)) return;
-        if (self.commands.items.len >= 512) return error.TooManyResources;
+        if (self.commands.items.len >= max_commands) return error.TooManyResources;
         try self.commands.append(self.a, .{
             .name = name,
             .description = markdown.parse(item.content).description,

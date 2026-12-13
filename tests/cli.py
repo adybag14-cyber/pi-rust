@@ -264,6 +264,90 @@ class Cli(unittest.TestCase):
                 for style in (b"\x1b[38;2;18;52;86m", b"\x1b[38;2;170;187;204m", b"\x1b[38;5;233m"):
                     self.assertEqual(style in chunks, not no_color, chunks)
 
+    @unittest.skipUnless(os.name == "nt", "Windows ConPTY Unicode editor")
+    def test_windows_fullscreen_console_uses_unicode_without_changing_code_pages(self):
+        import runpy
+        import sys
+        if sys.getwindowsversion().build < 17763:
+            self.skipTest("ConPTY requires Windows 10 build 17763+")
+        run = runpy.run_path(str(ROOT / "tests" / "windows_console.py"))["run_editor"]
+        env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
+        self.answers("reply-λ", "reply-two")
+        keys = "aé🙂界c\x1b[Db\r\x1b[A!\r/quit\r".encode("utf-8")
+        code, output = run(PI, self.root, env, keys)
+        self.assertEqual(code, 0, output)
+        messages = [e["content"] for e in self.rows(self.root / "windows.jsonl") if e.get("role") == "user"]
+        self.assertEqual(messages, ["aé🙂界bc", "aé🙂界bc!"])
+        self.assertIn("reply-λ".encode("utf-8"), output)
+        self.assertIn(b"\x1b[?1049l", output)
+
+    @unittest.skipUnless(os.name == "posix", "PTY-backed native key editor")
+    def test_fullscreen_editor_keyboard_history_paste_and_terminal_restore(self):
+        import pty
+        import select
+        import termios
+        import time
+        master, slave = pty.openpty()
+        before = termios.tcgetattr(slave)
+        env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
+        self.markdown(self.agent / "prompts" / "demo.md", "expanded: $1")
+        self.answers(*["reply-" + str(i) for i in range(8)])
+        output = bytearray()
+
+        def read_until_prompt():
+            view = bytearray()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    chunk = os.read(master, 4096)
+                    output.extend(chunk)
+                    view.extend(chunk)
+                if (b"session entries" in view and view.endswith(b"> ") and
+                        not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)):
+                    return
+            self.fail(f"no editor prompt: {view[-400:]!r}")
+
+        try:
+            with subprocess.Popen([PI, "--offline", "--mock-script", str(self.script), "-i",
+                                   "--session", "tty.jsonl", "--tui-mode", "fullscreen"],
+                                  cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
+                try:
+                    read_until_prompt()
+                    for line in [
+                        b"never-send\x03",                # cancel a draft
+                        b"ac\x1b[Db\r",                   # scalar navigation
+                        b"\x1b[A!\r",                     # prompt history, not slash history
+                        b"/de\tvalue\r",                  # complete a loaded template
+                        b"\x1b[200~/quit\r\n/new\x1b[201~\r",
+                        b"left\x1b\rright\r",             # literal Alt+Enter newline
+                        b"/login openai dummy-marker\r",
+                        b"\x1b[A?\r",                     # ignore pasted text and private commands
+                        b"\x12",                          # Ctrl+R
+                        b"\x10",                          # Ctrl+P
+                    ]:
+                        os.write(master, line)
+                        read_until_prompt()
+                    os.write(master, b"\x04")
+                    self.assertEqual(child.wait(timeout=5), 0)
+                    while select.select([master], [], [], 0.05)[0]:
+                        output.extend(os.read(master, 4096))
+                finally:
+                    if child.poll() is None:
+                        os.close(master)
+                        master = None
+            self.assertEqual(termios.tcgetattr(slave), before)
+        finally:
+            os.close(slave)
+            if master is not None:
+                os.close(master)
+        users = [entry["content"] for entry in self.rows(self.root / "tty.jsonl") if entry.get("role") == "user"]
+        self.assertEqual(users, ["abc", "abc!", "expanded: value", "/quit\n/new", "left\nright", "abc!?"])
+        self.assertNotIn(b"dummy-marker", output)
+        self.assertIn(b"[hidden]", output)
+        self.assertIn(b"Reloaded:", output)
+        self.assertIn(b"/cycle-model", output)
+        self.assertIn(b"\x1b[?1049l", output)
+
     def test_markdown_commands_trust_precedence_and_arguments(self):
         self.markdown(self.agent / "prompts" / "demo.md",
                       "---\ndescription: 'user template'\n---\nglobal $1")

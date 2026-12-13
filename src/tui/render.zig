@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const ansi = @import("ansi.zig");
+const terminal = @import("terminal.zig");
 
 /// When true, suppress terminal writes (used by unit tests to avoid pipe deadlock).
 var silent: bool = false;
@@ -34,7 +35,9 @@ pub fn setColor(enabled: bool) void {
 /// Only for protocol JSON and trusted renderer control sequences. A failed
 /// pipe must never reroute a private transcript to the diagnostic channel.
 pub fn writeAll(io: Io, bytes: []const u8) !void {
-    if (!silent) try Io.File.stdout().writeStreamingAll(io, bytes);
+    if (silent) return;
+    if (terminal.consoleOutput()) return terminal.writeConsole(bytes);
+    try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
 pub fn safeText(writer: *Io.Writer, bytes: []const u8) !void {
@@ -71,6 +74,20 @@ pub fn safeText(writer: *Io.Writer, bytes: []const u8) !void {
 pub fn writeText(io: Io, bytes: []const u8) !void {
     if (silent) return;
     var buf: [4096]u8 = undefined;
+    if (terminal.consoleOutput()) {
+        var rest = bytes;
+        while (rest.len > 0) {
+            var n = @min(rest.len, 1024);
+            while (n > 0 and n < rest.len and (rest[n] & 0xc0) == 0x80) n -= 1;
+            if (n > 0 and n < rest.len and rest[n - 1] == '\r' and rest[n] == '\n') n -= 1;
+            if (n == 0) n = 1;
+            var sanitized = Io.Writer.fixed(&buf);
+            try safeText(&sanitized, rest[0..n]);
+            try terminal.writeConsole(sanitized.buffered());
+            rest = rest[n..];
+        }
+        return;
+    }
     var stdout: Io.File.Writer = .initStreaming(.stdout(), io, &buf);
     try safeText(&stdout.interface, bytes);
     try stdout.interface.flush();

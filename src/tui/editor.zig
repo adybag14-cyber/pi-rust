@@ -1,0 +1,403 @@
+//! Bounded VT keyboard editor. Terminal mode changes are kept in terminal.zig.
+//! Cursor offsets are always UTF-8 scalar boundaries, not grapheme clusters.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const render = @import("render.zig");
+const input = @import("input.zig");
+
+pub const History = struct {
+    entries: [40][]u8 = undefined,
+    len: usize = 0,
+
+    pub fn clear(self: *History, a: Allocator) void {
+        for (self.entries[0..self.len]) |entry| a.free(entry);
+        self.len = 0;
+    }
+
+    pub fn remember(self: *History, a: Allocator, message: input.Message) !void {
+        const text = std.mem.trim(u8, message.text, " \t\r\n");
+        // Never recall local commands (notably /login), clipboard contents
+        // or multiline text. History is memory-only and session-scoped.
+        if (message.literal or text.len == 0 or text.len > 4096 or text[0] == '/' or std.mem.indexOfAny(u8, text, "\r\n\x1b") != null) return;
+        if (self.len != 0 and eq(self.entries[self.len - 1], text)) return;
+        const copy = try a.dupe(u8, text);
+        if (self.len == self.entries.len) {
+            a.free(self.entries[0]);
+            std.mem.copyForwards([]u8, self.entries[0 .. self.len - 1], self.entries[1..self.len]);
+            self.len -= 1;
+        }
+        self.entries[self.len] = copy;
+        self.len += 1;
+    }
+};
+
+pub const Options = struct {
+    history: *const History,
+    commands: []const []const u8,
+    columns: usize = 80,
+};
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn previous(text: []const u8, cursor: usize) usize {
+    if (cursor == 0) return 0;
+    var i = cursor - 1;
+    while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
+    return i;
+}
+
+fn next(text: []const u8, cursor: usize) usize {
+    return if (cursor == text.len) cursor else cursor + (std.unicode.utf8ByteSequenceLength(text[cursor]) catch unreachable);
+}
+
+fn previousWord(text: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i > 0 and std.ascii.isWhitespace(text[i - 1])) i -= 1;
+    while (i > 0 and !std.ascii.isWhitespace(text[i - 1])) i -= 1;
+    return i;
+}
+
+fn nextWord(text: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+    while (i < text.len and !std.ascii.isWhitespace(text[i])) i += 1;
+    return i;
+}
+
+fn login(text: []const u8) bool {
+    const t = std.mem.trimStart(u8, text, " \t\r\n");
+    return t.len > 6 and eq(t[0..6], "/login") and std.ascii.isWhitespace(t[6]);
+}
+
+const Buffer = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    literal: bool = false,
+    masked: bool = false,
+    draft: ?[]u8 = null,
+    recalled: usize = 0,
+
+    fn deinit(self: *Buffer, a: Allocator) void {
+        self.bytes.deinit(a);
+        if (self.draft) |d| a.free(d);
+    }
+
+    fn insert(self: *Buffer, a: Allocator, text: []const u8, budget: usize) !void {
+        if (text.len > budget - self.bytes.items.len) return error.LineTooLong;
+        try self.bytes.insertSlice(a, self.cursor, text);
+        self.cursor += text.len;
+        // Once secret entry starts, deleting or moving over the prefix
+        // must not make key material visible to the terminal.
+        if (!self.masked) self.masked = login(self.bytes.items);
+    }
+
+    fn cut(self: *Buffer, from: usize, to: usize) void {
+        self.bytes.replaceRangeAssumeCapacity(from, to - from, "");
+        self.cursor = from;
+    }
+
+    fn recall(self: *Buffer, a: Allocator, history: *const History, older: bool, budget: usize) !void {
+        if (self.literal or self.masked) return;
+        if (older) {
+            if (self.recalled == history.len) return;
+            if (self.recalled == 0) {
+                const draft = try a.dupe(u8, self.bytes.items);
+                if (self.draft) |last| a.free(last);
+                self.draft = draft;
+            }
+            self.recalled += 1;
+        } else {
+            if (self.recalled == 0) return;
+            self.recalled -= 1;
+        }
+        const line = if (self.recalled == 0) self.draft.? else history.entries[history.len - self.recalled];
+        self.cut(0, self.bytes.items.len);
+        try self.insert(a, line, budget);
+    }
+
+    fn complete(self: *Buffer, a: Allocator, names: []const []const u8, budget: usize) !void {
+        const text = self.bytes.items;
+        if (self.literal or self.cursor != text.len or text.len < 2 or text[0] != '/') return;
+        const prefix = text[1..];
+        var common: ?[]const u8 = null;
+        var matches: usize = 0;
+        for (names) |name| {
+            if (!std.mem.startsWith(u8, name, prefix) or name.len > 256) continue;
+            for (name) |b| {
+                if (b < 33 or b > 126) break;
+            } else {
+                matches += 1;
+                if (common) |last| {
+                    var n: usize = prefix.len;
+                    while (n < last.len and n < name.len and last[n] == name[n]) n += 1;
+                    common = last[0..n];
+                } else common = name;
+            }
+        }
+        if (common) |found| {
+            try self.insert(a, found[prefix.len..], budget);
+            if (matches == 1) try self.insert(a, " ", budget);
+        }
+    }
+
+    fn submit(self: *Buffer, a: Allocator) ![]u8 {
+        if (self.masked and !login(self.bytes.items)) return error.CredentialsInPaste;
+        if (self.literal) return std.mem.concat(a, u8, &.{ input.start, self.bytes.items, input.end });
+        return self.bytes.toOwnedSlice(a);
+    }
+
+    // Reserve a conservative two cells per non-ASCII scalar. Saving the
+    // actual cursor avoids trying to infer grapheme widths for repositioning.
+    fn draw(self: *const Buffer, writer: *Io.Writer, columns: usize, block: bool) !void {
+        try writer.writeAll("\r\x1b[2K");
+        if (columns < 8) return;
+        try writer.writeAll(if (self.literal or block) "| " else "> ");
+        if (self.masked) {
+            const hidden = "/login [hidden]";
+            return writer.writeAll(hidden[0..@min(hidden.len, columns - 3)]);
+        }
+        const text = self.bytes.items;
+        const width = @min(columns - 5, 320);
+        var left = self.cursor;
+        var cells: usize = 0;
+        while (left > 0) {
+            const prev = previous(text, left);
+            const cost: usize = if (text[prev] >= 128) 2 else 1;
+            if (cells + cost > width) break;
+            left = prev;
+            cells += cost;
+        }
+        if (left != 0) try writer.writeByte('<');
+        try writeSegment(writer, text[left..self.cursor]);
+        if (self.cursor == text.len) return;
+        try writer.writeAll("\x1b7");
+        var right = self.cursor;
+        while (right < text.len) {
+            const cost: usize = if (text[right] >= 128) 2 else 1;
+            if (cells + cost > width) break;
+            cells += cost;
+            right = next(text, right);
+        }
+        try writeSegment(writer, text[self.cursor..right]);
+        if (right < text.len) try writer.writeByte('>');
+        try writer.writeAll("\x1b8");
+    }
+
+    fn writeSegment(writer: *Io.Writer, text: []const u8) !void {
+        var from: usize = 0;
+        for (text, 0..) |c, i| {
+            if (c != '\t' and c != '\n') continue;
+            try render.safeText(writer, text[from..i]);
+            try writer.writeByte(if (c == '\t') ' ' else '|');
+            from = i + 1;
+        }
+        try render.safeText(writer, text[from..]);
+    }
+
+    fn paint(self: *const Buffer, io: ?Io, columns: usize, block: bool) !void {
+        const channel = io orelse return;
+        var storage: [2048]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try self.draw(&writer, columns, block);
+        try render.writeAll(channel, writer.buffered());
+    }
+};
+
+const Action = enum { left, right, home, end, older, newer, previous_word, next_word, delete, backspace, literal_newline, paste, ignore };
+
+fn escape(reader: *Io.Reader) !Action {
+    const initial = try reader.takeByte();
+    switch (initial) {
+        '\r', '\n' => return .literal_newline,
+        'b' => return .previous_word,
+        'f' => return .next_word,
+        'O', '[' => {},
+        else => return .ignore,
+    }
+    var sequence: [24]u8 = undefined;
+    for (&sequence, 0..) |*byte, i| {
+        byte.* = try reader.takeByte();
+        if (byte.* < 0x20 or byte.* > 0x7e) return error.InvalidInput;
+        if (byte.* < 0x40) continue;
+        const key = sequence[0 .. i + 1];
+        if (eq(key, "A")) return .older;
+        if (eq(key, "B")) return .newer;
+        if (eq(key, "C")) return .right;
+        if (eq(key, "D")) return .left;
+        if (eq(key, "H") or eq(key, "1~") or eq(key, "7~")) return .home;
+        if (eq(key, "F") or eq(key, "4~") or eq(key, "8~")) return .end;
+        if (eq(key, "3~")) return .delete;
+        if (eq(key, "1;5D") or eq(key, "1;3D")) return .previous_word;
+        if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
+        if (eq(key, "13;2u")) return .literal_newline;
+        if (eq(key, "200~") and initial == '[') return .paste;
+        if (eq(key, "201~")) return error.InvalidPaste;
+        return .ignore;
+    }
+    return error.InvalidInput;
+}
+
+fn pasted(reader: *Io.Reader, a: Allocator, budget: usize) ![]u8 {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(a);
+    var cr = false;
+    while (true) {
+        const b = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => return error.UnterminatedPaste,
+            else => return err,
+        };
+        if (b == 0x1b) {
+            for (input.end[1..]) |expected| {
+                if ((reader.takeByte() catch return error.UnterminatedPaste) != expected) return error.InvalidPaste;
+            }
+            break;
+        }
+        if (b == '\n' and cr) {
+            cr = false;
+            continue;
+        }
+        cr = b == '\r';
+        if (result.items.len == budget) return error.LineTooLong;
+        if (b < 0x20 and b != '\r' and b != '\n' and b != '\t') return error.InvalidPaste;
+        try result.append(a, if (cr) '\n' else b);
+    }
+    if (!std.unicode.utf8ValidateSlice(result.items)) return error.InvalidInput;
+    return result.toOwnedSlice(a);
+}
+
+/// Work against a reader, not individual OS events. File-reader buffering
+/// allows adjacent commands and split escape/UTF-8 sequences on one tty.
+pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: usize, block: bool) ![]u8 {
+    var buf: Buffer = .{};
+    defer buf.deinit(a);
+    if (block) try buf.paint(io, opts.columns, true);
+    while (true) {
+        const b = try reader.takeByte();
+        const action: Action = switch (b) {
+            0x1b => try escape(reader),
+            '\r', '\n' => {
+                try buf.paint(io, opts.columns, block);
+                if (io) |channel| try render.writeAll(channel, "\n");
+                return buf.submit(a);
+            },
+            0x03 => {
+                if (io) |channel| try render.writeAll(channel, "\r\x1b[2K^C\n");
+                return a.dupe(u8, if (block) "/cancel" else "");
+            },
+            0x01 => .home, // Ctrl+A
+            0x02 => .left,
+            0x05 => .end,
+            0x06 => .right,
+            0x04 => if (buf.bytes.items.len == 0) return error.EndOfStream else .delete,
+            0x08, 0x7f => .backspace,
+            0x0b => blk: { // Ctrl+K
+                buf.cut(buf.cursor, buf.bytes.items.len);
+                break :blk .ignore;
+            },
+            0x15 => blk: { // Ctrl+U
+                buf.cut(0, buf.cursor);
+                break :blk .ignore;
+            },
+            0x17 => blk: { // Ctrl+W
+                buf.cut(previousWord(buf.bytes.items, buf.cursor), buf.cursor);
+                break :blk .ignore;
+            },
+            0x10, 0x12 => blk: {
+                if (!block and !buf.literal and !buf.masked and buf.bytes.items.len == 0) {
+                    const command = if (b == 0x10) "/cycle-model" else "/reload";
+                    if (io) |channel| try render.printLine(channel, command);
+                    return a.dupe(u8, command);
+                }
+                break :blk .ignore;
+            },
+            '\t' => blk: {
+                if (!block) try buf.complete(a, opts.commands, budget);
+                break :blk .ignore;
+            },
+            else => blk: {
+                if (b < 0x20) break :blk .ignore;
+                const n = std.unicode.utf8ByteSequenceLength(b) catch return error.InvalidInput;
+                var bytes: [4]u8 = undefined;
+                bytes[0] = b;
+                for (bytes[1..n]) |*byte| byte.* = try reader.takeByte();
+                if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
+                try buf.insert(a, bytes[0..n], budget);
+                break :blk .ignore;
+            },
+        };
+        switch (action) {
+            .ignore => {},
+            .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
+            .right => buf.cursor = next(buf.bytes.items, buf.cursor),
+            .home => buf.cursor = 0,
+            .end => buf.cursor = buf.bytes.items.len,
+            .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
+            .backspace => buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor),
+            .previous_word => buf.cursor = previousWord(buf.bytes.items, buf.cursor),
+            .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
+            .older, .newer => if (!block) try buf.recall(a, opts.history, action == .older, budget),
+            .literal_newline => {
+                try buf.insert(a, "\n", budget);
+                buf.literal = true;
+            },
+            .paste => {
+                const text = try pasted(reader, a, budget - buf.bytes.items.len);
+                defer a.free(text);
+                try buf.insert(a, text, budget);
+                buf.literal = true;
+                if (input.containsLogin(buf.bytes.items)) buf.masked = true;
+            },
+        }
+        if (reader.bufferedLen() == 0) try buf.paint(io, opts.columns, block);
+    }
+}
+
+test "editor preserves scalar boundaries, draft history, editing keys and slash completions" {
+    const a = std.testing.allocator;
+    var history: History = .{};
+    defer history.clear(a);
+    var prompt: [5]u8 = "prior".*;
+    try history.remember(a, .{ .text = &prompt, .literal = true });
+    try std.testing.expectEqual(0, history.len);
+    try history.remember(a, .{ .text = &prompt, .literal = false });
+    const opts = Options{ .history = &history, .commands = &.{ "model", "models", "quit", "skill:demo" } };
+    for ([_]struct { typed: []const u8, want: []const u8 }{
+        .{ .typed = "a🙂界c\x1b[D\x7fβ\r", .want = "a🙂βc" },
+        .{ .typed = "word\x01a\x05b\x1b[H\x1b[3~\r", .want = "wordb" },
+        .{ .typed = "x\x1b[A\x1b[B\r", .want = "x" },
+        .{ .typed = "\x1b[A!\r", .want = "prior!" },
+        .{ .typed = "foo bar\x17baz\r", .want = "foo baz" },
+        .{ .typed = "foo bar\x1b[1;5D\x0bbaz\r", .want = "foo baz" },
+        .{ .typed = "foo\x15bar\r", .want = "bar" },
+        .{ .typed = "/mo\t\r", .want = "/model" },
+        .{ .typed = "/sk\targ\r", .want = "/skill:demo arg" },
+        .{ .typed = "\x10", .want = "/cycle-model" },
+        .{ .typed = "\x12", .want = "/reload" },
+        .{ .typed = "do not submit\x03", .want = "" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item.typed);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item.want, line);
+    }
+}
+
+test "editor renders only safe text and does not replay local login commands" {
+    const a = std.testing.allocator;
+    var buf: Buffer = .{};
+    defer buf.deinit(a);
+    try buf.insert(a, "  /login mock NOT-A-SECRET", 128);
+    var memory: [512]u8 = undefined;
+    var writer = Io.Writer.fixed(&memory);
+    try buf.draw(&writer, 80, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "NOT-A-SECRET") == null);
+    var history: History = .{};
+    defer history.clear(a);
+    try history.remember(a, .{ .text = buf.bytes.items, .literal = false });
+    try std.testing.expectEqual(0, history.len);
+    buf.cut(0, 8);
+    try std.testing.expectError(error.CredentialsInPaste, buf.submit(a));
+}

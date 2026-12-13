@@ -498,10 +498,18 @@ fn start(init: std.process.Init) !void {
         try store.save(io);
     }
 
+    var console_buffer: [4096]u8 = undefined;
+    var wide_console = if (stdin_reader.interface.bufferedLen() == 0) tui.input.consoleReader(&console_buffer) else null;
+    const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
+    var history: tui.editor.History = .{};
+    defer history.clear(gpa);
+    var command_names: [coding.resources.builtins.len + coding.resources.max_commands][]const u8 = undefined;
+    const reserved = &coding.resources.builtins;
+    @memcpy(command_names[0..reserved.len], reserved);
     while (true) {
+        for (snapshot.commands, reserved.len..) |cmd, index| command_names[index] = cmd.name;
         if (fullscreen) try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
-        try tui.render.prompt(io);
-        const input = tui.input.read(&stdin_reader.interface, gpa, io) catch |err| switch (err) {
+        const input = tui.input.readInteractive(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len]) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -535,6 +543,12 @@ fn start(init: std.process.Init) !void {
                 .themes = &themes,
                 .mcp_disabled = cli.no_mcp,
             };
+            if (fullscreen) {
+                const cmd = std.mem.sliceTo(trimmed, ' ');
+                for ([_][]const u8{ "/new", "/resume", "/import", "/fork", "/clone", "/tree" }) |action| {
+                    if (std.mem.eql(u8, cmd, action)) history.clear(gpa);
+                }
+            }
             const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
                 try tui.render.printLine(io, @errorName(err));
                 continue;
