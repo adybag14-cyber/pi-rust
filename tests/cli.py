@@ -1556,6 +1556,47 @@ class Cli(unittest.TestCase):
         self.assertEqual(details("z")["file"]["projectionEntries"],1)
         self.assertFalse(self.store.exists())
 
+    def test_graph_locations_and_usage_match_an_independent_seeded_ancestry_walk(self):
+        import random
+        seed = random.Random(11720261213)
+        path = self.root / "random-tree.jsonl"
+        nodes = {}
+        for n in range(80):
+            key = f"m{n}"
+            parent = None if n % 23 == 0 else f"m{seed.randrange(n)}"
+            nodes[key] = dict(type="message",id=key,parentId=parent,
+                              message=dict(role="assistant",content=f"entry-{n}",model=f"group-{n % 3}",
+                                           usage=dict(input=n + 1,output=n % 5)))
+        root = dict(type="session",id="tree",version=3,cwd=".")
+        self.markdown(path,"\n".join(map(json.dumps,[root,*nodes.values()])))
+        before = path.read_bytes()
+        for key in ["m0","m23","m79",*seed.sample(list(nodes),9)]:
+            with self.subTest(key=key):
+                chain, cursor, groups = [], key, {}
+                while cursor is not None:
+                    chain.append(cursor)
+                    row = nodes[cursor]
+                    msg = row["message"]
+                    model = msg["model"]
+                    groups[model] = groups.get(model,0) + sum(msg["usage"].values())
+                    cursor = row["parentId"]
+                branch = ("--session-leaf",key,"--mode","json")
+                report = json.loads(self.pi("--session-stats",path,"--by-model",*branch,mock=False).stdout)
+                self.assertEqual(report["file"]["entries"],len(chain))
+                self.assertEqual(report["file"]["totals"]["tokens"]["total"],sum(groups.values()))
+                self.assertEqual({g["model"]:g["totals"]["tokens"]["total"] for g in report["byModel"]},groups)
+                projected = self.pi("--view-session",path,*branch,mock=False).stdout
+                self.assertEqual([json.loads(line)["entryId"] for line in projected.splitlines()],chain[::-1])
+        self.assertEqual(path.read_bytes(),before)
+        # Pi v2 and v3 require an explicit null for a new root, unlike
+        # legacy Pi's implicit linear order or the native optional parent.
+        del nodes["m23"]["parentId"]
+        for version in (2,3):
+            self.markdown(path,"\n".join(map(json.dumps,[{**root,"version":version},*nodes.values()])))
+            for flag in ("--list-branches","--view-session","--session-stats"):
+                self.pi(flag,path,mock=False,ok=False)
+            self.pi("--session-stats",path,"--session-leaf","m1",mock=False,ok=False)
+
     def test_whole_file_stats_exclude_native_compaction_replays(self):
         self.answers(*[{"content":"answer","usage":{"input":7,"output":3}}]*5)
         self.pi("--session","test.jsonl","-i",stdin="hi\n"*5 + "/compact\n/quit\n")

@@ -1061,6 +1061,7 @@ fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, options: Inspecti
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
     var legacy = false;
+    var require_parent = false;
     var nodes: std.ArrayList(Branch) = .empty;
     var ids: std.StringHashMapUnmanaged(usize) = .empty;
     var active: ?[]const u8 = null;
@@ -1087,10 +1088,15 @@ fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, options: Inspecti
                 const v = row.object.get("version") orelse std.json.Value{ .integer = 1 };
                 if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
                 legacy = v.integer == 1;
+                require_parent = !legacy;
             } else if (try optionalString(row.object, "tipId")) |id| active = try arena.dupe(u8, id);
             continue;
         }
         if (is_pi or native) return error.InvalidSession;
+        // Match the Pi v2/v3 importer: an explicit null starts a branch.
+        // Missing parent metadata is not a new root; accepting it would
+        // silently drop earlier costs in a selected-ancestry audit.
+        if (require_parent and !row.object.contains("parentId")) return error.InvalidSession;
         if (nodes.items.len >= 131072) return error.SessionTooLarge;
         const id = if (legacy) try std.fmt.allocPrint(arena, "legacy-{d}", .{nodes.items.len + 1}) else try arena.dupe(u8, try string(row.object, "id"));
         if (id.len == 0 or ids.contains(id)) return error.InvalidSession;
