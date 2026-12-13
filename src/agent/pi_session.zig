@@ -82,8 +82,13 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
         current = rows.items[i].parent;
     }
     std.mem.reverse(Row, branch.items);
+    var labels: std.StringHashMapUnmanaged(Value) = .empty;
     var last_compaction: ?usize = null;
     for (branch.items, 0..) |row, i| {
+        if (eq(row.kind, "label")) {
+            const target = try string(row.data, "targetId");
+            try labels.put(arena, target, row.data);
+        }
         if (eq(row.kind, "session_info")) {
             const name = row.data.object.get("name") orelse Value.null;
             try session.setName(switch (name) {
@@ -160,6 +165,13 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
             break :blk try field(replacement, "content");
         } else try field(message, "content");
         try addMessage(&session, arena, role, message, content);
+        if (labels.get(row.id)) |metadata| {
+            const label = metadata.object.get("label") orelse Value.null;
+            const stamp = metadata.object.get("timestamp") orelse Value.null;
+            // Ignore malformed presentation data, not the conversation.
+            if (label == .string and @import("session.zig").validLabel(label.string))
+                try session.setLabel(session.lastEntryId().?, label.string, if (stamp == .string) stamp.string else null);
+        }
     }
     session.dirty = false;
     return session;

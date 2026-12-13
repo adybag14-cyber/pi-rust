@@ -113,6 +113,12 @@ const Tree = struct {
                 top.next += 1;
                 try out.writer.writeAll("{\"entry\":");
                 try std.json.Stringify.value(try Entry.from(arena, &sess.entries.items[i]), options, &out.writer);
+                const target = &sess.entries.items[i];
+                if (target.label) |label| {
+                    try out.writer.writeAll(",\"label\":");
+                    try std.json.Stringify.value(label, options, &out.writer);
+                    if (target.label_stamp) |stamp| try out.writer.print(",\"labelTimestamp\":\"{s}\"", .{stamp});
+                }
                 try out.writer.writeAll(",\"children\":[");
                 try stack.append(arena, .{ .node = i });
             }
@@ -465,7 +471,7 @@ pub const Server = struct {
             if (exclude != .bool) return error.ExpectedBoolean;
             return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool });
         }
-        if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model"))) return error.PendingMessages;
+        if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "set_leaf") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model"))) return error.PendingMessages;
         const sess = &self.store.session;
         if (eq(cmd, "get_commands")) {
             const commands: []const resources.Command = if (self.live.snapshot) |snap| snap.commands else &.{};
@@ -494,6 +500,22 @@ pub const Server = struct {
             const entries = try arena.alloc(Entry, sess.entries.items.len - begin);
             for (sess.entries.items[begin..], entries) |*e, *item| item.* = try Entry.from(arena, e);
             return req.ok(.{ .entries = entries, .leafId = nullable(sess.lastEntryId()) });
+        }
+        if (eq(cmd, "get_labels")) return req.ok(.{ .labels = try sess.labels(arena) });
+        if (eq(cmd, "set_entry_label")) {
+            const id = try str(obj, "entryId");
+            const text = switch (try field(obj, "label")) {
+                .null => null,
+                .string => |v| if (v.len == 0) null else v,
+                else => return error.InvalidLabel,
+            };
+            try self.store.bookmark(io, id, text);
+            return req.ok(.{ .entryId = id, .label = nullable(text) });
+        }
+        if (eq(cmd, "set_leaf")) {
+            const id = try str(obj, "entryId");
+            try self.store.selectLeaf(io, id);
+            return req.ok(.{ .leafId = id });
         }
         if (eq(cmd, "get_tree")) return req.ok(.{ .tree = try Tree.build(arena, sess), .leafId = nullable(sess.lastEntryId()) });
         if (eq(cmd, "get_fork_messages")) {

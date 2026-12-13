@@ -7,6 +7,42 @@ const Usage = @import("../ai/usage.zig").Usage;
 /// and retained copies are context, not new messages or provider requests.
 pub const EntryKind = enum { message, summary, replay };
 
+pub fn iso(a: std.mem.Allocator, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > 253402300799999) return error.InvalidTimestamp;
+    const positive: u64 = @intCast(ms);
+    const seconds = std.time.epoch.EpochSeconds{ .secs = positive / 1000 };
+    const date = seconds.getEpochDay().calculateYearDay();
+    const md = date.calculateMonthDay();
+    const time = seconds.getDaySeconds();
+    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        date.year, md.month.numeric(), md.day_index + 1, time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(), positive % 1000,
+    });
+}
+
+/// A label is inert navigation metadata, never an agent or provider message.
+pub fn validLabel(label: []const u8) bool {
+    if (label.len == 0 or label.len > 256 or std.mem.trim(u8, label, " \t").len == 0) return false;
+    const view = std.unicode.Utf8View.init(label) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...31, 127...159, 0x2028...0x202e, 0x2066...0x2069 => return false,
+        else => {},
+    };
+    return true;
+}
+
+fn labelTimestamp(value: ?[]const u8) ?[24]u8 {
+    const text = value orelse return null;
+    const shape = "0000-00-00T00:00:00.000Z";
+    if (text.len != shape.len) return null;
+    for (shape, text) |pattern, c| {
+        if (pattern == '0') {
+            if (!std.ascii.isDigit(c)) return null;
+        } else if (pattern != c) return null;
+    }
+    return text[0..24].*;
+}
+
 pub const SessionEntry = struct {
     kind: EntryKind = .message,
     id: []const u8,
@@ -19,6 +55,8 @@ pub const SessionEntry = struct {
     is_error: bool = false,
     usage: ?Usage = null,
     timestamp_ms: ?i64 = null,
+    label: ?[]const u8 = null,
+    label_stamp: ?[24]u8 = null,
     api: ?[]const u8 = null,
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -44,6 +82,8 @@ pub const SessionEntry = struct {
         errdefer if (provider) |v| gpa.free(v);
         const model = if (self.model) |v| try gpa.dupe(u8, v) else null;
         errdefer if (model) |v| gpa.free(v);
+        const label = if (self.label) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (label) |v| gpa.free(v);
         const continuation = if (self.continuation) |v| try gpa.dupe(u8, v) else null;
         errdefer if (continuation) |v| gpa.free(v);
         return .{
@@ -56,6 +96,8 @@ pub const SessionEntry = struct {
             .is_error = self.is_error,
             .usage = self.usage,
             .timestamp_ms = self.timestamp_ms,
+            .label = label,
+            .label_stamp = self.label_stamp,
             .id = id,
             .parent_id = parent_id,
             .role = role,
@@ -74,6 +116,7 @@ pub const SessionEntry = struct {
         if (self.provider) |v| gpa.free(v);
         if (self.model) |v| gpa.free(v);
         if (self.continuation) |t| gpa.free(t);
+        if (self.label) |t| gpa.free(t);
         if (self.tool_name) |t| gpa.free(t);
         if (self.tool_call_id) |t| gpa.free(t);
         if (self.tool_calls_json) |t| gpa.free(t);
@@ -160,6 +203,44 @@ pub const Session = struct {
         return &self.entries.items[self.index.get(id) orelse return null];
     }
 
+    pub fn setLabel(self: *Session, id: []const u8, label: ?[]const u8, stamp: ?[]const u8) !void {
+        const index = self.index.get(id) orelse return error.UnknownEntry;
+        const target = &self.entries.items[index];
+        if (label) |v| if (!validLabel(v)) return error.InvalidLabel;
+        const next = if (label) |v| try self.gpa.dupe(u8, v) else null;
+        if (target.label) |previous| self.gpa.free(previous);
+        target.label = next;
+        target.label_stamp = if (label != null) labelTimestamp(stamp) else null;
+        self.dirty = true;
+    }
+
+    pub fn labelNow(self: *Session, io: Io, id: []const u8, label: ?[]const u8) !void {
+        const stamp = try iso(self.gpa, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()));
+        defer self.gpa.free(stamp);
+        try self.setLabel(id, label, stamp);
+    }
+
+    pub const Bookmark = struct {
+        entryId: []const u8,
+        label: []const u8,
+        labelTimestamp: ?[]const u8,
+    };
+
+    /// Borrows the session's label text. The list itself belongs to the caller.
+    pub fn labels(self: *const Session, gpa: std.mem.Allocator) ![]Bookmark {
+        var found: std.ArrayList(Bookmark) = .empty;
+        errdefer found.deinit(gpa);
+        for (self.entries.items) |*item| {
+            const text = item.label orelse continue;
+            try found.append(gpa, .{
+                .entryId = item.id,
+                .label = text,
+                .labelTimestamp = if (item.label_stamp) |*stamp| stamp[0..] else null,
+            });
+        }
+        return found.toOwnedSlice(gpa);
+    }
+
     pub fn setTip(self: *Session, entry_id: []const u8) !void {
         if (!self.index.contains(entry_id)) return error.UnknownEntry;
         const copy = try self.gpa.dupe(u8, entry_id);
@@ -171,6 +252,7 @@ pub const Session = struct {
     /// Require parents to have been written first. This also rules out cycles.
     fn addEntry(self: *Session, source: SessionEntry) !void {
         if (source.id.len == 0 or self.index.contains(source.id)) return error.InvalidSession;
+        if (source.label) |v| if (!validLabel(v)) return error.InvalidLabel;
         if (source.parent_id) |id| if (!self.index.contains(id)) return error.InvalidSession;
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         try self.index.ensureUnusedCapacity(self.gpa, 1);
@@ -305,6 +387,11 @@ pub const Session = struct {
             try std.json.Stringify.value(e.content, .{}, &line.writer);
             if (e.kind != .message) try line.writer.print(",\"piZigEntryKind\":\"{s}\"", .{@tagName(e.kind)});
             if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
+            if (e.label) |label| {
+                try line.writer.writeAll(",\"piZigLabel\":");
+                try std.json.Stringify.value(label, .{}, &line.writer);
+                if (e.label_stamp) |stamp| try line.writer.print(",\"piZigLabelTimestamp\":\"{s}\"", .{stamp});
+            }
             inline for (.{ "api", "provider", "model" }) |key| {
                 if (@field(e, key)) |value| {
                     try line.writer.writeAll(",\"" ++ key ++ "\":");
@@ -427,6 +514,8 @@ pub const Session = struct {
                 if (kind == .summary and !std.mem.eql(u8, try string(obj, "role"), "user")) return error.InvalidSession;
                 try s.addEntry(.{
                     .kind = kind,
+                    .label = try optionalString(obj, "piZigLabel"),
+                    .label_stamp = labelTimestamp(try optionalString(obj, "piZigLabelTimestamp")),
                     .id = id,
                     .parent_id = try optionalString(obj, "parentId"),
                     .role = try string(obj, "role"),
@@ -590,11 +679,13 @@ pub const Session = struct {
         const tip = self.lastEntryId();
         for (self.entries.items) |e| {
             const mark: []const u8 = if (tip != null and std.mem.eql(u8, e.id, tip.?)) " *" else "";
-            const line = try std.fmt.allocPrint(gpa, "{s} <- {s} [{s}] {s}{s}\n", .{
+            const line = try std.fmt.allocPrint(gpa, "{s} <- {s} [{s}] {s}{s}{s}{s}\n", .{
                 e.id,
                 e.parent_id orelse "null",
                 e.role,
                 truncate(e.content, 40),
+                if (e.label != null) " #" else "",
+                e.label orelse "",
                 mark,
             });
             defer gpa.free(line);
@@ -982,6 +1073,41 @@ pub const Store = struct {
         self.swap(s, new_path, false);
     }
 
+    /// Keep the old label and leaf until the atomic write succeeds. A stale
+    /// write must not change the next provider request in this process either.
+    pub fn bookmark(self: *Store, io: Io, entry_id: []const u8, label: ?[]const u8) !void {
+        const sess = &self.session;
+        const item = &sess.entries.items[sess.index.get(entry_id) orelse return error.UnknownEntry];
+        const old_label = item.label;
+        const old_stamp = item.label_stamp;
+        const dirty = sess.dirty;
+        item.label = null;
+        errdefer {
+            if (item.label) |v| sess.gpa.free(v);
+            item.label = old_label;
+            item.label_stamp = old_stamp;
+            sess.dirty = dirty;
+        }
+        try sess.labelNow(io, entry_id, label);
+        try self.save(io);
+        if (old_label) |v| sess.gpa.free(v);
+    }
+
+    pub fn selectLeaf(self: *Store, io: Io, entry_id: []const u8) !void {
+        const sess = &self.session;
+        const old = sess.tip_id;
+        const dirty = sess.dirty;
+        sess.tip_id = null;
+        errdefer {
+            if (sess.tip_id) |v| sess.gpa.free(v);
+            sess.tip_id = old;
+            sess.dirty = dirty;
+        }
+        try sess.setTip(entry_id);
+        try self.save(io);
+        if (old) |v| sess.gpa.free(v);
+    }
+
     pub fn save(self: *Store, io: Io) !void {
         const path = self.path orelse return;
         if (!self.session.dirty) return;
@@ -1136,6 +1262,8 @@ test "session selector handles big histories, ambiguous prefixes, and external e
     defer gpa.free(bytes);
     @memset(bytes, 'x');
     _ = try b.appendMessage(null, "user", bytes, null, null);
+    _ = try b.appendMessage("m1", "assistant", "second", null, null);
+    try b.setLabel("m1", "old name", null);
     const path_a = try newSessionPath(gpa, dir, "first");
     defer gpa.free(path_a);
     const path_b = try newSessionPath(gpa, dir, "second");
@@ -1150,6 +1278,10 @@ test "session selector handles big histories, ambiguous prefixes, and external e
     try b.setName("thread two");
     try b.save(io, path_b);
     try std.testing.expectError(error.SessionChanged, state.save(io));
+    try std.testing.expectError(error.SessionChanged, state.bookmark(io, "m1", "new name"));
+    try std.testing.expectError(error.SessionChanged, state.selectLeaf(io, "m1"));
+    try std.testing.expectEqualStrings("old name", state.session.entry("m1").?.label.?);
+    try std.testing.expectEqualStrings("m2", state.session.lastEntryId().?);
     var on_disk = try Session.load(gpa, io, path_b);
     defer on_disk.deinit();
     try std.testing.expectEqualStrings("thread two", on_disk.name);
@@ -1235,4 +1367,30 @@ test "rejected queued input restores the chosen leaf without erasing completed w
     _ = try s.appendMessage(s.lastEntryId(), "assistant", "done", null, null);
     s.discardRejectedInput(mark);
     try std.testing.expectEqualStrings("m7", s.lastEntryId().?);
+}
+
+test "labels survive native reload and forks without mutating tip or message counts" {
+    const a = std.testing.allocator;
+    var s = try Session.init(a, "labels", ".");
+    defer s.deinit();
+    const first = try s.appendMessage(null, "user", "q", null, null);
+    _ = try s.appendMessage(first, "assistant", "a", null, null);
+    try s.setLabel(first, "review ★", "2026-01-02T13:00:10.123Z");
+    try s.setLabel(first, s.entry(first).?.label, "2026-01-02T13:00:10.123Z");
+    try std.testing.expectError(error.UnknownEntry, s.setLabel("missing", "x", null));
+    for ([_][]const u8{ " ", "x" ** 257, "\x1b[2J", "line\nbreak", "\u{202e}abc" }) |name| {
+        try std.testing.expectError(error.InvalidLabel, s.setLabel(first, name, null));
+    }
+    const raw = try s.toJsonl(a);
+    defer a.free(raw);
+    var copy = try Session.parseJsonl(a, raw);
+    defer copy.deinit();
+    try std.testing.expectEqualStrings("m2", copy.lastEntryId().?);
+    try std.testing.expectEqual(2, copy.entries.items.len);
+    try std.testing.expectEqualStrings("2026-01-02T13:00:10.123Z", &copy.entry(first).?.label_stamp.?);
+    var branch = try copy.forkThrough(a, "branch", first);
+    defer branch.deinit();
+    try copy.setLabel(first, null, null);
+    try std.testing.expect(copy.entry(first).?.label == null);
+    try std.testing.expectEqualStrings("review ★", branch.entry(first).?.label.?);
 }

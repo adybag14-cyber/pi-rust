@@ -150,6 +150,9 @@ pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
         kept.parent_id = parent;
         // A repeated view of a past turn is not a second billable completion.
         kept.usage = null;
+        // One bookmark per original entry; a replay is not a new target.
+        kept.label = null;
+        kept.label_stamp = null;
         if (kept.kind == .message) kept.kind = .replay;
         parent = try staged.append(kept);
     }

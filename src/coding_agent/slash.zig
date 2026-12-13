@@ -53,7 +53,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
-            \\  /tree [entry-id] /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
+            \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
         );
         return .handled;
@@ -211,9 +211,32 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io, if (is_clone) "Session cloned." else "Branch forked.");
         return .handled;
     }
+    if (std.mem.eql(u8, cmd, "labels")) {
+        const labels = try ctx.sess.labels(ctx.gpa);
+        defer ctx.gpa.free(labels);
+        if (labels.len == 0) try tui_render.printLine(ctx.io, "No labels. Use /label <entry-id> <name>.");
+        for (labels) |item| {
+            const line_out = try std.fmt.allocPrint(ctx.gpa, "{s}  {s}", .{ item.entryId, item.label });
+            defer ctx.gpa.free(line_out);
+            try tui_render.printLine(ctx.io, line_out);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "label")) {
+        const split = std.mem.indexOfAny(u8, arg, " \t") orelse {
+            try tui_render.printLine(ctx.io, "Usage: /label <entry-id> <name|->");
+            return .handled;
+        };
+        const id = arg[0..split];
+        const value = std.mem.trim(u8, arg[split..], " \t");
+        const name = if (std.mem.eql(u8, value, "-")) null else value;
+        if (ctx.store) |store| try store.bookmark(ctx.io, id, name) else try ctx.sess.labelNow(ctx.io, id, name);
+        try tui_render.printLine(ctx.io, if (name == null) "Label cleared." else "Label saved.");
+        return .handled;
+    }
     if (std.mem.eql(u8, cmd, "tree")) {
         if (arg.len > 0) {
-            ctx.sess.setTip(arg) catch |err| switch (err) {
+            (if (ctx.store) |store| store.selectLeaf(ctx.io, arg) else ctx.sess.setTip(arg)) catch |err| switch (err) {
                 error.UnknownEntry => {
                     try tui_render.printLine(ctx.io, "Unknown entry. Use /tree to list entry IDs.");
                     return .handled;

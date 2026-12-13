@@ -61,17 +61,7 @@ pub const Message = struct {
     }
 };
 
-pub fn iso(a: Allocator, ms: i64) ![]const u8 {
-    if (ms < 0 or ms > 253402300799999) return error.InvalidTimestamp;
-    const positive: u64 = @intCast(ms);
-    const seconds = std.time.epoch.EpochSeconds{ .secs = positive / 1000 };
-    const date = seconds.getEpochDay().calculateYearDay();
-    const md = date.calculateMonthDay();
-    const time = seconds.getDaySeconds();
-    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        date.year, md.month.numeric(), md.day_index + 1, time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(), positive % 1000,
-    });
-}
+pub const iso = session.iso;
 
 fn line(out: *Io.Writer.Allocating, value: anytype) !void {
     try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
@@ -128,6 +118,30 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
             .message = message,
         });
     }
+    // Metadata follows the projected messages so original message parent IDs
+    // stay intact. Keep labels from inactive siblings out of this archive.
+    var parent = sess.lastEntryId();
+    var label_counter: usize = 0;
+    for (active) |entry| {
+        const label = entry.label orelse continue;
+        const id = while (true) {
+            const candidate = try std.fmt.allocPrint(gpa, "pi-zig-label-{d}", .{label_counter});
+            label_counter += 1;
+            if (sess.entry(candidate) == null) break candidate;
+            gpa.free(candidate);
+        };
+        defer gpa.free(id);
+        try line(&out, .{
+            .type = "label",
+            .id = id,
+            .targetId = entry.id,
+            .parentId = nullable(parent),
+            .label = label,
+            .timestamp = if (entry.label_stamp) |*label_stamp| label_stamp[0..] else try iso(a, now),
+        });
+        // The per-message arena is kept alive through all metadata records.
+        parent = try a.dupe(u8, id);
+    }
     if (sess.name.len != 0) {
         var counter: usize = 0;
         var buf: [64]u8 = undefined;
@@ -135,7 +149,7 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
             const candidate = try std.fmt.bufPrint(&buf, "pi-zig-info-{d}", .{counter});
             if (sess.entry(candidate) == null) break candidate;
         };
-        try line(&out, .{ .type = "session_info", .id = id, .parentId = nullable(sess.lastEntryId()), .name = sess.name, .timestamp = try iso(a, now) });
+        try line(&out, .{ .type = "session_info", .id = id, .parentId = nullable(parent), .name = sess.name, .timestamp = try iso(a, now) });
     }
     return out.toOwnedSlice();
 }

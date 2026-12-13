@@ -115,6 +115,66 @@ class Cli(unittest.TestCase):
         self.assertEqual(seen, [])
         self.assertEqual(source.read_bytes(), before)
 
+    def test_labelled_tree_navigation_keeps_metadata_out_of_provider_context(self):
+        result = self.pi("-i", "--session-id", "review", stdin=(
+            "root\n/label m2 Preflight \u2605\nleft\n/label m4 private label\n/tree m2\nright\n/labels\n/quit\n"))
+        self.assertIn("m2  Preflight \u2605", result.stdout)
+        self.assertIn("m4  private label", result.stdout)
+        info, tree, stats, archive, queued, refused, cleared, switched, active = self.rpc(
+            {"type": "get_labels"}, {"type": "get_tree"}, {"type": "get_session_stats"},
+            {"type": "export_jsonl", "outputPath": "marked.jsonl"},
+            {"type": "steer", "message": "not for the other branch"},
+            {"type": "set_leaf", "entryId": "m4"}, {"type": "clear_queue"},
+            {"type": "set_leaf", "entryId": "m4"}, {"type": "get_messages"},
+            flags=("--session-id", "review"))
+        self.assertEqual(len(info["data"]["labels"]), 2)
+        label = info["data"]["labels"][0]
+        self.assertEqual(label["entryId"], "m2")
+        self.assertEqual(label["label"], "Preflight \u2605")
+        self.assertRegex(label["labelTimestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        node = tree["data"]["tree"][0]["children"][0]
+        self.assertEqual(node["label"], label["label"])
+        self.assertEqual(node["labelTimestamp"], label["labelTimestamp"])
+        self.assertEqual(stats["data"]["totalMessages"], 6)
+        self.assertTrue(archive["success"])
+        self.assertEqual(refused["error"], "PendingMessages")
+        self.assertEqual(switched["data"]["leafId"], "m4")
+        self.assertIn("left", json.dumps(active))
+        self.assertNotIn("right", json.dumps(active))
+        self.assertNotIn("label", json.dumps(active))
+        src = self.root / "marked.jsonl"
+        exported = self.rows(src)
+        self.assertEqual(exported[-1]["type"], "label")
+        self.assertEqual(exported[-1]["targetId"], "m2")
+        self.assertNotIn("private label", json.dumps(exported))
+        imported, = self.rpc({"type": "get_labels"}, flags=("--session", src))
+        self.assertEqual(imported["data"]["labels"], [label])
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})])
+        self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                "--session-id", "review", "--no-tools", "-p", "next", mock=False)
+        payload = json.dumps(seen[0][2])
+        self.assertIn("left", payload)
+        self.assertNotIn("Preflight", payload)
+        self.assertNotIn("private label", payload)
+        self.assertNotIn("right", payload)
+
+    def test_label_clear_and_invalid_values_leave_tree_and_leaf_intact(self):
+        self.pi("-p", "q", "--session-id", "labelled")
+        requests = [{"type": "set_entry_label", "entryId": "m1", "label": label}
+                    for label in ("baseline", "x"*257, "a\nb", " \t", "a\u202eb", 2)]
+        rows = self.rpc(*requests, {"type": "set_leaf", "entryId": "bad"},
+                        {"type": "get_labels"}, {"type": "get_state"},
+                        {"type": "set_entry_label", "entryId": "m1", "label": None},
+                        {"type": "get_labels"}, flags=("--session-id", "labelled"))
+        self.assertTrue(rows[0]["success"])
+        self.assertEqual([r["error"] for r in rows[1:6]], ["InvalidLabel"] * 5)
+        self.assertEqual(rows[6]["error"], "UnknownEntry")
+        self.assertEqual(rows[7]["data"]["labels"][0]["label"], "baseline")
+        self.assertEqual(rows[8]["data"]["messageCount"], 2)
+        self.assertEqual(rows[-1]["data"]["labels"], [])
+        metadata = self.pi("-i", "--session-id", "labelled", stdin="/labels\n/quit\n")
+        self.assertIn("No labels", metadata.stdout)
+
     def test_pi_branch_listing_and_selection_keep_siblings_out_of_context(self):
         source = self.root / "upstream.jsonl"
         entries = [
