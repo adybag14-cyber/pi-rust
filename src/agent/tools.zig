@@ -4,6 +4,7 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const files = @import("files.zig");
 const search = @import("search.zig");
+const config = @import("../config.zig");
 
 pub const ToolResult = struct {
     content: []u8,
@@ -19,7 +20,18 @@ pub const ToolContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
     cwd: []const u8,
+    shell_env: ?*const std.process.Environ.Map = null,
 };
+
+/// Defense in depth only: a shell running as the current user is not a sandbox.
+pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var map = try source.clone(gpa);
+    for ([_][]const u8{
+        config.ENV_API_KEY,    config.ENV_OPENAI_KEY, config.ENV_ANTHROPIC_KEY,
+        config.ENV_GOOGLE_KEY, config.ENV_GEMINI_KEY,
+    }) |name| _ = map.swapRemove(name);
+    return map;
+}
 
 pub const ToolName = enum {
     read,
@@ -94,16 +106,16 @@ const schema_edit =
     \\{"type":"function","function":{"name":"edit","description":"Apply unique, non-overlapping exact replacements against one original UTF-8 file in a single operation.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path","edits"]}}}
 ;
 const schema_bash =
-    \\{"type":"function","function":{"name":"bash","description":"Run a shell command and return stdout, stderr, and exit code.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
+    \\{"type":"function","function":{"name":"bash","description":"Run a shell command and return stdout, stderr, and exit code.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional command output timeout in seconds (positive, at most 2147483.647)."}},"required":["command"]}}}
 ;
 const schema_grep =
     \\{"type":"function","function":{"name":"grep","description":"Search source lines using a bounded regex subset (classes, anchors, groups, |, +, ?, *) or literal text. Up to 32 context lines either side.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":32},"limit":{"type":"integer","minimum":1}},"required":["pattern"]}}}
 ;
 const schema_find =
-    \\{"type":"function","function":{"name":"find","description":"Find files by glob-like pattern (* and **).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"number"}},"required":["pattern"]}}}
+    \\{"type":"function","function":{"name":"find","description":"Find files by glob-like pattern (* and **).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":["pattern"]}}}
 ;
 const schema_ls =
-    \\{"type":"function","function":{"name":"ls","description":"List directory entries.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"number"}},"required":[]}}}
+    \\{"type":"function","function":{"name":"ls","description":"List directory entries.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":[]}}}
 ;
 
 fn schemaFor(name: []const u8) ?[]const u8 {
@@ -165,20 +177,11 @@ fn resolvePath(gpa: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 
     return try std.fs.path.join(gpa, &.{ cwd, path });
 }
 
-fn parseStringField(gpa: std.mem.Allocator, arguments_json: []const u8, field: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, arguments_json, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const v = parsed.value.object.get(field) orelse return null;
-    if (v != .string) return null;
-    return try gpa.dupe(u8, v.string);
-}
-
 fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const parsed = std.json.parseFromSlice(files.Read, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "read: invalid parameters ({s})", .{@errorName(err)});
     defer parsed.deinit();
     const req = parsed.value;
-    if (req.path.len == 0) return errMsg(ctx.gpa, "read: missing path", .{});
+    if (req.path.len == 0 or std.mem.indexOfScalar(u8, req.path, 0) != null) return errMsg(ctx.gpa, "read: missing path", .{});
     const full = try resolvePath(ctx.gpa, ctx.cwd, req.path);
     defer ctx.gpa.free(full);
     const data = files.read(ctx.gpa, ctx.io, full, req.offset, req.limit) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
@@ -188,7 +191,7 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
 fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const req = std.json.parseFromSlice(struct { path: []const u8, content: []const u8 }, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "write: invalid parameters ({s})", .{@errorName(err)});
     defer req.deinit();
-    if (req.value.path.len == 0) return errMsg(ctx.gpa, "write: missing path", .{});
+    if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "write: missing path", .{});
     const full = try resolvePath(ctx.gpa, ctx.cwd, req.value.path);
     defer ctx.gpa.free(full);
     files.write(ctx.io, full, req.value.content) catch |err| return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
@@ -198,7 +201,7 @@ fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
 fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const req = std.json.parseFromSlice(files.Request, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "edit: invalid parameters ({s})", .{@errorName(err)});
     defer req.deinit();
-    if (req.value.path.len == 0) return errMsg(ctx.gpa, "edit: missing path", .{});
+    if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "edit: missing path", .{});
     const full = try resolvePath(ctx.gpa, ctx.cwd, req.value.path);
     defer ctx.gpa.free(full);
     var single: [1]files.Edit = undefined;
@@ -207,39 +210,89 @@ fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     return okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ req.value.path, edits.len });
 }
 
+const BashRequest = struct {
+    command: []const u8,
+    timeout: ?f64 = null,
+
+    fn deadline(req: BashRequest, io: Io) !Io.Timeout {
+        const seconds = req.timeout orelse return .none;
+        if (!std.math.isFinite(seconds) or seconds <= 0 or seconds > 2_147_483.647) return error.InvalidTimeout;
+        const ms: i64 = @intFromFloat(@ceil(seconds * 1000));
+        const duration: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } };
+        return duration.toDeadline(io);
+    }
+};
+
+fn tail(raw: []const u8, bytes: usize, lines: usize) []const u8 {
+    var start = raw.len -| bytes;
+    while (start < raw.len and raw[start] & 0xc0 == 0x80) start += 1;
+    var remaining = lines;
+    var i = raw.len;
+    if (i > start and raw[i - 1] == '\n') i -= 1;
+    while (i > start) {
+        i -= 1;
+        if (raw[i] == '\n') {
+            remaining -= 1;
+            if (remaining == 0) return raw[i + 1 ..];
+        }
+    }
+    return raw[start..];
+}
+
+fn shellOutput(gpa: std.mem.Allocator, code: i64, stdout: []const u8, stderr: []const u8) !ToolResult {
+    const binary_out = std.mem.indexOfScalar(u8, stdout, 0) != null or !std.unicode.utf8ValidateSlice(stdout);
+    const binary_err = std.mem.indexOfScalar(u8, stderr, 0) != null or !std.unicode.utf8ValidateSlice(stderr);
+    const omitted = "[non-UTF8 or binary stream omitted]";
+    const out = if (binary_out) omitted else stdout;
+    const err = if (binary_err) omitted else stderr;
+    // Keep room for labels and truncation markers. Prefer recent diagnostics.
+    const total_bytes: usize = files.max_bytes - 256;
+    const trimmed_out = tail(out, total_bytes - @min(err.len, total_bytes / 2), if (err.len > 0) 990 else 1980);
+    const trimmed_err = tail(err, total_bytes - trimmed_out.len, if (out.len > 0) 990 else 1980);
+    return ownedResult(try std.fmt.allocPrint(gpa, "exit={d}\nstdout:\n{s}{s}\nstderr:\n{s}{s}", .{
+        code,
+        if (out.len != trimmed_out.len) "[stdout truncated; showing tail]\n" else "",
+        trimmed_out,
+        if (err.len != trimmed_err.len) "[stderr truncated; showing tail]\n" else "",
+        trimmed_err,
+    }), code != 0);
+}
+
 fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const command = try parseStringField(ctx.gpa, arguments_json, "command") orelse
-        return try errMsg(ctx.gpa, "bash: missing command", .{});
-    defer ctx.gpa.free(command);
+    const req = std.json.parseFromSlice(BashRequest, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "bash: invalid parameters ({s})", .{@errorName(err)});
+    defer req.deinit();
+    const command = req.value.command;
+    if (std.mem.trim(u8, command, " \t\n\r").len == 0 or std.mem.indexOfScalar(u8, command, 0) != null)
+        return errMsg(ctx.gpa, "bash: invalid command", .{});
+    const timeout = req.value.deadline(ctx.io) catch return errMsg(ctx.gpa, "bash: invalid timeout", .{});
 
     const argv: []const []const u8 = if (builtin.os.tag == .windows)
-        &[_][]const u8{ "cmd.exe", "/C", command }
+        &[_][]const u8{ "cmd.exe", "/D", "/C", command }
     else
         &[_][]const u8{ "sh", "-c", command };
 
     const run_result = std.process.run(ctx.gpa, ctx.io, .{
         .argv = argv,
         .cwd = .{ .path = ctx.cwd },
+        .environ_map = ctx.shell_env,
+        .create_no_window = true,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
-    }) catch |err| {
-        return try errMsg(ctx.gpa, "bash spawn failed: {s}", .{@errorName(err)});
+        .timeout = timeout,
+    }) catch |err| switch (err) {
+        error.Timeout => return errMsg(ctx.gpa, "bash: output timeout after {d} seconds", .{req.value.timeout orelse 0}),
+        error.StreamTooLong => return errMsg(ctx.gpa, "bash: output exceeded the 1 MiB per-stream capture limit", .{}),
+        else => return errMsg(ctx.gpa, "bash failed: {s}", .{@errorName(err)}),
     };
     defer ctx.gpa.free(run_result.stdout);
     defer ctx.gpa.free(run_result.stderr);
 
-    const code: i32 = switch (run_result.term) {
+    const code: i64 = switch (run_result.term) {
         .exited => |c| @intCast(c),
-        .signal => -1,
-        .stopped => -1,
-        .unknown => |u| -@as(i32, @intCast(u)),
+        .signal, .stopped => -1,
+        .unknown => |u| -@as(i64, @max(1, u)),
     };
-
-    return ownedResult(try std.fmt.allocPrint(ctx.gpa, "exit={d}\nstdout:\n{s}\nstderr:\n{s}", .{
-        code,
-        run_result.stdout,
-        run_result.stderr,
-    }), code != 0);
+    return shellOutput(ctx.gpa, code, run_result.stdout, run_result.stderr);
 }
 
 pub const matchGlob = @import("pattern.zig").globMatch;
@@ -263,6 +316,7 @@ fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const parsed = std.json.parseFromSlice(struct { path: []const u8 = ".", limit: usize = 500 }, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "ls: invalid parameters ({s})", .{@errorName(err)});
     defer parsed.deinit();
     const limit = parsed.value.limit;
+    if (std.mem.indexOfScalar(u8, parsed.value.path, 0) != null) return errMsg(ctx.gpa, "ls: invalid path", .{});
     if (limit == 0 or limit > 100_000) return errMsg(ctx.gpa, "ls: invalid limit", .{});
     const full = try resolvePath(ctx.gpa, ctx.cwd, parsed.value.path);
     defer ctx.gpa.free(full);
@@ -272,30 +326,85 @@ fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     };
     defer dir.close(ctx.io);
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(ctx.gpa);
-    var count: usize = 0;
-    var it = dir.iterate();
-    while (try it.next(ctx.io)) |entry| {
-        if (count >= limit or out.items.len + entry.name.len + 3 > files.max_bytes) {
-            try out.appendSlice(ctx.gpa, "... (limit reached)\n");
-            break;
+    const Row = struct {
+        kind: u8,
+        name: []const u8,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return switch (std.ascii.orderIgnoreCase(a.name, b.name)) {
+                .eq => std.mem.lessThan(u8, a.name, b.name),
+                .lt => true,
+                .gt => false,
+            };
         }
-        const kind_ch: u8 = switch (entry.kind) {
+    };
+    var rows: std.ArrayList(Row) = .empty;
+    defer {
+        for (rows.items) |row| ctx.gpa.free(row.name);
+        rows.deinit(ctx.gpa);
+    }
+    var names: usize = 0;
+    var it = dir.iterate();
+    var skipped = false;
+    while (it.next(ctx.io) catch |err| return errMsg(ctx.gpa, "ls failed: {s}", .{@errorName(err)})) |entry| {
+        names += entry.name.len;
+        if (rows.items.len >= 100_000 or names > 8 * 1024 * 1024) return errMsg(ctx.gpa, "ls: directory too large to sort safely", .{});
+        if (!std.unicode.utf8ValidateSlice(entry.name) or std.mem.indexOfAny(u8, entry.name, "\r\n") != null) {
+            skipped = true;
+            continue;
+        }
+        const kind: u8 = switch (entry.kind) {
             .directory => 'd',
             .file => 'f',
             .sym_link => 'l',
             else => '?',
         };
-        const line_out = try std.fmt.allocPrint(ctx.gpa, "{c} {s}\n", .{ kind_ch, entry.name });
-        defer ctx.gpa.free(line_out);
-        try out.appendSlice(ctx.gpa, line_out);
-        count += 1;
+        try rows.ensureUnusedCapacity(ctx.gpa, 1);
+        rows.appendAssumeCapacity(.{ .kind = kind, .name = try ctx.gpa.dupe(u8, entry.name) });
     }
-    if (out.items.len == 0) {
-        return try okMsg(ctx.gpa, "(empty directory)", .{});
+    std.mem.sort(Row, rows.items, {}, Row.lessThan);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(ctx.gpa);
+    for (rows.items, 0..) |row, i| {
+        if (i >= limit or out.items.len + row.name.len + 128 > files.max_bytes) {
+            try out.appendSlice(ctx.gpa, "... (limit reached)\n");
+            break;
+        }
+        try out.appendSlice(ctx.gpa, &.{ row.kind, ' ' });
+        try out.appendSlice(ctx.gpa, row.name);
+        try out.append(ctx.gpa, '\n');
     }
+    if (skipped) try out.appendSlice(ctx.gpa, "[non-UTF8 or multiline names skipped]\n");
+    if (out.items.len == 0) return okMsg(ctx.gpa, "(empty directory)", .{});
     return ownedResult(try out.toOwnedSlice(ctx.gpa), false);
+}
+
+test "output tails keep recent complete Unicode and exclude binary bytes" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqualStrings("b\nc\n", tail("a\nb\nc\n", 50, 2));
+    try std.testing.expectEqualStrings("c", tail("a\nb\nc", 50, 1));
+    try std.testing.expectEqualStrings("!", tail("🐣!", 4, 2));
+    var result = try shellOutput(gpa, 1, "data\n" ** 2000 ++ "completed", "\xff\x00");
+    defer result.deinit(gpa);
+    try std.testing.expect(result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "truncated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "omitted") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result.content));
+}
+
+test "do not inherit Pi credential variables in CLI shell tools" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "fixture");
+    try env.put("PI_API_KEY", "dummy");
+    try env.put("GEMINI_API_KEY", "dummy");
+    var filtered = try shellEnvironment(gpa, &env);
+    defer filtered.deinit();
+    try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
+    try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
+    try std.testing.expect(env.get("PI_API_KEY") != null);
 }
 
 test "read write edit tools on temp fixture" {

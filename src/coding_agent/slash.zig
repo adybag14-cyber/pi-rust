@@ -164,7 +164,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         }
         const tree = try ctx.sess.treeSummary(ctx.gpa);
         defer ctx.gpa.free(tree);
-        try tui_render.writeAll(ctx.io, tree);
+        try tui_render.writeText(ctx.io, tree);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "commands")) {

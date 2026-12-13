@@ -18,6 +18,7 @@ pub const AgentConfig = struct {
     system_prompt: []const u8 = default_system_prompt,
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
+    shell_env: ?*const std.process.Environ.Map = null,
     verbose: bool = false,
     stream: bool = false,
     api: ?[]const u8 = null,
@@ -175,7 +176,7 @@ pub fn run(
             };
         }
 
-        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd };
+        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd, .shell_env = config.shell_env };
         for (response.tool_calls) |tc| {
             emit(on_event, event_ctx, .{ .kind = .tool_call, .name = tc.name, .id = tc.id, .text = tc.arguments });
 

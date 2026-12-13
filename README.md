@@ -34,6 +34,8 @@ A scripted response is consumed per model turn. Running out of answers is an err
 - `--tools +grep,+find,+ls` extends the selected set. `--exclude-tools bash` excludes tools after selection. Tool filters apply to both advertised schemas and execution.
 - `read` supports one-based offset and limit. `edit` accepts `edits:[{oldText,newText}]` against one original file; changes must be unique and non-overlapping. `grep` supports `literal`, `ignoreCase`, `glob`, `context` and a bounded byte-oriented regex subset. `find` supports path globs with `**`.
 
+Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. The CLI omits its five provider-key variables from the child environment, but the shell can still access other environment variables and local files. The optional `timeout` in seconds covers waiting for command output; it is not a process-tree lifetime guarantee. Each stream has a 1 MiB capture limit, with a bounded text tail returned to the model. Text-mode output replaces unsafe control characters. `NO_COLOR` or `TERM=dumb` disables renderer colors.
+
 ## Sessions and project resources
 
 The default agent directory is `~/.pi/agent`. Set `PI_AGENT_DIR` and `PI_SESSION_DIR` (or `--session-dir`) to separate this port from an existing install. Prompts, tool results and exports can contain sensitive information. The optional `/login` stores **plaintext** in `credentials`; prefer environment variables. `/logout [provider]` removes a stored credential, not an environment variable.

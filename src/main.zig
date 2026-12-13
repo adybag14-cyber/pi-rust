@@ -23,6 +23,9 @@ fn start(init: std.process.Init) !void {
     const io = init.io;
     const environ: *const std.process.Environ.Map = init.environ_map;
 
+    tui.render.setColor(environ.get("NO_COLOR") == null and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb") and (Io.File.stdout().isTty(io) catch false));
+
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
 
@@ -204,6 +207,8 @@ fn start(init: std.process.Init) !void {
         .read_only = cli.read_only,
     };
 
+    var shell_env = if (tool_filter.isEnabled("bash")) try agent.tools.shellEnvironment(gpa, environ) else null;
+    defer if (shell_env) |*env| env.deinit();
     const max_turns = cli.max_turns orelse settings.max_turns;
 
     // Model client storage (fields remain live so /model can mutate `.model`)
@@ -283,6 +288,7 @@ fn start(init: std.process.Init) !void {
         .system_prompt = owned_system.?,
         .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
+        .shell_env = if (shell_env) |*env| env else null,
         .verbose = cli.verbose,
         .stream = cli.stream,
     };

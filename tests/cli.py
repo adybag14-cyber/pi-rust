@@ -283,6 +283,18 @@ class Cli(unittest.TestCase):
             self.assertNotIn("panic", p.stderr.lower())
             self.assertNotIn("hello", p.stdout)
 
+    def test_text_filters_terminal_controls_and_preserves_json(self):
+        raw = "OK\x1b[31m!\x07\u009b\u202e🤖"
+        self.answers(raw)
+        for flags in [("-p",), ("--stream", "-p"), ("-i",)]:
+            out = self.pi("--no-session", *flags, "demo", stdin="/quit\n" if "-i" in flags else "").stdout
+            self.assertIn("🤖", out)
+            for control in "\x1b\x07\u009b\u202e":
+                self.assertNotIn(control, out)
+        obj = self.pi("--no-session", "--mode", "json", "demo")
+        events = [json.loads(row) for row in obj.stdout.splitlines()]
+        self.assertEqual(next(e["text"] for e in events if e["type"] == "assistant"), raw)
+
     def test_settings_layers_and_tool_modifiers(self):
         self.agent.mkdir()
         (self.agent / "settings.json").write_text(json.dumps({
@@ -1009,6 +1021,35 @@ class Cli(unittest.TestCase):
         ]}, "end")
         result = self.pi("--mode", "json", "--no-session", *flags, "process fixture")
         return [e for e in map(json.loads, result.stdout.splitlines()) if e["type"] == "tool_result"]
+
+    def test_bounded_shell_and_invalid_tool_parameters(self):
+        ok, bad_time, invalid, bad_file, bad_ls, bad_search = self.tool_batch(
+            ("bash", {"command": "echo fixture-text", "timeout": 5.5}),
+            ("bash", {"command": "echo invalid", "timeout": 0}),
+            ("bash", {"command": "echo invalid\x00suffix"}),
+            ("write", {"path": "no.txt\x00ignored", "content": "ignored"}),
+            ("ls", {"limit": -1}),
+            ("find", {"path": "src\x00ignored", "pattern": "*"}),
+            flags=("--tools", "*"),
+        )
+        self.assertIn("fixture-text", ok["text"])
+        self.assertIn("exit=0", ok["text"])
+        self.assertIn("timeout", bad_time["text"])
+        for failure in [bad_time, invalid, bad_file, bad_ls, bad_search]:
+            self.assertTrue(failure["isError"], failure)
+        self.assertFalse((self.root / "no.txt").exists())
+
+    @unittest.skipUnless(os.name == "posix", "exec replaces sh with the test process on POSIX")
+    def test_optional_output_deadline(self):
+        result, = self.tool_batch(("bash", {"command": "exec sleep 0.35", "timeout": 0.05}))
+        self.assertTrue(result["isError"])
+        self.assertIn("timeout", result["text"])
+
+    def test_ls_stable_order_and_limit(self):
+        for name in ("zeta", "Alpha", ".dot", "beta"):
+            self.markdown(self.root / "content" / name, "example")
+        listing, = self.tool_batch(("ls", {"path": "content", "limit": 3}), flags=("--tools", "ls"))
+        self.assertEqual(listing["text"].splitlines(), ["f .dot", "f Alpha", "f beta", "... (limit reached)"])
 
     def test_regex_context_and_nested_ignore_rules(self):
         src = self.root / "src"

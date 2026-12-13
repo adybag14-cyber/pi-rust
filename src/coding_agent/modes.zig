@@ -67,7 +67,7 @@ pub const PrintEmitter = struct {
         switch (event.kind) {
             .text_delta => {
                 self.has_text = true;
-                tui_render.writeAll(self.io, event.text) catch {};
+                tui_render.writeText(self.io, event.text) catch {};
             },
             .assistant => {
                 if (self.stream) {

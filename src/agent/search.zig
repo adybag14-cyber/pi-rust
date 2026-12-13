@@ -106,6 +106,7 @@ fn matchesPath(glob: []const u8, path: []const u8) bool {
 }
 
 pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
+    if (std.mem.indexOfScalar(u8, args.path, 0) != null) return error.InvalidPath;
     const limit = args.limit orelse if (find) @as(usize, 1000) else 100;
     if (limit == 0 or limit > 100_000) return error.InvalidLimit;
     if (args.context > 32) return error.MaximumContext32;
