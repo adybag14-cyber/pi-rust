@@ -36,6 +36,7 @@ const SourceInfo = struct {
 pub const Command = struct {
     name: []const u8,
     description: []const u8,
+    argumentHint: ?[]const u8 = null,
     source: []const u8,
     sourceInfo: SourceInfo,
 };
@@ -76,9 +77,11 @@ const Inventory = struct {
         const name = if (is_skill) try std.mem.concat(self.a, u8, &.{ "skill:", item.name }) else item.name;
         for (self.commands.items) |other| if (eq(name, other.name)) return;
         if (self.commands.items.len >= max_commands) return error.TooManyResources;
+        const doc = markdown.parse(item.content);
         try self.commands.append(self.a, .{
             .name = name,
-            .description = markdown.parse(item.content).description,
+            .description = if (is_skill and !doc.has_description) "" else try doc.describe(self.a, 4096),
+            .argumentHint = if (doc.argument_hint) |hint| if (hint.len <= 512) hint else null else null,
             .source = if (is_skill) "skill" else "prompt",
             .sourceInfo = .{ .path = item.path, .source = pkg orelse if (eq(scope, "temporary")) "cli" else "local", .scope = scope, .origin = if (pkg != null) "package" else "top-level", .baseDir = std.fs.path.dirname(item.path) },
         });

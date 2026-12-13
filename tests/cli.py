@@ -941,6 +941,31 @@ class Cli(unittest.TestCase):
         self.assertIn("Read first.", rows[3]["content"])
         self.assertEqual(len(rows), 5)
 
+    def test_folded_resource_descriptions_and_commented_manual_controls(self):
+        self.markdown(self.agent / "skills" / "visible" / "SKILL.md",
+                      "---\ndescription: >- # folded\n  Review C#\n  with examples\n---\nactual skill body")
+        self.markdown(self.agent / "skills" / "private" / "SKILL.md",
+                      "---\ndescription: hidden-description\ndisable-model-invocation: true # manual\n---\nhidden-body")
+        self.markdown(self.agent / "skills" / "no-description" / "SKILL.md","first-line-must-not-leak")
+        self.markdown(self.agent / "prompts" / "template.md",
+                      "---\ndescription: |-\n  first\n  second\nargument-hint: '[path #1]' # note\n---\nReview $1")
+        inventory, = self.rpc({"type":"get_commands"},flags=("--no-session",))
+        catalog = {r["name"]:r for r in inventory["data"]["commands"]}
+        self.assertEqual(catalog["template"]["argumentHint"],"[path #1]")
+        self.assertEqual(catalog["template"]["description"],"first\nsecond")
+        self.assertEqual(catalog["skill:visible"]["description"],"Review C# with examples")
+        self.assertEqual(catalog["skill:no-description"]["description"],"")
+        url, seen = self.endpoint([(200, {"choices":[{"message":{"content":"done"}}]})]*2)
+        opts = ("--provider","openai","--base-url",url,"--api-key","dummy","--no-session","--no-tools")
+        self.pi(*opts,"-p","hello",mock=False)
+        self.pi(*opts,"-p","/skill:private",mock=False)
+        for _,_,payload in seen:
+            system = payload["messages"][0]["content"]
+            self.assertIn("Review C# with examples",system)
+            for text in ["first-line-must-not-leak","hidden-description","hidden-body","actual skill body"]:
+                self.assertNotIn(text,system)
+        self.assertIn("hidden-body",seen[1][2]["messages"][-1]["content"])
+
     def test_system_prompt_survives_reload_and_context_flag(self):
         self.markdown(self.agent / "AGENTS.md", "user-context-token")
         self.markdown(self.agent / "CLAUDE.md", "fallback-only-token")

@@ -352,7 +352,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "hotkeys")) {
         try tui_render.printLine(ctx.io,
             \\Fullscreen on a supported terminal:
-            \\  Left/right, Home/end, Ctrl+A/E, Ctrl+left/right. Up/down recall typed prompts.
+            \\  Left/right, Home/end, Ctrl+A/E, Ctrl+left/right. Ctrl+Home/End jump across a draft.
+            \\  Up/down move between literal lines or recall typed prompts. Page Up/Down move in menus.
             \\  Tab completes slash names. Alt+Enter inserts a literal newline. Ctrl+C discards input.
             \\  Ctrl+U/K/W delete before/after/previous word. Ctrl+D exits on empty input.
             \\All modes:

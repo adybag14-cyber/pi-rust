@@ -157,9 +157,20 @@ pub fn summarize(gpa: Allocator, skills: []const Skill) ![]u8 {
         const doc = markdown.parse(s.content);
         if (doc.manual_only) continue;
         if (out.items.len == 0) try out.appendSlice(gpa, "# Available skills\nRead the corresponding SKILL.md only when applicable.\n");
-        var end = @min(doc.description.len, 320);
-        while (end != 0 and end < doc.description.len and doc.description[end] & 0xc0 == 0x80) end -= 1;
-        try out.print(gpa, "- **{s}**: {s} ({s})\n", .{ s.name, doc.description[0..end], s.path });
+        // Legacy native skills can lack front matter. Keep their names and
+        // paths visible without promoting the first body line to metadata.
+        if (!doc.has_description) {
+            try out.print(gpa, "- **{s}** ({s})\n", .{ s.name, s.path });
+            continue;
+        }
+        const description = try doc.describe(gpa, 1024);
+        defer gpa.free(description);
+        // Keep one catalog line per skill; a multiline description is not
+        // another system message or a new section of the instructions.
+        for (description) |*ch| if (ch.* < 0x20 or ch.* == 0x7f) {
+            ch.* = ' ';
+        };
+        try out.print(gpa, "- **{s}**: {s} ({s})\n", .{ s.name, description, s.path });
     }
     return out.toOwnedSlice(gpa);
 }
@@ -195,4 +206,5 @@ test "discover skills from temp dir" {
     const sum = try summarize(gpa, skills);
     defer gpa.free(sum);
     try std.testing.expect(std.mem.indexOf(u8, sum, "demo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sum, "Demo skill") == null);
 }
