@@ -430,6 +430,19 @@ fn start(init: std.process.Init) !void {
     }
 
     // Interactive REPL
+    var themes = try tui.theme.Registry.init(arena, io, agent_dir, if (trust_project) cwd else null, cli.themes.items, cli.no_themes);
+    if (cli.use_theme) |name| {
+        try themes.select(name);
+    } else if (!cli.no_themes) {
+        if (settings.theme) |name| themes.select(name) catch {};
+    }
+    tui.render.setPalette(themes.get());
+    defer tui.render.setPalette(.{});
+    const fullscreen = (cli.tui_mode orelse settings.tui_mode) == .fullscreen and
+        (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
+    if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
+    defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
     try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
     try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session");
 
@@ -443,7 +456,8 @@ fn start(init: std.process.Init) !void {
     }
 
     while (true) {
-        try tui.render.writeAll(io, "> ");
+        if (fullscreen) try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
+        try tui.render.prompt(io);
         const line = readLine(&stdin_reader, gpa) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
@@ -471,6 +485,7 @@ fn start(init: std.process.Init) !void {
                 .settings_text = settings_text,
                 .trust_project = trust_project,
                 .live = &live,
+                .themes = &themes,
             };
             const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
                 try tui.render.printLine(io, @errorName(err));
@@ -511,7 +526,7 @@ fn runOne(
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
     }
-    if (!agent_cfg.stream and !verbose) try tui.render.printLine(io, result.final_text);
+    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistant(io, result.final_text);
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {

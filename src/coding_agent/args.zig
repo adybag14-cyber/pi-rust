@@ -1,6 +1,7 @@
 //! Strict CLI parsing. An unrecognised safety flag must not become a prompt.
 const std = @import("std");
 
+const TuiMode = @import("../tui/theme.zig").Mode;
 pub const Mode = enum { text, json, rpc };
 pub const EventFormat = enum { compact, pi };
 
@@ -45,6 +46,10 @@ pub const Args = struct {
     skills: std.ArrayList([]const u8) = .empty,
     prompt_templates: std.ArrayList([]const u8) = .empty,
     no_prompt_templates: bool = false,
+    themes: std.ArrayList([]const u8) = .empty,
+    use_theme: ?[]const u8 = null,
+    no_themes: bool = false,
+    tui_mode: ?TuiMode = null,
     no_context_files: bool = false,
     list_models: bool = false,
     list_models_query: ?[]const u8 = null,
@@ -227,6 +232,17 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
             try result.skills.append(arena, raw_args[i]);
+        } else if (std.mem.eql(u8, arg, "--theme") or std.mem.eql(u8, arg, "--use-theme") or std.mem.eql(u8, arg, "--tui-mode")) {
+            i += 1;
+            if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "-") or raw_args[i].len == 0) return error.MissingArg;
+            if (std.mem.eql(u8, arg, "--theme")) {
+                if (result.themes.items.len >= 64) return error.TooManyThemes;
+                try result.themes.append(arena, raw_args[i]);
+            } else if (std.mem.eql(u8, arg, "--use-theme")) {
+                result.use_theme = raw_args[i];
+            } else result.tui_mode = std.meta.stringToEnum(TuiMode, raw_args[i]) orelse return error.InvalidTuiMode;
+        } else if (std.mem.eql(u8, arg, "--no-themes")) {
+            result.no_themes = true;
         } else if (std.mem.eql(u8, arg, "--prompt-template")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -348,6 +364,10 @@ pub fn printHelp(writer: anytype) !void {
         \\  --session IN --export OUT  Also supports the native spelling
         \\  --skill <name|path>        Filter by name or add a Markdown file/directory
         \\  --no-skills                Disable skill discovery
+        \\  --theme <file|dir>          Register interactive JSON themes; repeatable
+        \\  --use-theme <name>          Select an interactive color scheme
+        \\  --no-themes                 Do not read theme files
+        \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path
         \\  --no-prompt-templates      Disable prompt templates
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md

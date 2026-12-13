@@ -69,6 +69,71 @@ class Cli(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
 
+    def test_interactive_themes_are_inert_trust_scoped_and_tty_gated(self):
+        def color(name):
+            return json.dumps({"name": name, "vars": {"x": "#123"},
+                               "colors": {"accent": "x", "success": 240, "error": "okhsl(20 72% 67%)"}})
+        self.markdown(self.agent / "themes" / "global.json", color("global-theme"))
+        self.markdown(self.root / ".pi" / "themes" / "local.json", color("local-theme"))
+        self.markdown(self.agent / "settings.json", '{"theme":"global-theme","tuiMode":"fullscreen"}')
+        self.markdown(self.root / "extra" / "explicit.json", color("explicit-theme"))
+        p = self.pi("-i", "--no-session", "--theme", "extra", stdin="/theme\n/theme explicit-theme\n/theme\n/quit\n")
+        self.assertIn("* global-theme", p.stdout)
+        self.assertIn("* explicit-theme", p.stdout)
+        self.assertNotIn("local-theme", p.stdout)
+        self.assertNotIn("\x1b", p.stdout)
+        p = self.pi("-i", "--no-session", "--approve", "--use-theme", "local-theme",
+                    "--tui-mode", "fullscreen", stdin="/theme\n/quit\n")
+        self.assertIn("* local-theme", p.stdout)
+        self.assertNotIn("\x1b", p.stdout)
+        p = self.pi("-i", "--no-session", "--no-themes", "--theme", "missing",
+                    "--use-theme", "light", stdin="/theme\n/quit\n")
+        self.assertIn("* light", p.stdout)
+        self.assertNotIn("global-theme", p.stdout)
+        self.pi("-i", "--no-session", "--use-theme", "not-a-theme", ok=False)
+        self.pi("-i", "--no-session", "--tui-mode", "broken", ok=False)
+
+    def test_invalid_theme_file_never_renders_supplied_escape_sequences(self):
+        self.markdown(self.root / "bad.json", json.dumps({"name": "x", "colors": {"accent": "\x1b[2J"}}))
+        p = self.pi("-i", "--no-session", "--theme", "bad.json", ok=False)
+        self.assertIn("InvalidColor", p.stderr)
+        self.assertNotIn("\x1b", p.stdout + p.stderr)
+        # Noninteractive runs do not read this theme.
+        self.assertIn("hello", self.pi("--theme", "bad.json", "--no-session", "-p", "test").stdout)
+
+    @unittest.skipUnless(os.name == "posix", "PTY-backed terminal color test")
+    def test_fullscreen_and_truecolor_are_interactive_only(self):
+        import pty
+        import select
+        self.markdown(self.root / "demo.json", json.dumps({"name": "demo", "colors": {
+            "accent": "#123456", "mdHeading": "#abc", "mdCode": 233, "success": "okhsl(159 59% 67%)"}}))
+        self.answers("# Example\n```zig\nconst ok = true;\n```")
+        for no_color in (False, True):
+            with self.subTest(no_color=no_color):
+                master, slave = pty.openpty()
+                env = {**self.env, "TERM": "xterm-256color"}
+                if no_color:
+                    env["NO_COLOR"] = "1"
+                try:
+                    with subprocess.Popen([PI, "--offline", "--mock-script", str(self.script), "-i",
+                                           "--no-session", "--theme", "demo.json", "--use-theme", "demo",
+                                           "--tui-mode", "fullscreen"], cwd=self.root, env=env,
+                                          stdin=slave, stdout=slave, stderr=slave) as child:
+                        os.write(master, b"demo\n/quit\n")
+                        self.assertEqual(child.wait(timeout=6), 0)
+                        chunks = bytearray()
+                        while select.select([master], [], [], .05)[0]:
+                            chunks.extend(os.read(master, 4096))
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                self.assertIn(b"\x1b[?1049h", chunks)
+                self.assertIn(b"\x1b[?1049l", chunks)
+                self.assertIn(b"session entries", chunks)
+                self.assertIn(b"const ok", chunks)
+                for style in (b"\x1b[38;2;18;52;86m", b"\x1b[38;2;170;187;204m", b"\x1b[38;5;233m"):
+                    self.assertEqual(style in chunks, not no_color, chunks)
+
     def test_markdown_commands_trust_precedence_and_arguments(self):
         self.markdown(self.agent / "prompts" / "demo.md",
                       "---\ndescription: 'user template'\n---\nglobal $1")

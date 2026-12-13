@@ -12,6 +12,8 @@ pub const default_tools = [_][]const u8{ "read", "bash", "edit", "write" };
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
+    theme: ?[]const u8 = null,
+    tui_mode: @import("../tui/theme.zig").Mode = .regular,
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     // The outer slice is owned; individual entries refer to static tool names.
@@ -24,6 +26,7 @@ pub const Settings = struct {
 
     pub fn deinit(self: *Settings, gpa: Allocator) void {
         if (self.model) |m| gpa.free(m);
+        if (self.theme) |n| gpa.free(n);
         if (self.session_dir) |d| gpa.free(d);
         if (self.provider) |p| gpa.free(p);
         if (self.tools) |t| gpa.free(t);
@@ -91,6 +94,12 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettings;
     const obj = parsed.value.object;
+    if (obj.get("theme")) |v| {
+        const name = try gpa.dupe(u8, try string(v));
+        if (s.theme) |old| gpa.free(old);
+        s.theme = name;
+    }
+    if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
     if (obj.get("sessionDir")) |v| {
         const path = try gpa.dupe(u8, try string(v));
         if (s.session_dir) |old| gpa.free(old);

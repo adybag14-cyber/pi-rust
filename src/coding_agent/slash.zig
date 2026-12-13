@@ -33,6 +33,7 @@ pub const SlashContext = struct {
     trust_project: bool = true,
     /// When set, /model and /reload mutate live agent/client state for subsequent turns.
     live: ?*live_state.LiveState = null,
+    themes: ?*@import("../tui/theme.zig").Registry = null,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -49,13 +50,26 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /help /quit /exit /session /new /name <n> /model <id> /models /cycle-model [previous]
             \\  /compact /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
-            \\  /tree [entry-id] /reload /hotkeys /changelog /copy
+            \\  /tree [entry-id] /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
         );
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit")) {
         return .quit;
+    }
+    if (std.mem.eql(u8, cmd, "theme")) {
+        const themes = ctx.themes orelse return error.NoThemeRegistry;
+        if (arg.len != 0) {
+            try themes.select(arg);
+            tui_render.setPalette(themes.get());
+        }
+        for (themes.items.items, 0..) |item, i| {
+            if (arg.len != 0 and i != themes.active) continue;
+            try tui_render.writeAll(ctx.io, if (i == themes.active) "* " else "  ");
+            try tui_render.printLine(ctx.io, item.name);
+        }
+        return .handled;
     }
     if (std.mem.eql(u8, cmd, "session")) {
         const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}", .{

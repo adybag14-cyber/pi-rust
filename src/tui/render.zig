@@ -11,6 +11,21 @@ pub fn setSilent(v: bool) void {
 }
 
 var color: bool = false;
+const Palette = @import("theme.zig").Palette;
+var palette: Palette = .{};
+pub fn setPalette(p: Palette) void {
+    palette = p;
+}
+pub fn prompt(io: Io) !void {
+    try styled(io, palette.accent, "> ");
+}
+pub fn status(io: Io, provider: []const u8, model: []const u8, count: usize) !void {
+    var buf: [64]u8 = undefined;
+    try styled(io, palette.muted, preview(provider, 48));
+    try writeAll(io, " / ");
+    try styled(io, palette.accent, preview(model, 80));
+    try styled(io, palette.muted, try std.fmt.bufPrint(&buf, "  |  {d} session entries\n", .{count}));
+}
 
 pub fn setColor(enabled: bool) void {
     color = enabled;
@@ -67,9 +82,9 @@ pub fn printLine(io: Io, text: []const u8) !void {
 }
 
 fn styled(io: Io, style: []const u8, text: []const u8) !void {
-    if (color) try writeAll(io, style);
+    if (color and style.len != 0) try writeAll(io, style);
     try writeText(io, text);
-    if (color) try writeAll(io, ansi.reset);
+    if (color and style.len != 0) try writeAll(io, ansi.reset);
 }
 
 fn preview(bytes: []const u8, limit: usize) []const u8 {
@@ -83,27 +98,44 @@ pub fn renderHeader(io: Io, version: []const u8, context_count: usize, skills_co
     const line = try std.fmt.bufPrint(&buf, " coding agent {s}  context={d} skills={d}", .{
         version, context_count, skills_count,
     });
-    try styled(io, ansi.bold, "pi (pi-zig)");
+    try styled(io, palette.accent, "pi (pi-zig)");
     try printLine(io, line);
 }
 
 pub fn renderToolCall(io: Io, name: []const u8, args: []const u8) !void {
-    try styled(io, ansi.bold ++ ansi.cyan, preview(name, 80));
+    try styled(io, palette.toolTitle, preview(name, 80));
     try writeAll(io, " ");
-    try styled(io, ansi.dim, preview(args, 120));
+    try styled(io, palette.muted, preview(args, 120));
     try writeAll(io, if (args.len > 120) " …\n" else "\n");
 }
 
 pub fn renderToolResult(io: Io, name: []const u8, content: []const u8, is_error: bool) !void {
     _ = name;
-    try styled(io, if (is_error) ansi.red else ansi.green, if (is_error) "✗ tool error" else "✓ tool ok");
+    try styled(io, if (is_error) palette.@"error" else palette.success, if (is_error) "✗ tool error" else "✓ tool ok");
     try writeAll(io, "\n");
-    try printLine(io, preview(content, 400));
+    try styled(io, palette.toolOutput, preview(content, 400));
+    try writeAll(io, "\n");
     if (content.len > 400) try printLine(io, "…");
 }
 
 pub fn renderAssistant(io: Io, text: []const u8) !void {
-    if (text.len != 0) try printLine(io, text);
+    if (text.len == 0) return;
+    if (!color) return printLine(io, text);
+    // Preserve the literal markup and the original text under every palette.
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var fence: ?u8 = null;
+    while (lines.next()) |line| {
+        const body = std.mem.trimStart(u8, line, " \t");
+        const marker = std.mem.startsWith(u8, body, "~~~") or std.mem.startsWith(u8, body, "```");
+        const style = if (marker or fence != null) palette.mdCode else if (body.len > 0 and body[0] == '#') palette.mdHeading else if (body.len > 0 and body[0] == '>') palette.mdQuote else if (body.len > 1 and body[1] == ' ' and (body[0] == '-' or body[0] == '*')) palette.mdListBullet else "";
+        if (marker) {
+            if (fence == null) fence = body[0] else if (fence.? == body[0]) {
+                fence = null;
+            }
+        }
+        try styled(io, style, line);
+        try writeAll(io, "\n");
+    }
 }
 
 test "terminal output filters controls, C1, bidi, invalid bytes and keeps Unicode" {
