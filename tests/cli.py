@@ -110,6 +110,29 @@ class Cli(unittest.TestCase):
             self.assertIn("hello", self.pi("--mock-script", str(self.script), "--no-session",
                                            "-p", "scripted", mock=False).stdout)
 
+    def test_multiline_input_is_one_literal_prompt_not_local_commands(self):
+        self.answers("ok", "ok again")
+        p = self.pi("-i", "--no-tools", stdin=(
+            "/paste\n  code block\n/quit\n\n/new\n/send\n"
+            "/paste\nignored\n/cancel\n"
+            "\x1b[200~/name accidental\n/export leaked.html\x1b[201~\n/quit\n"))
+        self.assertIn("ok again", p.stdout)
+        path, = self.store.glob("*.jsonl")
+        user = [m["content"] for m in self.rows(path) if m.get("role") == "user"]
+        self.assertEqual(user, ["  code block\n/quit\n\n/new", "/name accidental\n/export leaked.html"])
+        self.assertFalse((self.root / "leaked.html").exists())
+        self.assertNotIn("\x1b", p.stdout)
+
+    def test_paste_key_guard_and_incomplete_input_are_fail_closed(self):
+        p = self.pi("-i", "--no-tools", stdin="\x1b[200~/login openai dummy-fixture\x1b[201~\n/quit\n")
+        self.assertIn("Paste discarded", p.stdout)
+        self.assertNotIn("dummy-fixture", p.stdout + p.stderr)
+        self.assertFalse((self.agent / "credentials").exists())
+        for raw in ("/paste\nunfinished", "\x1b[200~incomplete\n/quit\n"):
+            p = self.pi("-i", "--no-tools", stdin=raw, ok=False)
+            self.assertIn("UnterminatedPaste", p.stderr)
+        self.assertEqual(list(self.store.glob("*.jsonl")), [])
+
     def test_interactive_themes_are_inert_trust_scoped_and_tty_gated(self):
         def color(name):
             return json.dumps({"name": name, "vars": {"x": "#123"},
@@ -168,6 +191,8 @@ class Cli(unittest.TestCase):
                 finally:
                     os.close(slave)
                     os.close(master)
+                self.assertIn(b"\x1b[?2004h", chunks)
+                self.assertIn(b"\x1b[?2004l", chunks)
                 self.assertIn(b"\x1b[?1049h", chunks)
                 self.assertIn(b"\x1b[?1049l", chunks)
                 self.assertIn(b"session entries", chunks)

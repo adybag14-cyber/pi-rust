@@ -443,13 +443,15 @@ fn start(init: std.process.Init) !void {
     }
     tui.render.setPalette(themes.get());
     defer tui.render.setPalette(.{});
-    const fullscreen = (cli.tui_mode orelse settings.tui_mode) == .fullscreen and
-        (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
+    const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
+    const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
+    if (interactive_terminal) try tui.render.writeAll(io, tui.input.enable_paste);
+    defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
     if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
     defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
     try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
-    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session");
+    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
 
@@ -463,20 +465,24 @@ fn start(init: std.process.Init) !void {
     while (true) {
         if (fullscreen) try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
         try tui.render.prompt(io);
-        const line = readLine(&stdin_reader, gpa) catch |err| switch (err) {
+        const input = tui.input.read(&stdin_reader.interface, gpa, io) catch |err| switch (err) {
             error.EndOfStream => break,
+            error.CredentialsInPaste => {
+                try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
+                continue;
+            },
             else => return err,
         };
-        defer gpa.free(line);
-        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        defer gpa.free(input.text);
+        const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
 
-        const expanded = snapshot.expand(gpa, trimmed, model orelse "", vendor) catch |err| {
+        const expanded = if (input.literal) null else snapshot.expand(gpa, trimmed, model orelse "", vendor) catch |err| {
             try tui.render.printLine(io, @errorName(err));
             continue;
         };
         defer if (expanded) |msg| gpa.free(msg);
-        if (expanded == null and trimmed[0] == '/') {
+        if (!input.literal and expanded == null and trimmed[0] == '/') {
             const slash_ctx = coding.slash.SlashContext{
                 .gpa = gpa,
                 .io = io,
@@ -507,7 +513,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, expanded orelse trimmed, agent_cfg, cli.verbose);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, cli.verbose);
         try store.save(io);
     }
 
@@ -699,22 +705,7 @@ fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 
 }
 
 fn readLine(reader: *Io.File.Reader, arena: std.mem.Allocator) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(arena);
-    while (true) {
-        const n = reader.interface.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                if (list.items.len == 0) return error.EndOfStream;
-                break;
-            },
-            else => return err,
-        };
-        if (n == '\n') break;
-        if (n == '\r') continue;
-        if (list.items.len >= 8 * 1024 * 1024) return error.LineTooLong;
-        try list.append(arena, n);
-    }
-    return try list.toOwnedSlice(arena);
+    return tui.input.line(&reader.interface, arena);
 }
 
 test "identity stable" {

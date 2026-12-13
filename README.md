@@ -83,6 +83,8 @@ The default agent directory is `~/.pi/agent`. Set `PI_AGENT_DIR` and `PI_SESSION
 
 ## Interactive terminal
 
+Use `/paste` to enter a literal multi-line prompt. Finish with `/send` or discard with `/cancel` on their own lines. On supporting terminals, bracketed paste also groups a multi-line block into one literal message. Slash commands inside the block are not run locally. Pasted `/login` commands are rejected to avoid forwarding a key; this is not a general secret detector.
+
 Regular mode keeps the terminal's scrollback. `--tui-mode fullscreen` (also `tuiMode` in settings) uses an alternate screen and a model/session status line on an interactive terminal, not a raw-mode editor. Redirected sessions never switch screens. With `NO_COLOR` set, output has no color styling.
 
 Use `/theme` to list colors, `/theme NAME` to switch or `--use-theme NAME` to select on startup. The default `dark` and `light` schemes are native presets. The optional `theme` setting selects by name. Load Pi JSON files with `--theme FILE` or `--theme DIR` (repeatable; flat directory, 64 files total, 64 KiB each). Automatic discovery checks the agent's `themes/` and, only with `--approve`, the project's `.pi/themes/`. Explicit paths override discovered names. `--no-themes` skips all file loading. Theme colors support indices 0–255, `#RGB`, `#RRGGBB`, OKHSL, OKLCH and `vars` references. Header, prompt, tools, headings, quotes, list items and fenced code consume a subset of Pi color roles. Non-streamed replies preserve literal Markdown. This is not a complete Pi widget, keybinding or Markdown renderer.
