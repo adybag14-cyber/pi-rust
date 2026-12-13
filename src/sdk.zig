@@ -241,6 +241,19 @@ pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !Histo
     return History.snapshot(gpa, &loaded, false);
 }
 
+/// Header metadata from the configured project directory, newest first.
+/// No transcript, subscription, or live handle is retained. Names and paths
+/// are untrusted data, not commands. The snapshot owns all of its strings.
+pub const SessionList = struct {
+    allocator: Allocator,
+    entries: []const agent.session.SessionInfo,
+
+    pub fn deinit(self: *SessionList) void {
+        agent.session.freeSessions(self.allocator, @constCast(self.entries));
+        self.* = undefined;
+    }
+};
+
 pub const ForkMessages = struct {
     messages: []const agent.Session.ForkMessage,
     memory: std.heap.ArenaAllocator,
@@ -552,6 +565,17 @@ pub const AgentSession = struct {
         errdefer allocator.free(draft);
         try self.store.switchTo(self.io, .{ .branch = entry.parent_id });
         return draft;
+    }
+
+    /// Snapshots saved headers only. A session that has not been written
+    /// yet is not listed. This does not validate the remainder of each file.
+    pub fn listSessions(self: *AgentSession, allocator: Allocator) !SessionList {
+        if (self.running) return error.AgentBusy;
+        if (self.store.path == null) return error.PersistenceDisabled;
+        return .{
+            .allocator = allocator,
+            .entries = try agent.session.listSessionsForCwd(allocator, self.io, self.store.dir, self.cwd),
+        };
     }
 
     /// Only exact native IDs in the directory supplied at creation. Do not
@@ -1053,4 +1077,37 @@ test "SDK archive views isolate siblings, copy drafts, reset authority and never
     try std.testing.expectEqual(2, forks.messages.len);
     try std.testing.expectEqualStrings("m3", forks.messages[1].entryId);
     try std.testing.expectEqualStrings("/quit", forks.messages[1].text);
+}
+
+test "SDK lists only its saved project headers and returns an independent snapshot" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client() });
+    defer live.deinit();
+    try t.expectError(error.PersistenceDisabled, live.listSessions(a));
+    for ([_][]const u8{ "alpha", "beta" }) |name| {
+        var saved = try createAgentSession(a, t.io, .{ .client = mock.client(), .directory = dir, .cwd = name, .id = name });
+        defer saved.deinit();
+        try saved.setSessionName(name);
+    }
+    var rows = blk: {
+        var session = try createAgentSession(a, t.io, .{ .client = mock.client(), .directory = dir, .cwd = "alpha" });
+        defer session.deinit();
+        var list = try session.listSessions(a);
+        errdefer list.deinit();
+        try t.expectEqual(1, list.entries.len);
+        try session.switchSession(list.entries[0].id);
+        try session.setSessionName("renamed");
+        break :blk list;
+    };
+    defer rows.deinit();
+    try t.expectEqualStrings("alpha", rows.entries[0].name);
+    try t.expectEqualStrings("alpha", rows.entries[0].id);
+    try t.expectEqual(0, mock.index);
 }

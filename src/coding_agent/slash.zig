@@ -461,14 +461,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             return .handled;
         }
         if (ctx.session_dir) |sd| {
-            const sessions = try session_mod.listSessions(ctx.gpa, ctx.io, sd);
-            defer {
-                for (sessions) |*s| {
-                    var mut = s.*;
-                    mut.deinit(ctx.gpa);
-                }
-                ctx.gpa.free(sessions);
-            }
+            const sessions = try session_mod.listSessionsForCwd(ctx.gpa, ctx.io, sd, ctx.cwd);
+            defer session_mod.freeSessions(ctx.gpa, sessions);
             if (sessions.len == 0) {
                 try tui_render.printLine(ctx.io, "(no sessions)");
             } else {

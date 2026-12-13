@@ -47,10 +47,10 @@ class Cli(unittest.TestCase):
         items = [{"content": x} if isinstance(x, str) else x for x in answers]
         self.script.write_text(json.dumps(items), encoding="utf-8")
 
-    def pi(self, *args, stdin="", ok=True, mock=True):
+    def pi(self, *args, stdin="", ok=True, mock=True, cwd=None):
         flags = ["--offline", "--mock-script", str(self.script)] if mock else []
         p = subprocess.run(
-            [PI, *flags, *args], cwd=self.root, env=self.env,
+            [PI, *flags, *args], cwd=self.root if cwd is None else cwd, env=self.env,
             encoding="utf-8", capture_output=True, input=stdin, timeout=20,
         )
         if ok:
@@ -1843,6 +1843,38 @@ class Cli(unittest.TestCase):
             self.assertEqual(self.rows(target)[1]["content"], prompt)
         for flags in [("--resume", "-p"), ("--resume", "--continue"), ("--list-sessions", "hello")]:
             self.pi(*flags, ok=False)
+
+    def test_shared_session_store_never_auto_selects_another_working_directory(self):
+        project = self.root / "project"
+        other = self.root / "project-2"
+        project.mkdir()
+        other.mkdir()
+        self.pi("--session-id", "elsewhere", "--name", "not-a-choice", "-p", "unrelated", cwd=other)
+        foreign, = self.store.glob("*.jsonl")
+        saved = foreign.read_bytes()
+        self.pi("--continue", "--export", "none.html", mock=False, ok=False, cwd=project)
+        self.assertFalse((project / "none.html").exists())
+        self.answers({"content": "local-only", "expect": {"message_count": 2}})
+        self.pi("--continue", "-p", "here", cwd=project)
+        local, = set(self.store.glob("*.jsonl")) - {foreign}
+        os.utime(local, (1_600_000_000, 1_600_000_000))
+
+        listing = self.pi("--list-sessions", "--mode", "json", mock=False, cwd=project)
+        self.assertEqual(Path(json.loads(listing.stdout)["path"]), local)
+        self.assertNotIn("not-a-choice", self.pi("--resume", mock=False, cwd=project).stdout)
+        self.assertNotIn("not-a-choice", self.pi("-i", stdin="/resume\n/quit\n", cwd=project).stdout)
+        self.pi("--continue", "--export", "recent.jsonl", mock=False, cwd=project)
+        export = (project / "recent.jsonl").read_text(encoding="utf-8")
+        self.assertIn("local-only", export)
+        self.assertNotIn("unrelated", export)
+        self.answers({"content": "updated", "expect": {"message_count": 4}})
+        self.pi("--continue", "-p", "again", cwd=project)
+        self.assertEqual(self.rows(local)[-1]["content"], "updated")
+        self.assertEqual(saved, foreign.read_bytes())
+
+        # An explicit pathname, unlike discovery, remains portable.
+        self.pi("--export", foreign, "explicit.jsonl", mock=False, cwd=project)
+        self.assertIn("unrelated", (project / "explicit.jsonl").read_text(encoding="utf-8"))
 
     def test_auto_save_continue_and_fork_across_processes(self):
         self.pi("--continue", "-p", "first")

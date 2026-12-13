@@ -152,10 +152,10 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     if (resuming) {
         // Header IDs need not be unique. Use the exact selected file rather
         // than an ID prefix resolved again against the live directory.
-        const rows = try session.listSessions(ctx.gpa, ctx.io, store.dir);
+        const rows = try session.listSessionsForCwd(ctx.gpa, ctx.io, store.dir, ctx.cwd);
         defer session.freeSessions(ctx.gpa, rows);
         const choice = try savedSession(ctx.gpa, ctx.io, reader, rows) orelse return .handled;
-        try store.resumeSession(ctx.io, rows[choice].path);
+        try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };
     }

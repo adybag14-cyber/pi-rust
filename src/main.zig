@@ -126,11 +126,12 @@ fn start(init: std.process.Init) !void {
                 defer profile.deinit(gpa);
                 const dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse profile.session_dir);
                 if (cli.session) |name| break :blk try agent.session.resolvePath(arena, io, dir, name);
-                break :blk try agent.session.mostRecentSessionPath(arena, io, dir) orelse return error.NoSession;
+                break :blk try agent.session.mostRecentSessionPathForCwd(arena, io, dir, cwd) orelse return error.NoSession;
             } else ep;
             const output = if (selector) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
             var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
             defer archived.deinit();
+            if (cli.continue_session and !agent.session.sameProject(archived.cwd, cwd)) return error.SessionChanged;
             if (std.ascii.endsWithIgnoreCase(output, ".jsonl")) {
                 try coding.pi_archive.writeFile(gpa, io, &archived, output);
             } else try coding.export_html.writeFile(gpa, io, &archived, input, output);
@@ -160,7 +161,7 @@ fn start(init: std.process.Init) !void {
     var wide_console = tui.input.consoleReader(&console_buffer);
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
     if (cli.list_sessions or cli.resume_session) {
-        const sessions = try agent.session.listSessions(gpa, io, session_dir);
+        const sessions = try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
         defer agent.session.freeSessions(gpa, sessions);
         const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or
             (!cli.interactive and !try Io.File.stdin().isTty(io));
@@ -278,6 +279,7 @@ fn start(init: std.process.Init) !void {
         .fork_source = cli.fork,
         .latest = cli.continue_session,
         .require_existing = cli.resume_session,
+        .project_only = cli.resume_session,
         .persist = !cli.no_session,
     });
     defer store.deinit();

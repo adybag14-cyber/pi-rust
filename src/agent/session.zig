@@ -972,7 +972,26 @@ fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounti
 }
 
 /// Newest first. Read the header, never the entire conversation, for discovery.
+/// Compare header metadata only. Never follow a recorded path, expand a
+/// relative path against the current process, or collapse distinct names on
+/// case-sensitive volumes. Native saves already use the process's cwd.
+pub fn sameProject(recorded: []const u8, expected: []const u8) bool {
+    if (expected.len == 0 or recorded.len != expected.len) return false;
+    if (@import("builtin").os.tag != .windows) return std.mem.eql(u8, recorded, expected);
+    for (recorded, expected, 0..) |r, e, i| {
+        if (r == e or (std.fs.path.isSep(r) and std.fs.path.isSep(e))) continue;
+        if (i == 0 and expected.len > 1 and expected[1] == ':' and std.ascii.toLower(r) == std.ascii.toLower(e)) continue;
+        return false;
+    }
+    return true;
+}
+
+/// All headers in an explicit store. Use listSessionsForCwd for a picker.
 pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]SessionInfo {
+    return listSessionsForCwd(gpa, io, dir_path, null);
+}
+
+pub fn listSessionsForCwd(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: ?[]const u8) ![]SessionInfo {
     var list: std.ArrayList(SessionInfo) = .empty;
     errdefer {
         for (list.items) |*s| s.deinit(gpa);
@@ -1006,6 +1025,10 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Ses
         const obj = parsed.value.object;
         const typ = string(obj, "type") catch continue;
         if (!std.mem.eql(u8, typ, "header") and !std.mem.eql(u8, typ, "session")) continue;
+        if (cwd) |base| {
+            const recorded = string(obj, "cwd") catch continue;
+            if (!sameProject(recorded, base)) continue;
+        }
         const id = string(obj, "id") catch continue;
         if (id.len == 0) continue;
         const name = (optionalString(obj, "name") catch continue) orelse "";
@@ -1027,7 +1050,11 @@ pub fn freeSessions(gpa: std.mem.Allocator, items: []SessionInfo) void {
 }
 
 pub fn mostRecentSessionPath(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) !?[]u8 {
-    const sessions = try listSessions(gpa, io, dir_path);
+    return mostRecentSessionPathForCwd(gpa, io, dir_path, null);
+}
+
+pub fn mostRecentSessionPathForCwd(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: ?[]const u8) !?[]u8 {
+    const sessions = try listSessionsForCwd(gpa, io, dir_path, cwd);
     defer freeSessions(gpa, sessions);
     if (sessions.len == 0) return null;
     return try gpa.dupe(u8, sessions[0].path);
@@ -1125,6 +1152,8 @@ pub const Store = struct {
         source: ?[]const u8 = null,
         latest: bool = false,
         require_existing: bool = false,
+        /// Recheck the project after loading a file chosen from a listing.
+        project_only: bool = false,
         fork_source: ?[]const u8 = null,
         persist: bool = true,
     };
@@ -1164,10 +1193,11 @@ pub const Store = struct {
             state.session.deinit();
             state.session = cloned;
         } else {
-            const path = if (opts.source) |source| try resolvePath(gpa, io, dir, source) else if (opts.latest) try mostRecentSessionPath(gpa, io, dir) else null;
+            const path = if (opts.source) |source| try resolvePath(gpa, io, dir, source) else if (opts.latest) try mostRecentSessionPathForCwd(gpa, io, dir, cwd) else null;
             if (path) |p| {
                 defer gpa.free(p);
-                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id, false)) return state;
+                const expected = if (opts.latest or opts.project_only) cwd else null;
+                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id, false, expected)) return state;
                 if (opts.require_existing or opts.latest or opts.leaf_id != null) return error.SelectedSessionNotFound;
                 if (opts.persist) state.path = try gpa.dupe(u8, p);
                 return state;
@@ -1177,13 +1207,14 @@ pub const Store = struct {
         return state;
     }
 
-    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool) !bool {
+    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool, expected_cwd: ?[]const u8) !bool {
         const gpa = self.session.gpa;
         var loaded = Session.loadAt(gpa, io, path, leaf) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
         errdefer loaded.deinit();
+        if (expected_cwd) |base| if (!sameProject(loaded.cwd, base)) return error.SessionChanged;
         if (loaded.foreign_source and persist) {
             // Never rewrite an upstream extension-rich session as a flat native file.
             const id = try generateSessionId(gpa, io);
@@ -1213,7 +1244,13 @@ pub const Store = struct {
         const path = try resolvePath(gpa, io, self.dir, name);
         defer gpa.free(path);
         try self.save(io);
-        if (!try self.loadIfPresent(io, path, self.path != null, leaf, true)) return error.FileNotFound;
+        if (!try self.loadIfPresent(io, path, self.path != null, leaf, true, null)) return error.FileNotFound;
+    }
+
+    /// Use the exact selected file without re-resolving its name as an ID.
+    pub fn resumeListed(self: *Store, io: Io, path: []const u8, cwd: []const u8) !void {
+        try self.save(io);
+        if (!try self.loadIfPresent(io, path, self.path != null, null, true, cwd)) return error.FileNotFound;
     }
 
     fn swap(self: *Store, session: Session, path: ?[]u8, exists: bool) void {
@@ -1473,6 +1510,32 @@ test "listSessions and mostRecentSessionPath" {
     defer if (recent) |r| gpa.free(r);
     try std.testing.expect(recent != null);
     try std.testing.expect(std.mem.indexOf(u8, recent.?, "list-me") != null);
+}
+
+test "shared directories: project discovery is checked again when loading a selection" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var other = try Session.init(gpa, "other", "Project");
+    defer other.deinit();
+    const path = try newSessionPath(gpa, dir, "other");
+    defer gpa.free(path);
+    _ = try other.appendMessage(null, "user", "outside", null, null);
+    try other.save(io, path);
+    const rows = try listSessionsForCwd(gpa, io, dir, "project");
+    defer freeSessions(gpa, rows);
+    try t.expectEqual(0, rows.len);
+    try t.expectError(error.SessionChanged, Store.open(gpa, io, "project", dir, .{ .source = path, .project_only = true }));
+    var current = try Store.open(gpa, io, "project", dir, .{ .latest = true, .persist = false });
+    defer current.deinit();
+    try t.expectError(error.SessionChanged, current.resumeListed(io, path, "project"));
+    try t.expectEqual(0, current.session.entries.items.len);
+    try t.expect(!sameProject(".", "project"));
+    if (@import("builtin").os.tag == .windows) try t.expect(sameProject("d:/repo", "D:\\repo"));
 }
 
 test "sessions move their save destination without mutating history" {
