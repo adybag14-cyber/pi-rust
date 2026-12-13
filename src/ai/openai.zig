@@ -11,6 +11,7 @@ pub const OpenAIClient = struct {
     base_url: []const u8,
     model: []const u8,
     max_output_tokens: ?usize = null,
+    input_limits: ai.transport.InputLimits = .{},
     api: enum { chat, responses } = .chat,
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
@@ -36,6 +37,7 @@ pub const OpenAIClient = struct {
             .responses => try responses.requestBodyLimited(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens),
         };
         defer gpa.free(payload);
+        try self.input_limits.check(payload.len, messages);
         const path = if (self.api == .chat) "chat/completions" else "responses";
         const url = try ai.transport.endpoint(gpa, self.base_url, path);
         defer gpa.free(url);

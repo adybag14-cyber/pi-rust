@@ -7,6 +7,46 @@ const ai = @import("root.zig");
 
 pub const max_response_bytes = 16 * 1024 * 1024;
 
+// Only the model limits this client can enforce. Check the exact encoded
+// body (including schemas and attachment encoding) before opening a socket.
+pub const InputLimits = struct {
+    pub const Images = struct { maxPerRequest: usize };
+    maxRequestBytes: ?usize = null,
+    images: ?Images = null,
+
+    pub fn validate(self: InputLimits) !void {
+        if (self.maxRequestBytes) |limit| if (limit == 0 or limit > 1_000_000_000) return error.InvalidRequestLimit;
+        if (self.images) |images| if (images.maxPerRequest > 1_000_000) return error.InvalidImageLimit;
+    }
+
+    pub fn cap(self: InputLimits, explicit: ?usize) InputLimits {
+        var result = self;
+        if (explicit) |n| result.maxRequestBytes = @min(n, self.maxRequestBytes orelse n);
+        return result;
+    }
+
+    pub fn check(self: InputLimits, body_bytes: usize, messages: []const ai.ChatMessage) !void {
+        try self.validate();
+        if (self.maxRequestBytes) |limit| if (body_bytes > limit) return error.PromptTooLarge;
+        if (self.images) |images| {
+            var remaining = images.maxPerRequest;
+            for (messages) |msg| {
+                if (msg.images.len > remaining) return error.ImageLimitExceeded;
+                remaining -= msg.images.len;
+            }
+        }
+    }
+};
+
+test "request limits account for every message and never relax declared maxima" {
+    const limits: InputLimits = .{ .maxRequestBytes = 500, .images = .{ .maxPerRequest = 1 } };
+    const msg: ai.ChatMessage = .{ .role = "user", .content = "content", .images = &.{.{ .format = .png, .data = "test" }} };
+    try limits.cap(800).check(500, &.{msg});
+    try std.testing.expectError(error.PromptTooLarge, limits.cap(800).check(501, &.{}));
+    try std.testing.expectError(error.PromptTooLarge, limits.cap(20).check(21, &.{}));
+    try std.testing.expectError(error.ImageLimitExceeded, limits.check(50, &.{ msg, msg }));
+}
+
 pub fn endpoint(gpa: Allocator, base: []const u8, suffix: []const u8) ![]u8 {
     const uri = try std.Uri.parse(base);
     if (uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidBaseUrl;

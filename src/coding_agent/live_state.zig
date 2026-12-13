@@ -37,6 +37,8 @@ pub const LiveState = struct {
     model_display_owned: *bool,
     active_output_limit: ?*?usize = null,
     requested_output_limit: ?usize = null,
+    active_input_limits: ?*@import("../ai/transport.zig").InputLimits = null,
+    requested_input_bytes: ?usize = null,
 
     /// Keep all derived metadata tied to the actual model at startup and
     /// after /model, cycling or RPC selection. Never inherit another price.
@@ -45,6 +47,10 @@ pub const LiveState = struct {
         self.agent_cfg.model_blocks_images = models.blocksImages(self.available, id);
         self.agent_cfg.compaction.model_window = if (selected) |m| m.contextWindow else null;
         self.agent_cfg.price_book = if (selected) |m| m.priceBook() else null;
+        if (self.active_input_limits) |field| {
+            const limits = if (selected) |m| m.inputLimits else null;
+            field.* = (limits orelse @import("../ai/transport.zig").InputLimits{}).cap(self.requested_input_bytes);
+        }
         if (self.active_output_limit) |field| {
             const cap = if (selected) |m| m.maxTokens else null;
             field.* = if (self.requested_output_limit) |n| @min(n, cap orelse n) else null;

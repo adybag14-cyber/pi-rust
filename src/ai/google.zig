@@ -15,6 +15,7 @@ pub const GoogleClient = struct {
     base_url: []const u8,
     model: []const u8,
     max_output_tokens: ?usize = null,
+    input_limits: ai.transport.InputLimits = .{},
 
     pub fn client(self: *GoogleClient) ai.ModelClient {
         return .{ .ptr = self, .streamFn = streamImpl, .completeFn = completeImpl };
@@ -35,6 +36,7 @@ pub const GoogleClient = struct {
         for (model) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-') return error.InvalidModel;
         const payload = try requestBody(gpa, model, messages, tools_json, self.max_output_tokens);
         defer gpa.free(payload);
+        try self.input_limits.check(payload.len, messages);
         const suffix = try std.fmt.allocPrint(gpa, "models/{s}:{s}", .{ model, if (sink == null) "generateContent" else "streamGenerateContent?alt=sse" });
         defer gpa.free(suffix);
         const url = try transport.endpoint(gpa, self.base_url, suffix);

@@ -10,6 +10,7 @@ pub const AnthropicClient = struct {
     base_url: []const u8,
     model: []const u8,
     max_output_tokens: ?usize = null,
+    input_limits: ai.transport.InputLimits = .{},
 
     pub fn client(self: *AnthropicClient) ai.ModelClient {
         return .{
@@ -31,6 +32,7 @@ pub const AnthropicClient = struct {
     fn request(self: *AnthropicClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         const payload = try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens);
         defer gpa.free(payload);
+        try self.input_limits.check(payload.len, messages);
 
         const url = try ai.transport.endpoint(gpa, self.base_url, "v1/messages");
         defer gpa.free(url);

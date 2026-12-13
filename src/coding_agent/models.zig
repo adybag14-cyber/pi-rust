@@ -24,6 +24,24 @@ pub const Model = struct {
     maxTokens: ?usize = null,
     cost: ?Cost = null,
     catalogSource: ?[]const u8 = null,
+    inputLimits: ?ai.transport.InputLimits = null,
+    thinkingLevelMap: ?Value = null,
+
+    /// Preserve Pi's distinction between an omitted level and an explicit
+    /// null. Unknown model capability is not equivalent to "off only".
+    pub fn supportedThinkingLevels(self: Model, a: Allocator) !?[]const []const u8 {
+        if (!(self.reasoning orelse return null)) return &.{"off"};
+        var levels: std.ArrayList([]const u8) = .empty;
+        errdefer levels.deinit(a);
+        for (resources.thinking_levels) |level| {
+            const mapped = if (self.thinkingLevelMap) |map| map.object.get(level) else null;
+            if (mapped) |value| {
+                if (value == .null) continue;
+            } else if (eq(level, "max") or eq(level, "xhigh")) continue;
+            try levels.append(a, level);
+        }
+        return try levels.toOwnedSlice(a);
+    }
 
     pub fn priceBook(self: Model) ?ai.pricing.PriceBook {
         const source = self.catalogSource orelse return null;
@@ -61,6 +79,21 @@ pub const Model = struct {
             }
             if (!text) return error.InvalidModelInput;
         }
+        if (self.inputLimits) |limits| try limits.validate();
+        if (self.thinkingLevelMap) |map| {
+            if (map != .object) return error.InvalidThinkingMap;
+            var it = map.object.iterator();
+            while (it.next()) |pair| {
+                _ = resources.thinkingLevel(pair.key_ptr.*) catch return error.InvalidThinkingMap;
+                const target = pair.value_ptr.*;
+                if (target == .null) continue;
+                if (target != .string) return error.InvalidThinkingMap;
+                if (std.ascii.eqlIgnoreCase(target.string, "none")) continue;
+                for (resources.thinking_levels) |level| {
+                    if (std.ascii.eqlIgnoreCase(target.string, level)) break;
+                } else return error.InvalidThinkingMap;
+            }
+        }
         if (self.cost) |rates| try rates.validate();
     }
 
@@ -71,6 +104,7 @@ pub const Model = struct {
             contextWindow: ?usize = null,
             maxTokens: ?usize = null,
             cost: ?Cost = null,
+            inputLimits: ?ai.transport.InputLimits = null,
         }, a, val, .{ .ignore_unknown_fields = true });
         const model = Model{
             .provider = endpoint.provider,
@@ -79,6 +113,8 @@ pub const Model = struct {
             .api = endpoint.api,
             .input = meta.input,
             .reasoning = meta.reasoning,
+            .inputLimits = meta.inputLimits,
+            .thinkingLevelMap = val.object.get("thinkingLevelMap"),
             .contextWindow = meta.contextWindow,
             .maxTokens = meta.maxTokens,
             .cost = meta.cost,

@@ -419,6 +419,7 @@ pub const Server = struct {
                 .sessionName = if (name.len == 0) null else name,
                 .isStreaming = running and !shell_running,
                 .requestTimeoutMs = self.live.agent_cfg.request_timeout_ms,
+                .maxRequestBytes = if (self.live.active_input_limits) |limits| limits.maxRequestBytes else null,
                 .isBashRunning = shell_running,
                 .isCompacting = self.queue.compacting.load(.acquire),
                 .steeringMode = @tagName(self.queue.modeFor(.steer)),
@@ -485,7 +486,11 @@ pub const Server = struct {
             defer self.live.gpa.free(summary);
             return req.ok(.{ .summary = summary });
         }
-        if (eq(cmd, "get_available_thinking_levels")) return req.ok(.{ .levels = resources.thinking_levels, .mode = "prompt-guidance" });
+        if (eq(cmd, "get_available_thinking_levels")) return req.ok(.{
+            .levels = resources.thinking_levels,
+            .mode = "prompt-guidance",
+            .modelLevels = try self.model().supportedThinkingLevels(arena),
+        });
         if (eq(cmd, "set_thinking_level")) {
             try live_state.applyThinking(self.live, try str(obj, "level"));
             return req.ok({});

@@ -12,6 +12,7 @@ pub const Args = struct {
     interactive: bool = false,
     max_turns: ?usize = null,
     max_output_tokens: ?usize = null,
+    max_request_bytes: ?usize = null,
     context_window: ?usize = null,
     auto_compact: ?bool = null,
     retries: ?usize = null,
@@ -122,6 +123,12 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             break;
         } else if (std.mem.eql(u8, arg, "--interactive") or std.mem.eql(u8, arg, "-i")) {
             result.interactive = true;
+        } else if (std.mem.eql(u8, arg, "--max-request-bytes")) {
+            i += 1;
+            if (i >= raw_args.len) return error.MissingArg;
+            const n = std.fmt.parseInt(usize, raw_args[i], 10) catch return error.InvalidRequestLimit;
+            if (n == 0 or n > 1_000_000_000) return error.InvalidRequestLimit;
+            result.max_request_bytes = n;
         } else if (std.mem.eql(u8, arg, "--request-timeout-ms")) {
             i += 1;
             if (i >= raw_args.len or std.mem.startsWith(u8, raw_args[i], "--")) return error.MissingArg;
@@ -409,6 +416,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --event-format pi|compact  JSON mode: Pi-style lifecycle or native events
         \\  -p, --print                One-shot (automatic with piped stdin)
         \\  -i, --interactive          Keep REPL when reading scripted commands
+        \\  --max-request-bytes <n>    Cap each HTTP JSON body before connecting
         \\  --request-timeout-ms <n>   Per-model-call deadline (1..3600000, opt-in)
         \\  --retries <n>              Retry explicit transient responses (0..5, opt-in)
         \\  --retry-delay-ms <n>       Base delay (10..60000, default 2000)

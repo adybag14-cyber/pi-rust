@@ -2026,6 +2026,64 @@ class Cli(unittest.TestCase):
             self.assertNotIn("contextWindow", model)
         self.assertEqual(seen, [])
 
+    def test_exact_serialized_request_caps_stop_all_codecs_before_connecting(self):
+        base, seen = self.endpoint([])
+        for provider, extra in (("openai", ()), ("openai", ("--api", "openai-responses")),
+                                ("anthropic", ()), ("google", ())):
+            for mode in ((), ("--stream",)):
+                with self.subTest(provider=provider, api=extra, mode=mode):
+                    p = self.pi("--provider", provider, "--base-url", base, "--api-key", "dummy",
+                                "--max-request-bytes", "32", "--retries", "1", "--no-session",
+                                *extra, *mode, "-p", "small", mock=False, ok=False)
+                    self.assertIn("PromptTooLarge", p.stderr)
+        self.assertEqual(seen, [])
+        for value in ("0", "-1", "1000000001"):
+            self.pi("--max-request-bytes", value, "-p", "x", ok=False)
+
+    def test_model_capabilities_and_limits_are_replaced_not_inherited_on_change(self):
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})])
+        models = [
+            {"id": "tiny", "reasoning": False, "inputLimits": {"maxRequestBytes": 12}},
+            {"id": "vision", "reasoning": True, "thinkingLevelMap": {
+                "off": None, "minimal": None, "xhigh": "xhigh", "max": None},
+             "input": ["text", "image"], "inputLimits": {"images": {"maxPerRequest": 1}}},
+            {"id": "unknown"},
+        ]
+        catalog = {"providers": {"local": {"baseUrl": url, "api": "openai-completions", "models": models}}}
+        settings = self.root / "limits.json"
+        self.markdown(settings, json.dumps(catalog))
+        args = ("--models-file", settings, "--provider", "local", "--api-key", "dummy",
+                "--max-request-bytes", "8192", "--no-session", "--no-tools", "--mode", "rpc")
+        levels, state = {"type": "get_available_thinking_levels"}, {"type": "get_state"}
+        def switch(model):
+            return {"type": "set_model", "provider": "local", "modelId": model}
+
+        script = [levels, state, {"type": "prompt", "message": "denied"},
+                  switch("vision"), levels, state,
+                  {"type": "prompt", "message": "rejected", "images": [IMAGE, IMAGE]},
+                  switch("unknown"), levels, state, {"type": "prompt", "message": "accepted"}]
+        p = self.pi(*args, stdin="\n".join(map(json.dumps, script)) + "\n", mock=False)
+        rows = list(map(json.loads, p.stdout.splitlines()))
+        caps = [row["data"] for row in rows if row.get("command") == levels["type"]]
+        self.assertEqual(caps[0]["modelLevels"], ["off"])
+        self.assertEqual(caps[1]["modelLevels"], ["low", "medium", "high", "xhigh"])
+        self.assertNotIn("modelLevels", caps[2])
+        self.assertTrue(all(cap["mode"] == "prompt-guidance" for cap in caps))
+        self.assertEqual([row["data"]["maxRequestBytes"] for row in rows if row.get("command") == "get_state"],
+                         [12, 8192, 8192])
+        self.assertEqual([row["error"] for row in rows if row["type"] == "error"],
+                         ["PromptTooLarge", "ImageLimitExceeded"])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][2]["model"], "unknown")
+        self.assertNotIn("denied", json.dumps(seen[0][2]))
+        self.assertNotIn("rejected", json.dumps(seen[0][2]))
+        for invalid in ({"inputLimits": {"maxRequestBytes": 0}}, {"thinkingLevelMap": {"high": "bad-data"}},
+                        {"thinkingLevelMap": {"invalid": "high"}}, {"thinkingLevelMap": []}):
+            models[0] = {"id": "invalid", **invalid}
+            self.markdown(settings, json.dumps(catalog))
+            rejected = self.pi("--models-file", settings, "--list-models", "--mode", "json", mock=False, ok=False)
+            self.assertNotIn("bad-data", rejected.stderr + rejected.stdout)
+
     def test_record_once_estimates_from_model_rates_and_never_apply_after_switch(self):
         reply = {"choices": [{"message": {"content": "ok"}}], "usage": {
             "prompt_tokens": 21, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 3}}}

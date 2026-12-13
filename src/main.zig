@@ -322,6 +322,7 @@ fn start(init: std.process.Init) !void {
     var google_storage: ?ai.google.GoogleClient = null;
     var active_model_field: ?*[]const u8 = null;
     var output_field: ?*?usize = null;
+    var input_field: ?*ai.transport.InputLimits = null;
     var model_display_owned: bool = false;
     defer if (model_display_owned) gpa.free(model.?);
 
@@ -345,6 +346,7 @@ fn start(init: std.process.Init) !void {
             };
             active_model_field = &anthropic_storage.?.model;
             output_field = &anthropic_storage.?.max_output_tokens;
+            input_field = &anthropic_storage.?.input_limits;
             break :blk anthropic_storage.?.client();
         } else if (provider == .google) {
             const key = api_key orelse {
@@ -360,6 +362,7 @@ fn start(init: std.process.Init) !void {
             };
             active_model_field = &google_storage.?.model;
             output_field = &google_storage.?.max_output_tokens;
+            input_field = &google_storage.?.input_limits;
             break :blk google_storage.?.client();
         } else if (api_key) |key| {
             openai_storage = .{
@@ -372,6 +375,7 @@ fn start(init: std.process.Init) !void {
             };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;
+            input_field = &openai_storage.?.input_limits;
             break :blk openai_storage.?.client();
         } else {
             try tui.render.printLine(io, "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
@@ -422,6 +426,8 @@ fn start(init: std.process.Init) !void {
         .model_display = &model,
         .active_model = active_model_field,
         .active_output_limit = output_field,
+        .active_input_limits = input_field,
+        .requested_input_bytes = cli.max_request_bytes,
         .requested_output_limit = cli.max_output_tokens orelse settings.max_output_tokens,
         .model_display_owned = &model_display_owned,
     };
@@ -649,7 +655,7 @@ fn runOne(
         },
         // A single bad provider response should not close the REPL. Local
         // persistence, fixture contract, resource and program errors stay fatal.
-        error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.PromptTooLarge => {
+        error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.ImageLimitExceeded, error.PromptTooLarge => {
             if (emitter.has_text) try tui.render.writeAll(io, "\n");
             try tui.render.writeAll(io, "Turn failed: ");
             try tui.render.printLine(io, @errorName(err));

@@ -37,6 +37,11 @@ def project(archive):
                 if key != "chat:" + item["id"] or provider != item["provider"] or api != item["api"]:
                     raise ValueError(key)
                 row = {field: item[field] for field in FIELDS}
+                if "thinkingLevelMap" in item:
+                    row["thinkingLevelMap"] = item["thinkingLevelMap"]
+                limits = item["inputLimits"]
+                row["inputLimits"] = {"maxRequestBytes": limits["maxRequestBytes"],
+                                      "images": {"maxPerRequest": limits["images"]["maxPerRequest"]}}
                 rows.append(json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     return ("[\n" + ",\n".join(rows) + "\n]\n").encode("utf-8")
 
