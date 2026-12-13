@@ -810,7 +810,7 @@ const Events = struct {
         const message = try Message.from(self.arena, e);
         try self.messages.append(self.arena, message);
         if (event.kind == .tool_result) {
-            try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content }, .isError = event.is_error });
+            try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content, .details = event.details }, .isError = event.is_error });
         }
         if (self.streaming and event.kind == .assistant) {
             try self.update(true);

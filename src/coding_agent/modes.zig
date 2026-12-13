@@ -64,6 +64,18 @@ pub const JsonEmitter = struct {
             .done => "done",
             .turn_limit => "turn_limit",
         };
+        if (event.details) |details| {
+            self.emit(kind, .{
+                .text = event.text,
+                .name = event.name,
+                .id = event.id,
+                .isError = event.is_error,
+                .diff = details.diff,
+                .firstChangedLine = details.firstChangedLine,
+                .truncated = details.truncated,
+            }) catch {};
+            return;
+        }
         self.emit(kind, .{
             .text = event.text,
             .name = event.name,
@@ -99,7 +111,13 @@ pub const PrintEmitter = struct {
                 if (self.verbose) tui_render.renderToolCall(self.io, event.name, event.text) catch {};
             },
             .tool_result => {
-                if (self.verbose) tui_render.renderToolResult(self.io, event.name, event.text, event.is_error) catch {};
+                if (self.verbose) {
+                    tui_render.renderToolResult(self.io, event.name, event.text, event.is_error) catch {};
+                    if (event.details) |details| {
+                        tui_render.writeText(self.io, details.diff) catch {};
+                        if (details.truncated) tui_render.printLine(self.io, "[edit preview truncated]") catch {};
+                    }
+                }
             },
             else => {},
         }

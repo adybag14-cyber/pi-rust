@@ -3109,6 +3109,35 @@ class Cli(unittest.TestCase):
         self.assertIn("foo()", plain["text"])
         self.assertTrue(invalid["isError"])
 
+    def test_native_edit_preview_is_bounded_and_never_replayed_as_provider_output(self):
+        path = self.root / "partial.txt"
+        old = b"\xef\xbb\xbfuntouched\r\nkeep\nold\nprivate\r\nlast\n"
+        path.write_bytes(old)
+        edits = [{"oldText": "last", "newText": "done"}, {"oldText": "old", "newText": "new\nline"}]
+        self.answers({"tool_calls": [{"name": "edit", "id": "e1", "arguments": {
+            "path": path.name, "edits": edits}}]}, "ok")
+        rows = self.rpc({"type": "prompt", "message": "change"}, {"type": "get_messages"},
+                        flags=("--tools", "edit", "--session", "preview.jsonl"))
+        tool, = [f for f in rows if f["type"] == "tool_execution_end"]
+        details = tool["result"]["details"]
+        self.assertEqual(details, {"diff": "-3 old\n+3 new\n+4 line\n-5 last\n+6 done\n",
+                                  "firstChangedLine": 3, "truncated": False})
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfuntouched\r\nkeep\nnew\r\nline\nprivate\r\ndone\n")
+        self.assertNotIn("private", json.dumps(rows))
+        result, = [m for m in rows[-1]["data"]["messages"] if m["role"] == "toolResult"]
+        self.assertNotIn("details", result)
+        self.assertNotIn("+3 new", json.dumps(result))
+        self.assertNotIn("firstChangedLine", (self.root / "preview.jsonl").read_text(encoding="utf-8"))
+
+        path.write_bytes(old)
+        compact, = self.tool_batch(("edit", {"path": path.name, "edits": edits}))
+        self.assertEqual(compact["diff"], details["diff"])
+        path.write_bytes(old)
+        rejected, = self.tool_batch(("edit", {"path": path.name, "oldText": "old", "newText": "no\x00bytes"}))
+        self.assertTrue(rejected["isError"])
+        self.assertNotIn("diff", rejected)
+        self.assertEqual(path.read_bytes(), old)
+
     def test_edit_batch_is_atomic_and_read_window_is_one_indexed(self):
         path = self.root / "f.txt"
         original = b"\xef\xbb\xbfalpha\r\nbeta\r\ngamma\r\n"

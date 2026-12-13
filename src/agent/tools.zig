@@ -6,7 +6,9 @@ const files = @import("files.zig");
 const search = @import("search.zig");
 const config = @import("../config.zig");
 
+pub const EditDetails = files.EditDetails;
 pub const ToolResult = struct {
+    details: ?EditDetails = null,
     content: []u8,
     is_error: bool,
     exit_code: ?i64 = null,
@@ -14,6 +16,7 @@ pub const ToolResult = struct {
 
     pub fn deinit(self: *ToolResult, gpa: std.mem.Allocator) void {
         gpa.free(self.content);
+        if (self.details) |details| details.deinit(gpa);
         self.* = undefined;
     }
 };
@@ -213,8 +216,13 @@ fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     defer ctx.gpa.free(full);
     var single: [1]files.Edit = undefined;
     const edits = req.value.changes(&single) catch |err| return errMsg(ctx.gpa, "edit: {s}", .{@errorName(err)});
-    files.edit(ctx.gpa, ctx.io, full, edits) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
-    return okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ req.value.path, edits.len });
+    // Allocate both the receipt and the preview before committing the file.
+    var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ req.value.path, edits.len });
+    result.details = files.editDetailed(ctx.gpa, ctx.io, full, edits) catch |err| {
+        result.deinit(ctx.gpa);
+        return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
+    };
+    return result;
 }
 
 const BashRequest = struct {

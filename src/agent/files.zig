@@ -129,7 +129,76 @@ fn lf(arena: Allocator, value: []const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, arena, value, "\r\n", "\n");
 }
 
+pub const EditDetails = struct {
+    diff: []const u8,
+    firstChangedLine: usize,
+    truncated: bool,
+
+    pub fn deinit(self: EditDetails, gpa: Allocator) void {
+        gpa.free(self.diff);
+    }
+};
+
+// A display of the exact submitted replacement spans, not a patch or a
+// second copy of the surrounding file. Never sent as model context.
+const Diff = struct {
+    buf: [8192]u8 = undefined,
+    len: usize = 0,
+    old_line: usize = 1,
+    new_line: usize = 1,
+    first: ?usize = null,
+    truncated: bool = false,
+
+    fn lines(self: *Diff, mark: u8, first: usize, content: []const u8) void {
+        var start: usize = 0;
+        var line_number = first;
+        while (start < content.len) {
+            const end = std.mem.findScalarPos(u8, content, start, '\n') orelse content.len;
+            const line = content[start..end];
+            var bytes = @min(line.len, 512);
+            while (bytes > 0 and bytes < line.len and line[bytes] & 0xc0 == 0x80) bytes -= 1;
+            const suffix: []const u8 = if (bytes < line.len) " [truncated]" else "";
+            if (bytes != line.len) self.truncated = true;
+            const output = std.fmt.bufPrint(self.buf[self.len..], "{c}{d} {s}{s}\n", .{ mark, line_number, line[0..bytes], suffix }) catch {
+                self.truncated = true;
+                return;
+            };
+            self.len += output.len;
+            line_number += 1;
+            start = end + 1;
+        }
+    }
+
+    fn change(self: *Diff, skipped: []const u8, before: []const u8, after: []const u8) void {
+        const gap = std.mem.count(u8, skipped, "\n");
+        self.old_line += gap;
+        self.new_line += gap;
+        const shared = std.mem.findDiff(u8, before, after) orelse unreachable;
+        if (self.first == null) self.first = self.old_line + std.mem.count(u8, before[0..shared], "\n");
+        self.lines('-', self.old_line, before);
+        self.lines('+', self.new_line, after);
+        self.old_line += std.mem.count(u8, before, "\n");
+        self.new_line += std.mem.count(u8, after, "\n");
+    }
+};
+
+// Map increasing offsets in an LF-normalized view back to the original
+// bytes in one pass. Only replacement spans adopt the file's newline style.
+fn advance(raw: []const u8, pos: usize, count: usize) usize {
+    var at = pos;
+    for (0..count) |_| {
+        if (raw[at] == '\r' and at + 1 < raw.len and raw[at + 1] == '\n') at += 1;
+        at += 1;
+    }
+    return at;
+}
+
 fn replaced(arena: Allocator, original: []const u8, edits: []const Edit) ![]const u8 {
+    return plan(arena, original, edits, null);
+}
+
+fn plan(arena: Allocator, original: []const u8, edits: []const Edit, preview: ?*Diff) ![]const u8 {
+    if (edits.len == 0 or edits.len > 256) return error.ExpectedOneTo256Edits;
     if (!std.unicode.utf8ValidateSlice(original) or std.mem.indexOfScalar(u8, original, 0) != null) return error.ExpectedUtf8Text;
     const has_bom = std.mem.startsWith(u8, original, bom);
     const raw = if (has_bom) original[bom.len..] else original;
@@ -137,6 +206,9 @@ fn replaced(arena: Allocator, original: []const u8, edits: []const Edit) ![]cons
     const normalized = try lf(arena, raw);
     const regions = try arena.alloc(Region, edits.len);
     for (edits, regions) |change, *region| {
+        for ([_][]const u8{ change.oldText, change.newText }) |text| {
+            if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.ExpectedUtf8Text;
+        }
         const before = try lf(arena, change.oldText);
         const after = try lf(arena, change.newText);
         if (before.len == 0) return error.EmptyOldText;
@@ -147,19 +219,24 @@ fn replaced(arena: Allocator, original: []const u8, edits: []const Edit) ![]cons
     }
     std.mem.sort(Region, regions, {}, Region.before);
     var pos: usize = 0;
+    var raw_pos: usize = 0;
     var out: std.ArrayList(u8) = .empty;
     if (has_bom) try out.appendSlice(arena, bom);
     for (regions) |region| {
         if (region.start < pos) return error.OverlappingEdits;
-        if (region.replacement.len > max_edit_bytes -| out.items.len) return error.EditTooLarge;
-        try out.appendSlice(arena, normalized[pos..region.start]);
-        try out.appendSlice(arena, region.replacement);
+        const raw_start = advance(raw, raw_pos, region.start - pos);
+        const raw_end = advance(raw, raw_start, region.end - region.start);
+        const next = if (crlf) try std.mem.replaceOwned(u8, arena, region.replacement, "\n", "\r\n") else region.replacement;
+        if (next.len + (raw_start - raw_pos) > max_edit_bytes -| out.items.len) return error.EditTooLarge;
+        if (preview) |diff| diff.change(normalized[pos..region.start], normalized[region.start..region.end], region.replacement);
+        try out.appendSlice(arena, raw[raw_pos..raw_start]);
+        try out.appendSlice(arena, next);
         pos = region.end;
+        raw_pos = raw_end;
     }
-    try out.appendSlice(arena, normalized[pos..]);
-    if (out.items.len > max_edit_bytes) return error.EditTooLarge;
-    const result = if (crlf) try std.mem.replaceOwned(u8, arena, out.items, "\n", "\r\n") else out.items;
-    if (result.len > max_edit_bytes) return error.EditTooLarge;
+    if (raw.len - raw_pos > max_edit_bytes -| out.items.len) return error.EditTooLarge;
+    try out.appendSlice(arena, raw[raw_pos..]);
+    const result = out.items;
     if (std.mem.eql(u8, original, result)) return error.NoChanges;
     return result;
 }
@@ -198,14 +275,23 @@ pub fn write(io: Io, path: []const u8, bytes: []const u8) !void {
 }
 
 pub fn edit(gpa: Allocator, io: Io, path: []const u8, edits: []const Edit) !void {
+    const details = try editDetailed(gpa, io, path, edits);
+    details.deinit(gpa);
+}
+
+pub fn editDetailed(gpa: Allocator, io: Io, path: []const u8, edits: []const Edit) !EditDetails {
     const prev = try existing(io, path) orelse return error.FileNotFound;
     if (prev.size > max_edit_bytes) return error.EditTooLarge;
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     const arena = tmp.allocator();
     const original = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes));
-    const data = try replaced(arena, original, edits);
+    var preview: Diff = .{};
+    const data = try plan(arena, original, edits, &preview);
+    const diff = try gpa.dupe(u8, preview.buf[0..preview.len]);
+    errdefer gpa.free(diff);
     try persist(io, path, data, prev);
+    return .{ .diff = diff, .firstChangedLine = preview.first.?, .truncated = preview.truncated };
 }
 
 test "edit batches refer to the original; BOM, CRLF, empty replacements are preserved" {
@@ -248,4 +334,27 @@ test "paged read skips arbitrarily long lines and never splits UTF-8" {
     try std.testing.expectEqualStrings("last", last);
     try std.testing.expectError(error.OffsetBeyondEndOfFile, read(gpa, io, path, 5, 1));
     try std.testing.expectError(error.ExpectedPositiveLineNumber, read(gpa, io, path, 0, 1));
+}
+
+test "edit preserves mixed newlines and exposes only submitted replacements" {
+    var temp = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer temp.deinit();
+    var preview = Diff{};
+    const data = try plan(temp.allocator(), bom ++ "intro\r\nfirst\nsecond\nhidden\r\nold\nend\r\n", &.{
+        .{ .oldText = "old", .newText = "replaced" },
+        .{ .oldText = "first\r\nsecond", .newText = "first\nchanged\ninserted" },
+    }, &preview);
+    try std.testing.expectEqualStrings(bom ++ "intro\r\nfirst\r\nchanged\r\ninserted\nhidden\r\nreplaced\nend\r\n", data);
+    try std.testing.expectEqualStrings("-2 first\n-3 second\n+2 first\n+3 changed\n+4 inserted\n-5 old\n+6 replaced\n", preview.buf[0..preview.len]);
+    try std.testing.expectEqual(3, preview.first);
+    try std.testing.expect(!preview.truncated);
+    try std.testing.expectError(error.ExpectedUtf8Text, replaced(temp.allocator(), "safe", &.{.{ .oldText = "safe", .newText = "unsafe\x00" }}));
+}
+
+test "large or Unicode replacement previews are safely bounded" {
+    var preview = Diff{};
+    preview.change("", "before", "🪐" ** 500 ++ "\n" ++ "next λ\n" ** 1000);
+    try std.testing.expect(preview.truncated);
+    try std.testing.expect(preview.len <= 8192);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(preview.buf[0..preview.len]));
 }
