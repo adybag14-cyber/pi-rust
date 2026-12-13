@@ -31,7 +31,7 @@ pub fn validLabel(label: []const u8) bool {
     return true;
 }
 
-fn labelTimestamp(value: ?[]const u8) ?[24]u8 {
+pub fn isoTimestamp(value: ?[]const u8) ?[24]u8 {
     const text = value orelse return null;
     const shape = "0000-00-00T00:00:00.000Z";
     if (text.len != shape.len) return null;
@@ -40,6 +40,20 @@ fn labelTimestamp(value: ?[]const u8) ?[24]u8 {
             if (!std.ascii.isDigit(c)) return null;
         } else if (pattern != c) return null;
     }
+    const year = std.fmt.parseInt(u16, text[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(u8, text[5..7], 10) catch return null;
+    const day = std.fmt.parseInt(u8, text[8..10], 10) catch return null;
+    const hour = std.fmt.parseInt(u8, text[11..13], 10) catch return null;
+    const minutes = std.fmt.parseInt(u8, text[14..16], 10) catch return null;
+    const seconds = std.fmt.parseInt(u8, text[17..19], 10) catch return null;
+    const leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0);
+    const max: u8 = switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if (leap) @as(u8, 29) else 28,
+        else => return null,
+    };
+    if (year == 0 or day == 0 or day > max or hour > 23 or minutes > 59 or seconds > 59) return null;
     return text[0..24].*;
 }
 
@@ -55,6 +69,8 @@ pub const SessionEntry = struct {
     is_error: bool = false,
     usage: ?Usage = null,
     timestamp_ms: ?i64 = null,
+    /// Pi records the append time separately from the message timestamp.
+    source_stamp: ?[24]u8 = null,
     label: ?[]const u8 = null,
     label_stamp: ?[24]u8 = null,
     api: ?[]const u8 = null,
@@ -62,6 +78,15 @@ pub const SessionEntry = struct {
     model: ?[]const u8 = null,
     /// Provider-specific opaque replay data. Never saved, exported or sent over RPC.
     continuation: ?[]const u8 = null,
+
+    pub fn entryTimestamp(self: *const SessionEntry, a: std.mem.Allocator) !?[]const u8 {
+        if (self.source_stamp) |*stamp| return stamp[0..];
+        const ms = self.timestamp_ms orelse return null;
+        return iso(a, ms) catch |err| switch (err) {
+            error.InvalidTimestamp => null,
+            else => return err,
+        };
+    }
 
     fn clone(self: SessionEntry, gpa: std.mem.Allocator) !SessionEntry {
         const id = try gpa.dupe(u8, self.id);
@@ -96,6 +121,7 @@ pub const SessionEntry = struct {
             .is_error = self.is_error,
             .usage = self.usage,
             .timestamp_ms = self.timestamp_ms,
+            .source_stamp = self.source_stamp,
             .label = label,
             .label_stamp = self.label_stamp,
             .id = id,
@@ -210,7 +236,7 @@ pub const Session = struct {
         const next = if (label) |v| try self.gpa.dupe(u8, v) else null;
         if (target.label) |previous| self.gpa.free(previous);
         target.label = next;
-        target.label_stamp = if (label != null) labelTimestamp(stamp) else null;
+        target.label_stamp = if (label != null) isoTimestamp(stamp) else null;
         self.dirty = true;
     }
 
@@ -253,6 +279,8 @@ pub const Session = struct {
     fn addEntry(self: *Session, source: SessionEntry) !void {
         if (source.id.len == 0 or self.index.contains(source.id)) return error.InvalidSession;
         if (source.label) |v| if (!validLabel(v)) return error.InvalidLabel;
+        if (source.source_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;
+        if (source.label_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;
         if (source.parent_id) |id| if (!self.index.contains(id)) return error.InvalidSession;
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         try self.index.ensureUnusedCapacity(self.gpa, 1);
@@ -285,6 +313,29 @@ pub const Session = struct {
         self.dirty = true;
         // Callers may use the returned reference after changing the active tip.
         return self.entries.items[self.entries.items.len - 1].id;
+    }
+
+    fn nextAfter(current: u64, id: []const u8) !u64 {
+        if (id.len < 2 or id[0] != 'm') return current;
+        const n = std.fmt.parseInt(u64, id[1..], 10) catch return current;
+        if (n >= std.math.maxInt(i64)) return error.InvalidSession;
+        return @max(current, n + 1);
+    }
+
+    /// Preserve surviving Pi row IDs. Rewire only the parent chain after
+    /// filtering metadata, edits and omitted branches. Advance local mN IDs
+    /// so a renamed archive or a sparse history cannot collide on append.
+    pub fn appendProjected(self: *Session, source: SessionEntry) !void {
+        if (!self.foreign_source or !validLabel(source.id)) return error.InvalidSession;
+        const next = try nextAfter(self.next_seq, source.id);
+        const tip = try self.gpa.dupe(u8, source.id);
+        errdefer self.gpa.free(tip);
+        var record = source;
+        record.parent_id = self.lastEntryId();
+        try self.addEntry(record);
+        if (self.tip_id) |prev| self.gpa.free(prev);
+        self.tip_id = tip;
+        self.next_seq = next;
     }
 
     pub const PendingInput = struct {
@@ -387,6 +438,7 @@ pub const Session = struct {
             try std.json.Stringify.value(e.content, .{}, &line.writer);
             if (e.kind != .message) try line.writer.print(",\"piZigEntryKind\":\"{s}\"", .{@tagName(e.kind)});
             if (e.timestamp_ms) |stamp| try line.writer.print(",\"timestamp\":{d}", .{stamp});
+            if (e.source_stamp) |stamp| try line.writer.print(",\"piZigEntryTimestamp\":\"{s}\"", .{stamp});
             if (e.label) |label| {
                 try line.writer.writeAll(",\"piZigLabel\":");
                 try std.json.Stringify.value(label, .{}, &line.writer);
@@ -515,7 +567,8 @@ pub const Session = struct {
                 try s.addEntry(.{
                     .kind = kind,
                     .label = try optionalString(obj, "piZigLabel"),
-                    .label_stamp = labelTimestamp(try optionalString(obj, "piZigLabelTimestamp")),
+                    .label_stamp = isoTimestamp(try optionalString(obj, "piZigLabelTimestamp")),
+                    .source_stamp = isoTimestamp(try optionalString(obj, "piZigEntryTimestamp")),
                     .id = id,
                     .parent_id = try optionalString(obj, "parentId"),
                     .role = try string(obj, "role"),
@@ -530,11 +583,7 @@ pub const Session = struct {
                     .timestamp_ms = if (obj.get("timestamp")) |v| if (v == .integer) v.integer else return error.InvalidSession else null,
                     .tool_calls_json = calls_json,
                 });
-                if (id.len >= 2 and id[0] == 'm') {
-                    const seq = std.fmt.parseInt(u64, id[1..], 10) catch continue;
-                    if (seq >= std.math.maxInt(i64)) return error.InvalidSession;
-                    s.next_seq = @max(s.next_seq, seq + 1);
-                }
+                s.next_seq = try nextAfter(s.next_seq, id);
             } else return error.UnsupportedSession;
         }
         if (session == null) return error.InvalidSession;
@@ -1484,4 +1533,9 @@ test "failed fork destination and stale compaction leave active state intact" {
     var persisted = try Session.load(a, io, original);
     defer persisted.deinit();
     try std.testing.expectEqualStrings(store.session.lastEntryId().?, persisted.lastEntryId().?);
+}
+
+test "canonical ISO entry metadata rejects impossible dates and control bytes" {
+    for ([_][]const u8{ "2023-02-29T00:00:00.000Z", "2024-01-01T24:00:00.000Z", "2024-11-31T11:00:00.000Z", "2024-01-01T00:00:00.00\"Z" }) |text| try std.testing.expect(isoTimestamp(text) == null);
+    try std.testing.expect(isoTimestamp("2024-02-29T23:59:59.999Z") != null);
 }

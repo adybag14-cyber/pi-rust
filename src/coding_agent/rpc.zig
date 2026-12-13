@@ -70,10 +70,11 @@ const Entry = struct {
     type: []const u8 = "message",
     id: []const u8,
     parentId: Value,
+    timestamp: ?[]const u8,
     message: Message,
 
     fn from(arena: Allocator, e: *const session.SessionEntry) !Entry {
-        return .{ .id = e.id, .parentId = nullable(e.parent_id), .message = try Message.from(arena, e) };
+        return .{ .id = e.id, .parentId = nullable(e.parent_id), .timestamp = try e.entryTimestamp(arena), .message = try Message.from(arena, e) };
     }
 };
 

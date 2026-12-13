@@ -211,6 +211,41 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.rows(target)[0]["id"], "New.1")
         self.assertEqual(source.read_bytes(), before)
 
+    def test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append(self):
+        source = self.root / "rows.jsonl"
+        stamp = "2024-02-29T20:07:13.129Z"
+        entries = [
+            {"type": "session", "version": 3, "id": "external", "cwd": "."},
+            {"type": "message", "id": "m57", "parentId": None, "timestamp": stamp,
+             "message": {"role": "user", "content": "old", "timestamp": 2000}},
+            {"type": "context_edit", "id": "metadata", "parentId": "m57", "targetId": "m57",
+             "replacement": {"content": "adjusted"}},
+            {"type": "message", "id": "sparse-uuid", "parentId": "metadata", "timestamp": "not-a-date",
+             "message": {"role": "assistant", "timestamp": 23000, "content": "existing"}},
+            {"type": "label", "id": "marker", "parentId": "sparse-uuid", "targetId": "m57", "label": "pin"},
+        ]
+        self.markdown(source, "\n".join(map(json.dumps, entries)))
+        before = source.read_bytes()
+        self.pi("--session", source, "-p", "next")
+        native, = self.store.glob("*.jsonl")
+        tree, after, archived = self.rpc(
+            {"type": "get_tree"}, {"type": "get_entries", "since": "m57"},
+            {"type": "export_jsonl", "outputPath": "active.jsonl"}, flags=("--session", native))
+        root, = tree["data"]["tree"]
+        self.assertEqual((root["entry"]["id"], root["entry"]["timestamp"], root["label"]), ("m57", stamp, "pin"))
+        self.assertEqual(root["entry"]["message"]["timestamp"], 2000)
+        self.assertEqual(root["entry"]["message"]["content"][0]["text"], "adjusted")
+        tail = after["data"]["entries"]
+        self.assertEqual([e["id"] for e in tail], ["sparse-uuid", "m58", "m59"])
+        self.assertEqual(tail[0]["parentId"], "m57")
+        self.assertEqual(tail[0]["timestamp"], "1970-01-01T00:00:23.000Z")
+        self.assertRegex(tail[1]["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertTrue(archived["success"])
+        again = self.rows(self.root / "active.jsonl")
+        self.assertEqual((again[1]["id"], again[1]["timestamp"]), ("m57", stamp))
+        self.assertEqual(again[-1]["targetId"], "m57")
+        self.assertEqual(source.read_bytes(), before)
+
     def test_native_session_leaf_creates_a_derived_branch_not_an_inplace_overwrite(self):
         self.pi("--session", "native.jsonl", "-i", stdin="parent\nleft\n/tree m2\nright\n/quit\n")
         path = self.root / "native.jsonl"

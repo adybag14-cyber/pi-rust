@@ -1,6 +1,7 @@
 //! Read-only projection of Pi v1/v2/v3 JSONL into a native Zig session.
 //! The source may contain extension state, private reasoning, and alternate
 //! branches. Import only the active, edited conversation, never the host state.
+//! The surviving source IDs remain valid for labels and RPC cursors.
 const std = @import("std");
 const Session = @import("session.zig").Session;
 const Value = std.json.Value;
@@ -25,6 +26,11 @@ const Row = struct {
     id: []const u8,
     kind: []const u8,
     parent: ?usize,
+
+    fn stamp(self: Row) ?[24]u8 {
+        const value = self.data.object.get("timestamp") orelse return null;
+        return if (value == .string) @import("session.zig").isoTimestamp(value.string) else null;
+    }
 };
 
 /// Staging allocations live only during import. Every saved field is copied.
@@ -118,7 +124,7 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
                 }
             } else return error.InvalidCompaction;
         }
-        try addSummary(&session, arena, "Compaction", try string(compaction, "summary"));
+        try addSummary(&session, arena, branch.items[i], "Compaction", try string(compaction, "summary"));
     }
     // Only edits in the retained context apply; latest edit for a target wins.
     var edits: std.StringHashMapUnmanaged(Value) = .empty;
@@ -129,7 +135,7 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
     }
     for (branch.items[start..]) |row| {
         if (eq(row.kind, "branch_summary")) {
-            try addSummary(&session, arena, "Branch", try string(row.data, "summary"));
+            try addSummary(&session, arena, row, "Branch", try string(row.data, "summary"));
             continue;
         }
         const custom = eq(row.kind, "custom_message");
@@ -157,14 +163,14 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
                 if (v != .bool) return error.InvalidSession;
                 if (v.bool) continue;
             }
-            try addSummary(&session, arena, "Past shell output", try string(message, "output"));
+            try addSummary(&session, arena, row, "Past shell output", try string(message, "output"));
             continue;
         }
         const content = if (edits.get(row.id)) |replacement| blk: {
             if (replacement == .null) continue;
             break :blk try field(replacement, "content");
         } else try field(message, "content");
-        try addMessage(&session, arena, role, message, content);
+        try addMessage(&session, arena, row, role, message, content);
         if (labels.get(row.id)) |metadata| {
             const label = metadata.object.get("label") orelse Value.null;
             const stamp = metadata.object.get("timestamp") orelse Value.null;
@@ -177,12 +183,12 @@ pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
     return session;
 }
 
-fn addSummary(s: *Session, arena: Allocator, label: []const u8, text: []const u8) !void {
+fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: []const u8) !void {
     const summary = try std.fmt.allocPrint(arena, "[{s} summary]\n{s}", .{ label, text });
-    _ = try s.appendMessage(s.lastEntryId(), "user", summary, null, null);
+    try s.appendProjected(.{ .id = row.id, .parent_id = null, .kind = .summary, .role = "user", .content = summary, .source_stamp = row.stamp() });
 }
 
-fn addMessage(s: *Session, arena: Allocator, role: []const u8, msg: Value, content: Value) !void {
+fn addMessage(s: *Session, arena: Allocator, row: Row, role: []const u8, msg: Value, content: Value) !void {
     const assistant = eq(role, "assistant");
     const tool = eq(role, "toolResult");
     if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
@@ -225,9 +231,10 @@ fn addMessage(s: *Session, arena: Allocator, role: []const u8, msg: Value, conte
         u.cost = null;
     };
     const normalized_role = if (tool) "tool" else if (assistant) "assistant" else "user";
-    _ = try s.append(.{
-        .id = "",
-        .parent_id = s.lastEntryId(),
+    try s.appendProjected(.{
+        .id = row.id,
+        .source_stamp = row.stamp(),
+        .parent_id = null,
         .role = normalized_role,
         .content = text.written(),
         .tool_call_id = if (tool) try string(msg, "toolCallId") else null,

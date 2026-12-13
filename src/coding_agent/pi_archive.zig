@@ -114,7 +114,7 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
             .type = "message",
             .id = entry.id,
             .parentId = nullable(entry.parent_id),
-            .timestamp = try iso(a, message.timestamp.?),
+            .timestamp = if (entry.source_stamp) |*stamp_value| stamp_value[0..] else try iso(a, message.timestamp.?),
             .message = message,
         });
     }
