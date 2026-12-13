@@ -242,6 +242,8 @@ pub fn run(
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images };
+    var pending = sess.beforeInput();
+    errdefer sess.discardRejectedInput(pending);
     try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
 
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
@@ -288,6 +290,7 @@ pub fn run(
         emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content, .entry = sess.entry(assistant_id) });
 
         if (response.tool_calls.len == 0) {
+            pending = sess.beforeInput();
             if (config.inbox) |q| {
                 if (turns + 1 >= config.max_turns) {
                     q.finish();
@@ -338,6 +341,7 @@ pub fn run(
         // A complete tool batch is a provider-replayable boundary. Do not
         // issue another request until its effects have a durable transcript.
         if (config.checkpoint) |store| try store.save(io);
+        pending = sess.beforeInput();
         if (config.inbox) |q| {
             if (q.aborted()) return error.Aborted;
             if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx);

@@ -205,6 +205,38 @@ pub const Session = struct {
         return self.entries.items[self.entries.items.len - 1].id;
     }
 
+    pub const PendingInput = struct {
+        count: usize,
+        dirty: bool,
+    };
+
+    pub fn beforeInput(self: *const Session) PendingInput {
+        return .{ .count = self.entries.items.len, .dirty = self.dirty };
+    }
+
+    /// A provider failure must not silently resend an unaccepted prompt
+    /// on the next turn. Only remove an all-user suffix. Never erase a
+    /// completed model response, a tool call or its result.
+    pub fn discardRejectedInput(self: *Session, mark: PendingInput) void {
+        if (mark.count >= self.entries.items.len) return;
+        const suffix = self.entries.items[mark.count..];
+        for (suffix) |e| if (e.kind != .message or !std.mem.eql(u8, e.role, "user")) return;
+        if (self.tip_id) |id| self.gpa.free(id);
+        // Take the original active leaf from the first discarded message;
+        // it need not be the last entry on a branched timeline.
+        self.tip_id = suffix[0].parent_id;
+        suffix[0].parent_id = null;
+        for (suffix) |*e| {
+            const removed = self.index.remove(e.id);
+            std.debug.assert(removed);
+            e.deinit(self.gpa);
+        }
+        self.entries.shrinkRetainingCapacity(mark.count);
+        self.dirty = mark.dirty;
+        // A streaming client may already have seen temporary IDs. Do not
+        // hand them back out within the same process.
+    }
+
     pub fn lastEntryId(self: *const Session) ?[]const u8 {
         if (self.tip_id) |t| return t;
         if (self.entries.items.len == 0) return null;
@@ -1091,4 +1123,26 @@ test "parent-session metadata survives local save and compaction, invalid update
 test "session IDs are portable ASCII labels, not path fragments" {
     for ([_][]const u8{ "a", "my-id.17_z", "foo.jsonl", "CON", "1" }) |id| try validateSessionId(id);
     for ([_][]const u8{ "", ".a", "a.", "-id", "a_", "../x", "a\\b", "bad name", "x" ** 129 }) |id| try std.testing.expectError(error.InvalidSessionId, validateSessionId(id));
+}
+
+test "rejected queued input restores the chosen leaf without erasing completed work" {
+    const a = std.testing.allocator;
+    var s = try Session.init(a, "undo", "cwd");
+    defer s.deinit();
+    _ = try s.appendMessage(null, "user", "first", null, null);
+    _ = try s.appendMessage("m1", "assistant", "done", null, null);
+    _ = try s.appendMessage("m1", "assistant", "sibling", null, null);
+    try s.setTip("m2");
+    s.dirty = false;
+    const mark = s.beforeInput();
+    _ = try s.appendMessage(s.lastEntryId(), "user", "unavailable", null, null);
+    _ = try s.appendMessage(s.lastEntryId(), "user", "also unavailable", null, null);
+    s.discardRejectedInput(mark);
+    try std.testing.expect(!s.dirty and s.entry("m4") == null and s.entry("m5") == null);
+    try std.testing.expectEqualStrings("m2", s.lastEntryId().?);
+    try std.testing.expectEqualStrings("sibling", s.entry("m3").?.content);
+    _ = try s.appendMessage(s.lastEntryId(), "user", "accepted", null, null);
+    _ = try s.appendMessage(s.lastEntryId(), "assistant", "done", null, null);
+    s.discardRejectedInput(mark);
+    try std.testing.expectEqualStrings("m7", s.lastEntryId().?);
 }

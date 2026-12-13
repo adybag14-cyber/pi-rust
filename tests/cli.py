@@ -1176,7 +1176,11 @@ class Cli(unittest.TestCase):
                 if cancel:
                     self.assertEqual(done["error"], "Aborted")
                     self.assertEqual(len(seen), 1)
-                    self.assertEqual(state["messageCount"], 1)
+                    # The provisional prompt was visible while running.
+                    # After abort it must not enter the next provider request.
+                    self.assertEqual(state["messageCount"], 0)
+                    submit("get_messages")
+                    self.assertEqual(wait_for("response", "get_messages")["data"]["messages"], [])
                 else:
                     self.assertEqual(len(seen), 3)
                     self.assertEqual(state["messageCount"], 7)
@@ -1194,8 +1198,10 @@ class Cli(unittest.TestCase):
             errors = proc.stderr.read()
             self.assertEqual(proc.returncode, 0, errors)
             self.assertNotIn("leaked", errors)
-            stored = self.rows(self.root / "live.jsonl")
-            self.assertEqual(len(stored), 2 if cancel else 8)
+            if cancel:
+                self.assertFalse((self.root / "live.jsonl").exists())
+            else:
+                self.assertEqual(len(self.rows(self.root / "live.jsonl")), 8)
 
     def test_live_rpc_steering_and_follow_up(self):
         self.live_rpc(False)
@@ -1455,6 +1461,46 @@ class Cli(unittest.TestCase):
         self.assertNotIn("unrelated-source-do-not-log", mismatch.stderr + mismatch.stdout)
         disabled = self.pi(*args, "--no-tools", "-p", "title?", mock=False, ok=False)
         self.assertIn("MockToolSetMismatch", disabled.stderr)
+
+    def test_rpc_rejected_input_rolls_back_active_leaf_without_resending(self):
+        self.answers("previous", {"chunks": ["unfinished"], "failure": "interrupted"},
+                     {"expect": {"roles": ["user", "assistant", "user"], "last_contains": "fresh"},
+                      "content": "recovered"})
+        rows = self.rpc({"type": "prompt", "message": "ok"},
+                        {"type": "prompt", "message": "not-for-replay"},
+                        {"type": "get_messages", "id": "after"},
+                        {"type": "prompt", "message": "fresh"},
+                        {"type": "get_messages", "id": "last"}, flags=("--stream",))
+        replies = {row.get("id"): row for row in rows if row["type"] == "response"}
+        self.assertEqual(len(replies["after"]["data"]["messages"]), 2)
+        self.assertEqual(len(replies["last"]["data"]["messages"]), 4)
+        path, = self.store.glob("*.jsonl")
+        log = path.read_text(encoding="utf-8")
+        self.assertNotIn("not-for-replay", log)
+        self.assertNotIn("unfinished", log)
+        self.assertIn("recovered", log)
+
+    def test_interactive_provider_failure_can_recover_without_dropping_completed_tools(self):
+        self.answers({"failure": "rate_limit"},
+                     {"expect": {"last_contains": "accepted"}, "tool_calls": [{
+                         "name": "write", "id": "ok", "arguments": {"path": "kept.txt", "content": "done"}}]},
+                     {"failure": "unavailable"},
+                     {"expect": {"roles": ["user", "assistant", "tool", "user"]}, "content": "resumed"})
+        p = self.pi("-i", "--tools", "write", stdin="rejected\naccepted\nfinal\n/session\n/quit\n")
+        self.assertIn("Turn failed: ProviderRateLimited", p.stdout)
+        self.assertIn("Turn failed: ProviderUnavailable", p.stdout)
+        self.assertIn("resumed", p.stdout)
+        self.assertIn("tool calls=1 results=1", p.stdout)
+        self.assertEqual((self.root / "kept.txt").read_text(), "done")
+        path, = self.store.glob("*.jsonl")
+        self.assertNotIn("rejected", path.read_text(encoding="utf-8"))
+        self.assertIn("accepted", path.read_text(encoding="utf-8"))
+
+    def test_rpc_first_rejected_input_leaves_no_session_file(self):
+        self.answers({"failure": "rate_limit"})
+        rows = self.rpc({"type": "prompt", "message": "secret"}, {"type": "get_messages"})
+        self.assertEqual(rows[-1]["data"]["messages"], [])
+        self.assertEqual(list(self.store.glob("*.jsonl")), [])
 
     def test_scripted_stream_retries_only_before_first_delta(self):
         self.answers({"failure": "rate_limit"}, {"chunks": ["it ", "works \u2605"]})

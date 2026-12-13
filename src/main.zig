@@ -525,7 +525,17 @@ fn runOne(
     verbose: bool,
 ) !void {
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
-    var result = try agent.runStored(gpa, io, cwd, client, store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
+    var result = agent.runStored(gpa, io, cwd, client, store, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter) catch |err| switch (err) {
+        // A single bad provider response should not close the REPL. Local
+        // persistence, fixture contract, resource and program errors stay fatal.
+        error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.PromptTooLarge => {
+            if (emitter.has_text) try tui.render.writeAll(io, "\n");
+            try tui.render.writeAll(io, "Turn failed: ");
+            try tui.render.printLine(io, @errorName(err));
+            return;
+        },
+        else => return err,
+    };
     defer result.deinit(gpa);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
