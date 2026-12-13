@@ -87,6 +87,8 @@ Use `/paste` to enter a literal multi-line prompt. Finish with `/send` or discar
 
 Regular mode keeps the terminal's scrollback. `--tui-mode fullscreen` (also `tuiMode` in settings) uses an alternate screen and a model/session status line on an interactive terminal, not a raw-mode editor. Redirected sessions never switch screens. With `NO_COLOR` set, output has no color styling.
 
+`/scoped-models` shows the current cycling list. Supply a comma-separated model pattern list, `*` for all current-provider models, or `reset` for the startup selection. A scope change only affects cycling, not the live model or saved settings. `/reload` stages new theme files alongside Markdown resources; a broken explicit theme does not replace the live palette.
+
 Use `/theme` to list colors, `/theme NAME` to switch or `--use-theme NAME` to select on startup. The default `dark` and `light` schemes are native presets. The optional `theme` setting selects by name. Load Pi JSON files with `--theme FILE` or `--theme DIR` (repeatable; flat directory, 64 files total, 64 KiB each). Automatic discovery checks the agent's `themes/` and, only with `--approve`, the project's `.pi/themes/`. Explicit paths override discovered names. `--no-themes` skips all file loading. Theme colors support indices 0–255, `#RGB`, `#RRGGBB`, OKHSL, OKLCH and `vars` references. Header, prompt, tools, headings, quotes, list items and fenced code consume a subset of Pi color roles. Non-streamed replies preserve literal Markdown. This is not a complete Pi widget, keybinding or Markdown renderer.
 
 ## JSONL RPC

@@ -1001,6 +1001,36 @@ class Cli(unittest.TestCase):
         self.assertEqual(rows[4]["data"]["model"]["id"], "gpt-4o")
         self.assertEqual(seen, [])
 
+    def test_interactive_scope_edits_reset_and_bad_patterns_preserve_state(self):
+        url, seen = self.endpoint([])
+        p = self.pi("-i", "--no-session", "--provider", "openai", "--api-key", "dummy",
+                    "--base-url", url, "--models", "gpt-4o,gpt-4o-mini", mock=False,
+                    stdin=("/scoped-models gpt-4.1-mini:high\n/model\n"
+                           "/scoped-models definitely-none*\n/cycle-model\n/model\n"
+                           "/scoped-models *\n/scoped-models reset\n/cycle-model\n/model\n/quit\n"))
+        self.assertIn("openai/gpt-4.1-mini:high", p.stdout)
+        self.assertIn("NoModelsMatched", p.stdout)
+        selections = [line.split("model=", 1)[-1] for line in p.stdout.splitlines() if "model=" in line]
+        self.assertEqual(selections, ["gpt-4o", "gpt-4.1-mini", "gpt-4o"])
+        self.assertEqual(seen, [])
+
+    def test_reload_replaces_theme_snapshot_only_after_success(self):
+        path = self.root / "theme.json"
+        self.markdown(path, '{"name":"original","colors":{"accent":"#123"}}')
+
+        def update(text):
+            return {"tool_calls": [{"id": "t", "name": "write",
+                                     "arguments": {"path": "theme.json", "content": text}}]}
+
+        self.answers(update('{"name":"replacement","colors":{"accent":"#abc"}}'), "written",
+                     update('{"name":"broken","colors":{"accent":"nope"}}'), "invalid")
+        p = self.pi("-i", "--theme", str(path), "--use-theme", "original", "--tools", "write", "--no-session",
+                    stdin="/theme\nwrite\n/reload\n/theme replacement\nbreak\n/reload\n/theme\n/quit\n")
+        self.assertIn("* original", p.stdout)
+        self.assertEqual(p.stdout.count("* replacement"), 2)
+        self.assertIn("InvalidColor", p.stdout)
+        self.assertNotIn("* broken", p.stdout)
+
     def test_explicit_catalog_uses_scoped_key_and_model(self):
         answer = {"choices": [{"message": {"content": "local only"}}]}
         url, seen = self.endpoint([(200, answer), (200, answer)])

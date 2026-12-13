@@ -372,6 +372,8 @@ fn start(init: std.process.Init) !void {
         .model_display_owned = &model_display_owned,
     };
 
+    defer coding.live_state.resetScope(&live);
+
     // Export only mode
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
@@ -435,13 +437,19 @@ fn start(init: std.process.Init) !void {
     }
 
     // Interactive REPL
-    var themes = try tui.theme.Registry.init(arena, io, agent_dir, if (trust_project) cwd else null, cli.themes.items, cli.no_themes);
+    var themes = try tui.theme.Snapshot.init(gpa, io, .{
+        .agent_dir = agent_dir,
+        .project_dir = if (trust_project) cwd else null,
+        .paths = cli.themes.items,
+        .disabled = cli.no_themes,
+    });
+    defer themes.deinit();
     if (cli.use_theme) |name| {
-        try themes.select(name);
+        try themes.registry.select(name);
     } else if (!cli.no_themes) {
-        if (settings.theme) |name| themes.select(name) catch {};
+        if (settings.theme) |name| themes.registry.select(name) catch {};
     }
-    tui.render.setPalette(themes.get());
+    tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
     const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");

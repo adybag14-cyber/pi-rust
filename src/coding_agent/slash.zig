@@ -7,6 +7,7 @@ const export_html = @import("export_html.zig");
 const settings_mod = @import("settings.zig");
 const context_mod = @import("context.zig");
 const skills_mod = @import("skills.zig");
+const theme = @import("../tui/theme.zig");
 const tui_render = @import("../tui/render.zig");
 const live_state = @import("live_state.zig");
 
@@ -33,7 +34,7 @@ pub const SlashContext = struct {
     trust_project: bool = true,
     /// When set, /model and /reload mutate live agent/client state for subsequent turns.
     live: ?*live_state.LiveState = null,
-    themes: ?*@import("../tui/theme.zig").Registry = null,
+    themes: ?*theme.Snapshot = null,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -47,7 +48,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
-            \\  /help /quit /exit /session /new /name <n> /model <id> /models /cycle-model [previous]
+            \\  /help /quit /exit /session /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /compact [focus terms] /export [path] /export-jsonl <path> /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
             \\  /tree [entry-id] /paste /theme [name] /reload /hotkeys /changelog /copy
@@ -59,7 +60,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .quit;
     }
     if (std.mem.eql(u8, cmd, "theme")) {
-        const themes = ctx.themes orelse return error.NoThemeRegistry;
+        const themes = &(ctx.themes orelse return error.NoThemeRegistry).registry;
         if (arg.len != 0) {
             try themes.select(arg);
             tui_render.setPalette(themes.get());
@@ -97,8 +98,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io, "Session named.");
         return .handled;
     }
-    if (std.mem.eql(u8, cmd, "models")) {
+    if (std.mem.eql(u8, cmd, "models") or std.mem.eql(u8, cmd, "scoped-models")) {
         const live = ctx.live orelse return error.NoModelState;
+        if (std.mem.eql(u8, cmd, "scoped-models") and arg.len != 0) try live_state.setScope(live, arg);
         for (live.choices) |entry| {
             var buf: [380]u8 = undefined;
             const label = try std.fmt.bufPrint(&buf, "{s} {s}/{s}{s}{s}", .{
@@ -228,8 +230,17 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "reload")) {
         if (ctx.live) |live| {
+            var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
+            defer if (replacement) |*fresh| fresh.deinit();
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
+            if (replacement) |fresh| {
+                const old = ctx.themes.?;
+                old.deinit();
+                old.* = fresh;
+                replacement = null;
+                tui_render.setPalette(old.registry.get());
+            }
             try tui_render.printLine(ctx.io, msg);
         } else {
             // Discovery-only fallback (no live agent_cfg) — still reports disk state.

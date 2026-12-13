@@ -150,6 +150,43 @@ pub const Registry = struct {
     }
 };
 
+/// A reload owns a separate arena. Parse into a new snapshot before
+/// replacing the current colors and release the old data in one operation.
+pub const Snapshot = struct {
+    gpa: Allocator,
+    arena: *std.heap.ArenaAllocator,
+    options: Options,
+    registry: Registry,
+
+    pub const Options = struct {
+        agent_dir: ?[]const u8,
+        project_dir: ?[]const u8,
+        paths: []const []const u8,
+        disabled: bool,
+    };
+
+    pub fn init(gpa: Allocator, io: Io, opts: Options) !Snapshot {
+        const storage = try gpa.create(std.heap.ArenaAllocator);
+        errdefer gpa.destroy(storage);
+        storage.* = std.heap.ArenaAllocator.init(gpa);
+        errdefer storage.deinit();
+        const entries = try Registry.init(storage.allocator(), io, opts.agent_dir, opts.project_dir, opts.paths, opts.disabled);
+        return .{ .gpa = gpa, .arena = storage, .options = opts, .registry = entries };
+    }
+
+    pub fn reload(self: *const Snapshot, io: Io) !Snapshot {
+        var fresh = try init(self.gpa, io, self.options);
+        fresh.registry.select(self.registry.get().name) catch {};
+        return fresh;
+    }
+
+    pub fn deinit(self: *Snapshot) void {
+        self.arena.deinit();
+        self.gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
 test "theme registry resolves RGB, palette indices and OKHSL aliases without raw controls" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

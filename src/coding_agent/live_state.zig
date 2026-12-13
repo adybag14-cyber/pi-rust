@@ -18,6 +18,8 @@ pub const LiveState = struct {
     available: []const models.Model = &.{},
     choices: []const models.Choice = &.{},
     scoped: bool = false,
+    initial_scope: ?struct { choices: []const models.Choice, scoped: bool } = null,
+    scope_storage: ?std.heap.ArenaAllocator = null,
     custom: bool = false,
 
     /// Agent loop config used on every turn (updated in place).
@@ -34,6 +36,45 @@ pub const LiveState = struct {
     /// Set true when /model allocated model_display (so we free on replace).
     model_display_owned: *bool,
 };
+
+pub fn resetScope(state: *LiveState) void {
+    if (state.scope_storage) |*storage| storage.deinit();
+    state.scope_storage = null;
+    if (state.initial_scope) |initial| {
+        state.choices = initial.choices;
+        state.scoped = initial.scoped;
+        state.initial_scope = null;
+    }
+}
+
+/// Editing a cycling scope never changes provider credentials, endpoints or
+/// the active model. In-flight requests use the previous selection.
+pub fn setScope(state: *LiveState, text: []const u8) !void {
+    if (std.mem.eql(u8, text, "reset")) {
+        resetScope(state);
+        return;
+    }
+    if (text.len == 0 or text.len > 65536) return error.InvalidModelPattern;
+    var storage = std.heap.ArenaAllocator.init(state.gpa);
+    errdefer storage.deinit();
+    const a = storage.allocator();
+    const all = std.mem.eql(u8, text, "*");
+    var patterns: std.ArrayList([]const u8) = .empty;
+    if (!all) {
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |raw| {
+            const part = std.mem.trim(u8, raw, " \t");
+            if (part.len == 0 or patterns.items.len >= 256) return error.InvalidModelPattern;
+            try patterns.append(a, part);
+        }
+    }
+    const choices = try models.scope(a, state.available, patterns.items);
+    if (state.initial_scope == null) state.initial_scope = .{ .choices = state.choices, .scoped = state.scoped };
+    if (state.scope_storage) |*prev| prev.deinit();
+    state.scope_storage = storage;
+    state.choices = choices;
+    state.scoped = !all;
+}
 
 /// Apply `/model <id>` to display + live client storage.
 pub fn applyModel(state: *LiveState, new_id: []const u8) !void {
