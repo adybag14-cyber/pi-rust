@@ -28,6 +28,22 @@ pub fn status(io: Io, provider: []const u8, model: []const u8, count: usize) !vo
     try styled(io, palette.muted, try std.fmt.bufPrint(&buf, "  |  {d} session entries\n", .{count}));
 }
 
+/// Explicit opt-in only: model IDs may expose local deployment names.
+pub fn modelUsage(io: Io, report: @import("../agent/accounting.zig").Models) !void {
+    if (report.groups.len == 0) return printLine(io, "No recorded model usage.");
+    for (report.groups) |group| {
+        const t = group.totals;
+        var cost_buf: [80]u8 = undefined;
+        const cost = if (t.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{t.cost.float}) catch "out of range" else "unknown";
+        var buf: [1120]u8 = undefined;
+        try printLine(io, try std.fmt.bufPrint(&buf, "provider={s} api={s} model={s}  tokens={d} (complete={}) cost={s} ({s})", .{
+            group.provider orelse "(unknown)", group.api orelse "(unknown)", group.model orelse "(unknown)",
+            t.tokens.total,                    t.usageComplete,              cost,
+            @tagName(t.costBasis),
+        }));
+    }
+}
+
 pub fn setColor(enabled: bool) void {
     color = enabled;
 }

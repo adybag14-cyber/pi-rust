@@ -1397,6 +1397,57 @@ class Cli(unittest.TestCase):
         for extra in (("--list-branches",path),("--session-stats",path),("--session",path),("-p","oops"),("--mode","rpc")):
             self.pi("--session-stats",path,*extra,mock=False,ok=False)
 
+    def test_whole_file_model_groups_are_opt_in_bounded_and_explicit(self):
+        price = dict(input=0.1,output=0.2,cacheRead=0,cacheWrite=0,total=0.3)
+        usage = dict(input=5,output=3,cacheRead=2,cacheWrite=1,cost=price)
+        x = dict(provider="private_provider",api="chat",model="private_model")
+        # These are siblings; a load of the active branch loses the first completion.
+        rows = [dict(type="session",version=3,id="test",cwd="hidden"),
+                dict(type="message",id="a",parentId=None,message=dict(role="assistant",content="hidden",usage=usage,**x)),
+                dict(type="message",id="b",parentId=None,message=dict(role="assistant",content="hidden",usage=usage,**{**x,"api":"other"})),
+                dict(type="usage",id="c",parentId="b",note="hidden",usage=usage,**x),
+                dict(type="message",id="d",parentId="c",message=dict(role="assistant",content="hidden",**{**x,"api":"other"})),
+                dict(type="compaction",id="e",parentId="d",firstKeptEntryId="c",summary="hidden",usage=usage,model="\x1b[2J"),
+                dict(type="custom",id="f",parentId="e",usage=usage,model="hidden")]
+        path = self.root/"model-counts.jsonl"
+        path.write_text("".join(json.dumps(row)+"\n" for row in rows),encoding="utf-8")
+        original = path.read_bytes()
+        default = self.pi("--session-stats",path,"--mode","json",mock=False)
+        self.assertNotIn("private", default.stdout+default.stderr)
+        result = self.pi("--by-model","--session-stats",path,"--mode","json",mock=False)
+        self.assertNotIn("hidden",result.stdout+result.stderr)
+        detail = json.loads(result.stdout)
+        self.assertEqual(detail["file"], json.loads(default.stdout))
+        one, two, unknown = detail["byModel"]
+        self.assertEqual((one["provider"],one["api"],one["model"]),("private_provider","chat","private_model"))
+        self.assertEqual(one["totals"]["tokens"]["total"],22)
+        self.assertAlmostEqual(one["totals"]["cost"],0.6)
+        self.assertEqual(one["byKind"]["usage"],1)
+        self.assertEqual(two["byKind"]["assistant"],2)
+        self.assertIsNone(two["totals"]["cost"])
+        self.assertFalse(two["totals"]["usageComplete"])
+        self.assertIsNone(unknown["model"])
+        self.assertEqual(unknown["byKind"]["compaction"],1)
+        text = self.pi("--session-stats",path,"--by-model",mock=False)
+        self.assertIn("model=private_model  tokens=22",text.stdout)
+        self.assertNotIn("\x1b[2J",text.stdout)
+        self.assertEqual(path.read_bytes(),original)
+        self.pi("--by-model","--by-model","--session-stats",path,ok=False,mock=False)
+        self.pi("--by-model","-p","unrelated",ok=False,mock=False)
+        self.assertFalse(self.store.exists())
+
+    def test_native_model_usage_matches_repl_and_rpc_after_compaction(self):
+        self.answers(*[{"content":"answer","usage":{"input":7,"output":3}}]*5)
+        repl = self.pi("--session","counts.jsonl","-i",stdin="/session models\n"+"hi\n"*5+"/compact\n/session models\n/quit\n")
+        self.assertIn("No recorded model usage.",repl.stdout)
+        self.assertIn("tokens=50 (complete=true)",repl.stdout)
+        file = json.loads(self.pi("--session-stats","counts.jsonl","--by-model","--mode","json",mock=False).stdout)
+        group, = file["byModel"]
+        self.assertEqual(group["totals"]["tokens"]["total"],50)
+        self.assertEqual(group["byKind"]["assistant"],5)
+        view, = self.rpc({"type":"get_model_stats"},flags=("--no-session","--session","counts.jsonl"))
+        self.assertEqual(view["data"],dict(scope="stored_messages",byModel=file["byModel"]))
+
     def test_whole_file_stats_exclude_native_compaction_replays(self):
         self.answers(*[{"content":"answer","usage":{"input":7,"output":3}}]*5)
         self.pi("--session","test.jsonl","-i",stdin="hi\n"*5 + "/compact\n/quit\n")

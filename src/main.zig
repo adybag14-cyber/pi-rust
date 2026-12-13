@@ -66,9 +66,16 @@ fn start(init: std.process.Init) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
 
     if (cli.session_stats) |path| {
-        const file = try agent.session.fileUsage(gpa, io, path);
+        var detail = if (cli.by_model) try agent.session.fileUsageByModel(gpa, io, path) else null;
+        defer if (detail) |*grouped| grouped.deinit();
+        const file = if (detail) |grouped| grouped.file else try agent.session.fileUsage(gpa, io, path);
         if (cli.mode == .json) {
-            try tui.render.printLine(io, try std.json.Stringify.valueAlloc(arena, file, .{}));
+            const json = if (detail) |grouped|
+                try std.json.Stringify.valueAlloc(arena, grouped, .{})
+            else
+                try std.json.Stringify.valueAlloc(arena, file, .{});
+            try tui.render.writeAll(io, json);
+            try tui.render.writeAll(io, "\n");
         } else {
             const t = file.totals;
             const kinds = file.byKind;
@@ -78,6 +85,7 @@ fn start(init: std.process.Init) !void {
                 "Usage sources: assistant={d} tool={d} usage={d} compaction={d} branch_summary={d}\n" ++
                 "Known tokens={d} (input={d} output={d} cache read={d} write={d}; complete={})\n" ++
                 "Cost={s} ({s})", .{ @tagName(file.format), file.entries, file.projectionEntries, kinds.assistant, kinds.toolResult, kinds.usage, kinds.compaction, kinds.branch_summary, t.tokens.total, t.tokens.input, t.tokens.output, t.tokens.cacheRead, t.tokens.cacheWrite, t.usageComplete, cost, @tagName(t.costBasis) }));
+            if (detail) |grouped| try tui.render.modelUsage(io, grouped.byModel);
         }
         return;
     }

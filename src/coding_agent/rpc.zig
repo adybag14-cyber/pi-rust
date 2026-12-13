@@ -556,6 +556,11 @@ pub const Server = struct {
         if (eq(cmd, "get_tree")) return req.ok(.{ .tree = try Tree.build(arena, sess), .leafId = nullable(sess.lastEntryId()) });
         if (eq(cmd, "get_fork_messages")) return req.ok(.{ .messages = try sess.forkMessages(arena) });
         if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
+        if (eq(cmd, "get_model_stats")) {
+            var report = try sess.modelStats(arena);
+            defer report.deinit();
+            return req.ok(.{ .scope = "stored_messages", .byModel = report });
+        }
         if (eq(cmd, "get_session_stats")) return req.ok(try self.live.agent_cfg.sessionStats(arena, sess, self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
         if (eq(cmd, "cycle_model")) {

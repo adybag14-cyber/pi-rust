@@ -9,6 +9,8 @@ const Io = std.Io;
 /// Read-only accounting of an explicit native or Pi JSONL file. No client,
 /// prompt, tool, file mutation or persistent session required.
 pub const fileUsage = agent.session.fileUsage;
+pub const fileUsageByModel = agent.session.fileUsageByModel;
+pub const ModelStats = @import("agent/accounting.zig").Models;
 pub const SearchOptions = agent.discovery.Options;
 pub const SearchResults = agent.discovery.Results;
 
@@ -631,6 +633,12 @@ pub const AgentSession = struct {
     pub fn stats(self: *AgentSession) !agent.Session.Stats {
         if (self.running) return error.AgentBusy;
         return self.config.sessionStats(self.gpa, &self.store.session, self.store.path);
+    }
+
+    /// Owned snapshot of recorded model identities and usage. Call deinit.
+    pub fn modelStats(self: *AgentSession, allocator: Allocator) !ModelStats {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.modelStats(allocator);
     }
 
     pub fn label(self: *AgentSession, entry_id: []const u8, name: ?[]const u8) !void {
@@ -1589,6 +1597,13 @@ test "SDK scoped clients are copied atomically and cycle without requests or wid
     try t.expectEqualStrings("two", next.final_text);
     try t.expectEqual(1, left.index);
     try t.expectEqual(1, right.index);
+    var report = try s.modelStats(a);
+    defer report.deinit();
+    try t.expectEqual(2, report.groups.len);
+    try t.expectEqualStrings("left", report.groups[0].model.?);
+    try t.expectEqualStrings("right", report.groups[1].model.?);
+    try t.expect(!report.groups[0].totals.usageComplete);
+    try t.expect(report.groups[1].totals.cost == .null);
 }
 
 test "explicit replacement evicts opaque continuation data even for identical model names" {

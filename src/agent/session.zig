@@ -833,6 +833,24 @@ pub const Session = struct {
         return result;
     }
 
+    /// Same message scope as stats(), grouped only by identity explicitly
+    /// recorded on each row. Tool traffic is not guessed from its parent.
+    pub fn modelStats(self: *const Session, a: std.mem.Allocator) !accounting.Models {
+        var builder = accounting.Builder.init(a);
+        errdefer builder.memory.deinit();
+        for (self.entries.items) |e| {
+            if (e.kind != .message) continue;
+            const source: accounting.Source = if (std.mem.eql(u8, e.role, "assistant"))
+                .assistant
+            else if (std.mem.eql(u8, e.role, "tool") and e.usage != null)
+                .toolResult
+            else
+                continue;
+            try builder.add(source, e.usage, e.provider, e.api, e.model);
+        }
+        return builder.finish();
+    }
+
     pub const ForkMessage = struct { entryId: []const u8, text: []const u8 };
 
     /// All branches, in file order, without projection copies or summaries.
@@ -918,7 +936,7 @@ pub const Branch = struct { entryId: []const u8, active: bool, leaf: bool };
 /// neither message bodies nor prior prompts, commands or tool data are printed.
 /// The caller supplies a temporary arena to hold the index and its result.
 pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const Branch {
-    return inspect(arena, io, path, null);
+    return inspect(arena, io, path, null, null);
 }
 
 /// Inspect the source in place, including every sibling, before any
@@ -927,12 +945,35 @@ pub fn fileUsage(gpa: std.mem.Allocator, io: Io, path: []const u8) !accounting.F
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var file: accounting.File = .{};
-    _ = try inspect(arena.allocator(), io, path, &file);
+    _ = try inspect(arena.allocator(), io, path, &file, null);
     file.totals.finish();
     return file;
 }
 
-fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounting.File) ![]const Branch {
+pub const FileModelUsage = struct {
+    file: accounting.File,
+    byModel: accounting.Models,
+
+    pub fn deinit(self: *FileModelUsage) void {
+        self.byModel.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Opt-in: also returns model identifiers. Parse and validate the file
+/// exactly once so that both views describe the same snapshot.
+pub fn fileUsageByModel(gpa: std.mem.Allocator, io: Io, path: []const u8) !FileModelUsage {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var groups = accounting.Builder.init(gpa);
+    errdefer groups.memory.deinit();
+    var file: accounting.File = .{};
+    _ = try inspect(arena.allocator(), io, path, &file, &groups);
+    file.totals.finish();
+    return .{ .file = file, .byModel = groups.finish() };
+}
+
+fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounting.File, groups: ?*accounting.Builder) ![]const Branch {
     const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(Session.max_session_bytes));
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
@@ -976,7 +1017,7 @@ fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounti
             const idx = ids.get(parent) orelse return error.InvalidSession;
             nodes.items[idx].leaf = false;
         }
-        if (usage) |report| try report.record(row, kind);
+        if (usage) |report| try report.recordWithModels(row, kind, groups);
         try ids.put(arena, id, nodes.items.len);
         try nodes.append(arena, .{ .entryId = id, .active = false, .leaf = true });
     }
