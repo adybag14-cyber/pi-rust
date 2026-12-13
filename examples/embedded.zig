@@ -34,6 +34,16 @@ pub fn main(init: std.process.Init) !void {
     const stats = try session.stats();
     if (stats.totalMessages != 4 or stats.sessionFile != null) return error.SessionMismatch;
 
+    // History owns its bytes independently of the active session. Forking
+    // returns a draft to review; it never makes a third provider request.
+    var transcript = try session.getMessages(a);
+    defer transcript.deinit();
+    const draft = try session.forkBefore(a, transcript.entries[2].id);
+    defer a.free(draft);
+    if (!std.mem.eql(u8, draft, "How many turns?") or (try session.stats()).totalMessages != 2) return error.ForkMismatch;
+    try session.newSession();
+    if (!std.mem.eql(u8, transcript.entries[3].content, "Two turns")) return error.SnapshotMismatch;
+
     const stdout = std.Io.File.stdout();
     try stdout.writeStreamingAll(init.io, first.final_text);
     try stdout.writeStreamingAll(init.io, "\n");

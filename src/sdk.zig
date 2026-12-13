@@ -71,6 +71,81 @@ fn validate(text: []const u8) !void {
     if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.BinaryInputNotSupported;
 }
 
+/// A caller-owned, read-only copy of transcript records. Does not retain
+/// mutable session storage or provider-private continuation bytes. Contents
+/// (including literal tool arguments and results) can still be sensitive.
+pub const History = struct {
+    session_id: []const u8,
+    name: []const u8,
+    leaf: ?[]const u8,
+    entries: []const Entry,
+    memory: std.heap.ArenaAllocator,
+
+    pub const Entry = struct {
+        id: []const u8,
+        parent_id: ?[]const u8,
+        kind: agent.session.EntryKind,
+        role: []const u8,
+        content: []const u8,
+        tool_call_id: ?[]const u8,
+        tool_calls_json: ?[]const u8,
+        tool_name: ?[]const u8,
+        is_error: bool,
+        provider: ?[]const u8,
+        api: ?[]const u8,
+        model: ?[]const u8,
+        usage: ?ai.Usage,
+        timestamp_ms: ?i64,
+        source_stamp: ?[24]u8,
+        label: ?[]const u8,
+        label_stamp: ?[24]u8,
+
+        fn from(a: Allocator, e: *const agent.SessionEntry) !Entry {
+            return .{
+                .id = try a.dupe(u8, e.id),
+                .parent_id = try copied(a, e.parent_id),
+                .kind = e.kind,
+                .role = try a.dupe(u8, e.role),
+                .content = try a.dupe(u8, e.content),
+                .tool_call_id = try copied(a, e.tool_call_id),
+                .tool_calls_json = try copied(a, e.tool_calls_json),
+                .tool_name = try copied(a, e.tool_name),
+                .is_error = e.is_error,
+                .provider = try copied(a, e.provider),
+                .api = try copied(a, e.api),
+                .model = try copied(a, e.model),
+                .usage = e.usage,
+                .timestamp_ms = e.timestamp_ms,
+                .source_stamp = e.source_stamp,
+                .label = try copied(a, e.label),
+                .label_stamp = e.label_stamp,
+            };
+        }
+    };
+
+    pub fn deinit(self: *History) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+
+    fn snapshot(gpa: Allocator, session: *const agent.Session, active: bool) !History {
+        var memory = std.heap.ArenaAllocator.init(gpa);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const branch = if (active) try session.branchEntries(gpa) else null;
+        defer if (branch) |list| gpa.free(list);
+        const entries = try a.alloc(Entry, if (branch) |list| list.len else session.entries.items.len);
+        for (entries, 0..) |*entry, i| {
+            entry.* = try Entry.from(a, if (branch) |list| list[i] else &session.entries.items[i]);
+        }
+        // Finish all allocations before moving the arena.
+        const id = try a.dupe(u8, session.id);
+        const name = try a.dupe(u8, session.name);
+        const leaf = try copied(a, session.lastEntryId());
+        return .{ .session_id = id, .name = name, .leaf = leaf, .entries = entries, .memory = memory };
+    }
+};
+
 pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSession {
     if (options.max_turns == 0 or options.max_turns > 10000) return error.InvalidTurnLimit;
     if (options.cwd.len == 0) return error.InvalidWorkingDirectory;
@@ -192,10 +267,81 @@ pub const AgentSession = struct {
         try self.store.bookmark(self.io, entry_id, name);
     }
 
-    pub fn selectLeaf(self: *AgentSession, entry_id: []const u8) !void {
+    /// Caller owns the result. Includes inactive branches and projections.
+    pub fn getEntries(self: *AgentSession, allocator: Allocator) !History {
+        if (self.running) return error.AgentBusy;
+        return History.snapshot(allocator, &self.store.session, false);
+    }
+
+    /// Caller owns the result. Only active ancestry, in context order. Does
+    /// not include system prompts or transport-only replay repairs.
+    pub fn getMessages(self: *AgentSession, allocator: Allocator) !History {
+        if (self.running) return error.AgentBusy;
+        return History.snapshot(allocator, &self.store.session, true);
+    }
+
+    pub fn setSessionName(self: *AgentSession, raw: []const u8) !void {
+        if (self.running) return error.AgentBusy;
+        const name = std.mem.trim(u8, raw, " \t\r\n");
+        if (name.len != 0 and !agent.session.validLabel(name)) return error.InvalidSessionName;
+        try self.store.rename(self.io, name);
+    }
+
+    fn ensureSwitchable(self: *AgentSession) !void {
         if (self.running) return error.AgentBusy;
         if (self.pending() != 0) return error.PendingMessages;
+    }
+
+    pub fn selectLeaf(self: *AgentSession, entry_id: []const u8) !void {
+        try self.ensureSwitchable();
         try self.store.selectLeaf(self.io, entry_id);
+    }
+
+    /// Start a new tree with a generated ID. The client, working directory
+    /// and explicit tool policy are not session data and stay unchanged.
+    pub fn newSession(self: *AgentSession) !void {
+        try self.ensureSwitchable();
+        try self.store.switchTo(self.io, .{ .fresh = self.cwd });
+    }
+
+    /// Copy the whole tree, including alternative branches.
+    pub fn cloneSession(self: *AgentSession) !void {
+        try self.ensureSwitchable();
+        try self.store.switchTo(self.io, .clone);
+    }
+
+    /// Copy ancestors up to (but not including) the selected user message.
+    /// Return its literal text for review. Free with allocator. Nothing is sent.
+    pub fn forkBefore(self: *AgentSession, allocator: Allocator, entry_id: []const u8) ![]u8 {
+        try self.ensureSwitchable();
+        const entry = self.store.session.entry(entry_id) orelse return error.UnknownEntry;
+        if (entry.kind == .summary or !std.mem.eql(u8, entry.role, "user")) return error.NotUserMessage;
+        const draft = try allocator.dupe(u8, entry.content);
+        errdefer allocator.free(draft);
+        try self.store.switchTo(self.io, .{ .branch = entry.parent_id });
+        return draft;
+    }
+
+    /// Only exact native IDs in the directory supplied at creation. Do not
+    /// interpret an ID as a path or prefix, or create a new file on a miss.
+    pub fn switchSession(self: *AgentSession, id: []const u8) !void {
+        try self.ensureSwitchable();
+        if (self.store.path == null) return error.PersistenceDisabled;
+        try agent.session.validateSessionId(id);
+        try self.store.save(self.io);
+        var next = try agent.session.Store.open(self.gpa, self.io, self.cwd, self.store.dir, .{ .session_id = id });
+        errdefer next.deinit();
+        if (!next.exists) return error.SelectedSessionNotFound;
+        self.store.deinit();
+        self.store = next;
+    }
+
+    /// A local projection. Null means no safe compaction was possible. Like
+    /// stats(), the returned strings borrow the tree until the next mutation.
+    pub fn compact(self: *AgentSession, options: agent.compaction.CompactOptions) !?agent.compaction.Result {
+        try self.ensureSwitchable();
+        const before = try self.contextUsage();
+        return agent.compaction.compactStored(&self.store, self.io, options, before.tokens);
     }
 
     /// A bounded active-branch exchange, not a complete session backup.
@@ -316,4 +462,116 @@ test "embedded session can abort a delta, recover and reopen a named directory" 
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("resumed", result.final_text);
     try std.testing.expectEqual(4, (try session.stats()).totalMessages);
+}
+
+test "typed history outlives compact, fork, clone and session replacement without provider secrets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"first answer"},{"content":"second answer"},
+        \\ {"content":"fork answer","expect":{"roles":["system","user","assistant","user"],"last_contains":"edited"}}]
+    );
+    defer mock.deinit(a);
+    const original = "literal.jsonl";
+    var before: History = undefined;
+    {
+        var session = try createAgentSession(a, io, .{ .client = mock.client(), .id = original, .directory = dir, .model = "testing" });
+        defer session.deinit();
+        try std.testing.expectError(error.InvalidSessionName, session.setSessionName("unsafe\x1b"));
+        try session.setSessionName("  Title λ \n");
+        for ([_][]const u8{ "first", "/help @not-a-command" }) |text| {
+            var result = try session.prompt(text, null);
+            defer result.deinit(a);
+        }
+        try session.label("m3", "draft");
+        session.store.session.entries.items[1].continuation = try a.dupe(u8, "private provider state");
+        before = try session.getMessages(a);
+        errdefer before.deinit();
+        try std.testing.expect(!@hasField(History.Entry, "continuation"));
+        try std.testing.expectError(error.NotUserMessage, session.forkBefore(a, "m2"));
+        try std.testing.expectError(error.UnknownEntry, session.forkBefore(a, "missing"));
+        const draft = try session.forkBefore(a, "m3");
+        defer a.free(draft);
+        try std.testing.expectEqualStrings("/help @not-a-command", draft);
+        try std.testing.expectEqual(2, (try session.stats()).totalMessages);
+        const fork_id = try a.dupe(u8, (try session.stats()).sessionId);
+        defer a.free(fork_id);
+        const changed = try std.mem.concat(a, u8, &.{ draft, " edited" });
+        defer a.free(changed);
+        var changed_result = try session.prompt(changed, null);
+        defer changed_result.deinit(a);
+        try std.testing.expectEqualStrings("fork answer", changed_result.final_text);
+
+        try std.testing.expectError(error.InvalidSessionId, session.switchSession("../escape"));
+        try std.testing.expectError(error.SelectedSessionNotFound, session.switchSession("literal"));
+        try std.testing.expectEqualStrings(fork_id, (try session.stats()).sessionId);
+        try session.switchSession(original);
+        const condensed = (try session.compact(.{ .keep_recent = 2 })).?;
+        try std.testing.expectEqual(3, condensed.activeMessages);
+        try std.testing.expect(condensed.tokensBefore > 0);
+        var active = try session.getMessages(a);
+        defer active.deinit();
+        try std.testing.expectEqual(.summary, active.entries[0].kind);
+        try std.testing.expectEqual(.replay, active.entries[1].kind);
+        try std.testing.expectEqualStrings("second answer", active.entries[2].content);
+        try std.testing.expectError(error.NotUserMessage, session.forkBefore(a, active.entries[0].id));
+        try session.cloneSession();
+        try std.testing.expect(!std.mem.eql(u8, original, (try session.stats()).sessionId));
+        var tree = try session.getEntries(a);
+        defer tree.deinit();
+        try std.testing.expectEqual(7, tree.entries.len);
+        try session.selectLeaf("m2");
+        try std.testing.expectEqual(2, (try session.stats()).activeContextEntries);
+        try session.newSession();
+        try std.testing.expectEqual(0, (try session.stats()).totalMessages);
+        try session.switchSession(fork_id);
+        var loaded = try session.getMessages(a);
+        defer loaded.deinit();
+        try std.testing.expectEqualStrings("fork answer", loaded.entries[3].content);
+        try std.testing.expectEqualStrings("second answer", tree.entries[3].content);
+        try std.testing.expectEqualStrings("second answer", active.entries[2].content);
+    }
+    defer before.deinit();
+    try std.testing.expectEqualStrings("Title λ", before.name);
+    try std.testing.expectEqualStrings(original, before.session_id);
+    try std.testing.expectEqualStrings("m4", before.leaf.?);
+    try std.testing.expectEqualStrings("draft", before.entries[2].label.?);
+    try std.testing.expectEqualStrings("testing", before.entries[1].model.?);
+    try std.testing.expectEqualStrings("m2", before.entries[2].parent_id.?);
+}
+
+test "embedded lifecycle blocks reentrancy and crossing queues" {
+    const a = std.testing.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"at limit"}]
+    );
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, std.testing.io, .{ .client = mock.client(), .max_turns = 1 });
+    defer session.deinit();
+    try std.testing.expectError(error.PersistenceDisabled, session.switchSession("unused"));
+    const Callback = struct {
+        fn run(ctx: ?*anyopaque, event: Event) void {
+            if (event.kind != .text_delta) return;
+            const owner: *AgentSession = @ptrCast(@alignCast(ctx.?));
+            std.testing.expectError(error.AgentBusy, owner.cloneSession()) catch @panic("re-entered clone");
+            std.testing.expectError(error.AgentBusy, owner.getEntries(owner.gpa)) catch @panic("re-entered history");
+            owner.followUp("pending") catch @panic("queue failed");
+        }
+    };
+    var answer = try session.prompt("test", .{ .receive = Callback.run, .context = &session });
+    defer answer.deinit(a);
+    try std.testing.expect(answer.hit_turn_limit);
+    try std.testing.expectEqual(1, session.pending());
+    try std.testing.expectError(error.PendingMessages, session.newSession());
+    try std.testing.expectError(error.PendingMessages, session.compact(.{}));
+    try std.testing.expectError(error.PendingMessages, session.selectLeaf("m1"));
+    try std.testing.expectError(error.PendingMessages, session.forkBefore(a, "m1"));
+    try std.testing.expectError(error.PendingMessages, session.switchSession("unused"));
+    try session.clearQueue();
+    try session.newSession();
+    try std.testing.expect(try session.compact(.{}) == null);
 }

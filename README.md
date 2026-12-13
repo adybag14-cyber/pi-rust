@@ -160,7 +160,11 @@ defer answer.deinit(gpa);
 
 This is a **native Zig API**, not the JavaScript SDK. The supplied model client must outlive the session. It chooses transport, credentials and billing; the facade does not discover providers or read global settings. Prompts are literal text. Transcript persistence and tool access are disabled by default. Supply `.directory` and `.id` for an exact named session; opt into read tools individually with `.tools = &.{.ls, .read}`. Read access is not a filesystem sandbox.
 
-One owner calls `prompt` synchronously. An optional listener can observe borrowed deltas, queue `steer` or `followUp` text and request cooperative `abort`. Copy callback data before retaining it. No recursive runs, background worker or implicit tool approval. Between prompts use `stats`, `contextUsage`, `label`, `selectLeaf` or `clearQueue`. The caller frees `exportJsonl` and `exportHtml` bytes with the allocator it supplied.
+One owner calls `prompt` synchronously. An optional listener can observe borrowed deltas, queue `steer` or `followUp` text and request cooperative `abort`. Copy callback data before retaining it. No recursive runs, background worker or implicit tool approval. Between prompts use `stats`, `contextUsage`, `setSessionName`, `label` or `clearQueue`. The caller frees `exportJsonl` and `exportHtml` bytes with the allocator it supplied.
+
+`getMessages(allocator)` copies the active ancestry. `getEntries(allocator)` copies the entire tree, including inactive branches and compaction projections. Call `deinit()` on each returned history. The copies outlive session replacement and exclude provider-private continuation data, but can contain sensitive prompt text, tool arguments and output. In contrast, `stats()` and `compact(options)` borrow strings until the next mutation.
+
+Use `newSession` for a fresh tree, `cloneSession` for an independent copy, `selectLeaf` to navigate, or `forkBefore(allocator, user_entry_id)` to copy the preceding ancestry and get an unsent draft to review and free. `switchSession(id)` only opens an existing, unambiguous native ID inside the configured directory, not a path or prefix. Tree changes and compaction require an idle session and an empty input queue. Permissions, working directory and client do not change when switching sessions.
 
 ## Source
 
