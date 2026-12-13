@@ -10,6 +10,8 @@ const Io = std.Io;
 /// prompt, tool, file mutation or persistent session required.
 pub const fileUsage = agent.session.fileUsage;
 pub const fileUsageByModel = agent.session.fileUsageByModel;
+pub const fileUsageAt = agent.session.fileUsageAt;
+pub const fileUsageByModelAt = agent.session.fileUsageByModelAt;
 pub const ModelStats = @import("agent/accounting.zig").Models;
 pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;

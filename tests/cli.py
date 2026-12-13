@@ -1516,6 +1516,46 @@ class Cli(unittest.TestCase):
         self.assertEqual(path.stat().st_size, 32*1024*1024+1)
         self.assertFalse(self.store.exists())
 
+    def test_stats_ancestry_uses_parent_links_not_prefixes_or_projected_context(self):
+        path = self.root/"branches.jsonl"
+        def save(rows):
+            path.write_text("".join(json.dumps(row)+"\n" for row in rows),encoding="utf-8")
+        def details(key):
+            return json.loads(self.pi("--session-stats",path,"--session-leaf",key,"--by-model","--mode","json",mock=False).stdout)
+        root = dict(type="session",version=3,id="private",cwd=".")
+        one = dict(type="message",id="a",parentId=None,
+                   message=dict(role="assistant",model="one",usage={"input":8,"output":2}))
+        sibling = dict(type="usage",id="b",parentId="a",model="inactive",usage={"input":100,"output":1})
+        child = dict(type="usage",id="c",parentId="a",model="two",usage={"input":4,"output":2})
+        summary = dict(type="compaction",id="d",parentId="c",model="two",usage={"input":1,"output":1})
+        save([root,one,sibling,child,summary])
+        before = path.read_bytes()
+        branch = details("d")
+        self.assertEqual(branch["file"]["scope"],"ancestry")
+        self.assertEqual(branch["file"]["entries"],3)
+        self.assertEqual(branch["file"]["totals"]["tokens"]["total"],18)
+        self.assertEqual([g["model"] for g in branch["byModel"]],["one","two"])
+        self.assertEqual(branch["byModel"][1]["totals"]["tokens"]["total"],8)
+        self.assertEqual(details("b")["file"]["totals"]["tokens"]["total"],111)
+        self.assertEqual(details("a")["file"]["totals"]["tokens"]["total"],10)
+        text = self.pi("--session-stats",path,"--session-leaf","c",mock=False)
+        self.assertIn("Selected ancestry",text.stdout)
+        self.assertIn("Known tokens=16",text.stdout)
+        self.assertNotIn("inactive",text.stdout)
+        self.pi("--session-stats",path,"--session-leaf","missing",mock=False,ok=False)
+        self.assertEqual(before,path.read_bytes())
+        save([root,one,{**sibling,"parentId":"missing"},child])
+        self.pi("--session-stats",path,"--session-leaf","c",mock=False,ok=False)
+        save([{**root,"version":1},one,sibling,child])
+        self.assertEqual(details("legacy-2")["file"]["totals"]["tokens"]["total"],111)
+        save([dict(type="header",id="native",cwd=".",tipId="b"),
+              dict(type="message",id="a",role="assistant",content="",usage={"input":5,"output":4}),
+              dict(type="message",id="b",role="assistant",content="",usage={"input":8,"output":2}),
+              dict(type="message",id="z",parentId="a",role="assistant",content="",piZigEntryKind="replay")])
+        self.assertEqual(details("z")["file"]["totals"]["tokens"]["total"],9)
+        self.assertEqual(details("z")["file"]["projectionEntries"],1)
+        self.assertFalse(self.store.exists())
+
     def test_whole_file_stats_exclude_native_compaction_replays(self):
         self.answers(*[{"content":"answer","usage":{"input":7,"output":3}}]*5)
         self.pi("--session","test.jsonl","-i",stdin="hi\n"*5 + "/compact\n/quit\n")

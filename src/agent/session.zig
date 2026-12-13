@@ -958,16 +958,22 @@ pub const Branch = struct { entryId: []const u8, active: bool, leaf: bool };
 /// neither message bodies nor prior prompts, commands or tool data are printed.
 /// The caller supplies a temporary arena to hold the index and its result.
 pub fn listBranches(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const Branch {
-    return inspect(arena, io, path, null, null);
+    return inspect(arena, io, path, .{});
 }
 
 /// Inspect the source in place, including every sibling, before any
 /// compaction or edit projection strips historical billing information.
 pub fn fileUsage(gpa: std.mem.Allocator, io: Io, path: []const u8) !accounting.File {
+    return fileUsageAt(gpa, io, path, null);
+}
+
+/// Select a source ancestry by exact entry ID, or null for the whole file.
+/// This follows recorded parent links before any context projection.
+pub fn fileUsageAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !accounting.File {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var file: accounting.File = .{};
-    _ = try inspect(arena.allocator(), io, path, &file, null);
+    _ = try inspect(arena.allocator(), io, path, .{ .usage = &file, .leaf = leaf });
     file.totals.finish();
     return file;
 }
@@ -982,20 +988,36 @@ pub const FileModelUsage = struct {
     }
 };
 
-/// Opt-in: also returns model identifiers. Parse and validate the file
-/// exactly once so that both views describe the same snapshot.
+/// Opt-in: also returns model identifiers. Use a single file snapshot.
 pub fn fileUsageByModel(gpa: std.mem.Allocator, io: Io, path: []const u8) !FileModelUsage {
+    return fileUsageByModelAt(gpa, io, path, null);
+}
+
+pub fn fileUsageByModelAt(gpa: std.mem.Allocator, io: Io, path: []const u8, leaf: ?[]const u8) !FileModelUsage {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var groups = accounting.Builder.init(gpa);
     errdefer groups.memory.deinit();
     var file: accounting.File = .{};
-    _ = try inspect(arena.allocator(), io, path, &file, &groups);
+    _ = try inspect(arena.allocator(), io, path, .{ .usage = &file, .groups = &groups, .leaf = leaf });
     file.totals.finish();
     return .{ .file = file, .byModel = groups.finish() };
 }
 
-fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounting.File, groups: ?*accounting.Builder) ![]const Branch {
+const Inspection = struct {
+    usage: ?*accounting.File = null,
+    groups: ?*accounting.Builder = null,
+    leaf: ?[]const u8 = null,
+};
+
+const BillingRow = struct {
+    line: []const u8,
+    parent: ?usize,
+    selected: bool = false,
+};
+
+fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, options: Inspection) ![]const Branch {
+    var records: std.ArrayList(BillingRow) = .empty;
     const raw = try Session.readBytes(arena, io, path);
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
@@ -1021,7 +1043,7 @@ fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounti
             if (!is_pi and !native) return error.InvalidSession;
             if ((try string(row.object, "id")).len == 0) return error.InvalidSession;
             header = true;
-            if (usage) |report| report.format = if (is_pi) .pi else .native;
+            if (options.usage) |report| report.format = if (is_pi) .pi else .native;
             if (is_pi) {
                 const v = row.object.get("version") orelse std.json.Value{ .integer = 1 };
                 if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
@@ -1033,20 +1055,46 @@ fn inspect(arena: std.mem.Allocator, io: Io, path: []const u8, usage: ?*accounti
         if (nodes.items.len >= 131072) return error.SessionTooLarge;
         const id = if (legacy) try std.fmt.allocPrint(arena, "legacy-{d}", .{nodes.items.len + 1}) else try arena.dupe(u8, try string(row.object, "id"));
         if (id.len == 0 or ids.contains(id)) return error.InvalidSession;
-        if (legacy) {
-            if (nodes.items.len > 0) nodes.items[nodes.items.len - 1].leaf = false;
-        } else if (try optionalString(row.object, "parentId")) |parent| {
-            const idx = ids.get(parent) orelse return error.InvalidSession;
-            nodes.items[idx].leaf = false;
+        const parent: ?usize = if (legacy)
+            (if (nodes.items.len > 0) nodes.items.len - 1 else null)
+        else if (try optionalString(row.object, "parentId")) |key|
+            ids.get(key) orelse return error.InvalidSession
+        else
+            null;
+        if (parent) |idx| nodes.items[idx].leaf = false;
+        if (options.usage) |report| {
+            if (options.leaf != null) {
+                try records.append(arena, .{ .line = line, .parent = parent });
+            } else {
+                try report.recordWithModels(row, kind, options.groups);
+            }
         }
-        if (usage) |report| try report.recordWithModels(row, kind, groups);
         try ids.put(arena, id, nodes.items.len);
         try nodes.append(arena, .{ .entryId = id, .active = false, .leaf = true });
     }
     if (!header) return error.InvalidSession;
     if (nodes.items.len == 0) {
         if (active != null) return error.InvalidSession;
+        if (options.leaf != null) return error.UnknownEntry;
         return &.{};
+    }
+    if (options.leaf) |id| {
+        const report = options.usage orelse return error.InvalidSession;
+        report.scope = .ancestry;
+        // Parents were validated as earlier entries. Mark just the requested
+        // ancestry, then count that path in the original order so grouped
+        // rows and floating-point totals agree with an isolated path.
+        var cursor: ?usize = ids.get(id) orelse return error.UnknownEntry;
+        while (cursor) |index| {
+            records.items[index].selected = true;
+            cursor = records.items[index].parent;
+        }
+        for (records.items) |record| {
+            if (!record.selected) continue;
+            defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            const row = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), record.line, .{});
+            try report.recordWithModels(row, try string(row.object, "type"), options.groups);
+        }
     }
     const selected = if (active) |id| ids.get(id) orelse return error.InvalidSession else nodes.items.len - 1;
     nodes.items[selected].active = true;

@@ -72,9 +72,9 @@ fn start(init: std.process.Init) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
 
     if (cli.session_stats) |path| {
-        var detail = if (cli.by_model) try agent.session.fileUsageByModel(gpa, io, path) else null;
+        var detail = if (cli.by_model) try agent.session.fileUsageByModelAt(gpa, io, path, cli.session_leaf) else null;
         defer if (detail) |*grouped| grouped.deinit();
-        const file = if (detail) |grouped| grouped.file else try agent.session.fileUsage(gpa, io, path);
+        const file = if (detail) |grouped| grouped.file else try agent.session.fileUsageAt(gpa, io, path, cli.session_leaf);
         if (cli.mode == .json) {
             const json = if (detail) |grouped|
                 try std.json.Stringify.valueAlloc(arena, grouped, .{})
@@ -87,10 +87,10 @@ fn start(init: std.process.Init) !void {
             const kinds = file.byKind;
             var cost_buf: [80]u8 = undefined;
             const cost = if (t.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{t.cost.float}) catch "out of range" else "unknown";
-            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Whole file ({s}): {d} entries; {d} native projections excluded\n" ++
+            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s} ({s}): {d} entries; {d} native projections excluded\n" ++
                 "Usage sources: assistant={d} tool={d} usage={d} compaction={d} branch_summary={d}\n" ++
                 "Known tokens={d} (input={d} output={d} cache read={d} write={d}; complete={})\n" ++
-                "Cost={s} ({s})", .{ @tagName(file.format), file.entries, file.projectionEntries, kinds.assistant, kinds.toolResult, kinds.usage, kinds.compaction, kinds.branch_summary, t.tokens.total, t.tokens.input, t.tokens.output, t.tokens.cacheRead, t.tokens.cacheWrite, t.usageComplete, cost, @tagName(t.costBasis) }));
+                "Cost={s} ({s})", .{ if (file.scope == .ancestry) "Selected ancestry" else "Whole file", @tagName(file.format), file.entries, file.projectionEntries, kinds.assistant, kinds.toolResult, kinds.usage, kinds.compaction, kinds.branch_summary, t.tokens.total, t.tokens.input, t.tokens.output, t.tokens.cacheRead, t.tokens.cacheWrite, t.usageComplete, cost, @tagName(t.costBasis) }));
             if (detail) |grouped| try tui.render.modelUsage(io, grouped.byModel);
         }
         return;

@@ -147,7 +147,7 @@ pub const Builder = struct {
 
 pub const File = struct {
     format: enum { native, pi } = .native,
-    scope: enum { whole_file } = .whole_file,
+    scope: enum { whole_file, ancestry } = .whole_file,
     entries: usize = 0,
     projectionEntries: usize = 0,
     byKind: Counts = .{},

@@ -459,8 +459,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         return error.ConflictingSessions;
     if (result.by_model and result.session_stats == null) return error.MissingSessionSource;
     if (result.session_stats != null and (result.list_branches != null or result.command != null or result.list_models or result.print or result.event_format != null or result.prompt_templates.items.len != 0)) return error.ConflictingSessions;
-    if ((result.list_branches != null or result.session_stats != null) and (result.mode == .rpc or result.list_sessions or result.resume_session or result.session_leaf != null or result.session_id != null or result.session != null or result.fork != null or result.continue_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive or result.export_path != null or result.archive_path != null)) return error.ConflictingSessions;
-    if (result.session_leaf != null and result.view_session == null and result.session == null and result.fork == null and result.archive_path == null and result.export_path == null) return error.MissingSessionSource;
+    if ((result.list_branches != null or result.session_stats != null) and (result.mode == .rpc or result.list_sessions or result.resume_session or (result.list_branches != null and result.session_leaf != null) or result.session_id != null or result.session != null or result.fork != null or result.continue_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive or result.export_path != null or result.archive_path != null)) return error.ConflictingSessions;
+    if (result.session_leaf != null and result.view_session == null and result.session_stats == null and result.session == null and result.fork == null and result.archive_path == null and result.export_path == null) return error.MissingSessionSource;
     if (result.session_id != null and (result.session != null or result.continue_session or result.resume_session or result.list_sessions or result.archive_path != null or result.export_path != null)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
@@ -525,7 +525,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --session <path|id>        Session file or id
         \\  --list-branches <file>     Show only branch IDs, not contents
         \\  --view-session <file>      Read projected text or JSONL without starting a provider
-        \\  --session-stats <file>     Audit recorded usage across the entire file; --mode json for details
+        \\  --session-stats <file>     Audit all rows or one --session-leaf ancestry; --mode json for details
         \\  --by-model                Include recorded provider/API/model IDs with --session-stats
         \\  --session-leaf <entry>     Use one source ancestry in a derived session
         \\  --session-id <id>          Open exact ID or create it; can name a new fork
