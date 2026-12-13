@@ -77,6 +77,7 @@ pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Skill {
 }
 
 fn loadMarkdown(gpa: Allocator, io: Io, path: []const u8, flat: bool) !?Skill {
+    if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidSkillPath;
     if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
     const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
     errdefer gpa.free(content);
@@ -231,29 +232,71 @@ pub fn filterByNames(gpa: Allocator, skills: []Skill, allow: []const []const u8)
     return gpa.dupe(Skill, skills[0..count]);
 }
 
-pub fn summarize(gpa: Allocator, skills: []const Skill) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    for (skills) |s| {
-        const doc = markdown.parse(s.content);
-        if (doc.manual_only) continue;
-        if (out.items.len == 0) try out.appendSlice(gpa, "# Available skills\nRead the corresponding SKILL.md only when applicable.\n");
-        // Legacy native skills can lack front matter. Keep their names and
-        // paths visible without promoting the first body line to metadata.
-        if (!doc.has_description) {
-            try out.print(gpa, "- **{s}** ({s})\n", .{ s.name, s.path });
-            continue;
-        }
-        const description = try doc.describe(gpa, 1024);
-        defer gpa.free(description);
-        // Keep one catalog line per skill; a multiline description is not
-        // another system message or a new section of the instructions.
-        for (description) |*ch| if (ch.* < 0x20 or ch.* == 0x7f) {
-            ch.* = ' ';
+pub const Reader = enum { read, bash };
+
+/// Serialize one metadata field, not the skill's Markdown body. Keep even
+/// unusual filenames on one line and unable to introduce a new XML node.
+fn appendXml(out: *std.ArrayList(u8), a: Allocator, value: []const u8) !void {
+    var start: usize = 0;
+    for (value, 0..) |c, i| {
+        const escaped: []const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            0...31, 127 => " ",
+            else => continue,
         };
-        try out.print(gpa, "- **{s}**: {s} ({s})\n", .{ s.name, description, s.path });
+        try out.appendSlice(a, value[start..i]);
+        try out.appendSlice(a, escaped);
+        start = i + 1;
     }
-    return out.toOwnedSlice(gpa);
+    try out.appendSlice(a, value[start..]);
+}
+
+pub fn invocation(a: Allocator, skill: Skill, cwd: []const u8, args: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "<skill name=\"");
+    try appendXml(&out, a, skill.name);
+    try out.appendSlice(a, "\" location=\"");
+    try appendXml(&out, a, skill.path);
+    try out.appendSlice(a, "\">\nReferences are relative to ");
+    try appendXml(&out, a, std.fs.path.dirname(skill.path) orelse cwd);
+    try out.print(a, ".\n\n{s}\n</skill>\n\n{s}", .{ markdown.parse(skill.content).body, args });
+    return out.toOwnedSlice(a);
+}
+
+pub fn summarize(gpa: Allocator, skills: []const Skill) ![]u8 {
+    return summarizeFor(gpa, skills, .read);
+}
+
+pub fn summarizeFor(a: Allocator, skills: []const Skill, reader: Reader) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (skills) |skill| {
+        const doc = markdown.parse(skill.content);
+        if (doc.manual_only) continue;
+        if (out.items.len == 0) {
+            try out.print(a, "When a task matches a skill, use {s} to read its file. Resolve relative references from its directory.\n<available_skills>\n", .{@tagName(reader)});
+        }
+        try out.appendSlice(a, "  <skill>\n    <name>");
+        try appendXml(&out, a, skill.name);
+        try out.appendSlice(a, "</name>\n    <description>");
+        // Legacy native skills may lack metadata. Never promote their
+        // first body line to a system instruction.
+        if (doc.has_description) {
+            const description = try doc.describe(a, 1024);
+            defer a.free(description);
+            try appendXml(&out, a, description);
+        }
+        try out.appendSlice(a, "</description>\n    <location>");
+        try appendXml(&out, a, skill.path);
+        try out.appendSlice(a, "</location>\n  </skill>\n");
+    }
+    if (out.items.len > 0) try out.appendSlice(a, "</available_skills>");
+    return out.toOwnedSlice(a);
 }
 
 test "discover skills from temp dir" {

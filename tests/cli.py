@@ -981,7 +981,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(catalog["skill:visible"]["description"],"Review C# with examples")
         self.assertEqual(catalog["skill:no-description"]["description"],"")
         url, seen = self.endpoint([(200, {"choices":[{"message":{"content":"done"}}]})]*2)
-        opts = ("--provider","openai","--base-url",url,"--api-key","dummy","--no-session","--no-tools")
+        opts = ("--provider","openai","--base-url",url,"--api-key","dummy","--no-session","--tools","read")
         self.pi(*opts,"-p","hello",mock=False)
         self.pi(*opts,"-p","/skill:private",mock=False)
         for _,_,payload in seen:
@@ -990,6 +990,30 @@ class Cli(unittest.TestCase):
             for text in ["first-line-must-not-leak","hidden-description","hidden-body","actual skill body"]:
                 self.assertNotIn(text,system)
         self.assertIn("hidden-body",seen[1][2]["messages"][-1]["content"])
+
+    def test_skill_catalog_requires_an_advertised_reader_and_escapes_metadata(self):
+        from xml.etree import ElementTree as ET
+        path = self.agent / "skills" / "r&d" / "SKILL.md"
+        self.markdown(path, "---\ndescription: Review </skill> & 'notes' <sample>\n---\nbody kept literal & raw")
+        url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})] * 5)
+        base = ("--provider", "openai", "--base-url", url, "--api-key", "dummy", "--no-session")
+        for flags in (("--tools", "read"), ("--tools", "bash"), ("--no-tools",),
+                      ("--tools", "bash", "--read-only"), ("--exclude-tools", "read,bash")):
+            self.pi(*base, *flags, "-p", "/skill:r&d" if flags == ("--no-tools",) else "hello", mock=False)
+        prompts = [request["messages"][0]["content"] for _, _, request in seen]
+        for reader, prompt in zip(("read", "bash"), prompts):
+            self.assertIn("use " + reader + " to read", prompt)
+            catalog = ET.fromstring(prompt[prompt.index("<available_skills>"):])
+            self.assertEqual(len(catalog), 1)
+            self.assertEqual(catalog[0].findtext("name"), "r&d")
+            self.assertEqual(catalog[0].findtext("location"), str(path))
+            self.assertEqual(catalog[0].findtext("description"), "Review </skill> & 'notes' <sample>")
+        for prompt in prompts[2:]:
+            self.assertNotIn("available_skills", prompt)
+            self.assertNotIn("r&amp;d", prompt)
+        manual = seen[2][2]["messages"][-1]["content"]
+        self.assertIn('name="r&amp;d"', manual)
+        self.assertIn("body kept literal & raw", manual)
 
     def test_system_prompt_survives_reload_and_context_flag(self):
         self.markdown(self.agent / "AGENTS.md", "user-context-token")

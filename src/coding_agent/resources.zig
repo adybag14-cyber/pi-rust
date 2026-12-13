@@ -14,6 +14,7 @@ pub const Options = struct {
     trusted: bool = false,
     no_context_files: bool = false,
     no_skills: bool = false,
+    skill_reader: ?skills.Reader = null,
     no_prompt_templates: bool = false,
     skill_args: []const []const u8 = &.{},
     template_args: []const []const u8 = &.{},
@@ -197,7 +198,7 @@ pub const Snapshot = struct {
             .system_override = override,
             .append_system = bundle.append_system,
             .extra_appends = extra,
-            .skills_summary = try skills.summarize(a, inv.found.items),
+            .skills_summary = if (opts.skill_reader) |reader| try skills.summarizeFor(a, inv.found.items, reader) else "",
         });
         return .{ .arena = arena, .opts = opts, .cwd = cwd, .agent_dir = agent_dir, .commands = inv.commands.items, .templates = inv.templates.items, .found = inv.found.items, .context_count = bundle.files.len, .context_prompt = ctx, .base = base };
     }
@@ -222,7 +223,7 @@ pub const Snapshot = struct {
         if (std.mem.startsWith(u8, name, "skill:")) {
             for (self.found) |skill| {
                 if (!eq(name["skill:".len..], skill.name)) continue;
-                return try std.fmt.allocPrint(gpa, "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>\n\n{s}", .{ skill.name, skill.path, std.fs.path.dirname(skill.path) orelse self.cwd, markdown.parse(skill.content).body, args });
+                return try skills.invocation(gpa, skill, self.cwd, args);
             }
             return error.UnknownSkill;
         }

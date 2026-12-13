@@ -280,10 +280,20 @@ fn start(init: std.process.Init) !void {
 
     if (cli.name) |n| try sess.setName(n);
 
+    // Tool filter (--no-builtin-tools disables the built-in suite)
+    const selected = settings.tools orelse &coding.settings.default_tools;
+    const tool_filter = agent.tools.ToolFilter{
+        .allow = if (cli.tools) |names| try coding.settings.resolveTools(arena, selected, names) else selected,
+        .exclude = cli.exclude_tools,
+        .no_tools = cli.no_tools or cli.no_builtin_tools,
+        .read_only = cli.read_only,
+    };
+
     var snapshot = try coding.resources.Snapshot.load(gpa, io, cwd, agent_dir, .{
         .trusted = trust_project,
         .no_context_files = cli.no_context_files,
         .no_skills = cli.no_skills,
+        .skill_reader = if (tool_filter.isEnabled("read")) .read else if (tool_filter.isEnabled("bash")) .bash else null,
         .no_prompt_templates = cli.no_prompt_templates,
         .skill_args = cli.skills.items,
         .template_args = cli.prompt_templates.items,
@@ -318,15 +328,6 @@ fn start(init: std.process.Init) !void {
     }
 
     if (pictures.items.items.len != 0 and cli.messages.items.len == 0) try cli.messages.append(arena, "Describe the attached image(s).");
-    // Tool filter (--no-builtin-tools disables the built-in suite)
-    const selected = settings.tools orelse &coding.settings.default_tools;
-    const tool_filter = agent.tools.ToolFilter{
-        .allow = if (cli.tools) |names| try coding.settings.resolveTools(arena, selected, names) else selected,
-        .exclude = cli.exclude_tools,
-        .no_tools = cli.no_tools or cli.no_builtin_tools,
-        .read_only = cli.read_only,
-    };
-
     var shell_env = if (tool_filter.isEnabled("bash")) try agent.tools.shellEnvironment(gpa, environ) else null;
     defer if (shell_env) |*env| env.deinit();
     if (shell_env) |*env| {
