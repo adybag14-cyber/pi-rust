@@ -2,15 +2,45 @@
 const std = @import("std");
 const session_mod = @import("../agent/session.zig");
 
+/// All output, including metadata and tool arguments, is inert escaped text.
+pub fn writeFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, source: ?[]const u8, path: []const u8) !void {
+    const ext = std.fs.path.extension(path);
+    if (!std.ascii.eqlIgnoreCase(ext, ".html") and !std.ascii.eqlIgnoreCase(ext, ".htm")) return error.ExpectedHtmlPath;
+    if (source) |input| {
+        const dir = std.Io.Dir.cwd();
+        const output_real = dir.realPathFileAlloc(io, path, gpa) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (output_real) |output| {
+            defer gpa.free(output);
+            const input_real = try dir.realPathFileAlloc(io, input, gpa);
+            defer gpa.free(input_real);
+            if (std.ascii.eqlIgnoreCase(input_real, output)) return error.ExportWouldOverwriteSession;
+        }
+    }
+    const html = try exportHtml(gpa, sess);
+    defer gpa.free(html);
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
+        .replace = true,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer file.deinit(io);
+    try file.file.writePositionalAll(io, html, 0);
+    try file.replace(io);
+}
+
 pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     try out.appendSlice(gpa,
         \\<!DOCTYPE html>
-        \\<html><head><meta charset="utf-8"><title>pi session
+        \\<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        \\<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+        \\<title>pi session:&#32;
     );
-    try out.appendSlice(gpa, sess.id);
+    try appendEscaped(gpa, &out, sess.id);
     try out.appendSlice(gpa,
         \\</title>
         \\<style>
@@ -21,7 +51,7 @@ pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u
         \\pre{white-space:pre-wrap;word-break:break-word;margin:0}
         \\h1{font-size:1.25rem}
         \\</style></head><body>
-        \\<h1>pi session 
+        \\<h1>pi session&#32;
     );
     try appendEscaped(gpa, &out, sess.id);
     if (sess.name.len > 0) {
@@ -30,16 +60,24 @@ pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u
     }
     try out.appendSlice(gpa, "</h1>\n");
 
-    for (sess.entries.items) |e| {
+    const branch = try sess.branchEntries(gpa);
+    defer gpa.free(branch);
+    for (branch) |e| {
         try out.appendSlice(gpa, "<div class=\"msg\"><div class=\"role ");
-        try out.appendSlice(gpa, e.role);
+        try appendEscaped(gpa, &out, e.role);
         try out.appendSlice(gpa, "\">");
         try appendEscaped(gpa, &out, e.role);
-        const small = try std.fmt.allocPrint(gpa, " <small>({s})</small></div><pre>", .{e.id});
-        defer gpa.free(small);
-        try out.appendSlice(gpa, small);
+        try out.appendSlice(gpa, " <small>(");
+        try appendEscaped(gpa, &out, e.id);
+        try out.appendSlice(gpa, ")</small></div><pre>");
         try appendEscaped(gpa, &out, e.content);
-        try out.appendSlice(gpa, "</pre></div>\n");
+        try out.appendSlice(gpa, "</pre>");
+        if (e.tool_calls_json) |calls| {
+            try out.appendSlice(gpa, "<details><summary>Tool calls</summary><pre>");
+            try appendEscaped(gpa, &out, calls);
+            try out.appendSlice(gpa, "</pre></details>");
+        }
+        try out.appendSlice(gpa, "</div>\n");
     }
 
     try out.appendSlice(gpa, "</body></html>\n");
@@ -68,4 +106,20 @@ test "export html contains messages" {
     try std.testing.expect(std.mem.indexOf(u8, html, "Hello") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "&lt;world&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "html-1") != null);
+}
+
+test "export escapes session metadata, attributes and IDs; excludes sibling branches" {
+    const gpa = std.testing.allocator;
+    var s = try session_mod.Session.parseJsonl(gpa,
+        \\{"type":"header","id":"</title><i>","cwd":".","tipId":"<tag>"}
+        \\{"type":"message","id":"other","parentId":null,"role":"user","content":"private branch"}
+        \\{"type":"message","id":"<tag>","parentId":null,"role":"a\" b","content":"hello"}
+    );
+    defer s.deinit();
+    const html = try exportHtml(gpa, &s);
+    defer gpa.free(html);
+    for ([_][]const u8{ "</title><i>", "<tag>", "a\" b", "private branch" }) |raw| {
+        try std.testing.expect(std.mem.indexOf(u8, html, raw) == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, html, "&lt;tag&gt;") != null);
 }

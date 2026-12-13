@@ -38,6 +38,23 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd = try std.process.currentPathAlloc(io, arena);
 
+    // Upstream export is a local file operation, not a model request. Preserve
+    // the older --session INPUT --export OUTPUT spelling as well.
+    if (cli.export_path) |ep| {
+        const upstream_export = cli.session == null and std.ascii.eqlIgnoreCase(std.fs.path.extension(ep), ".jsonl");
+        const local_export = cli.session != null and cli.messages.items.len == 0 and cli.file_args.items.len == 0 and cli.prompt_templates.items.len == 0;
+        if (upstream_export or local_export) {
+            if (cli.messages.items.len > 1) return error.ExpectedSingleOutputPath;
+            const input = if (upstream_export) ep else try agent.session.resolvePath(arena, io, try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir), cli.session.?);
+            const output = if (local_export) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
+            var archived = try agent.session.Session.load(gpa, io, input);
+            defer archived.deinit();
+            try coding.export_html.writeFile(gpa, io, &archived, input, output);
+            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Exported to: {s}", .{output}));
+            return;
+        }
+    }
+
     // Agent dir
     const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch null;
 
@@ -310,9 +327,7 @@ pub fn main(init: std.process.Init) !void {
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
         }
-        const html = try coding.export_html.exportHtml(gpa, sess);
-        defer gpa.free(html);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ep, .data = html });
+        try coding.export_html.writeFile(gpa, io, sess, store.path, ep);
         try store.save(io);
         return;
     }

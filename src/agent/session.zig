@@ -69,6 +69,7 @@ pub const Session = struct {
     index: std.StringHashMapUnmanaged(usize) = .empty,
     dirty: bool = false,
     saved_hash: ?[32]u8 = null,
+    foreign_source: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, id: []const u8, cwd: []const u8) !Session {
         const id_copy = try gpa.dupe(u8, id);
@@ -243,6 +244,7 @@ pub const Session = struct {
     }
 
     fn write(self: *const Session, io: Io, path: []const u8, replace: bool) ![32]u8 {
+        if (self.foreign_source) return error.ReadOnlyImport;
         const data = try self.toJsonl(self.gpa);
         defer self.gpa.free(data);
         if (data.len > max_session_bytes) return error.SessionTooLarge;
@@ -283,6 +285,9 @@ pub const Session = struct {
             const typ = try string(obj, "type");
             const id = try string(obj, "id");
             if (id.len == 0) return error.InvalidSession;
+            if (session == null and std.mem.eql(u8, typ, "session")) {
+                return @import("pi_session.zig").project(gpa, raw);
+            }
             if (std.mem.eql(u8, typ, "header")) {
                 if (session != null) return error.InvalidSession;
                 session = try Session.init(gpa, id, try string(obj, "cwd"));
@@ -443,7 +448,7 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Ses
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
         const typ = string(obj, "type") catch continue;
-        if (!std.mem.eql(u8, typ, "header")) continue;
+        if (!std.mem.eql(u8, typ, "header") and !std.mem.eql(u8, typ, "session")) continue;
         const id = string(obj, "id") catch continue;
         if (id.len == 0) continue;
         const name = (optionalString(obj, "name") catch continue) orelse "";
@@ -571,6 +576,17 @@ pub const Store = struct {
             else => return err,
         };
         errdefer loaded.deinit();
+        if (loaded.foreign_source and persist) {
+            // Never rewrite an upstream extension-rich session as a flat native file.
+            const id = try generateSessionId(gpa, io);
+            defer gpa.free(id);
+            var derived = try loaded.fork(gpa, id);
+            errdefer derived.deinit();
+            const new_path = try newSessionPath(gpa, self.dir, id);
+            loaded.deinit();
+            self.swap(derived, new_path, false);
+            return true;
+        }
         const new_path = if (persist) try gpa.dupe(u8, path) else null;
         self.swap(loaded, new_path, true);
         return true;

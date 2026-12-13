@@ -96,5 +96,38 @@ class Cli(unittest.TestCase):
             self.assertEqual(path.read_bytes(), raw)
 
 
+    def test_export_import_pi_v3_is_offline_and_preserves_source(self):
+        source = self.root / "archive.jsonl"
+        rows = [
+            {"type": "session", "id": "v3", "version": 3, "cwd": "."},
+            {"type": "message", "id": "1", "parentId": None,
+             "message": {"role": "user", "content": "obsolete"}},
+            {"type": "message", "id": "2", "parentId": "1",
+             "message": {"role": "assistant", "content": [
+                 {"type": "thinking", "thinking": "private text"},
+                 {"type": "text", "text": "reply <&>"},
+             ]}},
+            {"type": "context_edit", "id": "3", "parentId": "2",
+             "targetId": "1", "replacement": None},
+        ]
+        source.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        original = source.read_bytes()
+        self.pi("--offline", "--export", source.name, mock=False)
+        html = (self.root / "pi-session-archive.html").read_text(encoding="utf-8")
+        self.assertIn("reply &lt;&amp;&gt;", html)
+        self.assertNotIn("private text", html)
+        self.assertNotIn("obsolete", html)
+        self.pi("--export", source.name, "out.html", mock=False)
+        self.pi("--session", source.name, "--export", "other.html", mock=False)
+        self.assertEqual((self.root / "out.html").read_bytes(), (self.root / "other.html").read_bytes())
+        self.pi("--export", source.name, source.name, mock=False, ok=False)
+        self.pi("--session", source.name, "-p", "carry on")
+        self.assertEqual(original, source.read_bytes())
+        derived, = self.store.glob("*.jsonl")
+        native = self.rows(derived)
+        self.assertEqual(native[1]["content"], "reply <&>")
+        self.assertEqual(native[2]["content"], "carry on")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

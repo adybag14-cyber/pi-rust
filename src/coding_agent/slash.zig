@@ -106,9 +106,10 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "export")) {
         const path = if (arg.len > 0) arg else "session.html";
-        const html = try export_html.exportHtml(ctx.gpa, ctx.sess);
-        defer ctx.gpa.free(html);
-        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = html });
+        export_html.writeFile(ctx.gpa, ctx.io, ctx.sess, if (ctx.store) |store| store.path else null, path) catch |err| {
+            try tui_render.printLine(ctx.io, @errorName(err));
+            return .handled;
+        };
         const msg = try std.fmt.allocPrint(ctx.gpa, "Exported to {s}", .{path});
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);
