@@ -65,6 +65,7 @@ pub fn readWithDraft(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, hi
         .bindings = bindings,
         .commands = commands,
         .columns = keyboard.columns,
+        .rows = keyboard.rows,
         .initial_literal = initial_literal,
     });
     errdefer a.free(message.text);

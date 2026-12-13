@@ -605,6 +605,8 @@ class Cli(unittest.TestCase):
             import time
             session = ["--resume"] if resume else ["--session", "windows.jsonl"]
             master, slave = pty.openpty()
+            if hasattr(termios, "tcsetwinsize"):
+                termios.tcsetwinsize(slave, (24, 80))
             before = termios.tcgetattr(slave)
             output = bytearray()
             try:
@@ -633,6 +635,23 @@ class Cli(unittest.TestCase):
                 if master is not None:
                     os.close(master)
         return bytes(output)
+
+    def test_fullscreen_multiline_navigation_sends_one_literal_turn(self):
+        self.answers("first", "second")
+        keys = (b"prior\r"                     # remains out of the literal editor
+                b"/quit\x1b\rX\x1b\rabc"        # type three logical lines
+                b"\x1b[A\x1b[A\x05!\r"         # edit the first and submit from above
+                b"drop\x1b\rme\x1b[A\x03"      # cancel a multiline draft
+                b"/quit\r")
+        out = self.run_fullscreen_keys(keys)
+        users = [e["content"] for e in self.rows(self.root / "windows.jsonl") if e.get("role") == "user"]
+        self.assertEqual(users, ["prior", "/quit!\nX\nabc"], out[-1024:])
+        if os.name == "posix":
+            import termios
+            if hasattr(termios, "tcsetwinsize"):
+                self.assertIn(b": abc", out)
+                self.assertIn(b"\x1b[2B", out)  # leave below the last draft line
+        self.assertIn(b"\x1b[?1049l", out)
 
     def test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text(self):
         self.pi("--name", "target-λ", "-p", "start")

@@ -50,6 +50,7 @@ pub fn writeConsole(bytes: []const u8) !void {
 const Posix = struct {
     saved: std.posix.termios,
     columns: usize,
+    rows: usize,
 
     pub fn enter(io: Io) ?Posix {
         const handle = Io.File.stdin().handle;
@@ -74,7 +75,7 @@ const Posix = struct {
             .arg = &size,
         } }) catch return null;
         std.posix.tcsetattr(handle, .NOW, next) catch return null;
-        return .{ .saved = saved, .columns = if (size.col > 0) size.col else 80 };
+        return .{ .saved = saved, .columns = if (size.col > 0) size.col else 80, .rows = @max(1, size.row) };
     }
 
     fn interrupt(reader: *Io.Reader) !bool {
@@ -104,6 +105,7 @@ const Windows = struct {
 
     saved: u32,
     columns: usize,
+    rows: usize,
 
     // The line reader and editor consume bytes one scalar at a time. Retain
     // the rest of a console burst across consecutive interactive prompts.
@@ -139,10 +141,11 @@ const Windows = struct {
         var info: Info = undefined;
         if (GetConsoleScreenBufferInfo(stdout, &info) == 0) return null;
         const width = @as(i32, info.window.right) - info.window.left + 1;
-        if (width <= 0) return null;
+        const height = @as(i32, info.window.bottom) - info.window.top + 1;
+        if (width <= 0 or height <= 0) return null;
         const next = (input & ~@as(u32, processed | line | echo)) | vt_input;
         if (SetConsoleMode(stdin, next) == 0) return null;
-        return .{ .saved = input, .columns = @intCast(width) };
+        return .{ .saved = input, .columns = @intCast(width), .rows = @intCast(height) };
     }
 
     const ConsoleEvent = extern struct {
@@ -178,6 +181,7 @@ const Windows = struct {
 
 const Unsupported = struct {
     columns: usize = 80,
+    rows: usize = 1,
     pub fn enter(_: Io) ?Unsupported {
         return null;
     }
