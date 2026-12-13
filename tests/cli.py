@@ -2921,6 +2921,7 @@ class Cli(unittest.TestCase):
             try:
                 submit("prompt", message="begin")
                 self.assertEqual(wait_for("response", "prompt")["data"]["disposition"], "started")
+                self.assertEqual(wait_for("message_update")["assistantMessageEvent"]["type"], "text_start")
                 self.assertEqual(wait_for("message_update")["assistantMessageEvent"]["delta"], "part")
                 submit("set_steering_mode", mode="all")
                 submit("steer", message="a")
@@ -3036,6 +3037,17 @@ class Cli(unittest.TestCase):
         start, = [e["message"] for e in rows if e["type"] == "message_start" and e["message"]["role"] == "assistant"]
         end, = [e["message"] for e in rows if e["type"] == "message_end" and e["message"]["role"] == "assistant"]
         self.assertLess(len(updates), 100)
+        self.assertEqual(start["stopReason"], "pending")
+        self.assertEqual(updates[0]["assistantMessageEvent"]["type"], "text_start")
+        self.assertEqual(updates[0]["message"]["content"][0]["text"], "")
+        self.assertEqual(updates[-1]["assistantMessageEvent"]["type"], "text_end")
+        self.assertEqual(updates[-1]["assistantMessageEvent"]["content"], "".join(tokens))
+        self.assertEqual(end["stopReason"], "stop")
+        for frame in updates:
+            self.assertEqual(frame["message"]["stopReason"], "pending")
+            self.assertEqual(frame["assistantMessageEvent"]["contentIndex"], 0)
+            self.assertEqual(frame["assistantMessageEvent"]["partial"], frame["message"])
+        updates = updates[1:-1]
         self.assertEqual(updates[0]["assistantMessageEvent"]["delta"], tokens[0])
         text = ""
         for frame in updates:
@@ -3052,6 +3064,26 @@ class Cli(unittest.TestCase):
         self.assertEqual(end["content"][0]["text"], text)
         self.assertEqual(end["usage"]["totalTokens"], 18)
         self.assertGreaterEqual(end["durationMs"], 0)
+
+    def test_streamed_multi_tool_blocks_follow_text_and_precede_execution(self):
+        self.answers({"chunks": ["check", "ing"], "tool_calls": [
+            {"id": "x", "name": "ls", "arguments": {}},
+            {"id": "y", "name": "read", "arguments": {"path": "unused.txt"}}]}, "after")
+        p = self.pi("--mode", "json", "--event-format", "pi", "--stream", "--no-tools", "--no-session", "hello")
+        rows = [json.loads(line) for line in p.stdout.splitlines()]
+        first_tool = next(i for i, row in enumerate(rows) if row["type"] == "tool_execution_start")
+        frames = [x["assistantMessageEvent"] for x in rows[:first_tool] if x["type"] == "message_update"]
+        self.assertEqual([e["type"] for e in frames], [
+            "text_start", "text_delta", "text_delta", "text_end",
+            "toolcall_start", "toolcall_end", "toolcall_start", "toolcall_end"])
+        self.assertEqual([e["contentIndex"] for e in frames], [0, 0, 0, 0, 1, 1, 2, 2])
+        self.assertEqual([e["toolCall"]["id"] for e in frames if e["type"] == "toolcall_end"], ["x", "y"])
+        for frame in frames:
+            self.assertEqual(frame["partial"]["stopReason"], "pending")
+            self.assertEqual(len(frame["partial"]["content"]), frame["contentIndex"] + 1)
+        self.assertEqual(frames[3]["content"], "checking")
+        self.assertTrue(all(row["isError"] for row in rows if row["type"] == "tool_execution_end"))
+        self.assertFalse((self.root / "unused.txt").exists())
 
     def test_stream_chat_fragments_and_no_partial_execution(self):
         def part(delta, reason=None):
@@ -3079,8 +3111,12 @@ class Cli(unittest.TestCase):
         self.assertEqual((self.root / "safe.txt").read_text(), "fixture")
         self.assertEqual(seen[1][2]["messages"][-1]["tool_call_id"], "c1")
         events = [json.loads(line) for line in p.stdout.splitlines()]
-        self.assertEqual([e["assistantMessageEvent"]["delta"] for e in events
-                          if e["type"] == "message_update"], ["do", "ne"])
+        updates = [e["assistantMessageEvent"] for e in events if e["type"] == "message_update"]
+        self.assertEqual([e["type"] for e in updates], [
+            "toolcall_start", "toolcall_end", "text_start", "text_delta", "text_delta", "text_end"])
+        self.assertEqual(updates[1]["toolCall"]["arguments"], {"path": "safe.txt", "content": "fixture"})
+        self.assertEqual(updates[1]["toolCall"], updates[1]["partial"]["content"][0])
+        self.assertEqual([e["delta"] for e in updates if e["type"] == "text_delta"], ["do", "ne"])
         self.assertEqual(sum(e["type"] == "message_start" for e in events), 4)
         self.assertEqual(sum(e["type"] == "message_end" for e in events), 4)
         self.assertEqual(events[-1]["type"], "agent_end")

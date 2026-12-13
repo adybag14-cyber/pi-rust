@@ -616,6 +616,7 @@ pub const Server = struct {
     fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
         var events = Events{
+            .stream_enabled = self.live.agent_cfg.stream,
             .arena = arena,
             .io = io,
             .queue = &self.queue,
@@ -651,6 +652,7 @@ const Events = struct {
     err: ?anyerror = null,
     messages: std.ArrayList(Message) = .empty,
     previous: ?usize = null,
+    stream_enabled: bool = false,
     streaming: bool = false,
     api: []const u8,
     provider: []const u8,
@@ -668,11 +670,52 @@ const Events = struct {
             .model = self.model,
             .timestamp = self.started_ms,
             .content = block,
-            .stopReason = "stop",
+            .stopReason = "pending",
             .usage = .{ .cost = .{} },
             .piZigUsageKnown = false,
             .piZigCostKnown = false,
         };
+    }
+
+    fn publish(self: *Events, msg: Message, event: anytype) !void {
+        try send(self.io, .{ .type = "message_update", .message = msg, .assistantMessageEvent = event });
+    }
+
+    fn textEnd(self: *Events) !void {
+        try self.update(true);
+        var block: [1]Block = undefined;
+        const msg = self.provisional(self.partial.items, &block);
+        try self.publish(msg, .{
+            .type = "text_end",
+            .contentIndex = @as(usize, 0),
+            .content = self.partial.items,
+            .partial = msg,
+        });
+        self.streaming = false;
+        self.started_ms = null;
+        self.partial.clearRetainingCapacity();
+    }
+
+    /// Publish only validated calls, never provider argument fragments.
+    /// Cumulative snapshots amplify large parallel batches; above the
+    /// nominal 8 MiB budget, deliver those blocks only via message_end.
+    fn tools(self: *Events, final: Message, raw_len: usize, started: bool) !void {
+        var partial = final;
+        partial.stopReason = "pending";
+        partial.durationMs = null;
+        partial.usage = .{ .cost = .{} };
+        partial.piZigUsageKnown = false;
+        partial.piZigCostKnown = false;
+        const prefix = if (final.content.len > 0 and eq(final.content[0].type, "text")) @as(usize, 1) else 0;
+        partial.content = final.content[0..prefix];
+        if (!started) try send(self.io, .{ .type = "message_start", .message = partial });
+        const count = final.content.len - prefix;
+        if (count == 0 or count > 128 or raw_len > (8 * 1024 * 1024) / (4 * count)) return;
+        for (final.content[prefix..], prefix..) |call, i| {
+            partial.content = final.content[0 .. i + 1];
+            try self.publish(partial, .{ .type = "toolcall_start", .contentIndex = i, .partial = partial });
+            try self.publish(partial, .{ .type = "toolcall_end", .contentIndex = i, .partial = partial, .toolCall = call });
+        }
     }
 
     /// Pi clients may use either the cumulative message or incremental delta.
@@ -685,15 +728,11 @@ const Events = struct {
         if (!flush and self.sent >= 256 and delta.len < self.sent / 4) return;
         var block: [1]Block = undefined;
         const msg = self.provisional(text, &block);
-        try send(self.io, .{
-            .type = "message_update",
-            .message = msg,
-            .assistantMessageEvent = .{
-                .type = "text_delta",
-                .contentIndex = @as(usize, 0),
-                .delta = delta,
-                .partial = msg,
-            },
+        try self.publish(msg, .{
+            .type = "text_delta",
+            .contentIndex = @as(usize, 0),
+            .delta = delta,
+            .partial = msg,
         });
         self.sent = text.len;
     }
@@ -791,6 +830,7 @@ const Events = struct {
                 var block: [1]Block = undefined;
                 const msg = self.provisional("", &block);
                 try send(self.io, .{ .type = "message_start", .message = msg });
+                try self.publish(msg, .{ .type = "text_start", .contentIndex = @as(usize, 0), .partial = msg });
                 self.streaming = true;
             }
             if (event.text.len > ai.transport.max_response_bytes - self.partial.items.len) return error.ResponseTooLarge;
@@ -811,12 +851,11 @@ const Events = struct {
         if (event.kind == .tool_result) {
             try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content, .details = event.details }, .isError = event.is_error });
         }
-        if (self.streaming and event.kind == .assistant) {
-            try self.update(true);
-            self.streaming = false;
-            self.started_ms = null;
-            self.partial.clearRetainingCapacity();
-        } else try send(self.io, .{ .type = "message_start", .message = message });
+        const started = self.streaming and event.kind == .assistant;
+        if (started) try self.textEnd();
+        if (self.stream_enabled and event.kind == .assistant and e.tool_calls_json != null) {
+            try self.tools(message, e.tool_calls_json.?.len + e.content.len, started);
+        } else if (!started) try send(self.io, .{ .type = "message_start", .message = message });
         try send(self.io, .{ .type = "message_end", .message = message });
     }
 };
