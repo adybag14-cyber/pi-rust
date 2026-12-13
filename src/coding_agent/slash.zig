@@ -87,7 +87,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         const cost = if (stats.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{stats.cost.float}) catch "out of range" else "unknown";
         const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}\n" ++
             "active context={d}  user={d} assistant={d}  tool calls={d} results={d}\n" ++
-            "tokens={d} (input={d} output={d} cache read={d} write={d}; usage reported={d}/{d})  cost={s}", .{ stats.sessionId, if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)", stats.totalMessages, ctx.sess.lastEntryId() orelse "none", stats.activeContextEntries, stats.userMessages, stats.assistantMessages, stats.toolCalls, stats.toolResults, stats.tokens.total, stats.tokens.input, stats.tokens.output, stats.tokens.cacheRead, stats.tokens.cacheWrite, stats.usageRecords, stats.assistantMessages, cost });
+            "tokens={d} (input={d} output={d} cache read={d} write={d}; usage reported={d}/{d})  cost={s} ({s})", .{ stats.sessionId, if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)", stats.totalMessages, ctx.sess.lastEntryId() orelse "none", stats.activeContextEntries, stats.userMessages, stats.assistantMessages, stats.toolCalls, stats.toolResults, stats.tokens.total, stats.tokens.input, stats.tokens.output, stats.tokens.cacheRead, stats.tokens.cacheWrite, stats.usageRecords, stats.assistantMessages, cost, @tagName(stats.costBasis) });
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);
         return .handled;

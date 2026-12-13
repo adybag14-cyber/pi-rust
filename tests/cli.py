@@ -1015,6 +1015,7 @@ class Cli(unittest.TestCase):
         )
         self.assertAlmostEqual(events[-1]["data"]["cost"], 0.62)
         self.assertEqual(events[-1]["data"]["providerBilledRecords"], 2)
+        self.assertEqual(events[-1]["data"]["costBasis"], "reported")
         replies = [x["message"] for x in self.rows(self.root / "priced.jsonl")
                    if x.get("message", {}).get("role") == "assistant"]
         self.assertEqual([x["model"] for x in replies], ["mock", "updated"])
@@ -1611,6 +1612,44 @@ class Cli(unittest.TestCase):
             self.assertNotIn("cost", model)
             self.assertNotIn("contextWindow", model)
         self.assertEqual(seen, [])
+
+    def test_record_once_estimates_from_model_rates_and_never_apply_after_switch(self):
+        reply = {"choices": [{"message": {"content": "ok"}}], "usage": {
+            "prompt_tokens": 21, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 3}}}
+        url, seen = self.endpoint([(200, reply)] * 2)
+        rates = {"input": 2, "output": 3, "cacheRead": 1, "tiers": [
+            {"inputTokensAbove": 20, "input": 5, "output": 8, "cacheRead": 2}]}
+        catalog = {"providers": {"local": {"baseUrl": url, "api": "openai-completions", "models": [
+            {"id": "priced", "cost": rates}, {"id": "other"}]}}}
+        self.markdown(self.root / "fixture.json", json.dumps(catalog))
+        opts = ("--models-file", "fixture.json", "--provider", "local", "--api-key", "dummy",
+                "--no-session", "--mode", "rpc")
+        prompt = {"type": "prompt", "message": "hello"}
+        stats = {"type": "get_session_stats"}
+        stdin = "\n".join(map(json.dumps, [
+            prompt, stats, {"type": "export_jsonl", "outputPath": "priced.jsonl"},
+            {"type": "set_model", "modelId": "other", "provider": "local"}, prompt, stats])) + "\n"
+        p = self.pi(*opts, stdin=stdin, mock=False)
+        records = [row for row in map(json.loads, p.stdout.splitlines()) if row["type"] == "response"]
+        self.assertTrue(all(row["success"] for row in records), records)
+        first, last = records[1]["data"], records[-1]["data"]
+        self.assertEqual([row[2]["model"] for row in seen], ["priced", "other"])
+        self.assertAlmostEqual(first["cost"], 128e-6)
+        self.assertEqual(first["providerBilledRecords"], 0)
+        self.assertEqual(first["costBasis"], "estimated")
+        self.assertIsNone(last["cost"])
+        self.assertEqual(last["costRecords"], 1)
+        self.assertEqual(last["costBasis"], "unknown")
+        saved = self.rows(self.root / "priced.jsonl")
+        assistant = next(row["message"] for row in saved if row.get("message", {}).get("role") == "assistant")
+        amount = assistant["usage"]["cost"]
+        self.assertEqual(amount["estimateSource"], "local")
+        self.assertFalse(amount["totalFromProvider"])
+        self.assertAlmostEqual(amount["cacheRead"], 6e-6)
+        self.answers("not used")
+        restored = self.rpc(stats, flags=("--session", "priced.jsonl", "--no-session"))[-1]["data"]
+        self.assertEqual(restored["costBasis"], "estimated")
+        self.assertAlmostEqual(restored["cost"], first["cost"])
 
     def test_model_image_contract_follows_selection_without_overriding_global_policy(self):
         url, seen = self.endpoint([(200, {"choices": [{"message": {"content": "ok"}}]})])

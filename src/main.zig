@@ -391,7 +391,10 @@ fn start(init: std.process.Init) !void {
         item.api = agent_cfg.api;
     }
     if (cli.context_window) |n| agent_cfg.compaction.context_window = n;
-    if (coding.models.find(available, ref.id)) |metadata| agent_cfg.compaction.model_window = metadata.contextWindow;
+    if (coding.models.find(available, ref.id)) |metadata| {
+        agent_cfg.compaction.model_window = metadata.contextWindow;
+        agent_cfg.price_book = metadata.priceBook();
+    }
     var live = coding.live_state.LiveState{
         .gpa = gpa,
         .io = io,

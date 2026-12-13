@@ -1,6 +1,7 @@
 //! AI package: multi-provider model clients.
 const std = @import("std");
 
+pub const pricing = @import("pricing.zig");
 pub const images = @import("images.zig");
 pub const sse = @import("sse.zig");
 pub const transport = @import("transport.zig");

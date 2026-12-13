@@ -30,6 +30,7 @@ pub const RetryPolicy = struct {
 
 pub const AgentConfig = struct {
     retry: RetryPolicy = .{},
+    price_book: ?ai.pricing.PriceBook = null,
     request_timeout_ms: ?usize = null,
     interruptible_requests: bool = false,
     max_turns: usize = 16,
@@ -385,6 +386,10 @@ pub fn run(
         var response = try complete(gpa, io, config, client, chat, schemas, &bridge, &turns);
         defer response.deinit(gpa);
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+
+        if (config.price_book) |book| {
+            if (response.usage) |*usage| book.apply(usage);
+        }
 
         var tool_calls_json: ?[]u8 = null;
         defer if (tool_calls_json) |t| gpa.free(t);

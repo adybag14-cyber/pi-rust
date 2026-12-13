@@ -28,17 +28,23 @@ pub const Cost = struct {
     cacheWrite: f64 = 0,
     total: f64 = 0,
     totalFromProvider: bool = false,
+    estimateSource: ?Source = null,
+
+    pub const Source = enum { local, pi_ai_1_10_0 };
 
     fn parse(raw: ?Value) ?Cost {
         const obj = raw orelse return null;
         const source = get(obj, "totalFromProvider") orelse Value.null;
+        const estimated = get(obj, "estimateSource") orelse Value.null;
+        const from_provider = source == .bool and source.bool;
         return .{
             .input = number(obj, "input") orelse return null,
             .output = number(obj, "output") orelse return null,
             .cacheRead = number(obj, "cacheRead") orelse return null,
             .cacheWrite = number(obj, "cacheWrite") orelse return null,
             .total = number(obj, "total") orelse return null,
-            .totalFromProvider = source == .bool and source.bool,
+            .totalFromProvider = from_provider,
+            .estimateSource = if (!from_provider and estimated == .string) std.meta.stringToEnum(Source, estimated.string) else null,
         };
     }
 };
@@ -88,7 +94,8 @@ pub const Usage = struct {
                 const prompt = count(obj, "prompt_tokens") orelse count(obj, "input_tokens") orelse return null;
                 const details = get(obj, "prompt_tokens_details") orelse get(obj, "input_tokens_details") orelse Value.null;
                 u.cacheRead = count(details, "cached_tokens") orelse 0;
-                u.input = prompt -| u.cacheRead;
+                if (u.cacheRead > prompt) return null;
+                u.input = prompt - u.cacheRead;
                 u.output = count(obj, "completion_tokens") orelse count(obj, "output_tokens") orelse return null;
                 total = count(obj, "total_tokens");
                 const output_details = get(obj, "completion_tokens_details") orelse get(obj, "output_tokens_details") orelse Value.null;
@@ -105,7 +112,8 @@ pub const Usage = struct {
             .google => {
                 const prompt = count(obj, "promptTokenCount") orelse return null;
                 u.cacheRead = count(obj, "cachedContentTokenCount") orelse 0;
-                u.input = prompt -| u.cacheRead;
+                if (u.cacheRead > prompt) return null;
+                u.input = prompt - u.cacheRead;
                 u.output = (count(obj, "candidatesTokenCount") orelse 0) +| (count(obj, "thoughtsTokenCount") orelse 0);
                 u.reasoning = count(obj, "thoughtsTokenCount");
                 total = count(obj, "totalTokenCount");

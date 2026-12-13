@@ -615,6 +615,7 @@ pub const Session = struct {
         cost: std.json.Value = .null,
         costRecords: usize = 0,
         providerBilledRecords: usize = 0,
+        costBasis: enum { unknown, estimated, reported, mixed } = .unknown,
     };
 
     /// Counts the whole original session tree, not just the current branch.
@@ -657,7 +658,10 @@ pub const Session = struct {
             }
         }
         result.usageComplete = result.usageRecords == result.assistantMessages;
-        if (result.costRecords == result.assistantMessages and result.assistantMessages != 0 and std.math.isFinite(cost)) result.cost = .{ .float = cost };
+        if (result.costRecords == result.assistantMessages and result.assistantMessages != 0 and std.math.isFinite(cost)) {
+            result.cost = .{ .float = cost };
+            result.costBasis = if (result.providerBilledRecords == 0) .estimated else if (result.providerBilledRecords == result.costRecords) .reported else .mixed;
+        }
         result.tokens = .{ .input = usage.input, .output = usage.output, .cacheRead = usage.cacheRead, .cacheWrite = usage.cacheWrite, .total = usage.totalTokens };
         return result;
     }

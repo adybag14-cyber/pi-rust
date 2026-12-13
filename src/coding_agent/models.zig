@@ -8,39 +8,7 @@ const ai = @import("../ai/root.zig");
 const pattern = @import("../agent/pattern.zig");
 const resources = @import("resources.zig");
 
-const Tier = struct {
-    inputTokensAbove: usize,
-    input: f64,
-    output: f64,
-    cacheRead: ?f64 = null,
-    cacheWrite: ?f64 = null,
-};
-
-pub const Cost = struct {
-    input: f64,
-    output: f64,
-    cacheRead: ?f64 = null,
-    cacheWrite: ?f64 = null,
-    tiers: ?[]const Tier = null,
-
-    fn validateRates(rates: anytype) !void {
-        for ([_]f64{ rates.input, rates.output, rates.cacheRead orelse 0, rates.cacheWrite orelse 0 }) |value| {
-            if (!std.math.isFinite(value) or value < 0) return error.InvalidModelCost;
-        }
-    }
-
-    fn validate(self: Cost) !void {
-        try validateRates(self);
-        var last: usize = 0;
-        const tiers = self.tiers orelse return;
-        if (tiers.len > 32) return error.InvalidModelCost;
-        for (tiers) |tier| {
-            if (tier.inputTokensAbove <= last) return error.InvalidModelCost;
-            last = tier.inputTokensAbove;
-            try validateRates(tier);
-        }
-    }
-};
+pub const Cost = ai.pricing.Rates;
 
 /// Inert model descriptors. Snapshot rates describe the published catalog,
 /// not a negotiated price or an observed usage record. Never include keys,
@@ -56,6 +24,14 @@ pub const Model = struct {
     maxTokens: ?usize = null,
     cost: ?Cost = null,
     catalogSource: ?[]const u8 = null,
+
+    pub fn priceBook(self: Model) ?ai.pricing.PriceBook {
+        const source = self.catalogSource orelse return null;
+        return .{
+            .rates = self.cost orelse return null,
+            .source = if (eq(source, "local")) .local else if (eq(source, "@earendil-works/pi-ai@1.10.0")) .pi_ai_1_10_0 else return null,
+        };
+    }
 
     pub fn blocksImages(self: Model) bool {
         const input = self.input orelse return false;
