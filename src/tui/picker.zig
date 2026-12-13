@@ -20,6 +20,7 @@ const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
     tree: ?[]Node = null,
+    checked: ?[]bool = null,
     page: usize = 3,
     count: usize = 0,
     pos: usize = 0,
@@ -82,6 +83,9 @@ const Menu = struct {
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
                 gutter = if (node.end <= row + 1) "  " else if (node.folded and self.len == 0) "+ " else "- ";
+            };
+            if (index) |row| if (self.checked) |checked| {
+                gutter = if (checked[row]) "[x] " else "[ ] ";
             };
             try line(writer, if (index) |row| self.labels[row] else "", width, i == self.pos and self.count > 0, gutter);
         }
@@ -161,6 +165,15 @@ const Menu = struct {
                     }
                 },
                 else => {
+                    if (b == ' ') {
+                        if (self.checked) |checked| {
+                            if (self.count > 0) {
+                                const row = self.matches[self.pos];
+                                checked[row] = !checked[row];
+                            }
+                            continue;
+                        }
+                    }
                     if (b < 0x20) continue;
                     const n = std.unicode.utf8ByteSequenceLength(b) catch return error.InvalidInput;
                     var bytes: [4]u8 = undefined;
@@ -178,10 +191,20 @@ const Menu = struct {
 };
 
 pub fn select(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize) !?usize {
-    return selectMenu(a, io, reader, title, labels, initial, null);
+    return selectMenu(a, io, reader, title, labels, initial, .flat);
 }
 
-pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, tree: ?[]Node) !?usize {
+pub const Layout = union(enum) {
+    flat,
+    tree: []Node,
+    // Scratch flags. The caller commits only after a non-null result.
+    checklist: []bool,
+};
+
+pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
+    const tree = if (layout == .tree) layout.tree else null;
+    const checked = if (layout == .checklist) layout.checklist else null;
+    if (checked) |marks| if (marks.len != labels.len) return error.InvalidPickerSelection;
     if (tree) |nodes| {
         if (nodes.len != labels.len) return error.InvalidPickerTree;
         for (nodes, 0..) |*node, i| {
@@ -196,14 +219,14 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     }
     const matches = try a.alloc(usize, labels.len);
     defer a.free(matches);
-    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree };
+    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked };
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
     menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
     try render.printLine(io, title);
     if (tree != null) try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
-    try render.printLine(io, "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
+    try render.printLine(io, if (checked != null) "Type to filter | Space toggle | Enter apply | Ctrl+C cancel" else "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
     const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
     keyboard.restore() catch return error.TerminalRestoreFailed;
     restore = false;
@@ -259,4 +282,13 @@ test "folded tree selection maps to saved rows and search ignores folds" {
     try std.testing.expect(!tree[1].folded);
     var paged = Io.Reader.fixed("\x1b[6~\x1b[6~\x1b[5~\r");
     try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &paged, null, 80, 0));
+}
+
+test "checklist toggles only filtered rows and ignores pasted toggle or submit" {
+    var indices: [3]usize = undefined;
+    var flags = [_]bool{ true, true, false };
+    var menu = Menu{ .labels = &.{ "alpha", "beta", "gamma" }, .matches = &indices, .checked = &flags };
+    var keys = Io.Reader.fixed("ta \x15ga\x1b[200~ \r\x1b[201~ \r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &keys, null, 80, 0));
+    try std.testing.expectEqualSlices(bool, &.{ true, false, true }, &flags);
 }

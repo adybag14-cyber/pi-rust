@@ -44,14 +44,95 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
     const fork = eq(command, "/fork");
     const tree = eq(command, "/tree");
-    const model = eq(command, "/model");
     const resuming = eq(command, "/resume");
-    if (!fork and !tree and !model and !resuming) return .skip;
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
+    var menu = command;
 
-    if (model) {
+    if (eq(menu, "/settings")) {
+        const live = ctx.live orelse return .skip;
+        const cfg = live.agent_cfg;
+        const theme = if (ctx.themes) |t| t.registry.get().name else "(none)";
+        const labels = [_][]const u8{
+            "Show current and startup settings",
+            try std.fmt.allocPrint(a, "Model: {s}", .{cfg.model orelse "(default)"}),
+            try std.fmt.allocPrint(a, "Cycling scope: {d} models", .{live.choices.len}),
+            try std.fmt.allocPrint(a, "Thinking guidance: {s}", .{live.thinking orelse "off"}),
+            try std.fmt.allocPrint(a, "Theme: {s}", .{theme}),
+            if (cfg.stream) "Streaming: on" else "Streaming: off",
+            if (cfg.verbose) "Tool output: expanded" else "Tool output: collapsed",
+        };
+        const which = try picker.select(ctx.gpa, ctx.io, reader, "Runtime settings (this process only)", &labels, 0) orelse return .handled;
+        switch (which) {
+            0 => return .skip, // Print the normal /settings report.
+            1 => menu = "/model",
+            2 => menu = "/scoped-models",
+            3 => menu = "/thinking",
+            4 => menu = "/theme",
+            5 => {
+                const selected = try picker.select(ctx.gpa, ctx.io, reader, "Stream future responses", &.{ "Off", "On" }, @intFromBool(cfg.stream)) orelse return .handled;
+                cfg.stream = selected == 1;
+                try render.printLine(ctx.io, if (cfg.stream) "Streaming: on" else "Streaming: off");
+                return .handled;
+            },
+            6 => {
+                const selected = try picker.select(ctx.gpa, ctx.io, reader, "Tool output for future turns", &.{ "Collapsed", "Expanded" }, @intFromBool(cfg.verbose)) orelse return .handled;
+                _ = try slash.handle(ctx, if (selected == 1) "/tool-output on" else "/tool-output off");
+                return .handled;
+            },
+            else => unreachable,
+        }
+    }
+
+    if (eq(menu, "/thinking")) {
+        const live = ctx.live orelse return .skip;
+        const levels = &@import("resources.zig").thinking_levels;
+        var current: usize = 0;
+        for (levels, 0..) |level, i| if (eq(level, live.thinking orelse "off")) {
+            current = i;
+            break;
+        };
+        const selected = try picker.select(ctx.gpa, ctx.io, reader, "Thinking level (prompt guidance)", levels, current) orelse return .handled;
+        try live_state.applyThinking(live, levels[selected]);
+        _ = try slash.handle(ctx, "/thinking");
+        return .handled;
+    }
+
+    if (eq(menu, "/theme")) {
+        const themes = &(ctx.themes orelse return .skip).registry;
+        const labels = try a.alloc([]const u8, themes.items.items.len);
+        for (themes.items.items, labels) |item, *label| label.* = item.name;
+        const selected = try picker.select(ctx.gpa, ctx.io, reader, "Select theme", labels, themes.active) orelse return .handled;
+        try themes.select(labels[selected]);
+        render.setPalette(themes.get());
+        try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Theme: {s}", .{themes.get().name}));
+        return .handled;
+    }
+
+    if (eq(menu, "/scoped-models")) {
+        const live = ctx.live orelse return .skip;
+        const labels = try a.alloc([]const u8, live.available.len);
+        const enabled = try a.alloc(bool, live.available.len);
+        var ids: std.StringHashMapUnmanaged(void) = .empty;
+        for (live.choices) |choice| try ids.put(a, choice.model.id, {});
+        for (live.available, labels, enabled) |m, *label, *flag| {
+            label.* = try std.fmt.allocPrint(a, "{s}  {s}", .{ m.id, m.name });
+            flag.* = ids.contains(m.id);
+        }
+        const before = try a.dupe(bool, enabled);
+        _ = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{ .checklist = enabled }) orelse return .handled;
+        if (std.mem.indexOfScalar(bool, enabled, true) == null) {
+            try render.printLine(ctx.io, "Keep at least one model. Scope unchanged.");
+        } else {
+            if (!std.mem.eql(bool, before, enabled)) try live_state.chooseScope(live, enabled);
+            try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Cycling scope: {d} models", .{live.choices.len}));
+        }
+        return .handled;
+    }
+    if (!fork and !tree and !eq(menu, "/model") and !resuming) return .skip;
+
+    if (eq(menu, "/model")) {
         const live = ctx.live orelse return .skip;
         const labels = try a.alloc([]const u8, live.available.len);
         var selected: usize = 0;
@@ -101,7 +182,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 text,
             });
         }
-        const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, nodes) orelse return .handled;
+        const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, .{ .tree = nodes }) orelse return .handled;
         try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
         try render.printLine(ctx.io, "Branch selected.");
         return .{ .switched = null };

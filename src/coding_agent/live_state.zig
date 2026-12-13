@@ -90,11 +90,46 @@ pub fn setScope(state: *LiveState, text: []const u8) !void {
         }
     }
     const choices = try models.scope(a, state.available, patterns.items);
+    installScope(state, storage, choices, !all);
+}
+
+/// Build a stable, exact-ID scope without parsing model labels as patterns.
+/// Existing members keep their order and thinking suffix; new members follow
+/// catalog order. Selection never switches the active model or credentials.
+pub fn chooseScope(state: *LiveState, enabled: []const bool) !void {
+    if (enabled.len != state.available.len) return error.InvalidPickerSelection;
+    const count = std.mem.countScalar(bool, enabled, true);
+    if (count == 0) return error.NoModelsMatched;
+    var storage = std.heap.ArenaAllocator.init(state.gpa);
+    errdefer storage.deinit();
+    const a = storage.allocator();
+    const selected = try a.alloc(models.Choice, count);
+    var indices: std.StringHashMapUnmanaged(usize) = .empty;
+    for (state.available, enabled, 0..) |m, include, i| {
+        if (include) try indices.put(a, m.id, i);
+    }
+    var used: usize = 0;
+    for (state.choices) |choice| {
+        const index = indices.fetchRemove(choice.model.id) orelse continue;
+        const level = if (choice.thinking) |v| try resources.thinkingLevel(v) else null;
+        selected[used] = .{ .model = state.available[index.value], .thinking = level };
+        used += 1;
+    }
+    for (state.available) |m| {
+        if (!indices.remove(m.id)) continue;
+        selected[used] = .{ .model = m };
+        used += 1;
+    }
+    if (used != count) return error.InvalidPickerSelection;
+    installScope(state, storage, selected, true);
+}
+
+fn installScope(state: *LiveState, storage: std.heap.ArenaAllocator, choices: []const models.Choice, scoped: bool) void {
     if (state.initial_scope == null) state.initial_scope = .{ .choices = state.choices, .scoped = state.scoped };
     if (state.scope_storage) |*prev| prev.deinit();
     state.scope_storage = storage;
     state.choices = choices;
-    state.scoped = !all;
+    state.scoped = scoped;
 }
 
 /// Apply `/model <id>` to display + live client storage.
@@ -279,4 +314,34 @@ test "applyReload updates agent_cfg context from AGENTS.md" {
     try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "\xff" });
     try std.testing.expectError(error.InvalidContextEncoding, applyReload(&state));
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "agents-v2-UNIQUE-TOKEN") != null);
+}
+
+test "scope checklist is exact, transactional and keeps suffixes after replacing the arena" {
+    const a = std.testing.allocator;
+    var display: ?[]const u8 = "b";
+    var owned = false;
+    var cfg = agent_loop.AgentConfig{};
+    var sys: ?[]u8 = null;
+    var ctx: ?[]u8 = null;
+    const catalog = [_]models.Model{
+        .{ .provider = "mock", .id = "a", .name = "Alpha" },
+        .{ .provider = "mock", .id = "b", .name = "Beta" },
+        .{ .provider = "mock", .id = "a:low", .name = "Literal low" },
+    };
+    var live = LiveState{ .gpa = a, .io = std.testing.io, .cwd = ".", .agent_dir = null, .available = &catalog, .choices = &.{.{ .model = catalog[1] }}, .agent_cfg = &cfg, .owned_system = &sys, .owned_context = &ctx, .model_display = &display, .model_display_owned = &owned };
+    defer resetScope(&live);
+    try setScope(&live, "b:high,a:medium");
+    try chooseScope(&live, &.{ true, true, true });
+    try std.testing.expectEqualStrings("b", live.choices[0].model.id);
+    try std.testing.expectEqualStrings("high", live.choices[0].thinking.?);
+    try std.testing.expectEqualStrings("medium", live.choices[1].thinking.?);
+    try std.testing.expectEqualStrings("a:low", live.choices[2].model.id);
+    try std.testing.expect(live.choices[2].thinking == null);
+    try chooseScope(&live, &.{ false, false, true });
+    try std.testing.expectError(error.NoModelsMatched, chooseScope(&live, &.{ false, false, false }));
+    try std.testing.expectEqualStrings("a:low", live.choices[0].model.id);
+    try std.testing.expectEqualStrings("b", display.?);
+    resetScope(&live);
+    try std.testing.expectEqualStrings("b", live.choices[0].model.id);
+    try std.testing.expect(!live.scoped);
 }

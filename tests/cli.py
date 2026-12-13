@@ -636,6 +636,24 @@ class Cli(unittest.TestCase):
                     os.close(master)
         return bytes(output)
 
+    def test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist(self):
+        self.answers("streamed-reply")
+        keys = (b"/settings\rstr\rOn\r"       # toggle the live streaming flag
+                b"/settings\rtool\rexp\r"     # expand tool output, no permission change
+                b"/thinking\rmedium\r"
+                b"/theme\rlight\r"
+                b"/scoped-models\r \x03"      # discard the checklist
+                b"/settings\r\r"              # print effective settings
+                b"actual prompt\r/quit\r")
+        out = self.run_fullscreen_keys(keys)
+        self.assertIn(b"Theme: light", out)
+        self.assertIn(b"thinking=medium", out)
+        self.assertIn(b"stream=true tool_output=true", out)
+        self.assertIn(b"streamed-reply", out)
+        self.assertFalse((self.agent / "settings.json").exists())
+        users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
+        self.assertEqual(users, ["actual prompt"], out[-1024:])
+
     def test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling(self):
         self.answers("ack", "old", "new", "post-selection")
         keys = (b"root\rleft\r/tree m2\rright\r/tree\r"
