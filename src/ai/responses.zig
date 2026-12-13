@@ -136,6 +136,12 @@ pub fn parseResponse(gpa: Allocator, json: []const u8) !ai.ModelResponse {
     for (items.array.items) |item| {
         const typ = try text(item, "type");
         if (eq(typ, "message")) {
+            if (item.object.get("status")) |v| {
+                if (v != .string) return error.InvalidResponse;
+                if (eq(v.string, "incomplete")) return error.OutputTruncated;
+                if (!eq(v.string, "completed")) return error.ProviderStopped;
+            }
+            if (item.object.get("role")) |v| if (v != .string or !eq(v.string, "assistant")) return error.InvalidResponse;
             const parts = item.object.get("content") orelse return error.InvalidResponse;
             if (parts != .array) return error.InvalidResponse;
             for (parts.array.items) |part| {

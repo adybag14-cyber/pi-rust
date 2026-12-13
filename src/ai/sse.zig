@@ -38,7 +38,10 @@ fn str(obj: Value, key: []const u8) ![]const u8 {
     return asString(try field(obj, key));
 }
 fn index(obj: Value) !usize {
-    const n = try field(obj, "index");
+    return indexOf(obj, "index");
+}
+fn indexOf(obj: Value, key: []const u8) !usize {
+    const n = try field(obj, key);
     if (n != .integer or n.integer < 0 or n.integer >= 4096) return error.InvalidStreamIndex;
     return @intCast(n.integer);
 }
@@ -71,8 +74,18 @@ const Decoder = struct {
     message_started: bool = false,
     block: ?enum { visible, tool, other } = null,
     block_index: usize = 0,
+    separate_block: bool = false,
+    response_part: ?usize = null,
 
     fn delta(self: *Decoder, part: []const u8) !void {
+        if (part.len == 0) return;
+        if (self.separate_block) {
+            self.separate_block = false;
+            if (self.out.text.items.len > 0) {
+                try self.out.text.append(self.out.gpa, '\n');
+                try self.cfg.sink.emit("\n");
+            }
+        }
         try self.out.text.appendSlice(self.out.gpa, part);
         try self.cfg.sink.emit(part);
     }
@@ -118,11 +131,27 @@ const Decoder = struct {
     fn responses(self: *Decoder, obj: Value) !void {
         const event = try str(obj, "type");
         if (eq(event, "response.output_text.delta") or eq(event, "response.refusal.delta")) {
+            // Response parts map to separate text blocks in parseResponse.
+            // Do not let streamed words silently fuse across block boundaries.
+            if (get(obj, "output_index") != null or get(obj, "content_index") != null) {
+                const part = (try indexOf(obj, "output_index")) * 4096 + try indexOf(obj, "content_index");
+                if (self.response_part) |old| {
+                    if (part < old) return error.InvalidStreamIndex;
+                    if (part != old) self.separate_block = true;
+                }
+                self.response_part = part;
+            }
             try self.delta(try str(obj, "delta"));
         } else if (eq(event, "response.completed")) {
             const raw = try std.json.Stringify.valueAlloc(self.a, try field(obj, "response"), .{});
             self.final_response = try ai.responses.parseResponse(self.out.gpa, raw);
-            if (self.out.text.items.len == 0) try self.cfg.sink.emit(self.final_response.?.content);
+            const text = self.final_response.?.content;
+            // A provider may send a partial text stream then include a final
+            // suffix only in the completion. A conflicting transcript must
+            // not commit a different answer or authorize any attached call.
+            const shown = self.out.text.items;
+            if (!std.mem.startsWith(u8, text, shown)) return error.InvalidStream;
+            try self.cfg.sink.emit(text[shown.len..]);
             self.finished = true;
         } else if (eq(event, "response.incomplete")) return error.OutputTruncated else if (eq(event, "response.failed") or eq(event, "response.cancelled")) return error.ProviderStopped;
         // Input deltas for calls are never executable; the authoritative output
@@ -151,6 +180,7 @@ const Decoder = struct {
             const typ = try str(block, "type");
             if (eq(typ, "text")) {
                 self.block = .visible;
+                self.separate_block = true;
                 if (get(block, "text")) |t| try self.delta(try asString(t));
             } else if (eq(typ, "tool_use")) {
                 if (self.calls.items.len >= 128) return error.TooManyToolCalls;
@@ -295,6 +325,8 @@ pub fn read(gpa: Allocator, reader: *Io.Reader, cfg: Config) !ai.ModelResponse {
     defer line.deinit(gpa);
     var count: usize = 0;
     var frames: usize = 0;
+    var after_cr = false;
+    var first_line = true;
     while (!decoder.finished) {
         const ch = reader.takeByte() catch |err| switch (err) {
             error.EndOfStream => break,
@@ -302,11 +334,17 @@ pub fn read(gpa: Allocator, reader: *Io.Reader, cfg: Config) !ai.ModelResponse {
         };
         count += 1;
         if (count > ai.transport.max_response_bytes) return error.ResponseTooLarge;
-        if (ch != '\n') {
+        if (after_cr and ch == '\n') {
+            after_cr = false;
+            continue;
+        }
+        after_cr = ch == '\r';
+        if (!after_cr and ch != '\n') {
             try line.append(gpa, ch);
             continue;
         }
-        const bytes = std.mem.trimEnd(u8, line.items, "\r");
+        const bytes = if (first_line and std.mem.startsWith(u8, line.items, "\xef\xbb\xbf")) line.items[3..] else line.items;
+        first_line = false;
         defer line.clearRetainingCapacity();
         if (bytes.len == 0) {
             if (data.items.len != 0) {
@@ -342,4 +380,47 @@ test "SSE does not release a valid-looking call when its terminal frame never ar
     try std.testing.expectError(error.IncompleteStream, read(std.testing.allocator, &input, .{ .protocol = .chat, .sink = .{} }));
     var error_frame = Io.Reader.fixed("data: {\"error\":{\"message\":\"private fixture\"}}\n\n");
     try std.testing.expectError(error.ProviderStreamError, read(std.testing.allocator, &error_frame, .{ .protocol = .chat, .sink = .{} }));
+}
+
+test "SSE permits a leading UTF-8 BOM and CR, CRLF or LF boundaries without splitting CRLF" {
+    for ([_][]const u8{ "\r", "\r\n", "\n" }) |ending| {
+        const raw = try std.mem.join(std.testing.allocator, ending, &.{
+            "\xef\xbb\xbfdata: {\"choices\":", "data: [{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}", "", "data: [DONE]", "", "",
+        });
+        defer std.testing.allocator.free(raw);
+        var input = Io.Reader.fixed(raw);
+        var result = try read(std.testing.allocator, &input, .{ .protocol = .chat, .sink = .{} });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("ok", result.content);
+    }
+}
+
+test "Anthropic visible block boundaries agree with the nonstreamed text projection" {
+    const frames = [_][]const u8{
+        \\{"type":"message_start","message":{}}
+        ,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"alpha"}}
+        ,
+        \\{"type":"content_block_stop","index":0}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+        ,
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"be"}}
+        ,
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ta"}}
+        ,
+        \\{"type":"content_block_stop","index":1}
+        ,
+        \\{"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+        ,
+        \\{"type":"message_stop"}
+        ,
+    };
+    var raw: [1024]u8 = undefined;
+    var stream = Io.Writer.fixed(&raw);
+    for (frames) |row| try stream.print("data: {s}\n\n", .{row});
+    var input = Io.Reader.fixed(stream.buffered());
+    var result = try read(std.testing.allocator, &input, .{ .protocol = .anthropic, .sink = .{} });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("alpha\nbeta", result.content);
 }

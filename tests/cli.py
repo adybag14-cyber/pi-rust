@@ -3024,6 +3024,34 @@ class Cli(unittest.TestCase):
         self.assertEqual([e["text"] for e in events if e["type"] == "text_delta"], ["olé", "!"])
         self.assertEqual(self.rows(self.root / "answer.jsonl")[-1]["usage"]["totalTokens"], 14)
 
+    def test_stream_responses_boundaries_suffix_and_conflicting_completion_prevent_tool_effects(self):
+        def part(i,text):
+            return {"type":"response.output_text.delta","delta":text,"output_index":0,"content_index":i}
+        def finish(*items):
+            return {"type":"response.completed","response":{"status":"completed","output":items}}
+        msg = {"type":"message", "role":"assistant", "status":"completed", "content":[
+            {"type":"output_text","text":"first"},{"type":"output_text","text":"second!"}]}
+        blocked = {"type":"function_call","call_id":"test","name":"write",
+                   "arguments":json.dumps({"path":"not-authorized","content":"no"})}
+        url,seen = self.endpoint([
+            (200,self.sse(part(0,"first"),part(1,"se"),part(1,"cond"),finish(msg))),
+            (200,self.sse(part(0,"conflicting"),finish(msg,blocked))),
+            (200,self.sse(part(1,"bad"),part(0,"order"),finish(msg,blocked))),
+            (200,self.sse(finish({**msg,"status":"incomplete"},blocked))),
+        ])
+        flags = ("--provider","openai","--api","openai-responses","--base-url",url,"--stream",
+                 "--api-key","dummy","--mode","json","--tools","write","--no-session","hi")
+        result = self.pi(*flags,mock=False)
+        events = [json.loads(r) for r in result.stdout.splitlines()]
+        deltas = "".join(e["text"] for e in events if e["type"]=="text_delta")
+        self.assertEqual(deltas,"first\nsecond!")
+        self.assertEqual([e["text"] for e in events if e["type"]=="assistant"],[deltas])
+        for _ in range(3):
+            failed = self.pi(*flags,ok=False,mock=False)
+            self.assertNotIn('"type":"tool_call"',failed.stdout)
+            self.assertFalse((self.root/"not-authorized").exists())
+        self.assertEqual(len(seen),4)
+
     def test_anthropic_stream_reassembles_tool_arguments_and_usage(self):
         begin = {"type": "message_start", "message": {"usage": {"input_tokens": 17, "output_tokens": 1}}}
         stop = {"type": "content_block_stop", "index": 0}
