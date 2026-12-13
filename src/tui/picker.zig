@@ -292,8 +292,7 @@ const Menu = struct {
                     self.filter();
                 },
                 8, 127 => {
-                    self.len -|= 1;
-                    while (self.len > 0 and self.query[self.len] & 0xc0 == 0x80) self.len -= 1;
+                    self.len = @import("grapheme.zig").previous(self.query[0..self.len], self.len);
                     self.filter();
                 },
                 0x1b, '\t', 0x10, 0x0e => {

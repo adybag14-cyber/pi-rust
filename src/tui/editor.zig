@@ -46,29 +46,22 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn previous(text: []const u8, cursor: usize) usize {
-    if (cursor == 0) return 0;
-    var i = cursor - 1;
-    while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
-    return i;
-}
-
-fn next(text: []const u8, cursor: usize) usize {
-    return if (cursor == text.len) cursor else cursor + (std.unicode.utf8ByteSequenceLength(text[cursor]) catch unreachable);
-}
+const clusters = @import("grapheme.zig");
+const previous = clusters.previous;
+const next = clusters.next;
 
 fn previousWord(text: []const u8, pos: usize) usize {
     var i = pos;
     while (i > 0 and std.ascii.isWhitespace(text[i - 1])) i -= 1;
     while (i > 0 and !std.ascii.isWhitespace(text[i - 1])) i -= 1;
-    return i;
+    return if (clusters.boundary(text, i)) i else previous(text, i);
 }
 
 fn nextWord(text: []const u8, pos: usize) usize {
     var i = pos;
     while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
     while (i < text.len and !std.ascii.isWhitespace(text[i])) i += 1;
-    return i;
+    return clusters.ceil(text, i);
 }
 
 fn lineStart(text: []const u8, at: usize) usize {
@@ -78,6 +71,14 @@ fn lineStart(text: []const u8, at: usize) usize {
 
 fn lineEnd(text: []const u8, at: usize) usize {
     return std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+}
+
+/// Imported drafts can contain CRLF. The editor treats the pair as one
+/// cluster and must never leave the caret between the two bytes.
+fn contentEnd(text: []const u8, at: usize) usize {
+    const lf = lineEnd(text, at);
+    if (lf < text.len and lf > at and text[lf - 1] == '\r') return lf - 1;
+    return lf;
 }
 
 fn login(text: []const u8) bool {
@@ -132,7 +133,7 @@ const Buffer = struct {
         const text = self.bytes.items;
         const start = lineStart(text, self.cursor);
         if (self.preferred_column == null) {
-            self.preferred_column = std.unicode.utf8CountCodepoints(text[start..self.cursor]) catch unreachable;
+            self.preferred_column = clusters.count(text[start..self.cursor]);
         }
         if (up) {
             if (start == 0) return;
@@ -142,8 +143,9 @@ const Buffer = struct {
             if (end == text.len) return;
             self.cursor = end + 1;
         }
+        const limit = contentEnd(text, self.cursor);
         for (0..self.preferred_column.?) |_| {
-            if (self.cursor == text.len or text[self.cursor] == '\n') break;
+            if (self.cursor >= limit) break;
             self.cursor = next(text, self.cursor);
         }
     }
@@ -246,9 +248,10 @@ const Buffer = struct {
         const width = @min(columns - 5, 320);
         var left = cursor;
         var cells: usize = 0;
-        while (left > 0) {
-            const prev = previous(text, left);
-            const cost: usize = if (text[prev] >= 128) 2 else 1;
+        const start = clusters.window(text, cursor, width * 4);
+        while (left > start) {
+            const prev = start + previous(text[start..], left - start);
+            const cost = clusters.cellBound(text[prev..left]);
             if (cells + cost > width) break;
             left = prev;
             cells += cost;
@@ -259,10 +262,11 @@ const Buffer = struct {
         if (at != null) try writer.writeAll("\x1b7");
         var right = cursor;
         while (right < text.len) {
-            const cost: usize = if (text[right] >= 128) 2 else 1;
+            const end = next(text, right);
+            const cost = clusters.cellBound(text[right..end]);
             if (cells + cost > width) break;
             cells += cost;
-            right = next(text, right);
+            right = end;
         }
         try writeSegment(writer, text[cursor..right]);
         if (right < text.len) try writer.writeByte('>');
@@ -565,7 +569,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             0x1f => .undo,
             0x19 => .yank,
             0x0b => blk: { // Ctrl+K
-                const end = lineEnd(buf.bytes.items, buf.cursor);
+                const end = contentEnd(buf.bytes.items, buf.cursor);
                 try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end);
                 break :blk .ignore;
             },
@@ -627,7 +631,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
             .right => buf.cursor = next(buf.bytes.items, buf.cursor),
             .home => buf.cursor = lineStart(buf.bytes.items, buf.cursor),
-            .end => buf.cursor = lineEnd(buf.bytes.items, buf.cursor),
+            .end => buf.cursor = contentEnd(buf.bytes.items, buf.cursor),
             .buffer_home => buf.cursor = 0,
             .buffer_end => buf.cursor = buf.bytes.items.len,
             .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
@@ -650,6 +654,14 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 try buf.insert(a, text, budget);
                 buf.literal = true;
             },
+        }
+        // Inserting a base before a combining mark, or joining two
+        // regional indicators, can remove the old cursor boundary. A
+        // subsequent yank-pop must never erase the newly joined suffix.
+        const snapped = clusters.ceil(buf.bytes.items, buf.cursor);
+        if (snapped != buf.cursor) {
+            buf.cursor = snapped;
+            edits.yanked = null;
         }
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
@@ -805,7 +817,7 @@ test "archived draft needs confirmation and never enters the slash command path"
     for ([_][]const u8{ "secret\n/login openai example", "\x1b[201~\r/quit", "a\x00b", "\xff" }) |bad| try std.testing.expect(!validDraft(bad));
 }
 
-test "literal vertical edits retain a scalar goal across short lines, never dispatch commands" {
+test "literal vertical edits retain a grapheme goal across short lines, never dispatch commands" {
     const a = std.testing.allocator;
     const history: History = .{};
     const opts = Options{ .history = &history, .commands = &.{}, .rows = 22 };
@@ -863,4 +875,39 @@ test "five-row draft viewport follows active line, clears stale rows and masks c
     try std.testing.expectEqual(1, frame.height);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fake") == null);
     try std.testing.expectError(error.CredentialsInPaste, buf.submit(a));
+}
+
+test "editing treats decomposed letters, joined emoji, flags and Indic conjuncts as single units" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    const woman_scientist = "\u{1f469}\u{1f3fd}\u{200d}\u{1f52c}";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "ab\u{301}\x7f\r", "a" },
+        .{ "e\u{301}\x1b[D!\r", "!e\u{301}" },
+        .{ "a" ++ woman_scientist ++ "c\x1b[D\x7f\r", "ac" },
+        .{ woman_scientist ++ "c\x01\x1b[3~\r", "c" },
+        .{ "a\u{1f1ec}\u{1f1e7}\x7f\x1f\r", "a\u{1f1ec}\u{1f1e7}" },
+        .{ "a\u{915}\u{94d}\u{937}\x7f\r", "a" },
+        .{ "\u{301}z\x01A!\r", "A\u{301}!z" },
+        .{ "e\u{301}z\x01\x06!\r", "e\u{301}!z" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const actual = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(item[1], actual);
+    }
+}
+
+test "literal cluster movement preserves bytes and login-safe viewport clipping" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{}, .initial_literal = "e\u{301}z\r\n12" };
+    var reader = Io.Reader.fixed("\x1b[D\x1b[A!\x05?\r");
+    const line = try edit(&reader, a, null, opts, 256, false);
+    defer a.free(line);
+    try std.testing.expectEqualStrings(input.start ++ "e\u{301}!z?\r\n12" ++ input.end, line);
+    var raw: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&raw);
+    const cluster = "a" ++ "\u{301}" ** 150;
+    try Buffer.drawRow(&w, cluster ++ "!", cluster.len + 1, 20, "> ", false);
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "<!"));
 }

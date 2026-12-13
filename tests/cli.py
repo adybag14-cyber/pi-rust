@@ -705,6 +705,15 @@ class Cli(unittest.TestCase):
         users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
         self.assertEqual(users, ["actual prompt"], out[-1024:])
 
+    def test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8(self):
+        emoji = "\U0001f469\U0001f3fd\u200d\U0001f52c"
+        keys = ("a" + emoji + "b\x1b[D\x7f\r"
+                "e\u0301z\x01\x1b[C!\r"
+                "x\U0001f1ec\U0001f1e7\x7f\r/quit\r").encode("utf-8")
+        out = self.run_fullscreen_keys(keys)
+        users = [r["content"] for r in self.rows(self.root / "windows.jsonl") if r.get("role") == "user"]
+        self.assertEqual(users,["ab","e\u0301!z","x"],out[-1024:])
+
     def test_fullscreen_model_order_is_applied_without_prompting(self):
         url, seen = self.endpoint([])
         keys = (b"/model gpt-4o\r"
