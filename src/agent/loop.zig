@@ -6,12 +6,13 @@ const session_mod = @import("session.zig");
 const ai = @import("../ai/root.zig");
 
 pub const default_system_prompt =
-    \\You are pi, a coding agent. Use the provided tools (read, write, edit, bash, grep, find, ls) to fulfill the user's request.
+    \\You are pi, a coding agent. Use only the tools provided in this session to fulfill the user's request.
     \\Be concise. Prefer tools over inventing file contents.
 ;
 
 pub const AgentConfig = struct {
     max_turns: usize = 16,
+    auto_compact: bool = false,
     system_prompt: []const u8 = default_system_prompt,
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
@@ -61,6 +62,11 @@ pub fn run(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
+    if (config.auto_compact and sess.entries.items.len >= 80) {
+        const active = try sess.branchEntries(gpa);
+        defer gpa.free(active);
+        if (active.len >= 80) try @import("compaction.zig").compact(sess, .{ .keep_recent = 20 });
+    }
     const parent = sess.lastEntryId();
     const user_id = try sess.append(.{
         .id = "",

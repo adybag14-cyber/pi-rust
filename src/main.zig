@@ -9,7 +9,15 @@ const agent = pi_zig.agent;
 const tui = pi_zig.tui;
 const coding = pi_zig.coding_agent;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) void {
+    start(init) catch |err| {
+        // Keep diagnostics out of stdout, which may carry JSONL or RPC.
+        std.debug.print("pi: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+fn start(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const gpa = init.gpa;
     const io = init.io;
@@ -27,6 +35,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.version) {
         try tui.render.printLine(io, config.identity);
+        return;
+    }
+
+    if (cli.list_models) {
+        try listModels(io, cli.list_models_query);
         return;
     }
 
@@ -55,6 +68,15 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
+        cli.print = true;
+        var input_buf: [8192]u8 = undefined;
+        var input = Io.File.Reader.init(.stdin(), io, &input_buf);
+        const text = try input.interface.allocRemaining(arena, .limited(8 * 1024 * 1024));
+        if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.BinaryInputNotSupported;
+        if (text.len > 0) try cli.messages.insert(arena, 0, text);
+    }
+
     // Agent dir
     const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch null;
 
@@ -64,11 +86,7 @@ pub fn main(init: std.process.Init) !void {
     // Settings
     var settings = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, trust_project);
     defer settings.deinit(gpa);
-
-    if (cli.list_models) {
-        try listModels(io, cli.list_models_query);
-        return;
-    }
+    cli.thinking = cli.thinking orelse settings.thinking;
 
     // Resolve provider / model / keys
     // Parse provider/id only for recognized Pi providers; other model names may
@@ -101,7 +119,10 @@ pub fn main(init: std.process.Init) !void {
     var model: ?[]const u8 = cli.model orelse settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
     var provider_name: ?[]const u8 = try arena.dupe(u8, provider.name());
 
-    var api_key = ai.resolveApiKey(provider, cli.api_key, environ);
+    // Never forward an ambient key to an arbitrary custom host.
+    const custom_base = cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
+    if (provider != .mock and custom_base != null and cli.api_key == null) return error.CustomBaseRequiresExplicitKey;
+    var api_key = if (provider == .mock) null else ai.resolveApiKey(provider, cli.api_key, environ);
     // credentials file fallback
     if (provider != .mock and api_key == null and agent_dir != null) {
         const key_name = switch (provider) {
@@ -115,7 +136,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const custom_base = cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
     const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
     const responses_api = if (cli.api) |api| blk: {
         if (provider != .openai) return error.ProviderMismatch;
@@ -167,14 +187,15 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Tool filter (--no-builtin-tools disables the built-in suite)
+    const selected = settings.tools orelse &coding.settings.default_tools;
     const tool_filter = agent.tools.ToolFilter{
-        .allow = cli.tools orelse settings.tools,
+        .allow = if (cli.tools) |names| try coding.settings.resolveTools(arena, selected, names) else selected,
         .exclude = cli.exclude_tools,
         .no_tools = cli.no_tools or cli.no_builtin_tools,
         .read_only = cli.read_only,
     };
 
-    const max_turns = settings.max_turns;
+    const max_turns = cli.max_turns orelse settings.max_turns;
 
     // Model client storage (fields remain live so /model can mutate `.model`)
     var mock_storage: ?ai.mock.MockModel = null;
@@ -241,6 +262,7 @@ pub fn main(init: std.process.Init) !void {
     // Mutable agent config so /reload can update prompts for subsequent turns
     var agent_cfg = agent.AgentConfig{
         .max_turns = max_turns,
+        .auto_compact = settings.auto_compaction,
         .system_prompt = owned_system.?,
         .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
@@ -270,6 +292,10 @@ pub fn main(init: std.process.Init) !void {
             const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
+            if (result.hit_turn_limit) {
+                try store.save(io);
+                return error.TurnLimit;
+            }
         }
         try coding.export_html.writeFile(gpa, io, sess, store.path, ep);
         try store.save(io);
@@ -291,24 +317,23 @@ pub fn main(init: std.process.Init) !void {
     // Print / one-shot
     if (cli.print or cli.mode == .json) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), provider.name());
-        if (prompt.len == 0) {
-            try tui.render.printLine(io, "error: print mode requires a prompt message");
-            std.process.exit(2);
-        }
-
+        if (std.mem.trim(u8, prompt, " \r\n\t").len == 0) return error.ExpectedPrompt;
+        var hit_limit = false;
         if (cli.mode == .json) {
             var emitter = coding.modes.JsonEmitter{ .io = io };
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
-            // done event already emitted by agent loop
+            hit_limit = result.hit_turn_limit;
         } else {
             var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose };
             var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
             defer result.deinit(gpa);
-            if (!cli.verbose) try tui.render.printLine(io, result.final_text);
+            hit_limit = result.hit_turn_limit;
+            if (!cli.verbose and !hit_limit) try tui.render.printLine(io, result.final_text);
         }
 
         try store.save(io);
+        if (hit_limit) return error.TurnLimit;
         return;
     }
 
@@ -409,6 +434,10 @@ fn runOne(
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose };
     var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
     defer result.deinit(gpa);
+    if (result.hit_turn_limit) {
+        try tui.render.printLine(io, "Turn limit reached without a final answer.");
+        return;
+    }
     if (!verbose) try tui.render.printLine(io, result.final_text);
 }
 

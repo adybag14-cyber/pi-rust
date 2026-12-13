@@ -50,7 +50,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /compact /export [path] /import <path> /fork [entry-id] /clone
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level]
             \\  /tree [entry-id] /reload /hotkeys /changelog /copy
-            \\  /login <provider> <key> /logout /settings /resume [id-or-path]
+            \\  /login <provider> <key> /logout [provider] /settings /resume [id-or-path]
         );
         return .handled;
     }
@@ -242,16 +242,10 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             return .handled;
         };
         if (ctx.agent_dir) |ad| {
-            const env_key = if (std.mem.eql(u8, prov, "openai"))
-                "OPENAI_API_KEY"
-            else if (std.mem.eql(u8, prov, "anthropic"))
-                "ANTHROPIC_API_KEY"
-            else if (std.mem.eql(u8, prov, "google"))
-                "GOOGLE_API_KEY"
-            else
-                "PI_API_KEY";
+            if (it.next() != null) return error.InvalidCredential;
+            const env_key = try settings_mod.credentialKey(prov);
             try settings_mod.saveCredential(ctx.gpa, ctx.io, ad, env_key, key);
-            try tui_render.printLine(ctx.io, "Credential stored.");
+            try tui_render.printLine(ctx.io, "Stored locally as plaintext. Restart to use file credentials; environment keys take priority.");
         } else {
             try tui_render.printLine(ctx.io, "No agent dir; cannot store credentials.");
         }
@@ -259,8 +253,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "logout")) {
         if (ctx.agent_dir) |ad| {
-            try settings_mod.clearCredentials(ctx.io, ad);
-            try tui_render.printLine(ctx.io, "Credentials cleared.");
+            const provider = if (arg.len != 0) arg else ctx.provider.* orelse return error.UnknownProvider;
+            const removed = try settings_mod.removeCredential(ctx.gpa, ctx.io, ad, try settings_mod.credentialKey(provider));
+            try tui_render.printLine(ctx.io, if (removed) "Removed local key. This session and environment are unchanged." else "No local key for this provider.");
         }
         return .handled;
     }

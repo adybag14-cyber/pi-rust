@@ -73,7 +73,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.rows(self.root / "user.jsonl")[1]["content"], "global two words")
         self.pi("--no-approve", "--prompt-template", "demo", "-p", "--session", "legacy.jsonl")
         self.assertEqual(self.rows(self.root / "legacy.jsonl")[1]["content"], "global ")
-        self.pi("--approve", "--session", "local.jsonl", stdin=(
+        self.pi("--interactive", "--approve", "--session", "local.jsonl", stdin=(
             "/demo \"one two\" three four five\n/reload\n/demo 'one two'\n"
             "/skill:chosen extra context\n/quit\n"))
         rows = self.rows(self.root / "local.jsonl")
@@ -139,7 +139,7 @@ class Cli(unittest.TestCase):
         opts = ("--provider", "openai", "--base-url", url, "--api-key", "NOT-A-KEY", "--no-session")
         self.pi(*opts, "-p", "default", mock=False)
         self.pi(*opts, "--approve", "-p", "project", mock=False)
-        self.pi(*opts, "--approve", "--system-prompt", "override", "--append-system-prompt", "extra",
+        self.pi("--interactive", *opts, "--approve", "--system-prompt", "override", "--append-system-prompt", "extra",
                 "--no-context-files", "--thinking", "low", stdin="first\n/reload\nsecond\n/quit\n", mock=False)
         a, b, c, d = [payload["messages"][0]["content"] for _, _, payload in seen]
         self.assertIn("user-system-token", a)
@@ -161,6 +161,72 @@ class Cli(unittest.TestCase):
         self.pi("--session", "missing.jsonl", "-p", "hello", "@binary", ok=False)
         self.assertFalse((self.root / "missing.jsonl").exists())
 
+    def test_piped_stdin_strict_flags_and_literal_separator(self):
+        self.pi("--session", "pipe.jsonl", stdin="inspect this\nsecond line")
+        self.assertEqual(self.rows(self.root / "pipe.jsonl")[1]["content"].replace("\r\n", "\n"), "inspect this\nsecond line")
+        self.pi("--session", "literal.jsonl", "-p", "--", "--unknown", "@literal")
+        self.assertEqual(self.rows(self.root / "literal.jsonl")[1]["content"], "--unknown @literal")
+        for args in [("--no-toools",), ("--name", "--no-tools"), ("--mode", "wrong"), ("--max-turns", "0"),
+                     ("--tools", "read,+grep"), ("--tools", "-g*"),
+                     ("--mode", "rpc", "--interactive"), ("--session", "a", "--fork", "b")]:
+            p = self.pi(*args, "-p", "not sent", ok=False)
+            self.assertNotIn("panic", p.stderr.lower())
+            self.assertNotIn("hello", p.stdout)
+
+    def test_settings_layers_and_tool_modifiers(self):
+        self.agent.mkdir()
+        (self.agent / "settings.json").write_text(json.dumps({
+            "defaultModel": "global-model", "defaultProvider": "mock", "defaultThinkingLevel": "low",
+            "defaultTools": ["read", "ls"], "maxTurns": 2,
+        }))
+        (self.root / ".pi").mkdir()
+        (self.root / ".pi" / "settings.json").write_text(json.dumps({
+            "defaultModel": "project-model", "defaultThinkingLevel": "high",
+            "defaultTools": ["-ls", "+grep"], "compaction": {"enabled": True},
+        }))
+        global_state = self.rpc({"type": "get_state"}, flags=("--no-session",))[0]["data"]
+        self.assertEqual(global_state["model"]["id"], "global-model")
+        self.assertEqual(global_state["thinkingLevel"], "low")
+        self.assertFalse(global_state["autoCompactionEnabled"])
+        state = self.rpc({"type": "get_state"}, flags=("--approve", "--no-session"))[0]["data"]
+        self.assertEqual(state["model"]["id"], "project-model")
+        self.assertEqual(state["thinkingLevel"], "high")
+        self.assertTrue(state["autoCompactionEnabled"])
+        no_read, no_ls, grep = self.tool_batch(
+            ("read", {"path": "answers.json"}), ("ls", {}), ("grep", {"pattern": "json"}),
+            flags=("--approve", "--tools", "-read,+find"),
+        )
+        self.assertIn("disabled", no_read["text"])
+        self.assertIn("disabled", no_ls["text"])
+        self.assertNotIn("disabled", grep["text"])
+
+    def test_custom_base_rejects_ambient_credentials_and_logout_is_scoped(self):
+        self.env["OPENAI_API_KEY"] = "fake-ambient-token"
+        url, seen = self.endpoint([])
+        p = self.pi("--provider", "openai", "--base-url", url, "-p", "hello", mock=False, ok=False)
+        self.assertIn("CustomBaseRequiresExplicitKey", p.stderr)
+        self.assertEqual(seen, [])
+        self.assertNotIn("fake-ambient-token", p.stderr + p.stdout)
+        p = self.pi("-i", "--no-session", stdin=(
+            "/login openai dummy-a\n/login google dummy-b\n/logout openai\n/quit\n"))
+        self.assertNotIn("dummy-", p.stdout + p.stderr)
+        file = self.agent / "credentials"
+        self.assertEqual(file.read_text(), "GOOGLE_API_KEY=dummy-b\n")
+        if os.name != "nt":
+            self.assertEqual(file.stat().st_mode & 0o077, 0)
+
+    def test_turn_limit_is_not_reported_as_a_final_answer(self):
+        self.answers({"content": "incomplete", "tool_calls": [
+            {"id": "first", "name": "read", "arguments": '{"path":"missing"}'}]}, "finished")
+        p = self.pi("--max-turns", "1", "--session", "limit.jsonl", "-p", "test", ok=False)
+        self.assertIn("TurnLimit", p.stderr)
+        self.assertEqual(p.stdout, "")
+        self.assertEqual(self.rows(self.root / "limit.jsonl")[-1]["role"], "tool")
+        p = self.pi("--max-turns", "1", "--no-session", "--mode", "json", "test", ok=False)
+        events = [json.loads(line)["type"] for line in p.stdout.splitlines()]
+        self.assertEqual(events[-1], "turn_limit")
+        self.assertNotIn("done", events)
+
     def test_auto_save_continue_and_fork_across_processes(self):
         self.pi("--continue", "-p", "first")
         original, = self.store.glob("*.jsonl")
@@ -178,7 +244,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.rows(child)[-2]["content"], "child")
 
     def test_tree_new_resume_and_clone(self):
-        self.pi("--session", "source.jsonl", stdin=(
+        self.pi("--interactive", "--session", "source.jsonl", stdin=(
             "first\nsecond\n/tree m2\n/fork\nthird\n/new\nfourth\n"
             "/resume source.jsonl\n/clone\n/name copy\n/quit\n"
         ))
@@ -192,7 +258,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(sorted([r[-2]["content"] for r in histories]), ["fourth", "second", "third"])
 
     def test_no_session_remains_memory_only(self):
-        self.pi("--no-session", stdin="first\n/clone\n/fork\nsecond\n/new\nthird\n/quit\n")
+        self.pi("--interactive", "--no-session", stdin="first\n/clone\n/fork\nsecond\n/new\nthird\n/quit\n")
         self.assertEqual(list(self.root.rglob("*.jsonl")), [])
 
     def test_invalid_sessions_never_become_empty_overwrites(self):
@@ -543,6 +609,7 @@ class Cli(unittest.TestCase):
             ("find", {"pattern": "**/*.zig"}),
             ("grep", {"pattern": "FOO()", "ignoreCase": True, "literal": True, "path": "src/main.zig"}),
             ("grep", {"pattern": "foo", "context": -1}),
+            flags=("--tools", "+grep,+find"),
         )
         self.assertEqual(grep["text"].count("middle"), 1)
         self.assertIn(":2:pub fn foo", grep["text"])

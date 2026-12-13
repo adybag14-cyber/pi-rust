@@ -2,130 +2,137 @@
 const std = @import("std");
 const Io = std.Io;
 
+const Allocator = std.mem.Allocator;
+const tools_mod = @import("../agent/tools.zig");
+const resources = @import("resources.zig");
+const Value = std.json.Value;
+
+/// Earendil Pi's startup list; --tools '*' opts into all native tools.
+pub const default_tools = [_][]const u8{ "read", "bash", "edit", "write" };
 pub const Settings = struct {
     model: ?[]const u8 = null,
     provider: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
+    // The outer slice is owned; individual entries refer to static tool names.
     tools: ?[]const []const u8 = null,
     max_turns: usize = 16,
-    /// Owned storage for parsed strings
-    arena_owned: bool = false,
+    auto_compaction: bool = false,
 
-    pub fn deinit(self: *Settings, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Settings, gpa: Allocator) void {
         if (self.model) |m| gpa.free(m);
         if (self.provider) |p| gpa.free(p);
-        if (self.tools) |t| {
-            for (t) |x| gpa.free(x);
-            gpa.free(t);
-        }
+        if (self.tools) |t| gpa.free(t);
         self.* = undefined;
     }
 };
 
-pub fn loadFile(gpa: std.mem.Allocator, io: Io, path: []const u8) !Settings {
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return .{},
+fn isModifier(name: []const u8) bool {
+    return name.len > 0 and (name[0] == '+' or name[0] == '-');
+}
+
+/// Resolve modifiers against the actual inherited selection, not the universe
+/// of native tools. A malformed filter is an error, never implicit full access.
+pub fn resolveTools(gpa: Allocator, base: []const []const u8, entries: []const []const u8) ![]const []const u8 {
+    const modify = entries.len > 0 and isModifier(entries[0]);
+    for (entries) |name| {
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, " ,\r\n\t") != null) return error.InvalidToolSelection;
+        if (isModifier(name) != modify) return error.MixedToolSelection;
+        if (modify and tools_mod.ToolName.fromString(name[1..]) == null) return error.InvalidToolModifier;
+    }
+    if (!modify) return (tools_mod.ToolFilter{ .allow = entries }).enabledNames(gpa);
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(gpa);
+    try list.appendSlice(gpa, base);
+    for (entries) |entry| {
+        const name = tools_mod.ToolName.fromString(entry[1..]).?.asString();
+        for (list.items, 0..) |existing, i| {
+            if (!std.mem.eql(u8, existing, name)) continue;
+            if (entry[0] == '-') _ = list.orderedRemove(i);
+            break;
+        } else if (entry[0] == '+') try list.append(gpa, name);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn string(v: Value) ![]const u8 {
+    if (v != .string or v.string.len == 0 or std.mem.indexOfAny(u8, v.string, "\r\n\x00") != null) return error.InvalidSetting;
+    return v.string;
+}
+fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(Value, gpa, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSettings;
+    const obj = parsed.value.object;
+    if (obj.get("defaultModel") orelse obj.get("model")) |v| {
+        const m = try gpa.dupe(u8, try string(v));
+        if (s.model) |prev| gpa.free(prev);
+        s.model = m;
+    }
+    if (obj.get("defaultProvider") orelse obj.get("provider")) |v| {
+        const p = try gpa.dupe(u8, try string(v));
+        if (s.provider) |prev| gpa.free(prev);
+        s.provider = p;
+    }
+    if (obj.get("defaultThinkingLevel") orelse obj.get("thinking")) |v| s.thinking = try resources.thinkingLevel(try string(v));
+    if (obj.get("maxTurns") orelse obj.get("max_turns")) |v| {
+        if (v != .integer or v.integer <= 0 or v.integer > 10000) return error.InvalidTurnLimit;
+        s.max_turns = @intCast(v.integer);
+    }
+    if (obj.get("compaction")) |v| {
+        if (v != .object) return error.InvalidCompaction;
+        if (v.object.get("enabled")) |enabled| {
+            if (enabled != .bool) return error.InvalidCompaction;
+            s.auto_compaction = enabled.bool;
+        }
+    }
+    if (obj.get("defaultTools") orelse obj.get("tools")) |v| {
+        if (v != .array or v.array.items.len > 512) return error.InvalidToolSelection;
+        var items: std.ArrayList([]const u8) = .empty;
+        defer items.deinit(gpa);
+        for (v.array.items) |item| try items.append(gpa, try string(item));
+        const names = try resolveTools(gpa, s.tools orelse &default_tools, items.items);
+        if (s.tools) |old| gpa.free(old);
+        s.tools = names;
+    }
+}
+
+fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return,
         else => return err,
     };
     defer gpa.free(raw);
-    return try parse(gpa, raw);
+    try layer(gpa, s, raw);
 }
-
-pub fn parse(gpa: std.mem.Allocator, raw: []const u8) !Settings {
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{};
-
+pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Settings {
     var s: Settings = .{};
     errdefer s.deinit(gpa);
-
-    if (parsed.value.object.get("model")) |v| {
-        if (v == .string) s.model = try gpa.dupe(u8, v.string);
-    }
-    if (parsed.value.object.get("provider")) |v| {
-        if (v == .string) s.provider = try gpa.dupe(u8, v.string);
-    }
-    if (parsed.value.object.get("max_turns") orelse parsed.value.object.get("maxTurns")) |v| {
-        if (v == .integer) s.max_turns = @intCast(v.integer);
-    }
-    if (parsed.value.object.get("tools")) |v| {
-        if (v == .array) {
-            var list: std.ArrayList([]const u8) = .empty;
-            errdefer {
-                for (list.items) |x| gpa.free(x);
-                list.deinit(gpa);
-            }
-            for (v.array.items) |item| {
-                if (item == .string) try list.append(gpa, try gpa.dupe(u8, item.string));
-            }
-            s.tools = try list.toOwnedSlice(gpa);
-        }
-    }
+    try fileLayer(gpa, io, &s, path);
     return s;
 }
-
-/// Merge global then project (project wins).
-/// When `trust_project` is false, project `.pi/settings.json` is skipped (--no-approve).
-pub fn loadMerge(
-    gpa: std.mem.Allocator,
-    io: Io,
-    agent_dir: ?[]const u8,
-    cwd: []const u8,
-) !Settings {
+pub fn parse(gpa: Allocator, raw: []const u8) !Settings {
+    var s: Settings = .{};
+    errdefer s.deinit(gpa);
+    try layer(gpa, &s, raw);
+    return s;
+}
+pub fn loadMerge(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []const u8) !Settings {
     return loadMergeTrusted(gpa, io, agent_dir, cwd, true);
 }
-
-pub fn loadMergeTrusted(
-    gpa: std.mem.Allocator,
-    io: Io,
-    agent_dir: ?[]const u8,
-    cwd: []const u8,
-    trust_project: bool,
-) !Settings {
-    var result: Settings = .{};
-    errdefer result.deinit(gpa);
-
-    if (agent_dir) |ad| {
-        const p = try std.fs.path.join(gpa, &.{ ad, "settings.json" });
-        defer gpa.free(p);
-        var g = try loadFile(gpa, io, p);
-        defer g.deinit(gpa);
-        try mergeInto(gpa, &result, g);
+pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []const u8, trust_project: bool) !Settings {
+    var settings: Settings = .{};
+    errdefer settings.deinit(gpa);
+    if (agent_dir) |dir| {
+        const path = try std.fs.path.join(gpa, &.{ dir, "settings.json" });
+        defer gpa.free(path);
+        try fileLayer(gpa, io, &settings, path);
     }
-
-    // project: .pi/settings.json (only when trusted)
     if (trust_project) {
-        const p = try std.fs.path.join(gpa, &.{ cwd, ".pi", "settings.json" });
-        defer gpa.free(p);
-        var proj = try loadFile(gpa, io, p);
-        defer proj.deinit(gpa);
-        try mergeInto(gpa, &result, proj);
+        const path = try std.fs.path.join(gpa, &.{ cwd, ".pi", "settings.json" });
+        defer gpa.free(path);
+        try fileLayer(gpa, io, &settings, path);
     }
-
-    return result;
-}
-
-fn mergeInto(gpa: std.mem.Allocator, dst: *Settings, src: Settings) !void {
-    if (src.model) |m| {
-        if (dst.model) |old| gpa.free(old);
-        dst.model = try gpa.dupe(u8, m);
-    }
-    if (src.provider) |p| {
-        if (dst.provider) |old| gpa.free(old);
-        dst.provider = try gpa.dupe(u8, p);
-    }
-    if (src.tools) |t| {
-        if (dst.tools) |old| {
-            for (old) |x| gpa.free(x);
-            gpa.free(old);
-        }
-        var list: std.ArrayList([]const u8) = .empty;
-        for (t) |x| try list.append(gpa, try gpa.dupe(u8, x));
-        dst.tools = try list.toOwnedSlice(gpa);
-    }
-    if (src.max_turns != 16 or dst.max_turns == 16) {
-        // always take src max_turns if explicitly different, or just take it
-        dst.max_turns = src.max_turns;
-    }
+    return settings;
 }
 
 pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
@@ -138,7 +145,9 @@ pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
     });
     defer gpa.free(header);
     try out.appendSlice(gpa, header);
-    if (s.tools) |t| {
+    try out.print(gpa, "thinking={s}\nauto_compaction={}\n", .{ s.thinking orelse "off", s.auto_compaction });
+    {
+        const t = s.tools orelse &default_tools;
         try out.appendSlice(gpa, "tools=");
         for (t, 0..) |name, i| {
             if (i > 0) try out.append(gpa, ',');
@@ -149,63 +158,158 @@ pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
     return try out.toOwnedSlice(gpa);
 }
 
-/// Store API keys as simple KEY=value lines in agent_dir/credentials
-pub fn credentialsPath(gpa: std.mem.Allocator, agent_dir: []const u8) ![]u8 {
-    return try std.fs.path.join(gpa, &.{ agent_dir, "credentials" });
+/// Local plaintext fallback; never silently overwrite an unreadable file.
+pub fn credentialsPath(gpa: Allocator, agent_dir: []const u8) ![]u8 {
+    return std.fs.path.join(gpa, &.{ agent_dir, "credentials" });
+}
+pub fn credentialKey(provider: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, provider, "openai")) return "OPENAI_API_KEY";
+    if (std.mem.eql(u8, provider, "anthropic")) return "ANTHROPIC_API_KEY";
+    if (std.mem.eql(u8, provider, "google")) return "GOOGLE_API_KEY";
+    return error.UnknownProvider;
 }
 
-pub fn saveCredential(gpa: std.mem.Allocator, io: Io, agent_dir: []const u8, key: []const u8, value: []const u8) !void {
-    _ = gpa;
-    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
-    const path = try std.fs.path.join(std.heap.page_allocator, &.{ agent_dir, "credentials" });
-    defer std.heap.page_allocator.free(path);
-    // Append or write simple file
-    const line = try std.fmt.allocPrint(std.heap.page_allocator, "{s}={s}\n", .{ key, value });
-    defer std.heap.page_allocator.free(line);
-    // Read existing, replace key
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(64 * 1024)) catch "";
-    defer if (existing.len > 0) std.heap.page_allocator.free(existing);
+const credential_limit = 64 * 1024;
+fn readCredentials(gpa: Allocator, io: Io, path: []const u8) !?[]u8 {
+    const dir = Io.Dir.cwd();
+    const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (stat.kind != .file) return error.ExpectedCredentialFile;
+    return try dir.readFileAlloc(io, path, gpa, .limited(credential_limit));
+}
 
+fn checkedKey(key: []const u8) !void {
+    if (key.len == 0) return error.InvalidCredential;
+    for (key) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidCredential;
+}
+fn checkedValue(value: []const u8) !void {
+    if (value.len == 0) return error.InvalidCredential;
+    for (value) |c| if (c < 0x21 or c > 0x7e) return error.InvalidCredential;
+}
+
+fn updateCredential(gpa: Allocator, io: Io, dir: []const u8, key: []const u8, value: ?[]const u8) !bool {
+    try checkedKey(key);
+    if (value) |v| try checkedValue(v);
+    const path = try credentialsPath(gpa, dir);
+    defer gpa.free(path);
+    const old = try readCredentials(gpa, io, path);
+    defer if (old) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    };
+    if (old == null and value == null) return false;
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(std.heap.page_allocator);
-    var replaced = false;
-    var it = std.mem.splitScalar(u8, existing, '\n');
+    defer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(gpa);
+    }
+    try out.ensureTotalCapacityPrecise(gpa, credential_limit);
+    var found = false;
+    var it = std.mem.splitScalar(u8, old orelse "", '\n');
     while (it.next()) |ln| {
-        if (ln.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, ln, '=')) |eq| {
-            if (std.mem.eql(u8, ln[0..eq], key)) {
-                try out.appendSlice(std.heap.page_allocator, line);
-                replaced = true;
+        const line = std.mem.trimEnd(u8, ln, "\r");
+        if (line.len == 0) continue;
+        if (line[0] != '#') {
+            const pos = std.mem.indexOfScalar(u8, line, '=') orelse return error.MalformedCredentialFile;
+            try checkedKey(line[0..pos]);
+            if (std.mem.eql(u8, line[0..pos], key)) {
+                found = true;
                 continue;
             }
         }
-        try out.appendSlice(std.heap.page_allocator, ln);
-        try out.append(std.heap.page_allocator, '\n');
+        if (out.items.len + line.len + 1 > credential_limit) return error.CredentialFileTooLarge;
+        try out.appendSlice(gpa, line);
+        try out.append(gpa, '\n');
     }
-    if (!replaced) try out.appendSlice(std.heap.page_allocator, line);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    if (value) |v| {
+        if (out.items.len + key.len + v.len + 2 > credential_limit) return error.CredentialFileTooLarge;
+        try out.print(gpa, "{s}={s}\n", .{ key, v });
+    } else if (!found) return false;
+    var tmp = try Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = old != null, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+    defer tmp.deinit(io);
+    try tmp.file.writePositionalAll(io, out.items, 0);
+    try tmp.file.sync(io);
+    if (old) |source| {
+        const current = try readCredentials(gpa, io, path) orelse return error.CredentialFileChanged;
+        defer {
+            std.crypto.secureZero(u8, current);
+            gpa.free(current);
+        }
+        if (!std.mem.eql(u8, source, current)) return error.CredentialFileChanged;
+        try tmp.replace(io);
+    } else try tmp.link(io);
+    return true;
 }
 
-pub fn loadCredential(gpa: std.mem.Allocator, io: Io, agent_dir: []const u8, key: []const u8) !?[]u8 {
-    const path = try credentialsPath(gpa, agent_dir);
+pub fn saveCredential(gpa: Allocator, io: Io, dir: []const u8, key: []const u8, value: []const u8) !void {
+    _ = try updateCredential(gpa, io, dir, key, value);
+}
+pub fn removeCredential(gpa: Allocator, io: Io, dir: []const u8, key: []const u8) !bool {
+    return updateCredential(gpa, io, dir, key, null);
+}
+pub fn loadCredential(gpa: Allocator, io: Io, dir: []const u8, key: []const u8) !?[]u8 {
+    try checkedKey(key);
+    const path = try credentialsPath(gpa, dir);
     defer gpa.free(path);
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024)) catch return null;
-    defer gpa.free(existing);
-    var it = std.mem.splitScalar(u8, existing, '\n');
+    const data = try readCredentials(gpa, io, path) orelse return null;
+    defer {
+        std.crypto.secureZero(u8, data);
+        gpa.free(data);
+    }
+    var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |ln| {
-        if (std.mem.indexOfScalar(u8, ln, '=')) |eq| {
-            if (std.mem.eql(u8, ln[0..eq], key)) {
-                return try gpa.dupe(u8, ln[eq + 1 ..]);
-            }
-        }
+        const line = std.mem.trimEnd(u8, ln, "\r");
+        const pos = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        if (!std.mem.eql(u8, line[0..pos], key)) continue;
+        const token = line[pos + 1 ..];
+        try checkedValue(token);
+        return try gpa.dupe(u8, token);
     }
     return null;
 }
 
-pub fn clearCredentials(io: Io, agent_dir: []const u8) !void {
-    const path = try std.fs.path.join(std.heap.page_allocator, &.{ agent_dir, "credentials" });
-    defer std.heap.page_allocator.free(path);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "" }) catch {};
+test "local plaintext fixture updates only the selected provider" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    try saveCredential(gpa, io, root, "TEST_A", "dummy");
+    try saveCredential(gpa, io, root, "TEST_B", "example==");
+    try std.testing.expectError(error.InvalidCredential, saveCredential(gpa, io, root, "TEST_A", "bad\r\nOTHER=x"));
+    try std.testing.expect(try removeCredential(gpa, io, root, "TEST_A"));
+    try std.testing.expect(!try removeCredential(gpa, io, root, "TEST_A"));
+    try std.testing.expect(try loadCredential(gpa, io, root, "TEST_A") == null);
+    const retained = (try loadCredential(gpa, io, root, "TEST_B")).?;
+    defer gpa.free(retained);
+    try std.testing.expectEqualStrings("example==", retained);
+    try tmp.dir.writeFile(io, .{ .sub_path = "credentials", .data = "not a key" });
+    try std.testing.expectError(error.MalformedCredentialFile, saveCredential(gpa, io, root, "TEST_A", "dummy"));
+}
+
+test "settings layers distinguish omitted tools, empty lists, and explicit defaults" {
+    const gpa = std.testing.allocator;
+    var s = try parse(gpa,
+        \\{"defaultProvider":"mock","defaultModel":"first","maxTurns":2,"defaultTools":["read","ls"]}
+    );
+    defer s.deinit(gpa);
+    try layer(gpa, &s,
+        \\{"defaultModel":"second","defaultThinkingLevel":"high","maxTurns":16,"defaultTools":["+find","-read","-ls","+grep"]}
+    );
+    try std.testing.expectEqualStrings("second", s.model.?);
+    try std.testing.expectEqualStrings("high", s.thinking.?);
+    try std.testing.expectEqual(@as(usize, 16), s.max_turns);
+    try std.testing.expectEqual(@as(usize, 2), s.tools.?.len);
+    try std.testing.expectEqualStrings("find", s.tools.?[0]);
+    try layer(gpa, &s, "{\"defaultTools\":[]}");
+    try std.testing.expectEqual(@as(usize, 0), s.tools.?.len);
+    try std.testing.expectError(error.InvalidTurnLimit, parse(gpa, "{\"maxTurns\":-3}"));
+    try std.testing.expectError(error.InvalidToolSelection, parse(gpa, "{\"tools\":true}"));
+    try std.testing.expectError(error.MixedToolSelection, resolveTools(gpa, &default_tools, &.{ "read", "+grep" }));
+    try std.testing.expectError(error.InvalidToolModifier, resolveTools(gpa, &default_tools, &.{"-r*"}));
 }
 
 test "loadMergeTrusted skips project when untrusted" {
@@ -225,7 +329,7 @@ test "loadMergeTrusted skips project when untrusted" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = proj_settings,
         .data =
-            \\{"model":"project-only-model","max_turns":3}
+        \\{"model":"project-only-model","max_turns":3}
         ,
     });
 

@@ -177,7 +177,6 @@ pub const Server = struct {
     store: *session.Store,
     client: ai.ModelClient,
     provider: []const u8,
-    auto_compact: bool = false,
 
     fn model(self: *Server) Model {
         const id = self.live.model_display.* orelse "";
@@ -270,9 +269,6 @@ pub const Server = struct {
             }
             // One request at a time. An acknowledged prompt always finishes with
             // an agent_end event, including model errors, never a second reply.
-            if (self.auto_compact and (try sess.branchEntries(arena)).len >= 80) {
-                try agent.compaction.compact(sess, .{ .keep_recent = 20 });
-            }
             try req.ok(.{ .disposition = "started" });
             self.runPrompt(arena, prompt) catch |err| {
                 try send(io, .{ .type = "error", .@"error" = @errorName(err) });
@@ -315,7 +311,7 @@ pub const Server = struct {
                 .steeringMode = "one-at-a-time",
                 .followUpMode = "one-at-a-time",
                 .thinkingLevel = self.live.thinking orelse "off",
-                .autoCompactionEnabled = self.auto_compact,
+                .autoCompactionEnabled = self.live.agent_cfg.auto_compact,
                 .messageCount = branch.len,
                 .pendingMessageCount = @as(usize, 0),
             });
@@ -407,7 +403,7 @@ pub const Server = struct {
         if (eq(cmd, "set_auto_compaction")) {
             const enabled = try field(obj, "enabled");
             if (enabled != .bool) return error.ExpectedBoolean;
-            self.auto_compact = enabled.bool;
+            self.live.agent_cfg.auto_compact = enabled.bool;
             return req.ok({});
         }
         if (eq(cmd, "export_html")) {
