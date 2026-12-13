@@ -38,11 +38,28 @@ pub fn main(init: std.process.Init) !void {
     // returns a draft to review; it never makes a third provider request.
     var transcript = try session.getMessages(a);
     defer transcript.deinit();
-    const draft = try session.forkBefore(a, transcript.entries[2].id);
+    var choices = try session.getUserMessagesForForking(a);
+    defer choices.deinit();
+    if (choices.messages.len != 2) return error.ForkChoicesMismatch;
+    const archive = try session.exportJsonl(a);
+    defer a.free(archive);
+    const draft = try session.forkBefore(a, choices.messages[1].entryId);
     defer a.free(draft);
     if (!std.mem.eql(u8, draft, "How many turns?") or (try session.stats()).totalMessages != 2) return error.ForkMismatch;
     try session.newSession();
     if (!std.mem.eql(u8, transcript.entries[3].content, "Two turns")) return error.SnapshotMismatch;
+
+    // Inspect a caller-supplied transcript in memory before importing it.
+    // Import gives the active branch a new ID and does not replay prompts.
+    var preview = try pi.sdk.inspectJsonl(a, archive, .active);
+    defer preview.deinit();
+    if (preview.entries.len != 4) return error.ArchiveMismatch;
+    try session.importJsonl(archive, .active);
+    const restored = try session.stats();
+    if (restored.totalMessages != 4 or std.mem.eql(u8, restored.sessionId, preview.session_id)) return error.ImportMismatch;
+    const last = (try session.getLastAssistantText(a)) orelse return error.NoReply;
+    defer a.free(last);
+    if (!std.mem.eql(u8, last, second.final_text) or model.index != 2) return error.Replayed;
 
     const stdout = std.Io.File.stdout();
     try stdout.writeStreamingAll(init.io, first.final_text);

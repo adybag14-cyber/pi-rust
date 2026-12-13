@@ -306,6 +306,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .memory = owned,
         .model_memory = model_memory,
         .granted_tools = granted,
+        .retry_granted = options.retry.enabled and options.retry.max_retries != 0,
         .active_tools = granted,
         .tool_names = names,
         .cwd = cwd,
@@ -323,13 +324,14 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
 
 /// One owner. Do not copy, move or deinitialize while running. This synchronous
 /// facade does not spawn threads. From a listener, use only queue operations
-/// (except clearQueue) and abort. Do not mutate session fields directly.
+/// (except clearQueue), abort, isRetrying and abortRetry. Do not mutate fields.
 pub const AgentSession = struct {
     gpa: Allocator,
     io: Io,
     memory: std.heap.ArenaAllocator,
     model_memory: std.heap.ArenaAllocator,
     granted_tools: ToolSet,
+    retry_granted: bool,
     active_tools: ToolSet,
     tool_names: [][]const u8,
     cwd: []const u8,
@@ -413,6 +415,28 @@ pub const AgentSession = struct {
 
     pub fn abort(self: *AgentSession) bool {
         return self.queue.abort();
+    }
+
+    /// Valid from a listener. Cancel only a pending backoff; do not
+    /// cancel an unrelated call, clear queued messages or disable retries.
+    pub fn abortRetry(self: *AgentSession) bool {
+        return self.queue.abortRetry();
+    }
+
+    pub fn isRetrying(self: *const AgentSession) bool {
+        return self.queue.retrying.load(.acquire);
+    }
+
+    pub fn autoRetryEnabled(self: *const AgentSession) bool {
+        return self.config.retry.enabled and self.config.retry.max_retries != 0;
+    }
+
+    /// Restore or narrow only the retry budget the owner opted into.
+    /// The limit, backoff and total model-turn budget stay unchanged.
+    pub fn setAutoRetryEnabled(self: *AgentSession, enabled: bool) !void {
+        try self.ensureSwitchable();
+        if (enabled and !self.retry_granted) return error.RetryNotGranted;
+        self.config.retry.enabled = enabled;
     }
 
     pub fn pending(self: *AgentSession) usize {
@@ -1110,4 +1134,52 @@ test "SDK lists only its saved project headers and returns an independent snapsh
     try t.expectEqualStrings("alpha", rows.entries[0].name);
     try t.expectEqualStrings("alpha", rows.entries[0].id);
     try t.expectEqual(0, mock.index);
+}
+
+test "SDK cancels exactly one retry, never broadens permission and recovers in the same history" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Observer = struct {
+        session: *AgentSession,
+        canceled: bool = false,
+        ended: bool = false,
+        fn receive(raw: ?*anyopaque, e: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (e.kind == .auto_retry_start) {
+                self.canceled = self.session.isRetrying() and self.session.abortRetry();
+            }
+            if (e.kind == .auto_retry_end) {
+                self.ended = e.is_error and std.mem.eql(u8, e.text, "RetryCancelled") and !self.session.isRetrying();
+            }
+        }
+    };
+    var client = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"failure":"rate_limit"}, {"failure":"unavailable"}, {"failure":"rate_limit"},
+        \\ {"content":"fresh","expect":{"roles":["system","user"],"message_count":2,"last_contains":"new"}}]
+    );
+    defer client.deinit(a);
+    var plain = try createAgentSession(a, t.io, .{ .client = client.client() });
+    defer plain.deinit();
+    try t.expectError(error.RetryNotGranted, plain.setAutoRetryEnabled(true));
+    try t.expect(!plain.autoRetryEnabled());
+
+    var session = try createAgentSession(a, t.io, .{
+        .client = client.client(),
+        .retry = .{ .enabled = true, .max_retries = 1, .base_delay_ms = 10 },
+    });
+    defer session.deinit();
+    var observer = Observer{ .session = &session };
+    try t.expect(!session.abortRetry());
+    try t.expectError(error.RetryCancelled, session.prompt("cancel", .{ .context = &observer, .receive = Observer.receive }));
+    try t.expect(observer.canceled and observer.ended);
+    try t.expect(!session.isRetrying() and !session.abortRetry() and session.autoRetryEnabled());
+    try t.expectEqual(1, client.index);
+    try session.setAutoRetryEnabled(false);
+    try t.expectError(error.ProviderUnavailable, session.prompt("no replay", null));
+    try t.expectEqual(2, client.index);
+    try session.setAutoRetryEnabled(true);
+    var result = try session.prompt("new", null);
+    defer result.deinit(a);
+    try t.expectEqual(2, result.turns);
+    try t.expectEqualStrings("fresh", result.final_text);
 }
