@@ -158,8 +158,14 @@ pub fn cellBound(cluster: []const u8) usize {
 }
 
 test "Unicode 17 extended grapheme fixtures in both directions" {
+    try verifyFixtures(@embedFile("grapheme_cases.txt"), 766);
+}
+
+/// Test helper shared with the optional Intl.Segmenter differential check.
+/// Each fixture is a line of hex scalars joined by hyphens within a cluster.
+pub fn verifyFixtures(data: []const u8, expected_count: usize) !void {
     const t = std.testing;
-    var rows = std.mem.tokenizeAny(u8, @embedFile("grapheme_cases.txt"), "\r\n");
+    var rows = std.mem.tokenizeAny(u8, data, "\r\n");
     var cases: usize = 0;
     while (rows.next()) |line| {
         var bytes: [128]u8 = undefined;
@@ -168,10 +174,14 @@ test "Unicode 17 extended grapheme fixtures in both directions" {
         var size: usize = 0;
         var groups = std.mem.tokenizeScalar(u8, line, ' ');
         while (groups.next()) |group| {
+            if (n + 1 >= expected.len) return error.FixtureTooLarge;
             expected[n] = size;
             n += 1;
             var scalars = std.mem.tokenizeScalar(u8, group, '-');
-            while (scalars.next()) |s| size += try std.unicode.utf8Encode(try std.fmt.parseInt(u21, s, 16), bytes[size..]);
+            while (scalars.next()) |s| {
+                if (size + 4 > bytes.len) return error.FixtureTooLarge;
+                size += try std.unicode.utf8Encode(try std.fmt.parseInt(u21, s, 16), bytes[size..]);
+            }
         }
         expected[n] = size;
         const text = bytes[0..size];
@@ -183,7 +193,7 @@ test "Unicode 17 extended grapheme fixtures in both directions" {
         try t.expectEqual(n, count(text));
         cases += 1;
     }
-    try t.expectEqual(766, cases);
+    try t.expectEqual(expected_count, cases);
 }
 
 test "horizontal viewport never starts inside a long cluster" {

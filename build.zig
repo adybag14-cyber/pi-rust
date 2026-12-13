@@ -52,6 +52,23 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    // Developer-only comparison, not a dependency of install, test or check.
+    // The JS reference emits data. It never loads upstream code or a package.
+    const reference = b.addSystemCommand(&.{"node"});
+    reference.addFileArg(b.path("tests/grapheme_reference.mjs"));
+    reference.has_side_effects = true; // rerun after a local ICU/Node change
+    const parity = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tui/grapheme_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    parity.root_module.addAnonymousImport("intl-cases", .{
+        .root_source_file = reference.captureStdOut(.{ .basename = "cases.txt" }),
+    });
+    b.step("test-grapheme-parity", "Compare Unicode 17 cursor breaks with Node Intl.Segmenter").dependOn(&b.addRunArtifact(parity).step);
+
     // Optional black-box tests exercise the actual installed native executable.
     // Neither the default build nor unit tests require Python or network access.
     const python = b.option([]const u8, "python", "Python 3.10+ executable for CLI tests") orelse
