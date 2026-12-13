@@ -3177,6 +3177,44 @@ class Cli(unittest.TestCase):
         for result in results[-2:]:
             self.assertTrue(result["isError"], result)
 
+    def test_path_filters_expand_once_and_anchor_at_search_directory(self):
+        paths = ["src/a.ts", "src/B.TS", "src/deep/c.jsx", "pkg/src/d.ts",
+                 "test/e.tsx", "src/0.ts", "extra/.hidden.ts", "src/É.ts"]
+        for path in paths:
+            self.markdown(self.root / path, "marker")
+        patterns = [("././src/[a-z].ts", {"src/a.ts", "src/B.TS"}),
+                    ("**/src/[!0-9].ts", {"src/a.ts", "src/B.TS", "pkg/src/d.ts", "src/É.ts"}),
+                    ("src/**", {p for p in paths if p.startswith("src/")} | {"src/deep"}),
+                    ("{test,src}/**/*.{jsx,tsx}", {"test/e.tsx", "src/deep/c.jsx"}),
+                    ("*.TS", {"src/B.TS"}), ("?.ts", {p for p in paths if p.endswith((".ts", ".TS")) and ".hidden" not in p}),
+                    ("*.ts", {p for p in paths if p.endswith((".ts", ".TS"))}),
+                    (str(self.root / "src" / "*.TS"), {"src/B.TS"})]
+        if os.name == "nt":
+            patterns.append((r".\src\**\*.jsx", {"src/deep/c.jsx"}))
+        else:
+            self.markdown(self.root / "test" / "bracket[0]", "marker")
+            patterns.append((r"test/bracket\[0\]", {"test/bracket[0]"}))
+        *results, included, excluded, invalid, huge = self.tool_batch(
+            *(("find", {"pattern": q}) for q, _ in patterns),
+            ("grep", {"glob": "./{src,test}/**/*.{ts,tsx}", "pattern": "marker"}),
+            ("grep", {"glob": "!./src/**", "pattern": "marker"}),
+            ("find", {"pattern": "[z-a]"}),
+            ("grep", {"glob": "{a,b}" * 7, "pattern": "marker"}),
+            flags=("--tools", "grep,find"),
+        )
+        for (q, expected), result in zip(patterns, results, strict=True):
+            self.assertFalse(result["isError"], (q, result))
+            found = {x.replace("\\", "/").rstrip("/") for x in result["text"].splitlines()}
+            self.assertEqual(found, expected, q)
+        def hits(row):
+            return {line.split(":1:")[0].replace("\\", "/") for line in row["text"].splitlines() if ":1:" in line}
+        self.assertEqual(hits(included), {"src/a.ts", "src/0.ts", "src/É.ts", "test/e.tsx"})
+        self.assertNotIn("src/a.ts", hits(excluded))
+        self.assertIn("pkg/src/d.ts", hits(excluded))
+        self.assertIn("extra/.hidden.ts", hits(excluded))
+        self.assertIn("InvalidGlob", invalid["text"])
+        self.assertIn("GlobTooComplex", huge["text"])
+
     def test_regex_context_and_nested_ignore_rules(self):
         src = self.root / "src"
         src.mkdir()

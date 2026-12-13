@@ -122,7 +122,7 @@ const schema_grep =
     \\{"type":"function","function":{"name":"grep","description":"Search source lines using a bounded regex subset (classes, anchors, groups, |, +, ?, *, {n}, {n,m}, {n,}) or literal text. Up to 32 context lines either side.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":32},"limit":{"type":"integer","minimum":1}},"required":["pattern"]}}}
 ;
 const schema_find =
-    \\{"type":"function","function":{"name":"find","description":"Find files by glob-like pattern (* and **).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":["pattern"]}}}
+    \\{"type":"function","function":{"name":"find","description":"Find by basename at any depth or a path relative to the search directory, e.g. src/**/*.{ts,tsx}. Lowercase patterns ignore ASCII case.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":["pattern"]}}}
 ;
 const schema_ls =
     \\{"type":"function","function":{"name":"ls","description":"List directory entries.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":[]}}}

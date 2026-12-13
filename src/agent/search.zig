@@ -4,6 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const tool = @import("tools.zig");
 const pattern = @import("pattern.zig");
+const Glob = @import("path_glob.zig").Glob;
 const max_bytes = @import("files.zig").max_bytes;
 
 pub const Search = struct {
@@ -102,10 +103,6 @@ const Ignore = struct {
     }
 };
 
-fn matchesPath(glob: []const u8, path: []const u8) bool {
-    return pattern.globMatch(glob, if (std.mem.indexOfAny(u8, glob, "/\\") == null) std.fs.path.basename(path) else path);
-}
-
 pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
     if (std.mem.indexOfScalar(u8, args.path, 0) != null) return error.InvalidPath;
     const limit = args.limit orelse if (find) @as(usize, 1000) else 100;
@@ -114,6 +111,11 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
     if (args.pattern.len == 0) return error.EmptyPattern;
     const root = if (std.fs.path.isAbsolute(args.path)) try ctx.gpa.dupe(u8, args.path) else try std.fs.path.join(ctx.gpa, &.{ ctx.cwd, args.path });
     defer ctx.gpa.free(root);
+    const raw_glob = if (find) args.pattern else args.glob;
+    var filter = if (raw_glob) |raw| try Glob.init(ctx.gpa, raw, find) else null;
+    defer if (filter) |*glob| glob.deinit();
+    const absolute = if (filter != null and filter.?.absolute) try std.fs.path.resolve(ctx.gpa, &.{root}) else null;
+    defer if (absolute) |p| ctx.gpa.free(p);
     var matcher = if (find) null else try pattern.Matcher.init(ctx.gpa, args.pattern, args.literal, args.ignoreCase);
     defer if (matcher) |*m| m.deinit();
     var out = Output{ .gpa = ctx.gpa, .max_matches = limit };
@@ -159,13 +161,17 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
             out.skipped += 1;
             continue;
         }
+        if (!find and e.kind != .file) continue;
+        if (filter) |*glob| {
+            const full = if (absolute) |base| try std.fs.path.join(ctx.gpa, &.{ base, e.path }) else null;
+            defer if (full) |p| ctx.gpa.free(p);
+            if (!try glob.matches(full orelse e.path)) continue;
+        }
         if (find) {
-            if (!matchesPath(args.pattern, e.path)) continue;
             try out.append(e.path);
             try out.append(if (e.kind == .directory) "/\n" else "\n");
             out.matches += 1;
-        } else if (e.kind == .file) {
-            if (args.glob) |glob| if (!matchesPath(glob, e.path)) continue;
+        } else {
             try scan(ctx, e.dir, e.basename, e.path, matcher.?, args.context, &out);
         }
     }
