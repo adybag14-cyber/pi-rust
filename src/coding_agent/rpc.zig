@@ -488,7 +488,7 @@ pub const Server = struct {
             if (exclude != .bool) return error.ExpectedBoolean;
             return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool });
         }
-        if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "set_leaf") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model"))) return error.PendingMessages;
+        if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "set_leaf") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model") or eq(cmd, "set_scoped_models") or eq(cmd, "reset_scoped_models"))) return error.PendingMessages;
         const sess = &self.store.session;
         if (eq(cmd, "get_commands")) {
             const commands: []const resources.Command = if (self.live.snapshot) |snap| snap.commands else &.{};
@@ -563,8 +563,29 @@ pub const Server = struct {
         }
         if (eq(cmd, "get_session_stats")) return req.ok(try self.live.agent_cfg.sessionStats(arena, sess, self.store.path));
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
+        if (eq(cmd, "get_scoped_models") or eq(cmd, "reset_scoped_models") or eq(cmd, "set_scoped_models")) {
+            if (eq(cmd, "set_scoped_models")) {
+                if (!eq(self.provider, try str(obj, "provider"))) return error.ProviderSwitchRequiresRestart;
+                const items = try field(obj, "models");
+                if (items != .array) return error.ExpectedArray;
+                if (items.array.items.len > @import("models.zig").max_models) return error.ModelScopeTooLarge;
+                const input = try arena.alloc(live_state.ScopeEntry, items.array.items.len);
+                for (items.array.items, input) |v, *entry| {
+                    const id = try str(v, "modelId");
+                    const has_level = v.object.contains("thinkingLevel");
+                    if (v.object.count() != @as(usize, if (has_level) 2 else 1)) return error.InvalidScopeEntry;
+                    entry.* = .{ .modelId = id, .thinkingLevel = if (has_level) try str(v, "thinkingLevel") else null };
+                }
+                try live_state.replaceScope(self.live, input);
+            } else if (eq(cmd, "reset_scoped_models")) {
+                live_state.resetScope(self.live);
+            }
+            return req.ok(.{ .provider = self.provider, .models = try live_state.scopeEntries(self.live, arena), .isScoped = self.live.scoped });
+        }
         if (eq(cmd, "cycle_model")) {
-            _ = try live_state.cycleModel(self.live, false) orelse return req.ok(@as(Value, .null));
+            const direction = if (obj.object.contains("direction")) try str(obj, "direction") else "next";
+            if (!eq(direction, "next") and !eq(direction, "previous")) return error.InvalidCycleDirection;
+            _ = try live_state.cycleModel(self.live, eq(direction, "previous")) orelse return req.ok(@as(Value, .null));
             return req.ok(.{ .model = self.model(), .thinkingLevel = self.live.thinking orelse "off", .isScoped = self.live.scoped });
         }
         if (eq(cmd, "set_model")) {

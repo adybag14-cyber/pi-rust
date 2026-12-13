@@ -146,7 +146,7 @@ pub const Reference = struct {
     thinking: ?[]const u8 = null,
 };
 
-const max_models = 1024;
+pub const max_models = 1024;
 const max_id_len = 256;
 
 fn eq(a: []const u8, b: []const u8) bool {

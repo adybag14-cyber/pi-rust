@@ -93,6 +93,41 @@ pub fn setScope(state: *LiveState, text: []const u8) !void {
     installScope(state, storage, choices, !all);
 }
 
+/// Native control-plane representation. One provider per running client;
+/// no URLs, key names, wildcard patterns or provider changes in a row.
+pub const ScopeEntry = struct {
+    modelId: []const u8,
+    thinkingLevel: ?[]const u8 = null,
+};
+
+/// Resolve all IDs against the immutable startup catalog before replacing
+/// anything. No request strings or previous scope allocations are retained.
+pub fn replaceScope(state: *LiveState, requested: []const ScopeEntry) !void {
+    if (requested.len == 0) return error.NoModelsMatched;
+    if (requested.len > models.max_models) return error.ModelScopeTooLarge;
+    var storage = std.heap.ArenaAllocator.init(state.gpa);
+    errdefer storage.deinit();
+    const a = storage.allocator();
+    const choices = try a.alloc(models.Choice, requested.len);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (requested, choices) |entry, *choice| {
+        try models.validateId(entry.modelId);
+        const model = models.find(state.available, entry.modelId) orelse return error.UnknownModel;
+        if ((try seen.getOrPut(a, model.id)).found_existing) return error.DuplicateModel;
+        const level = if (entry.thinkingLevel) |v| try resources.thinkingLevel(v) else null;
+        choice.* = .{ .model = model, .thinking = level };
+    }
+    installScope(state, storage, choices, true);
+}
+
+pub fn scopeEntries(state: *const LiveState, a: std.mem.Allocator) ![]ScopeEntry {
+    const entries = try a.alloc(ScopeEntry, state.choices.len);
+    for (state.choices, entries) |choice, *entry| {
+        entry.* = .{ .modelId = choice.model.id, .thinkingLevel = choice.thinking };
+    }
+    return entries;
+}
+
 /// Build a stable, exact-ID scope without parsing model labels as patterns.
 /// Existing members keep their order and thinking suffix; new members follow
 /// catalog order. Selection never switches the active model or credentials.

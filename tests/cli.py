@@ -2754,6 +2754,50 @@ class Cli(unittest.TestCase):
         self.assertEqual(rows[4]["data"]["model"]["id"], "gpt-4o")
         self.assertEqual(seen, [])
 
+    def test_rpc_exact_scopes_are_atomic_preserve_startup_and_cycle_both_ways(self):
+        url, seen = self.endpoint([])
+        get = dict(type="get_scoped_models")
+        reset = dict(type="reset_scoped_models")
+        first = dict(modelId="gpt-4.1-mini",thinkingLevel="medium")
+        second = dict(modelId="gpt-4o-mini",thinkingLevel="low")
+        third = dict(modelId="gpt-4o",thinkingLevel="high")
+        choices = [first,second,third]
+        set_scope = dict(type="set_scoped_models",provider="openai",models=choices)
+        bad = [{**set_scope,"models":items} for items in (
+            [],[first,first],[first,{"modelId":"*"}],[second,{"modelId":"unknown"}],
+            [{**first,"thinkingLevel":"very-high"}],[{**first,"url":"ignored"}],
+            [first,{"modelId":"gpt-4o:high"}],None,
+        )] + [{**set_scope,"provider":"google"}]
+        calls = [get,set_scope,{"type":"get_state"},*bad,get,
+                 dict(type="cycle_model",direction="bad"),dict(type="cycle_model",direction="previous"),
+                 dict(type="cycle_model"),dict(type="follow_up",message="held"),reset,set_scope,get,
+                 dict(type="clear_queue"),reset,get]
+        p = self.pi("--provider","openai","--api-key","dummy","--base-url",url,
+                    "--models","gpt-4o:high,gpt-4o-mini:low","--no-tools","--no-session","--mode","rpc",
+                    mock=False,stdin="".join(json.dumps({**c,"id":str(i)})+"\n" for i,c in enumerate(calls)))
+        rows = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([r.get("id") for r in rows],list(map(str,range(len(calls)))),rows)
+        original, changed, state = (r["data"] for r in rows[:3])
+        self.assertEqual(original,dict(provider="openai",models=[third,second],isScoped=True))
+        self.assertEqual(changed,dict(provider="openai",models=choices,isScoped=True))
+        self.assertEqual(state["model"]["id"],"gpt-4o")
+        self.assertTrue(all(not r["success"] for r in rows[3:3+len(bad)]))
+        read, failed, reverse, forward, queued, busy, refused, held, cleared, restored, current = rows[3+len(bad):]
+        self.assertEqual(read["data"],changed)
+        self.assertFalse(failed["success"])
+        self.assertEqual(reverse["data"]["model"]["id"],"gpt-4o-mini")
+        self.assertEqual(reverse["data"]["thinkingLevel"],"low")
+        self.assertEqual(forward["data"]["model"]["id"],"gpt-4o")
+        self.assertTrue(queued["success"])
+        self.assertFalse(busy["success"])
+        self.assertFalse(refused["success"])
+        self.assertEqual(held["data"],changed)
+        self.assertTrue(cleared["success"])
+        self.assertEqual(restored["data"],original)
+        self.assertEqual(current["data"],original)
+        self.assertEqual(seen,[])
+        self.assertNotIn("dummy",p.stdout+p.stderr)
+
     def test_interactive_scope_edits_reset_and_bad_patterns_preserve_state(self):
         url, seen = self.endpoint([])
         p = self.pi("-i", "--no-session", "--provider", "openai", "--api-key", "dummy",

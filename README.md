@@ -84,6 +84,12 @@ Custom descriptors may specify `input` (`["text"]` or `["text","image"]`), `reas
 
 `--models 'gpt-4o:low,gpt-4o-mini:high'` or the `enabledModels` array in settings defines an ordered, deduplicated cycle on the active provider. Use `/models`, `/cycle-model [previous]`, or RPC `cycle_model`. Exact IDs, `provider/id`, simple `*` / `?` globs and case-insensitive partial matches are supported. A nonempty scope with no match fails. Model choices can append a prompt-guidance level; an explicit `--thinking` wins at startup. `--list-models` is a local query and does not check entitlement.
 
+Native RPC also accepts `get_scoped_models`, `reset_scoped_models` and an ordered, exact-ID replacement:
+```json
+{"type":"set_scoped_models","provider":"openai","models":[{"modelId":"gpt-4o-mini","thinkingLevel":"low"},{"modelId":"gpt-4o"}]}
+```
+Only the current provider's startup catalog is eligible. Empty, duplicate, unknown or malformed entries reject the whole change; no globs or credential changes. Reset restores startup order, not a new catalog. Neither operation switches the active model, persists settings or contacts the provider. To cycle backwards use `{"type":"cycle_model","direction":"previous"}`. Scope and active model changes require an idle worker and empty queue.
+
 To use your own compatible service, provide an **explicit** `--models-file`. Example `models.json`:
 
 ```json
