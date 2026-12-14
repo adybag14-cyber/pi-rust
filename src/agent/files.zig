@@ -2,86 +2,22 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const max_lines = 2000;
-pub const max_bytes = 50 * 1024;
+const window = @import("read_window.zig");
+pub const max_bytes = window.max_bytes;
+pub const Truncation = window.Truncation;
+pub const readDetailed = window.readDetailed;
 const max_edit_bytes = 8 * 1024 * 1024;
 const bom = "\xef\xbb\xbf";
 
 pub const Read = struct {
     path: []const u8,
     offset: usize = 1,
-    limit: usize = max_lines,
+    limit: usize = std.math.maxInt(usize),
 };
 
-/// Keep at most one candidate line plus a bounded output window in memory.
-/// Skip earlier lines without accumulating them, even when they are very long.
+/// Text-only compatibility wrapper; readDetailed also returns cap metadata.
 pub fn read(gpa: Allocator, io: Io, path: []const u8, offset: usize, limit: usize) ![]u8 {
-    if (offset == 0 or limit == 0) return error.ExpectedPositiveLineNumber;
-    const dir = Io.Dir.cwd();
-    const file = try dir.openFile(io, path, .{});
-    defer file.close(io);
-    const info = try file.stat(io);
-    if (info.kind != .file) return error.ExpectedRegularFile;
-    const window = @min(max_lines, limit);
-    var buffer: [16 * 1024]u8 = undefined;
-    const scratch = try gpa.alloc(u8, max_bytes + 4);
-    defer gpa.free(scratch);
-    var output: std.ArrayList(u8) = .empty;
-    errdefer output.deinit(gpa);
-    var pos: u64 = 0;
-    var number: usize = 1;
-    var emitted: usize = 0;
-    var len: usize = 0;
-    var truncated = false;
-
-    scan: while (pos < info.size) {
-        const bytes = try file.readPositionalAll(io, buffer[0..@min(buffer.len, info.size - pos)], pos);
-        if (bytes == 0) break;
-        pos += bytes;
-        var data: []const u8 = buffer[0..bytes];
-        while (data.len != 0) {
-            if (emitted == window) {
-                truncated = true;
-                break :scan;
-            }
-            const newline = std.mem.indexOfScalar(u8, data, '\n');
-            const piece = data[0 .. newline orelse data.len];
-            if (number >= offset) {
-                if (piece.len > scratch.len - len) {
-                    if (emitted == 0) return error.LineExceeds50KiB;
-                    truncated = true;
-                    break :scan;
-                }
-                @memcpy(scratch[len..][0..piece.len], piece);
-                len += piece.len;
-            }
-            if (newline == null and pos < info.size) break;
-            if (number >= offset) {
-                var line: []const u8 = scratch[0..len];
-                if (number == 1 and std.mem.startsWith(u8, line, bom)) line = line[bom.len..];
-                if (std.mem.endsWith(u8, line, "\r")) line = line[0 .. line.len - 1];
-                if (output.items.len + line.len + @as(usize, @intFromBool(emitted != 0)) > max_bytes) {
-                    if (emitted == 0) return error.LineExceeds50KiB;
-                    truncated = true;
-                    break :scan;
-                }
-                if (!std.unicode.utf8ValidateSlice(line) or std.mem.indexOfScalar(u8, line, 0) != null) return error.ExpectedUtf8Text;
-                if (emitted != 0) try output.append(gpa, '\n');
-                try output.appendSlice(gpa, line);
-                emitted += 1;
-            }
-            number += 1;
-            len = 0;
-            if (newline) |i| data = data[i + 1 ..] else break;
-        }
-    }
-    if (emitted == 0 and offset > 1) return error.OffsetBeyondEndOfFile;
-    if (truncated) {
-        const notice = try std.fmt.allocPrint(gpa, "\n\n[Output truncated. Continue with offset={d}.]", .{number});
-        defer gpa.free(notice);
-        try output.appendSlice(gpa, notice);
-    }
-    return output.toOwnedSlice(gpa);
+    return (try readDetailed(gpa, io, path, offset, limit)).content;
 }
 
 const matching = @import("edit_match.zig");

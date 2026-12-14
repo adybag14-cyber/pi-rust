@@ -9,8 +9,10 @@ const search = @import("search.zig");
 const config = @import("../config.zig");
 
 pub const EditDetails = files.EditDetails;
+pub const ReadTruncation = files.Truncation;
 pub const ToolResult = struct {
     details: ?EditDetails = null,
+    truncation: ?ReadTruncation = null,
     content: []u8,
     is_error: bool,
     exit_code: ?i64 = null,
@@ -199,8 +201,13 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     defer temp.deinit();
     const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.path) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
     const full = located.full;
-    const data = files.read(ctx.gpa, ctx.io, full, req.offset, req.limit) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
-    return ownedResult(data, false);
+    const data = files.readDetailed(ctx.gpa, ctx.io, full, req.offset, req.limit) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
+    return .{
+        .content = data.content,
+        .is_error = false,
+        .truncated = data.truncation != null,
+        .truncation = data.truncation,
+    };
 }
 
 fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
@@ -670,4 +677,59 @@ test "explicit queue releases after a failed edit, a successful variant and a li
         defer t.allocator.free(bytes);
         try t.expectEqualStrings(pair[1], bytes);
     }
+}
+
+test "a queued edit resolves the filename after a preceding writer creates a literal match" {
+    const t = std.testing;
+    const io = t.io;
+    const alternate = "10\u{202f}AM.txt";
+    const literal = "10 AM.txt";
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = alternate, .data = "unrelated" });
+
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var q = @import("mutations.zig").Queue{ .io = io };
+    var held = Lease{};
+    try held.acquire(&q, a, &.{try paths.destination(a, cwd, null, literal)});
+    defer held.release();
+    const Worker = struct {
+        fn edit(ctx: ToolContext) !void {
+            var result = try execute(ctx, "edit",
+                \\{"path":"10 AM.txt","oldText":"created","newText":"edited"}
+            );
+            defer result.deinit(ctx.gpa);
+            if (result.is_error) return error.FailedEdit;
+        }
+    };
+    const ctx = ToolContext{ .gpa = t.allocator, .io = io, .cwd = cwd, .mutation_queue = &q };
+    var pending = try io.concurrent(Worker.edit, .{ctx});
+    var joined = false;
+    defer if (!joined) {
+        pending.cancel(io) catch {};
+    };
+    // Synchronize on actual queue registration, not a presumed thread order.
+    // A missing reservation is a bounded failure rather than an infinite wait.
+    for (0..500) |_| {
+        try q.mutex.lock(io);
+        const registered = q.count == 2;
+        q.mutex.unlock(io);
+        if (registered) break;
+        try io.sleep(.fromMilliseconds(4), .awake);
+    } else return error.MissingReservation;
+    try tmp.dir.writeFile(io, .{ .sub_path = literal, .data = "created" });
+    held.release();
+    joined = true;
+    try pending.await(io);
+    try t.expectEqual(0, q.count);
+    const exact = try tmp.dir.readFileAlloc(io, literal, t.allocator, .limited(32));
+    defer t.allocator.free(exact);
+    try t.expectEqualStrings("edited", exact);
+    const variant = try tmp.dir.readFileAlloc(io, alternate, t.allocator, .limited(32));
+    defer t.allocator.free(variant);
+    try t.expectEqualStrings("unrelated", variant);
 }

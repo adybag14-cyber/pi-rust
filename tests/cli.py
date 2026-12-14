@@ -4782,6 +4782,136 @@ class Cli(unittest.TestCase):
         self.assertFalse(result["isError"], result)
         self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfa\r\nFOO\r\nb\n")
 
+    def test_read_notices_offsets_and_cap_details_from_pinned_pi_examples(self):
+        # Selected text-only cases, tools.test.ts:91-210 at b008d46. No
+        # upstream modules are loaded, and these are all temporary files.
+        path = self.root / "lines.txt"
+        def read(**kw):
+            result, = self.tool_batch(("read", dict(path=path.name, **kw)), flags=("--tools", "read"))
+            return result
+        path.write_bytes(b"Hello, world!\nLine 2\nLine 3")
+        small = read()
+        self.assertEqual(small["text"], "Hello, world!\nLine 2\nLine 3")
+        self.assertNotIn("truncation", small)
+        self.assertTrue(read(offset=100)["isError"])
+        strings = [f"Line {i}" for i in range(1, 2501)]
+        path.write_bytes("\n".join(strings[:100]).encode())
+        self.assertEqual(read(offset=51)["text"], "\n".join(strings[50:100]))
+        page = read(limit=10)
+        self.assertEqual(page["text"], "\n".join(strings[:10]) +
+                         "\n\n[90 more lines in file. Use offset=11 to continue.]")
+        self.assertNotIn("truncation", page)
+        self.assertEqual(read(offset=41, limit=20)["text"], "\n".join(strings[40:60]) +
+                         "\n\n[40 more lines in file. Use offset=61 to continue.]")
+        path.write_bytes("\n".join(strings).encode())
+        capped = read()
+        span = "\n".join(strings[:2000])
+        self.assertEqual(capped["text"], span + "\n\n[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]")
+        self.assertEqual(capped["truncation"], {
+            "truncated": True, "truncatedBy": "lines", "outputLines": 2000, "totalLines": 2500,
+            "outputBytes": len(span.encode()), "totalBytes": path.stat().st_size, "maxLines": 2000,
+            "maxBytes": 51200, "lastLinePartial": False, "firstLineExceedsLimit": False})
+        page = read(offset=3, limit=2100)
+        self.assertEqual(page["truncation"]["totalLines"], 2100)
+        self.assertEqual(page["truncation"]["totalBytes"], len("\n".join(strings[2:2102])))
+        self.assertIn("Showing lines 3-2002 of 2500. Use offset=2003", page["text"])
+        # A user limit alone is not a hard-cap event.
+        self.assertNotIn("truncation", read(limit=2000))
+        path.write_bytes("\n".join(f"{row}: " + "x" * 200 for row in strings[:500]).encode())
+        page = read()
+        cut = page["truncation"]
+        self.assertEqual(cut["truncatedBy"], "bytes")
+        self.assertEqual(cut["totalLines"], 500)
+        self.assertEqual(cut["totalBytes"], path.stat().st_size)
+        n = cut["outputLines"]
+        original = path.read_bytes().split(b"\n")
+        self.assertEqual(cut["outputBytes"], len(b"\n".join(original[:n])))
+        self.assertLessEqual(cut["outputBytes"], 51200)
+        self.assertGreater(len(b"\n".join(original[:n+1])), 51200)
+        self.assertEqual(page["text"], b"\n".join(original[:n]).decode() +
+                         f"\n\n[Showing lines 1-{n} of 500 (50.0KB limit). Use offset={n+1} to continue.]")
+
+    def test_read_chunk_boundaries_crlf_final_empty_line_and_tiny_window(self):
+        path = self.root / "text"
+        def read(**kw):
+            result, = self.tool_batch(("read", dict(path=path.name, **kw)))
+            return result
+        for content in (b"", b"ok\n", b"\n", b"abc\rdef\r", b"x\n" * 2000, b"x" * 16383 + b"\r\n" + b"z" * 25,
+                        b"x" * 16382 + "🟡 text\n".encode(), b"z" * 51200):
+            path.write_bytes(content)
+            result = read()
+            self.assertEqual(result["text"], content.decode().replace("\r\n", "\n"))
+            self.assertNotIn("truncation", result)
+        path.write_bytes(b"\xef\xbb\xbf" + b"x" * 51200 + b"\r\nz")
+        result = read()
+        self.assertEqual(result["truncation"]["totalBytes"], 51202)
+        self.assertEqual(result["truncation"]["outputLines"], 1)
+        self.assertTrue(result["text"].startswith("x" * 51200 + "\n\n"))
+        path.write_bytes(b"x" * 51201 + b"\r\nok\r\n")
+        self.assertIn("LineExceeds50KiB", read()["text"])
+        self.assertEqual(read(offset=2)["text"], "ok\n")
+        self.assertEqual(read(offset=3)["text"], "")
+        self.assertTrue(read(offset=4)["isError"])
+        self.assertTrue(read(limit=0)["isError"])
+        path.write_bytes(b"\x00\nreadable\n\xff")
+        self.assertTrue(read()["isError"])
+        self.assertEqual(read(offset=2, limit=1)["text"], "readable\n\n[1 more lines in file. Use offset=3 to continue.]")
+
+    def test_read_ranges_match_independent_split_and_slice(self):
+        import random
+        rng = random.Random(316)
+        choices = ["", "n", " λ ", "ß", "😊", "⇥\t", "文件", "a" * 64]
+        for _ in range(12):
+            calls = []
+            expected = []
+            for index in range(12):
+                count = rng.randint(1, 47)
+                lines = [rng.choice(choices) for _ in range(count)]
+                raw = "".join(text + (rng.choice(["\n", "\r\n"]) if j != count - 1 else "")
+                              for j, text in enumerate(lines))
+                path = self.root / f"window-{index}"
+                path.write_bytes((b"\xef\xbb\xbf" if rng.getrandbits(1) else b"") + raw.encode("utf-8"))
+                offset = rng.randrange(count)
+                limit = rng.randint(1, count + 1)
+                calls.append(("read", dict(path=path.name, offset=offset + 1, limit=limit)))
+                value = "\n".join(lines[offset:offset + limit])
+                remaining = count - offset - limit
+                if remaining > 0:
+                    value += f"\n\n[{remaining} more lines in file. Use offset={offset+limit+1} to continue.]"
+                expected.append(value)
+            answers = self.tool_batch(*calls, flags=("--tools", "read"))
+            self.assertEqual([row["text"] for row in answers], expected)
+            self.assertTrue(all(not row["isError"] and "truncation" not in row for row in answers))
+
+    def test_very_large_read_stops_at_window_without_guessing_totals(self):
+        path = self.root / "unscanned-tail"
+        with path.open("wb") as f:
+            f.write(b"x\n" * 2010)
+            f.truncate(8 * 1024 * 1024 + 1)
+        result, = self.tool_batch(("read", {"path": path.name}))
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["truncation"]["outputLines"], 2000)
+        self.assertIsNone(result["truncation"].get("totalLines"))
+        self.assertIsNone(result["truncation"].get("totalBytes"))
+        self.assertIn("Continue with offset=2001", result["text"])
+
+    def test_read_hard_cap_is_a_display_detail_not_a_replayed_payload(self):
+        path = self.root / "many"
+        path.write_bytes(b"hello\n" * 2001 + b"private-tail")
+        self.answers({"tool_calls": [{"name": "read", "id": "r1", "arguments": {
+            "path": path.name}}]}, "ok")
+        rows = self.rpc({"type": "prompt", "message": "read"}, {"type": "get_messages"},
+                        flags=("--tools", "read", "--session", "read-window.jsonl"))
+        tool, = [f for f in rows if f["type"] == "tool_execution_end"]
+        truncation = tool["result"]["details"]["truncation"]
+        self.assertEqual(truncation["totalLines"], 2002)
+        self.assertEqual(truncation["outputLines"], 2000)
+        self.assertEqual(truncation["truncatedBy"], "lines")
+        self.assertNotIn("content", truncation)
+        self.assertNotIn("private-tail", json.dumps(rows))
+        self.assertNotIn("truncatedBy", json.dumps(rows[-1]))
+        self.assertNotIn("truncatedBy", (self.root / "read-window.jsonl").read_text(encoding="utf-8"))
+
     def test_edit_batch_is_atomic_and_read_window_is_one_indexed(self):
         path = self.root / "f.txt"
         original = b"\xef\xbb\xbfalpha\r\nbeta\r\ngamma\r\n"
