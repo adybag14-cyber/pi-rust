@@ -22,12 +22,17 @@ pub const cases = .{
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
+    .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
+    .{ "test_fullscreen_soft_wrapped_rows_are_navigable_without_changing_the_draft", visualLineMovement },
+    .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
+    .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
+    .{ "test_fullscreen_ascii_word_punctuation_matches_the_native_oracle", asciiWordNavigation },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -56,6 +61,63 @@ fn characterJump(ctx: *Case) !void {
     try Case.contains(output, "Ctrl+] then a character jumps forward");
     try Case.contains(output, "multiline jump receipt");
     try Case.contains(output, "direct jump receipt");
+}
+
+fn pageNavigation(ctx: *Case) !void {
+    try ctx.answers(&.{"multiline page receipt"});
+    const paste = "\x1b[200~a🙂bc\none\ntwo\nthree\nfour\nlast\x1b[201~";
+    const keys = paste ++ "\x1b[1;5H\x1b[C\x1b[C\x1b[6~!\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{"a🙂bc\none\ntwo\nthree\nfour\nla!st"});
+    try Case.contains(output, "multiline page receipt");
+}
+
+fn unicodeWordMoves(ctx: *Case) !void {
+    try ctx.answers(&.{"unicode word receipt"});
+    const keys = "alpha\u{a0}bravo\u{3000}charlie\x1b[1;5DX\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{"alpha\u{a0}bravo\u{3000}Xcharlie"});
+    try Case.contains(output, "unicode word receipt");
+}
+
+fn wordDeletion(ctx: *Case) !void {
+    try ctx.answers(&.{ "forward word receipt", "backward word receipt", "separator receipt" });
+    const forward = "\x1b[200~keep\nalpha\u{a0}βeta\nlast\x1b[201~\x1b[1;5H\x1b[B\x1bd\r";
+    const backward = "\x1b[200~left\none\u{2009}two\x1b[201~\x1b[127;3u!\x19\r";
+    const separator = "\x1b[200~keep\nrest\x1b[201~\x1b[1;5H\x05\x1b[3;3~\r";
+    const output = try run(ctx, "/hotkeys\r" ++ forward ++ backward ++ separator ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "keep\n\u{a0}βeta\nlast", "left\none\u{2009}!two", "keeprest" });
+    try Case.contains(output, "Alt+D or Alt+Delete");
+    try Case.contains(output, "forward word receipt");
+    try Case.contains(output, "backward word receipt");
+    try Case.contains(output, "separator receipt");
+}
+
+fn asciiWordNavigation(ctx: *Case) !void {
+    try ctx.answers(&.{ "dash boundary", "numeric punctuation", "underscore run", "punctuation run" });
+    const keys = "hello-world\x01\x1bf!\r" ++ "v2.5_release\x01\x1bf#\r" ++
+        "__--x\x01\x1bf=\r" ++ "hi!_?\x1bb~\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{ "hello!-world", "v2#.5_release", "__=--x", "hi~!_?" });
+    try Case.contains(output, "punctuation run");
+}
+
+fn visualLineMovement(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"editorPaddingX\":0}");
+    try ctx.answers(&.{ "visual row receipt", "visual page receipt" });
+    // The private drivers allocate 100x30 ConPTY and 80x24 POSIX ptys.
+    // The viewport reserves five terminal cells before wrapping.
+    const width = if (builtin.os.tag == .windows) 95 else 75;
+    const page = if (builtin.os.tag == .windows) 9 else 7;
+    const down_keys = "\x1b[200~" ++ "a" ** 180 ++ "\ndone\x1b[201~\x1b[1;5H\x1b[B!\r";
+    const page_keys = "\x1b[200~" ++ "b" ** 900 ++ "\nend\x1b[201~\x1b[1;5H\x1b[6;5~@\r";
+    const output = try run(ctx, down_keys ++ page_keys ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{
+        "a" ** width ++ "!" ++ "a" ** (180 - width) ++ "\ndone",
+        "b" ** (width * page) ++ "@" ++ "b" ** (900 - width * page) ++ "\nend",
+    });
+    try Case.contains(output, "visual row receipt");
+    try Case.contains(output, "visual page receipt");
 }
 
 fn posixExitedTail(ctx: *Case) !void {
