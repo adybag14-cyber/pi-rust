@@ -159,6 +159,43 @@ pub fn build(b: *std.Build) void {
     const test_example = b.addRunArtifact(example);
     test_example.expectStdOutEqual("Hello Zig\nTwo turns\n");
     b.step("test-sdk", "Build and verify the offline SDK example").dependOn(&test_example.step);
+    // The maintainer is a host-side tool, not installed or needed by consumers.
+    const tools_module = b.createModule(.{
+        .root_source_file = b.path("tools/native/main.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const projection_tool = b.addExecutable(.{ .name = "pi-tools", .root_module = tools_module });
+    const run_tool = b.addRunArtifact(projection_tool);
+    run_tool.setCwd(b.path(""));
+    if (b.args) |args| run_tool.addArgs(args);
+    b.step("tools", "Run Zig-only offline maintainer projections").dependOn(&run_tool.step);
+    const test_tool = b.addTest(.{ .root_module = tools_module });
+    b.step("test-tools", "Run maintainer parser tests").dependOn(&b.addRunArtifact(test_tool).step);
+
+    // Run the actual target executable in separate per-case scratch dirs.
+    // This Zig-only suite is additive until the legacy checklist is complete.
+    const cli_native_mod = b.createModule(.{
+        .root_source_file = b.path("tests/native/cli.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = b.graph.host.result.os.tag != .windows,
+        .strip = true,
+    });
+    if (b.graph.host.result.os.tag == .linux) cli_native_mod.linkSystemLibrary("util", .{});
+    cli_native_mod.addAnonymousImport("cli-contract-pin", .{ .root_source_file = b.path("tests/cli-options.json") });
+    cli_native_mod.addAnonymousImport("rpc-contract-pin", .{ .root_source_file = b.path("tests/rpc-commands.json") });
+    cli_native_mod.addAnonymousImport("sequence-demo", .{ .root_source_file = b.path("examples/offline-sequence.json") });
+    cli_native_mod.addAnonymousImport("edit-cases-pin", .{ .root_source_file = b.path("tests/edit-cases.json") });
+    cli_native_mod.addAnonymousImport("read-demo", .{ .root_source_file = b.path("examples/offline-read.json") });
+    const cli_native_runner = b.addExecutable(.{ .name = "pi-native-cli-tests", .root_module = cli_native_mod });
+    const cli_native_run = b.addRunArtifact(cli_native_runner);
+    cli_native_run.addArtifactArg(exe);
+    _ = cli_native_run.addOutputDirectoryArg("pi-cli-native-scratch");
+    cli_native_run.has_side_effects = true;
+    if (b.args) |args| cli_native_run.addArgs(args);
+    b.step("test-cli-native", "Run Zig CLI tests through the real binary").dependOn(&cli_native_run.step);
+
     const check_step = b.step("check", "Run unit, native CLI and embedding tests");
     check_step.dependOn(&test_example.step);
     check_step.dependOn(test_step);

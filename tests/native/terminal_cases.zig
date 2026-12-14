@@ -1,0 +1,367 @@
+//! Native cases ported from the same named legacy black-box scenarios.
+const std = @import("std");
+const builtin = @import("builtin");
+const Case = @import("case.zig");
+const terminal = if (builtin.os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
+const tail = @import("tail.zig");
+const Endpoint = @import("loopback.zig");
+
+pub const cases = .{
+    .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
+    .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
+    .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
+    .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
+    .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
+    .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
+    .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
+    .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
+    .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
+    .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
+    .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
+    .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
+    .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
+    .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
+    .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
+    .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
+    .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
+};
+
+fn run(ctx: *Case, keys: []const u8, resume_mode: bool) ![]const u8 {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const result = try terminal.run(ctx, .{ .keys = keys, .resume_mode = resume_mode });
+    if (result.term != .exited or result.term.exited != 0) {
+        var log: [4096]u8 = undefined;
+        std.debug.print("terminal exited with {any}: {s}\n", .{
+            result.term, Case.escapeExcerpt(result.output[result.output.len -| 1024..], &log),
+        });
+        return error.TerminalUnexpectedExit;
+    }
+    return result.output;
+}
+
+fn posixExitedTail(ctx: *Case) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try terminal.testAlreadyExited(ctx);
+}
+
+fn conptyUnicode(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    try ctx.answers(&.{ "reply-λ", "reply-two" });
+    const output = try run(ctx, "aé🙂界c\x1b[Db\r\x1b[A!\r/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "aé🙂界bc", "aé🙂界bc!" });
+    try Case.contains(output, "reply-λ");
+    try Case.contains(output, "\x1b[?1049l");
+}
+
+fn suggestions(ctx: *Case) !void {
+    try ctx.write("agent/prompts/flavor-a.md", "First $1");
+    try ctx.write("agent/prompts/flavor-b.md", "Second $1");
+    _ = try run(ctx, "/flav\t\x1b[B\rjuice\r" ++ "/lo\t\x1b[B\r\x03" ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{"Second juice"});
+}
+
+fn settings(ctx: *Case) !void {
+    try ctx.answers(&.{"streamed-reply"});
+    const output = try run(ctx, "/settings\rstr\rOn\r" ++ "/settings\rtool\rexp\r" ++ "/thinking\rmedium\r" ++
+        "/theme\rlight\r" ++ "/scoped-models\r \x03" ++ "/settings\r\r" ++ "actual prompt\r/quit\r", false);
+    for ([_][]const u8{ "Theme: light", "thinking=medium", "stream=true tool_output=true", "streamed-reply" }) |expected|
+        try Case.contains(output, expected);
+    try std.testing.expect(!(try ctx.exists("agent/settings.json")));
+    try ctx.expectUsers("windows.jsonl", &.{"actual prompt"});
+}
+
+fn unicodeClusters(ctx: *Case) !void {
+    _ = try run(ctx, "a👩🏽‍🔬b\x1b[D\x7f\r" ++ "e\u{0301}z\x01\x1b[C!\r" ++ "x🇬🇧\x7f\r/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "ab", "e\u{0301}!z", "x" });
+}
+
+fn activeAncestry(ctx: *Case) !void {
+    try ctx.answersValue(.{
+        .{ .content = "one", .usage = .{ .input = 13, .output = 6 } },
+        .{ .content = "two", .usage = .{ .input = 15, .output = 8 } },
+    });
+    const output = try run(ctx, "first\rsecond\r/tree m2\r/quit\r", false);
+    for ([_][]const u8{ "session tokens=19", "session tokens=42", "active=2  ctx=19", "cost=?" }) |expected|
+        try Case.contains(output, expected);
+    try std.testing.expectEqual(@as(usize, 2), (try ctx.userMessages("windows.jsonl")).len);
+}
+
+fn message(ctx: *Case, text: []const u8) !Case.Json {
+    var found: ?Case.Json = null;
+    const rows = try ctx.jsonLines(try ctx.read("windows.jsonl"));
+    for (rows) |row| {
+        if (row != .object or !row.object.contains("role")) continue;
+        const content = row.object.get("content") orelse continue;
+        if (content == .string and Case.eql(content.string, text)) found = row;
+    }
+    return found orelse error.NoFixtureMessage;
+}
+
+fn property(ctx: *Case, text: []const u8, which: []const u8) ![]const u8 {
+    return Case.jsonText(try Case.field(try message(ctx, text), which));
+}
+
+fn branches(ctx: *Case) !void {
+    try ctx.answers(&.{ "root answer", "first", "other", "final" });
+    _ = try run(ctx, "root\rleft\r/label m4 branch-one\r/tree m2\rright\r" ++ "/tree\r\x0c\r" ++ "last\r/quit\r", false);
+    try std.testing.expectEqualStrings(try property(ctx, "first", "id"), try property(ctx, "last", "parentId"));
+    try std.testing.expectEqualStrings(try property(ctx, "right", "parentId"), try property(ctx, "left", "parentId"));
+}
+
+fn folding(ctx: *Case) !void {
+    try ctx.answers(&.{ "ack", "old", "new", "post-selection" });
+    const output = try run(ctx, "root\rleft\r/tree m2\rright\r/tree\r" ++ "\x1b[D\x1b[D" ++ "\x1b[B\x1b[C\r" ++ "after\r/quit\r", false);
+    try std.testing.expectEqualStrings(try property(ctx, "old", "id"), try property(ctx, "after", "parentId"));
+    try std.testing.expectEqualStrings(try property(ctx, "left", "parentId"), try property(ctx, "right", "parentId"));
+    try Case.contains(output, "Branch selected.");
+}
+
+fn multiline(ctx: *Case) !void {
+    try ctx.answers(&.{ "first", "second" });
+    const output = try run(ctx, "prior\r" ++ "/quit\x1b\rX\x1b\rabc" ++ "\x1b[A\x1b[A\x05!\r" ++ "drop\x1b\rme\x1b[A\x03" ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "prior", "/quit!\nX\nabc" });
+    if (comptime builtin.os.tag != .windows) {
+        try Case.contains(output, ": abc");
+        try Case.contains(output, "\x1b[2B");
+    }
+    try Case.contains(output, "\x1b[?1049l");
+}
+
+fn onlySession(ctx: *Case) ![]const u8 {
+    const list = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 1), list.len);
+    return list[0];
+}
+
+const Snapshot = struct {
+    paths: []const []const u8,
+    data: []const []const u8,
+
+    fn save(ctx: *Case) !Snapshot {
+        const paths = try ctx.sessionFiles();
+        const data = try ctx.a.alloc([]const u8, paths.len);
+        for (data, paths) |*value, path| value.* = try ctx.read(path);
+        return .{ .paths = paths, .data = data };
+    }
+
+    fn verify(s: Snapshot, ctx: *Case, except: ?[]const u8, exact: bool) !void {
+        if (exact) try Case.expectStringList(s.paths, try ctx.sessionFiles());
+        for (s.paths, s.data) |path, expected| {
+            if (except) |target| if (Case.eql(target, path)) continue;
+            try std.testing.expectEqualStrings(expected, try ctx.read(path));
+        }
+    }
+};
+
+fn resumePaste(ctx: *Case) !void {
+    _ = try ctx.pi(&.{ "--name", "target-λ", "-p", "start" }, .{});
+    const target = try onlySession(ctx);
+    _ = try ctx.pi(&.{ "--name", "other", "-p", "wrong file" }, .{});
+    const before = try Snapshot.save(ctx);
+    const dismissed = try run(ctx, "\x03", true);
+    try Case.contains(dismissed, "Resume a saved session");
+    try before.verify(ctx, null, true);
+    const output = try run(ctx, "\x1b[200~other\r/quit\r\x1b[201~" ++ "λ\ractual prompt\r/quit\r", true);
+    try Case.contains(output, "Filter:");
+    try Case.absent(output, "Resume number");
+    try ctx.expectUsers(target, &.{ "start", "actual prompt" });
+    try before.verify(ctx, target, true);
+}
+
+fn resumeOrder(ctx: *Case) !void {
+    _ = try ctx.pi(&.{ "--name", "match-older", "-p", "target" }, .{});
+    const target = try onlySession(ctx);
+    _ = try ctx.pi(&.{ "--name", "another-match", "-p", "unrelated" }, .{});
+    _ = try ctx.pi(&.{ "-p", "unnamed" }, .{});
+    const before = try Snapshot.save(ctx);
+    const output = try run(ctx, "\x0e\x10\x10match\x13\radded\r/quit\r", true);
+    try Case.contains(output, "Ctrl+N named");
+    try ctx.expectUsers(target, &.{ "target", "added" });
+    try before.verify(ctx, target, false);
+}
+
+fn allPickers(ctx: *Case) !void {
+    _ = try ctx.pi(&.{ "--name", "archived-turn", "-p", "previous" }, .{});
+    try ctx.answers(&.{ "ack-one", "ack-two", "ack-draft", "ack-final" });
+    const output = try run(ctx, "\x0cMocK\r" ++ "one\rsecond\r/tree\rone\r" ++ "/fork\rseco!\x7fnd\r revised\r" ++
+        "/resume\rarchived-turn\rfinal\r/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "one", "second" });
+    const files = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    const r = try ctx.userMessages(files[0]);
+    const s = try ctx.userMessages(files[1]);
+    const first: []const []const u8 = &.{ "one", "second revised" };
+    const second: []const []const u8 = &.{ "previous", "final" };
+    if (r.len == 2 and Case.eql(r[0], "one")) {
+        try Case.expectStringList(first, r);
+        try Case.expectStringList(second, s);
+    } else {
+        try Case.expectStringList(second, r);
+        try Case.expectStringList(first, s);
+    }
+    for ([_][]const u8{ "Select model", "Branch selected", "Session resumed" }) |text|
+        try Case.contains(output, text);
+}
+
+fn checkTerm(result: anytype) ![]const u8 {
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    return result.output;
+}
+
+fn stripSgr(ctx: *Case, transcript: []const u8) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < transcript.len) {
+        if (std.mem.startsWith(u8, transcript[i..], "\x1b[")) {
+            var end = i + 2;
+            while (end < transcript.len and (std.ascii.isDigit(transcript[end]) or transcript[end] == ';')) end += 1;
+            if (end < transcript.len and transcript[end] == 'm') {
+                i = end + 1;
+                continue;
+            }
+        }
+        try text.append(ctx.a, transcript[i]);
+        i += 1;
+    }
+    return text.items;
+}
+
+fn truecolor(ctx: *Case) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try ctx.write("demo.json", "{\"name\":\"demo\",\"colors\":{" ++
+        "\"accent\":\"#123456\",\"mdHeading\":\"#abc\",\"mdCode\":233,\"success\":\"okhsl(159 59% 67%)\"," ++
+        "\"syntaxKeyword\":221,\"mdLink\":88,\"syntaxNumber\":\"#f50\"}}");
+    // The terminal is private; marker is untrusted presentation data and is
+    // never emitted to the outside console even if the fixture fails.
+    try ctx.answers(&.{"# Example\r\n" ++ "\x60\x60\x60zig\nconst ok = 42;\n\x60\x60\x60\n[label](file:never)\x1b]52;bad\x07"});
+    try ctx.env.put("TERM", "xterm-256color");
+    for ([_]bool{ false, true }) |no_color| {
+        if (no_color) try ctx.env.put("NO_COLOR", "1") else _ = ctx.env.remove("NO_COLOR");
+        const out = try checkTerm(try terminal.run(ctx, .{
+            .keys = "demo\r/quit\r",
+            .no_session = true,
+            .flags = &.{ "--theme", "demo.json", "--use-theme", "demo" },
+        }));
+        for ([_][]const u8{ "\x1b[?2004h", "\x1b[?2004l", "\x1b[?1049h", "\x1b[?1049l", "session entries" }) |required|
+            try Case.contains(out, required);
+        const plain = try stripSgr(ctx, out);
+        try Case.contains(plain, "const ok = 42;");
+        try Case.contains(plain, "[label](file:never)");
+        try Case.absent(out, "\x1b]");
+        for ([_][]const u8{
+            "\x1b[38;2;18;52;86m", "\x1b[38;2;170;187;204m", "\x1b[38;5;233m",
+            "\x1b[38;5;221mconst", "\x1b[38;5;88m[label]",   "\x1b[38;2;255;85;0m42",
+        }) |style| {
+            if (no_color) try Case.absent(out, style) else try Case.contains(out, style);
+        }
+    }
+}
+
+fn rawEditor(ctx: *Case) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try ctx.write("agent/prompts/demo.md", "expanded: $1");
+    try ctx.write("keys.json", "{\"app.tools.expand\":\"f5\"}");
+    try ctx.answers(&.{ "reply-0", "reply-1", "reply-2", "reply-3", "reply-4", "reply-5", "reply-6", "reply-7" });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .session = "tty.jsonl",
+        .flags = &.{ "--keybindings", "keys.json" },
+        .timeout_ms = 24000,
+        .stages = &.{
+            .{ .keys = "never-send\x03" },
+            .{ .wait_for = .prompt, .keys = "ac\x1b[Db\x05\x17\x19 bad\x1f\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[A!\r" },
+            .{ .wait_for = .prompt, .keys = "/de\tvalue\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[200~/quit\r\n/new\x1b[201~\r" },
+            .{ .wait_for = .prompt, .keys = "left\x1b\rright\r" },
+            .{ .wait_for = .prompt, .keys = "/login openai dummy-marker\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[A?\r" },
+            .{ .wait_for = .prompt, .keys = "\x12" },
+            .{ .wait_for = .prompt, .keys = "\x10" },
+            .{ .wait_for = .prompt, .keys = "\x1b[Z" },
+            .{ .wait_for = .prompt, .keys = "\x1b[15~" },
+            .{ .wait_for = .prompt, .keys = "\x1bp" },
+            .{ .wait_for = .prompt, .keys = "\x04" },
+        },
+    }));
+    try ctx.expectUsers("tty.jsonl", &.{ "abc", "abc!", "expanded: value", "/quit\n/new", "left\nright", "abc!?" });
+    try Case.absent(out, "dummy-marker");
+    for ([_][]const u8{
+        "[hidden]",              "Reloaded:",   "/cycle-model previous", "Thinking (prompt guidance): minimal",
+        "Tool output: expanded", "\x1b[?1049l",
+    }) |marker| try Case.contains(out, marker);
+}
+
+fn cancelStream(ctx: *Case) !void {
+    var gate: Endpoint.Gate = .{};
+    const replies = [_]Endpoint.Reply{
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"tentative\"},\"finish_reason\":null}]}\r\n\r\n", .wait_gate = &gate, .gate_ms = 7000, .extra_length = 50 },
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" },
+    };
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &replies);
+    defer server.destroy();
+    defer gate.release();
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    _ = try checkTerm(try terminal.run(ctx, .{
+        .fixture_url = url,
+        .force_stream = true,
+        .timeout_ms = 22000,
+        .stage_timeout_ms = 4000,
+        .stages = &.{
+            .{ .keys = "discard me\r" },
+            .{ .wait_for = .{ .saw = "tentative" }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = "Model request cancelled." }, .keys = "keep this\r", .release = &gate.released },
+            .{ .wait_for = .{ .saw = "recovered" }, .keys = "/quit\r" },
+        },
+    }));
+    const rows = try ctx.jsonLines(try ctx.read("windows.jsonl"));
+    var contents: std.ArrayList([]const u8) = .empty;
+    for (rows) |row| {
+        if (row.object.get("content")) |txt| try contents.append(ctx.a, try Case.jsonText(txt));
+    }
+    try Case.expectStringList(&.{ "keep this", "recovered" }, contents.items);
+    const seen = try server.finish();
+    try std.testing.expectEqual(@as(usize, 2), seen.len);
+    try std.testing.expect(!gate.expired.load(.acquire));
+    try Case.absent(seen[1].bytes, "discard me");
+    try Case.absent(seen[1].bytes, "tentative");
+}
+
+fn toolFixture(ctx: *Case, key: []const u8, color: []const u8) !Case.Json {
+    const binding = try std.json.Stringify.valueAlloc(ctx.a, .{ .@"pi.help" = key }, .{});
+    const config = try std.json.Stringify.valueAlloc(ctx.a, .{
+        .name = "reloaded-custom",
+        .colors = .{ .accent = color },
+    }, .{});
+    const data = try std.json.Stringify.valueAlloc(ctx.a, .{ .tool_calls = .{
+        .{ .id = "one", .name = "write", .arguments = .{ .path = "keys.json", .content = binding } },
+        .{ .id = "two", .name = "write", .arguments = .{ .path = "theme.json", .content = config } },
+    } }, .{});
+    return ctx.parse(data);
+}
+
+fn reloadAtomic(ctx: *Case) !void {
+    try ctx.write("keys.json", "{\"pi.help\":\"f8\"}");
+    try ctx.write("theme.json", "{\"name\":\"original\",\"colors\":{\"accent\":\"#123\"}}");
+    const reply = [_]Case.Json{
+        try toolFixture(ctx, "f7", "invalid"),
+        try ctx.parse("{\"content\":\"ok\"}"),
+        try toolFixture(ctx, "ctrl+c", "#abc"),
+        try ctx.parse("{\"content\":\"bad\"}"),
+        try toolFixture(ctx, "f9", "#abc"),
+        try ctx.parse("{\"content\":\"fixed\"}"),
+    };
+    try ctx.answersValue(reply);
+    const out = try ctx.pi(&.{ "-i", "--keybindings", "keys.json", "--theme", "theme.json", "--tools", "write", "--no-session" }, .{
+        .input = "bad theme\n/reload\n/hotkeys\n/theme\nbad keys\n/reload\n/hotkeys\n/theme\nupdated\n/reload\n/hotkeys\n/theme\n/quit\n",
+    });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "f8 -> /help"));
+    try Case.absent(out.stdout, "f7 -> /help");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "f9 -> /help"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "original"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "reloaded-custom"));
+}

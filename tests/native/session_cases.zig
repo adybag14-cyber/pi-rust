@@ -1,0 +1,338 @@
+//! Session archive and transcript checks through the installed executable.
+const std = @import("std");
+const Case = @import("case.zig");
+const Endpoint = @import("loopback.zig");
+
+pub const cases = .{
+    .{ "test_archives_preserve_truncation_and_refuse_pending_or_deferred_replay", archiveStatus },
+    .{ "test_replay_partial_tool_branch_is_inert_and_completes_only_missing_links", partial },
+    .{ "test_replay_unmatched_result_stops_before_a_provider_request", unmatched },
+    .{ "test_labelled_tree_navigation_keeps_metadata_out_of_provider_context", branchesAndLabels },
+    .{ "test_label_clear_and_invalid_values_leave_tree_and_leaf_intact", labelClear },
+    .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
+    .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
+    .{ "test_exact_session_ids_create_resume_and_fork_without_prefix_or_case_confusion", exactIds },
+};
+
+fn rows(ctx: *Case, path: []const u8) ![]const Case.Json {
+    return ctx.jsonLines(try ctx.read(path));
+}
+
+fn lastRow(ctx: *Case, path: []const u8) !Case.Json {
+    const records = try rows(ctx, path);
+    return if (records.len == 0) error.NoArchiveRows else records[records.len - 1];
+}
+
+fn putArchive(ctx: *Case, status: []const u8) !void {
+    const content = try std.mem.concat(ctx.a, u8, &.{
+        \\{"type":"session","version":3,"id":"example","cwd":"."}
+        \\{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"hello"}}
+        \\{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","stopReason":"
+        ,
+        status,
+        \\","content":"partial output"}}
+        ,
+    });
+    try ctx.write("incoming.jsonl", content);
+}
+
+fn archiveStatus(ctx: *Case) !void {
+    try putArchive(ctx, "length");
+    _ = try ctx.pi(&.{ "--convert-tree", "incoming.jsonl", "native.jsonl" }, .{ .mock = false });
+    try std.testing.expectEqualStrings("length", try Case.text(try lastRow(ctx, "native.jsonl"), "stopReason"));
+    _ = try ctx.pi(&.{ "--export-jsonl", "native.jsonl", "result.jsonl" }, .{ .mock = false });
+    try std.testing.expectEqualStrings("length", try Case.text(try Case.field(try lastRow(ctx, "result.jsonl"), "message"), "stopReason"));
+    _ = try ctx.pi(&.{ "--export", "native.jsonl", "view.html" }, .{ .mock = false });
+    try Case.contains(try ctx.read("view.html"), "(output truncated)");
+    for ([_][]const u8{ "pending", "deferred", "unknown" }) |status| {
+        try putArchive(ctx, status);
+        const before = try ctx.read("incoming.jsonl");
+        const failed = try ctx.pi(&.{ "--export-jsonl", "incoming.jsonl", "not-emitted.jsonl" }, .{ .mock = false, .success = false });
+        try Case.contains(failed.stderr, if (Case.eql(status, "unknown")) "UnsupportedStopReason" else "IncompleteProviderSession");
+        try std.testing.expect(!(try ctx.exists("not-emitted.jsonl")));
+        try std.testing.expectEqualStrings(before, try ctx.read("incoming.jsonl"));
+    }
+    _ = try ctx.pi(&.{ "--session-leaf", "q", "--export-jsonl", "incoming.jsonl", "earlier.jsonl" }, .{ .mock = false });
+    try std.testing.expectEqualStrings("q", try Case.text(try lastRow(ctx, "earlier.jsonl"), "id"));
+}
+
+const ok_reply: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}" };
+
+fn partial(ctx: *Case) !void {
+    try ctx.write("pi-v3.jsonl",
+        \\{"type":"session","version":3,"id":"example","cwd":"/example"}
+        \\{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"original"}}
+        \\{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","content":[{"type":"toolCall","id":"one","name":"read","arguments":{"path":"a"}},{"type":"toolCall","id":"two","name":"write","arguments":{"path":"never.txt","content":"no"}}]}}
+        \\{"type":"message","id":"partial","parentId":"a","message":{"role":"toolResult","toolCallId":"one","toolName":"read","content":"existing"}}
+        \\{"type":"message","id":"failed","parentId":"partial","message":{"role":"assistant","stopReason":"aborted","content":"never forward"}}
+        \\{"type":"message","id":"sibling","parentId":"partial","message":{"role":"toolResult","toolCallId":"two","toolName":"write","content":"other branch"}}
+    );
+    const before = try ctx.read("pi-v3.jsonl");
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{ok_reply});
+    defer server.destroy();
+    _ = try ctx.pi(&.{
+        "--provider",     "openai", "--base-url", url,           "--api-key",    "dummy",
+        "--session-leaf", "failed", "--fork",     "pi-v3.jsonl", "--session-id", "safe",
+        "--read-only",    "-p",     "continue",
+    }, .{ .mock = false });
+    const seen = try server.finish();
+    try std.testing.expectEqual(@as(usize, 1), seen.len);
+    const history = (try Case.field(seen[0].body, "messages")).array.items;
+    const roles = [_][]const u8{ "system", "user", "assistant", "tool", "tool", "user" };
+    try std.testing.expectEqual(roles.len, history.len);
+    for (roles, history) |role, row| try std.testing.expectEqualStrings(role, try Case.text(row, "role"));
+    for ([_][]const u8{ "existing", "No result provided", "continue" }, history[history.len - 3 ..]) |text, row|
+        try std.testing.expectEqualStrings(text, try Case.text(row, "content"));
+    try std.testing.expectEqualStrings("two", try Case.text(history[history.len - 2], "tool_call_id"));
+    const payload = try std.json.Stringify.valueAlloc(ctx.a, history, .{});
+    try Case.absent(payload, "never forward");
+    try Case.absent(payload, "other branch");
+    try std.testing.expectEqualStrings(before, try ctx.read("pi-v3.jsonl"));
+    try std.testing.expect(!(try ctx.exists("never.txt")));
+    const branches = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 1), branches.len);
+    try Case.absent(try ctx.read(branches[0]), "No result provided");
+}
+
+fn unmatched(ctx: *Case) !void {
+    try ctx.write("bad.jsonl",
+        \\{"type":"header","id":"q","cwd":"."}
+        \\{"type":"message","id":"x","role":"tool","toolCallId":"bad","content":"rejected"}
+    );
+    const before = try ctx.read("bad.jsonl");
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{});
+    defer server.destroy();
+    const ran = try ctx.pi(&.{ "--provider", "openai", "--base-url", url, "--api-key", "dummy", "--session", "bad.jsonl", "-p", "skip" }, .{ .mock = false, .success = false });
+    try Case.contains(ran.stderr, "UnmatchedToolResult");
+    try std.testing.expectEqual(@as(usize, 0), (try server.finish()).len);
+    try std.testing.expectEqualStrings(before, try ctx.read("bad.jsonl"));
+}
+
+fn timestampShape(ts: []const u8) !void {
+    const format = "0000-00-00T00:00:00.000Z";
+    try std.testing.expectEqual(format.len, ts.len);
+    for (format, ts) |tag, byte| {
+        try std.testing.expect(if (tag == '0') std.ascii.isDigit(byte) else byte == tag);
+    }
+}
+
+fn branchesAndLabels(ctx: *Case) !void {
+    const tui = try ctx.pi(&.{ "-i", "--session-id", "review" }, .{
+        .input = "root\n/label m2 Preflight ★\nleft\n/label m4 private label\n/tree m2\nright\n/labels\n/quit\n",
+    });
+    try Case.contains(tui.stdout, "m2  Preflight ★");
+    try Case.contains(tui.stdout, "m4  private label");
+    const response = try ctx.rpc(
+        \\{"type":"get_labels"}
+        \\{"type":"get_tree"}
+        \\{"type":"get_session_stats"}
+        \\{"type":"export_jsonl","outputPath":"marked.jsonl"}
+        \\{"type":"steer","message":"not for the other branch"}
+        \\{"type":"set_leaf","entryId":"m4"}
+        \\{"type":"clear_queue"}
+        \\{"type":"set_leaf","entryId":"m4"}
+        \\{"type":"get_messages"}
+        \\
+    , &.{ "--session-id", "review" });
+    try std.testing.expectEqual(@as(usize, 9), response.len);
+    const labels = (try Case.field(try Case.data(response[0]), "labels")).array.items;
+    try std.testing.expectEqual(@as(usize, 2), labels.len);
+    const label = labels[0];
+    try std.testing.expectEqualStrings("m2", try Case.text(label, "entryId"));
+    try std.testing.expectEqualStrings("Preflight ★", try Case.text(label, "label"));
+    const timestamp = try Case.text(label, "labelTimestamp");
+    try timestampShape(timestamp);
+    const root = try Case.at(try Case.field(try Case.data(response[1]), "tree"), 0);
+    const node = try Case.at(try Case.field(root, "children"), 0);
+    try std.testing.expectEqualStrings("Preflight ★", try Case.text(node, "label"));
+    try std.testing.expectEqualStrings(timestamp, try Case.text(node, "labelTimestamp"));
+    try std.testing.expectEqual(@as(i64, 6), try Case.number(try Case.data(response[2]), "totalMessages"));
+    try std.testing.expect(try Case.truth(response[3], "success"));
+    try std.testing.expectEqualStrings("PendingMessages", try Case.text(response[5], "error"));
+    try std.testing.expectEqualStrings("m4", try Case.text(try Case.data(response[7]), "leafId"));
+    const active = try std.json.Stringify.valueAlloc(ctx.a, response[8], .{});
+    try Case.contains(active, "left");
+    try Case.absent(active, "right");
+    try Case.absent(active, "label");
+    const exported = try lastRow(ctx, "marked.jsonl");
+    try std.testing.expectEqualStrings("label", try Case.text(exported, "type"));
+    try std.testing.expectEqualStrings("m2", try Case.text(exported, "targetId"));
+    try Case.absent(try ctx.read("marked.jsonl"), "private label");
+    const imported = try ctx.rpc("{\"type\":\"get_labels\"}\n", &.{ "--session", "marked.jsonl" });
+    try std.testing.expectEqual(@as(usize, 1), imported.len);
+    const values = (try Case.field(try Case.data(imported[0]), "labels")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), values.len);
+    try std.testing.expect(Case.jsonEqual(label, values[0]));
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{ok_reply});
+    defer server.destroy();
+    _ = try ctx.pi(&.{
+        "--provider",   "openai", "--base-url", url,  "--api-key", "dummy",
+        "--session-id", "review", "--no-tools", "-p", "next",
+    }, .{ .mock = false });
+    const seen = try server.finish();
+    try std.testing.expectEqual(@as(usize, 1), seen.len);
+    try Case.contains(seen[0].bytes, "left");
+    for ([_][]const u8{ "Preflight", "private label", "right" }) |private| try Case.absent(seen[0].bytes, private);
+}
+
+fn labelClear(ctx: *Case) !void {
+    _ = try ctx.pi(&.{ "-p", "q", "--session-id", "labelled" }, .{});
+    const long = [_]u8{'x'} ** 257;
+    var buf = std.Io.Writer.Allocating.init(ctx.a);
+    defer buf.deinit();
+    for ([_][]const u8{ "\"baseline\"", "\"" ++ long ++ "\"", "\"a\\nb\"", "\" \\t\"", "\"a\\u202eb\"", "2" }) |tag| {
+        try buf.writer.print("{{\"type\":\"set_entry_label\",\"entryId\":\"m1\",\"label\":{s}}}\n", .{tag});
+    }
+    try buf.writer.writeAll(
+        \\{"type":"set_leaf","entryId":"bad"}
+        \\{"type":"get_labels"}
+        \\{"type":"get_state"}
+        \\{"type":"set_entry_label","entryId":"m1","label":null}
+        \\{"type":"get_labels"}
+        \\
+    );
+    const result = try ctx.rpc(buf.written(), &.{ "--session-id", "labelled" });
+    try std.testing.expectEqual(@as(usize, 11), result.len);
+    try std.testing.expect(try Case.truth(result[0], "success"));
+    for (result[1..6]) |row| try std.testing.expectEqualStrings("InvalidLabel", try Case.text(row, "error"));
+    try std.testing.expectEqualStrings("UnknownEntry", try Case.text(result[6], "error"));
+    const label = try Case.at(try Case.field(try Case.data(result[7]), "labels"), 0);
+    try std.testing.expectEqualStrings("baseline", try Case.text(label, "label"));
+    try std.testing.expectEqual(@as(i64, 2), try Case.number(try Case.data(result[8]), "messageCount"));
+    try std.testing.expect(try Case.truth(result[9], "success"));
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(result[10]), "labels"));
+    const metadata = try ctx.pi(&.{ "-i", "--session-id", "labelled" }, .{ .input = "/labels\n/quit\n" });
+    try Case.contains(metadata.stdout, "No labels");
+}
+
+fn selectPiBranch(ctx: *Case) !void {
+    try ctx.write("upstream.jsonl",
+        \\{"type":"session","version":3,"id":"external","cwd":"/example"}
+        \\{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"question"}}
+        \\{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","content":"first"}}
+        \\{"type":"context_edit","id":"picked","parentId":"a","targetId":"q","replacement":{"content":"edited only here"}}
+        \\{"type":"message","id":"b","parentId":"q","message":{"role":"assistant","content":"other private branch"}}
+    );
+    const path = try ctx.path("upstream.jsonl");
+    const before = try ctx.read("upstream.jsonl");
+    const listing = try ctx.pi(&.{ "--list-branches", path, "--mode", "json" }, .{ .mock = false });
+    const listed = try ctx.jsonLines(listing.stdout);
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try ctx.expectJson("{\"entryId\":\"picked\",\"active\":false,\"leaf\":true}", listed[0]);
+    try ctx.expectJson("{\"entryId\":\"b\",\"active\":true,\"leaf\":true}", listed[1]);
+    try Case.absent(listing.stdout, "private");
+    _ = try ctx.pi(&.{ "--session-leaf", "picked", "--export-jsonl", path, "chosen.jsonl" }, .{ .mock = false });
+    const chosen = try ctx.read("chosen.jsonl");
+    try Case.contains(chosen, "edited only here");
+    try Case.absent(chosen, "private");
+    try Case.absent(chosen, "question");
+    _ = try ctx.pi(&.{ "--session-leaf", "missing", "--session", path, "-p", "unused" }, .{ .success = false });
+    const encoded_path = try std.json.Stringify.valueAlloc(ctx.a, path, .{});
+    const stream = try std.fmt.allocPrint(ctx.a, "{{\"type\":\"switch_session\",\"sessionPath\":{s},\"entryId\":\"picked\"}}\n{{\"type\":\"get_messages\"}}\n", .{encoded_path});
+    const switched = try ctx.rpc(stream, &.{"--no-session"});
+    try std.testing.expectEqual(@as(usize, 2), switched.len);
+    try std.testing.expect(try Case.truth(switched[0], "success"));
+    const active = try std.json.Stringify.valueAlloc(ctx.a, switched[1], .{});
+    try Case.contains(active, "edited only here");
+    try Case.absent(active, "other private branch");
+    _ = try ctx.pi(&.{ "--session-leaf", "picked", "--fork", path, "--session-id", "New.1", "-p", "more" }, .{});
+    const files = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    const forked = try rows(ctx, files[0]);
+    var header = forked[0];
+    const origin = try Case.text(header, "parentSession");
+    try std.testing.expectEqualStrings(path, origin);
+    _ = header.object.orderedRemove("parentSession");
+    const without_origin = try std.json.Stringify.valueAlloc(ctx.a, header, .{});
+    try Case.absent(without_origin, "private");
+    for (forked[1..]) |row| try Case.absent(try std.json.Stringify.valueAlloc(ctx.a, row, .{}), "private");
+    try Case.contains(try ctx.read(files[0]), "edited only here");
+    try std.testing.expectEqualStrings("New.1", try Case.text(header, "id"));
+    try std.testing.expectEqualStrings(before, try ctx.read("upstream.jsonl"));
+}
+
+fn forest(ctx: *Case) !void {
+    const count = 4500;
+    const tip = 17;
+    var generator = std.Random.DefaultPrng.init(21536);
+    const random = generator.random();
+    const parents = try ctx.a.alloc(?usize, count);
+    const counts = try ctx.a.alloc(usize, count);
+    const active = try ctx.a.alloc(bool, count);
+    @memset(counts, 0);
+    @memset(active, false);
+
+    var output = std.Io.Writer.Allocating.init(ctx.a);
+    defer output.deinit();
+    const w = &output.writer;
+    try w.print("{{\"type\":\"header\",\"id\":\"h\",\"tipId\":\"{d}\"}}\n", .{tip});
+    for (parents, 0..) |*parent, i| {
+        // Keep 4500 nodes and the same guaranteed root spacing. The seed is
+        // fixed, and Zig's generator is independent of the tested algorithm.
+        parent.* = if (i == 0 or i % 127 == 0) null else random.uintLessThan(usize, i);
+        if (parent.*) |p| {
+            counts[p] += 1;
+            try w.print("{{\"type\":\"message\",\"id\":\"{d}\",\"parentId\":\"{d}\"}}\n", .{ i, p });
+        } else try w.print("{{\"type\":\"message\",\"id\":\"{d}\",\"parentId\":null}}\n", .{i});
+    }
+    var ancestor: ?usize = tip;
+    while (ancestor) |node| : (ancestor = parents[node]) active[node] = true;
+    try ctx.write("dense-tree.jsonl", output.written());
+    const result = try ctx.pi(&.{ "--tree", "--list-branches", "dense-tree.jsonl", "--mode", "json" }, .{ .mock = false });
+    const entries = try ctx.jsonLines(result.stdout);
+    try std.testing.expectEqual(count, entries.len);
+    for (entries, 0..) |entry, i| {
+        var depth: i64 = 0;
+        ancestor = parents[i];
+        while (ancestor) |node| : (ancestor = parents[node]) depth += 1;
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(ctx.a, "{d}", .{i}), try Case.text(entry, "entryId"));
+        try std.testing.expectEqual(depth, try Case.number(entry, "depth"));
+        try std.testing.expectEqual(@as(i64, @intCast(counts[i])), try Case.number(entry, "childCount"));
+        try std.testing.expectEqual(active[i], try Case.truth(entry, "onActivePath"));
+        try std.testing.expectEqual(i == tip, try Case.truth(entry, "active"));
+        try std.testing.expectEqual(counts[i] == 0, try Case.truth(entry, "leaf"));
+    }
+}
+
+fn lookupSession(ctx: *Case, sid: []const u8) ![]const u8 {
+    for (try ctx.sessionFiles()) |path| {
+        if (Case.eql(try Case.text((try rows(ctx, path))[0], "id"), sid)) return path;
+    }
+    return error.MissingFixtureSession;
+}
+
+fn exactIds(ctx: *Case) !void {
+    const names = [_][]const u8{ "Review-1.0", "Review", "review", "CON", "label.jsonl" };
+    for (names) |name| {
+        _ = try ctx.pi(&.{ "--session-id", name, "-p", try std.fmt.allocPrint(ctx.a, "first-{s}", .{name}) }, .{});
+    }
+    try std.testing.expectEqual(names.len, (try ctx.sessionFiles()).len);
+    for (names) |name| _ = try lookupSession(ctx, name);
+    try std.testing.expect(!(try ctx.exists("label.jsonl")));
+    const review = try lookupSession(ctx, "Review");
+    _ = try ctx.pi(&.{ "--session-id", "Review", "-p", "new-turn" }, .{});
+    const before = try ctx.read(review);
+    try Case.contains(before, "new-turn");
+    for ([_][]const u8{ "Review-1.0", "review" }) |name|
+        try Case.absent(try ctx.read(try lookupSession(ctx, name)), "new-turn");
+    _ = try ctx.pi(&.{ "--session-id", "Branch.A", "--fork", "Review", "-p", "fork-turn" }, .{});
+    const branch = try ctx.read(try lookupSession(ctx, "Branch.A"));
+    try Case.contains(branch, "new-turn");
+    try Case.contains(branch, "fork-turn");
+    const taken = try ctx.pi(&.{ "--session-id", "Review", "--fork", "review", "-p", "should-fail" }, .{ .success = false });
+    try Case.contains(taken.stderr, "SessionIdTaken");
+
+    const rpc = try ctx.rpc("{\"type\":\"get_state\"}\n{\"type\":\"get_messages\"}\n", &.{ "--no-session", "--session-id", "Review" });
+    try std.testing.expectEqual(@as(usize, 2), rpc.len);
+    const state = try Case.data(rpc[0]);
+    try std.testing.expectEqualStrings("Review", try Case.text(state, "sessionId"));
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(rpc[1]), "messages"));
+    try std.testing.expect(!state.object.contains("sessionFile"));
+    try std.testing.expectEqualStrings(before, try ctx.read(review));
+    try ctx.write("sessions/duplicate.jsonl", before);
+    const ambiguous = try ctx.pi(&.{ "--session-id", "Review", "-p", "skip" }, .{ .success = false });
+    try Case.contains(ambiguous.stderr, "AmbiguousSession");
+}

@@ -1,0 +1,300 @@
+//! Offline pipe cases, mapped 1:1 to names in the migration reference.
+const std = @import("std");
+const Case = @import("case.zig");
+const proc = @import("process.zig");
+
+pub const cases = .{
+    .{ "test_exact_session_id_rejects_unsafe_names_and_conflicting_selection", unsafeIds },
+    .{ "test_offline_env_requires_script_even_when_provider_configured", offlineEnv },
+    .{ "test_multiline_input_is_one_literal_prompt_not_local_commands", literalMultiline },
+    .{ "test_paste_key_guard_and_incomplete_input_are_fail_closed", incompletePaste },
+    .{ "test_interactive_themes_are_inert_trust_scoped_and_tty_gated", themes },
+    .{ "test_invalid_theme_file_never_renders_supplied_escape_sequences", invalidColor },
+    .{ "test_model_inspection_json_keeps_unicode_ids_on_one_record", modelUnicode },
+    .{ "test_model_explanation_refuses_execution_modes_and_has_bounded_suffixes", explainGuards },
+    .{ "test_model_table_is_local_scoped_and_preserves_unknown_capabilities", modelTable },
+    .{ "test_model_search_ranks_real_names_and_keeps_the_supplied_scope", ranked },
+    .{ "test_model_search_rejects_malformed_metadata_and_ambiguous_mode", catalogRejects },
+    .{ "test_settings_show_live_permissions_and_reserved_actions_cannot_be_shadowed", settingsGuards },
+    .{ "test_keymaps_allow_only_fixed_nonexecuting_actions", keymap },
+};
+
+fn append(ctx: *Case, a: []const []const u8, b: []const []const u8) ![]const []const u8 {
+    return std.mem.concat(ctx.a, []const u8, &.{ a, b });
+}
+
+fn unsafeIds(ctx: *Case) !void {
+    const too_long = [_]u8{'a'} ** 129;
+    for ([_][]const u8{ "../out", ".thing", "foo:", "A B", &too_long }) |id| {
+        const out = try ctx.pi(&.{ "--session-id", id, "-p", "x" }, .{ .success = false });
+        try Case.contains(out.stderr, "InvalidSessionId");
+    }
+    for ([_][]const []const u8{
+        &.{"--continue"}, &.{ "--session", "s" }, &.{"--resume"}, &.{ "--session-id", "s" },
+    }) |flags| _ = try ctx.pi(try append(ctx, try append(ctx, &.{ "--session-id", "a" }, flags), &.{ "-p", "x" }), .{ .success = false });
+
+    var walker = try ctx.dir.walk(ctx.a);
+    defer walker.deinit();
+    while (try walker.next(ctx.io)) |entry|
+        try std.testing.expect(!std.mem.endsWith(u8, entry.basename, ".jsonl"));
+}
+
+fn offlineEnv(ctx: *Case) !void {
+    for ([_][]const u8{ "1", "YES", " true " }) |value| {
+        try ctx.env.put("PI_OFFLINE", value);
+        const invalid = try ctx.pi(&.{ "--provider", "openai", "--no-session", "-p", "no script" }, .{ .mock = false, .success = false });
+        try Case.contains(invalid.stderr, "ExpectedMockScript");
+        const valid = try ctx.pi(&.{ "--mock-script", try ctx.path("answers.json"), "--no-session", "-p", "scripted" }, .{ .mock = false });
+        try Case.contains(valid.stdout, "hello");
+    }
+}
+
+fn literalMultiline(ctx: *Case) !void {
+    try ctx.answers(&.{ "ok", "ok again" });
+    const out = try ctx.pi(&.{ "-i", "--no-tools" }, .{
+        .input = "/paste\n  code block\n/quit\n\n/new\n/send\n" ++ "/paste\nignored\n/cancel\n" ++
+            "\x1b[200~/name accidental\n/export leaked.html\x1b[201~\n/quit\n",
+    });
+    try Case.contains(out.stdout, "ok again");
+    const sessions = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try ctx.expectUsers(sessions[0], &.{ "  code block\n/quit\n\n/new", "/name accidental\n/export leaked.html" });
+    try std.testing.expect(!(try ctx.exists("leaked.html")));
+    try Case.absent(out.stdout, "\x1b");
+}
+
+fn incompletePaste(ctx: *Case) !void {
+    const out = try ctx.pi(&.{ "-i", "--no-tools" }, .{ .input = "\x1b[200~/login openai dummy-fixture\x1b[201~\n/quit\n" });
+    try Case.contains(out.stdout, "Paste discarded");
+    try Case.absent(out.stdout, "dummy-fixture");
+    try Case.absent(out.stderr, "dummy-fixture");
+    try std.testing.expect(!(try ctx.exists("agent/credentials")));
+    for ([_][]const u8{ "/paste\nunfinished", "\x1b[200~incomplete\n/quit\n" }) |raw| {
+        const failed = try ctx.pi(&.{ "-i", "--no-tools" }, .{ .input = raw, .success = false });
+        try Case.contains(failed.stderr, "UnterminatedPaste");
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn themes(ctx: *Case) !void {
+    const template = ",\"vars\":{\"x\":\"#123\"},\"colors\":{\"accent\":\"x\",\"success\":240,\"error\":\"okhsl(20 72% 67%)\"}}";
+    try ctx.write("agent/themes/global.json", "{\"name\":\"global-theme\"" ++ template);
+    try ctx.write(".pi/themes/local.json", "{\"name\":\"local-theme\"" ++ template);
+    try ctx.write("agent/settings.json", "{\"theme\":\"global-theme\",\"tuiMode\":\"fullscreen\"}");
+    try ctx.write("extra/explicit.json", "{\"name\":\"explicit-theme\"" ++ template);
+
+    const untrusted = try ctx.pi(&.{ "-i", "--no-session", "--theme", "extra" }, .{
+        .input = "/theme\n/theme explicit-theme\n/theme\n/quit\n",
+    });
+    try Case.contains(untrusted.stdout, "* global-theme");
+    try Case.contains(untrusted.stdout, "* explicit-theme");
+    try Case.absent(untrusted.stdout, "local-theme");
+    try Case.absent(untrusted.stdout, "\x1b");
+    const approved = try ctx.pi(&.{ "-i", "--no-session", "--approve", "--use-theme", "local-theme", "--tui-mode", "fullscreen" }, .{
+        .input = "/theme\n/quit\n",
+    });
+    try Case.contains(approved.stdout, "* local-theme");
+    try Case.absent(approved.stdout, "\x1b");
+    const off = try ctx.pi(&.{ "-i", "--no-session", "--no-themes", "--theme", "missing", "--use-theme", "light" }, .{
+        .input = "/theme\n/quit\n",
+    });
+    try Case.contains(off.stdout, "* light");
+    try Case.absent(off.stdout, "global-theme");
+    _ = try ctx.pi(&.{ "-i", "--no-session", "--use-theme", "not-a-theme" }, .{ .success = false });
+    _ = try ctx.pi(&.{ "-i", "--no-session", "--tui-mode", "broken" }, .{ .success = false });
+}
+
+fn invalidColor(ctx: *Case) !void {
+    try ctx.write("bad.json", "{\"name\":\"x\",\"colors\":{\"accent\":\"\\u001b[2J\"}}");
+    const out = try ctx.pi(&.{ "-i", "--no-session", "--theme", "bad.json" }, .{ .success = false });
+    try Case.contains(out.stderr, "InvalidColor");
+    try Case.absent(out.stdout, "\x1b");
+    try Case.absent(out.stderr, "\x1b");
+    const ignored = try ctx.pi(&.{ "--theme", "bad.json", "--no-session", "-p", "test" }, .{});
+    try Case.contains(ignored.stdout, "hello");
+}
+
+fn modelUnicode(ctx: *Case) !void {
+    const id = "café-🌔-\u{2028}-\u{2068}-\u{009b}";
+    try ctx.write("unicode-models.json", "{\"providers\":{\"local-catalog\":{\"api\":\"openai-completions\",\"baseUrl\":\"https://example.invalid/v1\"," ++
+        "\"models\":[{\"id\":\"café-🌔-\\u2028-\\u2068-\\u009b\"}]}}}");
+    const common_args: []const []const u8 = &.{ "--offline", "--models-file", "unicode-models.json", "--provider", "local-catalog", "--mode", "json" };
+    for ([_][]const []const u8{
+        &.{ "--explain-model", "CAFÉ" },
+        &.{ "--list-models", "café", "--model-search", "selector" },
+    }, 0..) |extra, i| {
+        const run = try ctx.pi(try append(ctx, common_args, extra), .{ .mock = false });
+        for (run.stdout) |byte| try std.testing.expect(byte <= 127);
+        const lines = try ctx.jsonLines(run.stdout);
+        try std.testing.expectEqual(@as(usize, 1), lines.len);
+        var row = lines[0];
+        if (i == 0) {
+            try std.testing.expectEqualStrings("resolved", try Case.jsonText(try Case.field(row, "status")));
+            row = try Case.field(row, "model");
+        }
+        try std.testing.expectEqualStrings(id, try Case.jsonText(try Case.field(row, "id")));
+        try std.testing.expectEqualStrings("local-catalog", try Case.jsonText(try Case.field(row, "provider")));
+    }
+}
+
+fn explainGuards(ctx: *Case) !void {
+    for ([_][]const []const u8{
+        &.{"--list-models"},          &.{ "--model-search", "scope" },            &.{ "--mode", "rpc" },
+        &.{ "--model", "different" }, &.{ "--provider", "mock", "-p", "prompt" }, &.{ "--models", "gpt*" },
+        &.{ "--thinking", "high" },   &.{ "--session", "state.jsonl" },           &.{ "--explain-model", "second" },
+        &.{"@file.txt"},
+    }) |flags| {
+        const out = try ctx.pi(try append(ctx, &.{ "--explain-model", "gpt-4o" }, flags), .{ .mock = false, .success = false });
+        try std.testing.expectEqualStrings("", out.stdout);
+    }
+    const long = [_]u8{'x'} ** 385;
+    for ([_][]const u8{ &long, "missing" ++ (":high" ** 17) }) |query| {
+        const out = try ctx.pi(&.{ "--explain-model", query }, .{ .mock = false, .success = false });
+        try std.testing.expectEqualStrings("", out.stdout);
+    }
+    const out = try ctx.pi(&.{ "--explain-model", ":high", "--mode", "json" }, .{ .mock = false });
+    const row = try ctx.parse(out.stdout);
+    try std.testing.expectEqual(@as(usize, 1), row.object.count());
+    try std.testing.expectEqualStrings("not-found", try Case.jsonText(try Case.field(row, "status")));
+    try std.testing.expect(!(try ctx.exists("state.jsonl")));
+}
+
+const table_base = [_][]const u8{ "--offline", "--models-file", "catalog.json", "--provider", "lab", "--list-models" };
+
+fn table(ctx: *Case, extra: []const []const u8, expected: []const []const []const u8) !void {
+    const args = try append(ctx, try append(ctx, &table_base, extra), &.{ "--model-search", "list" });
+    const out = try ctx.pi(args, .{ .mock = false });
+    try Case.absent(out.stdout, "private-route");
+    try Case.absent(out.stderr, "private-route");
+    var lines = std.mem.tokenizeAny(u8, out.stdout, "\r\n");
+    for (expected) |row| {
+        const line = lines.next() orelse return error.MissingTableRow;
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        for (row) |field| try std.testing.expectEqualStrings(field, fields.next() orelse return error.MissingTableField);
+        try std.testing.expect(fields.next() == null);
+    }
+    try std.testing.expect(lines.next() == null);
+}
+
+fn modelTable(ctx: *Case) !void {
+    try ctx.write("catalog.json", "{\"providers\":{\"lab\":{\"baseUrl\":\"http://127.0.0.1:9/private-route\",\"api\":\"openai-completions\",\"models\":[" ++
+        "{\"id\":\"a\",\"name\":\"Secret alias\",\"rank\":8,\"label\":\"cache\"}," ++
+        "{\"id\":\"z\",\"name\":\"Local\",\"rank\":2,\"contextWindow\":1050000,\"maxTokens\":1150,\"reasoning\":false,\"input\":[\"text\"]}," ++
+        "{\"id\":\"gpt-5.2-codex\",\"name\":\"Code\",\"contextWindow\":200000,\"maxTokens\":1250,\"reasoning\":true,\"input\":[\"text\",\"image\"]}" ++
+        "]}}}");
+    const header: []const []const u8 = &.{ "provider", "model", "context", "max-out", "thinking", "images" };
+    const gpt: []const []const u8 = &.{ "lab", "gpt-5.2-codex", "200K", "1.3K", "yes", "yes" };
+    const z: []const []const u8 = &.{ "lab", "z", "1.1M", "1.1K", "no", "no" };
+    const a: []const []const u8 = &.{ "lab", "a", "?", "?", "?", "?" };
+    try table(ctx, &.{}, &.{ header, gpt, z, a });
+    try table(ctx, &.{"codex52/LAB"}, &.{ header, gpt });
+    try table(ctx, &.{"cache"}, &.{ header, a });
+    try table(ctx, &.{"alias"}, &.{&.{ "No", "matching", "models." }});
+    try table(ctx, &.{ "--models", "a,z" }, &.{ header, z, a });
+    const literal = try ctx.pi(try append(ctx, &table_base, &.{"alias"}), .{ .mock = false });
+    try std.testing.expectEqualStrings("lab/a\tSecret alias", std.mem.trim(u8, literal.stdout, " \r\n\t"));
+    try std.testing.expectEqualStrings("", (try ctx.pi(try append(ctx, &table_base, &.{"codex52"}), .{ .mock = false })).stdout);
+    const listing = try ctx.pi(try append(ctx, &table_base, &.{ "cache", "--model-search", "list", "--mode", "json" }), .{ .mock = false });
+    const record = try ctx.parse(listing.stdout);
+    try std.testing.expectEqualStrings("a", try Case.jsonText(try Case.field(record, "id")));
+    try std.testing.expectEqual(@as(i64, 8), (try Case.field(record, "rank")).integer);
+    try std.testing.expectEqualStrings("cache", try Case.jsonText(try Case.field(record, "label")));
+    try Case.absent(listing.stdout, "private-route");
+    const absent_run = try ctx.pi(try append(ctx, &table_base, &.{ "absent", "--model-search", "list", "--mode", "json" }), .{ .mock = false });
+    try std.testing.expectEqualStrings("", absent_run.stdout);
+    try std.testing.expect(!(try ctx.exists("sessions")));
+    try std.testing.expect(!(try ctx.exists("agent")));
+}
+
+fn ids(ctx: *Case, style: []const u8, query: []const u8, flags: []const []const u8) ![]const []const u8 {
+    const args = try append(ctx, try append(ctx, &table_base, &.{ query, "--model-search", style, "--mode", "json" }), flags);
+    const results = try ctx.jsonLines((try ctx.pi(args, .{ .mock = false })).stdout);
+    const found = try ctx.a.alloc([]const u8, results.len);
+    for (results, found) |row, *name| name.* = try Case.jsonText(try Case.field(row, "id"));
+    return found;
+}
+
+fn ranked(ctx: *Case) !void {
+    try ctx.write("catalog.json", "{\"providers\":{\"lab\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"models\":[" ++
+        "{\"id\":\"qwen3.8-27b-draft\",\"name\":\"Draft\",\"rank\":8}," ++
+        "{\"id\":\"qwen3.8-27b\",\"name\":\"Qwen3.8 27B\"},{\"id\":\"llama-3b\",\"name\":\"Llama 3B\",\"rank\":1}," ++
+        "{\"id\":\"analysis\",\"name\":\"ΣΧΕΔΙΟ\",\"label\":\"rapid\"},{\"id\":\"mistral-small-2603\",\"name\":\"Mistral Small 4\"}" ++
+        "]}}}");
+    for ([_][]const u8{ "selector", "scope" }) |style| {
+        try Case.expectStringList(&.{ "qwen3.8-27b", "qwen3.8-27b-draft" }, try ids(ctx, style, "qwen", &.{}));
+        const llama = try ids(ctx, style, "3b", &.{});
+        try std.testing.expect(llama.len > 0);
+        try std.testing.expectEqualStrings("llama-3b", llama[0]);
+        try Case.expectStringList(&.{}, try ids(ctx, style, "qwen", &.{ "--models", "llama-3b" }));
+        try Case.expectStringList(&.{"analysis"}, try ids(ctx, style, "\u{feff}σχεδιο/rpd\u{202f}", &.{}));
+        try Case.expectStringList(&.{ "qwen3.8-27b-draft", "qwen3.8-27b", "llama-3b", "analysis", "mistral-small-2603" }, try ids(ctx, style, "///", &.{}));
+        const listing = try ctx.pi(try append(ctx, &table_base, &.{ "lab", "--model-search", style }), .{ .mock = false });
+        try Case.expectLine(listing.stdout, "lab/qwen3.8-27b");
+        try Case.expectLine(listing.stdout, "lab/analysis (ΣΧΕΔΙΟ) · rapid");
+        try Case.expectLine(listing.stdout, "lab/mistral-small-2603 (Mistral Small 4)");
+    }
+}
+
+fn catalogRejects(ctx: *Case) !void {
+    const long = [_]u8{'A'} ** 257;
+    for ([_][]const []const u8{
+        &.{ "--model-search", "list" },
+        &.{ "--model-search", "unknown", "--list-models" },
+        &.{ "--model-search", "list", "--model-search", "scope", "--list-models" },
+        &.{ "--list-models", "--mode", "rpc", "--model-search", "selector" },
+        &.{ "--list-models", "--model-search", "list", "not-a-query" },
+        &.{ "--list-models", &long, "--model-search", "selector" },
+        &.{ "--list-models", "a " ** 17, "--model-search", "scope" },
+    }) |args| {
+        const out = try ctx.pi(try append(ctx, &.{"--offline"}, args), .{ .mock = false, .success = false });
+        try std.testing.expectEqualStrings("", out.stdout);
+    }
+    for ([_][]const u8{
+        "\"rank\":-1", "\"rank\":65536",          "\"rank\":1.5",          "\"rank\":\"2\"",
+        "\"label\":7", "\"label\":\"row\\nend\"", "\"label\":\"\\u009b\"", "\"label\":\"\\u202e\"",
+    }) |invalid| {
+        try ctx.write("bad-model.json", try std.mem.concat(ctx.a, u8, &.{
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"one\",\"name\":\"local\",",
+            invalid,
+            "}]}}}",
+        }));
+        const out = try ctx.pi(&.{ "--offline", "--models-file", "bad-model.json", "--list-models", "--model-search", "list" }, .{ .mock = false, .success = false });
+        try std.testing.expectEqualStrings("", out.stdout);
+    }
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
+
+fn settingsGuards(ctx: *Case) !void {
+    for ([_][]const u8{ "share", "bug", "trust" }) |name| {
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "agent/prompts/{s}.md", .{name}), "not a trusted action $1");
+    }
+    try ctx.answers(&.{});
+    const out = try ctx.pi(&.{ "-i", "--no-session", "--read-only", "--tools", "read,write", "--auto-compact", "--context-window", "49152" }, .{
+        .input = "/model local-review\n/thinking high\n/settings\n/trust approve\n" ++ "/share ignored\n/bug ignored\n/commands\n/quit\n",
+    });
+    for ([_][]const u8{
+        "model=local-review provider=mock thinking=high", "tools=read read_only=true",
+        "auto_compaction=true context_window=49152",      "Project resources: ignored.",
+        "Trust is not saved.",                            "No Markdown commands loaded.",
+    }) |expected| try Case.contains(out.stdout, expected);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "Nothing was sent"));
+}
+
+fn keymap(ctx: *Case) !void {
+    try ctx.write("keys.json", "{\"app.model.select\":[\"f2\",\"ctrl+p\"],\"app.model.cycleForward\":\"f9\",\"pi.reload\":[]}");
+    const out = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "keys.json" }, .{
+        .input = "/hotkeys\n/thinking next\n/tool-output\n/tool-output off\n/quit\n",
+    });
+    for ([_][]const u8{
+        "f2 -> /model",          "ctrl+p -> /model",       "f9 -> /cycle-model", "Thinking (prompt guidance): minimal",
+        "Tool output: expanded", "Tool output: collapsed",
+    }) |expected| try Case.contains(out.stdout, expected);
+    try Case.absent(out.stdout, "ctrl+r -> /reload");
+    for ([_][]const u8{
+        "{\"app.tools.expand\":\"ctrl+c\"}",                          "{\"unknown\":\"ctrl+o\"}",
+        "{\"app.model.select\":\"ctrl+r\",\"pi.reload\":\"ctrl+r\"}",
+    }) |keys| {
+        try ctx.write("keys.json", keys);
+        _ = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "keys.json" }, .{ .input = "/quit\n", .success = false });
+    }
+}

@@ -1,0 +1,86 @@
+//! Scripted, in-memory terminal key sequencing for local test fixtures.
+const std = @import("std");
+const proc = @import("process.zig");
+const Io = std.Io;
+
+pub const Condition = union(enum) { initial, prompt, saw: []const u8 };
+pub const Stage = struct {
+    wait_for: Condition = .initial,
+    keys: []const u8,
+    release: ?*std.atomic.Value(bool) = null,
+};
+
+pub const Options = struct {
+    keys: []const u8 = "",
+    stages: []const Stage = &.{},
+    resume_mode: bool = false,
+    force_stream: bool = false,
+    fixture_url: ?[]const u8 = null,
+    session: []const u8 = "windows.jsonl",
+    no_session: bool = false,
+    flags: []const []const u8 = &.{},
+    timeout_ms: i64 = 8000,
+    stage_timeout_ms: i64 = 5000,
+};
+
+pub const Drive = struct {
+    options: Options,
+    index: usize = 0,
+    offset: usize = 0,
+    cursor: usize = 0,
+    started: bool = false,
+    deadline: Io.Clock.Timestamp,
+
+    pub fn init(io: Io, options: Options) !Drive {
+        if (options.keys.len > 4096 or (options.keys.len != 0 and options.stages.len != 0))
+            return error.UnboundedConsoleInput;
+        if (options.keys.len == 0 and options.stages.len == 0) return error.EmptyTerminalFixture;
+        if (options.stages.len > 32) return error.UnboundedConsoleInput;
+        for (options.stages) |stage| {
+            if (stage.keys.len == 0 or stage.keys.len > 4096) return error.UnboundedConsoleInput;
+        }
+        return .{ .options = options, .deadline = proc.now(io, options.timeout_ms) };
+    }
+
+    pub fn complete(self: Drive) bool {
+        return self.index >= if (self.options.stages.len != 0) self.options.stages.len else 1;
+    }
+
+    fn current(self: Drive) Stage {
+        return if (self.options.stages.len != 0) self.options.stages[self.index] else .{ .keys = self.options.keys };
+    }
+
+    pub fn next(self: *Drive, io: Io, output: []const u8, raw: bool, windows: bool) !?[]const u8 {
+        if (self.complete()) return null;
+        if (proc.expired(io, self.deadline)) return error.PtyStepTimeout;
+        const stage = self.current();
+        if (self.started) return stage.keys[self.offset..];
+        const view = output[self.cursor..];
+        const ready = switch (stage.wait_for) {
+            .initial, .prompt => blk: {
+                if (!raw) break :blk false;
+                if (stage.wait_for == .initial and self.options.resume_mode)
+                    break :blk std.mem.indexOf(u8, view, "Filter:") != null;
+                if (std.mem.indexOf(u8, view, "session entries") == null) break :blk false;
+                break :blk if (windows) std.mem.indexOfScalar(u8, view, '>') != null else std.mem.endsWith(u8, view, "> ");
+            },
+            .saw => |pattern| std.mem.indexOf(u8, view, pattern) != null,
+        };
+        if (!ready) return null;
+        self.started = true;
+        if (stage.release) |gate| gate.store(true, .release);
+        return stage.keys;
+    }
+
+    pub fn written(self: *Drive, io: Io, sent: usize, cursor: usize) !void {
+        if (self.complete() or !self.started) return error.TerminalUnexpectedWrite;
+        self.offset += sent;
+        if (self.offset < self.current().keys.len) return;
+        if (self.offset != self.current().keys.len) return error.TerminalUnexpectedWrite;
+        self.offset = 0;
+        self.index += 1;
+        self.cursor = cursor;
+        self.started = false;
+        self.deadline = proc.now(io, self.options.stage_timeout_ms);
+    }
+};
