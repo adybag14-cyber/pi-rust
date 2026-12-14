@@ -143,6 +143,16 @@ Pi-style settings can assign prompt-guidance levels and local context budgets to
 
 An explicit thinking option or scope suffix takes precedence over the model entry, then the ordinary default. Deliberate model changes recompute the defaults for that model; an override never modifies the stored settings or switches providers. Model-specific compaction budgets fall back field by field and do not enable auto-compaction. Global values are used unless a project is explicitly trusted, in which case its model entries can override individual fields. Prompt guidance is not guaranteed server-side reasoning effort. The context estimate and extractive summary are local, not provider tokenization or upstream model-based compaction.
 
+### Hide skill suggestions without removing skills
+
+Set `"enableSkillCommands": false` to omit `/skill:name` from interactive tab completion. You can still type a known skill command explicitly; skill discovery, the tool-gated prompt inventory, and RPC command listings are unchanged. Use `--no-skills` to disable automatic discovery instead. The older `{"skills":{"enableSkillCommands":false}}` setting is recognised when the top-level value is absent.
+
+### Choose what /tree shows first
+
+Set `"treeFilterMode": "labeled-only"` in your Pi settings to open the fullscreen `/tree` picker on labeled branches. The accepted modes are `default`, `no-tools`, `user-only`, `labeled-only`, and `all`. A trusted project can override your global choice. Omitting the setting keeps the native picker's previous starting view.
+
+Filtering changes only what the picker shows, not the stored tree or the active branch. Select a row to change branches, or cancel to leave the session untouched. The explicit `default` mode hides native bookkeeping rows; `no-tools` also hides tool results. Hidden custom text remains hidden under every filter.
+
 ### Explain a model reference without running it
 
 ```sh

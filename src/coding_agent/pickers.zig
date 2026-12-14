@@ -183,12 +183,16 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const labels = try a.alloc([]const u8, entries.len);
         for (view.rows, nodes, labels, 0..) |row, *node, *label, i| {
             const e = entries[row.index];
+            const active_tip = if (ctx.sess.lastEntryId()) |tip| eq(tip, e.id) else false;
+            const assistant_failed = if (e.stopReason()) |reason| reason != .stop and reason != .toolUse else false;
             node.* = .{
                 .parent = row.parent,
                 .end = row.end,
                 .user_turn = e.kind != .summary and eq(e.role, "user"),
                 .tool_result = eq(e.role, "tool"),
                 .labeled = e.label != null,
+                .bookkeeping = e.hiddenCustom() or (e.kind == .message and e.context_reset),
+                .empty_assistant = !active_tip and eq(e.role, "assistant") and !assistant_failed and std.mem.trim(u8, e.content, " \t\r\n").len == 0,
             };
             const gutter = "| " ** 6;
             const indent = gutter[0 .. @min(row.indent, 6) * 2];
@@ -203,7 +207,9 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 text,
             });
         }
-        const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, .{ .tree = nodes }) orelse return .handled;
+        const configured = if (ctx.live) |live| if (live.settings) |settings| settings.tree_filter else null else null;
+        const layout: picker.Layout = if (configured) |mode| .{ .tree_with_filter = .{ .nodes = nodes, .initial = mode } } else .{ .tree = nodes };
+        const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout) orelse return .handled;
         try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
         try render.printLine(ctx.io, "Branch selected.");
         return .{ .switched = null };
