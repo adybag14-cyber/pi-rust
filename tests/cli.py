@@ -8,6 +8,7 @@ import queue
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -32,6 +33,52 @@ def terminal_settings(slave):
         import fcntl
         fcntl.ioctl(slave, termios.FIONREAD, b"\0" * 4)
     return termios.tcgetattr(slave)
+
+
+def drain_ready_tail(output, read, *, now=time.monotonic):
+    """Drain a nonblocking reader. Do not wait for EOF on a held slave."""
+    deadline = now() + 1
+    remaining = 1024 * 1024
+    while now() < deadline:
+        try:
+            chunk = read(min(4096, remaining + 1))
+        except BlockingIOError:
+            return
+        if not chunk:
+            return
+        if len(chunk) > remaining:
+            raise AssertionError("unexpected PTY tail over 1 MiB")
+        output.extend(chunk)
+        remaining -= len(chunk)
+    raise AssertionError("PTY tail did not drain within one second")
+
+
+def collect_fullscreen_pty(child, master, slave, output, keys, resume):
+    import select
+    import termios
+    deadline = time.monotonic() + 8
+    sent = False
+    while child.poll() is None and time.monotonic() < deadline:
+        if select.select([master], [], [], .05)[0]:
+            output.extend(os.read(master, 4096))
+        ready = b"Filter:" in output if resume else output.endswith(b"> ") and b"session entries" in output
+        if (not sent and ready
+                and not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)):
+            os.write(master, keys)
+            sent = True
+    # A successful wait tells us the writer exited, not that the last
+    # redraw and command result have already been read. Keep slave open
+    # for the existing terminal-restoration check and drain only pending
+    # bytes. Don't send keys, sleep, wait for EOF, or retry the command.
+    status = child.poll()
+    if status is not None:
+        blocking = os.get_blocking(master)
+        os.set_blocking(master, False)
+        try:
+            drain_ready_tail(output, lambda size: os.read(master, size))
+        finally:
+            os.set_blocking(master, blocking)
+    return status
 
 
 class Cli(unittest.TestCase):
@@ -796,6 +843,60 @@ class Cli(unittest.TestCase):
         self.assertIn(b"Tool output: expanded", output)
         self.assertIn(b"\x1b[?1049l", output)
 
+    def test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output(self):
+        # Replay an exit with the macOS transcript cut mid-query.
+        output = bytearray(b"Filter: 4o-mini/open")
+        chunks = iter([b"ai\r\n", b"x" * 4096, b"Model: gpt-4o-mini\r\n", b"\x1b[?1049l"])
+
+        def read(limit):
+            chunk = next(chunks, None)
+            if chunk is None:
+                raise BlockingIOError
+            self.assertLessEqual(len(chunk), limit)
+            return chunk
+
+        drain_ready_tail(output, read)
+        self.assertEqual(output, b"Filter: 4o-mini/openai\r\n" + b"x" * 4096
+                         + b"Model: gpt-4o-mini\r\n\x1b[?1049l")
+        drain_ready_tail(output, lambda size: b"")
+        with self.assertRaisesRegex(AssertionError, "over 1 MiB"):
+            drain_ready_tail(bytearray(), lambda size: b"x" * size)
+        with self.assertRaisesRegex(AssertionError, "within one second"):
+            ticks = iter((0, 0.25, 1.01))
+            drain_ready_tail(bytearray(), lambda size: b"x", now=lambda: next(ticks))
+
+        def failed(size):
+            raise OSError("reader error")
+
+        with self.assertRaisesRegex(OSError, "reader error"):
+            drain_ready_tail(bytearray(), failed)
+
+    @unittest.skipIf(os.name == "nt", "POSIX PTY; Windows uses ConPTY")
+    def test_fullscreen_pty_already_exited_child_retains_last_bytes(self):
+        import pty
+        expected = self.pi("--version", mock=False).stdout.strip().encode("utf-8")
+        self.assertGreater(len(expected), 4)
+        master, slave = pty.openpty()
+        try:
+            before = terminal_settings(slave)
+            blocking = os.get_blocking(master)
+            with subprocess.Popen([PI, "--version"], cwd=self.root, env=self.env, stdin=slave,
+                                  stdout=slave, stderr=slave) as child:
+                self.assertEqual(child.wait(timeout=8), 0)
+                # Consume only a prefix. poll() is now guaranteed to report
+                # exit before the helper's first iteration, on every runner.
+                import select
+                self.assertTrue(select.select([master], [], [], 1)[0])
+                out = bytearray(os.read(master, 1))
+                self.assertEqual(out, expected[:1])
+                self.assertEqual(collect_fullscreen_pty(child, master, slave, out, b"", False), 0)
+            self.assertEqual(bytes(out).rstrip(b"\r\n"), expected)
+            self.assertEqual(os.get_blocking(master), blocking)
+            self.assertEqual(terminal_settings(slave), before)
+        finally:
+            os.close(slave)
+            os.close(master)
+
     def run_fullscreen_keys(self, keys, *, resume=False, fixture_url=None):
         env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
         if os.name == "nt":
@@ -808,9 +909,7 @@ class Cli(unittest.TestCase):
             self.assertEqual(code, 0, output[-1024:])
         else:
             import pty
-            import select
             import termios
-            import time
             session = ["--resume"] if resume else ["--session", "windows.jsonl"]
             master, slave = pty.openpty()
             if hasattr(termios, "tcsetwinsize"):
@@ -830,17 +929,8 @@ class Cli(unittest.TestCase):
                 with subprocess.Popen([PI, *provider, "-i", *session, "--tui-mode", "fullscreen"],
                                       cwd=self.root, env=env, stdin=slave, stdout=slave, stderr=slave) as child:
                     try:
-                        deadline = time.monotonic() + 8
-                        sent = False
-                        while child.poll() is None and time.monotonic() < deadline:
-                            if select.select([master], [], [], .05)[0]:
-                                output.extend(os.read(master, 4096))
-                            ready = b"Filter:" in output if resume else output.endswith(b"> ") and b"session entries" in output
-                            if (not sent and ready
-                                    and not termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO)):
-                                os.write(master, keys)
-                                sent = True
-                        self.assertEqual(child.poll(), 0, output[-1024:])
+                        status = collect_fullscreen_pty(child, master, slave, output, keys, resume)
+                        self.assertEqual(status, 0, output[-1024:])
                     finally:
                         if child.poll() is None:
                             os.close(master)
