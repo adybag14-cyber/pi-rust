@@ -24,6 +24,7 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     autocomplete_max_visible: usize = 4,
+    editor_padding_x: usize = 0,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
     provider: ?[]const u8 = null,
@@ -144,7 +145,9 @@ fn copyPatterns(gpa: Allocator, v: Value) ![]const []const u8 {
 }
 
 fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
-    var parsed = try std.json.parseFromSlice(Value, gpa, raw, .{});
+    const bom = "\xef\xbb\xbf";
+    const document = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
+    var parsed = try std.json.parseFromSlice(Value, gpa, document, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettings;
     const obj = parsed.value.object;
@@ -161,6 +164,11 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             else => return error.InvalidAutocompleteSize,
         };
     }
+    if (obj.get("editorPaddingX")) |value| s.editor_padding_x = switch (value) {
+        .integer => @intCast(std.math.clamp(value.integer, 0, 3)),
+        .float => if (std.math.isFinite(value.float)) @intFromFloat(std.math.clamp(value.float, 0, 3)) else 0,
+        else => 0,
+    };
     if (obj.get("treeFilterMode")) |v| s.tree_filter = try @import("../tui/picker.zig").Filter.fromConfig(try string(v));
     if (obj.get("enableSkillCommands") orelse blk: {
         const legacy = obj.get("skills") orelse break :blk null;
@@ -283,6 +291,31 @@ fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
     defer gpa.free(raw);
     try layer(gpa, s, raw);
 }
+test "editor padding is normalized to the native zero through three cells" {
+    const t = std.testing;
+    const Pair = struct { raw: []const u8, expected: usize };
+    for ([_]Pair{
+        .{ .raw = "{}", .expected = 0 },
+        .{ .raw = "{\"editorPaddingX\":-2}", .expected = 0 },
+        .{ .raw = "{\"editorPaddingX\":2.9}", .expected = 2 },
+        .{ .raw = "{\"editorPaddingX\":99}", .expected = 3 },
+        .{ .raw = "{\"editorPaddingX\":\"2\"}", .expected = 0 },
+    }) |row| {
+        var parsed = try parse(t.allocator, row.raw);
+        defer parsed.deinit(t.allocator);
+        try t.expectEqual(row.expected, parsed.editor_padding_x);
+    }
+}
+
+test "settings allow exactly one initial UTF-8 byte order mark" {
+    const t = std.testing;
+    const bom = "\xef\xbb\xbf";
+    var settings = try parse(t.allocator, bom ++ "{\"enableSkillCommands\":false}");
+    defer settings.deinit(t.allocator);
+    try t.expect(!settings.enable_skill_commands);
+    try t.expectError(error.SyntaxError, parse(t.allocator, bom ++ bom ++ "{}"));
+}
+
 pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Settings {
     var s: Settings = .{};
     errdefer s.deinit(gpa);
