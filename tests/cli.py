@@ -1103,6 +1103,35 @@ class Cli(unittest.TestCase):
             self.markdown(path, json.dumps(keymap))
             self.pi("-i", "--no-session", "--keybindings", path, stdin="/quit\n", ok=False)
 
+    def test_prompt_template_unicode_boundaries_and_empty_values_from_pi(self):
+        # Opaque mock text. No project resources or credential provider.
+        self.markdown(self.agent / "prompts" / "review.md",
+                      "Review $2. Focus: ${1:-correctness}.")
+        self.markdown(self.agent / "prompts" / "arg-test.md", "- arg1: $1\n- rest: ${@:2}")
+        self.markdown(self.agent / "prompts" / "local-only.md", "intro\n/login\u00a0fake-private-value")
+        requests = [
+            ('/review "" src/index.ts', "Review src/index.ts. Focus: correctness."),
+            ("/review '' src/index.ts", "Review src/index.ts. Focus: correctness."),
+            ("/arg-test label-2\n\nHere is some description #2.",
+             "- arg1: label-2\n- rest: Here is some description #2."),
+            ("/arg-test\nlabel-2", "- arg1: label-2\n- rest: "),
+            ("/review\u3000''\u00a0src/index.ts", "Review src/index.ts. Focus: correctness."),
+            ('/review\u202f"one\u00a0two"\ufeffλ.ts', "Review λ.ts. Focus: one\u00a0two."),
+        ]
+        self.answers(*(["ok"] * len(requests)))
+        blocked = ["/local-only", "\ufeff/login\u1680fake-private-value",
+                   "first\u2028 /Login\u3000fake-private-value"]
+        commands = [{"type": "prompt", "message": text} for text, _ in requests]
+        commands.extend({"type": "follow_up", "message": text} for text in blocked)
+        events = self.rpc(*commands, {"type": "get_state"}, flags=("--no-tools", "--no-approve", "--session", "templates.jsonl"))
+        replies = [r for r in events if r["type"] == "response"]
+        self.assertTrue(all(r["success"] for r in replies[:len(requests)]))
+        self.assertEqual([r["error"] for r in replies[len(requests):-1]], ["LoginCommandInPrompt"] * len(blocked))
+        self.assertEqual(replies[-1]["data"]["pendingMessageCount"], 0)
+        rows = self.rows(self.root / "templates.jsonl")
+        self.assertEqual([r["content"] for r in rows if r.get("role") == "user"], [text for _, text in requests])
+        self.assertNotIn("fake-private-value", json.dumps([events, rows]))
+
     def test_markdown_commands_trust_precedence_and_arguments(self):
         self.markdown(self.agent / "prompts" / "demo.md",
                       "---\ndescription: 'user template'\n---\nglobal $1")

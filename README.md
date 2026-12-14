@@ -137,6 +137,8 @@ Provider replay follows the selected branch only. If a leaf cuts through a tool 
 
 `/context` and RPC `get_context_usage` estimate **current context**, not lifetime billed tokens. A matching assistant usage record anchors the estimate; subsequent text is counted at approximately four UTF-16 units/token. Without such a record the estimate also includes the system text and tool schemas. Pending images count as approximately 1,200 tokens each. This is not a tokenizer, and provider framing, cached context, tool formatting and changed system prompts can all affect the true count.
 
+Prompt template arguments use ECMAScript whitespace. For example, `/review "" src/index.ts` with `Review $2. Focus: ${1:-correctness}.` yields `Review src/index.ts. Focus: correctness.` Quoted empty arguments keep their position. Non-breaking spaces separate arguments unless quoted. Substitutions are single-pass; text inserted by `$1` or a default is not evaluated again. None of this changes the grant required for project templates or skills.
+
 ### Find a saved conversation
 
 ```sh

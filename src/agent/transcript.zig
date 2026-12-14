@@ -4,13 +4,40 @@ const std = @import("std");
 const session = @import("session.zig");
 const Allocator = std.mem.Allocator;
 
+/// Be at least as conservative as the template grammar. This only
+/// prevents a local command from being shown or passed to a provider;
+/// accepting an actual login stays a separate, stricter local action.
 pub fn containsLogin(text: []const u8) bool {
-    var lines = std.mem.splitAny(u8, text, "\r\n");
-    while (lines.next()) |item| {
-        const trimmed = std.mem.trimStart(u8, item, " \t");
-        if (trimmed.len > 6 and std.ascii.eqlIgnoreCase(trimmed[0..6], "/login") and std.ascii.isWhitespace(trimmed[6])) return true;
+    const width = @import("command_space.zig").width;
+    if (std.mem.indexOfScalar(u8, text, '/') == null) return false;
+    var at_start = true;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const rest = text[pos..];
+        const n = width(rest);
+        if (n == 0) {
+            if (at_start and rest.len > 6 and std.ascii.eqlIgnoreCase(rest[0..6], "/login") and width(rest[6..]) != 0) return true;
+            at_start = false;
+            pos += 1;
+        } else {
+            if (rest[0] == '\n' or rest[0] == '\r' or
+                (n == 3 and rest[1] == 0x80 and (rest[2] == 0xa8 or rest[2] == 0xa9))) at_start = true;
+            pos += n;
+        }
     }
     return false;
+}
+
+test "template separators cannot turn a local login into provider text" {
+    for ([_][]const u8{
+        "/login\u{a0}dummy",
+        "\u{feff}\u{3000}/LOGIN\u{2002}dummy",
+        "intro\u{2028}/login dummy",
+        "intro\u{2029}\t/login\u{205f}dummy",
+        "intro\r\n /login\tdummy",
+    }) |text| try std.testing.expect(containsLogin(text));
+    for ([_][]const u8{ "", "/login", "/logins page", "explain /login options", "dir/login info" }) |text|
+        try std.testing.expect(!containsLogin(text));
 }
 
 pub const Hidden = enum { tool, summary, shell, command, custom, other };

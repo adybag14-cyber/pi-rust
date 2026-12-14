@@ -72,14 +72,22 @@ pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !PromptTemplate {
     return .{ .name = name, .path = full, .content = content };
 }
 
+const spaceWidth = @import("../agent/command_space.zig").width;
+
+pub fn nameLength(raw: []const u8) usize {
+    for (0..raw.len) |i| if (spaceWidth(raw[i..]) != 0) return i;
+    return raw.len;
+}
+
 /// Quotes start only at token boundaries; inside them only the matching quote
 /// may be escaped. An unclosed quote is a literal, not an instruction to a shell.
 pub fn parseCommandArgs(arena: Allocator, raw: []const u8) ![]const []const u8 {
     var tokens: std.ArrayList([]const u8) = .empty;
     var pos: usize = 0;
     while (pos < raw.len) {
-        if (std.ascii.isWhitespace(raw[pos])) {
-            pos += 1;
+        const skipped = spaceWidth(raw[pos..]);
+        if (skipped != 0) {
+            pos += skipped;
             continue;
         }
         var token: std.ArrayList(u8) = .empty;
@@ -98,7 +106,7 @@ pub fn parseCommandArgs(arena: Allocator, raw: []const u8) ![]const []const u8 {
                 token.clearRetainingCapacity();
             }
         }
-        while (pos < raw.len and !std.ascii.isWhitespace(raw[pos])) : (pos += 1) try token.append(arena, raw[pos]);
+        while (pos < raw.len and spaceWidth(raw[pos..]) == 0) : (pos += 1) try token.append(arena, raw[pos]);
         try tokens.append(arena, token.items);
     }
     return tokens.items;
@@ -116,18 +124,48 @@ fn lookup(target: []const u8, args: []const []const u8, all: []const u8) ?[]cons
     return if (n == 0 or n > args.len) "" else args[n - 1];
 }
 
-fn braced(arena: Allocator, expression: []const u8, args: []const []const u8, all: []const u8) !?[]const u8 {
-    if (std.mem.indexOf(u8, expression, ":-")) |i| {
-        const value = lookup(expression[0..i], args, all) orelse return null;
-        return if (value.len == 0) expression[i + 2 ..] else value;
+fn digits(raw: []const u8) usize {
+    var i: usize = 0;
+    while (i < raw.len and std.ascii.isDigit(raw[i])) : (i += 1) {}
+    return i;
+}
+
+fn targetLength(raw: []const u8) usize {
+    if (std.mem.startsWith(u8, raw, "@")) return 1;
+    if (std.mem.startsWith(u8, raw, "ARGUMENTS")) return "ARGUMENTS".len;
+    return digits(raw);
+}
+
+const Replacement = struct { value: []const u8, consumed: usize };
+
+/// Match only a valid prefix following `${`. A malformed brace does not
+/// swallow later tokens. Search for a closing brace only after matching a
+/// valid default prefix; a failed search covers the rest of the template.
+fn braced(arena: Allocator, raw: []const u8, args: []const []const u8, all: []const u8, exhausted: *bool) !?Replacement {
+    const key = targetLength(raw);
+    if (key == 0) return null;
+    if (std.mem.startsWith(u8, raw[key..], ":-")) {
+        const end = std.mem.indexOfScalarPos(u8, raw, key + 2, '}') orelse {
+            exhausted.* = true;
+            return null;
+        };
+        const value = lookup(raw[0..key], args, all) orelse unreachable;
+        return .{ .value = if (value.len == 0) raw[key + 2 .. end] else value, .consumed = end + 1 };
     }
-    if (!std.mem.startsWith(u8, expression, "@:")) return null;
-    const tail = expression[2..];
-    const colon = std.mem.indexOfScalar(u8, tail, ':');
-    const start = (natural(tail[0 .. colon orelse tail.len]) orelse return null) -| 1;
-    const length = if (colon) |i| natural(tail[i + 1 ..]) orelse return null else args.len;
-    if (start >= args.len) return "";
-    return try std.mem.join(arena, " ", args[start..@min(start +| length, args.len)]);
+    if (!std.mem.startsWith(u8, raw, "@:")) return null;
+    var i = 2 + digits(raw[2..]);
+    const start = (natural(raw[2..i]) orelse return null) -| 1;
+    var length = args.len;
+    if (i < raw.len and raw[i] == ':') {
+        const begin = i + 1;
+        i = begin + digits(raw[begin..]);
+        length = natural(raw[begin..i]) orelse return null;
+    }
+    if (i >= raw.len or raw[i] != '}') return null;
+    return .{
+        .value = if (start >= args.len) "" else try std.mem.join(arena, " ", args[start..@min(start +| length, args.len)]),
+        .consumed = i + 1,
+    };
 }
 
 /// Single pass: argument text containing other placeholders is never expanded.
@@ -142,24 +180,18 @@ pub fn substituteArgs(gpa: Allocator, template: []const u8, args: []const []cons
     var no_more_braces = false;
     var i: usize = 0;
     while (i < template.len) {
-        if (output.items.len >= max) return error.PromptTooLarge;
         if (template[i] == '$' and i + 1 < template.len) {
             var end = i + 1;
             var value: ?[]const u8 = null;
             if (template[end] == '{') {
                 if (!no_more_braces) {
-                    if (std.mem.indexOfScalarPos(u8, template, end + 1, '}')) |close| {
-                        value = try braced(tmp.allocator(), template[end + 1 .. close], args, all);
-                        end = close + 1;
-                        if (value == null) value = template[i..end];
-                    } else no_more_braces = true;
+                    if (try braced(tmp.allocator(), template[end + 1 ..], args, all, &no_more_braces)) |match| {
+                        value = match.value;
+                        end += 1 + match.consumed;
+                    }
                 }
             } else {
-                if (template[end] == '@') {
-                    end += 1;
-                } else if (std.mem.startsWith(u8, template[end..], "ARGUMENTS")) {
-                    end += "ARGUMENTS".len;
-                } else while (end < template.len and std.ascii.isDigit(template[end])) end += 1;
+                end += targetLength(template[end..]);
                 value = lookup(template[i + 1 .. end], args, all);
             }
             if (value) |v| {
@@ -169,6 +201,7 @@ pub fn substituteArgs(gpa: Allocator, template: []const u8, args: []const []cons
                 continue;
             }
         }
+        if (output.items.len >= max) return error.PromptTooLarge;
         try output.append(gpa, template[i]);
         i += 1;
     }
@@ -282,4 +315,66 @@ test "Pi template quoting, escaped quotes, literal apostrophes and nonrecursive 
     try std.testing.expectEqualStrings("two words|doesn't|none|say \"hi\" $2|'unclosed word||$HOME", result);
     try std.testing.expectEqualStrings("empty", try substituteArgs(a, "${ARGUMENTS:-empty}", &.{}));
     try std.testing.expectEqualStrings("a b|a b|a", try substituteArgs(a, "$@|$ARGUMENTS|${@:0:1}", &.{ "a", "b" }));
+}
+
+test "ECMAScript prompt separators outside quotes only" {
+    const t = std.testing;
+    var tmp = std.heap.ArenaAllocator.init(t.allocator);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    const spaces = [_]u21{
+        9,      10,     11,     12,     13,     32,     0xa0,   0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+        0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+    };
+    for (spaces) |cp| {
+        var buf: [4]u8 = undefined;
+        const sep = buf[0..try std.unicode.utf8Encode(cp, &buf)];
+        const text = try std.mem.concat(a, u8, &.{ "λ", sep, "\"", sep, "\"", sep, "''" });
+        const parsed = try parseCommandArgs(a, text);
+        try t.expectEqual(3, parsed.len);
+        try t.expectEqualStrings("λ", parsed[0]);
+        try t.expectEqualStrings(sep, parsed[1]);
+        try t.expectEqualStrings("", parsed[2]);
+    }
+    const literal = "a\u{85}b\u{180e}c\u{200b}d";
+    const words = try parseCommandArgs(a, literal);
+    try t.expectEqual(1, words.len);
+    try t.expectEqualStrings(literal, words[0]);
+}
+
+test "invalid outer placeholders preserve valid inner references; inserted values stay literal" {
+    const t = std.testing;
+    const result = try substituteArgs(t.allocator, "${invalid:$1}|${@:1:$2}|${1:-$2}|${3:-$2}|${@:0:0}|${3:-$2", &.{ "$2", "z" });
+    defer t.allocator.free(result);
+    try t.expectEqualStrings("${invalid:$2}|${@:1:z}|$2|$2||${3:-z", result);
+}
+
+test "pinned Pi prompt argument and substitution assertions" {
+    const t = std.testing;
+    var tmp = std.heap.ArenaAllocator.init(t.allocator);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    const Str = []const u8;
+    const Pinned = struct {
+        reference: Str,
+        sha256LF: Str,
+        license: Str,
+        parse: []const struct { line: usize, input: Str, args: []const Str },
+        substitute: []const struct { line: usize, template: Str, args: []const Str, output: Str },
+    };
+    const cases = try std.json.parseFromSliceLeaky(Pinned, a, @embedFile("prompt_cases.json"), .{});
+    try t.expectEqual(29, cases.parse.len);
+    try t.expectEqual(80, cases.substitute.len);
+    for (cases.parse) |row| {
+        errdefer std.debug.print("prompt-templates.test.ts:{d}\n", .{row.line});
+        const parsed = try parseCommandArgs(a, row.input);
+        try t.expectEqual(row.args.len, parsed.len);
+        for (row.args, parsed) |expected, value| try t.expectEqualStrings(expected, value);
+    }
+    for (cases.substitute) |row| {
+        errdefer std.debug.print("prompt-templates.test.ts:{d}\n", .{row.line});
+        const result = try substituteArgs(t.allocator, row.template, row.args);
+        defer t.allocator.free(result);
+        try t.expectEqualStrings(row.output, result);
+    }
 }

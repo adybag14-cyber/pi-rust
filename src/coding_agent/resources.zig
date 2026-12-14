@@ -66,7 +66,7 @@ const Inventory = struct {
 
     fn add(self: *Inventory, item: anytype, scope: []const u8, pkg: ?[]const u8) !void {
         const is_skill = @TypeOf(item) == skills.Skill;
-        if (!is_skill and (reserved(item.name) or item.name.len == 0 or std.mem.indexOfAny(u8, item.name, " \t\r\n") != null)) return;
+        if (!is_skill and (reserved(item.name) or item.name.len == 0 or prompts.nameLength(item.name) != item.name.len)) return;
         if (is_skill and !eq(scope, "temporary")) {
             var has_filter = false;
             for (self.opts.skill_args) |arg| {
@@ -217,18 +217,21 @@ pub const Snapshot = struct {
     /// Only expand at command position; expanded text is never reinterpreted.
     pub fn expand(self: *const Snapshot, gpa: Allocator, input: []const u8, model: []const u8, provider: []const u8) !?[]u8 {
         if (input.len == 0 or input[0] != '/') return null;
-        const end = std.mem.indexOfAny(u8, input, " \t\r\n") orelse input.len;
-        const name = input[1..end];
-        const args = std.mem.trimStart(u8, input[end..], " \t\r\n");
-        if (std.mem.startsWith(u8, name, "skill:")) {
+        // Preserve the native skill delimiter policy. The ECMAScript
+        // whitespace grammar is specific to prompt templates.
+        if (std.mem.startsWith(u8, input, "/skill:")) {
+            const end = std.mem.indexOfAny(u8, input, " \t\r\n") orelse input.len;
+            const name = input[1..end];
+            const args = std.mem.trimStart(u8, input[end..], " \t\r\n");
             for (self.found) |skill| {
                 if (!eq(name["skill:".len..], skill.name)) continue;
                 return try skills.invocation(gpa, skill, self.cwd, args);
             }
             return error.UnknownSkill;
         }
-        const template = prompts.findByName(self.templates, name) orelse return null;
-        return try prompts.invoke(gpa, template, args, self.cwd, model, provider);
+        const end = prompts.nameLength(input);
+        const template = prompts.findByName(self.templates, input[1..end]) orelse return null;
+        return try prompts.invoke(gpa, template, input[end..], self.cwd, model, provider);
     }
 };
 
@@ -245,6 +248,9 @@ test "snapshot resolves explicit path while automatic discovery is disabled" {
     const msg = (try snap.expand(gpa, "/hello 'test one'", "model", "mock")).?;
     defer gpa.free(msg);
     try std.testing.expectEqualStrings("Hi test one and model", msg);
+    const spaced = (try snap.expand(gpa, "/hello\u{3000}'café \u{202f}here'\u{a0}skip", "model", "mock")).?;
+    defer gpa.free(spaced);
+    try std.testing.expectEqualStrings("Hi café \u{202f}here and model", spaced);
     try std.testing.expectEqualStrings("greeting", snap.commands[0].description);
     try std.testing.expectEqualStrings("temporary", snap.commands[0].sourceInfo.scope);
 }
