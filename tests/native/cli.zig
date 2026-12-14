@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Case = @import("case.zig");
 const proc = @import("process.zig");
+const registry = @import("registry.zig");
 const Io = std.Io;
 
 const CaseFn = *const fn (*Case) anyerror!void;
@@ -17,6 +18,7 @@ const cases = [_]Entry{
     .{ .name = "runner_enforces_one_deadline_after_streams_close", .run = harnessTimeout },
     .{ .name = "runner_rejects_excess_output", .run = harnessLimit },
     .{ .name = "runner_deadline_with_open_pipes", .run = harnessHeldOpen },
+    .{ .name = "runner_preserves_the_original_cli_catalogue", .run = harnessLegacyRegistry },
     .{ .name = "native_offline_mock_prompt_stdout", .run = mockPrompt },
     .{ .name = "native_no_credentials_are_inherited", .run = mockDoesNotUseCredentials },
 } ++ named(@import("terminal_cases.zig").cases) ++
@@ -73,6 +75,7 @@ fn start(init: std.process.Init) !void {
     }
 
     if (raw.len < 3) return error.ExpectedBinaryAndScratch;
+    try registry.validate(a, registry.original_names, registry.original_count, &cases);
     // Zig supplies relative artifact paths when its cache lives in the
     // checkout (including hosted CI); resolve before changing child cwd.
     const location = try std.process.currentPathAlloc(io, a);
@@ -143,6 +146,22 @@ fn start(init: std.process.Init) !void {
     if (list_only) return;
     std.debug.print("Zig CLI native: {d} passed; {d} failed; {d} skipped; {d} selected.\n", .{ passed, failed, skipped, selected });
     if (failed != 0) return error.CaseFailed;
+}
+
+fn harnessLegacyRegistry(ctx: *Case) !void {
+    const Id = struct { name: []const u8 };
+    const retained = &[_]Id{ Id{ .name = "test_alpha" }, Id{ .name = "test_beta" } };
+    const newer = retained.* ++ [_]Id{.{ .name = "test_delta" }};
+    const given = "test_alpha\ntest_beta\n";
+    try registry.validate(ctx.a, given, 2, retained);
+    try registry.validate(ctx.a, "test_alpha\r\ntest_beta\r\n", 2, &newer);
+    try std.testing.expectError(error.MissingLegacyCliCase, registry.validate(ctx.a, "test_alpha\ntest_gamma\n", 2, retained));
+    try std.testing.expectError(error.DuplicateCliCase, registry.validate(ctx.a, given, 2, &[_]Id{ retained[0], retained[1], retained[1] }));
+    try std.testing.expectError(error.MalformedLegacyRegistry, registry.validate(ctx.a, "test_alpha\ntest_alpha\n", 2, retained));
+    try std.testing.expectError(error.MalformedLegacyRegistry, registry.validate(ctx.a, "test_beta\ntest_alpha\n", 2, retained));
+    try std.testing.expectError(error.MalformedLegacyRegistry, registry.validate(ctx.a, "test_alpha\ntest_b-eta\n", 2, retained));
+    try std.testing.expectError(error.MalformedLegacyRegistry, registry.validate(ctx.a, "test_alpha\n\ntest_beta\n", 3, retained));
+    try std.testing.expectError(error.MalformedLegacyRegistry, registry.validate(ctx.a, given, 3, retained));
 }
 
 fn harnessOutput(ctx: *Case) !void {
