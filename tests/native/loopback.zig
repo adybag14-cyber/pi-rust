@@ -25,6 +25,7 @@ pub const Mutation = struct { file: []const u8, data: []const u8 };
 
 pub const Reply = struct {
     replace_fixture: ?Mutation = null,
+    capture_fixture: ?[]const u8 = null,
     status: u16 = 200,
     content_type: []const u8 = "application/json",
     body: []const u8,
@@ -42,6 +43,7 @@ pub const Request = struct {
     headers: []const Header,
     body: Case.Json,
     bytes: []const u8,
+    snapshot: ?[]const u8 = null,
 
     pub fn header(row: Request, name: []const u8) ?[]const u8 {
         for (row.headers) |item| if (std.ascii.eqlIgnoreCase(item.name, name)) return item.value;
@@ -179,7 +181,14 @@ fn one(self: *Endpoint, stream: net.Stream) !bool {
     const bytes = try read.interface.readAlloc(a, content_length);
     const body = try std.json.parseFromSliceLeaky(Case.Json, a, bytes, .{});
     const planned = if (self.records.items.len < self.replies.len) self.replies[self.records.items.len] else default;
-    try self.records.append(a, .{ .target = target, .headers = headers.items, .body = body, .bytes = bytes });
+    const snapshot = if (planned.capture_fixture) |path| blk: {
+        try Case.relative(path);
+        break :blk self.ctx.dir.readFileAlloc(io, path, a, .limited(512 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+    } else null;
+    try self.records.append(a, .{ .target = target, .headers = headers.items, .body = body, .bytes = bytes, .snapshot = snapshot });
     if (planned.replace_fixture) |file| try self.ctx.write(file.file, file.data);
     if (planned.silent_until_gate) {
         try waitReplyGate(io, planned);

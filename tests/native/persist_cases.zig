@@ -34,8 +34,7 @@ fn user(ctx: *Case, p: []const u8, value: []const u8) !void {
 }
 
 fn oldTime(ctx: *Case, p: []const u8) !void {
-    const timestamp: Io.Timestamp = .{ .nanoseconds = @as(i96, 1_600_000_000) * std.time.ns_per_s };
-    try ctx.dir.setTimestamps(ctx.io, p, .{ .modify_timestamp = .{ .new = timestamp }, .access_timestamp = .{ .new = timestamp } });
+    try ctx.setSeconds(p, 1_600_000_000);
 }
 
 fn sessionNames(ctx: *Case, directory: []const u8) ![]const []const u8 {

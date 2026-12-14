@@ -48,7 +48,7 @@ jobs:
           mkdir -p .zig-cache/cli-receipts
           zig build test-cli test-sdk -Doptimize=ReleaseSafe -j2 --summary all 2>&1 | tee .zig-cache/cli-receipts/legacy.log
           zig build test-cli-native test-tools -Doptimize=ReleaseSafe -j2 --summary all 2>&1 | tee .zig-cache/cli-receipts/native.log
-          zig build tools -j2 -- compare-cli .zig-cache/cli-receipts/legacy.log .zig-cache/cli-receipts/native.log --partial
+          zig build tools -j2 -- compare-cli .zig-cache/cli-receipts/legacy.log .zig-cache/cli-receipts/native.log
 
       - name: Smoke --version
         shell: bash

@@ -51,7 +51,7 @@ pub fn deinit(ctx: *Case) !void {
     try Io.Dir.cwd().deleteTree(ctx.io, ctx.root);
 }
 
-fn relative(name: []const u8) !void {
+pub fn relative(name: []const u8) !void {
     if (name.len == 0 or std.fs.path.isAbsolute(name) or std.mem.indexOfScalar(u8, name, ':') != null)
         return error.CaseNeedsRelativePath;
     var parts = std.mem.splitAny(u8, name, "/\\");
@@ -75,6 +75,31 @@ pub fn write(ctx: *const Case, name: []const u8, content: []const u8) !void {
     try relative(name);
     if (std.fs.path.dirname(name)) |parent| try ctx.dir.createDirPath(ctx.io, parent);
     return ctx.dir.writeFile(ctx.io, .{ .sub_path = name, .data = content });
+}
+
+const WinFileTime = extern struct { low: u32, high: u32 };
+extern "kernel32" fn SetFileTime(
+    file: std.os.windows.HANDLE,
+    created: ?*const WinFileTime,
+    accessed: ?*const WinFileTime,
+    modified: ?*const WinFileTime,
+) callconv(.winapi) i32;
+
+/// Set exact timestamps only on owned regular fixture files. Zig 0.16's
+/// Windows Dir.setTimestamps is not yet implemented.
+pub fn setSeconds(ctx: *Case, name: []const u8, seconds: i64) !void {
+    try relative(name);
+    if (builtin.os.tag == .windows) {
+        const file = try ctx.dir.openFile(ctx.io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false });
+        defer file.close(ctx.io);
+        if ((try file.stat(ctx.io)).kind != .file) return error.ExpectedFixtureFile;
+        const ticks = std.math.cast(u64, (@as(i96, seconds) + 11_644_473_600) * 10_000_000) orelse return error.TimeOutOfRange;
+        const timestamp: WinFileTime = .{ .low = @truncate(ticks), .high = @truncate(ticks >> 32) };
+        if (SetFileTime(file.handle, null, &timestamp, &timestamp) == 0) return error.SetFixtureTimestampsFailed;
+    } else {
+        const t: Io.Timestamp = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s };
+        try ctx.dir.setTimestamps(ctx.io, name, .{ .follow_symlinks = false, .modify_timestamp = .{ .new = t }, .access_timestamp = .{ .new = t } });
+    }
 }
 
 pub fn read(ctx: *const Case, name: []const u8) ![]const u8 {
@@ -159,7 +184,7 @@ pub fn validateDirect(argv: []const []const u8) !void {
 }
 
 fn dummy(key: []const u8) bool {
-    for ([_][]const u8{ "dummy", "dummy-value-not-a-credential", "test-key", "does-not-leak", "NOT-A-KEY" }) |known| {
+    for ([_][]const u8{ "dummy", "dummy-value-not-a-credential", "test-key", "test", "does-not-leak", "NOT-A-KEY" }) |known| {
         if (eql(known, key)) return true;
     }
     return false;

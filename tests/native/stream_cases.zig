@@ -129,7 +129,7 @@ fn nonnegative(value: Json) !void {
 fn multi(ctx: *Case) !void {
     try ctx.answersValue(.{
         .{ .chunks = .{ "check", "ing" }, .tool_calls = .{
-            .{ .id = "x", .name = "ls", .arguments = .{} },
+            .{ .id = "x", .name = "ls", .arguments = "{}" },
             .{ .id = "y", .name = "read", .arguments = .{ .path = "unused.txt" } },
         } },
         .{ .content = "after" },
@@ -163,7 +163,7 @@ fn deltas(ctx: *Case) !void {
         try ctx.answersValue(.{
             .{ .chunks = .{ "read", "y" }, .tool_calls = .{
                 .{ .id = "a", .name = "write", .arguments = payload },
-                .{ .id = "b", .name = "ls", .arguments = .{} },
+                .{ .id = "b", .name = "ls", .arguments = "{}" },
             } },
             .{ .content = "end" },
         });
@@ -231,7 +231,13 @@ fn interrupted(ctx: *Case) !void {
     for (rows) |row| {
         const tag = try text(row, "type");
         try expect(!std.mem.startsWith(u8, tag, "tool_execution") and !Case.eql(tag, "message_update"));
-        if (Case.eql(tag, "message_end") and Case.eql(try text(try field(row, "message"), "stopReason"), "error")) errored = true;
+        if (Case.eql(tag, "message_end")) {
+            const message = try field(row, "message");
+            if (message != .object) return error.ExpectedMessage;
+            if (message.object.get("stopReason")) |reason| if (reason == .string and Case.eql(reason.string, "error")) {
+                errored = true;
+            };
+        }
     }
     try expect(errored);
     try expect((try fixture.finish()).len == 1);

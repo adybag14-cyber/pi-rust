@@ -116,7 +116,13 @@ fn shellAbort(ctx: *Case) !void {
 
 fn byId(rows: []const Case.Json, id: []const u8) !Case.Json {
     for (rows) |row| {
-        if (Case.eql(try Case.text(row, "id"), id)) return Case.data(row);
+        const actual = try Case.field(row, "id");
+        const matches = switch (actual) {
+            .string => Case.eql(actual.string, id),
+            .integer => actual.integer == (std.fmt.parseInt(i64, id, 10) catch continue),
+            else => false,
+        };
+        if (matches) return Case.data(row);
     }
     return error.MissingResponseId;
 }

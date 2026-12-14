@@ -1,0 +1,143 @@
+//! MCP inventory/probe receipts using only the local read-only fixture.
+const std = @import("std");
+const Case = @import("case.zig");
+const Endpoint = @import("loopback.zig");
+const expect = std.testing.expect;
+const eql = std.testing.expectEqualStrings;
+const text = Case.text;
+const field = Case.field;
+const has = Case.contains;
+const not = Case.absent;
+
+pub const cases = .{
+    .{ "test_mcp_inventory_is_redacted_and_never_auto_connects_or_executes", inventory },
+    .{ "test_mcp_explicit_loopback_handshake_and_paginated_read_only_inventory", handshake },
+    .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
+};
+
+fn hide(out: @import("process.zig").Output, pattern: []const u8) !void {
+    try not(out.stdout, pattern);
+    try not(out.stderr, pattern);
+}
+
+fn addMcp(ctx: *Case, endpoint: []const u8) ![]const u8 {
+    return std.mem.concat(ctx.a, u8, &.{ endpoint, "mcp" });
+}
+
+fn number(endpoint: []const u8) ![]const u8 {
+    const prefix = "http://127.0.0.1:";
+    if (!Case.localBase(endpoint) or !std.mem.endsWith(u8, endpoint, "/")) return error.ExpectedLoopback;
+    return endpoint[prefix.len .. endpoint.len - 1];
+}
+
+fn request(ctx: *Case, output: []const u8, url: []const u8) !void {
+    try ctx.write(output, try std.json.Stringify.valueAlloc(ctx.a, .{ .mcpServers = .{ .demo = .{ .url = try addMcp(ctx, url) } } }, .{}));
+}
+
+fn inventory(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const base = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const path = "agent/mcp.json";
+    const fake = "PRIVATE_MARKER";
+    const local = try addMcp(ctx, base);
+    try ctx.write(path, try std.json.Stringify.valueAlloc(ctx.a, .{ .mcpServers = .{
+        .local = .{ .url = local },
+        .script = .{ .command = "never-run-fixture", .env = .{ .X = fake } },
+        .external = .{ .url = "https://example.invalid/mcp?key=" ++ fake },
+        .secure = .{ .url = local, .headers = .{ .Authorization = fake } },
+        .off = .{ .enabled = false, .url = local },
+    } }, .{}));
+    const result = try ctx.pi(&.{ "mcp", "list", "--json" }, .{ .mock = false });
+    const rows = try ctx.jsonLines(result.stdout);
+    try expect(rows.len == 5);
+    for (rows, [_][]const u8{ "loopback", "stdio", "http", "http", "loopback" }) |row, kind| try eql(kind, try text(row, "kind"));
+    try expect(try field(rows[3], "port") == .null);
+    try hide(result, fake);
+    try hide(result, "never-run-fixture");
+    const cli = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "/mcp\n/quit\n" });
+    try has(cli.stdout, "(not connected)");
+    for ([_][]const u8{ "--no-mcp", "--no-extensions", "-ne" }) |flag| {
+        const disabled = try ctx.pi(&.{ "-i", flag, "--no-session" }, .{ .input = "/mcp\n/quit\n" });
+        try has(disabled.stdout, "McpDisabled");
+        try not(disabled.stdout, "(not connected)");
+    }
+    const port = try number(base);
+    try expect(try Case.number(rows[0], "port") == try std.fmt.parseInt(i64, port, 10));
+    for ([_][]const u8{ "script", "external", "secure", "off", "unknown" }) |name| {
+        _ = try ctx.pi(&.{ "mcp", "list", "--config", try ctx.path(path), "--probe", name, "--port", port }, .{ .mock = false, .success = false });
+    }
+    const wrong = if (Case.eql(port, "1122")) "1123" else "1122";
+    for ([_][]const []const u8{ &.{ "--probe", "local", "--port", wrong }, &.{ "--probe", "local", "--port", port, "--no-mcp" }, &.{ "--probe", "local", "--port", port, "--offline" } }) |extra| {
+        const argv = try std.mem.concat(ctx.a, []const u8, &.{ &.{ "mcp", "list", "--config", try ctx.path(path) }, extra });
+        _ = try ctx.pi(argv, .{ .mock = false, .success = false });
+    }
+    _ = try ctx.pi(&.{ "mcp", "list", "--probe", "local", "--port", port }, .{ .mock = false, .success = false });
+    try ctx.env.put("PI_OFFLINE", "1");
+    _ = try ctx.pi(&.{ "mcp", "list", "--config", try ctx.path(path), "--probe", "local", "--port", port }, .{ .mock = false, .success = false });
+    try expect((try fixture.finish()).len == 0);
+}
+
+fn handshake(ctx: *Case) !void {
+    const session_id = "opaque-fixture";
+    const private = "PRIVATE_MARKER";
+    const not_print = "DO-NOT-PRINT";
+    var fixture: Endpoint = undefined;
+    const base = try fixture.create(ctx, &.{
+        .{ .content_type = "application/json; charset=utf-8", .extra_headers = "Mcp-Session-Id: " ++ session_id ++ "\r\n", .body =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1.0"},"instructions":"DO-NOT-PRINT"}}
+        },
+        .{ .status = 202, .body = "" },
+        .{ .content_type = "text/event-stream", .body =
+        \\data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","description":"DO-NOT-PRINT","inputSchema":{"type":"object"}}],"nextCursor":"cursor-a"}}
+        \\
+        \\
+        },
+        .{ .body =
+        \\{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"read.data","description":"DO-NOT-PRINT","inputSchema":{"type":"object"}}]}}
+        },
+    });
+    defer fixture.destroy();
+    try request(ctx, "fixture.json", base);
+    try ctx.env.put("PI_API_KEY", private);
+    const out = try ctx.pi(&.{ "mcp", "list", "--config", "fixture.json", "--probe", "demo", "--port", try number(base), "--json" }, .{ .mock = false });
+    try ctx.expectJson("[\"search\",\"read.data\"]", try field(try ctx.parse(out.stdout), "tools"));
+    try hide(out, not_print);
+    try hide(out, session_id);
+    const receipts = try fixture.finish();
+    try expect(receipts.len == 4);
+    for (receipts, [_][]const u8{ "initialize", "notifications/initialized", "tools/list", "tools/list" }, 0..) |seen, method, i| {
+        try eql("/mcp", seen.target);
+        try eql(method, try text(seen.body, "method"));
+        try has(seen.header("Accept") orelse return error.MissingAccept, "text/event-stream");
+        try expect(seen.header("Authorization") == null);
+        try not(seen.bytes, private);
+        for (seen.headers) |h| {
+            try not(h.name, private);
+            try not(h.value, private);
+        }
+        if (i > 0) {
+            try eql(session_id, seen.header("Mcp-Session-Id") orelse return error.MissingSessionId);
+            try eql("2025-11-25", seen.header("MCP-Protocol-Version") orelse return error.MissingProtocolVersion);
+        }
+    }
+    const notification = receipts[1].body;
+    try expect(notification == .object and notification.object.get("id") == null);
+    try eql("cursor-a", try text(try field(receipts[3].body, "params"), "cursor"));
+}
+
+fn refused(ctx: *Case) !void {
+    for ([_]Endpoint.Reply{
+        .{ .status = 307, .extra_headers = "Location: /do-not-follow\r\n", .body = "" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{}}" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"PRIVATE_MARKER\"}}" },
+    }) |reply| {
+        var fixture: Endpoint = undefined;
+        const base = try fixture.create(ctx, &.{reply});
+        defer fixture.destroy();
+        try request(ctx, "fixture.json", base);
+        const out = try ctx.pi(&.{ "mcp", "list", "--config", "fixture.json", "--probe", "demo", "--port", try number(base) }, .{ .mock = false, .success = false });
+        try expect((try fixture.finish()).len == 1);
+        try hide(out, "PRIVATE_MARKER");
+    }
+}

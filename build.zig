@@ -187,6 +187,7 @@ pub fn build(b: *std.Build) void {
     cli_native_mod.addAnonymousImport("rpc-contract-pin", .{ .root_source_file = b.path("tests/rpc-commands.json") });
     cli_native_mod.addAnonymousImport("sequence-demo", .{ .root_source_file = b.path("examples/offline-sequence.json") });
     cli_native_mod.addAnonymousImport("edit-cases-pin", .{ .root_source_file = b.path("tests/edit-cases.json") });
+    cli_native_mod.addAnonymousImport("model-catalog-pin", .{ .root_source_file = b.path("src/coding_agent/pi-models.json") });
     cli_native_mod.addAnonymousImport("read-demo", .{ .root_source_file = b.path("examples/offline-read.json") });
     const cli_native_runner = b.addExecutable(.{ .name = "pi-native-cli-tests", .root_module = cli_native_mod });
     const cli_native_run = b.addRunArtifact(cli_native_runner);

@@ -62,7 +62,13 @@ pub const Drive = struct {
                 if (stage.wait_for == .initial and self.options.resume_mode)
                     break :blk std.mem.indexOf(u8, view, "Filter:") != null;
                 if (std.mem.indexOf(u8, view, "session entries") == null) break :blk false;
-                break :blk if (windows) std.mem.indexOfScalar(u8, view, '>') != null else std.mem.endsWith(u8, view, "> ");
+                // Truecolor wraps the rendered prompt in start and reset SGR.
+                // Wait for the complete prompt, not just a marker earlier in
+                // the status screen or an incomplete escape sequence.
+                break :blk if (windows)
+                    std.mem.indexOfScalar(u8, view, '>') != null
+                else
+                    std.mem.endsWith(u8, view, "> ") or std.mem.endsWith(u8, view, "> \x1b[0m");
             },
             .saw => |pattern| std.mem.indexOf(u8, view, pattern) != null,
         };
