@@ -69,6 +69,19 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-grapheme-parity", "Compare Unicode 17 cursor breaks with Node Intl.Segmenter").dependOn(&b.addRunArtifact(parity).step);
 
+    // Supply an official, unmodified NormalizationTest.txt on demand.
+    // This step is not a dependency of test or install.
+    const nfd_step = b.step("test-normalization", "Check path NFD against Unicode 17.0.0");
+    if (b.option(std.Build.LazyPath, "normalization-cases", "Path to Unicode 17 NormalizationTest.txt")) |cases| {
+        const nfd = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/agent/normalization_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        nfd.root_module.addAnonymousImport("normalization-cases", .{ .root_source_file = cases });
+        nfd_step.dependOn(&b.addRunArtifact(nfd).step);
+    } else nfd_step.dependOn(&b.addFail("Supply -Dnormalization-cases=/path/to/NormalizationTest.txt").step);
+
     // Optional black-box tests exercise the actual installed native executable.
     // Neither the default build nor unit tests require Python or network access.
     const python = b.option([]const u8, "python", "Python 3.10+ executable for CLI tests") orelse

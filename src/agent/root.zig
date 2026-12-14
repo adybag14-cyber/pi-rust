@@ -28,5 +28,6 @@ pub const Session = session.Session;
 pub const SessionEntry = session.SessionEntry;
 
 test {
+    _ = @import("normalization.zig");
     std.testing.refAllDecls(@This());
 }
