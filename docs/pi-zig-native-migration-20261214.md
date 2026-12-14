@@ -80,3 +80,7 @@ dec96823875bdaad005a5da80a8f676a6ed0998e671d283711b277afc45ffa72  src/coding_age
 e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96  LICENSES/Unicode-3.0.txt
 87cfd9331dbd4c78e7772258cd10ae8814fa422f4b6a56185d0dd857d78f9733  src/agent/normalization_data.zig
 ```
+
+## Retained CLI case names
+
+The native test catalogue keeps `tests/native/legacy-case-ids.txt`, the 229 original case names agreed by both drivers in the [three-OS differential](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367) (source `1b9c546a125f0daf3679150a57fc51a2c0f352fe`). The runner validates their presence and the uniqueness of all IDs before any filter or case runs. Present does not imply available on every OS: the platform skip conditions and explanations above still apply. Additional cases may be added without changing this historical list.
