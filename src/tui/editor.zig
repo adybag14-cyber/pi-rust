@@ -441,20 +441,59 @@ const Buffer = struct {
 const Edits = struct {
     const limit = 64 * 1024;
     const State = struct { text: []u8, pos: usize };
+    const Cut = struct {
+        storage: []u8,
+        lo: usize,
+        hi: usize,
+
+        fn init(a: Allocator, fragment: []const u8) !Cut {
+            return .{ .storage = try a.dupe(u8, fragment), .lo = 0, .hi = fragment.len };
+        }
+
+        fn text(self: Cut) []const u8 {
+            return self.storage[self.lo..self.hi];
+        }
+
+        fn join(self: *Cut, a: Allocator, fragment: []const u8, prepend: bool) !void {
+            if (prepend and self.lo >= fragment.len) {
+                self.lo -= fragment.len;
+                @memcpy(self.storage[self.lo..][0..fragment.len], fragment);
+            } else if (!prepend and self.storage.len - self.hi >= fragment.len) {
+                @memcpy(self.storage[self.hi..][0..fragment.len], fragment);
+                self.hi += fragment.len;
+            } else {
+                const previous_text = self.text();
+                const length = previous_text.len + fragment.len;
+                // Recenter geometric spare capacity so alternating directions
+                // do not copy the whole cut for each keypress.
+                const capacity = @min(limit, 2 * @max(length, self.storage.len));
+                const replacement = try a.alloc(u8, capacity);
+                const begin = (capacity - length) / 2;
+                const first = if (prepend) fragment else previous_text;
+                const second = if (prepend) previous_text else fragment;
+                @memcpy(replacement[begin..][0..first.len], first);
+                @memcpy(replacement[begin + first.len ..][0..second.len], second);
+                a.free(self.storage);
+                self.* = .{ .storage = replacement, .lo = begin, .hi = begin + length };
+            }
+        }
+    };
     undo: [32]State = undefined,
     len: usize = 0,
-    cuts: [8][]u8 = undefined,
+    cuts: [8]Cut = undefined,
     count: usize = 0,
     typed: usize = 0,
     yanked: ?usize = null,
+    killing: bool = false,
 
     fn clear(self: *Edits, a: Allocator) void {
         for (self.undo[0..self.len]) |snapshot| a.free(snapshot.text);
-        for (self.cuts[0..self.count]) |text| a.free(text);
+        for (self.cuts[0..self.count]) |entry| a.free(entry.storage);
         self.len = 0;
         self.count = 0;
         self.yanked = null;
         self.typed = 0;
+        self.killing = false;
     }
 
     fn save(self: *Edits, a: Allocator, buf: *const Buffer) !void {
@@ -483,22 +522,33 @@ const Edits = struct {
         buf.checkLogin(0);
     }
 
-    fn kill(self: *Edits, a: Allocator, buf: *Buffer, from: usize, to: usize) !void {
-        if (from == to) return;
+    fn kill(self: *Edits, a: Allocator, buf: *Buffer, from: usize, to: usize, prepend: bool, accumulate: bool) !void {
+        if (from == to) {
+            // A no-op cut at either edge leaves the current group intact.
+            self.killing = accumulate;
+            return;
+        }
         try self.save(a, buf);
         if (!buf.masked and buf.bytes.items.len <= limit) {
-            if (self.count == self.cuts.len) {
-                a.free(self.cuts[0]);
-                std.mem.copyForwards([]u8, self.cuts[0 .. self.count - 1], self.cuts[1..]);
-                self.count -= 1;
+            const fragment = buf.bytes.items[from..to];
+            if (accumulate and self.count > 0 and self.cuts[self.count - 1].text().len <= limit - fragment.len) {
+                try self.cuts[self.count - 1].join(a, fragment, prepend);
+            } else {
+                const entry = try Cut.init(a, fragment);
+                if (self.count == self.cuts.len) {
+                    a.free(self.cuts[0].storage);
+                    std.mem.copyForwards(Cut, self.cuts[0 .. self.count - 1], self.cuts[1..]);
+                    self.count -= 1;
+                }
+                self.cuts[self.count] = entry;
+                self.count += 1;
             }
-            self.cuts[self.count] = try a.dupe(u8, buf.bytes.items[from..to]);
-            self.count += 1;
+            self.killing = true;
         }
         buf.cut(from, to);
     }
 
-    fn killWord(self: *Edits, a: Allocator, buf: *Buffer, forward: bool) !void {
+    fn killWord(self: *Edits, a: Allocator, buf: *Buffer, forward: bool, accumulate: bool) !void {
         const text = buf.bytes.items;
         const cursor = buf.cursor;
         const start = lineStart(text, cursor);
@@ -508,19 +558,19 @@ const Edits = struct {
         // not remove an adjacent line's word while skipping whitespace.
         if (forward) {
             const to = if (cursor == end) next(text, end) else start + nextWord(line, cursor - start);
-            try self.kill(a, buf, cursor, to);
+            try self.kill(a, buf, cursor, to, false, accumulate);
         } else {
             const from = if (cursor == start) previous(text, start) else start + previousWord(line, cursor - start);
-            try self.kill(a, buf, from, cursor);
+            try self.kill(a, buf, from, cursor, true, accumulate);
         }
     }
 
     fn yank(self: *Edits, a: Allocator, buf: *Buffer, budget: usize, cycle: bool) !void {
-        if (buf.masked or self.count == 0) return;
+        if (buf.masked or buf.bytes.items.len > limit or self.count == 0 or (cycle and self.count == 1)) return;
         const last = if (cycle) self.yanked orelse return else null;
         const index = if (last) |i| (i + self.count - 1) % self.count else self.count - 1;
-        const start = if (last) |i| buf.cursor - self.cuts[i].len else buf.cursor;
-        const text = self.cuts[index];
+        const start = if (last) |i| buf.cursor - self.cuts[i].text().len else buf.cursor;
+        const text = self.cuts[index].text();
         if (text.len > budget - (buf.bytes.items.len - (buf.cursor - start))) return;
         try self.save(a, buf);
         buf.cut(start, buf.cursor);
@@ -715,7 +765,9 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         const jump = pending_jump;
         pending_jump = null;
         const prior_typed = edits.typed;
+        const prior_kill = edits.killing;
         edits.typed = 0;
+        edits.killing = false;
         const had_suggestions = buf.suggestions.items.len > 0;
         if (had_suggestions and (b == '\r' or b == '\n' or b == '\t')) {
             try edits.save(a, &buf);
@@ -754,16 +806,16 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             0x1d => .jump_forward,
             0x0b => blk: { // Ctrl+K
                 const end = contentEnd(buf.bytes.items, buf.cursor);
-                try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end);
+                try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end, false, prior_kill);
                 break :blk .ignore;
             },
             0x15 => blk: { // Ctrl+U
                 const start = lineStart(buf.bytes.items, buf.cursor);
-                try edits.kill(a, &buf, if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor);
+                try edits.kill(a, &buf, if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor, true, prior_kill);
                 break :blk .ignore;
             },
             0x17 => blk: { // Ctrl+W
-                try edits.killWord(a, &buf, false);
+                try edits.killWord(a, &buf, false, prior_kill);
                 break :blk .ignore;
             },
             '\t' => blk: {
@@ -829,7 +881,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             .buffer_end => buf.cursor = buf.bytes.items.len,
             .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
             .backspace => buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor),
-            .delete_word_backward, .delete_word_forward => try edits.killWord(a, &buf, action == .delete_word_forward),
+            .delete_word_backward, .delete_word_forward => try edits.killWord(a, &buf, action == .delete_word_forward, prior_kill),
             .previous_word => buf.cursor = previousWord(buf.bytes.items, buf.cursor),
             .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
             .older, .newer => if (buf.literal) {
@@ -856,6 +908,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         if (snapped != buf.cursor) {
             buf.cursor = snapped;
             edits.yanked = null;
+            edits.killing = false;
         }
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
@@ -1004,8 +1057,10 @@ test "draft-local cut ring, undo, and literal protection after editing" {
         .{ "left\x1b[D\x7f\x1f!\r", "lef!t" },
         .{ "abc\x01\x0b\x19\r", "abc" },
         .{ "abc\x15\x19\x1f\r", "" },
-        .{ "red blue\x17\x17\x19\x1by\r", "blue" },
-        .{ "red blue\x17\x17\x19x\x1by\r", "red x" },
+        .{ "red blue\x17\x17\x19\x1by\r", "red blue" },
+        .{ "red blue\x17\x17\x19x\x1by\r", "red bluex" },
+        .{ "red blue\x17\x05\x17\x19\x1by\r", "blue" },
+        .{ "red blue\x17\x05\x17\x19x\x1by\r", "red x" },
         .{ "abc\xc3\xa9\x17\x19\r", "abc\xc3\xa9" },
         .{ "/mod\t\x1f\r", "/mod" },
         .{ "/quit\x1b\r\x1f\r", input.start ++ "/quit" ++ input.end },
@@ -1050,6 +1105,53 @@ test "word deletion honors line and grapheme boundaries with local undo" {
     try std.testing.expectError(error.CredentialsInPaste, edit(&masked, a, null, opts, 1024, false));
 }
 
+test "consecutive backward and forward cuts track one bounded draft-local yank" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "one two\x01\x1bd\x1bd\x19\r", "one two" },
+        .{ "left-right\x01\x1b[C\x1b[C\x1b[C\x1b[C\x0b\x15\x19\r", "left-right" },
+        .{ "abc\x17\x17\x19\x1f\r", "" },
+        .{ "abc\x17\x19\x1by\x1f\r", "" },
+        .{ "head\x1b\rbody\x15\x15\x19\r", input.start ++ "head\nbody" ++ input.end },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+    var split = try Edits.Cut.init(a, "c");
+    defer a.free(split.storage);
+    try split.join(a, "de", false);
+    try split.join(a, "ab", true);
+    try split.join(a, "f", false);
+    try std.testing.expectEqualStrings("abcdef", split.text());
+    try std.testing.expect(split.storage.len <= Edits.limit);
+
+    var edits = Edits{};
+    defer edits.clear(a);
+    var buf = Buffer{};
+    defer buf.deinit(a);
+    const big = try a.alloc(u8, Edits.limit);
+    defer a.free(big);
+    @memset(big, 'a');
+    try buf.insert(a, big, big.len);
+    try edits.kill(a, &buf, 0, big.len, false, false);
+    try buf.insert(a, "$", 4);
+    // Exercise the accumulator limit with the same bounded storage used by
+    // real kills. An oversized group becomes a new entry, not a truncated cut.
+    try edits.kill(a, &buf, 0, 1, false, true);
+    try std.testing.expectEqual(2, edits.count);
+    try std.testing.expectEqual(Edits.limit, edits.cuts[0].text().len);
+    try std.testing.expectEqualStrings("$", edits.cuts[1].text());
+    edits.clear(a);
+    try buf.insert(a, "/login mock DEMO-NOT-A-SECRET", 100);
+    try std.testing.expect(buf.masked);
+    try edits.kill(a, &buf, 0, buf.bytes.items.len, false, true);
+    try std.testing.expectEqual(0, edits.count);
+    try std.testing.expect(!edits.killing);
+}
+
 test "cut and undo history evicts old records and clears on oversize drafts" {
     const a = std.testing.allocator;
     var buf = Buffer{};
@@ -1059,17 +1161,17 @@ test "cut and undo history evicts old records and clears on oversize drafts" {
     for (0..40) |i| {
         const byte = [1]u8{'0' + @as(u8, @intCast(i % 10))};
         try buf.insert(a, &byte, 100);
-        try edits.kill(a, &buf, 0, 1);
+        try edits.kill(a, &buf, 0, 1, false, false);
     }
     try std.testing.expectEqual(8, edits.count);
-    try std.testing.expectEqualStrings("2", edits.cuts[0]);
+    try std.testing.expectEqualStrings("2", edits.cuts[0].text());
     try std.testing.expectEqual(32, edits.len);
     try std.testing.expectEqualStrings("8", edits.undo[0].text);
     const big = try a.alloc(u8, Edits.limit + 1);
     defer a.free(big);
     @memset(big, 'd');
     try buf.insert(a, big, big.len);
-    try edits.kill(a, &buf, 0, big.len);
+    try edits.kill(a, &buf, 0, big.len, false, false);
     try std.testing.expectEqual(0, edits.count);
     try std.testing.expectEqual(0, edits.len);
 }
