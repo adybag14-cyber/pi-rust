@@ -21,22 +21,37 @@ PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBASc
 IMAGE = {"type": "image", "mimeType": "image/png", "data": PIXEL}
 
 
+def terminal_settings(slave):
+    import sys
+    import termios
+    if sys.platform == "darwin":
+        # Restoring ICANON via TCSANOW marks PENDIN in XNU. FIONREAD
+        # settles this deferred line-discipline work without consuming or
+        # flushing input. Compare the full settings, not a masked lflag.
+        # https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/tty.c
+        import fcntl
+        fcntl.ioctl(slave, termios.FIONREAD, b"\0" * 4)
+    return termios.tcgetattr(slave)
+
+
 class Cli(unittest.TestCase):
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(sandbox.cleanup)
-        self.root = Path(sandbox.name)
+        # Project matching is deliberately lexical. Use the physical cwd
+        # spelling the child actually sees (macOS /var -> /private/var).
+        self.root = Path(sandbox.name).resolve(strict=True)
         self.store = self.root / "sessions"
         self.agent = self.root / "agent"
         # No developer credentials, global Pi state, or real provider endpoints.
         inherit = ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "LANG")
         self.env = {k: v for k, v in os.environ.items() if k.upper() in inherit}
         self.env.update(
-            HOME=sandbox.name,
-            USERPROFILE=sandbox.name,
-            TMP=sandbox.name,
-            TEMP=sandbox.name,
-            TMPDIR=sandbox.name,
+            HOME=str(self.root),
+            USERPROFILE=str(self.root),
+            TMP=str(self.root),
+            TEMP=str(self.root),
+            TMPDIR=str(self.root),
             PI_AGENT_DIR=str(self.agent),
             PI_SESSION_DIR=str(self.store),
         )
@@ -653,7 +668,7 @@ class Cli(unittest.TestCase):
         import termios
         import time
         master, slave = pty.openpty()
-        before = termios.tcgetattr(slave)
+        before = terminal_settings(slave)
         env = {**self.env, "TERM": "xterm-256color", "NO_COLOR": "1"}
         self.markdown(self.agent / "prompts" / "demo.md", "expanded: $1")
         self.markdown(self.root / "keys.json", '{"app.tools.expand":"f5"}')
@@ -704,7 +719,7 @@ class Cli(unittest.TestCase):
                     if child.poll() is None:
                         os.close(master)
                         master = None
-            self.assertEqual(termios.tcgetattr(slave), before)
+            self.assertEqual(terminal_settings(slave), before)
         finally:
             os.close(slave)
             if master is not None:
@@ -742,7 +757,7 @@ class Cli(unittest.TestCase):
                 import fcntl
                 import struct
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            before = termios.tcgetattr(slave)
+            before = terminal_settings(slave)
             output = bytearray()
             try:
                 provider = ["--offline", "--mock-script", str(self.script)]
@@ -767,7 +782,7 @@ class Cli(unittest.TestCase):
                         if child.poll() is None:
                             os.close(master)
                             master = None
-                self.assertEqual(termios.tcgetattr(slave), before)
+                self.assertEqual(terminal_settings(slave), before)
             finally:
                 os.close(slave)
                 if master is not None:
@@ -976,7 +991,7 @@ class Cli(unittest.TestCase):
             import select
             import termios
             master, slave = pty.openpty()
-            before = termios.tcgetattr(slave)
+            before = terminal_settings(slave)
             output = bytearray()
 
             def consume():
@@ -999,7 +1014,7 @@ class Cli(unittest.TestCase):
                         if child.poll() is None:
                             os.close(master)
                             master = None
-                self.assertEqual(termios.tcgetattr(slave), before)
+                self.assertEqual(terminal_settings(slave), before)
             finally:
                 os.close(slave)
                 if master is not None:
@@ -4613,11 +4628,31 @@ class Cli(unittest.TestCase):
         (self.root / "item\u3000name").mkdir()
         child = self.root / "dir name" / "child"
         self.markdown(child, "protected")
+        nested = self.root / "dir name" / "sub" / "child"
+        self.markdown(nested, "protected")
         self.markdown(self.root / "dir\u00a0name", "not a directory")
-        for raw in ("item\u3000name", "dir\u00a0name/child"):
+        for raw in ("item\u3000name", "dir\u00a0name/child", "dir\u00a0name/sub/child"):
             result, = self.tool_batch(("edit", {"path": raw, "oldText": "protected", "newText": "bad"}))
             self.assertTrue(result["isError"], result)
         self.assertEqual(sibling.read_bytes(), b"protected")
+        self.assertEqual(child.read_bytes(), b"protected")
+        self.assertEqual(nested.read_bytes(), b"protected")
+
+    @unittest.skipIf(os.name == "nt", "unprivileged Windows symlink creation is not portable")
+    def test_dangling_parent_link_never_redirects_reads_or_edits(self):
+        child = self.root / "dir name" / "sub" / "child"
+        self.markdown(child, "protected")
+        blocked = self.root / "dir\u00a0name"
+        blocked.symlink_to("no-such-target", target_is_directory=True)
+        name = blocked.name + "/sub/child"
+        read, edit = self.tool_batch(
+            ("read", {"path": name}),
+            ("edit", {"path": name, "oldText": "protected", "newText": "wrong"}),
+        )
+        self.assertTrue(read["isError"])
+        self.assertTrue(edit["isError"])
+        self.assertNotIn("protected", read["text"])
+        self.assertTrue(blocked.is_symlink())
         self.assertEqual(child.read_bytes(), b"protected")
 
     @unittest.skipIf(os.name == "nt", "unprivileged Windows symlink creation is not portable")

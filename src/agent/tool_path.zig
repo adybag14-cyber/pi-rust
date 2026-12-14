@@ -148,21 +148,23 @@ pub fn destination(a: Allocator, cwd: []const u8, home: ?[]const u8, raw: []cons
 fn probe(io: Io, path: []const u8) !bool {
     _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => {
-            // NT can report PATH_NOT_FOUND for a non-directory parent. Do
-            // not fall through to another spelling on that kind of error.
-            if (windows) {
-                var parent = std.fs.path.dirname(path);
-                var depth: usize = 0;
-                while (parent) |p| : (parent = std.fs.path.dirname(p)) {
-                    if (depth >= 256) return error.NameTooLong;
-                    depth += 1;
-                    const stat = Io.Dir.cwd().statFile(io, p, .{}) catch |cause| switch (cause) {
-                        error.FileNotFound => continue,
-                        else => return cause,
-                    };
-                    if (stat.kind != .directory) return error.NotDir;
-                    break;
-                }
+            // Both NT and Darwin may present a non-directory ancestor as
+            // FileNotFound here. A broken parent link can do the same on
+            // POSIX. Distinguish those errors from a genuinely absent name
+            // before trying a different spelling (especially for edits).
+            var parent = std.fs.path.dirname(path);
+            var depth: usize = 0;
+            while (parent) |p| : (parent = std.fs.path.dirname(p)) {
+                if (depth >= 256) return error.NameTooLong;
+                depth += 1;
+                const dir = Io.Dir.cwd();
+                const entry = dir.statFile(io, p, .{ .follow_symlinks = false }) catch |cause| switch (cause) {
+                    error.FileNotFound => continue,
+                    else => return cause,
+                };
+                const target = if (entry.kind == .sym_link) try dir.statFile(io, p, .{}) else entry;
+                if (target.kind != .directory) return error.NotDir;
+                break;
             }
             return false;
         },
