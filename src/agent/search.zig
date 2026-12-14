@@ -109,8 +109,10 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
     if (limit == 0 or limit > 100_000) return error.InvalidLimit;
     if (args.context > 32) return error.MaximumContext32;
     if (args.pattern.len == 0) return error.EmptyPattern;
-    const root = if (std.fs.path.isAbsolute(args.path)) try ctx.gpa.dupe(u8, args.path) else try std.fs.path.join(ctx.gpa, &.{ ctx.cwd, args.path });
-    defer ctx.gpa.free(root);
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = try @import("tool_path.zig").existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, args.path);
+    const root = located.full;
     const raw_glob = if (find) args.pattern else args.glob;
     var filter = if (raw_glob) |raw| try Glob.init(ctx.gpa, raw, find) else null;
     defer if (filter) |*glob| glob.deinit();
@@ -122,7 +124,7 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
     defer out.buf.deinit(ctx.gpa);
     const stat = try Io.Dir.cwd().statFile(ctx.io, root, .{});
     if (!find and stat.kind == .file) {
-        try scan(ctx, Io.Dir.cwd(), root, args.path, matcher.?, args.context, &out);
+        try scan(ctx, Io.Dir.cwd(), root, located.spelling, matcher.?, args.context, &out);
         return out.finish(args.pattern, false);
     }
     if (stat.kind != .directory) return error.ExpectedDirectory;

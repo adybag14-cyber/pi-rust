@@ -4424,6 +4424,130 @@ class Cli(unittest.TestCase):
         self.assertIn("foo()", plain["text"])
         self.assertTrue(invalid["isError"])
 
+    def test_existing_name_variants_are_ordered_and_writes_keep_literal_spelling(self):
+        plain = self.root / "10 PM.md"
+        narrow = self.root / "10\u202fPM.md"
+        literal = self.root / "10\u3000PM.md"
+        self.markdown(plain, "ordinary")
+        self.markdown(narrow, "narrow")
+        first, exact, write, edit, after = self.tool_batch(
+            ("read", {"path": literal.name}),
+            ("read", {"path": narrow.name}),
+            ("write", {"path": literal.name, "content": "literal"}),
+            ("edit", {"path": literal.name, "oldText": "literal", "newText": "updated"}),
+            ("read", {"path": literal.name}),
+        )
+        for result in (first, exact, write, edit, after):
+            self.assertFalse(result["isError"], result)
+        self.assertEqual(first["text"], "ordinary")
+        self.assertEqual(exact["text"], "narrow")
+        self.assertEqual(after["text"], "updated")
+        self.assertEqual(plain.read_bytes(), b"ordinary")
+        self.assertEqual(narrow.read_bytes(), b"narrow")
+        self.assertEqual(literal.read_bytes(), b"updated")
+
+    def test_screen_capture_nfd_curly_and_reported_edit_spelling(self):
+        target = self.root / "Capture d’e\u0301cran.txt"
+        self.markdown(target, "macOS name")
+        pm = self.root / "10\u202fpM.note"
+        self.markdown(pm, "narrow time")
+        read, edit, at_home, wrong = self.tool_batch(
+            ("read", {"path": "Capture d'écran.txt"}),
+            ("edit", {"path": "10\u00a0pM.note", "oldText": "time", "newText": "variant"}),
+            ("read", {"path": "~/10 pM.note"}),
+            ("read", {"path": "~other/10 pM.note"}),
+        )
+        self.assertEqual(read["text"], "macOS name")
+        self.assertIn(pm.name, edit["text"])
+        self.assertEqual(at_home["text"], "narrow variant")
+        self.assertTrue(wrong["isError"])
+        self.assertEqual(pm.read_bytes(), b"narrow variant")
+        self.assertFalse((self.root / "10 pM.note").exists())
+
+    def test_directory_tools_share_the_resolver_and_never_change_literal_cwd(self):
+        folder = self.root / "@a b"
+        self.markdown(folder / "found.txt", "one match")
+        typed = "@a\u2009b"
+        listing, found, grep, single = self.tool_batch(
+            ("ls", {"path": typed}),
+            ("find", {"path": typed, "pattern": "*.txt"}),
+            ("grep", {"path": typed, "pattern": "match"}),
+            ("grep", {"path": typed + "/found.txt", "pattern": "one"}),
+            flags=("--tools", "ls,find,grep"),
+        )
+        for result in (listing, found, grep, single):
+            self.assertFalse(result["isError"], result)
+            self.assertIn("found.txt", result["text"])
+        self.assertIn("@a b/found.txt", single["text"].replace("\\", "/"))
+        literal = self.root / typed
+        literal.mkdir()
+        self.answers({"expect": {"last_contains": "one match"}, "content": "verified"})
+        self.pi("-p", "--no-session", "@found.txt", "check", cwd=literal, ok=False)
+        self.markdown(literal / "one file.txt", "one match")
+        p = self.pi("-p", "--no-session", "@one\u00a0file.txt", "check", cwd=literal)
+        self.assertEqual(p.stdout.strip(), "verified")
+
+    def test_local_file_url_variants_round_trip_and_reject_ambiguous_components(self):
+        typed = self.root / "a%#10 am.txt"
+        existing = self.root / "a%#10\u202fam.txt"
+        self.markdown(existing, "before")
+        read, edit, write = self.tool_batch(
+            ("read", {"path": typed.as_uri()}),
+            ("edit", {"path": typed.as_uri(), "oldText": "before", "newText": "after"}),
+            ("write", {"path": typed.as_uri(), "content": "separate"}),
+        )
+        self.assertEqual(read["text"], "before")
+        self.assertIn(existing.as_uri(), edit["text"])
+        self.assertFalse(write["isError"])
+        self.assertEqual(existing.read_bytes(), b"after")
+        self.assertEqual(typed.read_bytes(), b"separate")
+        for uri in (typed.as_uri() + "%", typed.as_uri() + "%00", typed.as_uri() + "%2Fescape",
+                    typed.as_uri() + "%FF", "file://example.invalid/unreachable"):
+            rejected, = self.tool_batch(("write", {"path": uri, "content": "denied"}))
+            self.assertTrue(rejected["isError"])
+        self.assertEqual(typed.read_bytes(), b"separate")
+        self.answers({"expect": {"last_contains": "separate"}, "content": "file url"})
+        p = self.pi("-p", "--no-session", "@" + typed.as_uri(), "read")
+        self.assertEqual(p.stdout.strip(), "file url")
+
+    def test_existing_directory_and_bad_parent_never_redirect_an_edit(self):
+        sibling = self.root / "item name"
+        self.markdown(sibling, "protected")
+        (self.root / "item\u3000name").mkdir()
+        child = self.root / "dir name" / "child"
+        self.markdown(child, "protected")
+        self.markdown(self.root / "dir\u00a0name", "not a directory")
+        for raw in ("item\u3000name", "dir\u00a0name/child"):
+            result, = self.tool_batch(("edit", {"path": raw, "oldText": "protected", "newText": "bad"}))
+            self.assertTrue(result["isError"], result)
+        self.assertEqual(sibling.read_bytes(), b"protected")
+        self.assertEqual(child.read_bytes(), b"protected")
+
+    @unittest.skipIf(os.name == "nt", "unprivileged Windows symlink creation is not portable")
+    def test_dangling_link_stops_variant_search_even_when_an_alternative_exists(self):
+        sibling = self.root / "item name"
+        self.markdown(sibling, "protected")
+        literal = self.root / "item\u00a0name"
+        literal.symlink_to("not there")
+        read, edit = self.tool_batch(
+            ("read", {"path": literal.name}),
+            ("edit", {"path": literal.name, "oldText": "protected", "newText": "bad"}),
+        )
+        self.assertTrue(read["isError"])
+        self.assertTrue(edit["isError"])
+        self.assertTrue(literal.is_symlink())
+        self.assertEqual(sibling.read_bytes(), b"protected")
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive aliases")
+    def test_windows_drive_aliases_resolve_attachments_in_the_same_fixture(self):
+        original = self.root / "drive alias.txt"
+        self.markdown(original, "resolved")
+        suffix = original.as_posix().replace(":", "", 1)
+        for prefix in ("/", "/mnt/", "/cygdrive/"):
+            self.answers({"expect": {"last_contains": "resolved"}, "content": "ok"})
+            result = self.pi("-p", "--no-session", "@" + prefix + suffix, "check")
+            self.assertEqual(result.stdout.strip(), "ok")
+
     def test_leading_at_is_literal_in_file_tools_not_an_attachment(self):
         path = self.root / "@types" / "global.d.ts"
         self.markdown(path, "target")

@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const builtin = @import("builtin");
 const files = @import("files.zig");
+const paths = @import("tool_path.zig");
 const search = @import("search.zig");
 const config = @import("../config.zig");
 
@@ -26,6 +27,8 @@ pub const ToolContext = struct {
     io: Io,
     cwd: []const u8,
     shell_env: ?*const std.process.Environ.Map = null,
+    /// Optional tilde expansion for file tools. The SDK never consults the process environment.
+    tool_home: ?[]const u8 = null,
 };
 
 /// Defense in depth only: a shell running as the current user is not a sandbox.
@@ -182,18 +185,15 @@ fn okMsg(gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !ToolR
     return ownedResult(try std.fmt.allocPrint(gpa, fmt, args), false);
 }
 
-fn resolvePath(gpa: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) return try gpa.dupe(u8, path);
-    return try std.fs.path.join(gpa, &.{ cwd, path });
-}
-
 fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const parsed = std.json.parseFromSlice(files.Read, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "read: invalid parameters ({s})", .{@errorName(err)});
     defer parsed.deinit();
     const req = parsed.value;
     if (req.path.len == 0 or std.mem.indexOfScalar(u8, req.path, 0) != null) return errMsg(ctx.gpa, "read: missing path", .{});
-    const full = try resolvePath(ctx.gpa, ctx.cwd, req.path);
-    defer ctx.gpa.free(full);
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.path) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
+    const full = located.full;
     const data = files.read(ctx.gpa, ctx.io, full, req.offset, req.limit) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
     return ownedResult(data, false);
 }
@@ -202,8 +202,10 @@ fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const req = std.json.parseFromSlice(struct { path: []const u8, content: []const u8 }, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "write: invalid parameters ({s})", .{@errorName(err)});
     defer req.deinit();
     if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "write: missing path", .{});
-    const full = try resolvePath(ctx.gpa, ctx.cwd, req.value.path);
-    defer ctx.gpa.free(full);
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.destination(temp.allocator(), ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
+    const full = located.full;
     files.write(ctx.io, full, req.value.content) catch |err| return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
     return okMsg(ctx.gpa, "Wrote {d} bytes to {s}", .{ req.value.content.len, req.value.path });
 }
@@ -212,12 +214,14 @@ fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const req = std.json.parseFromSlice(files.Request, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "edit: invalid parameters ({s})", .{@errorName(err)});
     defer req.deinit();
     if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "edit: missing path", .{});
-    const full = try resolvePath(ctx.gpa, ctx.cwd, req.value.path);
-    defer ctx.gpa.free(full);
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
+    const full = located.full;
     var single: [1]files.Edit = undefined;
     const edits = req.value.changes(&single) catch |err| return errMsg(ctx.gpa, "edit: {s}", .{@errorName(err)});
     // Allocate both the receipt and the preview before committing the file.
-    var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ req.value.path, edits.len });
+    var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ located.spelling, edits.len });
     result.details = files.editDetailed(ctx.gpa, ctx.io, full, edits) catch |err| {
         result.deinit(ctx.gpa);
         return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
@@ -365,8 +369,10 @@ fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const limit = parsed.value.limit;
     if (std.mem.indexOfScalar(u8, parsed.value.path, 0) != null) return errMsg(ctx.gpa, "ls: invalid path", .{});
     if (limit == 0 or limit > 100_000) return errMsg(ctx.gpa, "ls: invalid limit", .{});
-    const full = try resolvePath(ctx.gpa, ctx.cwd, parsed.value.path);
-    defer ctx.gpa.free(full);
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, parsed.value.path) catch |err| return errMsg(ctx.gpa, "ls failed: {s}", .{@errorName(err)});
+    const full = located.full;
 
     var dir = std.Io.Dir.cwd().openDir(ctx.io, full, .{ .iterate = true }) catch |err| {
         return try errMsg(ctx.gpa, "ls failed: {s}", .{@errorName(err)});

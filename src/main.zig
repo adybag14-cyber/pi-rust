@@ -347,15 +347,18 @@ fn start(init: std.process.Init) !void {
     for (sequence) |piece| try text_budget.add(piece.len);
     var pictures = ai.images.Builder{};
     for (cli.file_args.items) |fp| {
-        const data = try std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(ai.images.max_file_bytes + 1));
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const located = try agent.tool_path.existing(scratch.allocator(), io, cwd, config.homeDir(environ), fp);
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, located.full, arena, .limited(ai.images.max_file_bytes + 1));
         if (ai.images.identify(data) != null) {
             if (block_images or model_blocks_images) return error.ImagesBlocked;
             try pictures.add(arena, data);
             continue;
         }
         if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.BinaryAttachmentNotSupported;
-        try text_budget.add("File :\n".len + fp.len + data.len);
-        const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ fp, data });
+        try text_budget.add("File :\n".len + located.spelling.len + data.len);
+        const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ located.spelling, data });
         try cli.messages.append(arena, labeled);
     }
 
@@ -469,6 +472,7 @@ fn start(init: std.process.Init) !void {
         .input_images = pictures.items.items,
         .block_images = block_images,
         .model_blocks_images = model_blocks_images,
+        .tool_home = config.homeDir(environ),
         .shell_env = if (shell_env) |*env| env else null,
         .verbose = cli.verbose,
         .stream = cli.stream,

@@ -178,6 +178,9 @@ pub const Options = struct {
     context: []const u8 = "",
     /// Only opt in for trusted data. Read-only does not sandbox the filesystem.
     tools: []const ReadTool = &.{},
+    /// Explicit absolute home for tilde-prefixed paths in granted read tools.
+    /// No environment lookup; null keeps a literal tilde.
+    tool_home: ?[]const u8 = null,
     max_turns: usize = 16,
     stream: bool = true,
     allow_images: bool = false,
@@ -415,6 +418,9 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     const level = try resources.thinkingLevel(options.thinking_level);
     if (options.max_turns == 0 or options.max_turns > 10000) return error.InvalidTurnLimit;
     if (options.cwd.len == 0) return error.InvalidWorkingDirectory;
+    if (options.tool_home) |dir| {
+        if (!std.fs.path.isAbsolute(dir) or std.mem.indexOfScalar(u8, dir, 0) != null) return error.InvalidHomeDirectory;
+    }
     if (options.directory) |d| if (d.len == 0) return error.InvalidSessionDirectory;
     var owned = std.heap.ArenaAllocator.init(gpa);
     errdefer owned.deinit();
@@ -450,6 +456,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .auto_compact = options.auto_compact,
         .compaction = options.compaction,
         .tool_filter = .{ .allow = toolNames(names, granted), .read_only = true },
+        .tool_home = try copied(a, options.tool_home),
     };
     return .{
         .gpa = gpa,
@@ -1894,4 +1901,26 @@ test "explicit replacement evicts opaque continuation data even for identical mo
     var after = try s.prompt("second", null);
     defer after.deinit(a);
     try t.expectEqualStrings("after", after.final_text);
+}
+
+test "read tools use a copied, explicit home and a variant without granting writes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two words", .data = "in explicit home" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":["read"]},"tool_calls":[{"id":"x","name":"read","arguments":{"path":"~/two\u00a0words"}}]},
+        \\ {"content":"found","expect":{"last_contains":"in explicit home","last_is_error":false}}]
+    );
+    defer mock.deinit(a);
+    try t.expectError(error.InvalidHomeDirectory, createAgentSession(a, t.io, .{ .client = mock.client(), .tool_home = "." }));
+    var session = try createAgentSession(a, t.io, .{ .client = mock.client(), .tools = &.{.read}, .tool_home = home });
+    defer session.deinit();
+    @memset(home, 'x');
+    var answer = try session.prompt("read", null);
+    defer answer.deinit(a);
+    try t.expectEqualStrings("found", answer.final_text);
 }

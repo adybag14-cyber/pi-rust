@@ -83,6 +83,8 @@ pub const AgentConfig = struct {
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
     shell_env: ?*const std.process.Environ.Map = null,
+    /// Optional tilde expansion for file tools. The SDK never consults the process environment.
+    tool_home: ?[]const u8 = null,
     verbose: bool = false,
     stream: bool = false,
     api: ?[]const u8 = null,
@@ -533,7 +535,7 @@ pub fn run(
             };
         }
 
-        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd, .shell_env = config.shell_env };
+        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd, .shell_env = config.shell_env, .tool_home = config.tool_home };
         for (response.tool_calls) |tc| {
             emit(on_event, event_ctx, .{ .kind = .tool_call, .name = tc.name, .id = tc.id, .text = tc.arguments });
 

@@ -4,6 +4,7 @@ const std = @import("std");
 pub const transcript = @import("transcript.zig");
 pub const discovery = @import("discovery.zig");
 pub const inbox = @import("inbox.zig");
+pub const tool_path = @import("tool_path.zig");
 pub const tools = @import("tools.zig");
 pub const loop = @import("loop.zig");
 pub const session = @import("session.zig");

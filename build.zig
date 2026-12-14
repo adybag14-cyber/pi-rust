@@ -69,6 +69,19 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-grapheme-parity", "Compare Unicode 17 cursor breaks with Node Intl.Segmenter").dependOn(&b.addRunArtifact(parity).step);
 
+    const path_reference = b.addSystemCommand(&.{"node"});
+    path_reference.addFileArg(b.path("tests/path_reference.mjs"));
+    path_reference.has_side_effects = true;
+    const path_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/agent/tool_path_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    path_test.root_module.addAnonymousImport("path-cases", .{
+        .root_source_file = path_reference.captureStdOut(.{ .basename = "paths.jsonl" }),
+    });
+    b.step("test-path-parity", "Compare local filename spellings with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(path_test).step);
+
     // Supply an official, unmodified NormalizationTest.txt on demand.
     // This step is not a dependency of test or install.
     const nfd_step = b.step("test-normalization", "Check path NFD against Unicode 17.0.0");

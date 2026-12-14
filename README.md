@@ -169,6 +169,14 @@ Pi v2–v3 message IDs survive active-branch projection, native persistence, RPC
 
 An existing transcript is checked for external edits before a new run, on receiving a provider response and again when saving. `SessionChanged` means reload the session and review what changed. A rejected rename, compaction, bookmark, leaf change or fork destination does not silently replace the active session. These are optimistic checks, **not a lock**. Keep to one writer; an update racing a local action or the last check can still require manual reconciliation. Completed filesystem or shell effects are not undone.
 
+## Local file names
+
+`read`, `edit`, `find`, `grep`, `ls` and CLI `@file` try the **given name first**. If it is missing, they can find common macOS spellings: a narrow space before `AM.`/`PM.`, decomposed accents (NFD), curly apostrophes, and then the same alternatives with Unicode spaces converted to ordinary ones. This lookup does not vary an implicitly prepended working or home directory. A directory or dangling link at the requested location stops substitution, as do permission errors. Edits report the spelling that matched. `write` creates or overwrites only the requested spelling, without alternatives. Native writes and edits still refuse links and non-regular files.
+
+`~` and `~/` select the CLI home; `~alice` and leading `@` in tool paths are literal. The SDK only expands `~` with an explicit absolute `tool_home`. Windows additionally recognizes `/c/…`, `/mnt/c/…` and `/cygdrive/c/…`. For local `file:///…` URLs use percent encoding (e.g., `%23` for `#`); remote authorities, encoded separators and malformed escapes are rejected. The filename input limit is 128 KiB before OS-specific limits. These lookups do not create a sandbox: review what you attach, especially if a near-match in another spelling might contain private information.
+
+With Node configured for Unicode 17.0, `zig build test-path-parity` compares 2,048 ordered filename/URL candidate lists with a separate offline Node reference on the current host OS. It uses no Pi code, provider, network, or filesystem probe for the generated candidates.
+
 ## Read-only MCP diagnostics
 
 `pi mcp list` inspects **names and configuration status only** in the agent's `mcp.json`; use `--config FILE` to select another file or `--json` for JSONL. `/mcp` is the interactive equivalent. No server starts or connects automatically. `--no-mcp` and `--no-extensions` disable interactive inspection. This build has no JavaScript extension runtime.
