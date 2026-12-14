@@ -6,6 +6,7 @@ const window = @import("read_window.zig");
 pub const max_bytes = window.max_bytes;
 pub const Truncation = window.Truncation;
 pub const readDetailed = window.readDetailed;
+pub const readReportingEof = window.readReportingEof;
 const max_edit_bytes = 8 * 1024 * 1024;
 const bom = "\xef\xbb\xbf";
 

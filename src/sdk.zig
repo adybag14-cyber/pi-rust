@@ -30,6 +30,10 @@ pub const Edit = @import("agent/files.zig").Edit;
 pub const EditOptions = @import("agent/files.zig").EditOptions;
 pub const EditPreview = @import("agent/files.zig").EditPreview;
 pub const previewEdits = @import("agent/files.zig").previewEdits;
+pub const ReadOptions = @import("agent/read_window.zig").Options;
+pub const ReadPage = @import("agent/read_window.zig").Result;
+pub const ReadTruncation = @import("agent/read_window.zig").Truncation;
+pub const previewRead = @import("agent/read_window.zig").preview;
 pub const SearchResults = agent.discovery.Results;
 
 pub const ReadTool = enum { read, grep, find, ls };
@@ -213,6 +217,8 @@ pub const Event = struct {
     is_error: bool,
     usage: ?ai.Usage,
     compaction: ?agent.compaction.Result,
+    /// Scalar metadata for hard-limited read results, not another copy of the text.
+    read_truncation: ?ReadTruncation = null,
     attempt: usize = 0,
     max_attempts: usize = 0,
     delay_ms: usize = 0,
@@ -234,6 +240,7 @@ pub const Listener = struct {
             .is_error = value.is_error,
             .usage = if (value.entry) |e| e.usage else null,
             .compaction = value.compacted,
+            .read_truncation = value.truncation,
             .attempt = value.attempt,
             .max_attempts = value.max_attempts,
             .delay_ms = value.delay_ms,
@@ -1973,4 +1980,71 @@ test "previewEdits is in-memory, exact by default and owns its result" {
     try std.testing.expectEqualStrings("-2 ﬁle\n+2 first\n+3 second\n", preview.details.diff);
     try std.testing.expectEqual(2, preview.details.firstChangedLine);
     try std.testing.expect(!preview.details.truncated);
+}
+
+test "previewRead owns bytes and exposes a continuation without requiring a path or provider" {
+    const t = std.testing;
+    const a = t.allocator;
+    var source = "skip\nheader\r\nλ\nend".*;
+    var part: ReadPage = try previewRead(a, &source, .{ .offset = 2, .limit = 2 });
+    defer part.deinit(a);
+    var tail = try previewRead(a, &source, .{ .offset = part.nextOffset.? });
+    defer tail.deinit(a);
+    @memset(&source, 0);
+    try t.expectEqualStrings("header\nλ", part.text());
+    try t.expectEqualStrings("end", tail.text());
+    try t.expectEqual(2, part.offset);
+    try t.expectEqual(4, part.totalFileLines.?);
+    try t.expectEqual(2, part.outputLines);
+    try t.expectEqual("header\nλ".len, part.outputBytes);
+    try t.expectEqual(4, part.nextOffset.?);
+    try t.expect(part.truncation == null and tail.truncation == null and tail.nextOffset == null);
+    try t.expectError(error.OffsetBeyondEndOfFile, previewRead(a, "x", .{ .offset = 2 }));
+    try t.expectError(error.ExpectedPositiveLineNumber, previewRead(a, "x", .{ .limit = 0 }));
+    try t.expectError(error.ExpectedUtf8Text, previewRead(a, "a\x00b", .{}));
+}
+
+test "read tool and in-memory page agree; callbacks receive counts without storing metadata" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Observer = struct {
+        event_count: usize = 0,
+        read_info: ?ReadTruncation = null,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.read_truncation) |info| {
+                std.debug.assert(event.kind == .tool_result and std.mem.eql(u8, event.tool_name, "read"));
+                self.event_count += 1;
+                self.read_info = info;
+            }
+        }
+    };
+    const data = "\xef\xbb\xbf" ++ "row\r\n" ** 2002 ++ "not-in-context";
+    var page = try previewRead(a, data, .{});
+    defer page.deinit(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = data });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":["read"]},"tool_calls":[{"id":"r","name":"read","arguments":{"path":"~/input"}}]},
+        \\ {"content":"stop","expect":{"last_contains":"offset=2001","last_is_error":false}}]
+    );
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, t.io, .{ .client = mock.client(), .tools = &.{.read}, .tool_home = home });
+    defer session.deinit();
+    var observer = Observer{};
+    var answer = try session.prompt("inspect", .{ .context = &observer, .receive = Observer.receive });
+    defer answer.deinit(a);
+    try t.expectEqual(1, observer.event_count);
+    try t.expectEqualDeep(page.truncation, observer.read_info);
+    try t.expectEqual(2001, page.nextOffset.?);
+    try t.expectEqual(2003, page.totalFileLines.?);
+    var history = try session.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(4, history.entries.len);
+    try t.expectEqualStrings(page.content, history.entries[2].content);
+    try t.expect(std.mem.indexOf(u8, page.content, "not-in-context") == null);
 }

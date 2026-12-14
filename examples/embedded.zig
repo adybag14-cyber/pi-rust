@@ -80,6 +80,11 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(ancestry);
     if (ancestry.len != 4 or !tree.entries[ancestry[3]].active) return error.SessionTreeMismatch;
 
+    // A range's text is separate from its human-readable notice.
+    var page = try pi.sdk.previewRead(a, "first\r\nsecond", .{ .limit = 1 });
+    defer page.deinit(a);
+    if (page.nextOffset != 2 or !std.mem.eql(u8, page.text(), "first")) return error.RangeMismatch;
+
     // The in-memory edit planner grants no filesystem permissions.
     var dry = try pi.sdk.previewEdits(a, "ﬁle: one\n", &.{
         .{ .oldText = "file: one", .newText = "file: two" },

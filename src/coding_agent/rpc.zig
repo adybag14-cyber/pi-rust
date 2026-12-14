@@ -914,16 +914,26 @@ const Events = struct {
         const message = try Message.from(self.arena, e);
         try self.messages.append(self.arena, message);
         if (event.kind == .tool_result) {
+            // A successful text read exposes the same bytes (notice included)
+            // as programmatic output. This belongs to the terminal tool event,
+            // never to the provider's context, the archive or failed reads.
+            const structured: ?[]const u8 = if (!event.is_error and eq(event.name, "read")) event.text else null;
             if (event.truncation) |truncation| {
                 try send(self.io, .{
                     .type = "tool_execution_end",
                     .toolCallId = event.id,
                     .toolName = event.name,
-                    .result = .{ .content = message.content, .details = .{ .truncation = truncation } },
+                    .result = .{ .content = message.content, .details = .{ .truncation = truncation }, .structuredContent = structured },
                     .isError = event.is_error,
                 });
             } else {
-                try send(self.io, .{ .type = "tool_execution_end", .toolCallId = event.id, .toolName = event.name, .result = .{ .content = message.content, .details = event.details }, .isError = event.is_error });
+                try send(self.io, .{
+                    .type = "tool_execution_end",
+                    .toolCallId = event.id,
+                    .toolName = event.name,
+                    .result = .{ .content = message.content, .details = event.details, .structuredContent = structured },
+                    .isError = event.is_error,
+                });
             }
         }
         const started = self.streaming and event.kind == .assistant;

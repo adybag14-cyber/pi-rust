@@ -4834,7 +4834,9 @@ class Cli(unittest.TestCase):
         small = read()
         self.assertEqual(small["text"], "Hello, world!\nLine 2\nLine 3")
         self.assertNotIn("truncation", small)
-        self.assertTrue(read(offset=100)["isError"])
+        beyond = read(offset=100)
+        self.assertTrue(beyond["isError"])
+        self.assertIn("Offset 100 is beyond end of file (3 lines total)", beyond["text"])
         strings = [f"Line {i}" for i in range(1, 2501)]
         path.write_bytes("\n".join(strings[:100]).encode())
         self.assertEqual(read(offset=51)["text"], "\n".join(strings[50:100]))
@@ -4936,6 +4938,36 @@ class Cli(unittest.TestCase):
         self.assertIsNone(result["truncation"].get("totalBytes"))
         self.assertIn("Continue with offset=2001", result["text"])
 
+    def test_successful_rpc_text_reads_have_structured_output_only_on_the_tool_event(self):
+        # Pi tools.test.ts:92 and 298 at b008d46. A .png suffix alone does
+        # not make text an image. Do not expose errors as successful output.
+        fixtures = {"test.txt": "Hello, world!\nLine 2\nLine 3",
+                    "not-an-image.png": "definitely not a png", "empty": ""}
+        for name, text in fixtures.items():
+            (self.root / name).write_bytes(text.encode())
+        calls = [{"name": "read", "id": str(i), "arguments": {"path": name}}
+                 for i, name in enumerate([*fixtures, "missing"])]
+        calls.append({"name": "read", "id": "range", "arguments": {"path": "test.txt", "limit": 1}})
+        self.answers({"tool_calls": calls}, "ok")
+        rows = self.rpc({"type": "prompt", "message": "read"}, {"type": "get_messages"},
+                        flags=("--tools", "read", "--session", "read-text.jsonl"))
+        tools = [row for row in rows if row["type"] == "tool_execution_end"]
+        self.assertEqual(len(tools), len(calls))
+        for tool, text in zip(tools, fixtures.values()):
+            self.assertFalse(tool["isError"])
+            self.assertEqual(tool["result"]["content"], [{"type": "text", "text": text}])
+            self.assertEqual(tool["result"]["structuredContent"], text)
+            self.assertNotIn("details", tool["result"])
+        self.assertTrue(tools[3]["isError"])
+        self.assertIn("ENOENT", tools[3]["result"]["content"][0]["text"])
+        self.assertNotIn("structuredContent", tools[3]["result"])
+        self.assertEqual(tools[4]["result"]["structuredContent"],
+                         "Hello, world!\n\n[2 more lines in file. Use offset=2 to continue.]")
+        for row in rows:
+            if row["type"] != "tool_execution_end":
+                self.assertNotIn("structuredContent", json.dumps(row))
+        self.assertNotIn("structuredContent", (self.root / "read-text.jsonl").read_text(encoding="utf-8"))
+
     def test_read_hard_cap_is_a_display_detail_not_a_replayed_payload(self):
         path = self.root / "many"
         path.write_bytes(b"hello\n" * 2001 + b"private-tail")
@@ -4945,6 +4977,7 @@ class Cli(unittest.TestCase):
                         flags=("--tools", "read", "--session", "read-window.jsonl"))
         tool, = [f for f in rows if f["type"] == "tool_execution_end"]
         truncation = tool["result"]["details"]["truncation"]
+        self.assertEqual(tool["result"]["structuredContent"], tool["result"]["content"][0]["text"])
         self.assertEqual(truncation["totalLines"], 2002)
         self.assertEqual(truncation["outputLines"], 2000)
         self.assertEqual(truncation["truncatedBy"], "lines")

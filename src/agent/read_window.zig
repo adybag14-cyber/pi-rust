@@ -27,9 +27,30 @@ pub const Truncation = struct {
     maxBytes: usize = max_bytes,
 };
 
+pub const Options = struct {
+    offset: usize = 1,
+    limit: usize = std.math.maxInt(usize),
+};
+
 pub const Result = struct {
+    /// Provider-facing bytes, including any continuation notice.
     content: []u8,
     truncation: ?Truncation,
+    offset: usize,
+    nextOffset: ?usize,
+    totalFileLines: ?usize,
+    outputLines: usize,
+    outputBytes: usize,
+
+    /// Borrow only the normalized selected content, not the generated notice.
+    pub fn text(page: *const Result) []const u8 {
+        return page.content[0..page.outputBytes];
+    }
+
+    pub fn deinit(page: *Result, gpa: Allocator) void {
+        gpa.free(page.content);
+        page.* = undefined;
+    }
 };
 
 const Window = struct {
@@ -99,7 +120,23 @@ const Window = struct {
         w.emitted += 1;
     }
 
+    fn push(w: *Window, chunk: []const u8) !bool {
+        var data = chunk;
+        while (data.len != 0) {
+            const newline = std.mem.indexOfScalar(u8, data, '\n');
+            try w.append(data[0 .. newline orelse data.len]);
+            if (!w.count_rest and w.reason != null) return false;
+            const lf = newline orelse break;
+            try w.finishLine(true);
+            w.number = try std.math.add(usize, w.number, 1);
+            if (!w.count_rest and (w.reason != null or (w.number >= w.offset and !w.selected()))) return false;
+            data = data[lf + 1 ..];
+        }
+        return true;
+    }
+
     fn finish(w: *Window, complete: bool) !Result {
+        if (complete) try w.finishLine(false);
         if (w.number < w.offset) return error.OffsetBeyondEndOfFile;
         // A trailing LF produces an empty final field in split("\n") and a
         // byte in the selected text, but does not add a displayed line.
@@ -111,6 +148,7 @@ const Window = struct {
             w.emitted += 1;
         }
         const next = try std.math.add(usize, w.offset, w.emitted);
+        const bytes = w.output.items.len;
         var truncation: ?Truncation = null;
         if (w.reason) |reason| {
             truncation = .{
@@ -129,11 +167,25 @@ const Window = struct {
         } else if (next <= w.number) {
             try w.output.print(w.gpa, "\n\n[{d} more lines in file. Use offset={d} to continue.]", .{ w.number - next + 1, next });
         }
-        return .{ .content = try w.output.toOwnedSlice(w.gpa), .truncation = truncation };
+        return .{
+            .content = try w.output.toOwnedSlice(w.gpa),
+            .truncation = truncation,
+            .offset = w.offset,
+            .nextOffset = if (!complete or w.reason != null or next <= w.number) next else null,
+            .totalFileLines = if (complete) w.number else null,
+            .outputLines = if (w.reason != null) w.emitted else total_lines,
+            .outputBytes = bytes,
+        };
     }
 };
 
 pub fn readDetailed(gpa: Allocator, io: Io, path: []const u8, offset: usize, limit: usize) !Result {
+    return readReportingEof(gpa, io, path, offset, limit, null);
+}
+
+/// When the requested starting line is beyond EOF, give the tool enough
+/// information for a useful error. Never reopen the file for a second pass.
+pub fn readReportingEof(gpa: Allocator, io: Io, path: []const u8, offset: usize, limit: usize, total: ?*usize) !Result {
     if (offset == 0 or limit == 0) return error.ExpectedPositiveLineNumber;
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -156,19 +208,63 @@ pub fn readDetailed(gpa: Allocator, io: Io, path: []const u8, offset: usize, lim
         const bytes = try file.readPositionalAll(io, part, pos);
         if (bytes != part.len) return error.FileChanged;
         pos += bytes;
-        var data: []const u8 = part;
-        while (data.len != 0) {
-            const newline = std.mem.indexOfScalar(u8, data, '\n');
-            try w.append(data[0 .. newline orelse data.len]);
-            if (!w.count_rest and w.reason != null) return w.finish(false);
-            const lf = newline orelse break;
-            try w.finishLine(true);
-            if (w.number == std.math.maxInt(usize)) return error.FileTooLarge;
-            w.number += 1;
-            if (!w.count_rest and (w.reason != null or (w.number >= offset and !w.selected()))) return w.finish(false);
-            data = data[lf + 1 ..];
-        }
+        if (!try w.push(part)) return w.finish(false);
     }
-    try w.finishLine(false);
+    if (total) |out| out.* = w.number;
     return w.finish(true);
+}
+
+/// In-memory counterpart of the text-only read tool. No path, I/O runtime,
+/// provider, callback or environment. The caller owns the resulting bytes.
+pub fn preview(gpa: Allocator, source: []const u8, options: Options) !Result {
+    if (options.offset == 0 or options.limit == 0) return error.ExpectedPositiveLineNumber;
+    const scratch = try gpa.alloc(u8, max_bytes + 4);
+    defer gpa.free(scratch);
+    var w = Window{
+        .gpa = gpa,
+        .offset = options.offset,
+        .limit = options.limit,
+        .count_rest = source.len <= total_scan_limit,
+        .scratch = scratch,
+    };
+    errdefer w.output.deinit(gpa);
+    var chunks = std.mem.window(u8, source, 16 * 1024, 16 * 1024);
+    while (chunks.next()) |part| {
+        if (!try w.push(part)) return w.finish(false);
+    }
+    return w.finish(true);
+}
+
+test "read selection and counts are identical on every split including BOM, UTF-8 and CRLF" {
+    const t = std.testing;
+    const a = t.allocator;
+    const raw = bom ++ "λx\r\nlast \u{1f9ea}\n\nextra\r\n";
+    const scratch = try a.alloc(u8, max_bytes + 4);
+    defer a.free(scratch);
+    for (0..raw.len + 1) |i| {
+        var w = Window{ .gpa = a, .offset = 1, .limit = 3, .count_rest = true, .scratch = scratch };
+        defer w.output.deinit(a);
+        try t.expect(try w.push(raw[0..i]));
+        try t.expect(try w.push(raw[i..]));
+        var page = try w.finish(true);
+        defer page.deinit(a);
+        try t.expectEqualStrings("λx\nlast \u{1f9ea}\n", page.text());
+        try t.expectEqual(2, page.outputLines);
+        try t.expectEqual(5, page.totalFileLines.?);
+        try t.expectEqual(4, page.nextOffset.?);
+        try t.expect(page.truncation == null);
+    }
+}
+
+fn checkPreview(a: Allocator) !void {
+    var page = try preview(a, "\n" ** 2000 ++ "tail", .{});
+    defer page.deinit(a);
+    try std.testing.expectEqual(2000, page.outputLines);
+    try std.testing.expectEqual(1999, page.outputBytes);
+    try std.testing.expectEqual(2001, page.nextOffset.?);
+    try std.testing.expect(page.truncation.?.truncatedBy == .lines);
+}
+
+test "partial read construction frees content and temporary buffers" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPreview, .{});
 }

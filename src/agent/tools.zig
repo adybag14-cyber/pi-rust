@@ -201,7 +201,12 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     defer temp.deinit();
     const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.path) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
     const full = located.full;
-    const data = files.readDetailed(ctx.gpa, ctx.io, full, req.offset, req.limit) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
+    var total: usize = 0;
+    const data = files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, &total) catch |err| switch (err) {
+        error.OffsetBeyondEndOfFile => return errMsg(ctx.gpa, "read failed: Offset {d} is beyond end of file ({d} lines total)", .{ req.offset, total }),
+        error.FileNotFound => return errMsg(ctx.gpa, "read failed: FileNotFound (ENOENT)", .{}),
+        else => return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)}),
+    };
     return .{
         .content = data.content,
         .is_error = false,
