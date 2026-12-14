@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -38,6 +40,9 @@ jobs:
 
       - name: Test
         run: zig build test --summary all
+
+      - name: Offline native CLI and SDK regressions
+        run: zig build test-cli test-sdk -Doptimize=ReleaseSafe -j2 --summary all
 
       - name: Smoke --version
         shell: bash
