@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_interactive_provider_failure_can_recover_without_dropping_completed_tools", recover },
     .{ "test_tool_checkpoint_precedes_next_http_request_and_survives_failure", checkpoint },
     .{ "test_retry_opt_in_backoff_and_exact_attempt_cost", backoff },
+    .{ "test_global_agent_retry_delay_cap_cannot_be_widened_by_a_project", cappedBackoff },
     .{ "test_retry_never_replays_unauthorized_ambiguous_or_delayed_calls", noRetry },
     .{ "test_project_cannot_enable_provider_replays", project },
     .{ "test_provider_status_errors_do_not_leak_headers_or_misreport_success", safeErrors },
@@ -228,4 +229,37 @@ fn malformed(ctx: *Case) !void {
     _ = try call(ctx, "openai", url, "NOT-A-KEY", &.{ "--no-session", "-p", "test" }, "", false);
     try expect((try fixture.finish()).len == 1);
     try expect(!(try ctx.exists("bad.txt")));
+}
+
+fn cappedBackoff(ctx: *Case) !void {
+    {
+        try ctx.write("agent/settings.json", "{\"retry\":{\"enabled\":true,\"maxAgentDelayMs\":0}}");
+        var never: Endpoint = undefined;
+        const unused = try never.create(ctx, &.{.{ .status = 503, .body = "{}" }});
+        defer never.destroy();
+        const invalid = try call(ctx, "openai", unused, "dummy", &.{ "--no-session", "-p", "hello" }, "", false);
+        try has(invalid.stderr, "InvalidRetryPolicy");
+        try expect((try never.finish()).len == 0);
+    }
+    try ctx.write("agent/settings.json", "{\"retry\":{\"enabled\":true,\"maxRetries\":2,\"baseDelayMs\":25,\"maxAgentDelayMs\":10}}");
+    try ctx.write(".pi/settings.json", "{\"retry\":{\"enabled\":true,\"maxRetries\":5,\"baseDelayMs\":90,\"maxAgentDelayMs\":90}}");
+    var fixture: Endpoint = undefined;
+    const url = try fixture.create(ctx, &.{
+        .{ .status = 429, .body = "{}" },
+        .{ .status = 503, .body = "{}" },
+        .{ .body = "{\"choices\":[{\"message\":{\"content\":\"done\"}}]}" },
+    });
+    defer fixture.destroy();
+    const response = try call(ctx, "openai", url, "dummy", &.{ "--approve", "--mode", "json", "--event-format", "pi", "--max-turns", "3", "--no-tools", "--no-session", "hello" }, "", true);
+    const starts = try ctx.pick(try ctx.jsonLines(response.stdout), "type", "auto_retry_start");
+    try expect(starts.len == 2);
+    for (starts, 1..) |row, n| {
+        try expect(try num(row, "attempt") == @as(i64, @intCast(n)));
+        try expect(try num(row, "delayMs") == 10);
+        try expect(try num(row, "maxAttempts") == 2);
+    }
+    const sent = try fixture.finish();
+    try expect(sent.len == 3);
+    try expect(Case.jsonEqual(sent[0].body, sent[1].body) and Case.jsonEqual(sent[0].body, sent[2].body));
+    try expect(!(try ctx.exists("sessions")));
 }

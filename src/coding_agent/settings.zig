@@ -202,6 +202,10 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             if (delay != .integer or delay.integer < 10 or delay.integer > 60000) return error.InvalidRetryPolicy;
             policy.base_delay_ms = @intCast(delay.integer);
         }
+        if (v.object.get("maxAgentDelayMs")) |limit| {
+            if (limit != .integer or limit.integer < 10 or limit.integer > 60_000) return error.InvalidRetryPolicy;
+            policy.max_agent_delay_ms = @intCast(limit.integer);
+        }
         if (policy.max_retries == 0) policy.enabled = false;
         s.retry = policy;
     }
