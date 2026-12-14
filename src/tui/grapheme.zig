@@ -40,6 +40,11 @@ fn properties(cp: u21) Props {
     };
 }
 
+/// Reuse the exact Unicode 17 Extended_Pictographic bit for word rules.
+pub fn isPictographic(value: u21) bool {
+    return properties(value).pictographic;
+}
+
 fn before(text: []const u8, cursor: usize) usize {
     var i = cursor - 1;
     while (i != 0 and text[i] & 0xc0 == 0x80) i -= 1;

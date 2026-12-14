@@ -34,6 +34,7 @@ pub const cases = .{
     .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
     .{ "test_fullscreen_consecutive_kills_yank_in_document_order", consecutiveKills },
     .{ "test_fullscreen_ascii_word_punctuation_matches_the_native_oracle", asciiWordNavigation },
+    .{ "test_fullscreen_unicode_word_boundaries_keep_draft_bytes", unicodePunctuation },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -113,6 +114,18 @@ fn asciiWordNavigation(ctx: *Case) !void {
     const output = try run(ctx, keys, false);
     try ctx.expectUsers("windows.jsonl", &.{ "hello!-world", "v2#.5_release", "__=--x", "hi~!_?" });
     try Case.contains(output, "punctuation run");
+}
+
+fn unicodePunctuation(ctx: *Case) !void {
+    try ctx.answers(&.{ "accented receipt", "greek receipt", "literal fallback receipt" });
+    const accent = "café-au-lait\x01\x1bf!\r";
+    const greek = "αβ:γδ\x1bb#\r";
+    const fallback = "é東京—駅\x01\x1bf=\r";
+    const output = try run(ctx, accent ++ greek ++ fallback ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "café!-au-lait", "αβ:#γδ", "é東京—駅=" });
+    try Case.contains(output, "accented receipt");
+    try Case.contains(output, "greek receipt");
+    try Case.contains(output, "literal fallback receipt");
 }
 
 fn visualLineMovement(ctx: *Case) !void {

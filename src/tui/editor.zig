@@ -74,6 +74,7 @@ fn eq(a: []const u8, b: []const u8) bool {
 const clusters = @import("grapheme.zig");
 const visual_rows = @import("visual_rows.zig");
 const ascii_words = @import("word_ascii.zig");
+const unicode_words = @import("word_navigate.zig");
 const previous = clusters.previous;
 const next = clusters.next;
 
@@ -87,6 +88,8 @@ fn beforeScalar(text: []const u8, cursor: usize) usize {
 
 fn previousWord(text: []const u8, pos: usize) usize {
     if (ascii_words.step(text, pos, false)) |target| return target;
+    if (unicode_words.step(text, pos, false)) |target|
+        return if (clusters.boundary(text, target)) target else previous(text, target);
     var i = pos;
     while (i > 0) {
         const at = beforeScalar(text, i);
@@ -103,6 +106,7 @@ fn previousWord(text: []const u8, pos: usize) usize {
 
 fn nextWord(text: []const u8, pos: usize) usize {
     if (ascii_words.step(text, pos, true)) |target| return target;
+    if (unicode_words.step(text, pos, true)) |target| return clusters.ceil(text, target);
     var i = pos;
     while (i < text.len) {
         const width = word_space.width(text[i..]);
