@@ -3036,13 +3036,51 @@ class Cli(unittest.TestCase):
         self.assertNotIn("first attempt", json.dumps(seen[1][2]))
         self.assertNotIn("old context", json.dumps(seen[1][2]))
 
+    def assert_rpc_fields(self, obj, schema):
+        # Open object shapes allow native metadata. Imported TypeScript
+        # interfaces are checked as containers, not assumed schema-equivalent.
+        self.assertIsInstance(obj, dict)
+        if isinstance(schema, str):
+            self.assertIn(schema, ("Model<any>", "BashResult", "CompactionResult", "SessionStats"))
+            return
+
+        def matches(value, kind):
+            if kind.endswith(" | null"):
+                return value is None or matches(value, kind.removesuffix(" | null"))
+            if kind.endswith("[]"):
+                return isinstance(value, list) and all(matches(item, kind[:-2]) for item in value)
+            if kind == "Array<{ entryId: string; text: string }>":
+                return isinstance(value, list) and all(
+                    isinstance(row, dict) and isinstance(row.get("entryId"), str)
+                    and isinstance(row.get("text"), str) for row in value)
+            if kind.startswith('"'):
+                return value in [json.loads(option) for option in kind.split(" | ")]
+            if kind in ("string", "ThinkingLevel", "PromptDisposition", "QueuedInputDisposition"):
+                return isinstance(value, str)
+            if kind == "boolean":
+                return type(value) is bool
+            if kind == "number":
+                return type(value) in (int, float)
+            if kind in ("ImageContent", "SessionEntry", "SessionTreeNode", "AgentMessage",
+                        "Model<any>", "RpcSlashCommand"):
+                return isinstance(value, dict)
+            self.fail(f"Unreviewed wire type: {kind!r}")
+
+        for declaration, kind in schema.items():
+            name = declaration.removesuffix("?")
+            if name not in obj and declaration.endswith("?"):
+                continue
+            self.assertIn(name, obj)
+            self.assertTrue(matches(obj[name], kind), f"incorrect {name!r} shape for {kind!r}")
+
     def test_pinned_pi_rpc_commands_round_trip(self):
         """One correlated response per upstream command in a single offline process."""
         pin = json.loads((ROOT / "tests" / "rpc-commands.json").read_text(encoding="utf-8"))
         self.pi("--session", "seed.jsonl", "-i", stdin="one\ntwo\nthree\nfour\n/quit\n")
         seed = (self.root / "seed.jsonl").read_bytes()
         commands = [
-            ("steer", {"message": "clear me"}), ("follow_up", {"message": "clear me too"}),
+            ("steer", {"message": "clear me", "images": [IMAGE]}),
+            ("follow_up", {"message": "clear me too", "images": [IMAGE]}),
             ("clear_queue", {}), ("abort", {}), ("abort_retry", {}), ("abort_bash", {}),
             ("set_auto_compaction", {"enabled": True}), ("set_auto_retry", {"enabled": False}),
             ("set_steering_mode", {"mode": "all"}), ("set_follow_up_mode", {"mode": "one-at-a-time"}),
@@ -3050,25 +3088,50 @@ class Cli(unittest.TestCase):
             ("get_available_models", {}), ("get_available_thinking_levels", {}),
             ("set_thinking_level", {"level": "low"}), ("cycle_thinking_level", {}),
             ("get_commands", {}), ("set_session_name", {"name": "Protocol test"}), ("get_state", {}),
-            ("prompt", {"message": "test"}), ("get_last_assistant_text", {}), ("get_messages", {}),
+            ("prompt", {"message": "test", "images": [IMAGE], "streamingBehavior": "steer"}), ("get_last_assistant_text", {}), ("get_messages", {}),
             ("get_tree", {}), ("get_entries", {"since": "m1"}), ("get_session_stats", {}),
-            ("get_fork_messages", {}), ("bash", {"command": "echo rpc-fixture"}),
-            ("export_html", {"outputPath": "rpc.html"}), ("compact", {}), ("clone", {}),
+            ("get_fork_messages", {}), ("bash", {"command": "echo rpc-fixture", "excludeFromContext": True}),
+            ("export_html", {"outputPath": "rpc.html"}), ("compact", {"customInstructions": "one"}), ("clone", {}),
             ("switch_session", {"sessionPath": "seed.jsonl"}), ("fork", {"entryId": "m3"}),
-            ("new_session", {}),
+            ("new_session", {"parentSession": "seed.jsonl"}),
         ]
         self.assertCountEqual([name for name, _ in commands], pin["commands"])
         requests = [{"id": "case-" + name, "type": name, **fields} for name, fields in commands]
         events = self.rpc(*requests, flags=("--session", "seed.jsonl", "--no-session", "--rpc-shell"))
+        self.assertNotIn(PIXEL, json.dumps(events))
         responses = [e for e in events if e["type"] == "response"]
         self.assertEqual([(e["command"], e["id"]) for e in responses],
                          [(r["type"], r["id"]) for r in requests])
         self.assertEqual([e for e in events if e["type"] == "error" or not e.get("success", True)], [])
+        self.assertCountEqual(pin["wire"], pin["commands"])
+        for request, reply in zip(requests, responses):
+            name = request["type"]
+            with self.subTest(command=name):
+                shape = pin["wire"][name]
+                # Deliberately supply even optional fields, not a name-only probe.
+                self.assertEqual(set(request) - {"id", "type"},
+                                 {key.removesuffix("?") for key in shape["request"]})
+                self.assert_rpc_fields(request, shape["request"])
+                self.assertIs(reply["success"], True)
+                if "data" in shape:
+                    self.assertIn("data", reply)
+                    if reply["data"] is None:
+                        self.assertTrue(shape.get("nullable", False))
+                    else:
+                        self.assert_rpc_fields(reply["data"], shape["data"])
         data = {e["command"]: e.get("data") for e in responses}
         state = data["get_state"]
         self.assertTrue(state["autoCompactionEnabled"])
         self.assertFalse(state["autoRetryEnabled"])
         self.assertEqual(state["sessionName"], "Protocol test")
+        self.assertEqual(state["steeringMode"], "all")
+        self.assertEqual(state["followUpMode"], "one-at-a-time")
+        self.assertEqual(data["steer"]["disposition"], "queued")
+        self.assertEqual(data["follow_up"]["disposition"], "queued")
+        self.assertEqual(data["clear_queue"]["steering"], ["clear me"])
+        self.assertEqual(data["clear_queue"]["followUp"], ["clear me too"])
+        for name in ("new_session", "clone", "fork", "switch_session"):
+            self.assertIs(data[name]["cancelled"], False)
         self.assertEqual(state["pendingMessageCount"], 0)
         self.assertEqual(data["prompt"]["disposition"], "started")
         self.assertEqual(data["get_last_assistant_text"]["text"], "hello")
