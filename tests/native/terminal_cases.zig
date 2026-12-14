@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
+    .{ "test_fullscreen_soft_wrapped_rows_are_navigable_without_changing_the_draft", visualLineMovement },
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
     .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
@@ -99,6 +100,24 @@ fn asciiWordNavigation(ctx: *Case) !void {
     const output = try run(ctx, keys, false);
     try ctx.expectUsers("windows.jsonl", &.{ "hello!-world", "v2#.5_release", "__=--x", "hi~!_?" });
     try Case.contains(output, "punctuation run");
+}
+
+fn visualLineMovement(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"editorPaddingX\":0}");
+    try ctx.answers(&.{ "visual row receipt", "visual page receipt" });
+    // The private drivers allocate 100x30 ConPTY and 80x24 POSIX ptys.
+    // The viewport reserves five terminal cells before wrapping.
+    const width = if (builtin.os.tag == .windows) 95 else 75;
+    const page = if (builtin.os.tag == .windows) 9 else 7;
+    const down_keys = "\x1b[200~" ++ "a" ** 180 ++ "\ndone\x1b[201~\x1b[1;5H\x1b[B!\r";
+    const page_keys = "\x1b[200~" ++ "b" ** 900 ++ "\nend\x1b[201~\x1b[1;5H\x1b[6;5~@\r";
+    const output = try run(ctx, down_keys ++ page_keys ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{
+        "a" ** width ++ "!" ++ "a" ** (180 - width) ++ "\ndone",
+        "b" ** (width * page) ++ "@" ++ "b" ** (900 - width * page) ++ "\nend",
+    });
+    try Case.contains(output, "visual row receipt");
+    try Case.contains(output, "visual page receipt");
 }
 
 fn posixExitedTail(ctx: *Case) !void {

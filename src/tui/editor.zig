@@ -72,6 +72,7 @@ fn eq(a: []const u8, b: []const u8) bool {
 }
 
 const clusters = @import("grapheme.zig");
+const visual_rows = @import("visual_rows.zig");
 const ascii_words = @import("word_ascii.zig");
 const previous = clusters.previous;
 const next = clusters.next;
@@ -232,10 +233,39 @@ const Buffer = struct {
         }
     }
 
-    fn stepLogicalPage(self: *Buffer, up: bool, terminal_rows: usize) void {
+    fn visualWidth(self: *const Buffer, opts: Options) ?usize {
+        if (!self.literal or self.masked or opts.rows < 8 or opts.columns < 12 or self.bytes.items.len > 65536) return null;
+        const columns = opts.columns - 2 * horizontalPadding(opts.columns, opts.editor_padding_x);
+        if (columns < 8) return null;
+        return @min(columns - 5, 320);
+    }
+
+    fn stepVisualRows(self: *Buffer, up: bool, opts: Options, distance: usize) bool {
+        const width = self.visualWidth(opts) orelse return false;
+        const text = self.bytes.items;
+        const moved = visual_rows.vertical(text, width, self.cursor, up, distance) orelse return false;
+        if (moved.origin.begin == moved.target.begin) return true;
+        if (self.preferred_column == null) {
+            self.preferred_column = clusters.count(text[moved.origin.begin..self.cursor]);
+        }
+        var dest = moved.target.begin;
+        for (0..self.preferred_column.?) |_| {
+            if (dest >= moved.target.end) break;
+            dest = next(text, dest);
+        }
+        // A shared wrap boundary belongs to the following row. When a
+        // preferred column overruns a soft row, keep the caret in it.
+        if (!moved.target.logical_end and dest == moved.target.end) {
+            dest = moved.target.begin + previous(text[moved.target.begin..moved.target.end], dest - moved.target.begin);
+        }
+        self.cursor = dest;
+        return true;
+    }
+
+    fn stepPage(self: *Buffer, up: bool, opts: Options) void {
         if (!self.literal or self.masked) return;
-        // The native editor uses logical lines rather than soft wraps.
-        const lines = @max(5, @min(terminal_rows, 4096) * 3 / 10);
+        const lines = @max(5, @min(opts.rows, 4096) * 3 / 10);
+        if (self.stepVisualRows(up, opts, lines)) return;
         for (0..lines) |_| {
             const before = self.cursor;
             self.vertical(up);
@@ -505,57 +535,51 @@ const Frame = struct {
     height: usize = 1,
     above: usize = 0,
 
+    fn drawVisual(self: *Frame, writer: *Io.Writer, buf: *const Buffer, opts: Options, view: visual_rows.View) !void {
+        const text = buf.bytes.items;
+        const count = @max(view.len, self.height);
+        for (0..count) |index| {
+            if (index != 0) try writer.writeAll("\r\n");
+            if (index >= view.len) {
+                try writer.writeAll("\r\x1b[2K");
+                continue;
+            }
+            if (index == view.selected) continue;
+            const row = view.rows[index];
+            const prefix: []const u8 = if (index == 0 and view.above) "^ " else if (index + 1 == view.len and view.below) "v " else ": ";
+            try Buffer.drawRowPadded(writer, text[row.begin..row.end], null, opts.columns, prefix, false, opts.editor_padding_x);
+        }
+        if (count - 1 > view.selected) try writer.print("\x1b[{d}A", .{count - 1 - view.selected});
+        const active = view.rows[view.selected];
+        try Buffer.drawRowPadded(writer, text[active.begin..active.end], buf.cursor - active.begin, opts.columns, "| ", false, opts.editor_padding_x);
+        self.* = .{ .height = view.len, .above = view.selected };
+    }
+
     fn draw(self: *Frame, writer: *Io.Writer, buf: *const Buffer, opts: Options, block: bool) !void {
         if (self.above > 0) try writer.print("\x1b[{d}A", .{self.above});
-        const text = buf.bytes.items;
-        const multiline = opts.rows >= 8 and opts.columns >= 12 and buf.literal and !buf.masked and text.len <= 65536;
-        const start = if (multiline) lineStart(text, buf.cursor) else 0;
-        const end = if (multiline) lineEnd(text, buf.cursor) else text.len;
-        var top = start;
-        var bottom = end;
-        var above: usize = 0;
-        var height: usize = 1;
-        while (height < 5 and (top != 0 or bottom != text.len)) : (height += 1) {
-            if (top != 0 and (above < 2 or bottom == text.len)) {
-                top = lineStart(text, top - 1);
-                above += 1;
-            } else {
-                bottom = lineEnd(text, bottom + 1);
+        if (buf.visualWidth(opts)) |width| {
+            if (visual_rows.viewport(buf.bytes.items, width, buf.cursor)) |view| {
+                return self.drawVisual(writer, buf, opts, view);
             }
         }
         const slots = opts.suggestionCapacity();
         const matches = if (!block and !buf.literal and !buf.masked and slots != 0) buf.suggestions.items.len else 0;
         const visible = @min(matches, slots);
         const first_match = if (visible == 0) 0 else @min(buf.selected -| 1, matches -| visible);
-        if (visible != 0) height = 1 + visible;
+        const height = 1 + visible;
         const total = @max(height, self.height);
-        var pos = top;
-        for (0..total) |i| {
-            if (i != 0) try writer.writeAll("\r\n");
-            if (i >= height) {
+        for (1..total) |index| {
+            try writer.writeAll("\r\n");
+            if (index >= height) {
                 try writer.writeAll("\r\x1b[2K");
                 continue;
             }
-            if (matches > 0 and i > 0) {
-                const index = first_match + i - 1;
-                try Buffer.drawRowPadded(writer, buf.suggestions.items[index], null, opts.columns, if (index == buf.selected) ">/" else " /", false, opts.editor_padding_x);
-                continue;
-            }
-            // Paint the active row after all scrolling has finished.
-            const bound = if (i == above) end else lineEnd(text, pos);
-            if (i != above) {
-                const prefix: []const u8 = if (i == 0 and top > 0) "^ " else if (i + 1 == height and bottom < text.len) "v " else ": ";
-                try Buffer.drawRowPadded(writer, text[pos..bound], null, opts.columns, prefix, false, opts.editor_padding_x);
-            }
-            pos = bound + 1;
+            const match = first_match + index - 1;
+            try Buffer.drawRowPadded(writer, buf.suggestions.items[match], null, opts.columns, if (match == buf.selected) ">/" else " /", false, opts.editor_padding_x);
         }
-        if (total - 1 > above) try writer.print("\x1b[{d}A", .{total - 1 - above});
-        if (height == 1 or matches > 0) {
-            try buf.drawPadded(writer, opts.columns, block, opts.editor_padding_x);
-        } else {
-            try Buffer.drawRowPadded(writer, text[start..end], buf.cursor - start, opts.columns, "| ", false, opts.editor_padding_x);
-        }
-        self.* = .{ .height = height, .above = above };
+        if (total > 1) try writer.print("\x1b[{d}A", .{total - 1});
+        try buf.drawPadded(writer, opts.columns, block, opts.editor_padding_x);
+        self.* = .{ .height = height, .above = 0 };
     }
 
     fn paint(self: *Frame, io: ?Io, buf: *const Buffer, opts: Options, block: bool, finish: bool) !void {
@@ -581,7 +605,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, ctrl_page_up, ctrl_page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
@@ -619,6 +643,8 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (eq(key, "1;3B")) return .reorder_down;
         if (eq(key, "5~")) return .page_up;
         if (eq(key, "6~")) return .page_down;
+        if (initial == '[' and (eq(key, "5;5~") or eq(key, "5^"))) return .ctrl_page_up;
+        if (initial == '[' and (eq(key, "6;5~") or eq(key, "6^"))) return .ctrl_page_down;
         if (eq(key, "3~")) return .delete;
         if (initial == '[' and eq(key, "3;2~")) return .delete;
         if (initial == '[' and (eq(key, "3;3~") or eq(key, "100;3u"))) return .delete_word_forward;
@@ -701,7 +727,14 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         }
         var shortcut = keys.Key.control(b);
         const action: Action = switch (b) {
-            0x1b => try escape(reader, &shortcut),
+            0x1b => blk: {
+                const escaped = try escape(reader, &shortcut);
+                break :blk switch (escaped) {
+                    .ctrl_page_up => .page_up,
+                    .ctrl_page_down => .page_down,
+                    else => escaped,
+                };
+            },
             '\r', '\n' => {
                 try frame.paint(io, &buf, opts, block, true);
                 return buf.submit(a);
@@ -781,8 +814,8 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         if (action != .yank_pop) edits.yanked = null;
         if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
         switch (action) {
-            .ignore, .reorder_up, .reorder_down => {},
-            .page_up, .page_down => buf.stepLogicalPage(action == .page_up, opts.rows),
+            .ignore, .ctrl_page_up, .ctrl_page_down, .reorder_up, .reorder_down => {},
+            .page_up, .page_down => buf.stepPage(action == .page_up, opts),
             .jump_forward, .jump_backward => if (jump == null and !buf.masked) {
                 pending_jump = if (action == .jump_forward) .forward else .backward;
             },
@@ -800,7 +833,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             .previous_word => buf.cursor = previousWord(buf.bytes.items, buf.cursor),
             .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
             .older, .newer => if (buf.literal) {
-                buf.vertical(action == .older);
+                if (!buf.stepVisualRows(action == .older, opts, 1)) buf.vertical(action == .older);
             } else if (!block) {
                 edits.clear(a);
                 try buf.recall(a, opts.history, action == .older, budget);
