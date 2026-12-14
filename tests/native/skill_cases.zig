@@ -118,7 +118,7 @@ fn inventory(ctx: *Case) !void {
         try eql("r&d", try xmlText(ctx, try takeTag(ctx, &skill, "name")));
         try eql(description, try xmlText(ctx, try takeTag(ctx, &skill, "description")));
         const location = try xmlText(ctx, try takeTag(ctx, &skill, "location"));
-        const actual = try ctx.path(path);
+        const actual = try std.fs.path.join(ctx.a, &.{ ctx.root, "agent", "skills", "r&d", "SKILL.md" });
         try eql(actual, location);
         try expect(std.mem.trim(u8, skill, " \r\n\t").len == 0);
     }

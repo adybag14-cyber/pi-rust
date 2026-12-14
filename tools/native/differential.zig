@@ -18,29 +18,49 @@ fn add(ctx: Context, cases: *Outcomes, name: []const u8, verdict: Result) !void 
     if (!nameIsClean(name)) return error.InvalidCaseIdentifier;
     const slot = try cases.getOrPut(ctx.a, name);
     if (slot.found_existing) {
-        std.debug.print("duplicate case identifier: {s}\n", .{name});
+        if (!@import("builtin").is_test) std.debug.print("duplicate case identifier: {s}\n", .{name});
         return error.DuplicateCaseIdentifier;
     }
     slot.value_ptr.* = verdict;
 }
 
+fn legacyOutcome(value: []const u8) !Result {
+    const outcome = c.trim(value);
+    if (c.eql(outcome, "ok")) return .{ .status = .passed };
+    if (c.hasPrefix(outcome, "skipped '") and c.hasSuffix(outcome, "'")) {
+        const reason = outcome["skipped '".len .. outcome.len - 1];
+        if (reason.len == 0) return error.MissingSkipReason;
+        return .{ .status = .skipped, .skip_reason = reason };
+    }
+    if (c.eql(outcome, "FAIL") or c.eql(outcome, "ERROR")) return .{ .status = .failed };
+    return error.InvalidLegacyVerdict;
+}
+
 fn readLegacy(ctx: Context, raw: []const u8) !Outcomes {
     var cases: Outcomes = .empty;
     var lines = c.lines(raw);
+    var docstring_case: ?[]const u8 = null;
     while (lines.next()) |raw_line| {
         const line = c.trim(raw_line);
+        if (docstring_case) |name| {
+            // unittest puts a non-empty test docstring on a second line
+            // before the result separator; no other line may intervene.
+            const sep = std.mem.lastIndexOf(u8, line, " ... ") orelse return error.MissingDocstringVerdict;
+            if (sep == 0) return error.MissingTestDocstring;
+            try add(ctx, &cases, name, try legacyOutcome(line[sep + " ... ".len ..]));
+            docstring_case = null;
+            continue;
+        }
         if (!c.hasPrefix(line, "test_")) continue;
-        const name = (try c.splitAt(line, " (")).before;
-        const outcome = (try c.splitAt(line, ") ... ")).after;
-        if (c.eql(outcome, "ok")) try add(ctx, &cases, name, .{ .status = .passed }) else if (c.hasPrefix(outcome, "skipped '") and c.hasSuffix(outcome, "'")) {
-            const reason = outcome["skipped '".len .. outcome.len - 1];
-            if (reason.len == 0) return error.MissingSkipReason;
-            try add(ctx, &cases, name, .{ .status = .skipped, .skip_reason = reason });
-        } else if (c.eql(outcome, "FAIL") or c.eql(outcome, "ERROR"))
-            try add(ctx, &cases, name, .{ .status = .failed })
-        else
-            return error.InvalidLegacyVerdict;
+        const fields = try c.splitAt(line, " (");
+        if (c.hasSuffix(fields.after, ")")) {
+            docstring_case = fields.before;
+            continue;
+        }
+        const outcome = (try c.splitAt(fields.after, ") ... ")).after;
+        try add(ctx, &cases, fields.before, try legacyOutcome(outcome));
     }
+    if (docstring_case != null) return error.MissingDocstringVerdict;
     return cases;
 }
 
@@ -111,11 +131,14 @@ test "case log parsers distinguish exact skips and reject duplicate names" {
     const legacy = try readLegacy(ctx,
         \\test_a (__main__.Cli.test_a) ... ok
         \\test_b (__main__.Cli.test_b) ... skipped 'PTY-backed terminal color test'
+        \\test_c (__main__.Cli.test_c)
+        \\Has a descriptive name on a separate line. ... ok
         \\
     );
-    const native = try readNative(ctx, "PASS test_a\r\nSKIP test_b: PTY-backed terminal color test\r\n");
-    try std.testing.expectEqual(@as(usize, 2), legacy.count());
-    try std.testing.expectEqual(@as(usize, 2), native.count());
+    const native = try readNative(ctx, "PASS test_a\r\nSKIP test_b: PTY-backed terminal color test\r\nPASS test_c\r\n");
+    try std.testing.expectEqual(@as(usize, 3), legacy.count());
+    try std.testing.expectEqual(@as(usize, 3), native.count());
     try std.testing.expectEqualStrings(legacy.get("test_b").?.skip_reason, native.get("test_b").?.skip_reason);
+    try std.testing.expectError(error.MissingDocstringVerdict, readLegacy(ctx, "test_a (__main__.Cli.test_a)\n"));
     try std.testing.expectError(error.DuplicateCaseIdentifier, readNative(ctx, "PASS test_a\nPASS test_a\n"));
 }

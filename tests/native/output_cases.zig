@@ -27,19 +27,38 @@ fn brokenPipe() !struct { source: File, sink: File } {
 fn observe(ctx: *Case, args: []const []const u8) !struct { term: std.process.Child.Term, stderr: []const u8 } {
     const io = ctx.io;
     const handles = try brokenPipe();
-    // No other thread possesses a copy of the read end.
-    handles.source.close(io);
+    var source: ?File = handles.source;
+    defer if (source) |end| end.close(io);
+    if (builtin.os.tag != .windows) {
+        source.?.close(io);
+        source = null;
+    }
     defer handles.sink.close(io);
     var child = try std.process.spawn(io, .{
         .argv = args,
         .cwd = .{ .path = ctx.root },
         .environ_map = &ctx.env,
-        .stdin = .ignore,
+        .stdin = if (builtin.os.tag == .windows) .pipe else .ignore,
         .stdout = .{ .file = handles.sink },
         .stderr = .pipe,
         .create_no_window = true,
     });
     defer proc.cleanup(&child, io);
+    if (builtin.os.tag == .windows) {
+        // Windows may reject an attempt to duplicate an already broken
+        // pipe into a child. In that case the dummy input remains blocked
+        // until after the inherited stdout pipe has no reader.
+        source.?.close(io);
+        source = null;
+        const input = child.stdin orelse return error.MissingFixtureInputPipe;
+        input.writeStreamingAll(io, "private-input-value\n") catch |err| switch (err) {
+            error.BrokenPipe => {},
+            else => return err,
+        };
+        input.close(io);
+        child.stdin = null;
+    }
+
     var storage: Io.File.MultiReader.Buffer(1) = undefined;
     var capture: Io.File.MultiReader = undefined;
     capture.init(ctx.a, io, storage.toStreams(), &.{child.stderr.?});
@@ -77,7 +96,8 @@ fn closedOutput(ctx: *Case) !void {
         &.{ "-p", "--stream" },
         &.{ "-p", "--stream", "--request-timeout-ms", "2000" },
     }) |extra| {
-        const args = try std.mem.concat(ctx.a, []const u8, &.{ lead, extra, &.{"private-input-value"} });
+        const positional: []const []const u8 = if (builtin.os.tag == .windows) &.{} else &.{"private-input-value"};
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ lead, extra, positional });
         const result = try observe(ctx, args);
         try std.testing.expect(result.term != .exited or result.term.exited != 0);
         try std.testing.expect(!(try ctx.exists("must-not-exist")));
