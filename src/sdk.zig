@@ -52,6 +52,27 @@ pub const resolveModelReference = @import("coding_agent/model_reference.zig").re
 pub const ReadTool = enum { read, grep, find, ls };
 pub const ToolSet = std.enums.EnumSet(ReadTool);
 
+/// Optional context-accounting hints for a caller-supplied model. They
+/// never enable automatic compaction or change the model's context window.
+pub const ModelContextBudget = struct {
+    reserve_tokens: ?usize = null,
+    keep_recent_tokens: ?usize = null,
+
+    fn valid(self: ModelContextBudget) bool {
+        if (self.reserve_tokens) |reserve| if (reserve > 1_000_000_000) return false;
+        if (self.keep_recent_tokens) |keep| if (keep == 0 or keep > 1_000_000_000) return false;
+        return true;
+    }
+
+    fn apply(self: ModelContextBudget, base: agent.budget.Policy, model_window: ?usize) agent.budget.Policy {
+        var policy = base;
+        policy.model_window = model_window;
+        if (self.reserve_tokens) |reserve| policy.reserve_tokens = reserve;
+        if (self.keep_recent_tokens) |keep| policy.keep_recent_tokens = keep;
+        return policy;
+    }
+};
+
 /// Injected client, not a provider lookup. Keep the client alive until
 /// replacement or deinit. All metadata and cost tiers are copied on success.
 pub const Model = struct {
@@ -61,6 +82,7 @@ pub const Model = struct {
     api: []const u8,
     cost: ?ai.pricing.Rates = null,
     model_window: ?usize = null,
+    context_budget: ModelContextBudget = .{},
     supports_images: bool = false,
     /// Optional prompt guidance to apply when selecting this model.
     /// Null preserves the session's current setting.
@@ -71,6 +93,7 @@ pub const Model = struct {
             if (!agent.session.validLabel(field)) return error.InvalidModelIdentity;
         }
         if (self.model_window == 0) return error.InvalidContextWindow;
+        if (!self.context_budget.valid()) return error.InvalidModelContextBudget;
         var copy = self;
         copy.provider = try a.dupe(u8, self.provider);
         copy.api = try a.dupe(u8, self.api);
@@ -616,6 +639,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .memory = owned,
         .model_memory = model_memory,
         .base_system = base,
+        .base_compaction = options.compaction,
         .guided_system = system,
         .thinking_level = level,
         .granted_tools = granted,
@@ -641,6 +665,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
 /// Do not mutate fields directly.
 pub const AgentSession = struct {
     base_system: []const u8,
+    base_compaction: agent.budget.Policy = .{},
     guided_system: ?[]u8,
     thinking_level: []const u8,
     gpa: Allocator,
@@ -1034,7 +1059,7 @@ pub const AgentSession = struct {
         cfg.model = selected.model;
         cfg.api = selected.api;
         cfg.price_book = if (selected.cost) |rates| .{ .rates = rates, .source = .local } else null;
-        cfg.compaction.model_window = selected.model_window;
+        cfg.compaction = selected.context_budget.apply(self.base_compaction, selected.model_window);
         cfg.model_blocks_images = !selected.supports_images;
         // Never replay provider-private bytes across injected clients,
         // even when their public provider/API/model identities coincide.
@@ -2627,4 +2652,56 @@ test "tree navigation matches independent ancestor sets across roots and sibling
         try t.expectEqual(0, leaving);
         if (cursor) |i| try t.expectEqualStrings(ids[i], plan.common_ancestor.?) else try t.expect(plan.common_ancestor == null);
     }
+}
+
+test "SDK model context budgets are explicit, bounded, and not sticky" {
+    const t = std.testing;
+    const a = t.allocator;
+    var left = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"unused left reply\"}]");
+    defer left.deinit(a);
+    var right = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"unused right reply\"}]");
+    defer right.deinit(a);
+    var session = try createAgentSession(a, t.io, .{
+        .client = left.client(),
+        .provider = "local",
+        .api = "mock",
+        .model = "original",
+        .compaction = .{ .context_window = 8000, .reserve_tokens = 200, .keep_recent_tokens = 400 },
+        .tools = &.{.read},
+    });
+    defer session.deinit();
+    const bounded: Model = .{
+        .client = right.client(),
+        .provider = "local",
+        .api = "mock",
+        .model = "bounded",
+        .model_window = 4096,
+        .context_budget = .{ .reserve_tokens = 600 },
+    };
+    const plain: Model = .{ .client = left.client(), .provider = "local", .api = "mock", .model = "plain" };
+    try session.setScopedModels(&.{ bounded, plain });
+    try t.expectEqualStrings("bounded", (try session.cycleModel(.next)).?.model);
+    const policy = try session.contextUsage();
+    try t.expectEqual(4096, policy.contextWindow.?);
+    try t.expectEqual(600, policy.reserveTokens);
+    try t.expectEqual(400, policy.keepRecentTokens);
+    try t.expect(!session.state().auto_compact);
+    var forbidden = plain;
+    forbidden.thinking_level = "high";
+    forbidden.context_budget.keep_recent_tokens = 0;
+    try t.expectError(error.InvalidModelContextBudget, session.setModel(forbidden));
+    try t.expectError(error.InvalidModelContextBudget, session.setScopedModels(&.{forbidden}));
+    forbidden.context_budget = .{ .reserve_tokens = 1_000_000_001 };
+    try t.expectError(error.InvalidModelContextBudget, session.setModel(forbidden));
+    try t.expectEqualStrings("off", session.state().thinking_level);
+    try t.expectEqualStrings("bounded", session.currentModel().?.model);
+    try t.expectEqual(600, (try session.contextUsage()).reserveTokens);
+    try t.expectEqualStrings("plain", (try session.cycleModel(.next)).?.model);
+    const reset = try session.contextUsage();
+    try t.expectEqual(8000, reset.contextWindow.?);
+    try t.expectEqual(200, reset.reserveTokens);
+    try t.expectEqual(400, reset.keepRecentTokens);
+    try t.expect(session.getGrantedTools().contains(.read));
+    try t.expectEqual(0, try session.getEntryCount());
+    try t.expectEqual(0, left.index + right.index);
 }
