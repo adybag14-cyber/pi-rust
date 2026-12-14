@@ -18,26 +18,38 @@ pub const Node = struct {
     user_turn: bool = false,
     tool_result: bool = false,
     labeled: bool = false,
+    bookkeeping: bool = false,
+    empty_assistant: bool = false,
 };
 
-const Filter = enum {
+pub const Filter = enum {
     all,
+    default,
     no_tools,
     users,
     labeled,
 
-    fn includes(self: Filter, node: Node) bool {
+    pub fn fromConfig(raw: []const u8) !Filter {
+        const tags = .{ .{ "all", .all }, .{ "default", .default }, .{ "no-tools", .no_tools }, .{ "user-only", .users }, .{ "labeled-only", .labeled } };
+        inline for (tags) |pair| if (std.mem.eql(u8, raw, pair[0])) return pair[1];
+        return error.InvalidTreeFilterMode;
+    }
+
+    fn includes(self: Filter, node: Node, configured: bool) bool {
+        if (configured and node.empty_assistant) return false;
         return switch (self) {
             .all => true,
-            .no_tools => !node.tool_result,
+            .default => !node.bookkeeping,
+            .no_tools => !node.tool_result and (!configured or !node.bookkeeping),
             .users => node.user_turn,
             .labeled => node.labeled,
         };
     }
 
-    fn next(self: Filter) Filter {
+    fn next(self: Filter, configured: bool) Filter {
         return switch (self) {
-            .all => .no_tools,
+            .all => if (configured) .default else .no_tools,
+            .default => .no_tools,
             .no_tools => .users,
             .users => .labeled,
             .labeled => .all,
@@ -68,6 +80,8 @@ const Menu = struct {
     show_paths: bool = false,
     by_match: bool = false,
     mode: Filter = .all,
+    initial_mode: Filter = .all,
+    configured_tree: bool = false,
     checked: ?[]bool = null,
     order: ?[]usize = null,
     model_items: ?[]const model_search.Item = null,
@@ -77,6 +91,10 @@ const Menu = struct {
     pos: usize = 0,
     query: [128]u8 = undefined,
     len: usize = 0,
+
+    fn canFold(self: Menu) bool {
+        return self.mode == .all or self.mode == .default;
+    }
 
     fn filter(self: *Menu) void {
         self.pos = 0;
@@ -97,8 +115,8 @@ const Menu = struct {
             if (i < hidden_until) continue;
             // Search the entire transcript, including collapsed branches.
             if (self.tree) |nodes| {
-                if (!self.mode.includes(nodes[i])) continue;
-                if (self.len == 0 and self.mode == .all and nodes[i].folded) hidden_until = nodes[i].end;
+                if (!self.mode.includes(nodes[i], self.configured_tree)) continue;
+                if (self.len == 0 and self.canFold() and nodes[i].folded) hidden_until = nodes[i].end;
             }
             if (self.saved) |rows| if (self.named_only and !rows[i].named) continue;
             if (self.len > 0) {
@@ -157,7 +175,7 @@ const Menu = struct {
         if (self.count == 0) return;
         const row = self.matches[self.pos];
         const node = &tree[row];
-        if (self.len == 0 and self.mode == .all and row + 1 < node.end and right == node.folded) {
+        if (self.len == 0 and self.canFold() and row + 1 < node.end and right == node.folded) {
             const anchor = self.pos;
             node.folded = !node.folded;
             self.filter();
@@ -202,7 +220,7 @@ const Menu = struct {
             var gutter: []const u8 = "";
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
-                gutter = if (node.end <= row + 1 or self.mode != .all or self.len != 0) "  " else if (node.folded) "+ " else "- ";
+                gutter = if (node.end <= row + 1 or !self.canFold() or self.len != 0) "  " else if (node.folded) "+ " else "- ";
             };
             if (index) |row| if (self.checked) |checked| {
                 gutter = if (checked[row]) "[x] " else "[ ] ";
@@ -239,12 +257,18 @@ const Menu = struct {
 
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
-        self.mode = .all;
+        self.mode = self.initial_mode;
         self.named_only = false;
         self.show_paths = false;
         self.by_match = false;
         self.filter();
-        self.pos = @min(initial, self.count -| 1);
+        if (self.configured_tree) {
+            // Initial is an original preorder row, not a filtered position.
+            // Keep it if visible; otherwise choose the nearest remaining row.
+            while (self.pos + 1 < self.count and self.matches[self.pos] < initial) self.pos += 1;
+        } else {
+            self.pos = @min(initial, self.count -| 1);
+        }
         var first = true;
         while (true) {
             if (io) |channel| {
@@ -294,7 +318,7 @@ const Menu = struct {
                 },
                 0x14 => self.filterTree(.no_tools),
                 0x0c => self.filterTree(.labeled),
-                0x0f => self.filterTree(self.mode.next()),
+                0x0f => self.filterTree(self.mode.next(self.configured_tree)),
                 0x15 => {
                     if (self.tree != null and self.len == 0) {
                         self.filterTree(.users);
@@ -365,6 +389,7 @@ pub fn select(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, label
 pub const Layout = union(enum) {
     flat,
     tree: []Node,
+    tree_with_filter: struct { nodes: []Node, initial: Filter },
     saved: []Saved,
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
@@ -373,7 +398,12 @@ pub const Layout = union(enum) {
 };
 
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
-    const tree = if (layout == .tree) layout.tree else null;
+    const tree = switch (layout) {
+        .tree => |nodes| nodes,
+        .tree_with_filter => |selection| selection.nodes,
+        else => null,
+    };
+    const configured_tree = layout == .tree_with_filter;
     const saved = if (layout == .saved) layout.saved else null;
     if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
     const checked = switch (layout) {
@@ -421,6 +451,8 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .labels = labels,
         .matches = matches,
         .tree = tree,
+        .initial_mode = if (configured_tree) layout.tree_with_filter.initial else .all,
+        .configured_tree = configured_tree,
         .checked = checked,
         .saved = saved,
         .order = order,
@@ -631,4 +663,38 @@ test "model relevance returns original positions and leaves hidden rows alone" {
     menu.filter();
     try t.expectEqual(@as(usize, 0), menu.count);
     try t.expectEqualSlices(bool, &.{ true, false, true }, &enabled);
+}
+
+test "configured tree modes filter metadata without replacing the underlying entry indices" {
+    var indices: [6]usize = undefined;
+    var nodes = [_]Node{
+        .{ .parent = null, .end = 6, .user_turn = true },
+        .{ .parent = 0, .end = 2, .tool_result = true },
+        .{ .parent = 0, .end = 3, .bookkeeping = true },
+        .{ .parent = 0, .end = 4, .empty_assistant = true },
+        .{ .parent = 0, .end = 5, .labeled = true },
+        .{ .parent = 0, .end = 6 },
+    };
+    var menu: Menu = .{ .labels = &.{ "root", "tool", "metadata", "empty", "labeled", "active" }, .matches = &indices, .tree = &nodes, .mode = .default, .configured_tree = true };
+    menu.filter();
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 4, 5 }, menu.matches[0..menu.count]);
+    menu.filterTree(.no_tools);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 4, 5 }, menu.matches[0..menu.count]);
+    menu.filterTree(.labeled);
+    try std.testing.expectEqualSlices(usize, &.{4}, menu.matches[0..menu.count]);
+    menu.filterTree(.all);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 4, 5 }, menu.matches[0..menu.count]);
+    menu.configured_tree = false;
+    menu.filterTree(.all);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4, 5 }, menu.matches[0..menu.count]);
+    try std.testing.expectEqual(Filter.default, Filter.all.next(true));
+    try std.testing.expectEqual(Filter.no_tools, Filter.all.next(false));
+    try std.testing.expectEqual(Filter.users, try Filter.fromConfig("user-only"));
+    try std.testing.expectError(error.InvalidTreeFilterMode, Filter.fromConfig("tool-only"));
+    menu.configured_tree = true;
+    nodes[0].labeled = true;
+    nodes[5].labeled = true;
+    menu.initial_mode = .labeled;
+    var input = Io.Reader.fixed("\r");
+    try std.testing.expectEqual(@as(?usize, 4), try menu.choose(std.testing.allocator, &input, null, 80, 4));
 }

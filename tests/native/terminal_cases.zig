@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
+    .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
@@ -364,4 +365,18 @@ fn reloadAtomic(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "f9 -> /help"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "reloaded-custom"));
+}
+
+fn configuredTree(ctx: *Case) !void {
+    const startup = "{\"treeFilterMode\":\"labeled-only\"}";
+    const project = "{\"treeFilterMode\":\"all\"}";
+    try ctx.write("agent/settings.json", startup);
+    try ctx.write(".pi/settings.json", project);
+    try ctx.answers(&.{ "root answer", "first", "other", "final" });
+    const output = try run(ctx, "root\rleft\r/label m4 branch-one\r/tree m2\rright\r/tree\r\r" ++ "last\r/quit\r", false);
+    try std.testing.expectEqualStrings(try property(ctx, "first", "id"), try property(ctx, "last", "parentId"));
+    try std.testing.expectEqualStrings(try property(ctx, "right", "parentId"), try property(ctx, "left", "parentId"));
+    try std.testing.expectEqualStrings(startup, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(project, try ctx.read(".pi/settings.json"));
+    try Case.contains(output, "Branch selected.");
 }

@@ -23,6 +23,7 @@ pub const Settings = struct {
     session_dir: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
+    tree_filter: ?@import("../tui/picker.zig").Filter = null,
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     model_preferences: std.StringArrayHashMapUnmanaged(ModelPreference) = .empty,
@@ -151,6 +152,7 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.theme = name;
     }
     if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
+    if (obj.get("treeFilterMode")) |v| s.tree_filter = try @import("../tui/picker.zig").Filter.fromConfig(try string(v));
     if (obj.get("sessionDir")) |v| {
         const path = try gpa.dupe(u8, try string(v));
         if (s.session_dir) |old| gpa.free(old);
