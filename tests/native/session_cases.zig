@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_label_clear_and_invalid_values_leave_tree_and_leaf_intact", labelClear },
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
+    .{ "test_rpc_context_counts_match_active_messages_after_branch_selection", contextCounts },
     .{ "test_exact_session_ids_create_resume_and_fork_without_prefix_or_case_confusion", exactIds },
 };
 
@@ -108,6 +109,42 @@ fn unmatched(ctx: *Case) !void {
     try Case.contains(ran.stderr, "UnmatchedToolResult");
     try std.testing.expectEqual(@as(usize, 0), (try server.finish()).len);
     try std.testing.expectEqualStrings(before, try ctx.read("bad.jsonl"));
+}
+
+fn contextCounts(ctx: *Case) !void {
+    try ctx.write("native.jsonl",
+        \\{"type":"header","id":"count-fixture","cwd":".","tipId":"recent"}
+        \\{"type":"message","id":"q","parentId":null,"role":"user","content":"root"}
+        \\{"type":"message","id":"old","parentId":"q","role":"assistant","content":"longer"}
+        \\{"type":"message","id":"older","parentId":"old","role":"user","content":"old continuation"}
+        \\{"type":"message","id":"recent","parentId":"q","role":"assistant","content":"shorter"}
+        \\{"type":"message","id":"digest","parentId":null,"role":"user","content":"summary","piZigEntryKind":"summary"}
+        \\{"type":"message","id":"replayed","parentId":"digest","role":"assistant","content":"retained reply","piZigEntryKind":"replay"}
+        \\
+    );
+    const replies = try ctx.rpc(
+        \\{"type":"get_state"}
+        \\{"type":"get_messages"}
+        \\{"type":"set_leaf","entryId":"older"}
+        \\{"type":"get_state"}
+        \\{"type":"get_messages"}
+        \\{"type":"set_leaf","entryId":"replayed"}
+        \\{"type":"get_state"}
+        \\{"type":"get_messages"}
+        \\{"type":"get_entries"}
+        \\
+    , &.{ "--session", "native.jsonl" });
+    try std.testing.expectEqual(@as(usize, 9), replies.len);
+    try std.testing.expect(try Case.truth(replies[2], "success"));
+    try std.testing.expect(try Case.truth(replies[5], "success"));
+    for ([_]usize{ 0, 3, 6 }, [_]usize{ 2, 3, 2 }) |i, expected| {
+        const state = try Case.data(replies[i]);
+        const messages = (try Case.field(try Case.data(replies[i + 1]), "messages")).array.items;
+        try std.testing.expectEqual(expected, messages.len);
+        try std.testing.expectEqual(@as(i64, @intCast(messages.len)), try Case.number(state, "messageCount"));
+    }
+    const retained = (try Case.field(try Case.data(replies[8]), "entries")).array.items;
+    try std.testing.expectEqual(@as(usize, 6), retained.len);
 }
 
 fn timestampShape(ts: []const u8) !void {

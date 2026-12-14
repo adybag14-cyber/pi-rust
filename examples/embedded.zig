@@ -3,11 +3,18 @@ const std = @import("std");
 const pi = @import("pi_zig");
 
 const View = struct {
+    session: *pi.sdk.AgentSession,
     chunks: usize = 0,
+    count_busy: usize = 0,
 
     fn observe(context: ?*anyopaque, event: pi.sdk.Event) void {
         const view: *View = @ptrCast(@alignCast(context.?));
-        if (event.kind == .text_delta) view.chunks += 1;
+        if (event.kind != .text_delta) return;
+        view.chunks += 1;
+        _ = view.session.getMessageCount() catch |err| {
+            if (err == error.AgentBusy) view.count_busy += 1;
+            return;
+        };
     }
 };
 
@@ -45,11 +52,11 @@ pub fn main(init: std.process.Init) !void {
     defer pending.deinit();
     if (pending.steering.len != 0 or pending.follow_up.len != 0) return error.UnexpectedQueuedDraft;
 
-    var view = View{};
+    var view = View{ .session = &session };
     const subscription = try session.subscribe(.{ .receive = View.observe, .context = &view });
     var first = try session.prompt("Say hello.", null);
     defer first.deinit(a);
-    if (view.chunks != 2 or !std.mem.eql(u8, first.final_text, "Hello Zig")) return error.StreamMismatch;
+    if (view.chunks != 2 or view.count_busy != 2 or !std.mem.eql(u8, first.final_text, "Hello Zig")) return error.StreamMismatch;
     // Pin the append cursor before the next prompt. Never keep a borrowed
     // state().active_leaf slice across a mutation.
     var cursor = (try session.getLeafEntry(a)) orelse return error.MissingEntry;
@@ -67,6 +74,7 @@ pub fn main(init: std.process.Init) !void {
     // returns a draft to review; it never makes a third provider request.
     var transcript = try session.getMessages(a);
     defer transcript.deinit();
+    if (try session.getMessageCount() != transcript.entries.len) return error.ContextCountMismatch;
     var choices = try session.getUserMessagesForForking(a);
     defer choices.deinit();
     if (choices.messages.len != 2) return error.ForkChoicesMismatch;
@@ -117,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
     defer move.deinit();
     const editor = move.editor_text orelse return error.MissingDraft;
     if (!std.mem.eql(u8, editor, "Say hello.") or session.state().active_leaf != null or
-        try session.getEntryCount() != 4) return error.NavigationMismatch;
+        try session.getEntryCount() != 4 or try session.getMessageCount() != 0) return error.NavigationMismatch;
 
     // A range's text is separate from its human-readable notice.
     var page = try pi.sdk.previewRead(a, "first\r\nsecond", .{ .limit = 1 });

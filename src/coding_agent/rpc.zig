@@ -442,7 +442,7 @@ pub const Server = struct {
                 .autoCompactionEnabled = self.live.agent_cfg.auto_compact,
                 .autoRetryEnabled = self.live.agent_cfg.retry.enabled,
                 .isRetrying = self.queue.retrying.load(.acquire),
-                .messageCount = if (running) self.queue.message_count.load(.acquire) else (try self.store.session.branchEntries(arena)).len,
+                .messageCount = if (running) self.queue.message_count.load(.acquire) else try self.store.session.branchEntryCountAt(null),
                 .pendingMessageCount = self.queue.count(),
             });
         }

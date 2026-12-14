@@ -516,6 +516,21 @@ pub const Session = struct {
         return self.branchEntriesAt(gpa, null);
     }
 
+    /// Count exactly the ancestry walked by branchEntriesAt, without
+    /// allocating a second array for callers that only need a count.
+    pub fn branchEntryCountAt(self: *const Session, from: ?[]const u8) !usize {
+        if (from) |id| if (!self.index.contains(id)) return error.UnknownEntry;
+        var current: ?[]const u8 = if (from) |id| id else self.lastEntryId();
+        var count: usize = 0;
+        while (current) |id| {
+            const item = self.entry(id) orelse return error.InvalidSession;
+            if (count >= self.entries.items.len) return error.InvalidSession;
+            count += 1;
+            current = item.parent_id;
+        }
+        return count;
+    }
+
     /// Caller owns the list, not the referenced entries. Selecting an
     /// inactive ancestor is a read and must not move the session tip.
     pub fn branchEntriesAt(self: *const Session, gpa: std.mem.Allocator, from: ?[]const u8) ![]const *const SessionEntry {
@@ -1778,6 +1793,27 @@ test "session save then load roundtrip" {
     try std.testing.expectEqualStrings("hello", loaded.entries.items[0].content);
     try std.testing.expectEqualStrings("assistant", loaded.entries.items[1].role);
     try std.testing.expectEqualStrings(user_id, loaded.entries.items[1].parent_id.?);
+}
+
+test "count the active branch without copying archived messages" {
+    const t = std.testing;
+    const a = t.allocator;
+    var s = try Session.init(a, "counts", ".");
+    defer s.deinit();
+    try t.expectEqual(@as(usize, 0), try s.branchEntryCountAt(null));
+    try t.expectError(error.UnknownEntry, s.branchEntryCountAt("missing"));
+    const root = try s.appendMessage(null, "user", "first", null, null);
+    const middle = try s.appendMessage(root, "assistant", "reply", null, null);
+    const older = try s.appendMessage(middle, "user", "older branch", null, null);
+    const live = try s.appendMessage(root, "assistant", "other branch", null, null);
+    try t.expectEqual(@as(usize, 4), s.entries.items.len);
+    try t.expectEqual(@as(usize, 2), try s.branchEntryCountAt(null));
+    try t.expectEqual(@as(usize, 3), try s.branchEntryCountAt(older));
+    try t.expectEqualStrings(live, s.lastEntryId().?);
+    try s.setTip(older);
+    const visible = try s.branchEntries(a);
+    defer a.free(visible);
+    try t.expectEqual(visible.len, try s.branchEntryCountAt(null));
 }
 
 test "session fork copies branch" {

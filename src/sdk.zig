@@ -779,9 +779,7 @@ pub const AgentSession = struct {
         const images = try self.prepare(scratch.allocator(), input);
         self.running = true;
         defer self.finishDelivery();
-        const branch = try self.store.session.branchEntries(self.gpa);
-        defer self.gpa.free(branch);
-        self.queue.begin(branch.len);
+        self.queue.begin(try self.store.session.branchEntryCountAt(null));
         defer self.queue.finish();
         var config = self.config;
         config.inbox = &self.queue;
@@ -904,6 +902,13 @@ pub const AgentSession = struct {
         if (self.running) return error.AgentBusy;
         const current = &self.store.session;
         return SessionTree.snapshot(allocator, current.entries.items, current.lastEntryId());
+    }
+
+    /// Count the same active ancestry as getMessages without allocating a
+    /// snapshot or copying content. Includes active summary/replay entries.
+    pub fn getMessageCount(self: *AgentSession) !usize {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.branchEntryCountAt(null);
     }
 
     /// Includes inactive branches and compaction projections, not the header.
