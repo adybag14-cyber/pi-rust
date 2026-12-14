@@ -814,11 +814,24 @@ pub const AgentSession = struct {
         return self.queue.modeFor(kind);
     }
 
-    pub fn getQueue(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
+    fn copyQueue(self: *AgentSession, allocator: Allocator, clear_after_copy: bool) !QueueSnapshot {
         var memory = std.heap.ArenaAllocator.init(allocator);
         errdefer memory.deinit();
-        const snapshot = try self.queue.snapshot(memory.allocator(), false);
+        const snapshot = try self.queue.snapshot(memory.allocator(), clear_after_copy);
         return .{ .memory = memory, .steering = snapshot.steering, .follow_up = snapshot.followUp };
+    }
+
+    /// Owned text-only copy. Call deinit when finished.
+    pub fn getQueue(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
+        return self.copyQueue(allocator, false);
+    }
+
+    /// Atomically take pending steering and follow-up texts in admission order.
+    /// Useful for restoring drafts in a UI. A failed allocation leaves both
+    /// queues unchanged. This does not interrupt the active turn, and can be
+    /// called from a listener. Attachments are never returned. Call deinit.
+    pub fn takePendingQueue(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
+        return self.copyQueue(allocator, true);
     }
 
     pub fn abort(self: *AgentSession) bool {
@@ -1727,6 +1740,68 @@ test "SDK validates opt-ins and copies an image queue without exposing payloads"
     defer t.allocator.free(json);
     try t.expectEqual(2, std.mem.count(u8, json, "omitted from history"));
     try t.expect(std.mem.indexOf(u8, json, "R0lGODlh") == null);
+}
+
+test "SDK atomically takes pending draft text without consuming the active turn" {
+    const t = std.testing;
+    const Fixture = struct {
+        session: *AgentSession,
+        removed: ?QueueSnapshot = null,
+        failed: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, e: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (e.kind != .user or self.removed != null or self.failed != null) return;
+            self.check() catch |err| {
+                self.failed = err;
+            };
+        }
+
+        fn check(self: *@This()) !void {
+            try self.session.steer("earlier α draft");
+            try self.session.queueInput(.steer, .{ .text = "second draft", .images = &.{"GIF89a0000"} });
+            try self.session.followUp("later draft");
+            try self.session.queueInput(.followUp, .{ .images = &.{"GIF89a0000"} });
+            var zero: [0]u8 = undefined;
+            var no_space = std.heap.FixedBufferAllocator.init(&zero);
+            try t.expectError(error.OutOfMemory, self.session.takePendingQueue(no_space.allocator()));
+            try t.expectEqual(@as(usize, 4), self.session.pending());
+            var seen = try self.session.getQueue(t.allocator);
+            defer seen.deinit();
+            try t.expectEqualStrings("earlier α draft", seen.steering[0]);
+            try t.expectEqualStrings("second draft", seen.steering[1]);
+            try t.expectEqualStrings("later draft", seen.follow_up[0]);
+            try t.expectEqualStrings("", seen.follow_up[1]);
+            self.removed = try self.session.takePendingQueue(t.allocator);
+            try t.expectEqual(@as(usize, 0), self.session.pending());
+            try t.expect(self.session.state().running);
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator,
+        \\[{"content":"only current reply","expect":{"last_images":0,"last_contains":"original prompt"}}]
+    );
+    defer mock.deinit(t.allocator);
+    var session = try createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .allow_images = true });
+    defer session.deinit();
+    var fixture = Fixture{ .session = &session };
+    defer if (fixture.removed) |*snapshot| snapshot.deinit();
+    var result = try session.prompt("original prompt", .{ .context = &fixture, .receive = Fixture.receive });
+    defer result.deinit(t.allocator);
+    if (fixture.failed) |err| return err;
+    try t.expectEqual(@as(usize, 1), result.turns);
+    try t.expectEqualStrings("only current reply", result.final_text);
+    const removed = fixture.removed orelse return error.MissingQueueSnapshot;
+    try t.expectEqual(@as(usize, 2), removed.steering.len);
+    try t.expectEqual(@as(usize, 2), removed.follow_up.len);
+    try t.expectEqualStrings("earlier α draft", removed.steering[0]);
+    try t.expectEqualStrings("second draft", removed.steering[1]);
+    try t.expectEqualStrings("later draft", removed.follow_up[0]);
+    try t.expectEqualStrings("", removed.follow_up[1]);
+    var now_empty = try session.takePendingQueue(t.allocator);
+    defer now_empty.deinit();
+    try t.expectEqual(@as(usize, 0), now_empty.steering.len + now_empty.follow_up.len);
+    const stats = try session.stats();
+    try t.expectEqual(@as(usize, 1), stats.userMessages);
 }
 
 test "SDK uses copied tier rates and reports opt-in retry facts" {
