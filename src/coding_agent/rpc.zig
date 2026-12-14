@@ -160,6 +160,7 @@ pub const Server = struct {
     queue: agent.inbox.Inbox,
     concurrent: bool = false,
     allow_shell: bool = false,
+    tool_call_deltas: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
     ready: Io.Event = .unset,
@@ -697,6 +698,7 @@ pub const Server = struct {
         const io = self.live.io;
         var events = Events{
             .stream_enabled = self.live.agent_cfg.stream,
+            .tool_call_deltas = self.tool_call_deltas,
             .arena = arena,
             .io = io,
             .queue = &self.queue,
@@ -734,6 +736,7 @@ const Events = struct {
     messages: std.ArrayList(Message) = .empty,
     previous: ?usize = null,
     stream_enabled: bool = false,
+    tool_call_deltas: bool = false,
     streaming: bool = false,
     api: []const u8,
     provider: []const u8,
@@ -791,10 +794,28 @@ const Events = struct {
         partial.content = final.content[0..prefix];
         if (!started) try send(self.io, .{ .type = "message_start", .message = partial });
         const count = final.content.len - prefix;
-        if (count == 0 or count > 128 or raw_len > (8 * 1024 * 1024) / (4 * count)) return;
+        // Include both copies of each partial message, the extra frame,
+        // argument-string escaping and the final call in the estimate.
+        const amplification: usize = if (self.tool_call_deltas) 10 else 4;
+        if (count == 0 or count > 128 or raw_len > (8 * 1024 * 1024) / (amplification * count)) return;
+        const staged = if (self.tool_call_deltas) try self.arena.dupe(Block, final.content) else null;
         for (final.content[prefix..], prefix..) |call, i| {
-            partial.content = final.content[0 .. i + 1];
+            if (staged) |blocks| {
+                // No future blocks and no arguments at start. The completed
+                // Message and earlier calls are never mutated.
+                blocks[i].arguments = .{ .object = .empty };
+                partial.content = blocks[0 .. i + 1];
+            } else {
+                partial.content = final.content[0 .. i + 1];
+            }
             try self.publish(partial, .{ .type = "toolcall_start", .contentIndex = i, .partial = partial });
+            if (staged) |blocks| {
+                blocks[i] = call;
+                const args = call.arguments orelse return error.InvalidToolCall;
+                const delta = try std.json.Stringify.valueAlloc(self.queue.gpa, args, .{});
+                defer self.queue.gpa.free(delta);
+                try self.publish(partial, .{ .type = "toolcall_delta", .contentIndex = i, .partial = partial, .delta = delta });
+            }
             try self.publish(partial, .{ .type = "toolcall_end", .contentIndex = i, .partial = partial, .toolCall = call });
         }
     }

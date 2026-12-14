@@ -79,6 +79,7 @@ pub const Args = struct {
     offline: bool = false,
     verbose: bool = false,
     stream: bool = false,
+    tool_call_deltas: bool = false,
     rpc_async: bool = false,
     rpc_shell: bool = false,
     approve: ?bool = null,
@@ -412,6 +413,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.rpc_shell = true;
         } else if (std.mem.eql(u8, arg, "--rpc-async")) {
             result.rpc_async = true;
+        } else if (std.mem.eql(u8, arg, "--tool-call-deltas")) {
+            result.tool_call_deltas = true;
         } else if (std.mem.eql(u8, arg, "--stream")) {
             result.stream = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
@@ -451,6 +454,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     }
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
+    if (result.tool_call_deltas and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
+        return error.ExpectedPiStream;
     if ((result.rpc_async or result.rpc_shell) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.convert_tree and (result.session_leaf != null or result.list_models)) return error.ConflictingExport;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.continue_session or result.file_args.items.len != 0 or result.print)) return error.ConflictingExport;
@@ -581,6 +586,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
         \\  --stream                   Incremental provider text (SSE)
+        \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --rpc-shell                Allow direct local RPC shell requests (off by default)
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
         \\  --verbose                  Verbose tool output

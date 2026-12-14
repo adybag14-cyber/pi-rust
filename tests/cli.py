@@ -4026,6 +4026,72 @@ class Cli(unittest.TestCase):
         self.assertTrue(all(row["isError"] for row in rows if row["type"] == "tool_execution_end"))
         self.assertFalse((self.root / "unused.txt").exists())
 
+    def test_opt_in_tool_deltas_are_validated_ordered_and_do_not_grant_execution(self):
+        args = {"path": "not-written.txt", "content": 'λ\n"quoted"', "nested": [True, None, 3]}
+        for rpc in (False, True):
+            self.answers({"chunks": ["read", "y"], "tool_calls": [
+                {"id": "a", "name": "write", "arguments": args},
+                {"id": "b", "name": "ls", "arguments": {}},
+            ]}, "end")
+            flags = ("--no-tools", "--no-session", "--stream", "--tool-call-deltas")
+            if rpc:
+                events = self.rpc({"type": "prompt", "message": "offline"}, flags=flags)
+            else:
+                p = self.pi("--mode", "json", "--event-format", "pi", *flags, "offline")
+                events = [json.loads(line) for line in p.stdout.splitlines()]
+            execution = next(i for i, e in enumerate(events) if e["type"] == "tool_execution_start")
+            frames = [e["assistantMessageEvent"] for e in events[:execution] if e["type"] == "message_update"
+                      and e["assistantMessageEvent"]["type"].startswith("toolcall_")]
+            self.assertEqual([f["type"] for f in frames], ["toolcall_start", "toolcall_delta", "toolcall_end"] * 2)
+            for i, expected in enumerate((args, {}), 1):
+                start, delta, end = frames[(i-1)*3:i*3]
+                for frame in (start, delta, end):
+                    self.assertEqual(frame["contentIndex"], i)
+                    self.assertEqual(len(frame["partial"]["content"]), i + 1)
+                    self.assertEqual(frame["partial"]["stopReason"], "pending")
+                self.assertEqual(start["partial"]["content"][i]["arguments"], {})
+                self.assertEqual(json.loads(delta["delta"]), expected)
+                self.assertEqual(delta["partial"]["content"][i], end["toolCall"])
+                self.assertEqual(end["toolCall"]["arguments"], expected)
+            self.assertEqual(frames[3]["partial"]["content"][1]["arguments"], args)
+            self.assertEqual([e["args"] for e in events if e["type"] == "tool_execution_start"], [args, {}])
+            self.assertEqual([e["isError"] for e in events if e["type"] == "tool_execution_end"], [True, True])
+            self.assertFalse((self.root / "not-written.txt").exists())
+        for modes in (("--mode", "rpc"), ("--mode", "json", "--stream"), ("--stream",)):
+            result = self.pi("--tool-call-deltas", *modes, ok=False)
+            self.assertIn("ExpectedPiStream", result.stderr)
+
+    def test_interrupted_loopback_tool_arguments_emit_neither_delta_nor_execution(self):
+        initial = {"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "incomplete", "type": "function",
+             "function": {"name": "read", "arguments": '{"path":"unreleased-partial'}}]},
+            "finish_reason": None}]}
+        url, _ = self.endpoint([(200, self.sse(initial, "[DONE]"))])
+        p = self.pi("--provider", "openai", "--base-url", url, "--api-key", "dummy",
+                    "--stream", "--tool-call-deltas", "--mode", "rpc", "--no-tools", "--no-session",
+                    mock=False, stdin='{"type":"prompt","message":"audit"}\n')
+        rows = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertNotIn("unreleased-partial", p.stdout + p.stderr)
+        self.assertFalse(any(e["type"].startswith("tool_execution") for e in rows))
+        self.assertFalse(any(e["type"] == "message_update" for e in rows))
+        self.assertTrue(any(e["type"] == "message_end" and e["message"].get("stopReason") == "error"
+                            for e in rows))
+
+    def test_snapshot_budget_omits_tool_deltas_without_truncating_final_blocks(self):
+        # A few large calls trigger the aggregate snapshot cap, not a
+        # per-argument limit. Use no tools; payloads stay inside the fixture.
+        items = [{"id": "x" + str(i), "name": "read", "arguments": {"path": "λ" * 2100}} for i in range(16)]
+        self.answers({"tool_calls": items}, "done")
+        events = self.rpc({"type": "prompt", "message": "offline"}, flags=(
+            "--no-session", "--no-tools", "--stream", "--tool-call-deltas"))
+        tools = [e for e in events if e["type"] == "message_update"
+                 and e["assistantMessageEvent"]["type"].startswith("toolcall_")]
+        self.assertEqual(tools, [])
+        completed = next(e["message"] for e in events if e["type"] == "message_end"
+                         and e["message"]["role"] == "assistant")
+        self.assertEqual([c["id"] for c in completed["content"]], [c["id"] for c in items])
+        self.assertEqual(completed["content"][-1]["arguments"], items[-1]["arguments"])
+
     def test_stream_chat_fragments_and_no_partial_execution(self):
         def part(delta, reason=None):
             return {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}

@@ -576,6 +576,7 @@ fn start(init: std.process.Init) !void {
             .queue = .{ .gpa = gpa, .io = io },
             .concurrent = cli.rpc_async,
             .allow_shell = cli.rpc_shell,
+            .tool_call_deltas = cli.tool_call_deltas,
         };
         defer server.deinit();
         if (cli.event_format == .pi) return server.printSequence(arena, prompts);
