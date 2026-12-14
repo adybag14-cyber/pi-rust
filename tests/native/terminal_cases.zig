@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
+    .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -44,6 +45,17 @@ fn run(ctx: *Case, keys: []const u8, resume_mode: bool) ![]const u8 {
         return error.TerminalUnexpectedExit;
     }
     return result.output;
+}
+
+fn characterJump(ctx: *Case) !void {
+    try ctx.answers(&.{ "multiline jump receipt", "direct jump receipt" });
+    const paste = "\x1b[200~alpha=\n👩x\nlast=x\x1b[201~";
+    const keys = "/hotkeys\r" ++ paste ++ "\x1b[1;5H\x1dx!\x1b[1;5F\x1b\x1dx?\r" ++ "aXbXc\x01\x1dX!\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{ "alpha=\n👩!x\nlast=?x", "a!XbXc" });
+    try Case.contains(output, "Ctrl+] then a character jumps forward");
+    try Case.contains(output, "multiline jump receipt");
+    try Case.contains(output, "direct jump receipt");
 }
 
 fn posixExitedTail(ctx: *Case) !void {

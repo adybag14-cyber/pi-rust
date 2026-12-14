@@ -1,5 +1,5 @@
 //! Bounded VT keyboard editor. Terminal mode changes are kept in terminal.zig.
-//! Cursor offsets are always UTF-8 scalar boundaries, not grapheme clusters.
+//! Cursor offsets land at UTF-8 extended grapheme boundaries.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -111,6 +111,8 @@ fn login(text: []const u8) bool {
     return t.len > 6 and eq(t[0..6], "/login") and std.ascii.isWhitespace(t[6]);
 }
 
+const Jump = enum { forward, backward };
+
 const Buffer = struct {
     bytes: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -172,6 +174,35 @@ const Buffer = struct {
         for (0..self.preferred_column.?) |_| {
             if (self.cursor >= limit) break;
             self.cursor = next(text, self.cursor);
+        }
+    }
+
+    fn jump(self: *Buffer, needle: []const u8, direction: Jump) void {
+        if (self.masked) return;
+        const text = self.bytes.items;
+        switch (direction) {
+            .forward => {
+                var start = self.cursor + 1;
+                while (start < text.len) {
+                    const offset = std.mem.indexOf(u8, text[start..], needle) orelse return;
+                    const at = start + offset;
+                    if (clusters.boundary(text, at)) {
+                        self.cursor = at;
+                        return;
+                    }
+                    start = at + needle.len;
+                }
+            },
+            .backward => {
+                var end = self.cursor;
+                while (std.mem.lastIndexOf(u8, text[0..end], needle)) |at| {
+                    if (clusters.boundary(text, at)) {
+                        self.cursor = at;
+                        return;
+                    }
+                    end = at;
+                }
+            },
         }
     }
 
@@ -496,7 +527,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
@@ -509,6 +540,7 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         'y' => return .yank_pop,
         'b' => return .previous_word,
         'f' => return .next_word,
+        0x1d => return .jump_backward,
         'O', '[' => {},
         else => return .ignore,
     }
@@ -535,6 +567,8 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (eq(key, "1;5D") or eq(key, "1;3D")) return .previous_word;
         if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
         if (eq(key, "45;5u")) return .undo;
+        if (initial == '[' and eq(key, "93;5u")) return .jump_forward;
+        if (initial == '[' and eq(key, "93;7u")) return .jump_backward;
         if (eq(key, "13;2u")) return .literal_newline;
         if (eq(key, "200~") and initial == '[') return .paste;
         if (eq(key, "201~")) return error.InvalidPaste;
@@ -589,9 +623,12 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
     var edits: Edits = .{};
     defer edits.clear(a);
     var frame: Frame = .{};
+    var pending_jump: ?Jump = null;
     if (block or buf.literal) try frame.paint(io, &buf, opts, block, false);
     while (true) {
         const b = try reader.takeByte();
+        const jump = pending_jump;
+        pending_jump = null;
         const prior_typed = edits.typed;
         edits.typed = 0;
         const had_suggestions = buf.suggestions.items.len > 0;
@@ -622,6 +659,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             0x08, 0x7f => .backspace,
             0x1f => .undo,
             0x19 => .yank,
+            0x1d => .jump_forward,
             0x0b => blk: { // Ctrl+K
                 const end = contentEnd(buf.bytes.items, buf.cursor);
                 try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end);
@@ -650,6 +688,11 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 bytes[0] = b;
                 for (bytes[1..n]) |*byte| byte.* = try reader.takeByte();
                 if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
+                if (jump) |direction| {
+                    // A printable scalar is consumed as a target, never inserted.
+                    buf.jump(bytes[0..n], direction);
+                    break :blk .ignore;
+                }
                 // Coalesce consecutive typing, with a new checkpoint per
                 // word or every 64 scalars for a long unbroken sequence.
                 if (prior_typed == 0 or prior_typed == 64 or b == ' ') {
@@ -680,6 +723,9 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
         switch (action) {
             .ignore, .page_up, .page_down, .reorder_up, .reorder_down => {},
+            .jump_forward, .jump_backward => if (jump == null and !buf.masked) {
+                pending_jump = if (action == .jump_forward) .forward else .backward;
+            },
             .undo => edits.restore(a, &buf),
             .yank, .yank_pop => try edits.yank(a, &buf, budget, action == .yank_pop),
             .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
@@ -720,6 +766,35 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
     }
+}
+
+test "character jumps consume one key, stay on grapheme boundaries and cancel safely" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    const opts = Options{ .history = &history, .commands = &.{} };
+    for ([_]struct { typed: []const u8, want: []const u8 }{
+        .{ .typed = "aXbXc\x01\x1dX!\r", .want = "a!XbXc" },
+        .{ .typed = "xaXxa\x01\x1dx!\r", .want = "xaX!xa" },
+        .{ .typed = "aXbXc\x1b\x1dX!\r", .want = "aXb!Xc" },
+        .{ .typed = "aXb\x01\x1dZ!\r", .want = "!aXb" },
+        .{ .typed = "aXb\x01\x1d\x1dX\r", .want = "XaXb" },
+        .{ .typed = "aXb\x01\x1d\x1b[C!\r", .want = "a!Xb" },
+        .{ .typed = "aXb\x01\x1d\x7fE\r", .want = "EaXb" },
+        .{ .typed = "aXb\x01\x1d\r", .want = "aXb" },
+        .{ .typed = "axX\x01\x1dX!\r", .want = "ax!X" },
+        .{ .typed = "a🙂\u{200d}👩b👩c\x01\x1d👩!\r", .want = "a🙂\u{200d}👩b!👩c" },
+        .{ .typed = "a🙂\u{200d}👩b👩c\x1b[93;7u👩!\r", .want = "a🙂\u{200d}👩b!👩c" },
+        .{ .typed = "ae\u{301}b\x01\x1b[93;5ue!\r", .want = "a!e\u{301}b" },
+        .{ .typed = "/login placeholder\x05\x1dp!\r", .want = "/login placeholderp!" },
+        .{ .typed = input.start ++ "α\r\nX\r\nX" ++ input.end ++ "\x1b[1;5H\x1dX!\r", .want = input.start ++ "α\n!X\nX" ++ input.end },
+    }) |case| {
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+    var masked_prefix = Io.Reader.fixed("/login placeholder\x01\x1dp!\r");
+    try std.testing.expectError(error.CredentialsInPaste, edit(&masked_prefix, a, null, opts, 512, false));
 }
 
 test "editor preserves scalar boundaries, draft history, editing keys and slash completions" {
