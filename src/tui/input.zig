@@ -52,6 +52,14 @@ pub fn readInteractive(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, 
 }
 
 pub fn readWithDraft(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8) !Message {
+    return readWithDraftPreferences(reader, a, io, enabled, history, commands, bindings, initial_literal, .{});
+}
+
+pub const DraftPreferences = struct {
+    autocomplete_max_visible: usize = 4,
+};
+
+pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
     const keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
         if (initial_literal != null) try render.printLine(io, "Cannot edit here; no draft was sent.");
         try render.prompt(io);
@@ -67,6 +75,7 @@ pub fn readWithDraft(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, hi
         .columns = keyboard.columns,
         .rows = keyboard.rows,
         .initial_literal = initial_literal,
+        .autocomplete_max_visible = prefs.autocomplete_max_visible,
     });
     errdefer a.free(message.text);
     try keyboard.restore();

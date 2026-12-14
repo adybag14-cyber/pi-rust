@@ -15,6 +15,7 @@ pub const cases = .{
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
+    .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
@@ -415,4 +416,31 @@ fn skillCompletion(ctx: *Case) !void {
     try std.testing.expect(commands == .array);
     try std.testing.expect((try ctx.pick(commands.array.items, "name", "skill:" ++ full)).len == 1);
     try std.testing.expectEqualStrings(off, try ctx.read("agent/settings.json"));
+}
+
+fn viewportLimits(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"not dispatched by typing or cancelling"});
+    for ("abcdef") |suffix| {
+        const path = try std.fmt.allocPrint(ctx.a, "agent/prompts/picker-{c}.md", .{suffix});
+        try ctx.write(path, "Harmless offline prompt template.");
+    }
+    try ctx.write("agent/settings.json", "{\"autocompleteMaxVisible\":3}");
+    const compact = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .stages = &.{
+        .{ .keys = "/picker-\t" },
+        .{ .wait_for = .{ .saw = "/picker-c" }, .keys = "\x03/quit\r" },
+    } }));
+    try Case.contains(compact, "/picker-c");
+    try Case.absent(compact, "/picker-d");
+    try Case.absent(compact, "not dispatched by typing or cancelling");
+
+    try ctx.write("agent/settings.json", "{\"autocompleteMaxVisible\":5}");
+    const expanded = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .stages = &.{
+        .{ .keys = "/picker-\t" },
+        .{ .wait_for = .{ .saw = "/picker-e" }, .keys = "\x03/quit\r" },
+    } }));
+    try Case.contains(expanded, "/picker-e");
+    try Case.absent(expanded, "/picker-f");
+    try Case.absent(expanded, "not dispatched by typing or cancelling");
 }

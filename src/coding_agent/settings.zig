@@ -23,6 +23,7 @@ pub const Settings = struct {
     session_dir: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
+    autocomplete_max_visible: usize = 4,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
     provider: ?[]const u8 = null,
@@ -153,6 +154,13 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.theme = name;
     }
     if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
+    if (obj.get("autocompleteMaxVisible")) |v| {
+        s.autocomplete_max_visible = switch (v) {
+            .integer => |n| @intCast(@min(@max(n, 3), 20)),
+            .float => |n| if (std.math.isFinite(n)) @intFromFloat(@min(@max(@floor(n), 3.0), 20.0)) else return error.InvalidAutocompleteSize,
+            else => return error.InvalidAutocompleteSize,
+        };
+    }
     if (obj.get("treeFilterMode")) |v| s.tree_filter = try @import("../tui/picker.zig").Filter.fromConfig(try string(v));
     if (obj.get("enableSkillCommands") orelse blk: {
         const legacy = obj.get("skills") orelse break :blk null;
@@ -625,4 +633,19 @@ test "modern skill completion setting takes precedence over the old profile alia
     defer modern.deinit(t.allocator);
     try t.expect(modern.enable_skill_commands);
     try t.expectError(error.InvalidSkillCommandSetting, parse(t.allocator, "{\"enableSkillCommands\":\"sometimes\"}"));
+}
+
+test "autocomplete preference only accepts a bounded numeric display size" {
+    const t = std.testing;
+    for ([_]struct { json: []const u8, wanted: usize }{
+        .{ .json = "{}", .wanted = 4 },
+        .{ .json = "{\"autocompleteMaxVisible\":1}", .wanted = 3 },
+        .{ .json = "{\"autocompleteMaxVisible\":6.9}", .wanted = 6 },
+        .{ .json = "{\"autocompleteMaxVisible\":400}", .wanted = 20 },
+    }) |c| {
+        var s = try parse(t.allocator, c.json);
+        defer s.deinit(t.allocator);
+        try t.expectEqual(c.wanted, s.autocomplete_max_visible);
+    }
+    try t.expectError(error.InvalidAutocompleteSize, parse(t.allocator, "{\"autocompleteMaxVisible\":\"six\"}"));
 }

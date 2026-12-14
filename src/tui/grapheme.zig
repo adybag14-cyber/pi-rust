@@ -151,10 +151,33 @@ pub fn window(text: []const u8, cursor: usize, budget: usize) usize {
 /// A terminal may use fewer cells for a joined or combining sequence.
 pub fn cellBound(cluster: []const u8) usize {
     var total: usize = 0;
-    for (cluster) |b| {
-        if (b < 0x80) total += 1 else if (b >= 0xc0) total += 2;
-    }
+    for (cluster) |b| total +|= cellCost(b);
     return total;
+}
+
+fn cellCost(byte: u8) usize {
+    return if (byte < 0x80) 1 else if (byte >= 0xc0) 2 else 0;
+}
+
+/// Reserve display cells without first computing a possibly oversized
+/// aggregate. A cluster either fits intact or must be clipped entirely.
+pub fn remainingCells(cluster: []const u8, budget: usize) ?usize {
+    var remaining = budget;
+    for (cluster) |byte| {
+        const cost = cellCost(byte);
+        if (cost > remaining) return null;
+        remaining -|= cost;
+    }
+    return remaining;
+}
+
+test "display-cell reservation fits complete ASCII and Unicode clusters" {
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 0), remainingCells("", 0));
+    try t.expectEqual(@as(?usize, 1), remainingCells("abc", 4));
+    try t.expectEqual(@as(?usize, null), remainingCells("abc", 2));
+    try t.expectEqual(@as(?usize, 0), remainingCells("\u{03c0}", 2));
+    try t.expectEqual(@as(?usize, null), remainingCells("\u{03c0}", 1));
 }
 
 test "Unicode 17 extended grapheme fixtures in both directions" {
