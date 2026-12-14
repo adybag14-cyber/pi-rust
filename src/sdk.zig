@@ -23,6 +23,10 @@ pub const BranchList = agent.session.BranchList;
 pub const ModelStats = @import("agent/accounting.zig").Models;
 pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;
+pub const Edit = @import("agent/files.zig").Edit;
+pub const EditOptions = @import("agent/files.zig").EditOptions;
+pub const EditPreview = @import("agent/files.zig").EditPreview;
+pub const previewEdits = @import("agent/files.zig").previewEdits;
 pub const SearchResults = agent.discovery.Results;
 
 pub const ReadTool = enum { read, grep, find, ls };
@@ -1923,4 +1927,19 @@ test "read tools use a copied, explicit home and a variant without granting writ
     var answer = try session.prompt("read", null);
     defer answer.deinit(a);
     try t.expectEqualStrings("found", answer.final_text);
+}
+
+test "previewEdits is in-memory, exact by default and owns its result" {
+    const a = std.testing.allocator;
+    var source = "header\nﬁle / end\r\n".*;
+    const edits = [_]Edit{.{ .oldText = "file", .newText = "first\nsecond" }};
+    try std.testing.expectError(error.OldTextNotFound, previewEdits(a, &source, &edits, .{}));
+    var preview = try previewEdits(a, &source, &edits, .{ .fuzzy = true });
+    defer preview.deinit(a);
+    try std.testing.expectEqualStrings("header\nﬁle / end\r\n", &source);
+    @memset(&source, 0);
+    try std.testing.expectEqualStrings("header\nfirst\r\nsecond / end\r\n", preview.content);
+    try std.testing.expectEqualStrings("-2 ﬁle\n+2 first\n+3 second\n", preview.details.diff);
+    try std.testing.expectEqual(2, preview.details.firstChangedLine);
+    try std.testing.expect(!preview.details.truncated);
 }

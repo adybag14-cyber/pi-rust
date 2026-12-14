@@ -4606,6 +4606,85 @@ class Cli(unittest.TestCase):
             self.assertFalse(result["isError"], result)
             self.assertEqual(path.read_bytes(), expected)
 
+    def test_pinned_pi_edit_examples_and_failure_classes(self):
+        # The excerpt is data, not tool instructions. Use only fresh paths
+        # selected here, one local edit grant, and the isolated mock transport.
+        fixture = json.loads((ROOT / "tests" / "edit-cases.json").read_text(encoding="utf-8"))
+        cases = fixture["cases"]
+        self.assertEqual(len(cases), 26)
+        for fuzzy in (False, True):
+            selected = [row for row in cases if row["fuzzy"] is fuzzy]
+            paths = [self.root / f"example-{i}.txt" for i in range(len(selected))]
+            for row, path in zip(selected, paths):
+                path.write_bytes(row["source"].encode("utf-8"))
+            flags = ("--tools", "edit") + (("--fuzzy-edits",) if fuzzy else ())
+            results = self.tool_batch(*(
+                ("edit", {"path": path.name, "edits": row["edits"]})
+                for row, path in zip(selected, paths)
+            ), flags=flags)
+            self.assertEqual(len(results), len(selected))
+            for row, path, result in zip(selected, paths, results):
+                with self.subTest(pi_line=row["line"]):
+                    if "error" in row:
+                        self.assertTrue(result["isError"])
+                        self.assertIn(row["error"], result["text"])
+                        self.assertEqual(path.read_bytes(), row["source"].encode("utf-8"))
+                    else:
+                        self.assertFalse(result["isError"], result)
+                        if "equal" in row:
+                            self.assertEqual(path.read_bytes(), row["equal"].encode("utf-8"))
+                        elif "contains" in row:
+                            self.assertIn(row["contains"].encode("utf-8"), path.read_bytes())
+                        else:
+                            self.assertTrue(row["successOnly"])
+                            self.assertIn("Edited", result["text"])
+
+    def test_compatibility_edits_are_a_host_opt_in_not_a_model_parameter(self):
+        path = self.root / "unicode.txt"
+        original = "“ﬁeld” … Cafe\u0301\u2009–\u00a0code   \r\nkeep\n".encode("utf-8")
+        path.write_bytes(original)
+        change = {"path": path.name, "edits": [
+            {"oldText": "field", "newText": "entry"},
+            {"oldText": "Café - code", "newText": "SDK"},
+        ]}
+        for payload, flags in [(change, ()), ({**change, "fuzzy": True}, ()),
+                               (change, ("--fuzzy-edits", "--read-only")),
+                               (change, ("--fuzzy-edits", "--no-tools"))]:
+            rejected, = self.tool_batch(("edit", payload), flags=flags)
+            self.assertTrue(rejected["isError"])
+            self.assertEqual(path.read_bytes(), original)
+        allowed, = self.tool_batch(("edit", change), flags=("--fuzzy-edits",))
+        self.assertFalse(allowed["isError"], allowed)
+        self.assertIn("compatible matching enabled", allowed["text"])
+        self.assertEqual(path.read_bytes(), "“entry” … SDK   \r\nkeep\n".encode("utf-8"))
+        self.assertNotIn("keep", allowed["diff"])
+
+    def test_fuzzy_edit_refuses_partial_expansion_ambiguity_and_oversized_files(self):
+        path = self.root / "unicode.txt"
+        for source, old, reason in (
+            ("ﬁ", "f", "PartialNormalizationMatch"),
+            ("ﬁ", "i", "PartialNormalizationMatch"),
+            ("q\u0301\u0323", "q\u0323", "PartialNormalizationMatch"),
+            ("two\u00a0words / two words", "two words", "OldTextNotUnique"),
+            ("lower", "LOWER", "OldTextNotFound"),
+            ("a" * (1024 * 1024) + "missing", "missing", "FuzzyEditTooLarge"),
+        ):
+            path.write_bytes(source.encode("utf-8"))
+            result, = self.tool_batch(("edit", {"path": path.name, "oldText": old, "newText": "x"}),
+                                      flags=("--fuzzy-edits",))
+            self.assertTrue(result["isError"], result)
+            self.assertIn(reason, result["text"])
+            self.assertEqual(path.read_bytes(), source.encode("utf-8"))
+            self.assertNotIn("diff", result)
+
+    def test_fuzzy_multiline_edit_matches_trailing_spaces_and_retains_other_bytes(self):
+        path = self.root / "style.txt"
+        path.write_bytes(b"\xef\xbb\xbfa\r\nfoo   \r\nb\n")
+        result, = self.tool_batch(("edit", {"path": path.name, "oldText": "foo\n", "newText": "FOO\n"}),
+                                  flags=("--fuzzy-edits",))
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfa\r\nFOO\r\nb\n")
+
     def test_edit_batch_is_atomic_and_read_window_is_one_indexed(self):
         path = self.root / "f.txt"
         original = b"\xef\xbb\xbfalpha\r\nbeta\r\ngamma\r\n"

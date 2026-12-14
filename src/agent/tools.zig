@@ -32,6 +32,8 @@ pub const ToolContext = struct {
     tool_home: ?[]const u8 = null,
     /// Share one queue across cooperating concurrent file-tool callers.
     mutation_queue: ?*@import("mutations.zig").Queue = null,
+    /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
+    fuzzy_edits: bool = false,
 };
 
 /// Defense in depth only: a shell running as the current user is not a sandbox.
@@ -235,8 +237,9 @@ fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const located = paths.select(ctx.io, options) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
     const full = located.full;
     // Allocate both the receipt and the preview before committing the file.
-    var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ located.spelling, edits.len });
-    result.details = files.editDetailed(ctx.gpa, ctx.io, full, edits) catch |err| {
+    const note: []const u8 = if (ctx.fuzzy_edits) "; compatible matching enabled" else "";
+    var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements{s})", .{ located.spelling, edits.len, note });
+    result.details = files.editWith(ctx.gpa, ctx.io, full, edits, ctx.fuzzy_edits) catch |err| {
         result.deinit(ctx.gpa);
         return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
     };

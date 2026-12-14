@@ -14,7 +14,7 @@ fn decode(a: std.mem.Allocator, field: []const u8) ![]const u8 {
     return bytes.items;
 }
 
-test "NFD for all five columns of 20034 Unicode 17.0.0 normalization cases" {
+test "NFD, NFC, NFKD and NFKC for all five columns of 20034 Unicode 17.0.0 normalization cases" {
     const raw = @embedFile("normalization-cases");
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
@@ -31,8 +31,10 @@ test "NFD for all five columns of 20034 Unicode 17.0.0 normalization cases" {
         var columns: [5][]const u8 = undefined;
         for (&columns) |*entry| entry.* = try decode(a, parts.next() orelse return error.MissingColumn);
         for (columns, 0..) |field, i| {
-            const expected = columns[if (i < 3) @as(usize, 2) else 4];
-            try std.testing.expectEqualStrings(expected, try normalization.nfd(a, field));
+            try std.testing.expectEqualStrings(if (i < 3) columns[2] else columns[4], try normalization.nfd(a, field));
+            try std.testing.expectEqualStrings(if (i < 3) columns[1] else columns[3], try normalization.normalize(.nfc, a, field));
+            try std.testing.expectEqualStrings(columns[4], try normalization.normalize(.nfkd, a, field));
+            try std.testing.expectEqualStrings(columns[3], try normalization.normalize(.nfkc, a, field));
         }
         count += 1;
     }

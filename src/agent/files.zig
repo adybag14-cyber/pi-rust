@@ -84,10 +84,8 @@ pub fn read(gpa: Allocator, io: Io, path: []const u8, offset: usize, limit: usiz
     return output.toOwnedSlice(gpa);
 }
 
-pub const Edit = struct {
-    oldText: []const u8,
-    newText: []const u8,
-};
+const matching = @import("edit_match.zig");
+pub const Edit = matching.Edit;
 
 pub const Request = struct {
     path: []const u8,
@@ -112,15 +110,6 @@ pub const Request = struct {
             .newText = self.newText orelse self.new_string orelse return error.MissingNewText,
         };
         return single;
-    }
-};
-
-const Region = struct {
-    start: usize,
-    end: usize,
-    replacement: []const u8,
-    fn before(_: void, a: Region, b: Region) bool {
-        return a.start < b.start;
     }
 };
 
@@ -180,6 +169,14 @@ const Diff = struct {
     first: ?usize = null,
     truncated: bool = false,
 
+    fn snapshot(self: *const Diff, gpa: Allocator) !EditDetails {
+        return .{
+            .diff = try gpa.dupe(u8, self.buf[0..self.len]),
+            .firstChangedLine = self.first.?,
+            .truncated = self.truncated,
+        };
+    }
+
     fn lines(self: *Diff, mark: u8, first: usize, content: []const u8) void {
         var start: usize = 0;
         var line_number = first;
@@ -229,31 +226,36 @@ fn replaced(arena: Allocator, original: []const u8, edits: []const Edit) ![]cons
 }
 
 fn plan(arena: Allocator, original: []const u8, edits: []const Edit, preview: ?*Diff) ![]const u8 {
+    return planWith(arena, original, edits, preview, false);
+}
+
+fn planWith(arena: Allocator, original: []const u8, edits: []const Edit, preview: ?*Diff, fuzzy: bool) ![]const u8 {
     if (edits.len == 0 or edits.len > 256) return error.ExpectedOneTo256Edits;
+    if (original.len > max_edit_bytes) return error.EditTooLarge;
+    var old_total: usize = 0;
+    var new_total: usize = 0;
+    for (edits) |change| {
+        if (change.oldText.len > max_edit_bytes - old_total or change.newText.len > max_edit_bytes - new_total) return error.EditTooLarge;
+        old_total += change.oldText.len;
+        new_total += change.newText.len;
+    }
     if (!std.unicode.utf8ValidateSlice(original) or std.mem.indexOfScalar(u8, original, 0) != null) return error.ExpectedUtf8Text;
     const has_bom = std.mem.startsWith(u8, original, bom);
     const raw = if (has_bom) original[bom.len..] else original;
     const normalized = try lf(arena, raw);
-    const regions = try arena.alloc(Region, edits.len);
-    for (edits, regions) |change, *region| {
+    const changes = try arena.alloc(Edit, edits.len);
+    for (edits, changes) |change, *view| {
         for ([_][]const u8{ change.oldText, change.newText }) |text| {
             if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.ExpectedUtf8Text;
         }
-        const before = try lf(arena, change.oldText);
-        const after = try lf(arena, change.newText);
-        if (before.len == 0) return error.EmptyOldText;
-        if (std.mem.eql(u8, before, after)) return error.NoChanges;
-        const i = std.mem.indexOf(u8, normalized, before) orelse return error.OldTextNotFound;
-        if (std.mem.indexOfPos(u8, normalized, i + 1, before) != null) return error.OldTextNotUnique;
-        region.* = .{ .start = i, .end = i + before.len, .replacement = after };
+        view.* = .{ .oldText = try lf(arena, change.oldText), .newText = try lf(arena, change.newText) };
     }
-    std.mem.sort(Region, regions, {}, Region.before);
+    const regions = try matching.locate(arena, normalized, changes, fuzzy);
     var pos: usize = 0;
     var raw_pos: usize = 0;
     var out: std.ArrayList(u8) = .empty;
     if (has_bom) try out.appendSlice(arena, bom);
     for (regions) |region| {
-        if (region.start < pos) return error.OverlappingEdits;
         const raw_start = advance(raw, raw_pos, region.start - pos);
         const raw_end = advance(raw, raw_start, region.end - region.start);
         try appendPart(arena, &out, raw[raw_pos..raw_start]);
@@ -270,6 +272,35 @@ fn plan(arena: Allocator, original: []const u8, edits: []const Edit, preview: ?*
     const result = out.items;
     if (std.mem.eql(u8, original, result)) return error.NoChanges;
     return result;
+}
+
+pub const EditOptions = struct {
+    /// Permit conservative Unicode comparison without rewriting unmatched text.
+    fuzzy: bool = false,
+};
+
+pub const EditPreview = struct {
+    content: []u8,
+    details: EditDetails,
+
+    pub fn deinit(self: *EditPreview, gpa: Allocator) void {
+        gpa.free(self.content);
+        self.details.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+/// Compute exactly the bytes and bounded replacement preview the file tool
+/// would use. This does not open a file, invoke a model, or mutate the input.
+/// The caller owns both outputs via EditPreview.deinit.
+pub fn previewEdits(gpa: Allocator, original: []const u8, edits: []const Edit, options: EditOptions) !EditPreview {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var preview = Diff{};
+    const projected = try planWith(scratch.allocator(), original, edits, &preview, options.fuzzy);
+    const content = try gpa.dupe(u8, projected);
+    errdefer gpa.free(content);
+    return .{ .content = content, .details = try preview.snapshot(gpa) };
 }
 
 /// Do not replace a link with a new file, silently split hard links, or
@@ -311,6 +342,10 @@ pub fn edit(gpa: Allocator, io: Io, path: []const u8, edits: []const Edit) !void
 }
 
 pub fn editDetailed(gpa: Allocator, io: Io, path: []const u8, edits: []const Edit) !EditDetails {
+    return editWith(gpa, io, path, edits, false);
+}
+
+pub fn editWith(gpa: Allocator, io: Io, path: []const u8, edits: []const Edit, fuzzy: bool) !EditDetails {
     const prev = try existing(io, path) orelse return error.FileNotFound;
     if (prev.size > max_edit_bytes) return error.EditTooLarge;
     var tmp = std.heap.ArenaAllocator.init(gpa);
@@ -318,11 +353,11 @@ pub fn editDetailed(gpa: Allocator, io: Io, path: []const u8, edits: []const Edi
     const arena = tmp.allocator();
     const original = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes));
     var preview: Diff = .{};
-    const data = try plan(arena, original, edits, &preview);
-    const diff = try gpa.dupe(u8, preview.buf[0..preview.len]);
-    errdefer gpa.free(diff);
+    const data = try planWith(arena, original, edits, &preview, fuzzy);
+    const details = try preview.snapshot(gpa);
+    errdefer details.deinit(gpa);
     try persist(io, path, data, prev);
-    return .{ .diff = diff, .firstChangedLine = preview.first.?, .truncated = preview.truncated };
+    return details;
 }
 
 test "edit batches refer to the original; BOM, CRLF, empty replacements are preserved" {
@@ -442,4 +477,28 @@ test "mixed terminator splices normalize to their projected diff over 4096 place
         const actual = try replaced(a, source, &.{.{ .oldText = "target", .newText = replacement }});
         try std.testing.expectEqualStrings(expected, try lf(a, actual));
     }
+}
+
+test "normalization-assisted edits preserve unrelated compatibility characters and newline styles" {
+    var tmp = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    const input = bom ++ "a\r\nfoo   \r\nb\n“ﬁeld” … Cafe\u{301}\u{2009}–\u{a0}code   \n";
+    const result = try planWith(a, input, &.{
+        .{ .oldText = "foo\n", .newText = "FOO\n" },
+        .{ .oldText = "field", .newText = "entry" },
+        .{ .oldText = "Café - code", .newText = "SDK" },
+    }, null, true);
+    try std.testing.expectEqualStrings(bom ++ "a\r\nFOO\r\nb\n“entry” … SDK   \n", result);
+}
+
+fn previewAllocationTest(gpa: Allocator) !void {
+    var result = try previewEdits(gpa, "x\r\nﬁle", &.{.{ .oldText = "file", .newText = "portable" }}, .{ .fuzzy = true });
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("x\r\nportable", result.content);
+    try std.testing.expectEqual(2, result.details.firstChangedLine);
+}
+
+test "preview releases both results on partial allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, previewAllocationTest, .{});
 }

@@ -82,9 +82,22 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-path-parity", "Compare local filename spellings with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(path_test).step);
 
+    const edit_reference = b.addSystemCommand(&.{"node"});
+    edit_reference.addFileArg(b.path("tests/edit_reference.mjs"));
+    edit_reference.has_side_effects = true;
+    const edit_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/agent/edit_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    edit_test.root_module.addAnonymousImport("edit-cases", .{
+        .root_source_file = edit_reference.captureStdOut(.{ .basename = "edits.jsonl" }),
+    });
+    b.step("test-edit-parity", "Compare byte-level edit output with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(edit_test).step);
+
     // Supply an official, unmodified NormalizationTest.txt on demand.
     // This step is not a dependency of test or install.
-    const nfd_step = b.step("test-normalization", "Check path NFD against Unicode 17.0.0");
+    const nfd_step = b.step("test-normalization", "Check NFD, NFC, NFKD and NFKC against Unicode 17.0.0");
     if (b.option(std.Build.LazyPath, "normalization-cases", "Path to Unicode 17 NormalizationTest.txt")) |cases| {
         const nfd = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/agent/normalization_reference.zig"),

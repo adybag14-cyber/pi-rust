@@ -54,6 +54,7 @@ pub const Args = struct {
     no_tools: bool = false,
     no_images: bool = false,
     read_only: bool = false,
+    fuzzy_edits: bool = false,
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
     archive_path: ?[]const u8 = null,
@@ -299,6 +300,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.fork = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--fuzzy-edits")) {
+            result.fuzzy_edits = true;
         } else if (std.mem.eql(u8, arg, "--read-only")) {
             result.read_only = true;
         } else if (std.mem.eql(u8, arg, "--no-images")) {
@@ -536,6 +539,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -t, --tools <list>         Allowlist or modifiers, e.g. +grep,-bash
         \\  -xt, --exclude-tools <l>   Deny matching built-ins; repeatable
         \\  --read-only                Disable write, edit and shell tools
+        \\  --fuzzy-edits              Allow bounded Unicode/punctuation matches (1 MiB)
         \\  -nt, --no-tools            Disable all tools
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt

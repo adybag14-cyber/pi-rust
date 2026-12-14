@@ -473,6 +473,7 @@ fn start(init: std.process.Init) !void {
         .block_images = block_images,
         .model_blocks_images = model_blocks_images,
         .tool_home = config.homeDir(environ),
+        .fuzzy_edits = cli.fuzzy_edits,
         .shell_env = if (shell_env) |*env| env else null,
         .verbose = cli.verbose,
         .stream = cli.stream,
