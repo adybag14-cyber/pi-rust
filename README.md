@@ -120,6 +120,27 @@ For an in-memory caller, see [the SDK example](examples/embedded.zig). `pi.sdk.s
 
 Search uses Unicode 17 default lowercase mappings. It keeps Unicode scalars intact even when a UTF-16 matcher could join unrelated surrogate halves. Deterministic ASCII-folded byte ordering is not locale-aware collation. To check the generated tables and compare with an independent offline Node Unicode 17 reference, run `python -I -B tools/project_model_words.py --check /path/to/ucd` and `zig build test-model-parity -j1 --summary all`.
 
+### Explain a model reference without running it
+
+```sh
+pi --offline --explain-model openai/gpt-4o-mini:low
+pi --offline --provider openai --explain-model gpt-4o --mode json
+```
+
+Use `--explain-model` to inspect a local ID or a name fragment. You can add `--models-file FILE` to include your own descriptors. The result is **not** a login or capability check. A parsed thinking level does not mean the model supports it. This command never selects a client, contacts a provider, saves a session or changes how `--model` works.
+
+With `--mode json`, read the single result object's `status`, not just the exit code:
+
+- `resolved` gives `model` (provider and ID), with an optional `thinkingLevel`.
+- `ambiguous` gives sorted `candidates`. Use `--provider NAME` to narrow the inventory.
+- `not-found` can identify a known `targetProvider`. It does not invent a model or echo the unknown query.
+
+A slash may be part of the ID. A named provider match normally wins over a gateway's literal ID. A whole ID like `foo:high` wins before parsing a thinking suffix. Otherwise the CLI accepts only known suffixes; an invalid one is not silently discarded. For partial matches, lower rank, then aliases over IDs ending in `-YYYYMMDD`, then descending lowercased ID bytes break ties. This is not locale-aware collation. The resolver accepts at most 1,024 descriptors, 384 reference bytes and 16 removed suffixes. Duplicate lowercased provider/ID pairs within the chosen inventory are rejected.
+
+For an embedded caller, `pi.sdk.resolveModelReference(allocator, items, .{ .text = reference })` returns a snapshot with indices into the original slice. Use `defer result.deinit();`. The SDK also accepts `.fuzzy = false`, suffix policies `.none`, `.strict` (default) and `.lenient`, and caller-supplied `preferred_providers` to break ties without reading credentials. These names convey **no** authorization. Lenient warnings and miss details can contain input text; keep them private.
+
+See [the SDK example](examples/embedded.zig). To check the source pins and rebuild the fixture in memory without running upstream code, run `python -I -B tools/project_model_references.py --check /path/to/pi`. `zig build test` exercises the fixture in both catalog orders.
+
 ## Sessions and project resources
 
 The default agent profile is `~/.pi/agent`. Use `--agent-dir DIR` before or after a subcommand to isolate settings, credentials, resources and the default session store. The native `PI_AGENT_DIR` / `PI_SESSION_DIR` environment variables override the upstream `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` aliases. CLI paths take priority; an explicit session directory (flag, environment or settings) is independent of the profile. Paths accept a leading `~/`. Prompts, tool results and exports can contain sensitive information. The optional `/login` stores **plaintext** in `credentials`; prefer environment variables. `/logout [provider]` removes a stored credential, not an environment variable.

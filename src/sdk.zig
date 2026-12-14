@@ -45,6 +45,10 @@ pub const ModelSearchHit = @import("tui/model_search.zig").Hit;
 pub const searchModels = @import("tui/model_search.zig").search;
 pub const distinctModelName = @import("tui/model_search.zig").distinctName;
 
+pub const ModelReferenceRequest = @import("coding_agent/model_reference.zig").Request;
+pub const ModelResolution = @import("coding_agent/model_reference.zig").Resolution;
+pub const resolveModelReference = @import("coding_agent/model_reference.zig").resolve;
+
 pub const ReadTool = enum { read, grep, find, ls };
 pub const ToolSet = std.enums.EnumSet(ReadTool);
 

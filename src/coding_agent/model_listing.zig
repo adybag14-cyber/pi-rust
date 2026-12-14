@@ -90,7 +90,7 @@ pub fn show(arena: Allocator, io: std.Io, choices: []const models.Choice, style:
     if (json) {
         for (hits) |hit| {
             const model = choices[hit.index].model;
-            try render.writeAll(io, try std.json.Stringify.valueAlloc(arena, model, .{ .emit_null_optional_fields = false }));
+            try render.writeAll(io, try std.json.Stringify.valueAlloc(arena, model, .{ .emit_null_optional_fields = false, .escape_unicode = true }));
             try render.writeAll(io, "\n");
         }
     } else if (hits.len == 0) {
@@ -109,4 +109,58 @@ test "render token counts at boundaries and binary rounding discontinuities" {
     const inputs = [_]?usize{ null, 0, 999, 1000, 1001, 1150, 1250, 999999, 1000000, 1048576, 1_000_000_000 };
     const expected = [_][]const u8{ "?", "0", "999", "1K", "1.0K", "1.1K", "1.3K", "1000.0K", "1M", "1.0M", "1000M" };
     for (inputs, expected) |n, out| try t.expectEqualStrings(out, try count(arena.allocator(), n));
+}
+
+const Name = struct {
+    provider: []const u8,
+    id: []const u8,
+
+    fn from(item: search.Item) Name {
+        return .{ .provider = item.provider, .id = item.id };
+    }
+
+    fn before(_: void, x: Name, y: Name) bool {
+        if (std.mem.eql(u8, x.provider, y.provider)) return std.mem.order(u8, x.id, y.id) == .lt;
+        return std.mem.order(u8, x.provider, y.provider) == .lt;
+    }
+};
+
+/// A separate read-only diagnostic, never used by the model client.
+/// Do not include an endpoint, a credential, or an unknown raw query in
+/// the result, even if the caller supplied them elsewhere in the catalog.
+pub fn explain(arena: Allocator, io: std.Io, models_in: []const models.Model, text: []const u8, provider: ?[]const u8, json: bool) !void {
+    const items = try arena.alloc(search.Item, models_in.len);
+    for (items, models_in) |*item, input| item.* = input.searchItem();
+    var result = try @import("model_reference.zig").resolve(arena, items, .{ .text = text, .provider = provider });
+    defer result.deinit();
+    const status: []const u8 = switch (result.status) {
+        .resolved => "resolved",
+        .ambiguous => "ambiguous",
+        .not_found => "not-found",
+    };
+    const model: ?Name = if (result.model) |i| Name.from(items[i]) else null;
+    const candidates = try arena.alloc(Name, result.candidates.len);
+    for (candidates, result.candidates) |*item, i| item.* = Name.from(items[i]);
+    std.mem.sortUnstable(Name, candidates, {}, Name.before);
+    const target: ?[]const u8 = if (result.target) |miss| miss.provider else null;
+    if (json) {
+        const detail = .{
+            .status = status,
+            .model = model,
+            .candidates = if (result.status == .ambiguous) candidates else null,
+            .thinkingLevel = result.thinking_level,
+            .targetProvider = target,
+        };
+        try render.writeAll(io, try std.json.Stringify.valueAlloc(arena, detail, .{ .emit_null_optional_fields = false, .escape_unicode = true }));
+        return render.writeAll(io, "\n");
+    }
+    if (model) |selected| {
+        try render.printLine(io, try std.fmt.allocPrint(arena, "Model: {s}/{s}", .{ selected.provider, selected.id }));
+        if (result.thinking_level) |level| try render.printLine(io, try std.fmt.allocPrint(arena, "Thinking: {s}", .{level}));
+    } else if (candidates.len != 0) {
+        try render.printLine(io, "Ambiguous model. Choose a provider:");
+        for (candidates) |c| try render.printLine(io, try std.fmt.allocPrint(arena, "  {s}/{s}", .{ c.provider, c.id }));
+    } else if (target) |p| {
+        try render.printLine(io, try std.fmt.allocPrint(arena, "No catalog match for provider {s}.", .{p}));
+    } else try render.printLine(io, "No catalog match.");
 }

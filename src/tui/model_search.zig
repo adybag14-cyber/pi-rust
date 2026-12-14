@@ -27,7 +27,7 @@ pub const Item = struct {
     /// Explicit caller metadata, never inferred from a live login.
     is_default: bool = false,
 
-    fn validate(self: Item) !void {
+    pub fn validate(self: Item) !void {
         if (self.provider.len == 0 or self.provider.len > 64 or self.id.len == 0 or
             self.id.len > max_bytes or self.name.len > max_bytes or self.label.len > max_bytes)
             return error.InvalidSearchItem;

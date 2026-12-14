@@ -22,6 +22,11 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(selected);
     if (selected.len != 2 or selected[0].index != 1) return error.DiscoveryMismatch;
 
+    var explanation = try pi.sdk.resolveModelReference(a, &inventory, .{ .text = "mock/example:low" });
+    defer explanation.deinit();
+    if (explanation.status != .resolved or explanation.model.? != selected[0].index or
+        !std.mem.eql(u8, explanation.thinking_level.?, "low")) return error.ReferenceMismatch;
+
     var model = try pi.ai.mock.MockModel.loadFromJson(a,
         \\[{"chunks":["Hello"," Zig"],"expect":{"tools":[],"roles":["system","user"]}},
         \\ {"content":"Two turns","expect":{"roles":["system","user","assistant","user"]}}]

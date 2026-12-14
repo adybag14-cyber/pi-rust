@@ -1,0 +1,516 @@
+{
+  "catalog": [
+    {
+      "provider": "anthropic",
+      "id": "claude-sonnet-4-5",
+      "name": "claude-sonnet-4-5",
+      "rank": 0
+    },
+    {
+      "provider": "anthropic",
+      "id": "claude-sonnet-4-5-20250929",
+      "name": "claude-sonnet-4-5-20250929",
+      "rank": 0
+    },
+    {
+      "provider": "anthropic",
+      "id": "claude-opus-4-8",
+      "name": "claude-opus-4-8",
+      "rank": 0
+    },
+    {
+      "provider": "anthropic",
+      "id": "exact",
+      "name": "exact",
+      "rank": 0
+    },
+    {
+      "provider": "anthropic",
+      "id": "shared-pro",
+      "name": "shared-pro",
+      "rank": 0
+    },
+    {
+      "provider": "openai",
+      "id": "gpt-4o",
+      "name": "gpt-4o",
+      "rank": 0
+    },
+    {
+      "provider": "openrouter",
+      "id": "qwen/qwen3-coder:exacto",
+      "name": "qwen/qwen3-coder:exacto",
+      "rank": 0
+    },
+    {
+      "provider": "openrouter",
+      "id": "openai/gpt-4o:extended",
+      "name": "openai/gpt-4o:extended",
+      "rank": 0
+    },
+    {
+      "provider": "gw-a",
+      "id": "shared",
+      "name": "shared",
+      "rank": 0
+    },
+    {
+      "provider": "gw-a",
+      "id": "anthropic/future",
+      "name": "anthropic/future",
+      "rank": 0
+    },
+    {
+      "provider": "gw-a",
+      "id": "anthropic/exact",
+      "name": "anthropic/exact",
+      "rank": 0
+    },
+    {
+      "provider": "gw-a",
+      "id": "anthropic/claude-opus-4.8",
+      "name": "anthropic/claude-opus-4.8",
+      "rank": 0
+    },
+    {
+      "provider": "gw-a",
+      "id": "anthropic/claude-opus",
+      "name": "anthropic/claude-opus",
+      "rank": 0
+    },
+    {
+      "provider": "gw-b",
+      "id": "shared",
+      "name": "shared",
+      "rank": 0
+    },
+    {
+      "provider": "gw-b",
+      "id": "anthropic/future",
+      "name": "anthropic/future",
+      "rank": 0
+    },
+    {
+      "provider": "gw-b",
+      "id": "claude-opus-4-8",
+      "name": "claude-opus-4-8",
+      "rank": 0
+    },
+    {
+      "provider": "gw-b",
+      "id": "gw-b/free",
+      "name": "gw-b/free",
+      "rank": 0
+    },
+    {
+      "provider": "gw-b",
+      "id": "zz:free",
+      "name": "zz:free",
+      "rank": 0
+    },
+    {
+      "provider": "llama=http://host:10800",
+      "id": "unsloth/qwen-gguf:BF16",
+      "name": "unsloth/qwen-gguf:BF16",
+      "rank": 0
+    },
+    {
+      "provider": "llama.cpp",
+      "id": "qwen3.8-27b",
+      "name": "qwen3.8-27b",
+      "rank": 0
+    },
+    {
+      "provider": "llama.cpp",
+      "id": "unsloth/Qwen3.8-27B-GGUF:Q4_K_M",
+      "name": "unsloth/Qwen3.8-27B-GGUF:Q4_K_M",
+      "rank": 2
+    },
+    {
+      "provider": "llama.cpp",
+      "id": "z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M",
+      "name": "z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M",
+      "rank": 3
+    }
+  ],
+  "cases": [
+    {
+      "request": {
+        "text": "claude-sonnet-4-5"
+      },
+      "expected": {
+        "model": "anthropic/claude-sonnet-4-5"
+      }
+    },
+    {
+      "request": {
+        "text": "GPT-4O"
+      },
+      "expected": {
+        "model": "openai/gpt-4o"
+      }
+    },
+    {
+      "request": {
+        "text": "sonnet"
+      },
+      "expected": {
+        "model": "anthropic/claude-sonnet-4-5"
+      }
+    },
+    {
+      "request": {
+        "text": "sonnet:high"
+      },
+      "expected": {
+        "model": "anthropic/claude-sonnet-4-5",
+        "thinkingLevel": "high"
+      }
+    },
+    {
+      "request": {
+        "text": "qwen/qwen3-coder:exacto"
+      },
+      "expected": {
+        "model": "openrouter/qwen/qwen3-coder:exacto"
+      }
+    },
+    {
+      "request": {
+        "text": "openrouter/qwen/qwen3-coder:exacto:high"
+      },
+      "expected": {
+        "model": "openrouter/qwen/qwen3-coder:exacto",
+        "thinkingLevel": "high"
+      }
+    },
+    {
+      "request": {
+        "text": "llama=http://host:10800/unsloth/qwen-gguf:BF16"
+      },
+      "expected": {
+        "model": "llama=http://host:10800/unsloth/qwen-gguf:BF16"
+      }
+    },
+    {
+      "request": {
+        "text": "llama=http://host:10800/unsloth/qwen-gguf:BF16:high"
+      },
+      "expected": {
+        "model": "llama=http://host:10800/unsloth/qwen-gguf:BF16",
+        "thinkingLevel": "high"
+      }
+    },
+    {
+      "request": {
+        "text": "openai/gpt-4o:extended"
+      },
+      "expected": {
+        "model": "openrouter/openai/gpt-4o:extended"
+      }
+    },
+    {
+      "request": {
+        "text": "openrouter/qwen"
+      },
+      "expected": {
+        "model": "openrouter/qwen/qwen3-coder:exacto"
+      }
+    },
+    {
+      "request": {
+        "text": "gpt-4o:random"
+      },
+      "expected": {
+        "not_found": true
+      }
+    },
+    {
+      "request": {
+        "text": "gpt-4o:random",
+        "thinking_suffix": "lenient"
+      },
+      "expected": {
+        "model": "openai/gpt-4o",
+        "warning": "Invalid thinking level \"random\""
+      }
+    },
+    {
+      "request": {
+        "text": "qwen/qwen3-coder:exacto:high:random",
+        "thinking_suffix": "lenient"
+      },
+      "expected": {
+        "model": "openrouter/qwen/qwen3-coder:exacto",
+        "warning": "Invalid thinking level \"random\""
+      }
+    },
+    {
+      "request": {
+        "text": "gpt-4o:high",
+        "thinking_suffix": "none"
+      },
+      "expected": {
+        "not_found": true
+      }
+    },
+    {
+      "request": {
+        "text": "sonnet",
+        "fuzzy": false
+      },
+      "expected": {
+        "not_found": true
+      }
+    },
+    {
+      "request": {
+        "text": "  "
+      },
+      "expected": {
+        "not_found": true
+      }
+    },
+    {
+      "request": {
+        "text": "shared",
+        "preferred_providers": [
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "model": "gw-b/shared"
+      }
+    },
+    {
+      "request": {
+        "text": "shared"
+      },
+      "expected": {
+        "ambiguous": [
+          "gw-a/shared",
+          "gw-b/shared"
+        ],
+        "usableCount": 0
+      }
+    },
+    {
+      "request": {
+        "text": "shared",
+        "preferred_providers": [
+          "gw-a",
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "ambiguous": [
+          "gw-a/shared",
+          "gw-b/shared"
+        ],
+        "usableCount": 2
+      }
+    },
+    {
+      "request": {
+        "text": "shared:high",
+        "preferred_providers": [
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "model": "gw-b/shared",
+        "thinkingLevel": "high"
+      }
+    },
+    {
+      "request": {
+        "text": "shared:high",
+        "preferred_providers": [
+          "gw-a",
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "ambiguous": [
+          "gw-a/shared",
+          "gw-b/shared"
+        ],
+        "usableCount": 2
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/future",
+        "preferred_providers": [
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "model": "gw-b/anthropic/future"
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/exact",
+        "preferred_providers": [
+          "anthropic",
+          "gw-a"
+        ]
+      },
+      "expected": {
+        "model": "anthropic/exact"
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/exact",
+        "preferred_providers": [
+          "gw-a"
+        ]
+      },
+      "expected": {
+        "model": "gw-a/anthropic/exact"
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/exact"
+      },
+      "expected": {
+        "model": "anthropic/exact"
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/claude-opus",
+        "preferred_providers": [
+          "anthropic"
+        ]
+      },
+      "expected": {
+        "model": "anthropic/claude-opus-4-8"
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/claude-opus",
+        "preferred_providers": [
+          "gw-a"
+        ]
+      },
+      "expected": {
+        "model": "gw-a/anthropic/claude-opus"
+      }
+    },
+    {
+      "request": {
+        "text": "anthropic/claude-opus"
+      },
+      "expected": {
+        "model": "anthropic/claude-opus-4-8"
+      }
+    },
+    {
+      "request": {
+        "text": "gw-b/free"
+      },
+      "expected": {
+        "model": "gw-b/gw-b/free"
+      }
+    },
+    {
+      "request": {
+        "text": "opus",
+        "preferred_providers": [
+          "gw-a"
+        ]
+      },
+      "expected": {
+        "model": "gw-a/anthropic/claude-opus-4.8"
+      }
+    },
+    {
+      "request": {
+        "text": "opus",
+        "preferred_providers": [
+          "anthropic",
+          "gw-a",
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "ambiguous": [
+          "anthropic/claude-opus-4-8",
+          "gw-b/claude-opus-4-8"
+        ],
+        "usableCount": 2
+      }
+    },
+    {
+      "request": {
+        "text": "opus",
+        "preferred_providers": [
+          "anthropic"
+        ]
+      },
+      "expected": {
+        "model": "anthropic/claude-opus-4-8"
+      }
+    },
+    {
+      "request": {
+        "text": "shared",
+        "provider": "gw-a",
+        "preferred_providers": [
+          "gw-b"
+        ]
+      },
+      "expected": {
+        "model": "gw-a/shared"
+      }
+    },
+    {
+      "request": {
+        "text": "GW-B/shared",
+        "provider": "gw-b"
+      },
+      "expected": {
+        "model": "gw-b/shared"
+      }
+    },
+    {
+      "request": {
+        "text": "4o",
+        "provider": "openai"
+      },
+      "expected": {
+        "model": "openai/gpt-4o"
+      }
+    },
+    {
+      "request": {
+        "text": "gpt-4o",
+        "provider": "gw-a"
+      },
+      "expected": {
+        "not_found": true
+      }
+    },
+    {
+      "request": {
+        "text": "qwen3.8"
+      },
+      "expected": {
+        "model": "llama.cpp/qwen3.8-27b"
+      }
+    },
+    {
+      "request": {
+        "text": "llama.cpp/27b"
+      },
+      "expected": {
+        "model": "llama.cpp/qwen3.8-27b"
+      }
+    }
+  ]
+}

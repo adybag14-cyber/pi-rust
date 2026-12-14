@@ -935,6 +935,9 @@ fn selectSession(
 
 fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
     const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    if (cli.explain_model) |reference| {
+        return coding.model_listing.explain(arena, io, catalog.models, reference, cli.provider, cli.mode == .json);
+    }
     const provider = if (cli.provider) |name| catalog.providerName(name) orelse return error.UnknownProvider else null;
     const list = try catalog.providerModels(arena, provider);
     const choices = try coding.models.scope(arena, list, cli.models);
