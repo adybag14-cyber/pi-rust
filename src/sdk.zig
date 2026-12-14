@@ -1132,6 +1132,17 @@ pub const AgentSession = struct {
         return agent.toolSchemasJson(allocator, self.config.tool_filter);
     }
 
+    /// Schemas for the original read-only grants, including currently
+    /// inactive tools. This only copies metadata. It does not advertise,
+    /// enable or run tools. Free the result with the supplied allocator.
+    pub fn grantedToolSchemasJson(self: *const AgentSession, allocator: Allocator) ![]u8 {
+        if (self.running) return error.AgentBusy;
+        var names: [@typeInfo(ReadTool).@"enum".fields.len][]const u8 = undefined;
+        var filter = self.config.tool_filter;
+        filter.allow = toolNames(&names, self.granted_tools);
+        return agent.toolSchemasJson(allocator, filter);
+    }
+
     pub fn getActiveTools(self: *const AgentSession) ToolSet {
         return self.active_tools;
     }
@@ -2170,6 +2181,44 @@ test "SDK schema inspection respects grant narrowing and the listener limit is r
     try t.expect(s.unsubscribe(tokens[3]));
     const last = try s.subscribe(listener);
     try t.expect(tokens[3] != last and !s.unsubscribe(tokens[3]) and s.unsubscribe(last));
+    try t.expectEqual(0, mock.index);
+}
+
+test "SDK initial read schemas remain inspectable without advertising them" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var s = try createAgentSession(a, t.io, .{ .client = mock.client(), .tools = &.{ .ls, .grep } });
+    defer s.deinit();
+    try s.setActiveTools(&.{.ls});
+    const active = try s.toolSchemasJson(a);
+    defer a.free(active);
+    const granted = try s.grantedToolSchemasJson(a);
+    defer a.free(granted);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, granted, .{});
+    defer parsed.deinit();
+    try t.expectEqual(2, parsed.value.array.items.len);
+    var grep = false;
+    var ls = false;
+    for (parsed.value.array.items) |spec| {
+        const descriptor = spec.object.get("function").?.object;
+        const name = descriptor.get("name").?.string;
+        try t.expect(descriptor.get("parameters").? == .object);
+        if (std.mem.eql(u8, name, "grep")) grep = true else if (std.mem.eql(u8, name, "ls")) ls = true else return error.UnexpectedGrantedSchema;
+    }
+    try t.expect(grep and ls);
+    const active_unchanged = try s.toolSchemasJson(a);
+    defer a.free(active_unchanged);
+    try t.expectEqualStrings(active, active_unchanged);
+    try t.expectError(error.ToolNotGranted, s.setActiveTools(&.{.find}));
+    try s.setActiveTools(&.{});
+    const active_empty = try s.toolSchemasJson(a);
+    defer a.free(active_empty);
+    try t.expectEqualStrings("[]", active_empty);
+    const granted_unchanged = try s.grantedToolSchemasJson(a);
+    defer a.free(granted_unchanged);
+    try t.expectEqualStrings(granted, granted_unchanged);
     try t.expectEqual(0, mock.index);
 }
 
