@@ -3,7 +3,10 @@ const std = @import("std");
 const Case = @import("case.zig");
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ pixel ++ "\"}";
-pub const cases = .{.{ "test_pinned_pi_rpc_commands_round_trip", roundTrip }};
+pub const cases = .{
+    .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
+    .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
+};
 
 fn matches(ctx: *Case, value: Case.Json, kind: []const u8) anyerror!bool {
     if (std.mem.endsWith(u8, kind, " | null"))
@@ -100,6 +103,132 @@ const commands = [_]Request{
 fn byCommand(responses: []const Case.Json, command: []const u8) !Case.Json {
     for (responses) |row| if (Case.eql(try Case.text(row, "command"), command)) return Case.data(row);
     return error.MissingWireResponse;
+}
+
+fn localReadShape(ctx: *Case) !void {
+    try ctx.write("agent/prompts/read-shape.md", "---\ndescription: Fixture prompt metadata\n---\nRead test $1");
+    try ctx.write("agent/skills/read-shape/SKILL.md", "---\ndescription: Fixture skill metadata\n---\nIsolated skill fixture.");
+    try ctx.answersValue(.{.{ .content = "offline shape reply", .usage = .{ .input = 39, .output = 7 } }});
+    const input =
+        \\{"type":"get_commands","id":"commands"}
+        \\{"type":"prompt","id":"send","message":"local shape prompt"}
+        \\{"type":"get_state","id":"state"}
+        \\{"type":"get_messages","id":"messages"}
+        \\{"type":"get_entries","id":"entries"}
+        \\{"type":"get_tree","id":"tree"}
+        \\{"type":"get_fork_messages","id":"forkable"}
+        \\{"type":"get_session_stats","id":"stats"}
+    ++ "\n";
+    const events = try ctx.rpc(input, &.{ "--session", "read-shape.jsonl", "--no-tools" });
+    const out = try ctx.pick(events, "type", "response");
+    try std.testing.expectEqual(@as(usize, 8), out.len);
+    for ([_][]const u8{ "commands", "send", "state", "messages", "entries", "tree", "forkable", "stats" }) |id| {
+        const keyed = try ctx.pick(out, "id", id);
+        try std.testing.expectEqual(@as(usize, 1), keyed.len);
+        try std.testing.expect(try Case.truth(keyed[0], "success"));
+    }
+
+    const commands_data = try byCommand(out, "get_commands");
+    const available = try Case.field(commands_data, "commands");
+    try std.testing.expect(available == .array);
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "read-shape", "prompt", "Fixture prompt metadata", "read-shape.md" },
+        .{ "skill:read-shape", "skill", "Fixture skill metadata", "SKILL.md" },
+    }) |spec| {
+        const selected = try ctx.pick(available.array.items, "name", spec[0]);
+        try std.testing.expectEqual(@as(usize, 1), selected.len);
+        try std.testing.expectEqualStrings(spec[1], try Case.text(selected[0], "source"));
+        try std.testing.expectEqualStrings(spec[2], try Case.text(selected[0], "description"));
+        const provenance = try Case.field(selected[0], "sourceInfo");
+        try std.testing.expectEqualStrings("user", try Case.text(provenance, "scope"));
+        try std.testing.expectEqualStrings("local", try Case.text(provenance, "source"));
+        try std.testing.expectEqualStrings("top-level", try Case.text(provenance, "origin"));
+        try std.testing.expectEqualStrings(spec[3], std.fs.path.basename(try Case.text(provenance, "path")));
+        try std.testing.expect(std.fs.path.isAbsolute(try Case.text(provenance, "baseDir")));
+    }
+
+    const state = try byCommand(out, "get_state");
+    try std.testing.expectEqual(@as(i64, 2), try Case.number(state, "messageCount"));
+    const messages = try Case.field(try byCommand(out, "get_messages"), "messages");
+    const entries_data = try byCommand(out, "get_entries");
+    const entries = try Case.field(entries_data, "entries");
+    try std.testing.expect(messages == .array and entries == .array);
+    try std.testing.expectEqual(@as(usize, 2), messages.array.items.len);
+    try std.testing.expectEqual(messages.array.items.len, entries.array.items.len);
+    const roles = [_][]const u8{ "user", "assistant" };
+    const phrases = [_][]const u8{ "local shape prompt", "offline shape reply" };
+    for (messages.array.items, entries.array.items, roles, phrases) |msg, entry, role, phrase| {
+        try std.testing.expectEqualStrings("message", try Case.text(entry, "type"));
+        try std.testing.expectEqual(@as(usize, 24), (try Case.text(entry, "timestamp")).len);
+        try std.testing.expect(Case.jsonEqual(msg, try Case.field(entry, "message")));
+        try std.testing.expectEqualStrings(role, try Case.text(msg, "role"));
+        try std.testing.expect((try Case.number(msg, "timestamp")) > 0);
+        const content = try Case.field(msg, "content");
+        try std.testing.expect(content == .array);
+        try std.testing.expectEqual(@as(usize, 1), content.array.items.len);
+        try std.testing.expectEqualStrings("text", try Case.text(content.array.items[0], "type"));
+        try std.testing.expectEqualStrings(phrase, try Case.text(content.array.items[0], "text"));
+    }
+    const first = entries.array.items[0];
+    const last = entries.array.items[1];
+    try std.testing.expect((try Case.field(first, "parentId")) == .null);
+    try std.testing.expectEqualStrings(try Case.text(first, "id"), try Case.text(last, "parentId"));
+    try std.testing.expectEqualStrings(try Case.text(last, "id"), try Case.text(entries_data, "leafId"));
+
+    const tree_data = try byCommand(out, "get_tree");
+    const tree = try Case.field(tree_data, "tree");
+    try std.testing.expect(tree == .array);
+    try std.testing.expectEqual(@as(usize, 1), tree.array.items.len);
+    const parent = tree.array.items[0];
+    try std.testing.expect(Case.jsonEqual(first, try Case.field(parent, "entry")));
+    const children = try Case.field(parent, "children");
+    try std.testing.expect(children == .array);
+    try std.testing.expectEqual(@as(usize, 1), children.array.items.len);
+    try std.testing.expect(Case.jsonEqual(last, try Case.field(children.array.items[0], "entry")));
+    try std.testing.expectEqualStrings(try Case.text(entries_data, "leafId"), try Case.text(tree_data, "leafId"));
+
+    const forkable = try Case.field(try byCommand(out, "get_fork_messages"), "messages");
+    try std.testing.expect(forkable == .array);
+    try std.testing.expectEqual(@as(usize, 1), forkable.array.items.len);
+    try std.testing.expectEqualStrings(try Case.text(first, "id"), try Case.text(forkable.array.items[0], "entryId"));
+    try std.testing.expectEqualStrings(phrases[0], try Case.text(forkable.array.items[0], "text"));
+    const stats = try byCommand(out, "get_session_stats");
+    try std.testing.expectEqualStrings(try Case.text(state, "sessionId"), try Case.text(stats, "sessionId"));
+    try std.testing.expectEqual(@as(i64, 1), try Case.number(stats, "userMessages"));
+    try std.testing.expectEqual(@as(i64, 1), try Case.number(stats, "assistantMessages"));
+    try std.testing.expectEqual(@as(i64, 0), try Case.number(stats, "toolCalls"));
+    try std.testing.expectEqual(@as(i64, 0), try Case.number(stats, "toolResults"));
+    try std.testing.expectEqual(@as(i64, 2), try Case.number(stats, "totalMessages"));
+    const counts = try Case.field(stats, "tokens");
+    try std.testing.expectEqual(@as(i64, 39), try Case.number(counts, "input"));
+    try std.testing.expectEqual(@as(i64, 7), try Case.number(counts, "output"));
+    try std.testing.expectEqual(@as(i64, 0), try Case.number(counts, "cacheRead"));
+    try std.testing.expectEqual(@as(i64, 0), try Case.number(counts, "cacheWrite"));
+    try std.testing.expectEqual(@as(i64, 46), try Case.number(counts, "total"));
+
+    const checkpoint = try ctx.read("read-shape.jsonl");
+    const cursor = try std.json.Stringify.valueAlloc(ctx.a, try Case.text(first, "id"), .{});
+    const inspect = try std.mem.concat(ctx.a, u8, &.{
+        "{\"type\":\"get_entries\",\"id\":\"later\",\"since\":",
+        cursor,
+        "}\n",
+        "{\"type\":\"get_entries\",\"id\":\"missing\",\"since\":\"not-a-real-entry\"}\n",
+    });
+    const reopened = try ctx.rpc(inspect, &.{ "--session", "read-shape.jsonl", "--no-tools" });
+    const replies = try ctx.pick(reopened, "type", "response");
+    try std.testing.expectEqual(@as(usize, 2), replies.len);
+    const only_later = try ctx.pick(replies, "id", "later");
+    const only_missing = try ctx.pick(replies, "id", "missing");
+    try std.testing.expectEqual(@as(usize, 1), only_later.len);
+    try std.testing.expectEqual(@as(usize, 1), only_missing.len);
+    try std.testing.expect(try Case.truth(only_later[0], "success"));
+    try std.testing.expect(!(try Case.truth(only_missing[0], "success")));
+    const later = try Case.data(only_later[0]);
+    const suffix = try Case.field(later, "entries");
+    try std.testing.expect(suffix == .array and suffix.array.items.len == 1);
+    try std.testing.expect(Case.jsonEqual(last, suffix.array.items[0]));
+    try std.testing.expectEqualStrings(try Case.text(entries_data, "leafId"), try Case.text(later, "leafId"));
+    try std.testing.expectEqualStrings(checkpoint, try ctx.read("read-shape.jsonl"));
 }
 
 fn roundTrip(ctx: *Case) !void {
