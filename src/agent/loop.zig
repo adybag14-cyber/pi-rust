@@ -18,13 +18,15 @@ pub const RetryPolicy = struct {
     enabled: bool = false,
     max_retries: usize = 3,
     base_delay_ms: usize = 2000,
+    max_agent_delay_ms: usize = 60_000,
 
     pub fn valid(self: RetryPolicy) bool {
-        return self.max_retries <= 5 and self.base_delay_ms >= 10 and self.base_delay_ms <= 60_000;
+        return self.max_retries <= 5 and self.base_delay_ms >= 10 and self.base_delay_ms <= 60_000 and
+            self.max_agent_delay_ms >= 10 and self.max_agent_delay_ms <= 60_000;
     }
     pub fn delay(self: RetryPolicy, attempt: usize) usize {
         std.debug.assert(self.valid() and attempt > 0 and attempt <= 5);
-        return @min(60_000, self.base_delay_ms << @intCast(attempt - 1));
+        return @min(self.max_agent_delay_ms, self.base_delay_ms << @intCast(attempt - 1));
     }
 };
 
@@ -753,4 +755,9 @@ test "retry policy backoff is capped and never changes the turn limit" {
     const large = RetryPolicy{ .base_delay_ms = 30000 };
     try std.testing.expectEqual(@as(usize, 60000), large.delay(5));
     try std.testing.expect(!(RetryPolicy{ .max_retries = 6 }).valid());
+    const capped: RetryPolicy = .{ .base_delay_ms = 25, .max_agent_delay_ms = 10 };
+    try std.testing.expectEqual(@as(usize, 10), capped.delay(1));
+    try std.testing.expectEqual(@as(usize, 10), capped.delay(5));
+    try std.testing.expect(!(RetryPolicy{ .max_agent_delay_ms = 9 }).valid());
+    try std.testing.expect(!(RetryPolicy{ .max_agent_delay_ms = 60_001 }).valid());
 }
