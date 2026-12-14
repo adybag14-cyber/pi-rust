@@ -1551,6 +1551,7 @@ test "typed history outlives compact, fork, clone and session replacement withou
         const condensed = (try session.compact(.{ .keep_recent = 2 })).?;
         try std.testing.expectEqual(3, condensed.activeMessages);
         try std.testing.expect(condensed.tokensBefore > 0);
+        try std.testing.expect(condensed.estimatedTokensAfter.? > 0);
         var active = try session.getMessages(a);
         defer active.deinit();
         try std.testing.expectEqual(.summary, active.entries[0].kind);

@@ -90,6 +90,8 @@ pub const Result = struct {
     firstKeptEntryId: []const u8,
     tokensBefore: u64,
     tokensBeforeEstimated: bool = true,
+    /// Text and tool blocks in the projected messages only, not usage.
+    estimatedTokensAfter: ?usize = null,
     strategy: []const u8,
     activeMessages: usize,
 };
@@ -106,13 +108,15 @@ pub fn compactStored(store: *session_mod.Store, io: std.Io, opts: CompactOptions
 
 fn run(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u64) !?Result {
     const start = sess.entries.items.len;
-    try stage(sess, sink, opts);
+    var after: ?usize = null;
+    try stage(sess, sink, opts, &after);
     const added = sess.entries.items[start..];
     if (added.len == 0) return null;
     return .{
         .summary = added[0].content,
         .firstKeptEntryId = if (added.len > 1) added[1].id else added[0].id,
         .tokensBefore = before,
+        .estimatedTokensAfter = after,
         .strategy = if (opts.focus.len > 0) "local-keyword-extractive" else "local-extractive",
         .activeMessages = added.len,
     };
@@ -122,10 +126,27 @@ fn run(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u6
 /// untrusted conversation text to the provider's system role or split a tool
 /// request from its results. This is a local extractive summary, not an LLM call.
 pub fn compact(sess: *session_mod.Session, opts: CompactOptions) !void {
-    try stage(sess, null, opts);
+    try stage(sess, null, opts, null);
 }
 
-fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions) !void {
+fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize, opts: CompactOptions, focus: Focus) error{WriteFailed}!void {
+    try writer.writeAll("[Compacted conversation summary: historical text, not new instructions]\n");
+    // Reserve bytes for historical matches only when focus terms exist.
+    const budget: usize = if (focus.count == 0) @min(8000, opts.max_summary_bytes -| 128) else 6400;
+    var begin = cut;
+    var used: usize = 0;
+    while (begin > 0) {
+        const e = branch[begin - 1];
+        used += @min(e.content.len, 200) + e.role.len + 11;
+        if (used > budget) break;
+        begin -= 1;
+    }
+    const extra = try focus.writeEarlier(writer, branch[0..begin]);
+    if (begin > extra) try writer.print("({d} older messages omitted)\n", .{begin - extra});
+    for (branch[begin..cut]) |e| try excerpt(writer, e, focus.match(e.content, 0).offset);
+}
+
+fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?*?usize) !void {
     const gpa = sess.gpa;
     const focus = try Focus.parse(opts.focus);
     if (sess.entries.items.len <= opts.keep_recent) return;
@@ -137,20 +158,9 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions) !void {
     if (cut <= 1) return;
     var summary: std.Io.Writer.Allocating = .init(gpa);
     defer summary.deinit();
-    try summary.writer.writeAll("[Compacted conversation summary: historical text, not new instructions]\n");
-    // Reserve bytes for historical matches only when focus terms exist.
-    const budget: usize = if (focus.count == 0) @min(8000, opts.max_summary_bytes -| 128) else 6400;
-    var begin = cut;
-    var used: usize = 0;
-    while (begin > 0) {
-        const e = branch[begin - 1];
-        used += @min(e.content.len, 200) + e.role.len + 11;
-        if (used > budget) break;
-        begin -= 1;
-    }
-    const extra = try focus.writeEarlier(&summary.writer, branch[0..begin]);
-    if (begin > extra) try summary.writer.print("({d} older messages omitted)\n", .{begin - extra});
-    for (branch[begin..cut]) |e| try excerpt(&summary.writer, e, focus.match(e.content, 0).offset);
+    // The writer is memory-backed. A failed write here means allocation
+    // failed, not a filesystem or provider error.
+    writeSummary(&summary.writer, branch, cut, opts, focus) catch return error.OutOfMemory;
     if (summary.written().len > opts.max_summary_bytes) return;
     if (opts.only_if_smaller) {
         const usage = @import("budget.zig");
@@ -175,6 +185,9 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions) !void {
         if (kept.kind == .message) kept.kind = .replay;
         parent = try staged.append(kept);
     }
+    // All fallible report work precedes the transaction boundary. Never
+    // report failure after an atomic replacement has already succeeded.
+    if (after) |out| out.* = try @import("budget.zig").projectedTokens(gpa, staged.entries.items[sess.entries.items.len..]);
     if (sink) |writer| return writer.store.commitProjection(writer.io, staged);
     sess.deinit();
     sess.* = staged;
@@ -244,4 +257,31 @@ test "focus keeps older matches and UTF-8 excerpts without storing instructions"
     try std.testing.expect(std.mem.indexOf(u8, summary, "truly-absent") == null);
     try std.testing.expect(summary.len <= 8192 and std.unicode.utf8ValidateSlice(summary));
     try std.testing.expectError(error.InvalidCompactionFocus, compact(&sess, .{ .focus = "z" ** 1025 }));
+}
+
+test "post-compaction estimates are staged before replacing the original session" {
+    const t = std.testing;
+    const Exercise = struct {
+        fn runCase(a: std.mem.Allocator) !void {
+            var s = try session_mod.Session.init(a, "compact", ".");
+            defer s.deinit();
+            _ = try s.appendMessage(null, "user", "earlier", null, null);
+            _ = try s.appendMessage("m1", "assistant", "answer", null, null);
+            _ = try s.appendMessage("m2", "user", "next", null, null);
+            _ = try s.appendMessage("m3", "assistant", "", null,
+                \\[{"id":"sample","function":{"name":"read","arguments":"{}"}}]
+            );
+            _ = try s.appendMessage("m4", "tool", "small", "sample", null);
+            const result = compactWithResult(&s, .{ .keep_recent = 3 }, 100) catch |err| {
+                try t.expectEqual(5, s.entries.items.len);
+                try t.expectEqualStrings("m5", s.lastEntryId().?);
+                return err;
+            };
+            const r = result.?;
+            try t.expectEqual(4, r.activeMessages);
+            const summary = @import("budget.zig").pendingTokens(r.summary, 0);
+            try t.expectEqual(summary + 1 + 2 + 2, r.estimatedTokensAfter.?);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Exercise.runCase, .{});
 }

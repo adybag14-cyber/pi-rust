@@ -1828,6 +1828,48 @@ class Cli(unittest.TestCase):
         self.assertTrue(data["usageComplete"])
         self.assertIsNone(data["cost"])
 
+    @staticmethod
+    def projected_tokens(messages):
+        # Count JS string lengths, not UTF-8 bytes, and round per message.
+        total = 0
+        for message in messages:
+            text = ""
+            for block in message["content"]:
+                if block["type"] == "text":
+                    text += block["text"]
+                elif block["type"] == "toolCall":
+                    text += block["name"] + json.dumps(block["arguments"], ensure_ascii=False, separators=(",", ":"))
+                else:
+                    raise AssertionError(block["type"])
+            total += (len(text.encode("utf-16-le")) + 7) // 8
+        return total
+
+    def test_manual_compaction_reports_message_estimate_without_envelopes_or_hidden_data(self):
+        source = self.root / "tool-budget.jsonl"
+        calls = [dict(id=("irrelevant-id-" + str(i)) * 9, type="function",
+                      function=dict(name=name, arguments=json.dumps(args)))
+                 for i, (name, args) in enumerate([("read", {"x": "😀"}), ("ls", {"s": "\n✓"})])]
+        turns = [dict(role="user", content="earlier 😀") for _ in range(8)]
+        turns.extend([dict(role="user", content="😀😀z"),
+                      dict(role="assistant", content="⭐", toolCalls=calls),
+                      dict(role="tool", content="one", toolCallId=calls[0]["id"], toolName="read"),
+                      dict(role="tool", content="two", toolCallId=calls[1]["id"], toolName="ls"),
+                      dict(role="assistant", content="reply"),
+                      dict(role="custom", content="hidden-context", customType="notice", display=False)])
+        rows = [dict(type="header", id="tool-budget", cwd=str(self.root))]
+        rows.extend(dict(type="message", id=f"m{i+1}", parentId=f"m{i}" if i else None, **data)
+                    for i, data in enumerate(turns))
+        self.markdown(source, "\n".join(map(json.dumps, rows)))
+        before = source.read_bytes()
+        events = self.rpc({"type": "compact"}, {"type": "get_messages"},
+                          flags=("--no-tools", "--session", source, "--no-session"))
+        result, = [r["data"] for r in events if r.get("command") == "compact"]
+        messages, = [r["data"]["messages"] for r in events if r.get("command") == "get_messages"]
+        self.assertEqual(len(messages), 7)
+        self.assertEqual(result["estimatedTokensAfter"], self.projected_tokens(messages))
+        self.assertNotIn("hidden-context", json.dumps(result))
+        self.assertEqual(source.read_bytes(), before)
+
     def test_auto_compaction_context_budget_uses_active_path_without_extra_calls(self):
         self.markdown(self.agent / "settings.json", json.dumps({
             "compaction": {"enabled": True, "contextWindow": 1800, "reserveTokens": 128, "keepRecentTokens": 30}}))
@@ -1842,6 +1884,8 @@ class Cli(unittest.TestCase):
         self.assertEqual([r["type"] for r in compactions], ["compaction_start", "compaction_end"])
         self.assertEqual([r["reason"] for r in compactions], ["threshold", "threshold"])
         self.assertEqual(compactions[1]["result"]["activeMessages"], 3)
+        self.assertEqual(compactions[1]["result"]["estimatedTokensAfter"],
+                         self.projected_tokens(data["active"]["messages"][:3]))
         self.assertFalse(compactions[1]["willRetry"])
         self.assertEqual(data["first"]["threshold"], 1672)
         self.assertEqual(data["first"]["keepRecentTokens"], 30)
@@ -1915,6 +1959,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(len(messages["data"]["messages"]), 7)
         self.assertEqual(len(options["data"]["messages"]), 6)
         self.assertEqual(state["data"]["projectionEntries"], 7)
+        self.assertEqual(results["c"]["data"]["estimatedTokensAfter"],
+                         self.projected_tokens(messages["data"]["messages"]))
 
     def test_custom_compaction_is_local_and_preserves_utf8_keywords(self):
         self.answers(*["ok"] * 5)

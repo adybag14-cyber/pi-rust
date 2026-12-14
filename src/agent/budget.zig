@@ -111,6 +111,37 @@ pub fn entryTokens(entry: *const Entry) usize {
     return tokens(units(entry.content) +| calls);
 }
 
+/// Post-compaction report only. Unlike conservative request preflight,
+/// measure projected messages independently and omit wrapper IDs, provider
+/// metadata and role markers. This never changes eligibility for compaction.
+/// Unknown legacy calls are not a zero-token message.
+pub fn projectedTokens(gpa: std.mem.Allocator, entries: []const Entry) !?usize {
+    const wire = @import("../ai/wire.zig");
+    var total: usize = 0;
+    for (entries) |*entry| {
+        var chars = units(entry.content);
+        if (entry.tool_calls_json) |raw| {
+            if (raw.len > 1024 * 1024) return null;
+            // Do not resize a scratch allocation speculatively at commit.
+            // Free each parsed envelope before counting the next message.
+            var scratch = std.heap.ArenaAllocator.init(gpa);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            const calls = wire.uses(a, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            for (calls) |call| {
+                const arguments = try wire.arguments(a, call.function.arguments);
+                const encoded = try std.json.Stringify.valueAlloc(a, arguments, .{});
+                chars +|= units(call.function.name) +| units(encoded);
+            }
+        }
+        total +|= tokens(chars);
+    }
+    return total;
+}
+
 fn same(active: ?[]const u8, archived: ?[]const u8) bool {
     if (active) |name| return std.mem.eql(u8, name, archived orelse return false);
     return true;
@@ -234,4 +265,23 @@ test "stale counts survive for accounting but not context measurement" {
     const restored = estimate(&.{ &first, &edit, &fresh }, info);
     try std.testing.expectEqual(100, restored.forStats().?.tokens.?);
     try std.testing.expectEqual(5, restored.forStats().?.percent.?);
+}
+
+test "projected token counts round each UTF-16 message separately and exclude call envelopes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const calls =
+        \\[{"id":"long-not-counted","function":{"name":"read","arguments":"{ \"x\": \"🙂\" }"}},
+        \\ {"id":"another","function":{"name":"ls","arguments":"{}"}}]
+    ;
+    const data = [_]Entry{
+        .{ .id = "a", .parent_id = null, .role = "user", .content = "🙂🙂x" },
+        .{ .id = "b", .parent_id = "a", .role = "assistant", .content = "⭐", .tool_calls_json = calls },
+        .{ .id = "c", .parent_id = "b", .role = "tool", .content = "é" },
+    };
+    // 5 -> 2; 1 + 4 + 10 + 2 + 2 -> 5; 1 -> 1.
+    try t.expectEqual(8, (try projectedTokens(a, &data)).?);
+    var legacy = data[1];
+    legacy.tool_calls_json = "[{}]";
+    try t.expect(try projectedTokens(a, &.{legacy}) == null);
 }
