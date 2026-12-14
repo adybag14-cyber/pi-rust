@@ -2279,10 +2279,15 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.rows(changed)[0]["id"], "Alpha")
 
     def test_selector_search_ranking_phrase_regex_and_private_boundaries(self):
-        # A marker unlikely to occur even as a subsequence of a CI temp path.
-        marker = "zzxzzx241zzxzzx"
+        # The selector also searches cwd. A random runner path can contain
+        # t,a,s,k in order. Exercise that case deliberately, then use a name
+        # term with more z's than the path has for the name-only assertion.
+        self.root = self.root / "t-a-s-k"
+        self.root.mkdir()
+        marker = "zzxzzx241zzxzzx" + "z" * str(self.root).lower().count("z")
+        task = "task-" + marker
         fixtures = [
-            ("by-name", marker.upper() + " task", "node\n\n  cve discussed"),
+            ("by-name", marker.upper() + " " + task, "node\n\n  cve discussed"),
             ("in-body", "Other", "node cve: " + marker),
             ("deep", None, ("filler " * 250) + marker + " more"),
             ("scattered", "-".join(marker), "node"),
@@ -2323,7 +2328,8 @@ class Cli(unittest.TestCase):
         self.assertFalse(any("match" in row or "firstMessage" in row for row in ranked))
         self.assertEqual(ids('"' + marker + '"', "--named-only"), ["in-body", "by-name"])
         self.assertEqual(ids('"node cve"'), ["in-body", "by-name"])
-        self.assertEqual(ids('task "node cve"'), ["by-name"])
+        self.assertEqual(ids('task "node cve"'), ["in-body", "by-name"])
+        self.assertEqual(ids(task + ' "node cve"'), ["by-name"])
         self.assertEqual(ids(r"re:\bNODE\s+cve\b"), ["in-body", "by-name"])
         self.assertEqual(ids("re:private-(inactive|tool|login)"), [])
         self.assertEqual(rows("--search-sessions", '"node cve"'), [])
