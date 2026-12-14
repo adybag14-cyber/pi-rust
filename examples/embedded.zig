@@ -38,6 +38,9 @@ pub fn main(init: std.process.Init) !void {
         .model = inventory[selected[0].index].id,
     });
     defer session.deinit();
+    var pending = try session.takePendingQueue(a);
+    defer pending.deinit();
+    if (pending.steering.len != 0 or pending.follow_up.len != 0) return error.UnexpectedQueuedDraft;
 
     var view = View{};
     const subscription = try session.subscribe(.{ .receive = View.observe, .context = &view });
