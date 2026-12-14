@@ -43,6 +43,7 @@ extern "kernel32" fn WaitForSingleObject(object: H, millis: u32) callconv(.winap
 extern "kernel32" fn GetExitCodeProcess(process: H, status: *u32) callconv(.winapi) i32;
 extern "kernel32" fn GetStdHandle(handle: u32) callconv(.winapi) ?H;
 extern "kernel32" fn SetStdHandle(handle: u32, value: ?H) callconv(.winapi) i32;
+extern "kernel32" fn SetHandleInformation(handle: H, mask: u32, flags: u32) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(handle: H) callconv(.winapi) i32;
 extern "kernel32" fn PeekNamedPipe(pipe: H, buffer: ?*anyopaque, size: u32, read: ?*u32, remaining: ?*u32, message: ?*u32) callconv(.winapi) i32;
 extern "kernel32" fn ReadFile(file: H, bytes: [*]u8, len: u32, read: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
@@ -285,4 +286,82 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
         if (!chunk) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
     }
     return error.PseudoConsoleFixtureTimedOut;
+}
+
+/// Exercise the same already-broken stdout relation as the legacy fixture.
+pub fn observeBrokenStdout(ctx: *Case, args: []const []const u8) !struct { term: std.process.Child.Term, stderr: []const u8 } {
+    if (args.len == 0 or !Case.eql(args[0], ctx.binary)) return error.ExpectedFixtureBinary;
+    var input = try Pipe.create();
+    defer input.close();
+    var output = try Pipe.create();
+    defer output.close();
+    var errors = try Pipe.create();
+    defer errors.close();
+    drop(&input.write);
+    drop(&output.read);
+    // The ProcThread attribute restricts inheritance to these three owned
+    // handles, and does not alter the user's or test runner's own std handles.
+    var inherit = [_]H{ input.read.?, output.write.?, errors.write.? };
+    for (inherit) |handle| if (SetHandleInformation(handle, 1, 1) == 0) return error.FixtureHandleSetup;
+    var attribute_size: usize = 0;
+    _ = InitializeProcThreadAttributeList(null, 1, 0, &attribute_size);
+    if (attribute_size == 0 or attribute_size > 4096) return error.FixtureAttributeSize;
+    const storage = try ctx.a.alignedAlloc(u8, .of(usize), attribute_size);
+    if (InitializeProcThreadAttributeList(storage.ptr, 1, 0, &attribute_size) == 0) return error.FixtureAttributeInit;
+    defer DeleteProcThreadAttributeList(storage.ptr);
+    if (UpdateProcThreadAttribute(storage.ptr, 0, 0x00020002, &inherit, @sizeOf(@TypeOf(inherit)), null, null) == 0)
+        return error.FixtureAttributeSet;
+    const startup: StartupEx = .{
+        .startup = .{
+            .cb = @sizeOf(StartupEx),
+            .flags = 0x00000100, // STARTF_USESTDHANDLES
+            .stdin = inherit[0],
+            .stdout = inherit[1],
+            .stderr = inherit[2],
+        },
+        .attrs = storage.ptr,
+    };
+    const exe = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.binary);
+    const line = try commandLine(ctx, args);
+    const cwd = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.root);
+    const env = try environmentBlock(ctx);
+    const create_no_window = 0x08000000;
+    var info: ProcInfo = undefined;
+    if (CreateProcessW(exe, line, null, null, 1, startup_extended | environment_unicode | create_no_window, env.ptr, cwd, &startup.startup, &info) == 0) {
+        std.debug.print("owned stderr capture launch failed: Windows error {d}\n", .{GetLastError()});
+        return error.BrokenPipeProcessFailed;
+    }
+    defer _ = CloseHandle(info.thread);
+    defer _ = CloseHandle(info.process);
+    var exited = false;
+    defer if (!exited) {
+        _ = TerminateProcess(info.process, 125);
+        _ = WaitForSingleObject(info.process, 2000);
+    };
+    drop(&errors.write);
+    drop(&input.read);
+    drop(&output.write);
+    var stderr: std.ArrayList(u8) = .empty;
+    const deadline = proc.now(ctx.io, 10_000);
+    while (!proc.expired(ctx.io, deadline)) {
+        const read_any = try drain(ctx, errors.read.?, &stderr, false);
+        if (stderr.items.len > 64 * 1024) return error.BrokenPipeDiagnosticLimit;
+        switch (WaitForSingleObject(info.process, 0)) {
+            wait_object => {
+                exited = true;
+                var code: u32 = 0;
+                if (GetExitCodeProcess(info.process, &code) == 0) return error.BrokenPipeFixtureStatus;
+                while (try drain(ctx, errors.read.?, &stderr, false)) {
+                    if (proc.expired(ctx.io, deadline) or stderr.items.len > 64 * 1024)
+                        return error.BrokenPipeDiagnosticLimit;
+                }
+                const term: std.process.Child.Term = if (code <= 255) .{ .exited = @intCast(code) } else .{ .unknown = code };
+                return .{ .term = term, .stderr = stderr.items };
+            },
+            wait_timeout => {},
+            else => return error.BrokenPipeFixtureWait,
+        }
+        if (!read_any) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+    }
+    return error.BrokenPipeFixtureTimedOut;
 }
