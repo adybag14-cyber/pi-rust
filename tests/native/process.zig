@@ -66,6 +66,14 @@ fn close(file: *?Io.File, io: Io) void {
     file.* = null;
 }
 
+pub fn terminate(child: *const Child) void {
+    if (child.id) |id| switch (builtin.os.tag) {
+        .windows => _ = windows.ntdll.NtTerminateProcess(id, .SUCCESS),
+        .linux, .macos => _ = kill(id, 9),
+        else => {},
+    };
+}
+
 pub fn cleanup(child: *Child, io: Io) void {
     const owned = child.id orelse return;
     switch (builtin.os.tag) {
@@ -116,11 +124,7 @@ pub fn collect(a: std.mem.Allocator, io: Io, options: Options) !Output {
         // End the exact spawned child before canceling pending pipe reads, but
         // leave its read handles open until the batch has been canceled.
         // In particular, Windows pipe cancellation can wait on a live writer.
-        if (child.id) |id| switch (builtin.os.tag) {
-            .windows => _ = windows.ntdll.NtTerminateProcess(id, .SUCCESS),
-            .linux, .macos => _ = kill(id, 9),
-            else => {},
-        };
+        terminate(&child);
         multi.deinit();
     }
 

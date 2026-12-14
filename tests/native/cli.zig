@@ -26,7 +26,7 @@ const cases = [_]Entry{
     named(@import("contract_cli_cases.zig").cases) ++
     named(@import("tree_cases.zig").cases) ++ named(@import("prompt_cases.zig").cases) ++
     named(@import("tool_cases.zig").cases) ++ named(@import("wire_cases.zig").cases) ++ named(@import("compact_cases.zig").cases) ++
-    named(@import("policy_cases.zig").cases) ++ named(@import("archive_cases.zig").cases) ++ named(@import("profile_cases.zig").cases) ++ named(@import("search_cases.zig").cases) ++ named(@import("edit_cases.zig").cases) ++ named(@import("read_cases.zig").cases) ++ named(@import("stats_cases.zig").cases) ++ named(@import("export_cases.zig").cases) ++ named(@import("persist_cases.zig").cases);
+    named(@import("policy_cases.zig").cases) ++ named(@import("archive_cases.zig").cases) ++ named(@import("profile_cases.zig").cases) ++ named(@import("search_cases.zig").cases) ++ named(@import("edit_cases.zig").cases) ++ named(@import("read_cases.zig").cases) ++ named(@import("stats_cases.zig").cases) ++ named(@import("export_cases.zig").cases) ++ named(@import("persist_cases.zig").cases) ++ named(@import("stream_cases.zig").cases) ++ named(@import("live_cases.zig").cases) ++ named(@import("rpc_turn_cases.zig").cases) ++ named(@import("model_cases.zig").cases);
 
 fn named(comptime values: anytype) [values.len]Entry {
     var out: [values.len]Entry = undefined;
@@ -72,10 +72,12 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
-    if (raw.len < 3 or !std.fs.path.isAbsolute(raw[1]) or !std.fs.path.isAbsolute(raw[2]))
-        return error.ExpectedAbsoluteBinaryAndScratch;
-    const binary = raw[1];
-    const scratch = raw[2];
+    if (raw.len < 3) return error.ExpectedBinaryAndScratch;
+    // Zig supplies relative artifact paths when its cache lives in the
+    // checkout (including hosted CI); resolve before changing child cwd.
+    const location = try std.process.currentPathAlloc(io, a);
+    const binary = try Io.Dir.cwd().realPathFileAlloc(io, raw[1], a);
+    const scratch = if (std.fs.path.isAbsolute(raw[2])) raw[2] else try std.fs.path.resolve(a, &.{ location, raw[2] });
     var filter: ?[]const u8 = null;
     var list_only = false;
     var i: usize = 3;
@@ -88,7 +90,7 @@ fn start(init: std.process.Init) !void {
         } else return error.UnrecognizedCaseSelector;
     }
 
-    const self = if (std.fs.path.isAbsolute(raw[0])) raw[0] else try std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), raw[0] });
+    const self = if (std.fs.path.isAbsolute(raw[0])) raw[0] else try Io.Dir.cwd().realPathFileAlloc(io, raw[0], a);
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, scratch);
     var random: [12]u8 = undefined;

@@ -144,7 +144,7 @@ pub fn pi(ctx: *Case, argv: []const []const u8, opt: Run) !proc.Output {
 
 /// Only deliberate fake keys and explicitly loopback transport fixtures are
 /// accepted by the harness. Production credentials are never inherited.
-fn validateDirect(argv: []const []const u8) !void {
+pub fn validateDirect(argv: []const []const u8) !void {
     for (argv, 0..) |arg, i| {
         if (eql(arg, "--base-url")) {
             if (i + 1 == argv.len or !localBase(argv[i + 1])) return error.NonLoopbackFixture;

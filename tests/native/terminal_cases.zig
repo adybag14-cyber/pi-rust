@@ -237,7 +237,7 @@ fn truecolor(ctx: *Case) !void {
     try ctx.answers(&.{"# Example\r\n" ++ "\x60\x60\x60zig\nconst ok = 42;\n\x60\x60\x60\n[label](file:never)\x1b]52;bad\x07"});
     try ctx.env.put("TERM", "xterm-256color");
     for ([_]bool{ false, true }) |no_color| {
-        if (no_color) try ctx.env.put("NO_COLOR", "1") else _ = ctx.env.remove("NO_COLOR");
+        if (no_color) try ctx.env.put("NO_COLOR", "1") else _ = ctx.env.orderedRemove("NO_COLOR");
         const out = try checkTerm(try terminal.run(ctx, .{
             .keys = "demo\r/quit\r",
             .no_session = true,
