@@ -1,5 +1,6 @@
 //! Helpers for the offline maintenance commands; no subprocesses or network.
 const std = @import("std");
+const builtin = @import("builtin");
 pub const Value = std.json.Value;
 pub const Allocator = std.mem.Allocator;
 pub const Io = std.Io;
@@ -18,9 +19,19 @@ pub const Context = struct {
         defer file.close(ctx.io);
         const checked = try file.stat(ctx.io);
         if (checked.kind != .file or checked.inode != before.inode) return error.FixtureReplaced;
-        var buffer: [4096]u8 = undefined;
-        var reader = file.reader(ctx.io, &buffer);
-        return reader.interface.allocRemaining(ctx.a, .limited(max_bytes));
+        if (checked.size > max_bytes) return error.FixtureTooLarge;
+        if (checked.size != before.size) return error.FixtureChanged;
+        const raw = try ctx.a.alloc(u8, @intCast(checked.size));
+        errdefer ctx.a.free(raw);
+        const count = if (builtin.os.tag == .windows)
+            try windows_read.readAll(file.handle, raw)
+        else
+            try file.readPositionalAll(ctx.io, raw, 0);
+        if (count != raw.len) return error.FixtureChanged;
+        const after = try file.stat(ctx.io);
+        if (after.inode != checked.inode or after.size != checked.size or
+            !std.meta.eql(after.mtime, checked.mtime)) return error.FixtureChanged;
+        return raw;
     }
 
     pub fn readUnder(ctx: Context, root: []const u8, relative: []const u8, max_bytes: usize) ![]const u8 {
@@ -171,4 +182,82 @@ pub fn set(v: *Value, a: Allocator, key: []const u8, item: Value) !void {
 
 pub fn lines(raw: []const u8) std.mem.SplitIterator(u8, .scalar) {
     return std.mem.splitScalar(u8, raw, '\n');
+}
+
+// Zig 0.16 opens no-follow Windows handles for overlapped I/O but marks
+// them synchronous in std.Io; a pending positional read then panics. Keep
+// the same checked no-follow handle, with one explicit event and offset.
+const windows_read = struct {
+    const Handle = std.os.windows.HANDLE;
+    const Overlapped = extern struct {
+        internal: usize,
+        internal_high: usize,
+        low: u32,
+        high: u32,
+        event: Handle,
+    };
+
+    extern "kernel32" fn CreateEventW(attributes: ?*anyopaque, manual_reset: i32, initial_state: i32, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+    extern "kernel32" fn CloseHandle(handle: Handle) callconv(.winapi) i32;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    extern "kernel32" fn ReadFile(file: Handle, data: [*]u8, count: u32, received: ?*u32, op: *Overlapped) callconv(.winapi) i32;
+    extern "kernel32" fn GetOverlappedResult(file: Handle, op: *Overlapped, received: *u32, wait: i32) callconv(.winapi) i32;
+
+    const io_pending = 997;
+    const handle_eof = 38;
+
+    fn readAll(file: Handle, buffer: []u8) !usize {
+        if (buffer.len == 0) return 0;
+        const event = CreateEventW(null, 1, 0, null) orelse return error.FixtureReadFailed;
+        defer _ = CloseHandle(event);
+        var offset: usize = 0;
+        while (offset < buffer.len) {
+            var op: Overlapped = .{
+                .internal = 0,
+                .internal_high = 0,
+                .low = @truncate(@as(u64, offset)),
+                .high = @truncate(@as(u64, offset) >> 32),
+                .event = event,
+            };
+            const chunk: u32 = @intCast(@min(64 * 1024, buffer.len - offset));
+            if (ReadFile(file, buffer[offset..].ptr, chunk, null, &op) == 0) switch (GetLastError()) {
+                io_pending => {},
+                handle_eof => break,
+                else => return error.FixtureReadFailed,
+            };
+            var received: u32 = 0;
+            if (GetOverlappedResult(file, &op, &received, 1) == 0) switch (GetLastError()) {
+                handle_eof => break,
+                else => return error.FixtureReadFailed,
+            };
+            if (received == 0) break;
+            if (received > chunk) return error.FixtureReadFailed;
+            offset += received;
+        }
+        return offset;
+    }
+};
+
+test "bounded fixture reader handles empty files and multi-chunk reads" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const ctx: Context = .{ .a = a, .io = io };
+    const path = try std.fs.path.join(a, &.{ root, "fixture.log" });
+    defer a.free(path);
+    const input = try a.alloc(u8, 131_073);
+    defer a.free(input);
+    for (input, 0..) |*byte, i| byte.* = @truncate(i ^ (i >> 8));
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture.log", .data = input });
+    try std.testing.expectError(error.FixtureTooLarge, ctx.read(path, input.len - 1));
+    const copy = try ctx.read(path, input.len);
+    defer a.free(copy);
+    try std.testing.expectEqualSlices(u8, input, copy);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture.log", .data = "" });
+    const empty = try ctx.read(path, 0);
+    defer a.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
