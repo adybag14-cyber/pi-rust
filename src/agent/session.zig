@@ -220,6 +220,9 @@ pub const SessionInfo = struct {
     message_count: ?usize = null,
     first_message: ?[]const u8 = null,
     match: ?Match = null,
+    /// Separate fields may satisfy different terms. Do not invent a single
+    /// location for such a result. Internal score in tenths, lower is better.
+    selector_score: ?i64 = null,
 
     /// Location only: never copy matched conversation text into a listing.
     pub const Match = struct {
@@ -240,6 +243,7 @@ pub const SessionInfo = struct {
         messageCount: ?usize,
         firstMessage: ?[]const u8,
         match: ?Match,
+        selectorScore: ?f64 = null,
     };
 
     pub fn display(self: SessionInfo) Display {
@@ -251,6 +255,7 @@ pub const SessionInfo = struct {
             .messageCount = self.message_count,
             .firstMessage = self.first_message,
             .match = self.match,
+            .selectorScore = if (self.selector_score) |v| @as(f64, @floatFromInt(v)) / 10.0 else null,
         };
     }
 

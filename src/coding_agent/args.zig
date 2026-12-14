@@ -36,6 +36,9 @@ pub const Args = struct {
     resume_session: bool = false,
     list_sessions: bool = false,
     search_sessions: ?[]const u8 = null,
+    selector_query: bool = false,
+    session_relevance: bool = false,
+    named_only: bool = false,
     session_previews: bool = false,
     name: ?[]const u8 = null,
     no_session: bool = false,
@@ -213,7 +216,12 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.continue_session = true;
         } else if (std.mem.eql(u8, arg, "--session-previews")) {
             result.session_previews = true;
-        } else if (std.mem.eql(u8, arg, "--search-sessions")) {
+        } else if (std.mem.eql(u8, arg, "--session-relevance")) {
+            result.session_relevance = true;
+        } else if (std.mem.eql(u8, arg, "--named-only")) {
+            result.named_only = true;
+        } else if (std.mem.eql(u8, arg, "--search-sessions") or std.mem.eql(u8, arg, "--selector-query")) {
+            result.selector_query = std.mem.eql(u8, arg, "--selector-query");
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             if (result.search_sessions != null) return error.DuplicateSearch;
@@ -449,6 +457,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
+    if (result.session_relevance and !result.selector_query) return error.ExpectedSelectorQuery;
+    if (result.named_only and result.search_sessions == null and !result.session_previews) return error.ExpectedSearchQuery;
     if (result.search_sessions != null or result.session_previews) {
         if (result.list_models or result.prompt_templates.items.len > 0) return error.ConflictingSessions;
         if (!result.resume_session) result.list_sessions = true;
@@ -529,6 +539,9 @@ pub fn printHelp(writer: anytype) !void {
         \\  -r, --resume               Pick a session (fullscreen search or number/ID)
         \\  --list-sessions            List saved sessions without a provider
         \\  --search-sessions <text>   Search active text, ID or name; works with --resume
+        \\  --selector-query <text>    Terms, "phrases", or re:pattern; current project
+        \\  --session-relevance        Rank --selector-query results instead of recent first
+        \\  --named-only               Filter search or previews to sessions with names
         \\  --session-previews         Include first user text (may be private)
         \\  --session <path|id>        Session file or id
         \\  --list-branches <file>     Show only branch IDs, not contents

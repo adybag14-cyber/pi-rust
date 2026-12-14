@@ -2248,6 +2248,76 @@ class Cli(unittest.TestCase):
         changed, = [p for p in before if p.read_bytes() != before[p]]
         self.assertEqual(self.rows(changed)[0]["id"], "Alpha")
 
+    def test_selector_search_ranking_phrase_regex_and_private_boundaries(self):
+        # A marker unlikely to occur even as a subsequence of a CI temp path.
+        marker = "zzxzzx241zzxzzx"
+        fixtures = [
+            ("by-name", marker.upper() + " task", "node\n\n  cve discussed"),
+            ("in-body", "Other", "node cve: " + marker),
+            ("deep", None, ("filler " * 250) + marker + " more"),
+            ("scattered", "-".join(marker), "node"),
+            ("id-" + "-".join(marker), None, "node else"),
+        ]
+        for i, (key, name, body) in enumerate(fixtures):
+            header = dict(type="header", id=key, cwd=str(self.root))
+            if name is not None:
+                header["name"] = name
+            data = [
+                header,
+                dict(type="message", id="m1", role="user", parentId=None, content=body),
+                dict(type="message", id="m2", role="assistant", parentId="m1", content="private-inactive"),
+                dict(type="message", id="m3", role="tool", parentId="m1", content="private-tool"),
+                dict(type="message", id="m4", role="user", parentId="m3", content="/login fake private-login"),
+                dict(type="message", id="m5", role="assistant", parentId="m4", content="cve common-response"),
+            ]
+            path = self.store / (key + ".jsonl")
+            self.markdown(path, "\n".join(map(json.dumps, data)))
+            os.utime(path, (1710000000 + i, 1710000000 + i))
+        before = {p: p.read_bytes() for p in self.store.glob("*.jsonl")}
+
+        def rows(*args):
+            out = self.pi("--mode", "json", *args, mock=False)
+            self.assertNotIn("partial session scan", out.stderr)
+            return [json.loads(row) for row in out.stdout.splitlines()]
+
+        def ids(q, *extra):
+            return [r["id"] for r in rows("--selector-query", q, *extra)]
+
+        self.assertEqual(ids(marker), ["scattered", "deep", "in-body", "by-name"])
+        ranked = rows("--selector-query", marker, "--session-relevance")
+        self.assertEqual([r["id"] for r in ranked], ["by-name", "deep", "in-body", "scattered"])
+        scores = [r["selectorScore"] for r in ranked]
+        self.assertLess(scores[0], scores[1])
+        self.assertEqual(scores[1], scores[2])
+        self.assertLess(scores[2], scores[3])
+        self.assertFalse(any("match" in row or "firstMessage" in row for row in ranked))
+        self.assertEqual(ids('"' + marker + '"', "--named-only"), ["in-body", "by-name"])
+        self.assertEqual(ids('"node cve"'), ["in-body", "by-name"])
+        self.assertEqual(ids('task "node cve"'), ["by-name"])
+        self.assertEqual(ids(r"re:\bNODE\s+cve\b"), ["in-body", "by-name"])
+        self.assertEqual(ids("re:private-(inactive|tool|login)"), [])
+        self.assertEqual(rows("--search-sessions", '"node cve"'), [])
+        self.assertEqual(ids(r"re:^" + marker, "--session-relevance"), ["by-name"])
+        self.assertEqual(ids('"' + marker + '" "common-response"'), ["deep", "in-body", "by-name"])
+        for args in (("--selector-query", "re:["), ("--selector-query", "re:"),
+                     ("--selector-query", "a " * 17), ("--named-only",),
+                     ("--session-relevance", "--search-sessions", marker),
+                     ("--selector-query", marker, "--search-sessions", marker)):
+            self.pi(*args, mock=False, ok=False)
+        query = dict(type="search_sessions", mode="selector", order="relevance", query=marker)
+        exact, named, invalid, unknown, bad_order, state = self.rpc(
+            query, dict(query, namedOnly=True), dict(query, namedOnly="yes"),
+            dict(query, mode="other"), dict(query, order="bad"), {"type": "get_state"},
+            flags=("--session-id", "selector-control", "--no-tools"))
+        self.assertEqual(exact["data"]["sessions"], ranked)
+        self.assertEqual([x["id"] for x in named["data"]["sessions"]], ["by-name", "in-body", "scattered"])
+        self.assertEqual([x["error"] for x in [invalid, unknown, bad_order]],
+                         ["ExpectedBoolean", "InvalidSearchMode", "InvalidSearchOrder"])
+        self.assertEqual(state["data"]["messageCount"], 0)
+        self.assertNotIn("private-", json.dumps([exact, named]))
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+
     def test_search_coordinates_are_utf8_branch_relative_and_do_not_echo_matching_text(self):
         source = self.store / "hit.jsonl"
         rows = [dict(type="header",id="hit-id",name="Session name",cwd=str(self.root)),

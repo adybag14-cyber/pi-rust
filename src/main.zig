@@ -211,6 +211,9 @@ fn start(init: std.process.Init) !void {
             var results = try agent.discovery.search(gpa, io, session_dir, cwd, .{
                 .query = cli.search_sessions,
                 .preview = cli.session_previews,
+                .mode = if (cli.selector_query) .selector else .literal,
+                .order = if (cli.session_relevance) .relevance else .recent,
+                .named_only = cli.named_only,
             });
             errdefer results.deinit();
             if (results.skipped != 0 or results.truncated) {

@@ -516,9 +516,24 @@ pub const Server = struct {
                 .bool => v.bool,
                 else => return error.ExpectedBoolean,
             } else false;
+            const named = if (obj.object.get("namedOnly")) |v| switch (v) {
+                .bool => v.bool,
+                else => return error.ExpectedBoolean,
+            } else false;
+            const mode = if (obj.object.contains("mode"))
+                std.meta.stringToEnum(agent.discovery.Mode, try str(obj, "mode")) orelse return error.InvalidSearchMode
+            else
+                agent.discovery.Mode.literal;
+            const order = if (obj.object.contains("order"))
+                std.meta.stringToEnum(agent.discovery.Order, try str(obj, "order")) orelse return error.InvalidSearchOrder
+            else
+                agent.discovery.Order.recent;
             var hits = try agent.discovery.search(self.live.gpa, io, self.store.dir, self.live.cwd, .{
                 .query = if (obj.object.contains("query")) try str(obj, "query") else null,
                 .preview = preview,
+                .mode = mode,
+                .order = order,
+                .named_only = named,
             });
             defer hits.deinit();
             const rows = try arena.alloc(session.SessionInfo.Display, hits.entries.len);
