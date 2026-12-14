@@ -323,6 +323,20 @@ In the fullscreen editor, arrows move by Unicode extended grapheme cluster or re
 
 The offline editor ships [Unicode 17](https://www.unicode.org/reports/tr29/tr29-47.html) property transitions and 766 conformance fixtures under the [Unicode License v3](LICENSES/Unicode-3.0.txt). To verify or regenerate from local data, see `tools/native/ucd.zig`; the generator validates source digests and does not run as part of a normal build. For an additional offline comparison, `zig build test-grapheme-parity` checks 8,192 deterministic mixed strings against `Intl.Segmenter` (requires a local Node with Unicode 17.0, no packages). Node is not used by `pi` or the standard test suite.
 
+### Replay the optional independent parity fixtures without Node
+
+The normal `zig build check` already needs only Zig. The optional reference targets can also consume a fixture file captured earlier from their independent oracle scripts:
+
+| Zig target | Optional fixture argument | Original reference generator |
+| --- | --- | --- |
+| `test-grapheme-parity` | `-Dgrapheme-cases=<file>` | `tests/grapheme_reference.mjs` |
+| `test-path-parity` | `-Dpath-cases=<file>` | `tests/path_reference.mjs` |
+| `test-edit-parity` | `-Dedit-cases=<file>` | `tests/edit_reference.mjs` |
+| `test-model-parity` | `-Dmodel-cases=<file>` | `tests/model_reference.mjs` |
+| `test-projection-parity` | `-Dprojection-cases=<file>` | `tests/projection_reference.mjs` |
+
+Capture the generator’s unmodified stdout and record its pinned source revision, Node/Unicode versions and file digest. Capture path fixtures on the target OS; Windows and POSIX path semantics differ. These inputs are data for the original Zig checks, not loaded JavaScript or a replacement oracle. Omitting an argument still runs the same independent Node implementation.
+
 NFD, NFC, NFKD and NFKC tables are also derived from Unicode 17, separately from cursor segmentation. The optional conformance check covers all five fields of each of 20,034 cases for each of the four forms. Build and unit tests are offline. To check the pinned sources, place the unmodified [UnicodeData.txt](https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt), [DerivedNormalizationProps.txt](https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt) and [NormalizationTest.txt](https://www.unicode.org/Public/17.0.0/ucd/NormalizationTest.txt) in a directory and run:
 
 ```sh
