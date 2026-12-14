@@ -1,5 +1,7 @@
 # Zig port: compatibility and verification
 
+For later changes and platform results, see the [14 December integration report](pi-zig-integration-20261214.md). The measurements below are historical.
+
 Reference snapshot for the 2026-12-13 work:
 
 - [Port base 86900d7](https://github.com/adybag14-cyber/pi-rust/tree/86900d7e589495023854d87c26066ce1357195a7).

@@ -2,6 +2,8 @@
 
 A native **Zig 0.16.0** coding assistant based on [earendil-works/pi](https://github.com/earendil-works/pi). The repository name is historical: the executable and library use Zig, not Rust. A single `pi` executable runs without Node, Python or an external search program. This is a **partial, independent port**, not an official Pi release or a source-compatible TypeScript SDK. See the [compatibility and verification notes](docs/zig-port-verification.md) before using it with existing Pi data.
 
+See the [14 December integration report](docs/pi-zig-integration-20261214.md) for the Windows test profiles, hosted Linux and macOS results, source pins, package checks and remaining differences.
+
 ## Build and try it offline
 
 ```sh
