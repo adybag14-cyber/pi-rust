@@ -43,6 +43,7 @@ pub const Args = struct {
     session_id: ?[]const u8 = null,
     session_leaf: ?[]const u8 = null,
     list_branches: ?[]const u8 = null,
+    branch_tree: bool = false,
     session_stats: ?[]const u8 = null,
     view_session: ?[]const u8 = null,
     by_model: bool = false,
@@ -276,6 +277,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         } else if (std.mem.eql(u8, arg, "--by-model")) {
             if (result.by_model) return error.ConflictingSessions;
             result.by_model = true;
+        } else if (std.mem.eql(u8, arg, "--tree")) {
+            result.branch_tree = true;
         } else if (std.mem.eql(u8, arg, "--session-leaf") or std.mem.eql(u8, arg, "--list-branches") or std.mem.eql(u8, arg, "--session-stats")) {
             i += 1;
             if (i >= raw_args.len or raw_args[i].len == 0 or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -460,6 +463,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         result.interactive or result.export_path != null or result.archive_path != null or result.command != null or
         result.list_models or result.print or result.event_format != null or result.prompt_templates.items.len != 0))
         return error.ConflictingSessions;
+    if (result.branch_tree and result.list_branches == null) return error.MissingSessionSource;
+    if (result.list_branches != null and (result.command != null or result.list_models or result.print or result.event_format != null or result.prompt_templates.items.len != 0)) return error.ConflictingSessions;
     if (result.by_model and result.session_stats == null) return error.MissingSessionSource;
     if (result.session_stats != null and (result.list_branches != null or result.command != null or result.list_models or result.print or result.event_format != null or result.prompt_templates.items.len != 0)) return error.ConflictingSessions;
     if ((result.list_branches != null or result.session_stats != null) and (result.mode == .rpc or result.list_sessions or result.resume_session or (result.list_branches != null and result.session_leaf != null) or result.session_id != null or result.session != null or result.fork != null or result.continue_session or result.messages.items.len != 0 or result.file_args.items.len != 0 or result.interactive or result.export_path != null or result.archive_path != null)) return error.ConflictingSessions;
@@ -527,6 +532,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --session-previews         Include first user text (may be private)
         \\  --session <path|id>        Session file or id
         \\  --list-branches <file>     Show only branch IDs, not contents
+        \\  --tree                     With --list-branches: all IDs and links
         \\  --view-session <file>      Read projected text or JSONL without starting a provider
         \\  --session-stats <file>     Audit all rows or one --session-leaf ancestry; --mode json for details
         \\  --by-model                Include recorded provider/API/model IDs with --session-stats

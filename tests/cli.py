@@ -395,6 +395,103 @@ class Cli(unittest.TestCase):
         self.pi("--session-leaf", "x", "-p", "skip", ok=False)
         self.pi("--list-branches", path, "--mode", "rpc", ok=False)
 
+    def test_branch_topology_all_nodes_multiple_roots_internal_tip_and_private_payloads(self):
+        path = self.root / "tree.jsonl"
+        special = 'id"\n\t* forged\x1b[2J\x7f\x85\u202e😀'
+        values = [("root", None), ("a", "root"), ("other", None), ("a2", "a"),
+                  ("sibling", "root"), (special, "a"), ("tail", "other")]
+        data = [{"type": "header", "id": "private-id", "tipId": "a", "cwd": "private-path"}]
+        data.extend({"type": "message", "id": name, "parentId": parent,
+                     "role": "user", "content": "private-turn", "piZigLabel": "private-label"}
+                    for name, parent in values)
+        original = ("\r\n".join(map(json.dumps, data)) + "\r\n").encode()
+        path.write_bytes(original)
+        output = self.pi("--list-branches", path, "--tree", "--mode", "json", mock=False).stdout
+        self.assertNotIn("private", output)
+        self.assertNotIn("\x1b", output)
+        self.assertNotIn("\u202e", output)
+        rows = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(len(rows), len(values))
+        for row, (name, parent), depth in zip(rows, values, [0, 1, 0, 2, 1, 2, 1]):
+            count = sum(p == name for _, p in values)
+            self.assertEqual(row, {"entryId": name, "parentId": parent, "depth": depth,
+                                   "childCount": count, "active": name == "a", "leaf": count == 0,
+                                   "onActivePath": name in ("root", "a")})
+        plain = self.pi("--tree", "--list-branches", path, mock=False).stdout
+        self.assertIn('. "root" parent=null depth=0 children=2', plain)
+        self.assertIn('* "a" parent="root" depth=1 children=2', plain)
+        self.assertEqual(len(plain.splitlines()), 7)
+        short = self.pi("--list-branches", path, mock=False).stdout
+        self.assertEqual(len(short.splitlines()), 5)
+        for text in (plain, short):
+            for hidden in ("private", "\x1b", "\x7f", "\u202e", "\n* forged"):
+                self.assertNotIn(hidden, text)
+        self.assertEqual(path.read_bytes(), original)
+        self.pi("--tree", mock=False, ok=False)
+        for extra in (("--session-leaf", "a"), ("--session", path), ("--mode", "rpc"),
+                      ("--list-models",), ("--view-session", path), ("--session-stats", path),
+                      ("-p",), ("--mode", "json", "--event-format", "pi")):
+            self.pi("--list-branches", path, "--tree", *extra, mock=False, ok=False)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_branch_topology_legacy_archive_and_structural_validation(self):
+        path = self.root / "tree.jsonl"
+        def load(*data, ok=True):
+            path.write_text("\n".join(map(json.dumps, data)), encoding="utf-8")
+            return self.pi("--list-branches", path, "--tree", "--mode", "json", mock=False, ok=ok).stdout
+        legacy = {"type": "session", "id": "header"}
+        self.assertEqual(load(legacy), "")
+        row = {"type": "message", "message": {"role": "assistant", "content": "private"}}
+        nodes = [json.loads(line) for line in load(legacy, row, row, row).splitlines()]
+        self.assertEqual([n["entryId"] for n in nodes], ["legacy-1", "legacy-2", "legacy-3"])
+        self.assertEqual([n["parentId"] for n in nodes], [None, "legacy-1", "legacy-2"])
+        self.assertTrue(all(n["onActivePath"] for n in nodes))
+        pi = dict(legacy, version=3)
+        root = dict(row, id="r", parentId=None)
+        metadata = {"type": "label", "id": "a", "parentId": "r", "label": "private-label"}
+        sibling = {"type": "compaction", "id": "b", "parentId": "r", "summary": "private-summary"}
+        output = load(pi, root, metadata, sibling)
+        self.assertNotIn("private", output)
+        nodes = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual([n["onActivePath"] for n in nodes], [True, False, True])
+        self.assertEqual([n["active"] for n in nodes], [False, False, True])
+        for invalid in (root, dict(row, id="x"), dict(row, id="x", parentId="x"),
+                        dict(row, id="x", parentId="unknown"), pi, {"type":"message","id":3}):
+            self.assertEqual(load(pi, root, invalid, ok=False), "")
+        self.assertEqual(load({"type":"header", "id":"h", "tipId":"missing"}, root, ok=False), "")
+
+    def test_branch_topology_matches_independent_walk_of_large_forest(self):
+        import random
+        rng = random.Random(21536)
+        path = self.root / "dense-tree.jsonl"
+        count = 4500
+        parents = [None if i == 0 or i % 127 == 0 else rng.randrange(i) for i in range(count)]
+        children = [0] * count
+        for parent in parents:
+            if parent is not None:
+                children[parent] += 1
+        tip = 17
+        def path_to_root(i):
+            chain = []
+            while i is not None:
+                chain.append(i)
+                i = parents[i]
+            return chain
+        active_path = set(path_to_root(tip))
+        with path.open("w", encoding="utf-8") as stream:
+            print(json.dumps({"type":"header", "id":"h", "tipId":str(tip)}), file=stream)
+            for i, p in enumerate(parents):
+                print(json.dumps({"type":"message", "id":str(i),
+                                  "parentId":None if p is None else str(p)}), file=stream)
+        output = self.pi("--tree", "--list-branches", path, "--mode", "json", mock=False).stdout
+        rows = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(count, len(rows))
+        for i, node in enumerate(rows):
+            self.assertEqual((node["entryId"], node["depth"], node["childCount"], node["onActivePath"],
+                              node["active"], node["leaf"]),
+                             (str(i), len(path_to_root(i)) - 1, children[i], i in active_path,
+                              i == tip, children[i] == 0))
+
     def test_exact_session_ids_create_resume_and_fork_without_prefix_or_case_confusion(self):
         for name in ("Review-1.0", "Review", "review", "CON", "label.jsonl"):
             self.pi("--session-id", name, "-p", "first-" + name)

@@ -17,6 +17,37 @@ pub fn main(init: std.process.Init) void {
     };
 }
 
+fn displayId(a: std.mem.Allocator, id: []const u8) ![]const u8 {
+    // Imported IDs can contain newlines, direction changes and escape bytes.
+    // Keep the compact format for simple identifiers and quote everything else.
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._:-", c) == null)
+            return try std.json.Stringify.valueAlloc(a, id, .{ .escape_unicode = true });
+    }
+    return id;
+}
+
+fn listTree(gpa: std.mem.Allocator, io: Io, path: []const u8, json: bool) !void {
+    var tree = try agent.session.fileTree(gpa, io, path);
+    defer tree.deinit();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for (tree.entries) |node| {
+        defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        if (json) {
+            try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(a, node, .{ .escape_unicode = true }));
+            try tui.render.writeAll(io, "\n");
+        } else {
+            const marker: u8 = if (node.active) '*' else if (node.onActivePath) '.' else ' ';
+            // Numeric depth, not indentation: output stays linear on long chains.
+            const parent = if (node.parentId) |p| try std.json.Stringify.valueAlloc(a, p, .{ .escape_unicode = true }) else "null";
+            const id = try std.json.Stringify.valueAlloc(a, node.entryId, .{ .escape_unicode = true });
+            try tui.render.printLine(io, try std.fmt.allocPrint(a, "{c} {s} parent={s} depth={d} children={d}", .{ marker, id, parent, node.depth, node.childCount }));
+        }
+    }
+}
+
 fn start(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const gpa = init.gpa;
@@ -97,14 +128,15 @@ fn start(init: std.process.Init) !void {
     }
 
     if (cli.list_branches) |path| {
+        if (cli.branch_tree) return listTree(gpa, io, path, cli.mode == .json);
         const leaves = try agent.session.listBranches(arena, io, path);
         for (leaves) |leaf| {
             if (cli.mode == .json) {
-                try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(arena, leaf, .{}));
+                try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(arena, leaf, .{ .escape_unicode = true }));
                 try tui.render.writeAll(io, "\n");
             } else {
                 try tui.render.writeAll(io, if (leaf.active) "* " else "  ");
-                try tui.render.printLine(io, leaf.entryId);
+                try tui.render.printLine(io, try displayId(arena, leaf.entryId));
             }
         }
         return;

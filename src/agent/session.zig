@@ -1019,6 +1019,25 @@ pub fn jsonlBranches(gpa: std.mem.Allocator, raw: []const u8) !BranchList {
     return .{ .memory = arena, .entries = entries };
 }
 
+pub const SessionTree = @import("topology.zig").Tree;
+pub const TreeEntry = @import("topology.zig").Row;
+
+/// Inspect an archive in source order, before any import, replay, editing or
+/// projection. This validates structural links, not the meaning of payloads.
+/// The returned snapshot owns only IDs and topology. Call deinit.
+pub fn jsonlTree(gpa: std.mem.Allocator, raw: []const u8) !SessionTree {
+    var tree = SessionTree{ .memory = std.heap.ArenaAllocator.init(gpa) };
+    errdefer tree.deinit();
+    _ = try inspect(tree.memory.allocator(), raw, .{ .tree = &tree });
+    return tree;
+}
+
+pub fn fileTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !SessionTree {
+    const raw = try Session.readBytes(gpa, io, path);
+    defer gpa.free(raw);
+    return jsonlTree(gpa, raw);
+}
+
 /// Inspect the source in place, including every sibling, before any
 /// compaction or edit projection strips historical billing information.
 pub fn fileUsage(gpa: std.mem.Allocator, io: Io, path: []const u8) !accounting.File {
@@ -1075,6 +1094,7 @@ pub fn jsonlUsageByModel(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const
 }
 
 const Inspection = struct {
+    tree: ?*SessionTree = null,
     usage: ?*accounting.File = null,
     groups: ?*accounting.Builder = null,
     leaf: ?[]const u8 = null,
@@ -1089,6 +1109,7 @@ const BillingRow = struct {
 fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]const Branch {
     if (raw.len > Session.max_session_bytes) return error.SessionTooLarge;
     var records: std.ArrayList(BillingRow) = .empty;
+    var parents: std.ArrayList(?usize) = .empty;
     var input = std.mem.splitScalar(u8, raw, '\n');
     var header = false;
     var legacy = false;
@@ -1138,6 +1159,7 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
         else
             null;
         if (parent) |idx| nodes.items[idx].leaf = false;
+        if (options.tree != null) try parents.append(arena, parent);
         if (options.usage) |report| {
             if (options.leaf != null) {
                 try records.append(arena, .{ .line = line, .parent = parent });
@@ -1173,6 +1195,10 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
         }
     }
     const selected = if (active) |id| ids.get(id) orelse return error.InvalidSession else nodes.items.len - 1;
+    if (options.tree) |tree| {
+        try tree.finish(ids, parents.items, selected);
+        return &.{};
+    }
     nodes.items[selected].active = true;
     var count: usize = 0;
     for (nodes.items) |item| {

@@ -68,6 +68,26 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(last);
     if (!std.mem.eql(u8, last, second.final_text) or model.index != 2) return error.Replayed;
 
+    // Index saved IDs without retaining message bodies. Use the live
+    // snapshot separately: import may have projected the archived entries.
+    var saved = try pi.sdk.jsonlTree(a, archive);
+    defer saved.deinit();
+    const roots = try saved.childIndices(null);
+    if (roots.len != 1 or saved.entries.len < 4) return error.ArchiveTreeMismatch;
+    var tree = try session.getTree(a);
+    defer tree.deinit();
+    const ancestry = try tree.branchIndices(a, null);
+    defer a.free(ancestry);
+    if (ancestry.len != 4 or !tree.entries[ancestry[3]].active) return error.SessionTreeMismatch;
+
+    // The in-memory edit planner grants no filesystem permissions.
+    var dry = try pi.sdk.previewEdits(a, "ﬁle: one\n", &.{
+        .{ .oldText = "file: one", .newText = "file: two" },
+    }, .{ .fuzzy = true });
+    defer dry.deinit(a);
+    if (!std.mem.eql(u8, dry.content, "file: two\n") or dry.details.firstChangedLine != 1)
+        return error.PreviewMismatch;
+
     const stdout = std.Io.File.stdout();
     try stdout.writeStreamingAll(init.io, first.final_text);
     try stdout.writeStreamingAll(init.io, "\n");

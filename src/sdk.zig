@@ -20,6 +20,9 @@ pub const jsonlUsage = agent.session.jsonlUsage;
 pub const jsonlUsageByModel = agent.session.jsonlUsageByModel;
 pub const jsonlBranches = agent.session.jsonlBranches;
 pub const BranchList = agent.session.BranchList;
+pub const SessionTree = agent.session.SessionTree;
+pub const TreeEntry = agent.session.TreeEntry;
+pub const jsonlTree = agent.session.jsonlTree;
 pub const ModelStats = @import("agent/accounting.zig").Models;
 pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;
@@ -711,6 +714,15 @@ pub const AgentSession = struct {
         return Transcript.init(allocator, &self.store.session);
     }
 
+    /// The live graph may be a projected subset of an imported archive.
+    /// Copy only IDs and links, including hidden siblings, not message bodies.
+    /// Returned indices borrow from this snapshot until SessionTree.deinit.
+    pub fn getTree(self: *AgentSession, allocator: Allocator) !SessionTree {
+        if (self.running) return error.AgentBusy;
+        const current = &self.store.session;
+        return SessionTree.snapshot(allocator, current.entries.items, current.lastEntryId());
+    }
+
     /// Caller owns the result. Includes inactive branches and projections.
     pub fn getEntries(self: *AgentSession, allocator: Allocator) !History {
         if (self.running) return error.AgentBusy;
@@ -1160,6 +1172,8 @@ test "SDK in-memory audits own IDs and model labels without opening archived pat
     ;
     const raw = try a.dupe(u8, archive);
     defer a.free(raw);
+    var tree = try jsonlTree(a, raw);
+    defer tree.deinit();
     var branches = try jsonlBranches(a, raw);
     defer branches.deinit();
     const total = try jsonlUsage(a, raw, null);
@@ -1172,6 +1186,13 @@ test "SDK in-memory audits own IDs and model labels without opening archived pat
     try t.expectEqual(2, report.byModel.groups.len);
     try t.expectError(error.UnknownEntry, jsonlUsageByModel(a, raw, "missing"));
     @memset(raw, '?');
+    try t.expectEqual(3, tree.entries.len);
+    try t.expectEqualSlices(usize, &.{0}, try tree.childIndices(null));
+    try t.expectEqualSlices(usize, &.{ 1, 2 }, try tree.childIndices(tree.indexOf("a").?));
+    try t.expectEqualStrings("a", tree.entries[1].parentId.?);
+    try t.expect(tree.entries[0].onActivePath and !tree.entries[1].onActivePath);
+    try t.expect(tree.entries[2].active and tree.entries[2].onActivePath);
+    try t.expectError(error.UnknownEntry, tree.childIndices(tree.entries.len));
     try t.expectEqualStrings("b", branches.entries[0].entryId);
     try t.expectEqualStrings("c", branches.entries[1].entryId);
     try t.expectEqualStrings("first", report.byModel.groups[0].model.?);
@@ -1344,10 +1365,19 @@ test "typed history outlives compact, fork, clone and session replacement withou
         defer tree.deinit();
         try std.testing.expectEqual(7, tree.entries.len);
         try session.selectLeaf("m2");
+        var graph = try session.getTree(a);
+        defer graph.deinit();
+        try std.testing.expectEqual(7, graph.entries.len);
+        for (graph.entries, tree.entries) |node, entry| {
+            try std.testing.expectEqualStrings(entry.id, node.entryId);
+            try std.testing.expectEqual(std.mem.eql(u8, "m2", entry.id), node.active);
+            try std.testing.expectEqual(std.mem.eql(u8, "m1", entry.id) or node.active, node.onActivePath);
+        }
         try std.testing.expectEqual(2, (try session.stats()).activeContextEntries);
         try session.newSession();
         try std.testing.expectEqual(0, (try session.stats()).totalMessages);
         try session.switchSession(fork_id);
+        try std.testing.expectEqualStrings("m2", graph.entries[graph.indexOf("m2").?].entryId);
         var loaded = try session.getMessages(a);
         defer loaded.deinit();
         try std.testing.expectEqualStrings("fork answer", loaded.entries[3].content);
@@ -1377,6 +1407,7 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
             if (event.kind != .text_delta) return;
             const owner: *AgentSession = @ptrCast(@alignCast(ctx.?));
             std.testing.expectError(error.AgentBusy, owner.cloneSession()) catch @panic("re-entered clone");
+            std.testing.expectError(error.AgentBusy, owner.getTree(owner.gpa)) catch @panic("re-entered tree");
             std.testing.expectError(error.AgentBusy, owner.getEntries(owner.gpa)) catch @panic("re-entered history");
             owner.followUp("pending") catch @panic("queue failed");
         }
