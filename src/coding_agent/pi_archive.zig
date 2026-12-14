@@ -92,6 +92,9 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
 /// do not emit it as a second set of original model calls in another client.
 pub fn renderTree(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
     if (sess.foreign_source) return error.ReadOnlyImport;
+    // Pi chooses its last row as active. Do not misrepresent an explicit
+    // empty root as a selection of an old, potentially private branch.
+    if (sess.entries.items.len != 0 and sess.lastEntryId() == null) return error.NoActiveMessage;
     const all = try gpa.alloc(*const session.SessionEntry, sess.entries.items.len);
     defer gpa.free(all);
     for (sess.entries.items, all) |*entry, *dest| {

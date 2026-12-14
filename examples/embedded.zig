@@ -87,6 +87,18 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(ancestry);
     if (ancestry.len != 4 or !tree.entries[ancestry[3]].active) return error.SessionTreeMismatch;
 
+    // Preview a rewind without changing the active turn. Selecting the first
+    // question then starts from an empty root but retains all four records.
+    const first_question = tree.entries[ancestry[0]].entryId;
+    var plan = try session.previewTreeNavigation(a, first_question);
+    defer plan.deinit();
+    if (plan.leaving_ids.len != 4 or session.state().active_leaf == null) return error.NavigationPreviewMismatch;
+    var move = try session.navigateTree(a, first_question);
+    defer move.deinit();
+    const editor = move.editor_text orelse return error.MissingDraft;
+    if (!std.mem.eql(u8, editor, "Say hello.") or session.state().active_leaf != null or
+        try session.getEntryCount() != 4) return error.NavigationMismatch;
+
     // A range's text is separate from its human-readable notice.
     var page = try pi.sdk.previewRead(a, "first\r\nsecond", .{ .limit = 1 });
     defer page.deinit(a);

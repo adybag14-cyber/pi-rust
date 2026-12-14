@@ -93,8 +93,7 @@ pub const Tree = struct {
             if (selected != null) return error.InvalidSession;
             return;
         }
-        const active_index = selected orelse return error.InvalidSession;
-        if (active_index >= n) return error.InvalidSession;
+        if (selected) |index| if (index >= n) return error.InvalidSession;
         const a = self.memory.allocator();
         const rows = try a.alloc(Row, n);
         @memset(rows, Row{ .entryId = "", .parentId = null, .depth = 0 });
@@ -114,7 +113,7 @@ pub const Tree = struct {
                 rows[i].parentId = rows[p].entryId;
             } else roots += 1;
         }
-        rows[active_index].active = true;
+        if (selected) |index| rows[index].active = true;
         var cursor = selected;
         while (cursor) |index| {
             rows[index].onActivePath = true;

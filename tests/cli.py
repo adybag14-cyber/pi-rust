@@ -445,6 +445,33 @@ class Cli(unittest.TestCase):
         self.pi("--session-leaf", "x", "-p", "skip", ok=False)
         self.pi("--list-branches", path, "--mode", "rpc", ok=False)
 
+    def test_native_empty_root_never_reactivates_an_inactive_sibling(self):
+        source = self.root / "root-position.jsonl"
+        def save(tip):
+            data = [dict(type="header", id="tree", cwd=str(self.root), tipId=tip),
+                    dict(type="message", id="m1", parentId=None, role="user", content="abandoned"),
+                    dict(type="message", id="m2", parentId="m1", role="assistant", content="private answer")]
+            self.markdown(source, "\n".join(map(json.dumps, data)))
+        for invalid in [False, {}, [], "", {"emptyRoot": False}, {"emptyRoot": 1},
+                        {"emptyRoot": True, "other": True}]:
+            save(invalid)
+            self.pi("--list-branches", source, "--tree", mock=False, ok=False)
+            self.pi("--view-session", source, mock=False, ok=False)
+        save({"emptyRoot": True})
+        original = source.read_bytes()
+        for flag in [[], ["--tree"]]:
+            out = self.pi("--mode", "json", "--list-branches", source, *flag, mock=False).stdout
+            self.assertNotIn("abandoned", out)
+            rows = list(map(json.loads, out.splitlines()))
+            self.assertEqual([row["entryId"] for row in rows], ["m1", "m2"] if flag else ["m2"])
+            self.assertFalse(any(row["active"] or row.get("onActivePath") for row in rows))
+        out = self.pi("--view-session", source, mock=False).stdout
+        self.assertNotIn("abandoned", out)
+        self.assertNotIn("private answer", out)
+        selected = self.pi("--view-session", source, "--session-leaf", "m2", mock=False).stdout
+        self.assertIn("private answer", selected)
+        self.assertEqual(source.read_bytes(), original)
+
     def test_branch_topology_all_nodes_multiple_roots_internal_tip_and_private_payloads(self):
         path = self.root / "tree.jsonl"
         special = 'id"\n\t* forged\x1b[2J\x7f\x85\u202e😀'

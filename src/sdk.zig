@@ -300,6 +300,56 @@ fn copied(a: Allocator, text: ?[]const u8) !?[]const u8 {
     return if (text) |v| try a.dupe(u8, v) else null;
 }
 
+/// Owned result of previewTreeNavigation or navigateTree. Leaving IDs are
+/// chronological, from the first excluded ancestor to the old leaf. Hidden
+/// custom text is private even when its presentation flag is false.
+pub const TreeNavigation = struct {
+    memory: std.heap.ArenaAllocator,
+    target_id: []const u8,
+    previous_leaf: ?[]const u8,
+    new_leaf: ?[]const u8,
+    common_ancestor: ?[]const u8,
+    leaving_ids: []const []const u8,
+    editor_text: ?[]const u8,
+    custom_display: ?bool,
+
+    pub fn deinit(self: *TreeNavigation) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+
+    fn plan(gpa: Allocator, session: *const agent.session.Session, target: []const u8) !TreeNavigation {
+        const e = session.entry(target) orelse return error.UnknownEntry;
+        // A synthetic summary is not a prompt even though the model sees
+        // it at user authority. A replayed user turn remains editable.
+        const custom = std.mem.eql(u8, e.role, "custom");
+        const edit = e.kind != .summary and (custom or std.mem.eql(u8, e.role, "user"));
+        const next: ?[]const u8 = if (edit) e.parent_id else e.id;
+        const old_path = try session.branchEntries(gpa);
+        defer gpa.free(old_path);
+        const new_path = if (next) |id| try session.branchEntriesAt(gpa, id) else &.{};
+        defer if (next != null) gpa.free(new_path);
+        var prefix: usize = 0;
+        while (prefix < old_path.len and prefix < new_path.len and old_path[prefix] == new_path[prefix]) : (prefix += 1) {}
+
+        var memory = std.heap.ArenaAllocator.init(gpa);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const leaving = try a.alloc([]const u8, old_path.len - prefix);
+        for (old_path[prefix..], leaving) |entry, *dst| dst.* = try a.dupe(u8, entry.id);
+        return .{
+            .target_id = try a.dupe(u8, e.id),
+            .previous_leaf = try copied(a, session.lastEntryId()),
+            .new_leaf = try copied(a, next),
+            .common_ancestor = if (prefix > 0) try a.dupe(u8, old_path[prefix - 1].id) else null,
+            .leaving_ids = leaving,
+            .editor_text = if (edit) try a.dupe(u8, e.content) else null,
+            .custom_display = if (custom) e.display else null,
+            .memory = memory,
+        };
+    }
+};
+
 fn validate(text: []const u8) !void {
     if (text.len > 8 * 1024 * 1024) return error.PromptTooLarge;
     if (std.mem.trim(u8, text, " \r\n\t").len == 0) return error.EmptyPrompt;
@@ -1061,6 +1111,26 @@ pub const AgentSession = struct {
         try self.store.selectLeaf(self.io, entry_id);
     }
 
+    /// Compute the Pi-style tree target without changing the session.
+    /// Nothing is submitted. Deinitialize the returned snapshot.
+    pub fn previewTreeNavigation(self: *AgentSession, allocator: Allocator, entry_id: []const u8) !TreeNavigation {
+        try self.ensureSwitchable();
+        return TreeNavigation.plan(allocator, &self.store.session, entry_id);
+    }
+
+    /// Recompute the plan and persist the new branch position. A user
+    /// or custom target becomes an unsent draft, *not* model input.
+    /// No model call, branch summary or extension dispatch occurs.
+    pub fn navigateTree(self: *AgentSession, allocator: Allocator, entry_id: []const u8) !TreeNavigation {
+        var move = try self.previewTreeNavigation(allocator, entry_id);
+        errdefer move.deinit();
+        if (move.new_leaf) |next| {
+            if (move.editor_text == null and move.previous_leaf != null and std.mem.eql(u8, move.previous_leaf.?, next)) return move;
+            try self.store.selectLeaf(self.io, next);
+        } else try self.store.resetLeaf(self.io);
+        return move;
+    }
+
     /// Start a new tree with a generated ID. The client, working directory
     /// and explicit tool policy are not session data and stay unchanged.
     pub fn newSession(self: *AgentSession) !void {
@@ -1535,6 +1605,8 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
             if (event.kind != .text_delta) return;
             const owner: *AgentSession = @ptrCast(@alignCast(ctx.?));
             std.testing.expectError(error.AgentBusy, owner.cloneSession()) catch @panic("re-entered clone");
+            std.testing.expectError(error.AgentBusy, owner.navigateTree(owner.gpa, "m1")) catch @panic("re-entered navigation");
+            std.testing.expectError(error.AgentBusy, owner.previewTreeNavigation(owner.gpa, "m1")) catch @panic("re-entered tree preview");
             std.testing.expectError(error.AgentBusy, owner.getTree(owner.gpa)) catch @panic("re-entered tree");
             std.testing.expectError(error.AgentBusy, owner.getEntries(owner.gpa)) catch @panic("re-entered history");
             std.testing.expectError(error.AgentBusy, owner.getEntryCount()) catch @panic("re-entered count");
@@ -1553,6 +1625,7 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
     try std.testing.expectError(error.PendingMessages, session.newSession());
     try std.testing.expectError(error.PendingMessages, session.compact(.{}));
     try std.testing.expectError(error.PendingMessages, session.selectLeaf("m1"));
+    try std.testing.expectError(error.PendingMessages, session.navigateTree(a, "m1"));
     try std.testing.expectError(error.PendingMessages, session.forkBefore(a, "m1"));
     try std.testing.expectError(error.PendingMessages, session.switchSession("unused"));
     try std.testing.expectError(error.PendingMessages, session.setThinkingLevel("low"));
@@ -2378,4 +2451,167 @@ test "limited search callbacks report an actual extra hit without leaking it int
     try t.expect(std.mem.indexOf(u8, content, "hit first") != null);
     try t.expect(std.mem.indexOf(u8, content, "omitted") == null);
     try t.expect(std.mem.indexOf(u8, content, "matchLimitReached") == null);
+}
+
+test "Pi tree navigation keeps inactive branches, returns owned drafts and isolates an empty root" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"one","expect":{"roles":["system","user"]}},
+        \\ {"content":"two","expect":{"roles":["system","user","assistant","user"]}},
+        \\ {"content":"other","expect":{"roles":["system","user"],"last_contains":"fresh"}}]
+    );
+    defer mock.deinit(a);
+    const opts = Options{ .client = mock.client(), .id = "navigation", .directory = dir };
+    var retained: TreeNavigation = blk: {
+        var session = try createAgentSession(a, io, opts);
+        defer session.deinit();
+        var first = try session.prompt("start", null);
+        defer first.deinit(a);
+        var second = try session.prompt("edit this", null);
+        defer second.deinit(a);
+        var stale = try createAgentSession(a, io, opts);
+        defer stale.deinit();
+        try t.expectError(error.UnknownEntry, session.navigateTree(a, "missing"));
+        var preview = try session.previewTreeNavigation(a, "m3");
+        defer preview.deinit();
+        try t.expectEqualStrings("m4", session.state().active_leaf.?);
+        try t.expectEqualStrings("m2", preview.common_ancestor.?);
+        try t.expectEqual(2, preview.leaving_ids.len);
+        try t.expectEqualStrings("m3", preview.leaving_ids[0]);
+        try t.expectEqualStrings("m4", preview.leaving_ids[1]);
+        var edit = try session.navigateTree(a, "m3");
+        errdefer edit.deinit();
+        try t.expectEqualStrings("m2", session.state().active_leaf.?);
+        try t.expectEqualStrings("edit this", edit.editor_text.?);
+        try t.expectError(error.SessionChanged, stale.navigateTree(a, "m1"));
+        try t.expectEqualStrings("m4", stale.state().active_leaf.?);
+
+        // Parent is already active but the user still needs the editor text.
+        var repeat = try session.navigateTree(a, "m3");
+        defer repeat.deinit();
+        try t.expectEqualStrings("edit this", repeat.editor_text.?);
+        try t.expectEqual(0, repeat.leaving_ids.len);
+        try session.sendCustomMessage(.{ .custom_type = "private", .content = "/new", .display = false });
+        var note = try session.navigateTree(a, "m5");
+        defer note.deinit();
+        try t.expect(note.custom_display == false);
+        try t.expectEqualStrings("/new", note.editor_text.?);
+        try t.expectEqualStrings("m2", session.state().active_leaf.?);
+        var same = try session.navigateTree(a, "m2");
+        defer same.deinit();
+        try t.expect(same.editor_text == null and same.leaving_ids.len == 0);
+        var root = try session.navigateTree(a, "m1");
+        defer root.deinit();
+        try t.expectEqualStrings("start", root.editor_text.?);
+        try t.expect(root.new_leaf == null and root.common_ancestor == null);
+        try t.expect(session.state().active_leaf == null);
+        try t.expect((try session.getLeafEntry(a)) == null);
+        try t.expectEqual(5, try session.getEntryCount());
+        try t.expectError(error.NoActiveMessage, session.exportTreeJsonl(a));
+        const active = try session.exportJsonl(a);
+        defer a.free(active);
+        try t.expect(std.mem.indexOf(u8, active, "edit this") == null);
+        try t.expect(std.mem.indexOf(u8, active, "/new") == null);
+        break :blk edit;
+    };
+    defer retained.deinit();
+    try t.expectEqualStrings("edit this", retained.editor_text.?);
+    try t.expectEqualStrings("m3", retained.target_id);
+    try t.expectEqualStrings("m4", retained.previous_leaf.?);
+    try t.expectEqualStrings("m2", retained.new_leaf.?);
+    var reopened = try createAgentSession(a, io, opts);
+    defer reopened.deinit();
+    var view = try reopened.getTree(a);
+    defer view.deinit();
+    try t.expect(view.tip == null);
+    for (view.entries) |e| try t.expect(!e.active and !e.onActivePath);
+    try t.expectEqual(5, view.entries.len);
+    var again = try reopened.prompt("fresh", null);
+    defer again.deinit(a);
+    try t.expectEqualStrings("other", again.final_text);
+    var back = try reopened.navigateTree(a, "m4");
+    defer back.deinit();
+    try t.expect(back.editor_text == null and back.common_ancestor == null);
+    try t.expectEqual(2, back.leaving_ids.len);
+    try t.expectEqualStrings("m6", back.leaving_ids[0]);
+    try t.expectEqualStrings("m7", back.leaving_ids[1]);
+    try t.expectEqualStrings("m4", reopened.state().active_leaf.?);
+    try t.expectEqual(7, try reopened.getEntryCount());
+}
+
+test "tree plans distinguish compacted context from drafts on allocation failure" {
+    const Exercise = struct {
+        fn run(a: Allocator) !void {
+            const t = std.testing;
+            var s = try agent.session.Session.init(a, "preview", ".");
+            defer s.deinit();
+            _ = try s.append(.{ .id = "", .parent_id = null, .kind = .summary, .role = "user", .content = "summary" });
+            _ = try s.appendMessage("m1", "user", "keep", null, null);
+            var summary = try TreeNavigation.plan(a, &s, "m1");
+            defer summary.deinit();
+            try t.expect(summary.editor_text == null);
+            try t.expectEqualStrings("m1", summary.new_leaf.?);
+            var draft = try TreeNavigation.plan(a, &s, "m2");
+            defer draft.deinit();
+            try t.expectEqualStrings("keep", draft.editor_text.?);
+            try t.expectEqualStrings("m2", s.lastEntryId().?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+}
+
+test "tree navigation matches independent ancestor sets across roots and siblings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var session = try agent.session.Session.init(a, "walk", ".");
+    defer session.deinit();
+    // Use array indices in the reference, never the Zig ancestry helpers.
+    // Multiple shallow roots, deep chains and overlapping subtrees.
+    const count = 128;
+    var parents: [count]?usize = undefined;
+    var ids: [count][]const u8 = undefined;
+    for (0..count) |i| {
+        parents[i] = if (i % 41 == 0) null else if (i % 7 == 0) (i * 37 + 5) % i else i - 1;
+        ids[i] = try session.append(.{
+            .id = "",
+            .parent_id = if (parents[i]) |p| ids[p] else null,
+            .role = switch (i % 5) {
+                0 => "user",
+                1 => "custom",
+                else => "assistant",
+            },
+            .content = "literal input",
+        });
+    }
+    for (0..1024) |case| {
+        const old = case % count;
+        const target = (old * 61 + case / count * 3) % count;
+        try session.setTip(ids[old]);
+        var plan = try TreeNavigation.plan(a, &session, ids[target]);
+        defer plan.deinit();
+        const edit = target % 5 < 2;
+        const next = if (edit) parents[target] else target;
+        var on_new = [_]bool{false} ** count;
+        var cursor: ?usize = next;
+        while (cursor) |i| : (cursor = parents[i]) on_new[i] = true;
+
+        try t.expect((plan.editor_text != null) == edit);
+        if (next) |i| try t.expectEqualStrings(ids[i], plan.new_leaf.?) else try t.expect(plan.new_leaf == null);
+        var leaving = plan.leaving_ids.len;
+        cursor = old;
+        while (cursor) |i| : (cursor = parents[i]) {
+            if (on_new[i]) break;
+            try t.expect(leaving != 0);
+            leaving -= 1;
+            try t.expectEqualStrings(ids[i], plan.leaving_ids[leaving]);
+        }
+        try t.expectEqual(0, leaving);
+        if (cursor) |i| try t.expectEqualStrings(ids[i], plan.common_ancestor.?) else try t.expect(plan.common_ancestor == null);
+    }
 }

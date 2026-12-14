@@ -498,10 +498,10 @@ pub const Session = struct {
         // hand them back out within the same process.
     }
 
+    /// An explicitly selected empty root is different from the latest
+    /// stored message. Legacy headers are resolved once, during parsing.
     pub fn lastEntryId(self: *const Session) ?[]const u8 {
-        if (self.tip_id) |t| return t;
-        if (self.entries.items.len == 0) return null;
-        return self.entries.items[self.entries.items.len - 1].id;
+        return self.tip_id;
     }
 
     /// Borrowed until the next mutation. A cursor advances in file order,
@@ -557,6 +557,10 @@ pub const Session = struct {
             if (self.tip_id) |t| {
                 try line.writer.writeAll(",\"tipId\":");
                 try std.json.Stringify.value(t, .{}, &line.writer);
+            } else if (self.entries.items.len != 0) {
+                // Older readers reject a non-string rather than silently
+                // sending a previously abandoned conversation to a model.
+                try line.writer.writeAll(",\"tipId\":{\"emptyRoot\":true}");
             }
             try line.writer.writeAll("}");
             try out.appendSlice(gpa, line.written());
@@ -727,6 +731,7 @@ pub const Session = struct {
 
     fn parseAt(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Session {
         var session: ?Session = null;
+        var empty_root = false;
         errdefer if (session) |*s| s.deinit();
 
         var it = std.mem.splitScalar(u8, raw, '\n');
@@ -755,7 +760,11 @@ pub const Session = struct {
                     if (ns != .integer or ns.integer < 1) return error.InvalidSession;
                     s.next_seq = @intCast(ns.integer);
                 }
-                if (try optionalString(obj, "tipId")) |tip| s.tip_id = try gpa.dupe(u8, tip);
+                switch (try nativeTip(obj)) {
+                    .empty_root => empty_root = true,
+                    .entry => |tip| s.tip_id = try gpa.dupe(u8, tip),
+                    .latest => {},
+                }
             } else if (std.mem.eql(u8, typ, "message")) {
                 if (session == null) return error.InvalidSession;
                 const s = &session.?;
@@ -799,7 +808,11 @@ pub const Session = struct {
         }
         if (session == null) return error.InvalidSession;
         const s = &session.?;
-        if (s.tip_id) |tip| if (!s.index.contains(tip)) return error.InvalidSession;
+        if (s.tip_id) |tip| {
+            if (!s.index.contains(tip)) return error.InvalidSession;
+        } else if (!empty_root and s.entries.items.len != 0) {
+            try s.setTip(s.entries.items[s.entries.items.len - 1].id);
+        }
         if (leaf) |id| {
             // Even a native source is read-only when an explicit ancestry
             // is requested: never replace its other branches with this view.
@@ -1006,6 +1019,24 @@ fn string(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {
     return try optionalString(obj, key) orelse error.InvalidSession;
 }
 
+const NativeTip = union(enum) { latest, empty_root, entry: []const u8 };
+
+/// Missing or null means "last physical row" in older native saves.
+/// Explicitly selecting the empty root must survive later reloads.
+fn nativeTip(obj: std.json.ObjectMap) !NativeTip {
+    const tip = obj.get("tipId") orelse return .latest;
+    switch (tip) {
+        .null => return .latest,
+        .string => return .{ .entry = tip.string },
+        .object => {
+            const marker = tip.object.get("emptyRoot") orelse return error.InvalidSession;
+            if (tip.object.count() != 1 or marker != .bool or !marker.bool) return error.InvalidSession;
+            return .empty_root;
+        },
+        else => return error.InvalidSession,
+    }
+}
+
 fn optionalString(obj: std.json.ObjectMap, key: []const u8) !?[]const u8 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
@@ -1146,6 +1177,7 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
     var nodes: std.ArrayList(Branch) = .empty;
     var ids: std.StringHashMapUnmanaged(usize) = .empty;
     var active: ?[]const u8 = null;
+    var empty_root = false;
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     while (input.next()) |bytes| {
@@ -1170,7 +1202,11 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
                 if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
                 legacy = v.integer == 1;
                 require_parent = !legacy;
-            } else if (try optionalString(row.object, "tipId")) |id| active = try arena.dupe(u8, id);
+            } else switch (try nativeTip(row.object)) {
+                .empty_root => empty_root = true,
+                .entry => |id| active = try arena.dupe(u8, id),
+                .latest => {},
+            }
             continue;
         }
         if (is_pi or native) return error.InvalidSession;
@@ -1223,12 +1259,14 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
             try report.recordWithModels(row, try string(row.object, "type"), options.groups);
         }
     }
-    const selected = if (active) |id| ids.get(id) orelse return error.InvalidSession else nodes.items.len - 1;
+    const selected: ?usize = if (active) |id|
+        ids.get(id) orelse return error.InvalidSession
+    else if (empty_root) null else nodes.items.len - 1;
     if (options.tree) |tree| {
         try tree.finish(ids, parents.items, selected);
         return &.{};
     }
-    nodes.items[selected].active = true;
+    if (selected) |i| nodes.items[i].active = true;
     var count: usize = 0;
     for (nodes.items) |item| {
         if (!item.leaf and !item.active) continue;
@@ -1649,6 +1687,16 @@ pub const Store = struct {
     }
 
     pub fn selectLeaf(self: *Store, io: Io, entry_id: []const u8) !void {
+        return self.moveLeaf(io, entry_id);
+    }
+
+    /// A new prompt after a reset starts a sibling root. All prior
+    /// messages remain present and individually addressable.
+    pub fn resetLeaf(self: *Store, io: Io) !void {
+        return self.moveLeaf(io, null);
+    }
+
+    fn moveLeaf(self: *Store, io: Io, entry_id: ?[]const u8) !void {
         const sess = &self.session;
         const old = sess.tip_id;
         const dirty = sess.dirty;
@@ -1658,7 +1706,7 @@ pub const Store = struct {
             sess.tip_id = old;
             sess.dirty = dirty;
         }
-        try sess.setTip(entry_id);
+        if (entry_id) |id| try sess.setTip(id) else sess.dirty = true;
         try self.save(io);
         if (old) |v| sess.gpa.free(v);
     }
@@ -2044,4 +2092,44 @@ test "last assistant reply follows the active branch and respects empty normal s
     try std.testing.expect(s.lastAssistantText() == null);
     try s.setTip(old);
     try std.testing.expectEqualStrings("previous", s.lastAssistantText().?);
+}
+
+test "empty active roots survive rejected prompts and cloning; legacy omitted tips still select last" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rows =
+        \\{"type":"header","id":"s","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"a","parentId":null,"role":"user","content":"previous"}
+    ;
+    var s = try Session.parseJsonl(a, rows);
+    defer s.deinit();
+    try t.expect(s.lastEntryId() == null);
+    const mark = s.beforeInput();
+    _ = try s.appendMessage(s.lastEntryId(), "user", "declined", null, null);
+    s.discardRejectedInput(mark);
+    try t.expect(s.lastEntryId() == null and !s.dirty);
+    var clone = try s.fork(a, "independent");
+    defer clone.deinit();
+    try t.expect(clone.lastEntryId() == null);
+    const raw = try clone.toJsonl(a);
+    defer a.free(raw);
+    var graph = try jsonlTree(a, raw);
+    defer graph.deinit();
+    try t.expect(graph.tip == null and graph.entries.len == 1 and !graph.entries[0].active);
+    var restored = try Session.parseJsonl(a, raw);
+    defer restored.deinit();
+    try t.expect(restored.lastEntryId() == null and restored.entry("a") != null);
+    try s.setTip("a");
+    try t.expect(clone.lastEntryId() == null);
+    const tail = rows[std.mem.indexOfScalar(u8, rows, '\n').?..];
+    for ([_][]const u8{ "", ",\"tipId\":null", ",\"tipId\":\"a\"" }) |selection| {
+        const old = try std.mem.concat(a, u8, &.{ "{\"type\":\"header\",\"id\":\"s\",\"cwd\":\".\"", selection, "}", tail });
+        defer a.free(old);
+        var legacy = try Session.parseJsonl(a, old);
+        defer legacy.deinit();
+        try t.expectEqualStrings("a", legacy.lastEntryId().?);
+        var topology = try jsonlTree(a, old);
+        defer topology.deinit();
+        try t.expect(topology.entries[0].active);
+    }
 }
