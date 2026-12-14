@@ -32,6 +32,7 @@ pub const cases = .{
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
     .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
+    .{ "test_fullscreen_consecutive_kills_yank_in_document_order", consecutiveKills },
     .{ "test_fullscreen_ascii_word_punctuation_matches_the_native_oracle", asciiWordNavigation },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
@@ -91,6 +92,18 @@ fn wordDeletion(ctx: *Case) !void {
     try Case.contains(output, "forward word receipt");
     try Case.contains(output, "backward word receipt");
     try Case.contains(output, "separator receipt");
+}
+
+fn consecutiveKills(ctx: *Case) !void {
+    try ctx.answers(&.{ "backward group receipt", "mixed group receipt", "split groups receipt" });
+    const backward = "red blue\x17\x17\x19!\r";
+    const mixed = "\x1b[200~start-end\nkeep\x1b[201~\x1b[1;5H" ++ "\x1b[C" ** 5 ++ "\x0b\x15\x19#\r";
+    const split = "red blue\x17\x05\x17\x19\x1by!\r";
+    const output = try run(ctx, backward ++ mixed ++ split ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "red blue!", "start-end#\nkeep", "blue!" });
+    try Case.contains(output, "backward group receipt");
+    try Case.contains(output, "mixed group receipt");
+    try Case.contains(output, "split groups receipt");
 }
 
 fn asciiWordNavigation(ctx: *Case) !void {
