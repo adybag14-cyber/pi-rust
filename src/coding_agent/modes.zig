@@ -120,6 +120,7 @@ pub const JsonEmitter = struct {
             .firstChangedLine = if (event.details) |d| d.firstChangedLine else null,
             .truncated = if (event.details) |d| d.truncated else null,
             .truncation = event.truncation,
+            .searchDetails = event.search_details,
         });
     }
 };

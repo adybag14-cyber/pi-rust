@@ -140,6 +140,7 @@ pub const AgentEvent = struct {
     /// Display-only. Borrowed for the callback; excluded from provider replay.
     details: ?tools.EditDetails = null,
     truncation: ?tools.ReadTruncation = null,
+    search_details: ?tools.SearchDetails = null,
     /// Shared by all text chunks and the final assistant record for an attempt.
     request_timestamp_ms: ?i64 = null,
     kind: EventKind,
@@ -567,7 +568,7 @@ pub fn run(
                 .is_error = result.is_error,
                 .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
             });
-            emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content, .is_error = result.is_error, .entry = sess.entry(result_id), .details = result.details, .truncation = result.truncation });
+            emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content, .is_error = result.is_error, .entry = sess.entry(result_id), .details = result.details, .truncation = result.truncation, .search_details = result.search_details });
         }
         // A complete tool batch is a provider-replayable boundary. Do not
         // issue another request until its effects have a durable transcript.

@@ -955,7 +955,15 @@ const Events = struct {
             // as programmatic output. This belongs to the terminal tool event,
             // never to the provider's context, the archive or failed reads.
             const structured: ?[]const u8 = if (!event.is_error and eq(event.name, "read")) event.text else null;
-            if (event.truncation) |truncation| {
+            if (event.search_details) |details| {
+                try send(self.io, .{
+                    .type = "tool_execution_end",
+                    .toolCallId = event.id,
+                    .toolName = event.name,
+                    .result = .{ .content = message.content, .details = details },
+                    .isError = event.is_error,
+                });
+            } else if (event.truncation) |truncation| {
                 try send(self.io, .{
                     .type = "tool_execution_end",
                     .toolCallId = event.id,

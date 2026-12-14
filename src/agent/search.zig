@@ -17,6 +17,17 @@ pub const Search = struct {
     limit: ?usize = null,
 };
 
+/// Tool-event metadata only. A threshold field is present only when
+/// there is positive evidence of at least one more eligible result.
+pub const Details = struct {
+    matchLimitReached: ?usize = null,
+    resultLimitReached: ?usize = null,
+    entryLimitReached: ?usize = null,
+    linesTruncated: ?bool = null,
+    byteLimitReached: ?usize = null,
+    moreResultsUnknown: ?bool = null,
+};
+
 const Output = struct {
     gpa: Allocator,
     max_matches: usize,
@@ -24,7 +35,37 @@ const Output = struct {
     remaining_regex_states: usize = 128 * 1024 * 1024,
     clipped: bool = false,
     skipped: usize = 0,
+    lines_clipped: bool = false,
+    more: bool = false,
+    unverified: bool = false,
+    extra_entries: usize = 0,
+    extra_bytes: usize = 0,
     buf: std.ArrayList(u8) = .empty,
+
+    /// Never turn a small result limit into an unlimited post-limit scan.
+    /// The current file is already in memory. Probe at most 128 subsequent
+    /// directory entries and stop before opening another data file after
+    /// 16 MiB of extra file data (each read is still limited to 8 MiB).
+    fn visit(self: *Output) bool {
+        if (self.matches < self.max_matches) return true;
+        if (self.extra_entries == 128 or self.extra_bytes >= 16 * 1024 * 1024) {
+            self.unverified = true;
+            return false;
+        }
+        self.extra_entries += 1;
+        return true;
+    }
+
+    fn details(self: *const Output, find: bool) ?Details {
+        if (!self.more and !self.lines_clipped and !self.clipped and !self.unverified) return null;
+        return .{
+            .matchLimitReached = if (self.more and !find) self.max_matches else null,
+            .resultLimitReached = if (self.more and find) self.max_matches else null,
+            .linesTruncated = if (self.lines_clipped) true else null,
+            .byteLimitReached = if (self.clipped) max_bytes else null,
+            .moreResultsUnknown = if (self.unverified and !self.more) true else null,
+        };
+    }
 
     fn append(self: *Output, text: []const u8) !void {
         if (self.clipped or text.len + self.buf.items.len > max_bytes) {
@@ -37,6 +78,7 @@ const Output = struct {
     fn line(self: *Output, path: []const u8, number: usize, text: []const u8, hit: bool) !void {
         var end = @min(text.len, 500);
         while (end > 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+        if (end < text.len) self.lines_clipped = true;
         const mark: u8 = if (hit) ':' else '-';
         const row = try std.fmt.allocPrint(self.gpa, "{s}{c}{d}{c}{s}{s}\n", .{
             path, mark, number, mark, text[0..end], if (end < text.len) " [line truncated]" else "",
@@ -51,7 +93,8 @@ const Output = struct {
             try self.append(query);
         }
         if (self.clipped) try self.buf.appendSlice(self.gpa, "\n[50 KiB output limit reached]");
-        if (self.matches == self.max_matches) try self.buf.appendSlice(self.gpa, "\n[Result limit reached]");
+        if (self.more) try self.buf.appendSlice(self.gpa, "\n[Result limit reached]");
+        if (self.unverified and !self.more) try self.buf.appendSlice(self.gpa, "\n[Additional results not verified]");
         if (self.skipped > 0) {
             const note = try std.fmt.allocPrint(self.gpa, "\n[{d} inaccessible, binary or oversized file(s) skipped]", .{self.skipped});
             defer self.gpa.free(note);
@@ -104,6 +147,11 @@ const Ignore = struct {
 };
 
 pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
+    var ignored: ?Details = null;
+    return executeDetailed(ctx, args, find, &ignored);
+}
+
+pub fn executeDetailed(ctx: tool.ToolContext, args: Search, find: bool, report: *?Details) ![]u8 {
     if (std.mem.indexOfScalar(u8, args.path, 0) != null) return error.InvalidPath;
     const limit = args.limit orelse if (find) @as(usize, 1000) else 100;
     if (limit == 0 or limit > 100_000) return error.InvalidLimit;
@@ -125,9 +173,25 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
     const stat = try Io.Dir.cwd().statFile(ctx.io, root, .{});
     if (!find and stat.kind == .file) {
         try scan(ctx, Io.Dir.cwd(), root, located.spelling, matcher.?, args.context, &out);
-        return out.finish(args.pattern, false);
+    } else {
+        if (stat.kind != .directory) return error.ExpectedDirectory;
+        walk(ctx, root, absolute, if (filter) |*glob| glob else null, matcher, args.context, &out) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => {
+                // Discovery beyond a full page is best effort; errors during
+                // required work still fail rather than returning false hits.
+                if (out.matches < limit) return err;
+                out.unverified = true;
+            },
+        };
     }
-    if (stat.kind != .directory) return error.ExpectedDirectory;
+    const text = try out.finish(args.pattern, find);
+    report.* = out.details(find);
+    return text;
+}
+
+fn walk(ctx: tool.ToolContext, root: []const u8, absolute: ?[]const u8, filter: ?*Glob, matcher: ?pattern.Matcher, context: usize, out: *Output) !void {
+    const find = matcher == null;
     var dir = try Io.Dir.cwd().openDir(ctx.io, root, .{ .iterate = true });
     defer dir.close(ctx.io);
     var walker = try dir.walkSelectively(ctx.gpa);
@@ -143,8 +207,9 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
     try ignores.ensureUnusedCapacity(ctx.gpa, 1);
     if (try Ignore.load(ctx, dir, 0, 0)) |root_ignore| ignores.appendAssumeCapacity(root_ignore);
 
-    while (out.matches < limit and !out.clipped) {
+    while (!out.clipped and !out.more and !out.unverified) {
         const e = try walker.next(ctx.io) orelse break;
+        if (!out.visit()) break;
         if (e.kind != .file and e.kind != .directory) continue;
         const depth = e.depth();
         while (ignores.getLastOrNull()) |scope| {
@@ -164,31 +229,41 @@ pub fn execute(ctx: tool.ToolContext, args: Search, find: bool) ![]u8 {
             continue;
         }
         if (!find and e.kind != .file) continue;
-        if (filter) |*glob| {
+        if (filter) |glob| {
             const full = if (absolute) |base| try std.fs.path.join(ctx.gpa, &.{ base, e.path }) else null;
             defer if (full) |p| ctx.gpa.free(p);
             if (!try glob.matches(full orelse e.path)) continue;
         }
         if (find) {
+            if (out.matches == out.max_matches) {
+                out.more = true;
+                break;
+            }
+            const suffix: []const u8 = if (e.kind == .directory) "/\n" else "\n";
+            if (e.path.len + suffix.len > max_bytes - out.buf.items.len) {
+                out.clipped = true;
+                break;
+            }
             try out.append(e.path);
-            try out.append(if (e.kind == .directory) "/\n" else "\n");
+            try out.append(suffix);
             out.matches += 1;
         } else {
-            try scan(ctx, e.dir, e.basename, e.path, matcher.?, args.context, &out);
+            try scan(ctx, e.dir, e.basename, e.path, matcher.?, context, out);
         }
     }
-    return out.finish(args.pattern, find);
 }
 
 fn scan(ctx: tool.ToolContext, dir: Io.Dir, path: []const u8, display: []const u8, matcher: pattern.Matcher, context: usize, out: *Output) !void {
     const raw = dir.readFileAlloc(ctx.io, path, ctx.gpa, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
-        error.OutOfMemory => return err,
+        error.OutOfMemory, error.Canceled => return err,
         else => {
+            if (out.matches == out.max_matches) out.unverified = true;
             out.skipped += 1;
             return;
         },
     };
     defer ctx.gpa.free(raw);
+    if (out.matches == out.max_matches) out.extra_bytes += raw.len;
     if (std.mem.indexOfScalar(u8, raw, 0) != null or !std.unicode.utf8ValidateSlice(raw)) {
         out.skipped += 1;
         return;
@@ -199,11 +274,19 @@ fn scan(ctx: tool.ToolContext, dir: Io.Dir, path: []const u8, display: []const u
     var number: usize = 0;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
-        if (out.clipped or (out.matches >= out.max_matches and number >= through)) break;
+        if (out.clipped or ((out.more or out.unverified) and number >= through)) break;
         if (line.len == 0 and lines.index == null) break;
         number += 1;
         const text = std.mem.trimEnd(u8, line, "\r");
-        const hit = out.matches < out.max_matches and try matcher.search(text, &out.remaining_regex_states);
+        const matched = !out.more and !out.unverified and (matcher.search(text, &out.remaining_regex_states) catch |err| exhausted: {
+            if (out.matches < out.max_matches) return err;
+            out.unverified = true;
+            break :exhausted false;
+        });
+        const hit = matched and out.matches < out.max_matches;
+        // A matching line inside trailing context remains a context row
+        // when the page is full. Never increment the reported count twice.
+        if (matched and !hit) out.more = true;
         if (hit) {
             var start = @max(previous + 1, number -| context);
             while (start < number) : (start += 1) try out.line(display, start, history[start % history.len], false);
@@ -216,4 +299,25 @@ fn scan(ctx: tool.ToolContext, dir: Io.Dir, path: []const u8, display: []const u
         }
         history[number % history.len] = text;
     }
+}
+
+test "post-limit lookahead has independent entry and byte budgets" {
+    const t = std.testing;
+    var out = Output{ .gpa = t.allocator, .max_matches = 1 };
+    for (0..300) |_| try t.expect(out.visit());
+    out.matches = 1;
+    for (0..128) |_| try t.expect(out.visit());
+    try t.expect(out.details(false) == null);
+    try t.expect(!out.visit());
+    const unknown = out.details(false).?;
+    try t.expect(unknown.moreResultsUnknown.?);
+    try t.expect(unknown.matchLimitReached == null and unknown.resultLimitReached == null);
+    out.unverified = false;
+    out.extra_entries = 0;
+    out.extra_bytes = 16 * 1024 * 1024;
+    try t.expect(!out.visit());
+    try t.expect(out.details(true).?.moreResultsUnknown.?);
+    out.more = true;
+    try t.expectEqual(1, out.details(true).?.resultLimitReached.?);
+    try t.expect(out.details(true).?.moreResultsUnknown == null);
 }

@@ -4675,6 +4675,52 @@ class Cli(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("timeout", result["text"])
 
+    def test_search_exact_and_over_limit_report_distinct_details_without_replay(self):
+        self.markdown(self.root / "work" / "one.txt", "hit\nhit\nlast\n")
+        self.markdown(self.root / "work" / "two.txt", "excluded\n")
+        calls = []
+        for name, base in (("grep", {"pattern": "hit", "path": "work/one.txt", "context": 1}),
+                           ("find", {"pattern": "*.txt", "path": "work"}),
+                           ("ls", {"path": "work"})):
+            for limit in (2, 1):
+                calls.append((name, dict(base, limit=limit)))
+        self.answers({"tool_calls": [{"id": str(i), "name": name, "arguments": args}
+                                    for i, (name, args) in enumerate(calls)]}, "done")
+        events = self.rpc({"type": "prompt", "message": "check limits"}, {"type": "get_messages"},
+                          flags=("--read-only", "--no-session", "--tools", "grep,find,ls"))
+        ended = [e for e in events if e["type"] == "tool_execution_end"]
+        self.assertEqual([e["toolName"] for e in ended], [name for name, _ in calls])
+        self.assertFalse(any(e["isError"] for e in ended))
+        keys = ["matchLimitReached", "resultLimitReached", "entryLimitReached"]
+        for i, field in enumerate(keys):
+            exact = ended[2*i]["result"]
+            clipped = ended[2*i+1]["result"]
+            self.assertNotIn("details", exact)
+            self.assertNotIn("limit reached", exact["content"][0]["text"])
+            self.assertEqual(clipped["details"], {field: 1})
+            self.assertIn("limit reached", clipped["content"][0]["text"])
+        # The first unreturned match can still be trailing context.
+        self.assertIn("-2-hit", ended[1]["result"]["content"][0]["text"])
+        self.assertNotIn(":2:hit", ended[1]["result"]["content"][0]["text"])
+        messages = next(e["data"]["messages"] for e in events if e.get("command") == "get_messages")
+        for field in keys:
+            self.assertNotIn(field, json.dumps(messages))
+
+    def test_grep_reports_long_lines_and_looks_past_a_full_page(self):
+        self.markdown(self.root / "a" / "large.txt", "hit" + "λ" * 280 + "\n" + "other\n" * 25 + "hit\n")
+        self.markdown(self.root / "a" / "small.txt", "hit\n")
+        first, both, exact = self.tool_batch(
+            ("grep", {"path": "a/large.txt", "pattern": "hit", "limit": 1}),
+            ("grep", {"path": "a", "pattern": "hit", "limit": 2}),
+            ("grep", {"path": "a", "pattern": "hit", "limit": 3}),
+            flags=("--tools", "grep"))
+        self.assertEqual(first["searchDetails"], {"matchLimitReached": 1, "linesTruncated": True})
+        self.assertEqual(both["searchDetails"]["matchLimitReached"], 2)
+        self.assertEqual(exact["searchDetails"], {"linesTruncated": True})
+        self.assertNotIn("[Result limit reached]", exact["text"])
+        self.assertEqual(exact["text"].count(":hit"), 3)
+        self.assertNotIn("\ufffd", exact["text"])
+
     def test_ls_stable_order_and_limit(self):
         for name in ("zeta", "Alpha", ".dot", "beta"):
             self.markdown(self.root / "content" / name, "example")

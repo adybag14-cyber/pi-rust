@@ -35,6 +35,7 @@ pub const ReadPage = @import("agent/read_window.zig").Result;
 pub const ReadTruncation = @import("agent/read_window.zig").Truncation;
 pub const previewRead = @import("agent/read_window.zig").preview;
 pub const SearchResults = agent.discovery.Results;
+pub const SearchDetails = @import("agent/search.zig").Details;
 
 pub const ReadTool = enum { read, grep, find, ls };
 pub const ToolSet = std.enums.EnumSet(ReadTool);
@@ -219,6 +220,7 @@ pub const Event = struct {
     compaction: ?agent.compaction.Result,
     /// Scalar metadata for hard-limited read results, not another copy of the text.
     read_truncation: ?ReadTruncation = null,
+    search_details: ?SearchDetails = null,
     attempt: usize = 0,
     max_attempts: usize = 0,
     delay_ms: usize = 0,
@@ -241,6 +243,7 @@ pub const Listener = struct {
             .usage = if (value.entry) |e| e.usage else null,
             .compaction = value.compacted,
             .read_truncation = value.truncation,
+            .search_details = value.search_details,
             .attempt = value.attempt,
             .max_attempts = value.max_attempts,
             .delay_ms = value.delay_ms,
@@ -2336,4 +2339,43 @@ fn allocationProjection(a: Allocator) !void {
 
 test "Pi projection cleans up fully after interrupted allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProjection, .{});
+}
+
+test "limited search callbacks report an actual extra hit without leaking it into history" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Observer = struct {
+        hits: usize = 0,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.search_details) |details| {
+                std.debug.assert(event.kind == .tool_result and std.mem.eql(u8, event.tool_name, "grep"));
+                self.hits += details.matchLimitReached.?;
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sample.txt", .data = "hit first\nother\nhit omitted\n" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":["grep"]},"tool_calls":[{"id":"g","name":"grep","arguments":{"path":"~/sample.txt","pattern":"hit","limit":1}}]},
+        \\ {"content":"done","expect":{"last_contains":"Result limit reached","last_is_error":false}}]
+    );
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, t.io, .{ .client = mock.client(), .tools = &.{.grep}, .tool_home = home });
+    defer session.deinit();
+    var observer = Observer{};
+    var answer = try session.prompt("find", .{ .context = &observer, .receive = Observer.receive });
+    defer answer.deinit(a);
+    try t.expectEqual(1, observer.hits);
+    var history = try session.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(4, history.entries.len);
+    const content = history.entries[2].content;
+    try t.expect(std.mem.indexOf(u8, content, "hit first") != null);
+    try t.expect(std.mem.indexOf(u8, content, "omitted") == null);
+    try t.expect(std.mem.indexOf(u8, content, "matchLimitReached") == null);
 }

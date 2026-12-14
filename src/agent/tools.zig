@@ -10,9 +10,11 @@ const config = @import("../config.zig");
 
 pub const EditDetails = files.EditDetails;
 pub const ReadTruncation = files.Truncation;
+pub const SearchDetails = search.Details;
 pub const ToolResult = struct {
     details: ?EditDetails = null,
     truncation: ?ReadTruncation = null,
+    search_details: ?SearchDetails = null,
     content: []u8,
     is_error: bool,
     exit_code: ?i64 = null,
@@ -388,8 +390,9 @@ fn executeFind(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
 fn executeSearch(ctx: ToolContext, arguments_json: []const u8, find: bool) !ToolResult {
     const parsed = std.json.parseFromSlice(search.Search, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "search: invalid parameters ({s})", .{@errorName(err)});
     defer parsed.deinit();
-    const result = search.execute(ctx, parsed.value, find) catch |err| return errMsg(ctx.gpa, "search failed: {s}", .{@errorName(err)});
-    return ownedResult(result, false);
+    var report: ?SearchDetails = null;
+    const result = search.executeDetailed(ctx, parsed.value, find, &report) catch |err| return errMsg(ctx.gpa, "search failed: {s}", .{@errorName(err)});
+    return .{ .content = result, .is_error = false, .search_details = report };
 }
 
 fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
@@ -447,8 +450,13 @@ fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     std.mem.sort(Row, rows.items, {}, Row.lessThan);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(ctx.gpa);
+    var report: ?SearchDetails = null;
     for (rows.items, 0..) |row, i| {
         if (i >= limit or out.items.len + row.name.len + 128 > files.max_bytes) {
+            report = .{
+                .entryLimitReached = if (rows.items.len > limit) limit else null,
+                .byteLimitReached = if (i < limit) files.max_bytes else null,
+            };
             try out.appendSlice(ctx.gpa, "... (limit reached)\n");
             break;
         }
@@ -458,7 +466,7 @@ fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     }
     if (skipped) try out.appendSlice(ctx.gpa, "[non-UTF8 or multiline names skipped]\n");
     if (out.items.len == 0) return okMsg(ctx.gpa, "(empty directory)", .{});
-    return ownedResult(try out.toOwnedSlice(ctx.gpa), false);
+    return .{ .content = try out.toOwnedSlice(ctx.gpa), .is_error = false, .search_details = report };
 }
 
 test "output tails keep recent complete Unicode and exclude binary bytes" {
