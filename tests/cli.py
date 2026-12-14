@@ -899,6 +899,192 @@ class Cli(unittest.TestCase):
         self.assertIn(b"cost=?",out)
         self.assertEqual(sum(r.get("role")=="user" for r in self.rows(self.root/"windows.jsonl")),2)
 
+    def test_model_explanation_is_order_independent_local_and_not_a_selection(self):
+        endpoint, seen = self.endpoint([])
+        source = self.root / "reference.json"
+        items = {
+            "gw-a": ["shared", "vendor/exact", "vendor/new", "family-trial"],
+            "gw-b": ["shared", "vendor/new", "gw-b/free", "zz:free"],
+            "vendor": ["exact", "family-model-20260701", "family-model", "foo:high", "foo",
+                       "model[1m]", "qwen/qwen3-coder:exacto"],
+        }
+        def lookup(reference, *args):
+            result = self.pi("--models-file", source, "--mode", "json", "--explain-model",
+                             reference, *args, mock=False)
+            self.assertNotIn(endpoint, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+        for backwards in (False, True):
+            def ordered(rows):
+                return list(reversed(list(rows))) if backwards else list(rows)
+            providers = {k: {"api": "openai-completions", "baseUrl": endpoint, "models": [
+                {"id": key} for key in ordered(items[k])]} for k in ordered(items)}
+            self.markdown(source, json.dumps({"providers": providers}))
+            before = source.read_bytes()
+            self.assertEqual(lookup("shared"), {
+                "status": "ambiguous", "candidates": [{"provider": p, "id": "shared"}
+                                                       for p in ("gw-a", "gw-b")]})
+            self.assertEqual(lookup("vendor/new:low"), {
+                "status": "ambiguous", "thinkingLevel": "low",
+                "candidates": [{"provider": p, "id": "vendor/new"} for p in ("gw-a", "gw-b")]})
+            self.assertEqual(lookup("ShAreD:high", "--provider", "GW-A"), {
+                "status": "resolved", "model": {"provider": "gw-a", "id": "shared"}, "thinkingLevel": "high"})
+            self.assertEqual(lookup("vendor/exact"), {
+                "status": "resolved", "model": {"provider": "vendor", "id": "exact"}})
+            self.assertEqual(lookup("vendor/exact", "--provider", "gw-a"), {
+                "status": "resolved", "model": {"provider": "gw-a", "id": "vendor/exact"}})
+            self.assertEqual(lookup("vendor/family"), {
+                "status": "resolved", "model": {"provider": "vendor", "id": "family-model"}})
+            self.assertEqual(lookup("vendor/foo:high"), {
+                "status": "resolved", "model": {"provider": "vendor", "id": "foo:high"}})
+            self.assertEqual(lookup("vendor/qwen/qwen3-coder:exacto:xhigh"), {
+                "status": "resolved", "model": {"provider": "vendor", "id": "qwen/qwen3-coder:exacto"},
+                "thinkingLevel": "xhigh"})
+            self.assertEqual(lookup("model[1m]:max"), {
+                "status": "resolved", "model": {"provider": "vendor", "id": "model[1m]"},
+                "thinkingLevel": "max"})
+            self.assertEqual(lookup("gw-b/free"), {
+                "status": "resolved", "model": {"provider": "gw-b", "id": "gw-b/free"}})
+            self.assertEqual(lookup("vendor/unknown-private-model:high"),
+                             {"status": "not-found", "targetProvider": "vendor"})
+            self.assertEqual(lookup("vendor/foo:invalid"), {"status": "not-found", "targetProvider": "vendor"})
+            self.assertEqual(lookup("shared", "--provider", "missing"), {"status": "not-found"})
+            self.assertEqual(source.read_bytes(), before)
+        lines = self.pi("--models-file", source, "--explain-model", "shared", mock=False).stdout.splitlines()
+        self.assertEqual(lines, ["Ambiguous model. Choose a provider:", "  gw-a/shared", "  gw-b/shared"])
+        self.assertEqual(seen, [])
+        self.assertFalse(self.store.exists())
+        self.assertFalse(self.agent.exists())
+
+    def test_model_inspection_json_keeps_unicode_ids_on_one_record(self):
+        # The JSONL reader must not split on a literal line separator, or
+        # interpret invisible direction marks as part of its own output.
+        model_id = "café-\U0001f314-\u2028-\u2068-\u009b"
+        source = self.root / "unicode-models.json"
+        self.markdown(source, json.dumps({"providers": {
+            "local-catalog": {"api": "openai-completions", "baseUrl": "https://example.invalid/v1",
+                              "models": [{"id": model_id}]}}}))
+        for flags in (("--explain-model", "CAFÉ"), ("--list-models", "café", "--model-search", "selector")):
+            out = self.pi("--offline", "--models-file", source, "--provider", "local-catalog",
+                          "--mode", "json", *flags, mock=False).stdout
+            self.assertTrue(out.isascii())
+            self.assertEqual(len(out.splitlines()), 1)
+            record = json.loads(out)
+            if "--explain-model" in flags:
+                self.assertEqual(record["status"], "resolved")
+                record = record["model"]
+            self.assertEqual((record["id"], record["provider"]), (model_id, "local-catalog"))
+
+    def test_model_explanation_refuses_execution_modes_and_has_bounded_suffixes(self):
+        for extra in (("--list-models",), ("--model-search", "scope"), ("--mode", "rpc"),
+                      ("--model", "different"), ("--provider", "mock", "-p", "prompt"),
+                      ("--models", "gpt*"), ("--thinking", "high"), ("--session", "state.jsonl"),
+                      ("--explain-model", "second"), ("@file.txt",)):
+            out = self.pi("--explain-model", "gpt-4o", *extra, mock=False, ok=False)
+            self.assertEqual(out.stdout, "")
+        for query in ("x" * 385, "missing" + ":high" * 17):
+            out = self.pi("--explain-model", query, mock=False, ok=False)
+            self.assertEqual(out.stdout, "")
+        self.assertEqual(json.loads(self.pi("--explain-model", ":high", "--mode", "json",
+                                           mock=False).stdout), {"status": "not-found"})
+        self.assertFalse((self.root / "state.jsonl").exists())
+
+    def test_model_table_is_local_scoped_and_preserves_unknown_capabilities(self):
+        path = self.root / "catalog.json"
+        self.markdown(path, json.dumps({"providers": {"lab": {
+            "baseUrl": "http://127.0.0.1:9/private-route",
+            "api": "openai-completions",
+            "models": [
+                {"id": "a", "name": "Secret alias", "rank": 8, "label": "cache"},
+                {"id": "z", "name": "Local", "rank": 2, "contextWindow": 1_050_000,
+                 "maxTokens": 1150, "reasoning": False, "input": ["text"]},
+                {"id": "gpt-5.2-codex", "name": "Code", "contextWindow": 200_000,
+                 "maxTokens": 1250, "reasoning": True, "input": ["text", "image"]},
+            ],
+        }}}))
+        flags = ["--offline", "--models-file", path, "--provider", "lab", "--list-models"]
+        def table(*args):
+            result = self.pi(*flags, *args, "--model-search", "list", mock=False)
+            self.assertNotIn("private-route", result.stdout + result.stderr)
+            return [line.split() for line in result.stdout.splitlines()]
+        rows = table()
+        self.assertEqual(rows, [
+            ["provider", "model", "context", "max-out", "thinking", "images"],
+            ["lab", "gpt-5.2-codex", "200K", "1.3K", "yes", "yes"],
+            ["lab", "z", "1.1M", "1.1K", "no", "no"],
+            ["lab", "a", "?", "?", "?", "?"],
+        ])
+        self.assertEqual(table("codex52/LAB"), rows[:2])
+        self.assertEqual(table("cache"), [rows[0], rows[3]])
+        self.assertEqual(table("alias"), [["No", "matching", "models."]])
+        self.assertEqual(table("--models", "a,z"), [rows[0], rows[2], rows[3]])
+        literal = self.pi(*flags, "alias", mock=False)
+        self.assertEqual(literal.stdout.strip(), "lab/a\tSecret alias")
+        self.assertEqual(self.pi(*flags, "codex52", mock=False).stdout, "")
+        listing = self.pi(*flags, "cache", "--model-search", "list", "--mode", "json", mock=False)
+        record = json.loads(listing.stdout)
+        self.assertEqual((record["id"], record["rank"], record["label"]), ("a", 8, "cache"))
+        self.assertNotIn("private-route", listing.stdout)
+        self.assertEqual(self.pi(*flags, "absent", "--model-search", "list", "--mode", "json", mock=False).stdout, "")
+        self.assertFalse(self.store.exists())
+        self.assertFalse(self.agent.exists())
+
+    def test_model_search_ranks_real_names_and_keeps_the_supplied_scope(self):
+        path = self.root / "catalog.json"
+        catalog = [
+            {"id": "qwen3.8-27b-draft", "name": "Draft", "rank": 8},
+            {"id": "qwen3.8-27b", "name": "Qwen3.8 27B"},
+            {"id": "llama-3b", "name": "Llama 3B", "rank": 1},
+            {"id": "analysis", "name": "ΣΧΕΔΙΟ", "label": "rapid"},
+            {"id": "mistral-small-2603", "name": "Mistral Small 4"},
+        ]
+        self.markdown(path, json.dumps({"providers": {"lab": {
+            "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "models": catalog,
+        }}}))
+        flags = ["--offline", "--models-file", path, "--provider", "lab", "--list-models"]
+        for style in ("selector", "scope"):
+            def ids(query, *opts):
+                stdout = self.pi(*flags, query, "--model-search", style, "--mode", "json", *opts,
+                                 mock=False).stdout
+                return [json.loads(line)["id"] for line in stdout.splitlines()]
+            self.assertEqual(ids("qwen"), ["qwen3.8-27b", "qwen3.8-27b-draft"])
+            self.assertEqual(ids("3b")[0], "llama-3b")
+            self.assertEqual(ids("qwen", "--models", "llama-3b"), [])
+            self.assertEqual(ids("\uFEFFσχεδιο/rpd\u202F"), ["analysis"])
+            self.assertEqual(ids("///"), [x["id"] for x in catalog])
+            lines = self.pi(*flags, "lab", "--model-search", style, mock=False).stdout.splitlines()
+            self.assertIn("lab/qwen3.8-27b", lines)
+            self.assertIn("lab/analysis (ΣΧΕΔΙΟ) · rapid", lines)
+            self.assertIn("lab/mistral-small-2603 (Mistral Small 4)", lines)
+
+    def test_model_search_rejects_malformed_metadata_and_ambiguous_mode(self):
+        for args in (("--model-search", "list"),
+                     ("--model-search", "unknown", "--list-models"),
+                     ("--model-search", "list", "--model-search", "scope", "--list-models"),
+                     ("--list-models", "--mode", "rpc", "--model-search", "selector"),
+                     ("--list-models", "--model-search", "list", "not-a-query"),
+                     ("--list-models", "A" * 257, "--model-search", "selector"),
+                     ("--list-models", "a " * 17, "--model-search", "scope")):
+            p = self.pi("--offline", *args, mock=False, ok=False)
+            self.assertEqual(p.stdout, "")
+        path = self.root / "bad-model.json"
+        for invalid in ({"rank": -1}, {"rank": 65536}, {"rank": 1.5}, {"rank": "2"},
+                        {"label": 7}, {"label": "row\nend"}, {"label": "\u009b"}, {"label": "\u202e"}):
+            self.markdown(path, json.dumps({"providers": {"local": {
+                "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions",
+                "models": [{"id": "one", "name": "local", **invalid}],
+            }}}))
+            p = self.pi("--offline", "--models-file", path, "--list-models",
+                        "--model-search", "list", mock=False, ok=False)
+            self.assertEqual(p.stdout, "")
+        self.assertFalse(self.store.exists())
+
+    def test_fullscreen_model_query_selects_original_id_and_never_contacts_provider(self):
+        url, seen = self.endpoint([])
+        out = self.run_fullscreen_keys(b"/model\r4o-mini/openai\r/quit\r", fixture_url=url)
+        self.assertIn(b"Model: gpt-4o-mini", out)
+        self.assertEqual(seen, [])
+        self.assertFalse((self.agent / "settings.json").exists())
+
     def test_fullscreen_model_order_is_applied_without_prompting(self):
         url, seen = self.endpoint([])
         keys = (b"/model gpt-4o\r"

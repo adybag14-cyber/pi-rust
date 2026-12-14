@@ -2,7 +2,7 @@
 
 A native **Zig 0.16.0** coding assistant based on [earendil-works/pi](https://github.com/earendil-works/pi). The repository name is historical: the executable and library use Zig, not Rust. A single `pi` executable runs without Node, Python or an external search program. This is a **partial, independent port**, not an official Pi release or a source-compatible TypeScript SDK. See the [compatibility and verification notes](docs/zig-port-verification.md) before using it with existing Pi data.
 
-See the [14 December integration report](docs/pi-zig-integration-20261214.md) for the Windows test profiles, hosted Linux and macOS results, source pins, package checks and remaining differences.
+See the [14 December integration report](docs/pi-zig-integration-20261214.md) and its [model discovery follow-up](docs/pi-zig-catalog-20261214.md) for Windows test profiles, hosted Linux and macOS results, source pins, package checks and remaining differences.
 
 ## Build and try it offline
 
@@ -99,6 +99,47 @@ To use your own compatible service, provide an **explicit** `--models-file`. Exa
 ```
 
 Use `pi --models-file models.json --provider lab --list-models` to inspect it. Select `--model lab/local-8b --api-key-env LOCAL_LAB_KEY` with the same file for a request. Explicit provider selection is required. One API per configured provider: `openai-completions`, `openai-responses`, `anthropic-messages` or `google-generative-ai`. Built-ins cannot be replaced. Inline credentials, extra headers and routing overrides are rejected. Supported metadata includes context and output limits and optional cost estimates. Unknown metadata does not install tools or change credentials. The file is not executed or automatically discovered.
+
+### Search the offline inventory
+
+Plain `--list-models` still uses literal, case-insensitive substring filtering. For the optional Pi-style views:
+
+```sh
+pi --offline --list-models 'gpt-4o/openai' --model-search list
+pi --offline --list-models '4o-mini/openai' --model-search selector --mode json
+pi --offline --list-models 'mini' --model-search scope
+```
+
+- `list` filters provider, ID and label. It sorts by provider, rank, then ID. The table reports context, maximum output, thinking and image support. `?` means unknown, not zero or unsupported.
+- `selector` ranks the same text used in the fullscreen `/model` picker. It also searches the display name and provider-qualified ID. `scope` starts the search text with the bare ID, as in `/scoped-models`. Names that merely repeat the ID are hidden in these two text views. Neither view switches models.
+- JSON mode emits the original descriptor per line, in the selected order, and no row on a miss. As elsewhere, the list is a local snapshot, not a test of access. Optional `rank` (0–65535, lower first) and `label` (nonempty printable string up to 256 bytes) in an explicit custom descriptor affect discovery, not identity. Malformed metadata is rejected.
+
+Every whitespace- or slash-separated query term must match. Ordered characters may have gaps. A contiguous match later in a long name can outscore scattered letters near the start. If an ASCII letters–digits term misses, the reversed groups are tried with a penalty (and vice versa). Limits are 256 query bytes and 16 terms; the fullscreen editor holds 128 bytes. The scope checklist reserves Space for toggles, so use `/` there to separate terms. Selection and reordering use original indices, never a rendered label. Search does not change the matching rules of `--model`, `--models`, the active provider, or the allowed tools.
+
+For an in-memory caller, see [the SDK example](examples/embedded.zig). `pi.sdk.searchModels(allocator, items, query, style)` takes `ModelSearchItem` metadata, not clients. Free the returned slice of `ModelSearchHit` values with the same allocator. A hit's `index` refers to the original slice. Scores are in tenths; lower is better for ranked views. Only explicit `is_default` metadata enables the selector's default-prefix priority. `pi.sdk.distinctModelName(id, name)` returns a borrowed trimmed view or null.
+
+Search uses Unicode 17 default lowercase mappings. It keeps Unicode scalars intact even when a UTF-16 matcher could join unrelated surrogate halves. Deterministic ASCII-folded byte ordering is not locale-aware collation. To check the generated tables and compare with an independent offline Node Unicode 17 reference, run `python -I -B tools/project_model_words.py --check /path/to/ucd` and `zig build test-model-parity -j1 --summary all`.
+
+### Explain a model reference without running it
+
+```sh
+pi --offline --explain-model openai/gpt-4o-mini:low
+pi --offline --provider openai --explain-model gpt-4o --mode json
+```
+
+Use `--explain-model` to inspect a local ID or a name fragment. You can add `--models-file FILE` to include your own descriptors. The result is **not** a login or capability check. A parsed thinking level does not mean the model supports it. This command never selects a client, contacts a provider, saves a session or changes how `--model` works.
+
+With `--mode json`, read the single result object's `status`, not just the exit code:
+
+- `resolved` gives `model` (provider and ID), with an optional `thinkingLevel`.
+- `ambiguous` gives sorted `candidates`. Use `--provider NAME` to narrow the inventory.
+- `not-found` can identify a known `targetProvider`. It does not invent a model or echo the unknown query.
+
+A slash may be part of the ID. A named provider match normally wins over a gateway's literal ID. A whole ID like `foo:high` wins before parsing a thinking suffix. Otherwise the CLI accepts only known suffixes; an invalid one is not silently discarded. For partial matches, lower rank, then aliases over IDs ending in `-YYYYMMDD`, then descending lowercased ID bytes break ties. This is not locale-aware collation. The resolver accepts at most 1,024 descriptors, 384 reference bytes and 16 removed suffixes. Duplicate lowercased provider/ID pairs within the chosen inventory are rejected.
+
+For an embedded caller, `pi.sdk.resolveModelReference(allocator, items, .{ .text = reference })` returns a snapshot with indices into the original slice. Use `defer result.deinit();`. The SDK also accepts `.fuzzy = false`, suffix policies `.none`, `.strict` (default) and `.lenient`, and caller-supplied `preferred_providers` to break ties without reading credentials. These names convey **no** authorization. Lenient warnings and miss details can contain input text; keep them private.
+
+See [the SDK example](examples/embedded.zig). To check the source pins and rebuild the fixture in memory without running upstream code, run `python -I -B tools/project_model_references.py --check /path/to/pi`. `zig build test` exercises the fixture in both catalog orders.
 
 ## Sessions and project resources
 

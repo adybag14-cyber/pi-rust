@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Keyboard = @import("terminal.zig").Keyboard;
 const render = @import("render.zig");
+const model_search = @import("model_search.zig");
 const editor = @import("editor.zig");
 const Key = @import("keys.zig").Key;
 
@@ -69,6 +70,8 @@ const Menu = struct {
     mode: Filter = .all,
     checked: ?[]bool = null,
     order: ?[]usize = null,
+    model_items: ?[]const model_search.Item = null,
+    model_scratch: []model_search.Hit = &.{},
     page: usize = 3,
     count: usize = 0,
     pos: usize = 0,
@@ -78,6 +81,15 @@ const Menu = struct {
     fn filter(self: *Menu) void {
         self.pos = 0;
         self.count = 0;
+        if (self.model_items) |items| {
+            // Return only original indices, never a label or query. An
+            // over-budget query must not select an unfiltered first row.
+            const style: model_search.Style = if (self.order != null) .scope else .selector;
+            const hits = model_search.rankInto(self.model_scratch, items, self.order, self.query[0..self.len], style) catch return;
+            for (hits, 0..) |hit, n| self.matches[n] = hit.index;
+            self.count = hits.len;
+            return;
+        }
         var hidden_until: usize = 0;
         for (0..self.labels.len) |slot| {
             const i = if (self.order) |order| order[slot] else slot;
@@ -356,7 +368,8 @@ pub const Layout = union(enum) {
     saved: []Saved,
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
-    models: struct { enabled: []bool, order: []usize },
+    model_select: []const model_search.Item,
+    models: struct { enabled: []bool, order: []usize, items: ?[]const model_search.Item = null },
 };
 
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
@@ -394,7 +407,26 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     }
     const matches = try a.alloc(usize, labels.len);
     defer a.free(matches);
-    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked, .saved = saved, .order = order };
+    const model_items = switch (layout) {
+        .model_select => layout.model_select,
+        .models => layout.models.items,
+        else => null,
+    };
+    if (model_items) |items| {
+        if (items.len != labels.len or items.len > model_search.max_items) return error.InvalidPickerSelection;
+    }
+    const scratch = try a.alloc(model_search.Hit, if (model_items != null) labels.len else 0);
+    defer a.free(scratch);
+    var menu = Menu{
+        .labels = labels,
+        .matches = matches,
+        .tree = tree,
+        .checked = checked,
+        .saved = saved,
+        .order = order,
+        .model_items = model_items,
+        .model_scratch = scratch,
+    };
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
@@ -565,4 +597,38 @@ test "model order skips disabled choices, cannot reorder hidden rows and rejects
     keys = Io.Reader.fixed("\x10\x10\r");
     _ = try menu.choose(t.allocator, &keys, null, 80, 0);
     try t.expectEqualSlices(bool, &.{ false, false, false, false }, &flags);
+}
+
+test "model relevance returns original positions and leaves hidden rows alone" {
+    const t = std.testing;
+    const items = [_]model_search.Item{
+        .{ .provider = "radius", .id = "alpha" },
+        .{ .provider = "radius", .id = "solo" },
+        .{ .provider = "radius", .id = "radius-astra" },
+    };
+    var order = [_]usize{ 1, 2, 0 };
+    var enabled = [_]bool{ true, false, true };
+    var matches: [3]usize = undefined;
+    var scratch: [3]model_search.Hit = undefined;
+    var menu = Menu{
+        .labels = &.{ "a", "b", "c" },
+        .matches = &matches,
+        .order = &order,
+        .checked = &enabled,
+        .model_items = &items,
+        .model_scratch = &scratch,
+    };
+    menu.filter();
+    try t.expectEqualSlices(usize, &order, matches[0..menu.count]);
+    @memcpy(menu.query[0..5], "astra");
+    menu.len = 5;
+    menu.filter();
+    try t.expectEqualSlices(usize, &.{2}, matches[0..menu.count]);
+    menu.reorder(false);
+    try t.expectEqualSlices(usize, &.{ 1, 2, 0 }, &order);
+    @memcpy(menu.query[0..34], "a " ** 17);
+    menu.len = 34;
+    menu.filter();
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqualSlices(bool, &.{ true, false, true }, &enabled);
 }

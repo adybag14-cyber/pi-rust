@@ -75,7 +75,9 @@ pub const Args = struct {
     tui_mode: ?TuiMode = null,
     no_context_files: bool = false,
     list_models: bool = false,
+    explain_model: ?[]const u8 = null,
     list_models_query: ?[]const u8 = null,
+    model_search: ?@import("../tui/model_search.zig").Style = null,
     offline: bool = false,
     verbose: bool = false,
     stream: bool = false,
@@ -403,7 +405,19 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.no_prompt_templates = true;
         } else if (std.mem.eql(u8, arg, "--no-context-files") or std.mem.eql(u8, arg, "-nc")) {
             result.no_context_files = true;
+        } else if (std.mem.eql(u8, arg, "--model-search")) {
+            if (result.model_search != null) return error.DuplicateModelSearch;
+            i += 1;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            result.model_search = std.meta.stringToEnum(@import("../tui/model_search.zig").Style, raw_args[i]) orelse return error.InvalidModelSearch;
+        } else if (std.mem.eql(u8, arg, "--explain-model")) {
+            if (result.list_models) return error.ConflictingModelQuery;
+            i += 1;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            result.explain_model = raw_args[i];
+            result.list_models = true;
         } else if (std.mem.eql(u8, arg, "--list-models")) {
+            if (result.explain_model != null) return error.ConflictingModelQuery;
             if (i + 1 < raw_args.len and !std.mem.startsWith(u8, raw_args[i + 1], "-") and !std.mem.startsWith(u8, raw_args[i + 1], "@")) {
                 result.list_models_query = raw_args[i + 1];
                 i += 1;
@@ -452,6 +466,13 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             if (std.mem.trim(u8, piece, " \n\r\t").len == 0) return error.ExpectedPrompt;
         }
     }
+    if (result.explain_model != null and (result.model_search != null or result.models != null or result.model != null or
+        result.thinking != null or result.api != null or result.api_key != null or result.key_env != null or
+        result.base_url != null or result.session != null or result.view_session != null or result.continue_session or
+        result.resume_session or result.list_sessions or result.fork != null)) return error.ConflictingModelQuery;
+    if ((result.explain_model != null or result.model_search != null) and (!result.list_models or result.mode == .rpc or result.interactive or
+        result.print or result.command != null or result.messages.items.len != 0 or result.file_args.items.len != 0 or
+        result.export_path != null or result.archive_path != null)) return error.ExpectedModelList;
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
     if (result.tool_call_deltas and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
@@ -585,6 +606,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -np, --no-prompt-templates Disable prompt templates
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
+        \\  --model-search STYLE       With --list-models: list (table), selector or scope (ranked)
+        \\  --explain-model REFERENCE  Inspect a local ID/provider match without selecting a client
         \\  --stream                   Incremental provider text (SSE)
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --rpc-shell                Allow direct local RPC shell requests (off by default)

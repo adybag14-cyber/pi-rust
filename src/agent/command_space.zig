@@ -12,9 +12,13 @@ pub fn width(raw: []const u8) usize {
     }
     const n = std.unicode.utf8ByteSequenceLength(raw[0]) catch return 0;
     if (raw.len < n) return 0;
-    return switch (std.unicode.utf8Decode(raw[0..n]) catch return 0) {
-        0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => n,
-        else => 0,
+    return if (isSpace(std.unicode.utf8Decode(raw[0..n]) catch return 0)) n else 0;
+}
+
+pub fn isSpace(cp: u21) bool {
+    return switch (cp) {
+        9...13, ' ', 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => true,
+        else => false,
     };
 }
 

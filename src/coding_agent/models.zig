@@ -26,6 +26,18 @@ pub const Model = struct {
     catalogSource: ?[]const u8 = null,
     inputLimits: ?ai.transport.InputLimits = null,
     thinkingLevelMap: ?Value = null,
+    rank: ?u16 = null,
+    label: ?[]const u8 = null,
+
+    pub fn searchItem(self: Model) @import("../tui/model_search.zig").Item {
+        return .{
+            .provider = self.provider,
+            .id = self.id,
+            .name = self.name,
+            .label = self.label orelse "",
+            .rank = self.rank orelse 0,
+        };
+    }
 
     /// Preserve Pi's distinction between an omitted level and an explicit
     /// null. Unknown model capability is not equivalent to "off only".
@@ -60,6 +72,14 @@ pub const Model = struct {
     fn validate(self: Model) !void {
         try validateId(self.id);
         if (!validLabel(self.name)) return error.InvalidModel;
+        if (self.label) |note| {
+            if (!validLabel(note)) return error.InvalidModelLabel;
+            var it = (try std.unicode.Utf8View.init(note)).iterator();
+            while (it.nextCodepoint()) |cp| switch (cp) {
+                0x80...0x9f, 0x2028...0x202e, 0x2066...0x2069 => return error.InvalidModelLabel,
+                else => {},
+            };
+        }
         for ([_]?usize{ self.contextWindow, self.maxTokens }) |limit| {
             if (limit) |n| if (n == 0 or n > 1_000_000_000) return error.InvalidModelLimit;
         }
@@ -98,6 +118,12 @@ pub const Model = struct {
     }
 
     fn custom(a: Allocator, endpoint: Endpoint, val: Value, id: []const u8, name: []const u8) !Model {
+        // Search metadata cannot replace a model ID or affect routing.
+        // Require a JSON integer rather than coercing a string or float.
+        if (val.object.get("rank")) |number| {
+            if (number != .null and (number != .integer or number.integer < 0 or number.integer > 65535))
+                return error.InvalidModelRank;
+        }
         const meta = try std.json.parseFromValueLeaky(struct {
             input: ?[]const []const u8 = null,
             reasoning: ?bool = null,
@@ -105,6 +131,8 @@ pub const Model = struct {
             maxTokens: ?usize = null,
             cost: ?Cost = null,
             inputLimits: ?ai.transport.InputLimits = null,
+            rank: ?u16 = null,
+            label: ?[]const u8 = null,
         }, a, val, .{ .ignore_unknown_fields = true });
         const model = Model{
             .provider = endpoint.provider,
@@ -114,6 +142,8 @@ pub const Model = struct {
             .input = meta.input,
             .reasoning = meta.reasoning,
             .inputLimits = meta.inputLimits,
+            .rank = meta.rank,
+            .label = meta.label,
             .thinkingLevelMap = val.object.get("thinkingLevelMap"),
             .contextWindow = meta.contextWindow,
             .maxTokens = meta.maxTokens,

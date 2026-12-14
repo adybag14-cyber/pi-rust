@@ -95,6 +95,19 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-edit-parity", "Compare byte-level edit output with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(edit_test).step);
 
+    const model_reference = b.addSystemCommand(&.{"node"});
+    model_reference.addFileArg(b.path("tests/model_reference.mjs"));
+    model_reference.has_side_effects = true;
+    const model_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/model_search_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    model_test.root_module.addAnonymousImport("model-cases", .{
+        .root_source_file = model_reference.captureStdOut(.{ .basename = "models.jsonl" }),
+    });
+    b.step("test-model-parity", "Compare model searches and all Unicode scalars with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(model_test).step);
+
     const projection_reference = b.addSystemCommand(&.{"node"});
     projection_reference.addFileArg(b.path("tests/projection_reference.mjs"));
     projection_reference.has_side_effects = true;
