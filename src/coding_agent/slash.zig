@@ -127,7 +127,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             try tui_render.printLine(ctx.io, "usage: /name <session-name>");
             return .handled;
         }
-        if (ctx.store) |store| try store.rename(ctx.io, arg) else try ctx.sess.setName(arg);
+        const title = try session_mod.displayName(arg, false);
+        if (ctx.store) |store| try store.rename(ctx.io, title) else try ctx.sess.setName(title);
         try tui_render.printLine(ctx.io, "Session named.");
         return .handled;
     }

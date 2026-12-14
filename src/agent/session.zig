@@ -32,6 +32,16 @@ pub fn validLabel(label: []const u8) bool {
     return true;
 }
 
+/// Validate new display names at the input boundary. Names loaded from
+/// an existing archive are not silently rewritten. An embedding may clear
+/// a name explicitly; the interactive/RPC set-name commands may not.
+pub fn displayName(raw: []const u8, allow_empty: bool) ![]const u8 {
+    const value = @import("command_space.zig").trim(raw);
+    if (value.len == 0 and allow_empty) return value;
+    if (!validLabel(value)) return error.InvalidSessionName;
+    return value;
+}
+
 pub fn isoTimestamp(value: ?[]const u8) ?[24]u8 {
     const text = value orelse return null;
     const shape = "0000-00-00T00:00:00.000Z";
@@ -951,7 +961,7 @@ pub const Session = struct {
         while (current) |id| {
             const e = self.entry(id) orelse return null;
             if (e.stopReason()) |reason| {
-                const text = std.mem.trim(u8, e.content, " \t\r\n");
+                const text = @import("command_space.zig").trim(e.content);
                 if (text.len > 0) return text;
                 // Do not present an older answer as the answer to a newer
                 // successful turn that contained no visible text.

@@ -614,7 +614,8 @@ pub const Server = struct {
             return req.ok(self.model());
         }
         if (eq(cmd, "set_session_name")) {
-            try self.store.rename(io, std.mem.trim(u8, try str(obj, "name"), " \r\n\t"));
+            const title = try session.displayName(try str(obj, "name"), false);
+            try self.store.rename(io, title);
             return req.ok({});
         }
         if (eq(cmd, "new_session")) {

@@ -913,8 +913,7 @@ pub const AgentSession = struct {
 
     pub fn setSessionName(self: *AgentSession, raw: []const u8) !void {
         if (self.running) return error.AgentBusy;
-        const name = std.mem.trim(u8, raw, " \t\r\n");
-        if (name.len != 0 and !agent.session.validLabel(name)) return error.InvalidSessionName;
+        const name = try agent.session.displayName(raw, true);
         try self.store.rename(self.io, name);
     }
 
@@ -1448,7 +1447,7 @@ test "typed history outlives compact, fork, clone and session replacement withou
         var session = try createAgentSession(a, io, .{ .client = mock.client(), .id = original, .directory = dir, .model = "testing" });
         defer session.deinit();
         try std.testing.expectError(error.InvalidSessionName, session.setSessionName("unsafe\x1b"));
-        try session.setSessionName("  Title λ \n");
+        try session.setSessionName("\u{2009}Title λ \u{feff}\n");
         for ([_][]const u8{ "first", "/help @not-a-command" }) |text| {
             var result = try session.prompt(text, null);
             defer result.deinit(a);

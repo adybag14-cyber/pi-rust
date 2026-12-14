@@ -2851,7 +2851,8 @@ class Cli(unittest.TestCase):
     def rpc(self, *requests, flags=()):
         stream = "\n".join(x if isinstance(x, str) else json.dumps(x) for x in requests)
         p = self.pi("--mode", "rpc", *flags, stdin=stream + "\n")
-        return [json.loads(line) for line in p.stdout.splitlines()]
+        # Literal U+2028/U+2029 in JSON strings are not JSONL delimiters.
+        return [json.loads(line) for line in p.stdout.removesuffix("\n").split("\n")] if p.stdout else []
 
     def test_pinned_pi_cli_options_parse_with_help_without_running_providers(self):
         """One parser invocation per literal upstream switch, not a semantic equivalence test."""
@@ -3201,6 +3202,35 @@ class Cli(unittest.TestCase):
         self.assertEqual(responses[-1]["data"]["parentSession"], str(source))
         self.assertNotIn("never-open-this", (self.root / "portable.jsonl").read_text(encoding="utf-8"))
         self.assertFalse(path.exists())
+
+    def test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive(self):
+        spaces = "\ufeff\u2029\u2028\u3000\u00a0\u2002\u2009"
+        reply = spaces + "inside\u202ftext" + spaces
+        self.answers(reply, spaces)
+        events = self.rpc(
+            {"type": "set_session_name", "name": spaces + "A\u2003B" + spaces},
+            {"type": "set_session_name", "name": spaces},
+            {"type": "set_session_name", "name": "hidden\u202econtrol"},
+            {"type": "set_session_name", "name": "m" * 257},
+            {"type": "get_state"},
+            {"type": "prompt", "message": "first"},
+            {"type": "get_last_assistant_text"},
+            {"type": "get_messages"},
+            {"type": "prompt", "message": "second"},
+            {"type": "get_last_assistant_text"},
+            flags=("--no-session",),
+        )
+        replies = [e for e in events if e["type"] == "response"]
+        self.assertTrue(replies[0]["success"])
+        for rejected in replies[1:4]:
+            self.assertFalse(rejected["success"])
+            self.assertIn("InvalidSessionName", rejected["error"])
+        self.assertEqual(replies[4]["data"]["sessionName"], "A\u2003B")
+        self.assertTrue(replies[5]["success"])
+        self.assertEqual(replies[6]["data"]["text"], "inside\u202ftext")
+        self.assertEqual(replies[7]["data"]["messages"][-1]["content"][0]["text"], reply)
+        self.assertTrue(replies[8]["success"])
+        self.assertIsNone(replies[9]["data"]["text"])
 
     def test_typed_rpc_sessions_are_persistent_and_fork_before_selection(self):
         items = self.rpc(

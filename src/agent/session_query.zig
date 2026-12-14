@@ -12,22 +12,7 @@ const scattered_tier = 2 * field_tier;
 const missing = std.math.maxInt(i64);
 const Term = struct { begin: usize, end: usize, phrase: bool };
 
-fn trim(value: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < value.len) {
-        const n = width(value[start..]);
-        if (n == 0) break;
-        start += n;
-    }
-    var end = start;
-    var i = start;
-    while (i < value.len) {
-        const n = width(value[i..]);
-        if (n == 0) end = i + 1;
-        i += @max(n, 1);
-    }
-    return value[start..end];
-}
+const trim = @import("command_space.zig").trim;
 
 pub fn named(name: []const u8) bool {
     return trim(name).len != 0;
