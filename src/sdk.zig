@@ -370,21 +370,69 @@ pub const History = struct {
         self.* = undefined;
     }
 
-    fn snapshot(gpa: Allocator, session: *const agent.Session, active: bool) !History {
+    const Selection = union(enum) {
+        after: ?[]const u8,
+        branch: ?[]const u8,
+        children: ?[]const u8,
+    };
+
+    fn snapshot(gpa: Allocator, session: *const agent.Session, selection: Selection) !History {
         var memory = std.heap.ArenaAllocator.init(gpa);
         errdefer memory.deinit();
         const a = memory.allocator();
-        const branch = if (active) try session.branchEntries(gpa) else null;
-        defer if (branch) |list| gpa.free(list);
-        const entries = try a.alloc(Entry, if (branch) |list| list.len else session.entries.items.len);
-        for (entries, 0..) |*entry, i| {
-            entry.* = try Entry.from(a, if (branch) |list| list[i] else &session.entries.items[i]);
-        }
+        const entries = switch (selection) {
+            .after => |cursor| result: {
+                const suffix = try session.entriesAfter(cursor);
+                const rows = try a.alloc(Entry, suffix.len);
+                for (rows, suffix) |*row, *e| row.* = try Entry.from(a, e);
+                break :result rows;
+            },
+            .branch => |from| result: {
+                const branch = try session.branchEntriesAt(gpa, from);
+                defer gpa.free(branch);
+                const rows = try a.alloc(Entry, branch.len);
+                for (rows, branch) |*row, e| row.* = try Entry.from(a, e);
+                break :result rows;
+            },
+            .children => |parent| result: {
+                if (parent) |key| if (session.entry(key) == null) return error.UnknownEntry;
+                var children: std.ArrayList(*const agent.SessionEntry) = .empty;
+                defer children.deinit(gpa);
+                for (session.entries.items) |*e| {
+                    if (parent) |key| {
+                        if (!std.mem.eql(u8, e.parent_id orelse continue, key)) continue;
+                    } else if (e.parent_id != null) continue;
+                    try children.append(gpa, e);
+                }
+                const rows = try a.alloc(Entry, children.items.len);
+                for (rows, children.items) |*row, e| row.* = try Entry.from(a, e);
+                break :result rows;
+            },
+        };
         // Finish all allocations before moving the arena.
         const id = try a.dupe(u8, session.id);
         const name = try a.dupe(u8, session.name);
         const leaf = try copied(a, session.lastEntryId());
         return .{ .session_id = id, .name = name, .leaf = leaf, .entries = entries, .memory = memory };
+    }
+};
+
+/// One owned entry, including tool arguments and result text when present.
+/// As with History, provider-private continuations are not included.
+pub const EntrySnapshot = struct {
+    entry: History.Entry,
+    memory: std.heap.ArenaAllocator,
+
+    fn init(gpa: Allocator, source: *const agent.SessionEntry) !EntrySnapshot {
+        var memory = std.heap.ArenaAllocator.init(gpa);
+        errdefer memory.deinit();
+        const entry = try History.Entry.from(memory.allocator(), source);
+        return .{ .entry = entry, .memory = memory };
+    }
+
+    pub fn deinit(self: *EntrySnapshot) void {
+        self.memory.deinit();
+        self.* = undefined;
     }
 };
 
@@ -397,7 +445,7 @@ pub const ArchiveView = agent.Session.ArchiveView;
 pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !History {
     var loaded = try agent.Session.parseArchive(gpa, bytes, view);
     defer loaded.deinit();
-    return History.snapshot(gpa, &loaded, false);
+    return History.snapshot(gpa, &loaded, .{ .after = null });
 }
 
 /// Header metadata from the configured project directory, newest first.
@@ -730,17 +778,63 @@ pub const AgentSession = struct {
         return SessionTree.snapshot(allocator, current.entries.items, current.lastEntryId());
     }
 
+    /// Includes inactive branches and compaction projections, not the header.
+    pub fn getEntryCount(self: *AgentSession) !usize {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.entries.items.len;
+    }
+
+    /// Copy one entry without duplicating the rest of the tree. If present
+    /// the caller owns the result. Call EntrySnapshot.deinit.
+    pub fn getEntry(self: *AgentSession, allocator: Allocator, id: []const u8) !?EntrySnapshot {
+        if (self.running) return error.AgentBusy;
+        const entry = self.store.session.entry(id) orelse return null;
+        return try EntrySnapshot.init(allocator, entry);
+    }
+
+    pub fn getLeafEntry(self: *AgentSession, allocator: Allocator) !?EntrySnapshot {
+        if (self.running) return error.AgentBusy;
+        const leaf = self.store.session.lastEntryId() orelse return null;
+        return self.getEntry(allocator, leaf);
+    }
+
+    /// Copy the label alone; free the result with the supplied allocator.
+    pub fn getLabel(self: *AgentSession, allocator: Allocator, id: []const u8) !?[]u8 {
+        if (self.running) return error.AgentBusy;
+        const entry = self.store.session.entry(id) orelse return null;
+        const name = entry.label orelse return null;
+        return try allocator.dupe(u8, name);
+    }
+
     /// Caller owns the result. Includes inactive branches and projections.
     pub fn getEntries(self: *AgentSession, allocator: Allocator) !History {
+        return self.getEntriesSince(allocator, null);
+    }
+
+    /// Exclusive cursor in file order, like typed RPC get_entries.since.
+    /// Refresh after a session change; IDs need not be globally unique.
+    pub fn getEntriesSince(self: *AgentSession, allocator: Allocator, since: ?[]const u8) !History {
         if (self.running) return error.AgentBusy;
-        return History.snapshot(allocator, &self.store.session, false);
+        return History.snapshot(allocator, &self.store.session, .{ .after = since });
     }
 
     /// Caller owns the result. Only active ancestry, in context order. Does
     /// not include system prompts or transport-only replay repairs.
     pub fn getMessages(self: *AgentSession, allocator: Allocator) !History {
+        return self.getBranch(allocator, null);
+    }
+
+    /// Root through an arbitrary entry, inclusive. Null selects the live
+    /// leaf. History.leaf remains the live leaf, not the requested entry.
+    pub fn getBranch(self: *AgentSession, allocator: Allocator, from: ?[]const u8) !History {
         if (self.running) return error.AgentBusy;
-        return History.snapshot(allocator, &self.store.session, true);
+        return History.snapshot(allocator, &self.store.session, .{ .branch = from });
+    }
+
+    /// Direct children in file order. Null selects root entries.
+    pub fn getChildren(self: *AgentSession, allocator: Allocator, parent: ?[]const u8) !History {
+        if (self.running) return error.AgentBusy;
+        return History.snapshot(allocator, &self.store.session, .{ .children = parent });
     }
 
     /// Copy the last active assistant text, or null for an empty normal
@@ -1416,6 +1510,12 @@ test "embedded lifecycle blocks reentrancy and crossing queues" {
             std.testing.expectError(error.AgentBusy, owner.cloneSession()) catch @panic("re-entered clone");
             std.testing.expectError(error.AgentBusy, owner.getTree(owner.gpa)) catch @panic("re-entered tree");
             std.testing.expectError(error.AgentBusy, owner.getEntries(owner.gpa)) catch @panic("re-entered history");
+            std.testing.expectError(error.AgentBusy, owner.getEntryCount()) catch @panic("re-entered count");
+            std.testing.expectError(error.AgentBusy, owner.getLeafEntry(owner.gpa)) catch @panic("re-entered leaf");
+            std.testing.expectError(error.AgentBusy, owner.getEntry(owner.gpa, "m1")) catch @panic("re-entered entry");
+            std.testing.expectError(error.AgentBusy, owner.getLabel(owner.gpa, "m1")) catch @panic("re-entered label");
+            std.testing.expectError(error.AgentBusy, owner.getBranch(owner.gpa, null)) catch @panic("re-entered branch");
+            std.testing.expectError(error.AgentBusy, owner.getChildren(owner.gpa, null)) catch @panic("re-entered children");
             owner.followUp("pending") catch @panic("queue failed");
         }
     };
@@ -2047,4 +2147,84 @@ test "read tool and in-memory page agree; callbacks receive counts without stori
     try t.expectEqual(4, history.entries.len);
     try t.expectEqualStrings(page.content, history.entries[2].content);
     try t.expect(std.mem.indexOf(u8, page.content, "not-in-context") == null);
+}
+
+test "embedded entry inspection follows side branches without changing the active leaf" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"root reply"},{"content":"old reply"},{"content":"new reply","expect":{"roles":["system","user","assistant","user"]}}]
+    );
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, t.io, .{ .client = mock.client() });
+    defer session.deinit();
+    try t.expectEqual(0, try session.getEntryCount());
+    try t.expect(try session.getLeafEntry(a) == null);
+    for ([_][]const u8{ "root", "old", "new" }, 0..) |prompt_text, i| {
+        if (i == 2) try session.selectLeaf("m2");
+        var answer = try session.prompt(prompt_text, null);
+        defer answer.deinit(a);
+    }
+    try session.label("m3", "draft λ");
+    try t.expectEqual(6, try session.getEntryCount());
+    try t.expect(try session.getEntry(a, "missing") == null);
+    try t.expect(try session.getLabel(a, "missing") == null);
+    try t.expectError(error.UnknownEntry, session.getEntriesSince(a, "missing"));
+    try t.expectError(error.UnknownEntry, session.getBranch(a, "missing"));
+    try t.expectError(error.UnknownEntry, session.getChildren(a, "missing"));
+    var roots = try session.getChildren(a, null);
+    defer roots.deinit();
+    try t.expectEqual(1, roots.entries.len);
+    try t.expectEqualStrings("m1", roots.entries[0].id);
+    var options = try session.getChildren(a, "m2");
+    defer options.deinit();
+    var old = try session.getBranch(a, "m4");
+    defer old.deinit();
+    var leaf = (try session.getLeafEntry(a)).?;
+    defer leaf.deinit();
+    var chosen = (try session.getEntry(a, "m3")).?;
+    defer chosen.deinit();
+    const name = (try session.getLabel(a, "m3")).?;
+    defer a.free(name);
+    var newer = try session.getEntriesSince(a, "m3");
+    defer newer.deinit();
+    var empty = try session.getEntriesSince(a, "m6");
+    defer empty.deinit();
+    try t.expectEqual(0, empty.entries.len);
+    try t.expectEqualStrings("m6", session.state().active_leaf.?);
+    try session.label("m3", null);
+    try t.expect(try session.getLabel(a, "m3") == null);
+    try session.newSession();
+    try t.expectEqual(0, try session.getEntryCount());
+    try t.expectEqualStrings("draft λ", name);
+    try t.expectEqualStrings("draft λ", chosen.entry.label.?);
+    try t.expectEqualStrings("m6", leaf.entry.id);
+    try t.expectEqualStrings("new reply", leaf.entry.content);
+    try t.expectEqual(2, options.entries.len);
+    try t.expectEqualStrings("old", options.entries[0].content);
+    try t.expectEqualStrings("new", options.entries[1].content);
+    try t.expectEqualStrings("m6", old.leaf.?);
+    try t.expectEqual(4, old.entries.len);
+    try t.expectEqualStrings("old reply", old.entries[3].content);
+    try t.expectEqual(3, newer.entries.len);
+    for (newer.entries, [_][]const u8{ "m4", "m5", "m6" }) |row, expected| try t.expectEqualStrings(expected, row.id);
+}
+
+test "incremental history copies no bytes from earlier large messages" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"unused\"}]");
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, t.io, .{ .client = mock.client() });
+    defer session.deinit();
+    try session.sendCustomMessage(.{ .custom_type = "log", .content = "q" ** (52 * 1024), .display = false });
+    try session.sendCustomMessage(.{ .custom_type = "log", .content = "after", .display = true });
+    var buf: [16 * 1024]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&buf);
+    var tail = try session.getEntriesSince(bounded.allocator(), "m1");
+    defer tail.deinit();
+    try t.expectEqual(1, tail.entries.len);
+    try t.expectEqualStrings("after", tail.entries[0].content);
+    try t.expectEqualStrings("m1", tail.entries[0].parent_id.?);
+    try t.expectEqual(0, mock.index);
 }

@@ -537,9 +537,9 @@ pub const Server = struct {
             return req.ok(.{ .messages = messages });
         }
         if (eq(cmd, "get_entries")) {
-            const begin = if (obj.object.contains("since")) (sess.index.get(try str(obj, "since")) orelse return error.UnknownEntry) + 1 else 0;
-            const entries = try arena.alloc(Entry, sess.entries.items.len - begin);
-            for (sess.entries.items[begin..], entries) |*e, *item| item.* = try Entry.from(arena, e);
+            const suffix = try sess.entriesAfter(if (obj.object.contains("since")) try str(obj, "since") else null);
+            const entries = try arena.alloc(Entry, suffix.len);
+            for (suffix, entries) |*e, *item| item.* = try Entry.from(arena, e);
             return req.ok(.{ .entries = entries, .leafId = nullable(sess.lastEntryId()) });
         }
         if (eq(cmd, "get_labels")) return req.ok(.{ .labels = try sess.labels(arena) });

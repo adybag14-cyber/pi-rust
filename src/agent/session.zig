@@ -489,9 +489,23 @@ pub const Session = struct {
         return self.entries.items[self.entries.items.len - 1].id;
     }
 
+    /// Borrowed until the next mutation. A cursor advances in file order,
+    /// not along the active branch. No copying or scanning of the prefix.
+    pub fn entriesAfter(self: *const Session, since: ?[]const u8) ![]const SessionEntry {
+        const i = if (since) |id| (self.index.get(id) orelse return error.UnknownEntry) + 1 else 0;
+        return self.entries.items[i..];
+    }
+
     /// Entries on the active branch (from root to tip).
     pub fn branchEntries(self: *const Session, gpa: std.mem.Allocator) ![]const *const SessionEntry {
-        const tip = self.lastEntryId() orelse return try gpa.alloc(*const SessionEntry, 0);
+        return self.branchEntriesAt(gpa, null);
+    }
+
+    /// Caller owns the list, not the referenced entries. Selecting an
+    /// inactive ancestor is a read and must not move the session tip.
+    pub fn branchEntriesAt(self: *const Session, gpa: std.mem.Allocator, from: ?[]const u8) ![]const *const SessionEntry {
+        if (from) |id| if (!self.index.contains(id)) return error.UnknownEntry;
+        const tip = from orelse self.lastEntryId() orelse return try gpa.alloc(*const SessionEntry, 0);
         var chain: std.ArrayList(*const SessionEntry) = .empty;
         errdefer chain.deinit(gpa);
 

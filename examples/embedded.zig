@@ -30,9 +30,16 @@ pub fn main(init: std.process.Init) !void {
     var first = try session.prompt("Say hello.", null);
     defer first.deinit(a);
     if (view.chunks != 2 or !std.mem.eql(u8, first.final_text, "Hello Zig")) return error.StreamMismatch;
+    // Pin the append cursor before the next prompt. Never keep a borrowed
+    // state().active_leaf slice across a mutation.
+    var cursor = (try session.getLeafEntry(a)) orelse return error.MissingEntry;
+    defer cursor.deinit();
     var second = try session.prompt("How many turns?", null);
     defer second.deinit(a);
     if (!session.unsubscribe(subscription) or view.chunks != 3 or session.state().running) return error.SubscriptionMismatch;
+    var added = try session.getEntriesSince(a, cursor.entry.id);
+    defer added.deinit();
+    if (added.entries.len != 2 or !std.mem.eql(u8, added.entries[1].content, second.final_text)) return error.CursorMismatch;
     const stats = try session.stats();
     if (stats.totalMessages != 4 or stats.sessionFile != null) return error.SessionMismatch;
 
