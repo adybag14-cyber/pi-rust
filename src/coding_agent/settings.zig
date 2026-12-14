@@ -23,6 +23,8 @@ pub const Settings = struct {
     session_dir: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
+    tree_filter: ?@import("../tui/picker.zig").Filter = null,
+    enable_skill_commands: bool = true,
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     model_preferences: std.StringArrayHashMapUnmanaged(ModelPreference) = .empty,
@@ -151,6 +153,15 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.theme = name;
     }
     if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
+    if (obj.get("treeFilterMode")) |v| s.tree_filter = try @import("../tui/picker.zig").Filter.fromConfig(try string(v));
+    if (obj.get("enableSkillCommands") orelse blk: {
+        const legacy = obj.get("skills") orelse break :blk null;
+        if (legacy != .object) break :blk null;
+        break :blk legacy.object.get("enableSkillCommands");
+    }) |value| {
+        if (value != .bool) return error.InvalidSkillCommandSetting;
+        s.enable_skill_commands = value.bool;
+    }
     if (obj.get("sessionDir")) |v| {
         const path = try gpa.dupe(u8, try string(v));
         if (s.session_dir) |old| gpa.free(old);
@@ -599,4 +610,15 @@ test "later settings can amend a full preference table but not expand it" {
     ));
     try t.expectEqual(max_model_preferences, settings.model_preferences.count());
     try t.expect(settings.preference("fixture", "new").reserve_tokens == null);
+}
+
+test "modern skill completion setting takes precedence over the old profile alias" {
+    const t = std.testing;
+    var legacy = try parse(t.allocator, "{\"skills\":{\"enableSkillCommands\":false}}");
+    defer legacy.deinit(t.allocator);
+    try t.expect(!legacy.enable_skill_commands);
+    var modern = try parse(t.allocator, "{\"skills\":{\"enableSkillCommands\":false},\"enableSkillCommands\":true}");
+    defer modern.deinit(t.allocator);
+    try t.expect(modern.enable_skill_commands);
+    try t.expectError(error.InvalidSkillCommandSetting, parse(t.allocator, "{\"enableSkillCommands\":\"sometimes\"}"));
 }

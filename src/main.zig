@@ -653,7 +653,12 @@ fn start(init: std.process.Init) !void {
     const reserved = &coding.resources.builtins;
     @memcpy(command_names[0..reserved.len], reserved);
     while (true) {
-        for (snapshot.commands, reserved.len..) |cmd, index| command_names[index] = cmd.name;
+        var visible_commands: usize = reserved.len;
+        for (snapshot.commands) |cmd| {
+            if (!settings.enable_skill_commands and std.mem.eql(u8, cmd.source, "skill")) continue;
+            command_names[visible_commands] = cmd.name;
+            visible_commands += 1;
+        }
         if (fullscreen) {
             try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
             const active = try agent_cfg.contextUsage(gpa, sess);
@@ -662,7 +667,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraft(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len], keymap, draft) catch |err| switch (err) {
+        const input = tui.input.readWithDraft(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");

@@ -15,10 +15,12 @@ pub const cases = .{
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
+    .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
+    .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
@@ -364,4 +366,53 @@ fn reloadAtomic(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "f9 -> /help"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "reloaded-custom"));
+}
+
+fn configuredTree(ctx: *Case) !void {
+    const startup = "{\"treeFilterMode\":\"labeled-only\"}";
+    const project = "{\"treeFilterMode\":\"all\"}";
+    try ctx.write("agent/settings.json", startup);
+    try ctx.write(".pi/settings.json", project);
+    try ctx.answers(&.{ "root answer", "first", "other", "final" });
+    const output = try run(ctx, "root\rleft\r/label m4 branch-one\r/tree m2\rright\r/tree\r\r" ++ "last\r/quit\r", false);
+    try std.testing.expectEqualStrings(try property(ctx, "first", "id"), try property(ctx, "last", "parentId"));
+    try std.testing.expectEqualStrings(try property(ctx, "right", "parentId"), try property(ctx, "left", "parentId"));
+    try std.testing.expectEqualStrings(startup, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(project, try ctx.read(".pi/settings.json"));
+    try Case.contains(output, "Branch selected.");
+}
+
+fn skillCompletion(ctx: *Case) !void {
+    const off = "{\"enableSkillCommands\":false}";
+    const on = "{\"enableSkillCommands\":true}";
+    const full = "beacon-tulip-rare";
+    const skill_body = "A harmless named skill body for this fixture.";
+    try ctx.write("agent/skills/" ++ full ++ "/SKILL.md", "---\ndescription: A local skill for autocomplete coverage\n---\n" ++ skill_body);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", off);
+    try ctx.answers(&.{"offline visible completion reply"});
+    const typed = "/skill:beacon\t\r/quit\r";
+    // Assert what Tab actually leaves in the submitted editor. ConPTY may
+    // coalesce intermediate frames when Tab and the next key are buffered.
+    const hidden = try checkTerm(try terminal.run(ctx, .{ .keys = typed, .session = "hidden.jsonl" }));
+    try Case.contains(hidden, "UnknownSkill");
+    try Case.absent(hidden, "offline visible completion reply");
+
+    try ctx.write("agent/settings.json", on);
+    const visible = try checkTerm(try terminal.run(ctx, .{ .keys = typed, .session = "visible.jsonl" }));
+    try Case.absent(visible, "UnknownSkill");
+    try Case.contains(visible, "offline visible completion reply");
+    try Case.contains(try ctx.read("visible.jsonl"), skill_body);
+
+    try ctx.write("agent/settings.json", off);
+    try ctx.answers(&.{"offline explicit skill reply"});
+    const explicit = try checkTerm(try terminal.run(ctx, .{ .keys = "/skill:" ++ full ++ "\r/quit\r", .session = "explicit.jsonl" }));
+    try Case.contains(explicit, "offline explicit skill reply");
+    try Case.contains(try ctx.read("explicit.jsonl"), skill_body);
+    const rpc = try ctx.rpc("{\"type\":\"get_commands\"}\n", &.{"--no-session"});
+    const commands = try Case.field(try Case.data(rpc[0]), "commands");
+    try std.testing.expect(commands == .array);
+    try std.testing.expect((try ctx.pick(commands.array.items, "name", "skill:" ++ full)).len == 1);
+    try std.testing.expectEqualStrings(off, try ctx.read("agent/settings.json"));
 }
