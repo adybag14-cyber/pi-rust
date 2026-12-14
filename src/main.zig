@@ -305,7 +305,8 @@ fn start(init: std.process.Init) !void {
             break;
         }
     }
-    cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse settings.thinking;
+    cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse
+        settings.preference(vendor, ref.id).thinking orelse settings.thinking;
 
     if (provider != .mock) {
         if (custom_base) |base| try coding.models.validateBase(base);
@@ -522,6 +523,8 @@ fn start(init: std.process.Init) !void {
         .agent_dir = agent_dir,
         .trust_project = trust_project,
         .thinking = cli.thinking,
+        .settings = &settings,
+        .requested_context_window = cli.context_window,
         .catalog = catalog,
         .available = available,
         .choices = choices,

@@ -4,6 +4,7 @@ const Io = std.Io;
 const agent_loop = @import("../agent/loop.zig");
 const models = @import("models.zig");
 const resources = @import("resources.zig");
+const preferences = @import("settings.zig");
 
 /// Live knobs shared by the interactive loop and slash handlers.
 pub const LiveState = struct {
@@ -14,6 +15,8 @@ pub const LiveState = struct {
     trust_project: bool = false,
     snapshot: ?*resources.Snapshot = null,
     thinking: ?[]const u8 = null,
+    settings: ?*const preferences.Settings = null,
+    requested_context_window: ?usize = null,
     catalog: models.Catalog = .{},
     available: []const models.Model = &.{},
     choices: []const models.Choice = &.{},
@@ -45,6 +48,9 @@ pub const LiveState = struct {
     pub fn applyMetadata(self: *LiveState, id: []const u8) void {
         const selected = models.find(self.available, id);
         self.agent_cfg.model_blocks_images = models.blocksImages(self.available, id);
+        if (self.settings) |settings| {
+            self.agent_cfg.compaction = settings.compactionFor(self.agent_cfg.provider orelse "", id, self.requested_context_window);
+        }
         self.agent_cfg.compaction.model_window = if (selected) |m| m.contextWindow else null;
         self.agent_cfg.price_book = if (selected) |m| m.priceBook() else null;
         if (self.active_input_limits) |field| {
@@ -229,7 +235,11 @@ fn applyChoice(state: *LiveState, id: []const u8, thinking: ?[]const u8) !void {
     if (state.custom and models.find(state.available, id) == null) return error.UnknownCustomModel;
     const owned = try state.gpa.dupe(u8, id);
     errdefer state.gpa.free(owned);
-    if (thinking) |level| try applyThinking(state, level);
+    const chosen_level = thinking orelse if (state.settings) |settings|
+        settings.preference(state.agent_cfg.provider orelse "", id).thinking orelse settings.thinking
+    else
+        null;
+    if (chosen_level) |level| try applyThinking(state, level);
 
     if (state.model_display_owned.*) {
         if (state.model_display.*) |old| state.gpa.free(old);
