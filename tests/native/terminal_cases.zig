@@ -30,6 +30,7 @@ pub const cases = .{
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
+    .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -75,6 +76,19 @@ fn unicodeWordMoves(ctx: *Case) !void {
     const output = try run(ctx, keys, false);
     try ctx.expectUsers("windows.jsonl", &.{"alpha\u{a0}bravo\u{3000}Xcharlie"});
     try Case.contains(output, "unicode word receipt");
+}
+
+fn wordDeletion(ctx: *Case) !void {
+    try ctx.answers(&.{ "forward word receipt", "backward word receipt", "separator receipt" });
+    const forward = "\x1b[200~keep\nalpha\u{a0}βeta\nlast\x1b[201~\x1b[1;5H\x1b[B\x1bd\r";
+    const backward = "\x1b[200~left\none\u{2009}two\x1b[201~\x1b[127;3u!\x19\r";
+    const separator = "\x1b[200~keep\nrest\x1b[201~\x1b[1;5H\x05\x1b[3;3~\r";
+    const output = try run(ctx, "/hotkeys\r" ++ forward ++ backward ++ separator ++ "/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{ "keep\n\u{a0}βeta\nlast", "left\none\u{2009}!two", "keeprest" });
+    try Case.contains(output, "Alt+D or Alt+Delete");
+    try Case.contains(output, "forward word receipt");
+    try Case.contains(output, "backward word receipt");
+    try Case.contains(output, "separator receipt");
 }
 
 fn posixExitedTail(ctx: *Case) !void {

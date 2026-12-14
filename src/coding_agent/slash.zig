@@ -369,7 +369,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  Page Up/Down move in menus or by logical lines in a multiline draft.
             \\  Tab completes slash names. In the suggestions, Up/Down select, Enter/Tab fills the draft.
             \\  Alt+Enter inserts a literal newline. Ctrl+C discards input.
-            \\  Ctrl+U/K/W cut before/after/previous word. Ctrl+D exits on empty input.
+            \\  Ctrl+U/K cut to line start/end; Ctrl+W or Alt+Backspace cut the previous word.
+            \\  Alt+D or Alt+Delete cut the next word. Word cuts at a line edge remove only the separator.
+            \\  Ctrl+D exits on empty input.
             \\  Ctrl+Y restores a cut, Alt+Y cycles cuts, Ctrl+- undoes within this draft.
             \\  Tree filters: Ctrl+A all, Ctrl+T hide tools, Ctrl+U users (empty query), Ctrl+L labels, Ctrl+O cycle.
             \\  Model scope: Ctrl+A select all, Ctrl+X clear, Space toggle, Enter apply.

@@ -465,6 +465,23 @@ const Edits = struct {
         buf.cut(from, to);
     }
 
+    fn killWord(self: *Edits, a: Allocator, buf: *Buffer, forward: bool) !void {
+        const text = buf.bytes.items;
+        const cursor = buf.cursor;
+        const start = lineStart(text, cursor);
+        const end = contentEnd(text, cursor);
+        const line = text[start..end];
+        // At a line edge delete only the separator. Within a line, do
+        // not remove an adjacent line's word while skipping whitespace.
+        if (forward) {
+            const to = if (cursor == end) next(text, end) else start + nextWord(line, cursor - start);
+            try self.kill(a, buf, cursor, to);
+        } else {
+            const from = if (cursor == start) previous(text, start) else start + previousWord(line, cursor - start);
+            try self.kill(a, buf, from, cursor);
+        }
+    }
+
     fn yank(self: *Edits, a: Allocator, buf: *Buffer, budget: usize, cycle: bool) !void {
         if (buf.masked or self.count == 0) return;
         const last = if (cycle) self.yanked orelse return else null;
@@ -561,7 +578,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
@@ -572,6 +589,8 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
             return .ignore;
         },
         'y' => return .yank_pop,
+        'd' => return .delete_word_forward,
+        0x08, 0x7f => return .delete_word_backward,
         'b' => return .previous_word,
         'f' => return .next_word,
         0x1d => return .jump_backward,
@@ -598,6 +617,9 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (eq(key, "5~")) return .page_up;
         if (eq(key, "6~")) return .page_down;
         if (eq(key, "3~")) return .delete;
+        if (initial == '[' and eq(key, "3;2~")) return .delete;
+        if (initial == '[' and (eq(key, "3;3~") or eq(key, "100;3u"))) return .delete_word_forward;
+        if (initial == '[' and eq(key, "127;3u")) return .delete_word_backward;
         if (eq(key, "1;5D") or eq(key, "1;3D")) return .previous_word;
         if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
         if (eq(key, "45;5u")) return .undo;
@@ -705,7 +727,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 break :blk .ignore;
             },
             0x17 => blk: { // Ctrl+W
-                try edits.kill(a, &buf, previousWord(buf.bytes.items, buf.cursor), buf.cursor);
+                try edits.killWord(a, &buf, false);
                 break :blk .ignore;
             },
             '\t' => blk: {
@@ -771,6 +793,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             .buffer_end => buf.cursor = buf.bytes.items.len,
             .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
             .backspace => buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor),
+            .delete_word_backward, .delete_word_forward => try edits.killWord(a, &buf, action == .delete_word_forward),
             .previous_word => buf.cursor = previousWord(buf.bytes.items, buf.cursor),
             .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
             .older, .newer => if (buf.literal) {
@@ -960,6 +983,35 @@ test "draft-local cut ring, undo, and literal protection after editing" {
     }
     var secret = Io.Reader.fixed("/login mock DUMMY-SECRET\x15\x19\x1f\r");
     try std.testing.expectError(error.CredentialsInPaste, edit(&secret, a, null, opts, 1024, false));
+}
+
+test "word deletion honors line and grapheme boundaries with local undo" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "alpha\u{a0}βeta\x01\x1bd\r", "\u{a0}βeta" },
+        .{ "alpha\u{a0}βeta\x1b\x7f\r", "alpha\u{a0}" },
+        .{ "alpha\u{a0}βeta\x1b[127;3u\x19\r", "alpha\u{a0}βeta" },
+        .{ "a\u{301}\u{2009}b\x01\x1b[3;3~\r", "\u{2009}b" },
+        .{ "a\u{301}\u{2009}b\x01\x1b[100;3u\x1f\r", "a\u{301}\u{2009}b" },
+        .{ "a\u{301}b\x01\x1b[3;2~\r", "b" },
+        .{ "a\u{301}b\x01\x1b[3~\r", "b" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+    var initial = opts;
+    initial.initial_literal = "keep\r\nnext";
+    for ([_][]const u8{ "\x1b[1;5H\x05\x1bd\r", "\x1b[1;5F\x01\x17\r" }) |script| {
+        var reader = Io.Reader.fixed(script);
+        const line = try edit(&reader, a, null, initial, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(input.start ++ "keepnext" ++ input.end, line);
+    }
+    var masked = Io.Reader.fixed("/login mock DUMMY-SECRET\x01\x1bd\x19\x1f\r");
+    try std.testing.expectError(error.CredentialsInPaste, edit(&masked, a, null, opts, 1024, false));
 }
 
 test "cut and undo history evicts old records and clears on oversize drafts" {
