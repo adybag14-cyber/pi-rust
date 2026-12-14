@@ -75,17 +75,40 @@ const clusters = @import("grapheme.zig");
 const previous = clusters.previous;
 const next = clusters.next;
 
+const word_space = @import("../agent/command_space.zig");
+
+fn beforeScalar(text: []const u8, cursor: usize) usize {
+    var at = cursor - 1;
+    while (at > 0 and text[at] & 0xc0 == 0x80) at -= 1;
+    return at;
+}
+
 fn previousWord(text: []const u8, pos: usize) usize {
     var i = pos;
-    while (i > 0 and std.ascii.isWhitespace(text[i - 1])) i -= 1;
-    while (i > 0 and !std.ascii.isWhitespace(text[i - 1])) i -= 1;
+    while (i > 0) {
+        const at = beforeScalar(text, i);
+        if (word_space.width(text[at..i]) == 0) break;
+        i = at;
+    }
+    while (i > 0) {
+        const at = beforeScalar(text, i);
+        if (word_space.width(text[at..i]) != 0) break;
+        i = at;
+    }
     return if (clusters.boundary(text, i)) i else previous(text, i);
 }
 
 fn nextWord(text: []const u8, pos: usize) usize {
     var i = pos;
-    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
-    while (i < text.len and !std.ascii.isWhitespace(text[i])) i += 1;
+    while (i < text.len) {
+        const width = word_space.width(text[i..]);
+        if (width == 0) break;
+        i += width;
+    }
+    while (i < text.len and word_space.width(text[i..]) == 0) {
+        const width = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i = @min(i + width, text.len);
+    }
     return clusters.ceil(text, i);
 }
 
@@ -203,6 +226,17 @@ const Buffer = struct {
                     end = at;
                 }
             },
+        }
+    }
+
+    fn stepLogicalPage(self: *Buffer, up: bool, terminal_rows: usize) void {
+        if (!self.literal or self.masked) return;
+        // The native editor uses logical lines rather than soft wraps.
+        const lines = @max(5, @min(terminal_rows, 4096) * 3 / 10);
+        for (0..lines) |_| {
+            const before = self.cursor;
+            self.vertical(up);
+            if (self.cursor == before) break;
         }
     }
 
@@ -718,11 +752,12 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 }
             }
         }
-        if (action != .older and action != .newer) buf.preferred_column = null;
+        if (action != .older and action != .newer and action != .page_up and action != .page_down) buf.preferred_column = null;
         if (action != .yank_pop) edits.yanked = null;
         if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
         switch (action) {
-            .ignore, .page_up, .page_down, .reorder_up, .reorder_down => {},
+            .ignore, .reorder_up, .reorder_down => {},
+            .page_up, .page_down => buf.stepLogicalPage(action == .page_up, opts.rows),
             .jump_forward, .jump_backward => if (jump == null and !buf.masked) {
                 pending_jump = if (action == .jump_forward) .forward else .backward;
             },
@@ -795,6 +830,43 @@ test "character jumps consume one key, stay on grapheme boundaries and cancel sa
     }
     var masked_prefix = Io.Reader.fixed("/login placeholder\x01\x1dp!\r");
     try std.testing.expectError(error.CredentialsInPaste, edit(&masked_prefix, a, null, opts, 512, false));
+}
+
+test "multiline page keys keep the grapheme column across a short line" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    const opts = Options{ .history = &history, .commands = &.{}, .rows = 12 };
+    const draft = input.start ++ "a🙂bcxy\none\ntwo\nthree\nfour\nz\nsix\nseven\nend" ++ input.end;
+    const column = "\x1b[1;5H" ++ "\x1b[C" ** 4;
+    for ([_]struct { typed: []const u8, want: []const u8 }{
+        .{ .typed = draft ++ column ++ "\x1b[6~!\r", .want = input.start ++ "a🙂bcxy\none\ntwo\nthree\nfour\nz!\nsix\nseven\nend" ++ input.end },
+        .{ .typed = draft ++ column ++ "\x1b[6~\x1b[5~!\r", .want = input.start ++ "a🙂bc!xy\none\ntwo\nthree\nfour\nz\nsix\nseven\nend" ++ input.end },
+        .{ .typed = "alpha\x01\x1b[6~!\r", .want = "!alpha" },
+    }) |case| {
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+}
+
+test "editor word movement recognizes Pi's Unicode whitespace without splitting graphemes" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    const opts = Options{ .history = &history, .commands = &.{} };
+    for ([_]struct { typed: []const u8, want: []const u8 }{
+        .{ .typed = "one\u{a0}two\u{3000}three\x1b[1;5D\x1b[1;5D!\r", .want = "one\u{a0}!two\u{3000}three" },
+        .{ .typed = "one\u{2009}two\x01\x1b[1;5C!\r", .want = "one!\u{2009}two" },
+        .{ .typed = "one\u{a0}two\u{3000}three\x17!\r", .want = "one\u{a0}two\u{3000}!" },
+        .{ .typed = "one\u{a0}two\u{3000}three\u{2009}\x17!\r", .want = "one\u{a0}two\u{3000}!" },
+        .{ .typed = "a\u{85}b\x01\x1b[1;5C!\r", .want = "a\u{85}b!" },
+        .{ .typed = "a\u{a0}\u{301}b\x01\x1b[1;5C\x1b[1;5C!\r", .want = "a\u{a0}\u{301}b!" },
+    }) |case| {
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 256, false);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
 }
 
 test "editor preserves scalar boundaries, draft history, editing keys and slash completions" {
