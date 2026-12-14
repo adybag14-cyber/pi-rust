@@ -207,7 +207,12 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 text,
             });
         }
-        const configured = if (ctx.live) |live| if (live.settings) |settings| settings.tree_filter else null else null;
+        const configured = if (ctx.presentation) |presentation|
+            presentation.tree_filter
+        else if (ctx.live) |live|
+            if (live.settings) |settings| settings.tree_filter else null
+        else
+            null;
         const layout: picker.Layout = if (configured) |mode| .{ .tree_with_filter = .{ .nodes = nodes, .initial = mode } } else .{ .tree = nodes };
         const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout) orelse return .handled;
         try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);

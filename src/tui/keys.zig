@@ -140,7 +140,22 @@ pub const Bindings = struct {
         return parse(a, try dir.readFileAlloc(io, file, a, .limited(32 * 1024)));
     }
 
-    fn parse(a: Allocator, bytes: []const u8) !Bindings {
+    /// Explicit file paths are strict. The one implicit source is the
+    /// selected agent profile, not an arbitrary current/project directory.
+    pub fn loadForProfile(gpa: Allocator, io: Io, explicit: ?[]const u8, agent_dir: ?[]const u8) !Bindings {
+        if (explicit) |path| return load(gpa, io, path);
+        const dir = agent_dir orelse return .{};
+        const path = try std.fs.path.join(gpa, &.{ dir, "keybindings.json" });
+        defer gpa.free(path);
+        return load(gpa, io, path) catch |err| switch (err) {
+            error.FileNotFound => .{},
+            else => return err,
+        };
+    }
+
+    fn parse(a: Allocator, raw: []const u8) !Bindings {
+        const bom = "\xef\xbb\xbf";
+        const bytes = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
         try @import("../ai/wire.zig").checkJson(a, bytes);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
         if (root != .object) return error.InvalidKeybindings;

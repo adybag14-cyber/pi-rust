@@ -600,7 +600,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --no-mcp                    Disable interactive MCP inspection
         \\  --no-extensions, -ne        Disable MCP; executable -e/--extension unavailable
         \\  --no-themes                 Do not read theme files
-        \\  --keybindings <file>       Interactive named-action keys (JSON)
+        \\  --keybindings <file>       Override the profile's interactive keybindings.json
         \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path
         \\  -np, --no-prompt-templates Disable prompt templates

@@ -18,6 +18,14 @@ pub const ModelPreference = struct {
 
 const max_model_preferences = 512;
 
+pub const StartupOutput = enum { full, header, quiet };
+
+pub const Presentation = struct {
+    autocomplete_max_visible: usize,
+    tree_filter: ?@import("../tui/picker.zig").Filter,
+    enable_skill_commands: bool,
+};
+
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
@@ -26,6 +34,7 @@ pub const Settings = struct {
     autocomplete_max_visible: usize = 4,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
+    startup_output: StartupOutput = .full,
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     model_preferences: std.StringArrayHashMapUnmanaged(ModelPreference) = .empty,
@@ -38,6 +47,14 @@ pub const Settings = struct {
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
     block_images: bool = false,
+
+    pub fn presentation(self: *const Settings) Presentation {
+        return .{
+            .autocomplete_max_visible = self.autocomplete_max_visible,
+            .tree_filter = self.tree_filter,
+            .enable_skill_commands = self.enable_skill_commands,
+        };
+    }
 
     pub fn preference(self: *const Settings, provider: []const u8, id: []const u8) ModelPreference {
         // Model IDs may contain another slash; split at the provider boundary.
@@ -170,6 +187,11 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         if (value != .bool) return error.InvalidSkillCommandSetting;
         s.enable_skill_commands = value.bool;
     }
+    if (obj.get("quietStartup")) |value| s.startup_output = switch (value) {
+        .bool => if (value.bool) .quiet else .full,
+        .string => if (std.mem.eql(u8, value.string, "header")) .header else .full,
+        else => .full,
+    };
     if (obj.get("sessionDir")) |v| {
         const path = try gpa.dupe(u8, try string(v));
         if (s.session_dir) |old| gpa.free(old);
@@ -283,6 +305,22 @@ fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
     defer gpa.free(raw);
     try layer(gpa, s, raw);
 }
+test "Pi startup output accepts quiet, header and the ordinary default" {
+    const Pair = struct { raw: []const u8, expected: StartupOutput };
+    for ([_]Pair{
+        .{ .raw = "{}", .expected = .full },
+        .{ .raw = "{\"quietStartup\":false}", .expected = .full },
+        .{ .raw = "{\"quietStartup\":true}", .expected = .quiet },
+        .{ .raw = "{\"quietStartup\":\"header\"}", .expected = .header },
+        .{ .raw = "{\"quietStartup\":\"true\"}", .expected = .full },
+        .{ .raw = "{\"quietStartup\":42}", .expected = .full },
+    }) |pair| {
+        var value = try parse(std.testing.allocator, pair.raw);
+        defer value.deinit(std.testing.allocator);
+        try std.testing.expectEqual(pair.expected, value.startup_output);
+    }
+}
+
 pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Settings {
     var s: Settings = .{};
     errdefer s.deinit(gpa);
@@ -317,6 +355,13 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         settings.max_output_tokens = global_output;
     }
     return settings;
+}
+
+/// Re-read only the typed presentation snapshot into a live terminal.
+pub fn reloadPresentation(gpa: Allocator, io: Io, profile: ?[]const u8, cwd: []const u8, trust_project: bool) !Presentation {
+    var settings = try loadMergeTrusted(gpa, io, profile, cwd, trust_project);
+    defer settings.deinit(gpa);
+    return settings.presentation();
 }
 
 pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {

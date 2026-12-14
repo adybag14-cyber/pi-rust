@@ -622,13 +622,23 @@ fn start(init: std.process.Init) !void {
     }
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
-    var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
+    var keymap = tui.keys.Bindings.loadForProfile(gpa, io, cli.keybindings, agent_dir) catch |err| blk: {
+        if (cli.keybindings != null or err == error.OutOfMemory) return err;
+        try tui.render.printLine(io, "Couldn't load profile keybindings. Using defaults; /reload can retry.");
+        break :blk tui.keys.Bindings{};
+    };
     if (interactive_terminal) try tui.render.writeAll(io, tui.input.enable_paste);
     defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
     if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
     defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
-    try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
-    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
+    const startup_output: coding.settings.StartupOutput = if (cli.verbose) .full else settings.startup_output;
+    switch (startup_output) {
+        .full => try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len),
+        .header => try tui.render.renderCompactHeader(io, config.version),
+        .quiet => {},
+    }
+    if (startup_output != .quiet)
+        try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
     var foreground = tui.input.Foreground{ .reader = prompt_reader };
     if (fullscreen and provider != .mock) {
@@ -645,6 +655,7 @@ fn start(init: std.process.Init) !void {
         try store.save(io);
     }
 
+    var presentation = settings.presentation();
     var next_draft: ?[]u8 = null;
     defer if (next_draft) |draft| gpa.free(draft);
     var history: tui.editor.History = .{};
@@ -655,7 +666,7 @@ fn start(init: std.process.Init) !void {
     while (true) {
         var visible_commands: usize = reserved.len;
         for (snapshot.commands) |cmd| {
-            if (!settings.enable_skill_commands and std.mem.eql(u8, cmd.source, "skill")) continue;
+            if (!presentation.enable_skill_commands and std.mem.eql(u8, cmd.source, "skill")) continue;
             command_names[visible_commands] = cmd.name;
             visible_commands += 1;
         }
@@ -667,7 +678,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = presentation.autocomplete_max_visible }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -701,6 +712,7 @@ fn start(init: std.process.Init) !void {
                 .themes = &themes,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
+                .presentation = &presentation,
                 .keybindings_path = cli.keybindings,
             };
             if (fullscreen) {

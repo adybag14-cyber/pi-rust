@@ -200,6 +200,13 @@ pub fn renderHeader(io: Io, version: []const u8, context_count: usize, skills_co
     try printLine(io, line);
 }
 
+pub fn renderCompactHeader(io: Io, version: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, " coding agent {s}", .{version});
+    try styled(io, palette.accent, "pi (pi-zig)");
+    try printLine(io, line);
+}
+
 pub fn renderToolCall(io: Io, name: []const u8, args: []const u8) !void {
     try styled(io, palette.toolTitle, preview(name, 80));
     try writeAll(io, " ");

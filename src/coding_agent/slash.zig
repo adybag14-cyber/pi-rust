@@ -38,6 +38,7 @@ pub const SlashContext = struct {
     mcp_disabled: bool = false,
     bindings: ?*@import("../tui/keys.zig").Bindings = null,
     keybindings_path: ?[]const u8 = null,
+    presentation: ?*settings_mod.Presentation = null,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -324,12 +325,17 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             // Stage every resource before changing the live prompt, palette
             // or keymap. A bad file leaves the last good snapshot intact.
             const keys = @import("../tui/keys.zig");
-            const bindings = if (ctx.bindings != null) try keys.Bindings.load(ctx.gpa, ctx.io, ctx.keybindings_path) else null;
+            const bindings = if (ctx.bindings != null) try keys.Bindings.loadForProfile(ctx.gpa, ctx.io, ctx.keybindings_path, ctx.agent_dir) else null;
+            const presentation: ?settings_mod.Presentation = if (ctx.presentation != null)
+                try settings_mod.reloadPresentation(ctx.gpa, ctx.io, ctx.agent_dir, ctx.cwd, ctx.trust_project)
+            else
+                null;
             var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
             defer if (replacement) |*fresh| fresh.deinit();
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
             if (bindings) |map| ctx.bindings.?.* = map;
+            if (presentation) |fresh| ctx.presentation.?.* = fresh;
             if (replacement) |fresh| {
                 const old = ctx.themes.?;
                 old.deinit();
@@ -456,6 +462,20 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             });
             defer ctx.gpa.free(line_out);
             try tui_render.printLine(ctx.io, line_out);
+            if (ctx.presentation) |prefs| {
+                const tree: []const u8 = if (prefs.tree_filter) |filter| switch (filter) {
+                    .all => "all",
+                    .default => "default",
+                    .no_tools => "no-tools",
+                    .users => "user-only",
+                    .labeled => "labeled-only",
+                } else "(native default)";
+                var status_buf: [128]u8 = undefined;
+                const status = try std.fmt.bufPrint(&status_buf, "autocomplete_rows={d} skill_completion={} tree_filter={s}", .{
+                    prefs.autocomplete_max_visible, prefs.enable_skill_commands, tree,
+                });
+                try tui_render.printLine(ctx.io, status);
+            }
             try tui_render.printLine(ctx.io, "Startup settings file defaults:");
         }
         try tui_render.printLine(ctx.io, ctx.settings_text);
