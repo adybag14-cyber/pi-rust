@@ -938,6 +938,9 @@ fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
     const provider = if (cli.provider) |name| catalog.providerName(name) orelse return error.UnknownProvider else null;
     const list = try catalog.providerModels(arena, provider);
     const choices = try coding.models.scope(arena, list, cli.models);
+    if (cli.model_search) |style| {
+        return coding.model_listing.show(arena, io, choices, style, cli.list_models_query orelse "", cli.mode == .json);
+    }
     for (choices) |choice| {
         const m = choice.model;
         if (cli.list_models_query) |q| if (!coding.models.matches(m, q)) continue;

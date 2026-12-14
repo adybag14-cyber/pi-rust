@@ -4,6 +4,8 @@ const std = @import("std");
 const Io = std.Io;
 const editor = @import("../tui/editor.zig");
 const picker = @import("../tui/picker.zig");
+const ModelItem = @import("../tui/model_search.zig").Item;
+const selectorLabel = @import("model_listing.zig").selectorLabel;
 const render = @import("../tui/render.zig");
 const session = @import("../agent/session.zig");
 const slash = @import("slash.zig");
@@ -123,12 +125,14 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const before_order = try a.dupe(usize, order);
         @memset(enabled, false);
         for (order[0..live.choices.len]) |row| enabled[row] = true;
-        for (live.available, labels) |m, *label| {
-            label.* = try std.fmt.allocPrint(a, "{s}  {s}", .{ m.id, m.name });
+        const items = try a.alloc(ModelItem, live.available.len);
+        for (live.available, labels, items) |m, *label, *item| {
+            item.* = m.searchItem();
+            label.* = try selectorLabel(a, item.*, false);
         }
         const before = try a.dupe(bool, enabled);
         _ = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{
-            .models = .{ .enabled = enabled, .order = order },
+            .models = .{ .enabled = enabled, .order = order, .items = items },
         }) orelse return .handled;
         if (std.mem.indexOfScalar(bool, enabled, true) == null) {
             try render.printLine(ctx.io, "Keep at least one model. Scope unchanged.");
@@ -144,13 +148,15 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     if (eq(menu, "/model")) {
         const live = ctx.live orelse return .skip;
         const labels = try a.alloc([]const u8, live.available.len);
+        const items = try a.alloc(ModelItem, live.available.len);
         var selected: usize = 0;
         for (live.available, 0..) |m, i| {
             const current = eq(ctx.model.* orelse "", m.id);
             if (current) selected = i;
-            labels[i] = try std.fmt.allocPrint(a, "{s}{s}  {s}", .{ if (current) "* " else "  ", m.id, m.name });
+            items[i] = m.searchItem();
+            labels[i] = try selectorLabel(a, items[i], current);
         }
-        const choice = try picker.select(ctx.gpa, ctx.io, reader, "Select model", labels, selected) orelse return .handled;
+        const choice = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select model", labels, selected, .{ .model_select = items }) orelse return .handled;
         const id = live.available[choice].id;
         try live_state.applyModel(live, id);
         try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Model: {s}", .{id}));

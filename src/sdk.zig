@@ -37,6 +37,14 @@ pub const previewRead = @import("agent/read_window.zig").preview;
 pub const SearchResults = agent.discovery.Results;
 pub const SearchDetails = @import("agent/search.zig").Details;
 
+/// Pure caller-supplied metadata. Hit indices reference the original
+/// input, not the active session or a configured provider.
+pub const ModelSearchItem = @import("tui/model_search.zig").Item;
+pub const ModelSearchStyle = @import("tui/model_search.zig").Style;
+pub const ModelSearchHit = @import("tui/model_search.zig").Hit;
+pub const searchModels = @import("tui/model_search.zig").search;
+pub const distinctModelName = @import("tui/model_search.zig").distinctName;
+
 pub const ReadTool = enum { read, grep, find, ls };
 pub const ToolSet = std.enums.EnumSet(ReadTool);
 

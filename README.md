@@ -100,6 +100,26 @@ To use your own compatible service, provide an **explicit** `--models-file`. Exa
 
 Use `pi --models-file models.json --provider lab --list-models` to inspect it. Select `--model lab/local-8b --api-key-env LOCAL_LAB_KEY` with the same file for a request. Explicit provider selection is required. One API per configured provider: `openai-completions`, `openai-responses`, `anthropic-messages` or `google-generative-ai`. Built-ins cannot be replaced. Inline credentials, extra headers and routing overrides are rejected. Supported metadata includes context and output limits and optional cost estimates. Unknown metadata does not install tools or change credentials. The file is not executed or automatically discovered.
 
+### Search the offline inventory
+
+Plain `--list-models` still uses literal, case-insensitive substring filtering. For the optional Pi-style views:
+
+```sh
+pi --offline --list-models 'gpt-4o/openai' --model-search list
+pi --offline --list-models '4o-mini/openai' --model-search selector --mode json
+pi --offline --list-models 'mini' --model-search scope
+```
+
+- `list` filters provider, ID and label. It sorts by provider, rank, then ID. The table reports context, maximum output, thinking and image support. `?` means unknown, not zero or unsupported.
+- `selector` ranks the same text used in the fullscreen `/model` picker. It also searches the display name and provider-qualified ID. `scope` starts the search text with the bare ID, as in `/scoped-models`. Names that merely repeat the ID are hidden in these two text views. Neither view switches models.
+- JSON mode emits the original descriptor per line, in the selected order, and no row on a miss. As elsewhere, the list is a local snapshot, not a test of access. Optional `rank` (0–65535, lower first) and `label` (nonempty printable string up to 256 bytes) in an explicit custom descriptor affect discovery, not identity. Malformed metadata is rejected.
+
+Every whitespace- or slash-separated query term must match. Ordered characters may have gaps. A contiguous match later in a long name can outscore scattered letters near the start. If an ASCII letters–digits term misses, the reversed groups are tried with a penalty (and vice versa). Limits are 256 query bytes and 16 terms; the fullscreen editor holds 128 bytes. The scope checklist reserves Space for toggles, so use `/` there to separate terms. Selection and reordering use original indices, never a rendered label. Search does not change the matching rules of `--model`, `--models`, the active provider, or the allowed tools.
+
+For an in-memory caller, see [the SDK example](examples/embedded.zig). `pi.sdk.searchModels(allocator, items, query, style)` takes `ModelSearchItem` metadata, not clients. Free the returned slice of `ModelSearchHit` values with the same allocator. A hit's `index` refers to the original slice. Scores are in tenths; lower is better for ranked views. Only explicit `is_default` metadata enables the selector's default-prefix priority. `pi.sdk.distinctModelName(id, name)` returns a borrowed trimmed view or null.
+
+Search uses Unicode 17 default lowercase mappings. It keeps Unicode scalars intact even when a UTF-16 matcher could join unrelated surrogate halves. Deterministic ASCII-folded byte ordering is not locale-aware collation. To check the generated tables and compare with an independent offline Node Unicode 17 reference, run `python -I -B tools/project_model_words.py --check /path/to/ucd` and `zig build test-model-parity -j1 --summary all`.
+
 ## Sessions and project resources
 
 The default agent profile is `~/.pi/agent`. Use `--agent-dir DIR` before or after a subcommand to isolate settings, credentials, resources and the default session store. The native `PI_AGENT_DIR` / `PI_SESSION_DIR` environment variables override the upstream `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` aliases. CLI paths take priority; an explicit session directory (flag, environment or settings) is independent of the profile. Paths accept a leading `~/`. Prompts, tool results and exports can contain sensitive information. The optional `/login` stores **plaintext** in `credentials`; prefer environment variables. `/logout [provider]` removes a stored credential, not an environment variable.

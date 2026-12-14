@@ -899,6 +899,103 @@ class Cli(unittest.TestCase):
         self.assertIn(b"cost=?",out)
         self.assertEqual(sum(r.get("role")=="user" for r in self.rows(self.root/"windows.jsonl")),2)
 
+    def test_model_table_is_local_scoped_and_preserves_unknown_capabilities(self):
+        path = self.root / "catalog.json"
+        self.markdown(path, json.dumps({"providers": {"lab": {
+            "baseUrl": "http://127.0.0.1:9/private-route",
+            "api": "openai-completions",
+            "models": [
+                {"id": "a", "name": "Secret alias", "rank": 8, "label": "cache"},
+                {"id": "z", "name": "Local", "rank": 2, "contextWindow": 1_050_000,
+                 "maxTokens": 1150, "reasoning": False, "input": ["text"]},
+                {"id": "gpt-5.2-codex", "name": "Code", "contextWindow": 200_000,
+                 "maxTokens": 1250, "reasoning": True, "input": ["text", "image"]},
+            ],
+        }}}))
+        flags = ["--offline", "--models-file", path, "--provider", "lab", "--list-models"]
+        def table(*args):
+            result = self.pi(*flags, *args, "--model-search", "list", mock=False)
+            self.assertNotIn("private-route", result.stdout + result.stderr)
+            return [line.split() for line in result.stdout.splitlines()]
+        rows = table()
+        self.assertEqual(rows, [
+            ["provider", "model", "context", "max-out", "thinking", "images"],
+            ["lab", "gpt-5.2-codex", "200K", "1.3K", "yes", "yes"],
+            ["lab", "z", "1.1M", "1.1K", "no", "no"],
+            ["lab", "a", "?", "?", "?", "?"],
+        ])
+        self.assertEqual(table("codex52/LAB"), rows[:2])
+        self.assertEqual(table("cache"), [rows[0], rows[3]])
+        self.assertEqual(table("alias"), [["No", "matching", "models."]])
+        self.assertEqual(table("--models", "a,z"), [rows[0], rows[2], rows[3]])
+        literal = self.pi(*flags, "alias", mock=False)
+        self.assertEqual(literal.stdout.strip(), "lab/a\tSecret alias")
+        self.assertEqual(self.pi(*flags, "codex52", mock=False).stdout, "")
+        listing = self.pi(*flags, "cache", "--model-search", "list", "--mode", "json", mock=False)
+        record = json.loads(listing.stdout)
+        self.assertEqual((record["id"], record["rank"], record["label"]), ("a", 8, "cache"))
+        self.assertNotIn("private-route", listing.stdout)
+        self.assertEqual(self.pi(*flags, "absent", "--model-search", "list", "--mode", "json", mock=False).stdout, "")
+        self.assertFalse(self.store.exists())
+        self.assertFalse(self.agent.exists())
+
+    def test_model_search_ranks_real_names_and_keeps_the_supplied_scope(self):
+        path = self.root / "catalog.json"
+        catalog = [
+            {"id": "qwen3.8-27b-draft", "name": "Draft", "rank": 8},
+            {"id": "qwen3.8-27b", "name": "Qwen3.8 27B"},
+            {"id": "llama-3b", "name": "Llama 3B", "rank": 1},
+            {"id": "analysis", "name": "ΣΧΕΔΙΟ", "label": "rapid"},
+            {"id": "mistral-small-2603", "name": "Mistral Small 4"},
+        ]
+        self.markdown(path, json.dumps({"providers": {"lab": {
+            "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "models": catalog,
+        }}}))
+        flags = ["--offline", "--models-file", path, "--provider", "lab", "--list-models"]
+        for style in ("selector", "scope"):
+            def ids(query, *opts):
+                stdout = self.pi(*flags, query, "--model-search", style, "--mode", "json", *opts,
+                                 mock=False).stdout
+                return [json.loads(line)["id"] for line in stdout.splitlines()]
+            self.assertEqual(ids("qwen"), ["qwen3.8-27b", "qwen3.8-27b-draft"])
+            self.assertEqual(ids("3b")[0], "llama-3b")
+            self.assertEqual(ids("qwen", "--models", "llama-3b"), [])
+            self.assertEqual(ids("\uFEFFσχεδιο/rpd\u202F"), ["analysis"])
+            self.assertEqual(ids("///"), [x["id"] for x in catalog])
+            lines = self.pi(*flags, "lab", "--model-search", style, mock=False).stdout.splitlines()
+            self.assertIn("lab/qwen3.8-27b", lines)
+            self.assertIn("lab/analysis (ΣΧΕΔΙΟ) · rapid", lines)
+            self.assertIn("lab/mistral-small-2603 (Mistral Small 4)", lines)
+
+    def test_model_search_rejects_malformed_metadata_and_ambiguous_mode(self):
+        for args in (("--model-search", "list"),
+                     ("--model-search", "unknown", "--list-models"),
+                     ("--model-search", "list", "--model-search", "scope", "--list-models"),
+                     ("--list-models", "--mode", "rpc", "--model-search", "selector"),
+                     ("--list-models", "--model-search", "list", "not-a-query"),
+                     ("--list-models", "A" * 257, "--model-search", "selector"),
+                     ("--list-models", "a " * 17, "--model-search", "scope")):
+            p = self.pi("--offline", *args, mock=False, ok=False)
+            self.assertEqual(p.stdout, "")
+        path = self.root / "bad-model.json"
+        for invalid in ({"rank": -1}, {"rank": 65536}, {"rank": 1.5}, {"rank": "2"},
+                        {"label": 7}, {"label": "row\nend"}, {"label": "\u009b"}, {"label": "\u202e"}):
+            self.markdown(path, json.dumps({"providers": {"local": {
+                "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions",
+                "models": [{"id": "one", "name": "local", **invalid}],
+            }}}))
+            p = self.pi("--offline", "--models-file", path, "--list-models",
+                        "--model-search", "list", mock=False, ok=False)
+            self.assertEqual(p.stdout, "")
+        self.assertFalse(self.store.exists())
+
+    def test_fullscreen_model_query_selects_original_id_and_never_contacts_provider(self):
+        url, seen = self.endpoint([])
+        out = self.run_fullscreen_keys(b"/model\r4o-mini/openai\r/quit\r", fixture_url=url)
+        self.assertIn(b"Model: gpt-4o-mini", out)
+        self.assertEqual(seen, [])
+        self.assertFalse((self.agent / "settings.json").exists())
+
     def test_fullscreen_model_order_is_applied_without_prompting(self):
         url, seen = self.endpoint([])
         keys = (b"/model gpt-4o\r"

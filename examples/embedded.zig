@@ -13,6 +13,15 @@ const View = struct {
 
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
+    // Search isolated metadata before creating a client or a session.
+    const inventory = [_]pi.sdk.ModelSearchItem{
+        .{ .provider = "mock", .id = "example-draft", .rank = 4 },
+        .{ .provider = "mock", .id = "example" },
+    };
+    const selected = try pi.sdk.searchModels(a, &inventory, "exmpl/mock", .scope);
+    defer a.free(selected);
+    if (selected.len != 2 or selected[0].index != 1) return error.DiscoveryMismatch;
+
     var model = try pi.ai.mock.MockModel.loadFromJson(a,
         \\[{"chunks":["Hello"," Zig"],"expect":{"tools":[],"roles":["system","user"]}},
         \\ {"content":"Two turns","expect":{"roles":["system","user","assistant","user"]}}]
@@ -21,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     var session = try pi.sdk.createAgentSession(a, init.io, .{
         .client = model.client(),
         .provider = "mock",
-        .model = "example",
+        .model = inventory[selected[0].index].id,
     });
     defer session.deinit();
 
