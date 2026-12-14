@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const ansi = @import("ansi.zig");
+const terminal = @import("terminal.zig");
 
 /// When true, suppress terminal writes (used by unit tests to avoid pipe deadlock).
 var silent: bool = false;
@@ -10,63 +11,268 @@ pub fn setSilent(v: bool) void {
     silent = v;
 }
 
+var color: bool = false;
+const Palette = @import("theme.zig").Palette;
+var palette: Palette = .{};
+pub fn setPalette(p: Palette) void {
+    palette = p;
+}
+pub fn prompt(io: Io) !void {
+    try styled(io, palette.accent, "> ");
+}
+pub fn status(io: Io, provider: []const u8, model: []const u8, count: usize) !void {
+    var buf: [64]u8 = undefined;
+    try styled(io, palette.muted, preview(provider, 48));
+    try writeAll(io, " / ");
+    try styled(io, palette.accent, preview(model, 80));
+    try styled(io, palette.muted, try std.fmt.bufPrint(&buf, "  |  {d} session entries\n", .{count}));
+}
+
+const Context = @import("../agent/budget.zig").Usage;
+const Totals = @import("../agent/accounting.zig").Totals;
+
+fn usageLine(buf: []u8, active: Context, totals: Totals) ![]const u8 {
+    var out = Io.Writer.fixed(buf);
+    try out.print("active={d}  ctx=", .{active.activeMessages});
+    if (active.awaitingFreshUsage) {
+        try out.writeAll("pending");
+    } else {
+        const estimated = active.method == .text_estimate or active.estimatedTrailingTokens != 0;
+        try out.print("{s}{d}", .{ if (estimated) "~" else "", active.tokens });
+    }
+    if (active.contextWindow) |window| try out.print("/{d}", .{window});
+    try out.writeAll("  session tokens=");
+    if (totals.usageRecords == 0) {
+        try out.writeAll("?");
+    } else {
+        try out.print("{d}{s}", .{ totals.tokens.total, if (totals.usageComplete) "" else "+?" });
+    }
+    try out.writeAll("  cost=");
+    if (totals.cost == .float) {
+        var price: [48]u8 = undefined;
+        const amount = std.fmt.bufPrint(&price, "{d}", .{totals.cost.float}) catch "out of range";
+        try out.print("{s} ({s})", .{ amount, @tagName(totals.costBasis) });
+    } else try out.writeByte('?');
+    try out.writeByte('\n');
+    return out.buffered();
+}
+
+pub fn sessionUsage(io: Io, active: Context, totals: Totals) !void {
+    var buf: [256]u8 = undefined;
+    try styled(io, palette.muted, try usageLine(&buf, active, totals));
+}
+
+/// Explicit opt-in only: model IDs may expose local deployment names.
+pub fn modelUsage(io: Io, report: @import("../agent/accounting.zig").Models) !void {
+    if (report.groups.len == 0) return printLine(io, "No recorded model usage.");
+    for (report.groups) |group| {
+        const t = group.totals;
+        var cost_buf: [80]u8 = undefined;
+        const cost = if (t.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{t.cost.float}) catch "out of range" else "unknown";
+        var buf: [1120]u8 = undefined;
+        try printLine(io, try std.fmt.bufPrint(&buf, "provider={s} api={s} model={s}  tokens={d} (complete={}) cost={s} ({s})", .{
+            group.provider orelse "(unknown)", group.api orelse "(unknown)", group.model orelse "(unknown)",
+            t.tokens.total,                    t.usageComplete,              cost,
+            @tagName(t.costBasis),
+        }));
+    }
+}
+
+/// The branch has already passed session import validation. Render one row
+/// at a time; never trust a session ID or message as a terminal sequence.
+pub fn transcript(io: Io, a: std.mem.Allocator, sess: *const @import("../agent/session.zig").Session, json: bool) !void {
+    const entries = try sess.branchEntries(a);
+    defer a.free(entries);
+    for (entries) |e| {
+        const row = @import("../agent/transcript.zig").Row.from(e);
+        if (json) {
+            const line = try std.json.Stringify.valueAlloc(a, row, .{ .escape_unicode = true });
+            defer a.free(line);
+            try printLine(io, line);
+            continue;
+        }
+        try writeAll(io, "[");
+        try writeText(io, if (@import("../agent/session.zig").validLabel(row.entryId)) row.entryId else "?");
+        try writeAll(io, "] ");
+        try writeAll(io, @tagName(row.role));
+        if (row.kind == .replay) try writeAll(io, " (replay)");
+        if (row.stopReason == .length) try writeAll(io, " (truncated)");
+        if (row.hasToolCalls) try writeAll(io, " (tool arguments omitted)");
+        try writeAll(io, ": ");
+        if (row.text) |text| {
+            try printLine(io, text);
+        } else {
+            try writeAll(io, "[");
+            try writeAll(io, @tagName(row.omitted.?));
+            try writeAll(io, " omitted]\n");
+        }
+    }
+}
+
+pub fn setColor(enabled: bool) void {
+    color = enabled;
+}
+
+/// Only for protocol JSON and trusted renderer control sequences. A failed
+/// pipe must never reroute a private transcript to the diagnostic channel.
 pub fn writeAll(io: Io, bytes: []const u8) !void {
     if (silent) return;
-    // Prefer streaming stdout; fall back to debug print.
-    Io.File.stdout().writeStreamingAll(io, bytes) catch {
-        std.debug.print("{s}", .{bytes});
-    };
+    if (terminal.consoleOutput()) return terminal.writeConsole(bytes);
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+}
+
+pub fn safeText(writer: *Io.Writer, bytes: []const u8) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b == '\t' or b == '\n' or (b >= 0x20 and b < 0x7f)) {
+            i += 1;
+            continue;
+        }
+        var count: usize = 1;
+        if (b >= 0x80) {
+            const n = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (n > 0 and n <= bytes.len - i) {
+                if (std.unicode.utf8Decode(bytes[i..][0..n])) |cp| {
+                    count = n;
+                    // Preserve normal Unicode, including combining marks.
+                    if (cp >= 0xa0 and !(cp >= 0x202a and cp <= 0x202e) and !(cp >= 0x2066 and cp <= 0x2069)) {
+                        i += n;
+                        continue;
+                    }
+                } else |_| {}
+            }
+        }
+        try writer.writeAll(bytes[start..i]);
+        if (b != '\r' or i + 1 >= bytes.len or bytes[i + 1] != '\n') try writer.writeAll("\u{fffd}");
+        i += count;
+        start = i;
+    }
+    try writer.writeAll(bytes[start..]);
+}
+
+pub fn writeText(io: Io, bytes: []const u8) !void {
+    if (silent) return;
+    var buf: [4096]u8 = undefined;
+    if (terminal.consoleOutput()) {
+        var rest = bytes;
+        while (rest.len > 0) {
+            var n = @min(rest.len, 1024);
+            while (n > 0 and n < rest.len and (rest[n] & 0xc0) == 0x80) n -= 1;
+            if (n > 0 and n < rest.len and rest[n - 1] == '\r' and rest[n] == '\n') n -= 1;
+            if (n == 0) n = 1;
+            var sanitized = Io.Writer.fixed(&buf);
+            try safeText(&sanitized, rest[0..n]);
+            try terminal.writeConsole(sanitized.buffered());
+            rest = rest[n..];
+        }
+        return;
+    }
+    var stdout: Io.File.Writer = .initStreaming(.stdout(), io, &buf);
+    try safeText(&stdout.interface, bytes);
+    try stdout.interface.flush();
 }
 
 pub fn printLine(io: Io, text: []const u8) !void {
-    if (silent) return;
-    try writeAll(io, text);
+    try writeText(io, text);
     try writeAll(io, "\n");
+}
+
+fn styled(io: Io, style: []const u8, text: []const u8) !void {
+    if (color and style.len != 0) try writeAll(io, style);
+    try writeText(io, text);
+    if (color and style.len != 0) try writeAll(io, ansi.reset);
+}
+
+fn preview(bytes: []const u8, limit: usize) []const u8 {
+    var end = @min(limit, bytes.len);
+    while (end > 0 and end < bytes.len and (bytes[end] & 0xc0) == 0x80) end -= 1;
+    return bytes[0..end];
 }
 
 pub fn renderHeader(io: Io, version: []const u8, context_count: usize, skills_count: usize) !void {
     var buf: [512]u8 = undefined;
-    const line = try std.fmt.bufPrint(&buf, "{s}pi (pi-zig){s} coding agent {s}  context={d} skills={d}", .{
-        ansi.bold,
-        ansi.reset,
-        version,
-        context_count,
-        skills_count,
+    const line = try std.fmt.bufPrint(&buf, " coding agent {s}  context={d} skills={d}", .{
+        version, context_count, skills_count,
     });
+    try styled(io, palette.accent, "pi (pi-zig)");
     try printLine(io, line);
 }
 
 pub fn renderToolCall(io: Io, name: []const u8, args: []const u8) !void {
-    var tbuf: [128]u8 = undefined;
-    const title = try ansi.toolTitle(name, &tbuf);
-    try writeAll(io, title);
+    try styled(io, palette.toolTitle, preview(name, 80));
     try writeAll(io, " ");
-    const preview = if (args.len > 120) args[0..120] else args;
-    var mbuf: [160]u8 = undefined;
-    const muted = try ansi.muted(preview, &mbuf);
-    try printLine(io, muted);
+    try styled(io, palette.muted, preview(args, 120));
+    try writeAll(io, if (args.len > 120) " …\n" else "\n");
 }
 
 pub fn renderToolResult(io: Io, name: []const u8, content: []const u8, is_error: bool) !void {
     _ = name;
-    var buf: [96]u8 = undefined;
-    if (is_error) {
-        const s = try ansi.err("✗ tool error", &buf);
-        try printLine(io, s);
-    } else {
-        const s = try ansi.success("✓ tool ok", &buf);
-        try printLine(io, s);
-    }
-    const preview = if (content.len > 400) content[0..400] else content;
-    try printLine(io, preview);
+    try styled(io, if (is_error) palette.@"error" else palette.success, if (is_error) "✗ tool error" else "✓ tool ok");
+    try writeAll(io, "\n");
+    try styled(io, palette.toolOutput, preview(content, 400));
+    try writeAll(io, "\n");
     if (content.len > 400) try printLine(io, "…");
 }
 
 pub fn renderAssistant(io: Io, text: []const u8) !void {
     if (text.len == 0) return;
-    try printLine(io, text);
+    if (!color) return printLine(io, text);
+    const md = @import("markdown.zig");
+    var fmt: md.Formatter = .{};
+    var parsed: md.Line = .{};
+    var buf: [40960]u8 = undefined;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+        fmt.classify(&parsed, palette, line);
+        if (parsed.used == 0) {
+            try styled(io, parsed.base, line);
+        } else {
+            var rendered = Io.Writer.fixed(&buf);
+            parsed.draw(&rendered, line) catch {
+                // A future palette may exceed the bounded styled-line buffer.
+                try printLine(io, line);
+                continue;
+            };
+            try writeAll(io, rendered.buffered());
+        }
+        try writeAll(io, "\n");
+    }
 }
 
-test "render helpers compile" {
-    try std.testing.expect(ansi.bold.len > 0);
+test "terminal output filters controls, C1, bidi, invalid bytes and keeps Unicode" {
+    var out = Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try safeText(&out.writer, "\x1b]52;\x07\u{9b}\u{202e}!\r\ntest\t☃\xff");
+    try std.testing.expectEqualStrings("�]52;���!\ntest\t☃�", out.written());
+    try std.testing.expectEqualStrings("tag", preview("tag☃", 5));
+    try std.testing.expectEqualStrings("tag☃", preview("tag☃!", 6));
+}
+
+test "footer distinguishes estimated context, unknown usage and known zero pricing" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    var context = @import("../agent/budget.zig").estimate(&.{}, .{
+        .policy = .{},
+        .system = "",
+        .context = "",
+        .schemas = "",
+        .provider = null,
+        .api = null,
+        .model = null,
+    });
+    context.tokens = 31;
+    context.contextWindow = 100;
+    var totals: Totals = .{};
+    const empty = try usageLine(&buf, context, totals);
+    try t.expectEqualStrings("active=0  ctx=~31/100  session tokens=?  cost=?\n", empty);
+    totals.add(.{ .input = 12, .output = 3, .cost = .{ .total = 0, .totalFromProvider = true } });
+    totals.finish();
+    context.awaitingFreshUsage = true;
+    try t.expectEqualStrings("active=0  ctx=pending/100  session tokens=15  cost=0 (reported)\n", try usageLine(&buf, context, totals));
+    totals.add(null);
+    totals.finish();
+    try t.expectEqualStrings("active=0  ctx=pending/100  session tokens=15+?  cost=?\n", try usageLine(&buf, context, totals));
 }

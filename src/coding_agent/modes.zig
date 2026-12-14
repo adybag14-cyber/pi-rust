@@ -4,7 +4,49 @@ const Io = std.Io;
 const agent_loop = @import("../agent/loop.zig");
 const tui_render = @import("../tui/render.zig");
 
+const Inbox = @import("../agent/inbox.zig").Inbox;
+
+/// The ordinary CLI has no input queue, but uses the same cooperative abort
+/// path as RPC if its output disappears. Do not continue a tool loop after an
+/// observed write failure or redirect sensitive output to stderr.
+pub fn runVisible(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: agent_loop.AgentConfig,
+    emitter: anytype,
+) !agent_loop.RunResult {
+    std.debug.assert(config.inbox == null);
+    var queue = Inbox{ .io = io, .gpa = gpa };
+    defer queue.deinit();
+    queue.begin(0);
+    defer queue.finish();
+    var cfg = config;
+    cfg.inbox = &queue;
+    emitter.delivery = .{ .queue = &queue };
+    defer emitter.delivery.queue = null;
+    const Handler = @TypeOf(emitter.*);
+    var result = agent_loop.runStored(gpa, io, cwd, client, store, prompt, cfg, Handler.onEvent, emitter) catch |err| return emitter.delivery.err orelse err;
+    errdefer result.deinit(gpa);
+    if (emitter.delivery.err) |err| return err;
+    return result;
+}
+
+const Delivery = struct {
+    queue: ?*Inbox = null,
+    err: ?anyerror = null,
+
+    fn failed(self: *Delivery, err: anyerror) void {
+        self.err = err;
+        if (self.queue) |q| _ = q.abort();
+    }
+};
+
 pub const JsonEmitter = struct {
+    delivery: Delivery = .{},
     io: Io,
 
     pub fn emit(self: JsonEmitter, kind: []const u8, fields: anytype) !void {
@@ -12,24 +54,14 @@ pub const JsonEmitter = struct {
         defer aw.deinit();
         try aw.writer.writeAll("{\"type\":");
         try std.json.Stringify.value(kind, .{}, &aw.writer);
-        // fields is a struct of optional slices
         inline for (std.meta.fields(@TypeOf(fields))) |f| {
             const val = @field(fields, f.name);
-            if (@TypeOf(val) == []const u8) {
-                try aw.writer.writeAll(",\"");
-                try aw.writer.writeAll(f.name);
-                try aw.writer.writeAll("\":");
-                try std.json.Stringify.value(val, .{}, &aw.writer);
-            } else if (@TypeOf(val) == bool) {
-                try aw.writer.writeAll(",\"");
-                try aw.writer.writeAll(f.name);
-                try aw.writer.writeAll("\":");
-                try aw.writer.writeAll(if (val) "true" else "false");
-            } else if (@TypeOf(val) == usize or @TypeOf(val) == i32 or @TypeOf(val) == u64) {
-                try aw.writer.writeAll(",\"");
-                try aw.writer.writeAll(f.name);
-                try aw.writer.writeAll("\":");
-                try aw.writer.print("{d}", .{val});
+            const present = if (@typeInfo(f.type) == .optional) val != null else true;
+            if (present) {
+                try aw.writer.writeByte(',');
+                try std.json.Stringify.value(f.name, .{}, &aw.writer);
+                try aw.writer.writeByte(':');
+                try std.json.Stringify.value(val, .{ .emit_null_optional_fields = false }, &aw.writer);
             }
         }
         try aw.writer.writeAll("}\n");
@@ -38,38 +70,99 @@ pub const JsonEmitter = struct {
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *JsonEmitter = @ptrCast(@alignCast(ctx.?));
+        if (self.delivery.err == null) self.render(event) catch |err| self.delivery.failed(err);
+    }
+
+    fn render(self: *JsonEmitter, event: agent_loop.AgentEvent) !void {
         const kind = switch (event.kind) {
             .user => "user",
+            .text_delta => "text_delta",
             .assistant => "assistant",
             .tool_call => "tool_call",
             .tool_result => "tool_result",
+            .compaction_start => return self.emit("compaction_start", .{ .reason = @as([]const u8, "threshold") }),
+            .compaction_end => return self.emit("compaction_end", .{
+                .reason = @as([]const u8, "threshold"),
+                .changed = event.compacted != null,
+                .isError = event.is_error,
+            }),
+            .auto_retry_start => return self.emit("auto_retry_start", .{
+                .attempt = event.attempt,
+                .maxAttempts = event.max_attempts,
+                .delayMs = event.delay_ms,
+                .errorMessage = event.text,
+            }),
+            .auto_retry_end => return self.emit("auto_retry_end", .{
+                .success = !event.is_error,
+                .attempt = event.attempt,
+                .finalError = event.text,
+            }),
             .done => "done",
             .turn_limit => "turn_limit",
         };
-        self.emit(kind, .{
+        // Whitelist the public fields. Never serialize a session entry
+        // wholesale: it may hold provider-only continuation state.
+        const entry = event.entry;
+        try self.emit(kind, .{
             .text = event.text,
             .name = event.name,
             .id = event.id,
-        }) catch {};
+            .isError = event.is_error,
+            .entryId = if (entry) |e| e.id else null,
+            .parentId = if (entry) |e| e.parent_id else null,
+            .timestamp = if (entry) |e| e.timestamp_ms else event.request_timestamp_ms,
+            .durationMs = if (entry) |e| e.duration_ms else null,
+            .model = if (entry) |e| e.model else null,
+            .api = if (entry) |e| e.api else null,
+            .provider = if (entry) |e| e.provider else null,
+            .usage = if (entry) |e| e.usage else null,
+            .diff = if (event.details) |d| d.diff else null,
+            .firstChangedLine = if (event.details) |d| d.firstChangedLine else null,
+            .truncated = if (event.details) |d| d.truncated else null,
+            .truncation = event.truncation,
+            .searchDetails = event.search_details,
+        });
     }
 };
 
 pub const PrintEmitter = struct {
+    delivery: Delivery = .{},
     io: Io,
     verbose: bool = false,
+    stream: bool = false,
+    has_text: bool = false,
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
+        if (self.delivery.err == null) self.render(event) catch |err| self.delivery.failed(err);
+    }
+
+    fn render(self: *PrintEmitter, event: agent_loop.AgentEvent) !void {
         switch (event.kind) {
+            .auto_retry_start => std.debug.print("pi: retry {d}/{d} after {d} ms ({s})\n", .{
+                event.attempt, event.max_attempts, event.delay_ms, event.text,
+            }),
+            .text_delta => {
+                self.has_text = true;
+                try tui_render.writeText(self.io, event.text);
+            },
             .assistant => {
-                // Intermediate assistant turns only when verbose; final text is printed by caller.
-                if (self.verbose) tui_render.renderAssistant(self.io, event.text) catch {};
+                if (self.stream) {
+                    if (self.has_text) try tui_render.writeAll(self.io, "\n");
+                    self.has_text = false;
+                } else if (self.verbose) try tui_render.renderAssistant(self.io, event.text);
             },
             .tool_call => {
-                if (self.verbose) tui_render.renderToolCall(self.io, event.name, event.text) catch {};
+                if (self.verbose) try tui_render.renderToolCall(self.io, event.name, event.text);
             },
             .tool_result => {
-                if (self.verbose) tui_render.renderToolResult(self.io, event.name, event.text, false) catch {};
+                if (self.verbose) {
+                    try tui_render.renderToolResult(self.io, event.name, event.text, event.is_error);
+                    if (event.details) |details| {
+                        try tui_render.writeText(self.io, details.diff);
+                        if (details.truncated) try tui_render.printLine(self.io, "[edit preview truncated]");
+                    }
+                }
             },
             else => {},
         }
@@ -97,6 +190,7 @@ pub fn parseRpcLine(gpa: std.mem.Allocator, line: []const u8) !RpcRequest {
     errdefer gpa.free(id);
     if (method_v != .string) return error.InvalidRpc;
     var prompt: ?[]const u8 = null;
+    errdefer if (prompt) |p| gpa.free(p);
     if (parsed.value.object.get("params")) |params| {
         if (params == .object) {
             if (params.object.get("prompt") orelse params.object.get("text")) |p| {

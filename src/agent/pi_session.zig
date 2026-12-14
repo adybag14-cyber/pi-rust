@@ -1,0 +1,480 @@
+//! Read-only projection of Pi v1/v2/v3 JSONL into a native Zig session.
+//! The source may contain extension state, private reasoning, and alternate
+//! branches. Import only the active, edited conversation, never the host state.
+//! The surviving source IDs remain valid for labels and RPC cursors.
+const std = @import("std");
+const Session = @import("session.zig").Session;
+const Value = std.json.Value;
+const Allocator = std.mem.Allocator;
+
+fn field(obj: Value, key: []const u8) !Value {
+    if (obj != .object) return error.InvalidSession;
+    return obj.object.get(key) orelse error.InvalidSession;
+}
+
+fn string(obj: Value, key: []const u8) ![]const u8 {
+    const val = try field(obj, key);
+    return if (val == .string) val.string else error.InvalidSession;
+}
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Row = struct {
+    data: Value,
+    id: []const u8,
+    kind: []const u8,
+    parent: ?usize,
+
+    fn stamp(self: Row) ?[24]u8 {
+        const value = self.data.object.get("timestamp") orelse return null;
+        return if (value == .string) @import("session.zig").isoTimestamp(value.string) else null;
+    }
+};
+
+/// Staging allocations live only during import. Every saved field is copied.
+pub fn project(gpa: Allocator, raw: []const u8) !Session {
+    return projectAt(gpa, raw, null);
+}
+
+pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
+    return convert(gpa, raw, leaf, false, null);
+}
+
+pub fn projectTree(gpa: Allocator, raw: []const u8) !Session {
+    return convert(gpa, raw, null, true, null);
+}
+
+/// Source-to-message provenance for a single Pi context. Source ordinals
+/// count records after the header, not physical lines. Entries do not retain
+/// payloads, unprojected siblings, old replacements or hidden reasoning.
+pub const Context = struct {
+    memory: std.heap.ArenaAllocator,
+    entries: []const Entry = &.{},
+    selected_leaf: ?[]const u8 = null,
+    /// Optional historical descriptors. These do not configure a provider.
+    model: ?Model = null,
+    thinking_level: []const u8 = "off",
+
+    pub const Model = struct { provider: []const u8, model_id: []const u8 };
+
+    pub const Entry = struct {
+        id: []const u8,
+        kind: []const u8,
+        source_index: usize,
+        edit_id: ?[]const u8,
+        message_index: ?usize,
+    };
+
+    pub fn deinit(self: *Context) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+const Edit = struct {
+    id: []const u8,
+    replacement: Value,
+};
+
+const Edits = std.StringHashMapUnmanaged(Edit);
+
+fn removed(edits: *const Edits, id: []const u8) bool {
+    return if (edits.get(id)) |edit| edit.replacement == .null else false;
+}
+
+/// Takes an uninitialized output. On success, deinit both the returned
+/// session and the context; on failure no output needs to be freed.
+pub fn explain(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, context: *Context) !Session {
+    if (raw.len > Session.max_session_bytes) return error.SessionTooLarge;
+    context.* = .{ .memory = std.heap.ArenaAllocator.init(gpa) };
+    errdefer context.deinit();
+    return convert(gpa, raw, leaf, false, context);
+}
+
+fn descriptor(obj: Value, key: []const u8) ?[]const u8 {
+    const value = string(obj, key) catch return null;
+    return if (@import("session.zig").validLabel(value)) value else null;
+}
+
+fn modelDescriptor(obj: Value, key: []const u8) ?Context.Model {
+    return .{
+        .provider = descriptor(obj, "provider") orelse return null,
+        .model_id = descriptor(obj, key) orelse return null,
+    };
+}
+
+fn record(context: *Context, session: *const Session, branch: []const Row, start: usize, latest: ?usize, edits: *const Edits, index: *const std.StringHashMapUnmanaged(usize)) !void {
+    const a = context.memory.allocator();
+    if (branch.len != 0) context.selected_leaf = try a.dupe(u8, branch[branch.len - 1].id);
+    // Settings follow the entire selected ancestry, including the portion
+    // summarized by a later checkpoint. Copy only the final labels. Never
+    // use archive metadata to select or authorize a model.
+    var thinking: []const u8 = "off";
+    var model: ?Context.Model = null;
+    for (branch) |row| {
+        if (eq(row.kind, "thinking_level_change")) {
+            thinking = descriptor(row.data, "thinkingLevel") orelse "off";
+        } else if (eq(row.kind, "model_change")) {
+            model = modelDescriptor(row.data, "modelId");
+        } else if (eq(row.kind, "message")) {
+            const msg = row.data.object.get("message") orelse continue;
+            if (eq(descriptor(msg, "role") orelse "", "assistant")) model = modelDescriptor(msg, "model");
+        }
+    }
+    context.thinking_level = try a.dupe(u8, thinking);
+    if (model) |m| context.model = .{ .provider = try a.dupe(u8, m.provider), .model_id = try a.dupe(u8, m.model_id) };
+    const entries = try a.alloc(Context.Entry, branch.len - start);
+    var next: usize = 0;
+    var retained: usize = 0;
+    for (0..entries.len) |i| {
+        // The newest checkpoint moves to the front. Older checkpoints in
+        // its retained range remain in the source view but emit no message.
+        const pos = if (latest) |last| if (i == 0) last else if (start + i <= last) start + i - 1 else start + i else start + i;
+        const row = branch[pos];
+        if (latest) |last| {
+            if (pos < last and eq(row.kind, "message") and eq(try string(try field(row.data, "message"), "role"), "system")) continue;
+        }
+        const entry = &entries[retained];
+        retained += 1;
+        const projected = next < session.entries.items.len and eq(session.entries.items[next].id, row.id);
+        const editable = eq(row.kind, "message") or eq(row.kind, "custom_message") or eq(row.kind, "branch_summary") or eq(row.kind, "compaction");
+        const edit = if (editable) edits.get(row.id) else null;
+        entry.* = .{
+            .id = try a.dupe(u8, row.id),
+            .kind = try a.dupe(u8, row.kind),
+            .source_index = index.get(row.id).?,
+            .edit_id = if (edit) |e| try a.dupe(u8, e.id) else null,
+            .message_index = if (projected) next else null,
+        };
+        if (projected) next += 1;
+    }
+    if (next != session.entries.items.len) return error.InvalidSession;
+    context.entries = entries[0..retained];
+}
+
+fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, context: ?*Context) !Session {
+    var temp = std.heap.ArenaAllocator.init(gpa);
+    defer temp.deinit();
+    const arena = temp.allocator();
+    var rows: std.ArrayList(Row) = .empty;
+    var index: std.StringHashMapUnmanaged(usize) = .empty;
+    var header: ?Value = null;
+    var version: i64 = 1;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        try @import("../ai/wire.zig").checkJson(arena, line);
+        const data = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
+        const kind = try string(data, "type");
+        if (header == null) {
+            if (!eq(kind, "session") or (try string(data, "id")).len == 0) return error.InvalidSession;
+            // Legacy Pi v1 did not require a version field or per-entry IDs.
+            if (data.object.get("version")) |v| {
+                if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
+                version = v.integer;
+            }
+            header = data;
+            continue;
+        }
+        if (eq(kind, "session")) return error.InvalidSession;
+        if (rows.items.len >= 131072) return error.SessionTooLarge;
+        // An edited or compacted tree may require multiple different
+        // projections of the same ancestor. Never export a superseded prompt
+        // or silently splice such branches into a single unedited tree.
+        if (tree and (eq(kind, "context_edit") or eq(kind, "compaction") or eq(kind, "branch_summary")))
+            return error.TreeRequiresProjection;
+        // These deterministic v1 IDs exist only in this read-only projection.
+        const id = if (version == 1) try std.fmt.allocPrint(arena, "legacy-{d}", .{rows.items.len + 1}) else try string(data, "id");
+        if (id.len == 0 or index.contains(id)) return error.InvalidSession;
+        const parent: ?usize = if (version == 1)
+            if (rows.items.len == 0) null else rows.items.len - 1
+        else switch (try field(data, "parentId")) {
+            .null => null,
+            .string => |p| index.get(p) orelse return error.InvalidSession,
+            else => return error.InvalidSession,
+        };
+        try index.put(arena, id, rows.items.len);
+        try rows.append(arena, .{ .data = data, .id = id, .kind = kind, .parent = parent });
+    }
+    const h = header orelse return error.InvalidSession;
+    var session = try Session.init(gpa, try string(h, "id"), try string(h, "cwd"));
+    errdefer session.deinit();
+    session.foreign_source = true;
+
+    var branch: std.ArrayList(Row) = .empty;
+    if (tree) {
+        branch = rows;
+    } else {
+        var current: ?usize = if (leaf) |id| index.get(id) orelse return error.UnknownEntry else if (rows.items.len == 0) null else rows.items.len - 1;
+        while (current) |i| {
+            try branch.append(arena, rows.items[i]);
+            current = rows.items[i].parent;
+        }
+        std.mem.reverse(Row, branch.items);
+    }
+    const retained = try arena.alloc(?[]const u8, if (tree) rows.items.len else 0);
+    var labels: std.StringHashMapUnmanaged(Value) = .empty;
+    var last_compaction: ?usize = null;
+    // Pi indexes labels and the latest session name across the file. Only
+    // labels on projected messages are exposed; history edits remain local.
+    for (rows.items) |row| {
+        if (eq(row.kind, "label")) {
+            const target = try string(row.data, "targetId");
+            try labels.put(arena, target, row.data);
+        }
+        if (eq(row.kind, "session_info")) {
+            const name = row.data.object.get("name") orelse Value.null;
+            try session.setName(switch (name) {
+                .null => "",
+                .string => name.string,
+                else => return error.InvalidSession,
+            });
+        }
+    }
+    for (branch.items, 0..) |row, i| {
+        if (eq(row.kind, "compaction")) last_compaction = i;
+    }
+    var start: usize = 0;
+    if (last_compaction) |i| {
+        const compaction = branch.items[i].data;
+        if (version == 1) {
+            // The original index counted the session header as entry zero.
+            const position = try field(compaction, "firstKeptEntryIndex");
+            if (position != .integer or position.integer <= 0 or position.integer > i + 1) return error.InvalidCompaction;
+            start = @intCast(position.integer - 1);
+        } else {
+            const first = try string(compaction, "firstKeptEntryId");
+            // A self-reference denotes an empty retained prefix. A missing or
+            // off-branch reference is not equivalent to "drop all history".
+            for (branch.items[0 .. i + 1], 0..) |row, pos| {
+                if (eq(row.id, first)) {
+                    start = pos;
+                    break;
+                }
+            } else return error.InvalidCompaction;
+        }
+    }
+    // Only edits in the retained context apply; latest edit for a target wins.
+    var edits: Edits = .empty;
+    var reset_at = last_compaction;
+    for (branch.items[start..], start..) |row, i| {
+        if (eq(row.kind, "context_edit")) {
+            reset_at = i;
+            try edits.put(arena, try string(row.data, "targetId"), .{
+                .id = row.id,
+                .replacement = try field(row.data, "replacement"),
+            });
+        }
+    }
+    if (last_compaction) |i| {
+        const checkpoint = branch.items[i];
+        if (!removed(&edits, checkpoint.id))
+            try addSummary(&session, arena, checkpoint, "Compaction", try string(checkpoint.data, "summary"));
+    }
+    for (branch.items[start..], start..) |row, i| {
+        // Parents have been seen already. Discarding inert metadata collapses
+        // that edge to its retained ancestor, not to a sibling written later.
+        const parent_id = if (tree) blk: {
+            retained[i] = if (row.parent) |p| retained[p] else null;
+            break :blk retained[i];
+        } else session.lastEntryId();
+        if (eq(row.kind, "branch_summary")) {
+            if (removed(&edits, row.id)) continue;
+            const summary = try string(row.data, "summary");
+            if (summary.len != 0) try addSummary(&session, arena, row, "Branch", summary);
+            continue;
+        }
+        const custom = eq(row.kind, "custom_message");
+        if (!custom and !eq(row.kind, "message")) {
+            // Metadata is never executed or promoted to provider instructions.
+            const skip = [_][]const u8{ "model_change", "session_info", "thinking_level_change", "custom", "usage", "label", "context_edit", "compaction" };
+            for (skip) |kind| {
+                if (eq(row.kind, kind)) break;
+            } else return error.UnsupportedSessionEntry;
+            continue;
+        }
+        const message = if (custom) row.data else try field(row.data, "message");
+        const original_role = if (custom) "custom" else try string(message, "role");
+        const role = if (version <= 2 and eq(original_role, "hookMessage")) "custom" else original_role;
+        // A prior model's system authority/tool permissions must not be inherited.
+        if (eq(role, "system")) continue;
+        if (eq(role, "assistant")) {
+            if (message.object.get("stopReason")) |reason| {
+                if (reason != .string) return error.InvalidSession;
+                if (eq(reason.string, "aborted") or eq(reason.string, "error")) continue;
+            }
+        }
+        if (eq(role, "bashExecution")) {
+            if (removed(&edits, row.id)) continue;
+            if (message.object.get("excludeFromContext")) |v| {
+                if (v != .bool) return error.InvalidSession;
+                if (v.bool) continue;
+            }
+            if (tree) return error.TreeRequiresProjection;
+            try addSummary(&session, arena, row, "Past shell output", try string(message, "output"));
+            continue;
+        }
+        const content = if (edits.get(row.id)) |edit| editing: {
+            if (edit.replacement == .null) continue;
+            const value = try field(edit.replacement, "content");
+            if (value != .array and value != .string) return error.InvalidSession;
+            break :editing value;
+        } else message.object.get("content") orelse Value.null;
+        const reset = message.object.get("piZigContextReset") orelse Value{ .bool = false };
+        if (reset != .bool) return error.InvalidSession;
+        // A retained pre-compaction response, or an edited prefix, no
+        // longer measures the projected conversation. Preserve its cost.
+        const stale = if (reset_at) |n| i <= n else false;
+        try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale);
+        if (tree) retained[i] = row.id;
+        if (labels.get(row.id)) |metadata| {
+            const label = metadata.object.get("label") orelse Value.null;
+            const stamp = metadata.object.get("timestamp") orelse Value.null;
+            // Ignore malformed presentation data, not the conversation.
+            if (label == .string and @import("session.zig").validLabel(label.string))
+                try session.setLabel(session.lastEntryId().?, label.string, if (stamp == .string) stamp.string else null);
+        }
+    }
+    if (tree and session.entries.items.len != 0) {
+        const active = retained[retained.len - 1] orelse return error.NoActiveMessage;
+        try session.setTip(active);
+    }
+    if (context) |dest| try record(dest, &session, branch.items, start, last_compaction, &edits, &index);
+    session.dirty = false;
+    return session;
+}
+
+fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: []const u8) !void {
+    const summary = try std.fmt.allocPrint(arena, "[{s} summary]\n{s}", .{ label, text });
+    try s.appendProjected(.{ .id = row.id, .parent_id = null, .kind = .summary, .role = "user", .content = summary, .source_stamp = row.stamp() });
+}
+
+fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, role: []const u8, msg: Value, content: Value, reset: bool) !void {
+    const assistant = eq(role, "assistant");
+    const tool = eq(role, "toolResult");
+    if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var calls: std.Io.Writer.Allocating = .init(arena);
+    if (content == .string) {
+        try text.writer.writeAll(content.string);
+    } else if (content == .array) {
+        for (content.array.items) |block| {
+            const kind = try string(block, "type");
+            if (eq(kind, "text")) {
+                try text.writer.writeAll(try string(block, "text"));
+            } else if (eq(kind, "image")) {
+                try text.writer.writeAll("[image omitted]");
+            } else if (eq(kind, "toolCall") and assistant) {
+                const args = try field(block, "arguments");
+                if (args != .object) return error.InvalidSession;
+                try calls.writer.writeByte(if (calls.written().len == 0) '[' else ',');
+                try std.json.Stringify.value(.{
+                    .id = try string(block, "id"),
+                    .type = "function",
+                    .function = .{
+                        .name = try string(block, "name"),
+                        .arguments = try std.json.Stringify.valueAlloc(arena, args, .{}),
+                    },
+                }, .{}, &calls.writer);
+            } else if (!eq(kind, "thinking") and !eq(kind, "redacted_thinking")) {
+                return error.UnsupportedContentBlock;
+            }
+        }
+    } else if (content != .null) return error.InvalidSession;
+    // Legacy Pi records sometimes have absent or null content. They retain
+    // their identity and message position, with no synthesized visible text.
+    if (calls.written().len > 0) try calls.writer.writeByte(']');
+    const usage_known = msg.object.get("piZigUsageKnown") orelse Value{ .bool = true };
+    const time_known = msg.object.get("piZigTimestampKnown") orelse Value{ .bool = true };
+    if (time_known != .bool) return error.InvalidSession;
+    const cost_known = msg.object.get("piZigCostKnown") orelse Value{ .bool = true };
+    if (usage_known != .bool or cost_known != .bool) return error.InvalidSession;
+    var usage = if (usage_known.bool) @import("../ai/usage.zig").Usage.parse(msg.object.get("usage"), .pi) else null;
+    if (!cost_known.bool) if (usage) |*u| {
+        u.cost = null;
+    };
+    const custom = eq(role, "custom");
+    const display = if (custom) msg.object.get("display") orelse Value{ .bool = false } else Value{ .bool = false };
+    if (display != .bool) return error.InvalidSession;
+    try s.appendProjectedNode(.{
+        .id = row.id,
+        .source_stamp = row.stamp(),
+        .parent_id = parent_id,
+        .role = if (tool) "tool" else role,
+        .custom_type = if (custom and msg.object.contains("customType")) try string(msg, "customType") else null,
+        .display = display.bool,
+        .stop_reason = if (assistant and msg.object.contains("stopReason")) try @import("session.zig").StopReason.parse(try string(msg, "stopReason")) else null,
+        .content = text.written(),
+        .tool_call_id = if (tool) try string(msg, "toolCallId") else null,
+        .tool_calls_json = if (calls.written().len > 0) calls.written() else null,
+        .tool_name = if (tool and msg.object.contains("toolName")) try string(msg, "toolName") else null,
+        .is_error = if (msg.object.get("isError")) |v| v == .bool and v.bool else false,
+        .usage = usage,
+        .context_reset = reset,
+        .api = if (assistant and msg.object.contains("api")) try string(msg, "api") else null,
+        .provider = if (assistant and msg.object.contains("provider")) try string(msg, "provider") else null,
+        .model = if (assistant and msg.object.contains("model")) try string(msg, "model") else null,
+        .duration_ms = if (assistant) try @import("session.zig").durationMs(msg.object.get("durationMs")) else null,
+        .timestamp_ms = if (!time_known.bool) null else if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
+    });
+}
+
+test "project the latest edited v3 branch without extension data or private blocks" {
+    const gpa = std.testing.allocator;
+    const data =
+        \\{"type":"session","version":3,"id":"archive","cwd":"here"}
+        \\{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"before"}}
+        \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":"sibling"}}
+        \\{"type":"message","id":"c","parentId":"a","message":{"role":"user","content":"original"}}
+        \\{"type":"compaction","id":"d","parentId":"c","firstKeptEntryId":"c","summary":"historical"}
+        \\{"type":"message","id":"e","parentId":"d","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"toolCall","id":"t","name":"read","arguments":{"path":"file.txt"}}]}}
+        \\{"type":"message","id":"f","parentId":"e","message":{"role":"toolResult","toolCallId":"t","content":[{"type":"text","text":"tool text"}]}}
+        \\{"type":"context_edit","id":"g","parentId":"f","targetId":"c","replacement":{"content":"revised"}}
+        \\{"type":"custom","id":"h","parentId":"g","data":"internal"}
+        \\{"type":"session_info","id":"i","parentId":"h","name":"Sample"}
+    ;
+    var sess = try project(gpa, data);
+    defer sess.deinit();
+    try std.testing.expect(sess.foreign_source);
+    try std.testing.expectEqualStrings("Sample", sess.name);
+    try std.testing.expectEqual(@as(usize, 4), sess.entries.items.len);
+    try std.testing.expectEqualStrings("revised", sess.entries.items[1].content);
+    try std.testing.expectEqualStrings("tool text", sess.entries.items[3].content);
+    try std.testing.expectEqualStrings("t", sess.entries.items[3].tool_call_id.?);
+    const native = try sess.toJsonl(gpa);
+    defer gpa.free(native);
+    for ([_][]const u8{ "hidden", "original", "before", "sibling", "internal" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, native, needle) == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, native, "file.txt") != null);
+}
+
+test "v1 migration counts the header and v2 hookMessage is text, never executable" {
+    const gpa = std.testing.allocator;
+    const v1 =
+        \\{"type":"session","id":"legacy","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"hidden"}}
+        \\{"type":"message","message":{"role":"assistant","content":"keep this"}}
+        \\{"type":"compaction","summary":"short","firstKeptEntryIndex":2}
+        \\{"type":"message","message":{"role":"hookMessage","content":"hook result"}}
+    ;
+    var first = try project(gpa, v1);
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 3), first.entries.items.len);
+    try std.testing.expectEqualStrings("keep this", first.entries.items[1].content);
+    try std.testing.expectEqualStrings("hook result", first.entries.items[2].content);
+    const v2 =
+        \\{"type":"session","version":2,"id":"legacy","cwd":"."}
+        \\{"type":"message","id":"a","parentId":null,"message":{"role":"hookMessage","content":"inert"}}
+    ;
+    var second = try project(gpa, v2);
+    defer second.deinit();
+    try std.testing.expectEqualStrings("inert", second.entries.items[0].content);
+    try std.testing.expectEqualStrings("custom", second.entries.items[0].role);
+    try std.testing.expect(second.entries.items[0].hiddenCustom());
+    try std.testing.expectError(error.InvalidCompaction, project(gpa, v2 ++ "\n" ++
+        \\{"type":"compaction","id":"b","parentId":"a","firstKeptEntryId":"missing","summary":"x"}
+    ));
+}

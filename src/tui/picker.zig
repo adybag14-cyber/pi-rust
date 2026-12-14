@@ -1,0 +1,568 @@
+//! Small searchable VT selector. Selection returns the original index, not
+//! a label interpreted as a slash command. Only used on a real fullscreen tty.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Keyboard = @import("terminal.zig").Keyboard;
+const render = @import("render.zig");
+const editor = @import("editor.zig");
+const Key = @import("keys.zig").Key;
+
+/// Preorder row numbers, with an exclusive end. Folding affects only this
+/// menu instance, not the saved conversation or current session.
+pub const Node = struct {
+    parent: ?usize,
+    end: usize,
+    folded: bool = false,
+    user_turn: bool = false,
+    tool_result: bool = false,
+    labeled: bool = false,
+};
+
+const Filter = enum {
+    all,
+    no_tools,
+    users,
+    labeled,
+
+    fn includes(self: Filter, node: Node) bool {
+        return switch (self) {
+            .all => true,
+            .no_tools => !node.tool_result,
+            .users => node.user_turn,
+            .labeled => node.labeled,
+        };
+    }
+
+    fn next(self: Filter) Filter {
+        return switch (self) {
+            .all => .no_tools,
+            .no_tools => .users,
+            .users => .labeled,
+            .labeled => .all,
+        };
+    }
+};
+
+/// The caller supplies rows newest first. Sorting and filtering must only
+/// ever change the index array, never the path-to-snapshot association.
+pub const Saved = struct {
+    named: bool,
+    path: []const u8,
+    offset: usize = 0,
+
+    fn earlier(rows: []const Saved, x: usize, y: usize) bool {
+        const a = rows[x].offset;
+        const b = rows[y].offset;
+        return if (a == b) x < y else a < b;
+    }
+};
+
+const Menu = struct {
+    labels: []const []const u8,
+    matches: []usize,
+    tree: ?[]Node = null,
+    saved: ?[]Saved = null,
+    named_only: bool = false,
+    show_paths: bool = false,
+    by_match: bool = false,
+    mode: Filter = .all,
+    checked: ?[]bool = null,
+    order: ?[]usize = null,
+    page: usize = 3,
+    count: usize = 0,
+    pos: usize = 0,
+    query: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn filter(self: *Menu) void {
+        self.pos = 0;
+        self.count = 0;
+        var hidden_until: usize = 0;
+        for (0..self.labels.len) |slot| {
+            const i = if (self.order) |order| order[slot] else slot;
+            const label = self.labels[i];
+            if (i < hidden_until) continue;
+            // Search the entire transcript, including collapsed branches.
+            if (self.tree) |nodes| {
+                if (!self.mode.includes(nodes[i])) continue;
+                if (self.len == 0 and self.mode == .all and nodes[i].folded) hidden_until = nodes[i].end;
+            }
+            if (self.saved) |rows| if (self.named_only and !rows[i].named) continue;
+            if (self.len > 0) {
+                const offset = std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) orelse continue;
+                if (self.saved) |rows| rows[i].offset = offset;
+            }
+            self.matches[self.count] = i;
+            self.count += 1;
+        }
+        if (self.saved) |rows| {
+            if (self.by_match and self.len != 0) std.mem.sortUnstable(usize, self.matches[0..self.count], @as([]const Saved, rows), Saved.earlier);
+        }
+    }
+
+    fn reorder(self: *Menu, up: bool) void {
+        const order = self.order orelse return;
+        const checked = self.checked orelse return;
+        // Only swap adjacent enabled models in the full, visible order.
+        // Never change a hidden selection while filtering.
+        if (self.len != 0 or self.count == 0 or !checked[order[self.pos]]) return;
+        var target = self.pos;
+        while (true) {
+            if (up) {
+                if (target == 0) return;
+                target -= 1;
+            } else {
+                if (target + 1 >= self.count) return;
+                target += 1;
+            }
+            if (checked[order[target]]) break;
+        }
+        std.mem.swap(usize, &order[self.pos], &order[target]);
+        self.filter();
+        self.pos = target;
+    }
+
+    fn toggleNamed(self: *Menu) void {
+        const selected = if (self.count > 0) self.matches[self.pos] else null;
+        self.named_only = !self.named_only;
+        self.filter();
+        if (selected) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse 0;
+    }
+
+    fn filterTree(self: *Menu, mode: Filter) void {
+        if (self.tree == null) return;
+        const row = if (self.count > 0) self.matches[self.pos] else 0;
+        self.mode = mode;
+        self.filter();
+        // Keep the original row when possible, otherwise move to the
+        // nearest remaining row at or after it (or the new last row).
+        while (self.pos + 1 < self.count and self.matches[self.pos] < row) self.pos += 1;
+    }
+
+    fn branch(self: *Menu, right: bool) void {
+        const tree = self.tree orelse return;
+        if (self.count == 0) return;
+        const row = self.matches[self.pos];
+        const node = &tree[row];
+        if (self.len == 0 and self.mode == .all and row + 1 < node.end and right == node.folded) {
+            const anchor = self.pos;
+            node.folded = !node.folded;
+            self.filter();
+            self.pos = anchor;
+            return;
+        }
+        if (right) {
+            if (self.pos + 1 < self.count and self.matches[self.pos + 1] < node.end) self.pos += 1;
+        } else {
+            var prev = self.pos;
+            const parent = node.parent orelse return;
+            while (prev > 0) {
+                prev -= 1;
+                const i = self.matches[prev];
+                if (i <= parent and tree[i].end > row) {
+                    self.pos = prev;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn draw(self: Menu, writer: *Io.Writer, width: usize) !void {
+        var head: [200]u8 = undefined;
+        var display: [40]u8 = undefined;
+        const label: []const u8 = if (self.tree != null)
+            @tagName(self.mode)
+        else if (self.saved != null)
+            try std.fmt.bufPrint(&display, "{s}{s}{s}", .{
+                if (self.by_match) "match" else "recent",
+                if (self.named_only) " named" else "",
+                if (self.show_paths) " paths" else "",
+            })
+        else
+            "";
+        const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] {s}{s}Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, label, if (label.len > 0) " " else "", self.query[0..self.len] });
+        try line(writer, prefix, width, false, "");
+        const first = @min(self.pos -| (self.page / 2), self.count -| self.page);
+        for (first..first + self.page) |i| {
+            try writer.writeByte('\n');
+            const index = if (i < self.count) self.matches[i] else null;
+            var gutter: []const u8 = "";
+            if (index) |row| if (self.tree) |nodes| {
+                const node = nodes[row];
+                gutter = if (node.end <= row + 1 or self.mode != .all or self.len != 0) "  " else if (node.folded) "+ " else "- ";
+            };
+            if (index) |row| if (self.checked) |checked| {
+                gutter = if (checked[row]) "[x] " else "[ ] ";
+            };
+            const text = if (index) |row| blk: {
+                if (self.show_paths) if (self.saved) |rows| break :blk rows[row].path;
+                break :blk self.labels[row];
+            } else "";
+            try line(writer, text, width, i == self.pos and self.count > 0, gutter);
+        }
+    }
+
+    // Labels may come from untrusted imported sessions. Strip controls even
+    // on narrow terminals; never split a UTF-8 scalar across frames.
+    fn line(w: *Io.Writer, label: []const u8, width: usize, active: bool, gutter: []const u8) !void {
+        try w.writeAll("\r\x1b[2K");
+        if (width <= 4) return;
+        try w.writeAll(if (active) "> " else "  ");
+        if (width <= 3 + gutter.len) return;
+        try w.writeAll(gutter);
+        var cells: usize = @min(width - 3 - gutter.len, 240);
+        var i: usize = 0;
+        while (i < label.len and cells > 0) {
+            const b = label[i];
+            const n = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            if (n > label.len - i) break;
+            const cost: usize = if (b >= 0x80 or b < 0x20 or b == 0x7f) 2 else 1;
+            if (cost > cells) break;
+            if (b <= 0x20) try w.writeByte(' ') else try render.safeText(w, label[i..][0..n]);
+            cells -= cost;
+            i += n;
+        }
+    }
+
+    fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
+        self.len = 0;
+        self.mode = .all;
+        self.named_only = false;
+        self.show_paths = false;
+        self.by_match = false;
+        self.filter();
+        self.pos = @min(initial, self.count -| 1);
+        var first = true;
+        while (true) {
+            if (io) |channel| {
+                var buf: [8192]u8 = undefined;
+                var writer = Io.Writer.fixed(&buf);
+                if (!first) try writer.print("\x1b[{d}A", .{self.page});
+                try self.draw(&writer, width);
+                try render.writeAll(channel, writer.buffered());
+                first = false;
+            }
+            const b = try reader.takeByte();
+            if (self.order != null) switch (b) {
+                0x10 => { // This menu contains only the active provider.
+                    const checked = self.checked.?;
+                    @memset(checked, std.mem.indexOfScalar(bool, checked, false) != null);
+                    continue;
+                },
+                0x13 => {
+                    if (self.count > 0) return self.matches[self.pos];
+                    continue;
+                },
+                else => {},
+            };
+            if (self.saved != null) switch (b) {
+                0x0e => {
+                    self.toggleNamed();
+                    continue;
+                },
+                0x10 => {
+                    self.show_paths = !self.show_paths;
+                    continue;
+                },
+                0x13 => {
+                    self.by_match = !self.by_match;
+                    self.filter();
+                    continue;
+                },
+                else => {},
+            };
+            switch (b) {
+                3, 4 => return null,
+                '\r', '\n' => if (self.count > 0) return self.matches[self.pos],
+                0x01, 0x18 => {
+                    if (self.checked) |checked| {
+                        @memset(checked, b == 0x01);
+                    } else if (b == 0x01) self.filterTree(.all);
+                },
+                0x14 => self.filterTree(.no_tools),
+                0x0c => self.filterTree(.labeled),
+                0x0f => self.filterTree(self.mode.next()),
+                0x15 => {
+                    if (self.tree != null and self.len == 0) {
+                        self.filterTree(.users);
+                        continue;
+                    }
+                    self.len = 0;
+                    self.filter();
+                },
+                8, 127 => {
+                    self.len = @import("grapheme.zig").previous(self.query[0..self.len], self.len);
+                    self.filter();
+                },
+                0x1b, '\t', 0x10, 0x0e => {
+                    var shortcut: ?Key = null;
+                    const action: editor.Action = switch (b) {
+                        0x1b => try editor.escape(reader, &shortcut),
+                        0x10 => .older,
+                        else => .newer,
+                    };
+                    switch (action) {
+                        .older => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
+                        .newer => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
+                        .home, .buffer_home => self.pos = 0,
+                        .end, .buffer_end => self.pos = self.count -| 1,
+                        .reorder_up, .reorder_down => self.reorder(action == .reorder_up),
+                        .page_up => self.pos -|= self.page,
+                        .page_down => self.pos = @min(self.pos + self.page, self.count -| 1),
+                        .left, .right, .previous_word, .next_word => self.branch(action == .right or action == .next_word),
+                        .paste => {
+                            // Consume the entire block. A pasted Enter must
+                            // neither confirm a choice nor start a new task.
+                            const discarded = try editor.pasted(reader, a, 8 * 1024 * 1024);
+                            a.free(discarded);
+                        },
+                        else => {},
+                    }
+                },
+                else => {
+                    if (b == ' ') {
+                        if (self.checked) |checked| {
+                            if (self.count > 0) {
+                                const row = self.matches[self.pos];
+                                checked[row] = !checked[row];
+                            }
+                            continue;
+                        }
+                    }
+                    if (b < 0x20) continue;
+                    const n = std.unicode.utf8ByteSequenceLength(b) catch return error.InvalidInput;
+                    var bytes: [4]u8 = undefined;
+                    bytes[0] = b;
+                    for (bytes[1..n]) |*v| v.* = try reader.takeByte();
+                    if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
+                    if (self.len + n > self.query.len) continue;
+                    @memcpy(self.query[self.len..][0..n], bytes[0..n]);
+                    self.len += n;
+                    self.filter();
+                },
+            }
+        }
+    }
+};
+
+pub fn select(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize) !?usize {
+    return selectMenu(a, io, reader, title, labels, initial, .flat);
+}
+
+pub const Layout = union(enum) {
+    flat,
+    tree: []Node,
+    saved: []Saved,
+    // Scratch flags. The caller commits only after a non-null result.
+    checklist: []bool,
+    models: struct { enabled: []bool, order: []usize },
+};
+
+pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
+    const tree = if (layout == .tree) layout.tree else null;
+    const saved = if (layout == .saved) layout.saved else null;
+    if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
+    const checked = switch (layout) {
+        .checklist => layout.checklist,
+        .models => layout.models.enabled,
+        else => null,
+    };
+    const order = if (layout == .models) layout.models.order else null;
+    if (order) |rows| {
+        if (rows.len != labels.len) return error.InvalidPickerSelection;
+        const seen = try a.alloc(bool, rows.len);
+        defer a.free(seen);
+        @memset(seen, false);
+        for (rows) |i| {
+            if (i >= seen.len or seen[i]) return error.InvalidPickerSelection;
+            seen[i] = true;
+        }
+    }
+    if (checked) |marks| if (marks.len != labels.len) return error.InvalidPickerSelection;
+    if (tree) |nodes| {
+        if (nodes.len != labels.len) return error.InvalidPickerTree;
+        for (nodes, 0..) |*node, i| {
+            if (node.end <= i or node.end > nodes.len) return error.InvalidPickerTree;
+            if (node.parent) |p| if (p >= i or nodes[p].end < node.end) return error.InvalidPickerTree;
+            node.folded = false;
+        }
+    }
+    if (labels.len == 0) {
+        try render.printLine(io, "No matching entries.");
+        return null;
+    }
+    const matches = try a.alloc(usize, labels.len);
+    defer a.free(matches);
+    var menu = Menu{ .labels = labels, .matches = matches, .tree = tree, .checked = checked, .saved = saved, .order = order };
+    const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
+    var restore = true;
+    defer if (restore) keyboard.restore() catch {};
+    menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
+    try render.printLine(io, title);
+    if (order != null) {
+        try render.printLine(io, "Alt+Up/Down reorder (clear filter) | Ctrl+P toggle provider | Ctrl+S apply");
+        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
+    }
+    if (saved != null) {
+        try render.printLine(io, "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
+        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
+    }
+    if (tree != null) {
+        try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
+        try render.printLine(io, "Ctrl+A all | T no tools | U users | L labels | O cycle");
+        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
+    }
+    try render.printLine(io, if (checked != null) "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel" else "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
+    const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
+    keyboard.restore() catch return error.TerminalRestoreFailed;
+    restore = false;
+    try render.writeAll(io, "\n");
+    return choice;
+}
+
+test "picker searches by original index, handles Unicode edits and ignores pasted keys" {
+    var indices: [4]usize = undefined;
+    var menu = Menu{ .labels = &.{ "alpha", "two - bravo", "two - charlie", "delta" }, .matches = &indices };
+    var r = Io.Reader.fixed("TwO\u{03bb}\x7f\x1b[B\x1b[200~\r/quit\x1b[201~\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &r, null, 80, 0));
+    var q = Io.Reader.fixed("\x15\x1b[A\r");
+    try std.testing.expectEqual(@as(?usize, 3), try menu.choose(std.testing.allocator, &q, null, 80, 0));
+    var cancel = Io.Reader.fixed("zz\r\x03");
+    try std.testing.expectEqual(@as(?usize, null), try menu.choose(std.testing.allocator, &cancel, null, 80, 1));
+}
+
+test "picker renders only owned frame controls, clips labels and contains line breaks" {
+    const bad = "a\nb\tc\x1b[2J\u{202e} hidden";
+    var indices: [1]usize = undefined;
+    var menu = Menu{ .labels = &.{bad}, .matches = &indices };
+    menu.filter();
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try menu.draw(&w, 60);
+    const text = w.buffered();
+    try std.testing.expectEqual(@as(usize, 3), std.mem.countScalar(u8, text, '\n'));
+    try std.testing.expect(std.mem.indexOf(u8, text, "a b c") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\u{202e}") == null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+}
+
+test "folded tree selection maps to saved rows and search ignores folds" {
+    var indices: [6]usize = undefined;
+    var tree = [_]Node{
+        .{ .parent = null, .end = 5 },
+        .{ .parent = 0, .end = 3 },
+        .{ .parent = 1, .end = 3 },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = 3, .end = 5 },
+        .{ .parent = null, .end = 6 },
+    };
+    var menu = Menu{ .labels = &.{ "first", "left", "hidden", "right", "visible", "second" }, .matches = &indices, .tree = &tree };
+    var nav = Io.Reader.fixed("\x1b[D\x1b[D\x1b[B\x1b[C\r");
+    try std.testing.expectEqual(@as(?usize, 4), try menu.choose(std.testing.allocator, &nav, null, 80, 2));
+    try std.testing.expect(tree[1].folded);
+    var search = Io.Reader.fixed("hidden\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &search, null, 80, 0));
+    var unfold = Io.Reader.fixed("\x1b[C\x1b[C\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &unfold, null, 80, 1));
+    try std.testing.expect(!tree[1].folded);
+    var paged = Io.Reader.fixed("\x1b[6~\x1b[6~\x1b[5~\r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &paged, null, 80, 0));
+}
+
+test "checklist toggles only filtered rows and ignores pasted toggle or submit" {
+    var indices: [3]usize = undefined;
+    var flags = [_]bool{ true, true, false };
+    var menu = Menu{ .labels = &.{ "alpha", "beta", "gamma" }, .matches = &indices, .checked = &flags };
+    var keys = Io.Reader.fixed("ta \x15ga\x1b[200~ \r\x1b[201~ \r");
+    try std.testing.expectEqual(@as(?usize, 2), try menu.choose(std.testing.allocator, &keys, null, 80, 0));
+    try std.testing.expectEqualSlices(bool, &.{ true, false, true }, &flags);
+}
+
+test "tree filters use typed metadata, reveal folded branches and return original IDs" {
+    var indices: [5]usize = undefined;
+    var tree = [_]Node{
+        .{ .parent = null, .end = 5, .user_turn = true, .folded = true },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = 1, .end = 5, .tool_result = true },
+        .{ .parent = 2, .end = 5, .user_turn = true, .labeled = true },
+        .{ .parent = 3, .end = 5 },
+    };
+    var menu = Menu{ .labels = &.{ "root", "user labeled impostor", "tool", "middle", "last" }, .matches = &indices, .tree = &tree };
+    for ([_]struct { []const u8, usize }{
+        .{ "\x0c\r", 3 }, // labeled only
+        .{ "\x15\x1b[B\r", 3 }, // users
+        .{ "\x14\x1b[B\x1b[B\r", 3 }, // no tool results
+        .{ "\x0f\x0f\x0f\r", 3 }, // cycle
+        .{ "\x0c\x01\r", 0 }, // reset; original fold retained
+        .{ "mid\x0c\r", 3 }, // query and filter combined
+    }) |case| {
+        var keys = Io.Reader.fixed(case[0]);
+        try std.testing.expectEqual(case[1], (try menu.choose(std.testing.allocator, &keys, null, 80, 0)).?);
+    }
+    try std.testing.expect(tree[0].folded);
+}
+
+test "model checklist supports transient all and none shortcuts" {
+    var indices: [3]usize = undefined;
+    var flags = [_]bool{ true, false, false };
+    var menu = Menu{ .labels = &.{ "alpha", "beta", "gamma" }, .matches = &indices, .checked = &flags };
+    var keys = Io.Reader.fixed("\x01\r");
+    _ = try menu.choose(std.testing.allocator, &keys, null, 80, 0);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &flags);
+    keys = Io.Reader.fixed("\x18beta \r");
+    _ = try menu.choose(std.testing.allocator, &keys, null, 80, 0);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &flags);
+}
+
+test "saved session toggles preserve identity, rank literal matches and never search paths" {
+    const t = std.testing;
+    var labels = [_][]const u8{ "unnamed   pin", "repin", "pin-older", "pin-oldest" };
+    var rows = [_]Saved{
+        .{ .named = false, .path = "unique/file" },
+        .{ .named = true, .path = "two" },
+        .{ .named = true, .path = "three\x1b[2J" },
+        .{ .named = true, .path = "four" },
+    };
+    var indices: [4]usize = undefined;
+    var menu = Menu{ .labels = &labels, .matches = &indices, .saved = &rows };
+    for ([_]struct { []const u8, ?usize }{
+        .{ "PIN\r", 0 },
+        .{ "\x0epin\r", 1 },
+        .{ "pin\x13\r", 2 },
+        .{ "\x13pin\x1b[B\x0e\r", 3 },
+        .{ "pin\x13\x13\r", 0 },
+        .{ "\x10unique\r\x03", null },
+        .{ "pin\x13\x10\r", 2 },
+    }) |case| {
+        var r = Io.Reader.fixed(case[0]);
+        try t.expectEqual(case[1], try menu.choose(t.allocator, &r, null, 80, 0));
+    }
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try menu.draw(&w, 80);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "match paths") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "three") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2J") == null);
+}
+
+test "model order skips disabled choices, cannot reorder hidden rows and rejects pasted controls" {
+    const t = std.testing;
+    var indices: [4]usize = undefined;
+    var flags = [_]bool{ true, false, true, true };
+    var order = [_]usize{ 2, 1, 0, 3 };
+    var menu = Menu{ .labels = &.{ "a", "b", "c", "d" }, .matches = &indices, .checked = &flags, .order = &order };
+    var keys = Io.Reader.fixed("\x1b[1;3B\x13");
+    try t.expectEqual(@as(?usize, 2), try menu.choose(t.allocator, &keys, null, 80, 0));
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, &order);
+    keys = Io.Reader.fixed("\x1b[200~\x10\x13\x1b[201~\r");
+    try t.expectError(error.InvalidPaste, menu.choose(t.allocator, &keys, null, 80, 0));
+    keys = Io.Reader.fixed("d\x1b[1;3A\x1b[200~ \r\x1b[201~\r");
+    try t.expectEqual(@as(?usize, 3), try menu.choose(t.allocator, &keys, null, 80, 0));
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, &order);
+    try t.expect(!flags[1]);
+    keys = Io.Reader.fixed("\x10\x10\r");
+    _ = try menu.choose(t.allocator, &keys, null, 80, 0);
+    try t.expectEqualSlices(bool, &.{ false, false, false, false }, &flags);
+}

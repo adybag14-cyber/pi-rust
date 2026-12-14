@@ -1,209 +1,346 @@
 # pi-zig
 
-A **Zig 0.16.0** rewrite of the core of [earendil-works/pi](https://github.com/earendil-works/pi) — a coding-agent harness as a **single native binary**.
+A native **Zig 0.16.0** coding assistant based on [earendil-works/pi](https://github.com/earendil-works/pi). The repository name is historical: the executable and library use Zig, not Rust. A single `pi` executable runs without Node, Python or an external search program. This is a **partial, independent port**, not an official Pi release or a source-compatible TypeScript SDK. See the [compatibility and verification notes](docs/zig-port-verification.md) before using it with existing Pi data.
 
-This is a **full structural port** of the recognizable coding-agent surface (tools, multi-provider AI, sessions, context/skills/prompts/settings, CLI modes, packages), not a minimal subset. TypeScript extension hosts, OAuth browser flows, and the differential TUI renderer are intentionally simplified to native equivalents.
+See the [14 December integration report](docs/pi-zig-integration-20261214.md) for the Windows test profiles, hosted Linux and macOS results, source pins, package checks and remaining differences.
 
-## Requirements
+## Build and try it offline
 
-- **Zig 0.16.0** (required — uses 0.16 process/Io/HTTP APIs)
-
-```text
-zig version   # must report 0.16.0
-```
-
-## Build / test
-
-```bash
+```sh
+zig version                          # 0.16.0
 zig build
-zig build test
+zig build test                       # native unit tests
+zig build check                      # unit + executable tests; Python 3.10+ for tests only
 ```
 
-Binary: `zig-out/bin/pi` (or `pi.exe` on Windows).
-
-### Cross-compile
-
-```bash
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-windows-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-windows-gnu
-zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
-zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos
-```
-
-### GitHub Releases
-
-CI builds and tests on Linux, Windows, and macOS.
-
-Tagged releases (`v*`) publish multi-arch binaries via GitHub Actions:
-
-| Asset | Platform |
-|-------|----------|
-| `pi-x86_64-linux` | Linux x86_64 |
-| `pi-aarch64-linux` | Linux aarch64 |
-| `pi-x86_64-windows.exe` | Windows x86_64 |
-| `pi-aarch64-windows.exe` | Windows aarch64 |
-| `pi-x86_64-macos` | macOS Intel |
-| `pi-aarch64-macos` | macOS Apple Silicon |
-
-```bash
-# create and push a release tag
-git tag v0.2.0
-git push origin v0.2.0
-# or: Actions → Release → Run workflow → tag v0.2.0
-```
-
-## Packages (source layout)
-
-Single binary `pi`, library module `pi_zig` from `src/root.zig`:
-
-| Package | Path | Role |
-|---------|------|------|
-| config | `src/config.zig` | APP_NAME, `~/.pi/agent`, env vars, session dirs |
-| ai | `src/ai/` | Providers, OpenAI / Anthropic / Google / mock clients |
-| agent | `src/agent/` | Tools, agent loop, JSONL sessions, compaction |
-| tui | `src/tui/` | ANSI colors + simple terminal render helpers |
-| coding_agent | `src/coding_agent/` | CLI args, context, skills, prompts, settings, slash, modes, export, packages |
-
-### AI providers (`src/ai/`)
-
-| Module | Notes |
-|--------|--------|
-| `providers.zig` | Catalog + env key resolution |
-| `openai.zig` | OpenAI-compatible chat completions + tools |
-| `anthropic.zig` | Messages API (`x-api-key`, `anthropic-version`, tool_use) |
-| `google.zig` | `generateContent` text path |
-| `mock.zig` | Scripted responses from JSON |
-
-Env keys: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `PI_API_KEY`, plus `OPENAI_BASE_URL`, `PI_MODEL`, `PI_PROVIDER`, `PI_MOCK_SCRIPT`, `PI_AGENT_DIR`, `PI_SESSION_DIR`.
-
-### Tools (all 7)
-
-| Tool | Purpose |
-|------|---------|
-| `read` | Read file |
-| `write` | Write file (creates parents) |
-| `edit` | Exact string replace (unique match) |
-| `bash` | Shell command (`cmd.exe /C` on Windows, `sh -c` elsewhere) |
-| `grep` | Walk + substring search (`pattern`, `path`, `glob`, `ignoreCase`, `limit`) |
-| `find` | Glob-like `*` / `**` matcher (`pattern`, `path`, `limit`) |
-| `ls` | List directory (`path`, `limit`) |
-
-Allowlist / exclude via `--tools` / `--exclude-tools` / `--no-tools`. Schemas are generated only for enabled tools.
-
-### Session
-
-- JSONL: header + messages (`id`, `parentId`, `role`, `content`, `toolCalls`, `toolCallId`)
-- Auto-save under `~/.pi/agent/sessions/<cwd-hash>/` (or `--session-dir`)
-- `--continue` most recent, `--session` path/id, `--fork`
-- Branch tip + `/tree`, `/compact` (keep last N, summarize rest)
-- `/export` or `--export` → simple HTML transcript
-
-### Context / skills / prompts / settings
-
-- Walk `AGENTS.md` / `CLAUDE.md` from cwd + global `~/.pi/agent`
-- `SYSTEM.md` replaces default system prompt; `APPEND_SYSTEM.md` appends
-- Skills: `SKILL.md` under `~/.pi/agent/skills`, `.pi/skills`, `.agents/skills`, and package `skills/`
-- Prompt templates: `~/.pi/agent/prompts/*.md` and `.pi/prompts/*.md` with `{{var}}` expansion
-- `settings.json` merge (global + project): model, provider, tools, max_turns
-
-### Modes
-
-| Mode | Behavior |
-|------|----------|
-| text (default) | Interactive REPL or `-p` final text |
-| json (`--mode json`) | JSON lines: `user`, `assistant`, `tool_call`, `tool_result`, `done` |
-| rpc (`--mode rpc`) | JSONL stdin `{id,method,params}` → `prompt` / `ping` / `quit` |
-
-### Packages
-
-```bash
-pi install path:./local-pkg
-pi list
-pi remove <name>
-```
-
-Records paths under `~/.pi/agent/packages.json`. Packages may contain conventional `skills/` (and `prompts/`) directories.
-
-### Slash commands (interactive)
-
-`/help` `/quit` `/exit` `/session` `/new` `/name` `/model` `/compact` `/export` `/import` `/fork` `/clone` `/tree` `/reload` `/hotkeys` `/changelog` `/copy` `/login` `/logout` `/settings` `/resume`
-
-### CLI flags (upstream surface)
-
-```
--h/--help -v/--version -p/--print --mode text|json|rpc
--c/--continue -r/--resume --provider --model --api-key
---system-prompt --append-system-prompt --name/-n
---no-session --session --session-dir --fork
---tools/-t --exclude-tools/-xt --no-tools/-nt --no-builtin-tools
---thinking --export --skill --no-skills
---prompt-template --no-prompt-templates --no-context-files/-nc
---list-models --verbose --offline --approve/-a --no-approve
---mock-script @file messages...
-```
-
-## Examples
-
-### Offline print mode (mock)
+Use `-Dpython=python3` to choose the interpreter. The binary is `zig-out/bin/pi` (`pi.exe` on Windows). Add its directory to your path for the examples below, or run `zig build run -- --help`. For a deterministic demo, save this as `answers.json`:
 
 ```json
-[
-  {
-    "content": "Writing a file.",
-    "tool_calls": [
-      {
-        "id": "c1",
-        "name": "write",
-        "arguments": "{\"path\":\"out.txt\",\"content\":\"hello from pi\"}"
-      }
-    ]
-  },
-  { "content": "Done.", "tool_calls": [] }
-]
+[{"content":"Hello from the offline fixture."}]
 ```
 
-```bash
-./zig-out/bin/pi -p --mock-script mock.json "write a file"
+```sh
+pi --offline --mock-script answers.json --no-tools --no-session -p "hello"
+pi --list-models
+pi --help
 ```
 
-### Live API
+`PI_OFFLINE=1`, `true` or `yes` is equivalent to `--offline` in this port: provider calls require a script. A scripted response is consumed per model turn. Running out of answers is an error. **Offline selects a mock provider, not a sandbox.** The default tools are `read,bash,edit,write`. They run automatically with the OS privileges of the process, including absolute paths and shell access. Do not run untrusted scripts or prompts with these defaults. `--no-tools` disables built-in tools. `--read-only --tools '*'` enables only `read,grep,find,ls`; this does not restrict file paths, prevent session saves, or keep file contents out of a request. Use an isolated account or sandbox when appropriate.
 
-```bash
-export OPENAI_API_KEY=sk-...
-./zig-out/bin/pi -p "List files using tools"
-./zig-out/bin/pi --provider anthropic -p "hello"
-./zig-out/bin/pi --provider google -p "hello"
+From this repository root, try an offline tool round trip that checks the result rather than only printing a scripted success:
+
+```sh
+pi --offline --mock-script examples/offline-read.json --tools read --no-session --stream -p "Check the title"
 ```
 
-### Sessions
+[The example](examples/offline-read.json) requires exactly one advertised tool, inspects the first line of this README and verifies the tool-call ID and returned content. Scripts are bounded to 4 MiB and validated in full before the first tool executes. Per turn use `content` or `chunks` (joined unless streaming), optional `tool_calls` with object or JSON-string arguments, and optional `usage`. The `expect` fields check `streaming`, `message_count` (including system), `system_contains` (first system message), `continuations` (count only), an ordered `roles` suffix, `last_contains`, `last_tool_call_id`, `last_is_error`, `last_images` or the exact advertised `tools`. Mismatches report a category, not the private request. A scripted `failure` can simulate `rate_limit`, `unavailable` or `interrupted` after provisional chunks, without network access. Such a step never releases tool calls.
 
-```bash
-./zig-out/bin/pi -p --session ./my.jsonl --mock-script mock.json "hello"
-./zig-out/bin/pi -c -p "continue that thought"
+For an opt-in, offline version of Pi's multi-prompt print mode:
+
+```sh
+pi --mock-script examples/offline-sequence.json --no-session --prompt-sequence "Remember cobalt" "Which colour?"
 ```
 
-## Comparison to upstream pi
+The [fixture](examples/offline-sequence.json) checks the conversation layout and prints `Cobalt.`; the response is scripted, not inferred. With `--prompt-sequence`, each of 1–64 positional arguments is a prompt in one session. Only the first gets stdin, labelled attachments and template prefixes (joined with newlines). Each input is expanded and validated before the first request. Plain text prints the last reply; `--stream`, `--verbose` or `--mode json` shows earlier output too. Pi events use one session header. Errors stop the sequence and completed turns remain saved unless `--no-session` is set. All prompts and retries share `--max-turns`. This switch requires an explicit `--mock-script`, disables tools and rejects `--tools`. Normal invocations still join positional arguments as one prompt; they do not incur multiple provider calls just because words were unquoted.
 
-| Upstream pi | pi-zig |
-|-------------|--------|
-| TypeScript monorepo (pi-ai, pi-tui, extensions, packages) | Single Zig binary, stdlib only |
-| Full TUI + differential renderer | ANSI helpers + line-oriented REPL |
-| Multi-provider catalog, OAuth, subscriptions | OpenAI / Anthropic / Google HTTP + mock (API keys / credentials file) |
-| TS extensions + MCP | Not supported — use packages for skills/prompts |
-| Tree session UI, share, rich HTML export | JSONL tree + tip + simple HTML |
-| Permission popups, plan mode, sub-agents | Omitted (upstream core also omits MCP/sub-agents/plan mode) |
-| Project trust UI | `--approve` / `--no-approve` load or skip project `.pi` resources |
+## Models and input
 
-### Honest remaining deltas (not advertised as shipped)
+- Choose `--provider openai|anthropic|google` and `--model ID`, or a combined `--model provider/ID`. The bundled catalog is a short list, not a live query. Switching models within a session stays on the same provider.
+- Use the matching `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`. The generic override `PI_API_KEY` applies across providers; prefer provider-specific keys. `PI_PROVIDER` and `PI_MODEL` supply defaults. `PI_MOCK_SCRIPT` overrides provider selection.
+- OpenAI defaults to Responses. OpenAI-compatible custom URLs default to Chat Completions. Override via `--api openai-responses` or `--api openai-completions`. Custom endpoints require HTTPS or loopback and an explicit key. Prefer `--provider openai --base-url URL --api-key-env MY_LOCAL_KEY` to supplying credentials on the command line. With `OPENAI_BASE_URL` in the environment, a key variable also requires an explicit `--base-url`. Requests do not follow redirects.
+- `-p` runs once. Piped stdin is prepended to the prompt; use `-i` for a scripted interactive session. Attach UTF-8 text or an image with `@file` (2 MiB per file). The combined CLI input text including labels and separators is limited to 8 MiB; print and JSON also check the expanded prompt text against the same limit. Put literal option-like text after `--`. `--stream` emits incremental text from provider SSE. `--mode json` emits compact native JSONL events. Entry events carry `entryId` and optional `parentId`, distinct from a tool call’s `id`. Known `usage` is reported once on each `assistant` event, not on `done` or `text_delta`. A delta’s `timestamp` is the attempt start time in epoch milliseconds, not chunk latency. `durationMs` excludes retries and tool time. Add `--event-format pi` for a Pi-style session header and agent, turn, message and tool lifecycle events. `--max-turns N` caps provider calls, not wall time or token cost.
+- `--tools +grep,+find,+ls` extends the selected set. `--exclude-tools bash` excludes tools after selection. Tool filters apply to both advertised schemas and execution. Use one `--tools` selector. Repeated `--exclude-tools` lists accumulate; a pattern which matches no built-in is an error, not silent permission to run it. A missing argument cannot consume a following short restriction such as `-nt`. JavaScript extensions (`-e`, `--extension`) are rejected before loading the file.
+- File tools treat a leading `@` as part of the filename (e.g. `@types/global.d.ts`). `read` supports one-based offset and limit. `edit` accepts `edits:[{oldText,newText}]` against one original file; changes must be unique and non-overlapping. Unchanged ranges retain their original spelling and BOM. New lines adopt the edited line's style; see the CR/LF seam exception and optional compatibility matching below. `grep` supports `literal`, `ignoreCase`, `glob`, `context` and a bounded byte-oriented regex subset. This includes anchors, groups, alternation, `(?:...)`, `\b`/`\B`, counted repeats (`{n}`, `{n,m}`, `{n,}`) and lazy forms. A pattern is limited to 512 bytes and 1,536 compiled states; regex evaluation has a shared 134,217,728-state visit limit per search, reported as an error on exhaustion. Use `literal` for exact strings. Case folding and word boundaries are ASCII; dot and character classes match bytes, not Unicode scalars. Search globs for `find` and `grep` support `*`, `?` (one Unicode scalar), `**` as a whole component, ASCII classes (`[a-z]`, `[!0-9]`) and alternatives such as `src/**/*.{ts,tsx}`. A basename alone matches at any depth; a path matches from the search directory. `find` folds ASCII case unless the pattern contains an uppercase character and accepts absolute patterns for paths in the walk. `grep` globs are case-sensitive, can start with `!` to exclude, and apply to directory walks, not a single explicit file. Windows accepts either separator; on POSIX a backslash escapes the next character. Glob limits: 2,048 bytes, eight brace expansions per branch, 64 resulting patterns and 134,217,728 visits per search. Ignore rules and tool permission selectors retain their simpler syntax.
 
-- No browser OAuth / subscription login flows (use `/login provider key` or env API keys).
-- No TypeScript extension host, themes marketplace, or npm/git package lifecycle.
-- No pixel-perfect differential TUI; REPL is line-oriented.
-- Google path is text-oriented; OpenAI + Anthropic carry full tool calling.
-- Every **advertised** help flag, package subcommand, and slash command has a real handler (no stub no-ops).
+Successful edits provide a bounded, context-free preview of the submitted spans: up to 8 KiB, 512 bytes of text per line. This is not an applicable patch. See `tool_execution_end.result.details` in typed RPC or Pi events; compact JSON puts `diff`, `firstChangedLine` and `truncated` on the tool result. Use `--verbose` to view previews in a terminal. The preview is not appended to the model’s tool result or saved as a second copy. The original edit **arguments** may still contain sensitive content.
 
-## License
+Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. On Windows, the shell path comes from the OS system directory rather than the project or user-configurable shell lookup. The child environment defaults `POWERSHELL_TELEMETRY_OPTOUT` to `1` if unset, including for commands invoking `pwsh`. Explicit values are preserved; no process-wide or machine settings change. The CLI omits its five provider-key variables and the selected key variable from the child environment, but the shell can still access other environment variables and local files. The optional `timeout` in seconds covers waiting for command output; it is not a process-tree lifetime guarantee. Each stream has a 1 MiB capture limit, with a bounded text tail returned to the model. Text-mode output replaces unsafe control characters. `NO_COLOR` or `TERM=dumb` disables renderer colors.
 
-MIT (aligned with upstream pi).
+`--max-output-tokens 500` or global `{"maxOutputTokens":500}` requests a ceiling for each provider call, limited by the selected catalog model’s `maxTokens`. The CLI takes precedence over global settings; projects cannot raise the limit. The request uses `max_output_tokens` (Responses), `max_completion_tokens` (Chat Completions), `max_tokens` (Messages) or `generationConfig.maxOutputTokens` (Gemini). Without a setting, Messages still requests 8192 and the others retain provider defaults. Older compatible gateways may reject the field. This is not a spending limit: it does not cap input, the number of calls, or what a service bills. Scripted replies are never truncated.
+
+For HTTP model responses, tool calls require an unambiguous completion marker: Chat `finish_reason: tool_calls`, Responses `status: completed`, Anthropic `stop_reason: tool_use` or Google `finishReason: STOP`. A text-only compatibility response may omit its marker. Partial, conflicting, refused or failed completions do not release tool calls. This validates protocol framing, not the intent of a well-formed request. Restrict tools before using a model.
+
+## Retry policy
+
+`--request-timeout-ms 30000` asks Pi to cancel an individual model attempt after 30 seconds. The optional limit is 1 to 3,600,000 ms; it is not a total turn deadline. Timeouts are not retried. Cancellation joins the current request before the next one can start. OS, client or output operations that cannot be interrupted may delay the return. Cancelling cannot retract transmitted data or guarantee that a provider stops billing.
+
+`--max-request-bytes N` caps the serialized HTTP JSON body of every model attempt, including tool definitions, prior messages and encoded attachments. The lower of this cap and the selected model’s `inputLimits.maxRequestBytes` applies before opening a socket. `inputLimits.images.maxPerRequest` also applies to all messages combined. These checks do not replace global image restrictions, cap memory while preparing a request, count HTTP headers or enforce billing limits. Scripted replies have no HTTP body. Inspect the effective byte limit with `/settings` or RPC `get_state`.
+
+`--list-models --mode json` includes published `thinkingLevelMap` and input limits when available. In RPC `get_available_thinking_levels`, `modelLevels` reports known catalog support (omitted if unknown); `levels` remains the CLI’s list of prompt-guidance levels, not a guarantee of provider-side effort. The published projection excludes image resize settings, credentials and URLs.
+
+No automatic provider retries by default. Opt in with `--retries 2 --retry-delay-ms 2000`, global `{"retry":{"enabled":true,"maxRetries":2,"baseDelayMs":2000}}`, or RPC `set_auto_retry`. Trusted project settings cannot turn retries on. Attempts count against `--max-turns`. Retrying a request can increase cost. The limit is five retries per model call with exponential backoff capped at 60 seconds. Only explicit 429 and provider-unavailable status responses are eligible. Timeouts, authorization errors, partial streams and malformed responses are not replayed. A service-specified `Retry-After` stops automatic replay; the caller should respect that cooldown. During async RPC backoff, `abort_retry` cancels the pending attempt without starting another request.
+
+A provider rejection or abort before a completed assistant response removes the pending input from the local context, so the next prompt cannot silently replay it. This does not retract data already sent to a provider. Completed tool batches stay in the transcript, and their effects are not rolled back. Pi-style events close the tool turn before a subsequent request or retry; an immediate rejection still emits a separate failed turn. If Pi detects a failed write while emitting Pi events, compact JSON, verbose output or streamed text, it stops scheduling further tools and requests. Closing a pipe is not an abort request: detection requires a write attempt and cannot interrupt a running tool. The interactive REPL reports transient failures and accepts another prompt; one-shot mode still returns a nonzero exit code.
+
+## Explicit image input
+
+Attach a local PNG, JPEG, GIF or WebP on the command line (`@picture.png`), or use the Pi `images` array on `prompt`, `steer` or `follow_up` RPC requests. For each item, supply `type: "image"`, `mimeType` and standard base64 `data`. No URLs are fetched. The transport checks the encoded data, MIME signature and limits, not full image validity. The service and selected model must support the format. No resizing or metadata stripping occurs: send only images you intend the selected provider to see.
+
+Limit: 4 images, 2 MiB each, 4 MiB combined per input; 16 MiB encoded across one active run. Raw image inputs accompany the current run and its tool/queued turns only; native history, transcript exports and events use an omission marker. Reattach on a later prompt if needed. `--no-images` or global `{"images":{"blockImages":true}}` prevents image submission, even when a project tries to override it. This is not a content filter for text or shell tools.
+
+## Local model catalog and cycling
+
+`pi --offline --list-models --mode json` prints one descriptor per line without using a provider or credentials. It includes the 82 chat entries under OpenAI Responses, Anthropic Messages and Google Generative AI in [Pi AI 1.10.0](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.10.0), plus native defaults and the scripted provider. This is a pinned, offline **metadata** snapshot, not a guarantee that a given model, feature, quota or price is available. The package version matches the comparison checkout; the release archive does not identify a git commit. The optional `cost` object is catalog pricing per million tokens, never substituted for recorded usage. To reproduce: `python3 tools/project_pi_models.py --check pi-ai-1.10.0.tgz` verifies the registry SHA-512 and projects JSON only. See [license](LICENSES/pi.txt).
+
+Custom descriptors may specify `input` (`["text"]` or `["text","image"]`), `reasoning`, `contextWindow`, `maxTokens` and `cost`. Text-only declarations block image requests, including after a model change. `--no-images` always wins. Prices and limits of first-party presets are not attributed to endpoints overridden via `--base-url`. The JSON inventory and RPC never report custom endpoint URLs or credentials.
+
+`--models 'gpt-4o:low,gpt-4o-mini:high'` or the `enabledModels` array in settings defines an ordered, deduplicated cycle on the active provider. Use `/models`, `/cycle-model [previous]`, or RPC `cycle_model`. Exact IDs, `provider/id`, simple `*` / `?` globs and case-insensitive partial matches are supported. A nonempty scope with no match fails. Model choices can append a prompt-guidance level; an explicit `--thinking` wins at startup. `--list-models` is a local query and does not check entitlement.
+
+Native RPC also accepts `get_scoped_models`, `reset_scoped_models` and an ordered, exact-ID replacement:
+```json
+{"type":"set_scoped_models","provider":"openai","models":[{"modelId":"gpt-4o-mini","thinkingLevel":"low"},{"modelId":"gpt-4o"}]}
+```
+Only the current provider's startup catalog is eligible. Empty, duplicate, unknown or malformed entries reject the whole change; no globs or credential changes. Reset restores startup order, not a new catalog. Neither operation switches the active model, persists settings or contacts the provider. To cycle backwards use `{"type":"cycle_model","direction":"previous"}`. Scope and active model changes require an idle worker and empty queue.
+
+To use your own compatible service, provide an **explicit** `--models-file`. Example `models.json`:
+
+```json
+{"providers":{"lab":{"baseUrl":"http://127.0.0.1:8080/v1","api":"openai-completions","models":[{"id":"local-8b","name":"Local 8B"}]}}}
+```
+
+Use `pi --models-file models.json --provider lab --list-models` to inspect it. Select `--model lab/local-8b --api-key-env LOCAL_LAB_KEY` with the same file for a request. Explicit provider selection is required. One API per configured provider: `openai-completions`, `openai-responses`, `anthropic-messages` or `google-generative-ai`. Built-ins cannot be replaced. Inline credentials, extra headers and routing overrides are rejected. Supported metadata includes context and output limits and optional cost estimates. Unknown metadata does not install tools or change credentials. The file is not executed or automatically discovered.
+
+## Sessions and project resources
+
+The default agent profile is `~/.pi/agent`. Use `--agent-dir DIR` before or after a subcommand to isolate settings, credentials, resources and the default session store. The native `PI_AGENT_DIR` / `PI_SESSION_DIR` environment variables override the upstream `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` aliases. CLI paths take priority; an explicit session directory (flag, environment or settings) is independent of the profile. Paths accept a leading `~/`. Prompts, tool results and exports can contain sensitive information. The optional `/login` stores **plaintext** in `credentials`; prefer environment variables. `/logout [provider]` removes a stored credential, not an environment variable.
+
+- `--list-branches FILE` displays only terminal entry IDs and the active tip (use `--mode json` for JSONL). Add `--session-leaf ID` to `--session`, `--fork`, `--export` or `--export-jsonl` to select a specific ancestry. The RPC equivalent is `switch_session` with `sessionPath` and `entryId`. Explicit selection always creates a derived session when persisted, even for native input. This prevents a branch selection from overwriting siblings. Only edits on the selected Pi ancestry apply.
+- `--list-branches FILE --tree` shows **every** entry ID and parent in source order, including internal nodes, inactive branches and Pi metadata rows. It does not open paths from the file or display labels, messages, tool data or model names. IDs themselves may be sensitive. `*` marks the saved tip (which can have children) and `.` its ancestors. Text IDs are quoted and escaped. `--mode json` emits one object per line: `entryId`, `parentId` (null for a root), `depth` (zero-based), `childCount`, `leaf`, `active` and `onActivePath`. Pi v1 gets linear `legacy-N` IDs; Pi v2/v3 use explicit parent links. Structural checks reject unknown, duplicate, cyclic or forward-linked IDs. They do **not** validate message bodies or guarantee the file can be resumed.
+- SDK: `var tree = try pi.sdk.jsonlTree(allocator, raw_bytes); defer tree.deinit();` returns the same metadata snapshot. `try session.getTree(allocator)` instead indexes the live graph, which may already have been projected on import. Neither retains payloads. `tree.indexOf(id)` is exact. `try tree.childIndices(null)` borrows the roots; `try tree.parentIndex(index)` gives a parent or null for a root. `try tree.childIndices(index)` borrows a node's children. `try tree.branchIndices(allocator, id_or_null)` returns an owned root-to-tip index slice (free with `allocator.free`); null chooses the saved tip. The Zig view is flat and source-ordered, not Pi's recursive, timestamp-sorted tree with labels. It rejects orphans rather than silently making them roots.
+- `--session-id Review.1` opens an exact **case-sensitive** ID in the selected session directory or creates it. Labels are at most 128 ASCII letters, digits, dots, underscores or hyphens, starting and ending with a letter or digit. Use `--fork SOURCE --session-id FRESH` to name a new fork, including from a read-only upstream archive. Ambiguous or occupied fork IDs fail rather than overwriting. With `--no-session`, the ID labels an in-memory session and does not load its saved namesake.
+- Automatic discovery (`--continue`, including offline export, `--list-sessions`, `--resume` and `/resume` without an argument) checks the stored working directory, even in a shared session folder. This is a lexical comparison: Windows drive-letter case and slash direction may differ; relative paths, aliases and other case changes are not resolved. If no session matches, `--continue` starts fresh; `--continue --export` fails instead. An explicitly supplied path or ID can still select a different project. These metadata checks are not access controls.
+- `--list-sessions` (optionally `--mode json`) works without a provider. `--resume` opens a searchable saved-session picker on a supported fullscreen terminal, or prompts for a number or ID in line mode; use `-i` for a scripted picker. With redirected stdin and no `-i`, resume only lists sessions. Storage precedence is `--session-dir`, `PI_SESSION_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `sessionDir` in settings, then the per-working-directory default.
+- Use `--continue`, `--session PATH_OR_ID`, `--fork PATH_OR_ID` or `--no-session`. In the REPL, try `/help`, `/session`, `/tree`, `/fork`, `/clone`, `/compact`, `/resume`, `/new` and `/export`. Unless persistence is disabled, each completed tool batch is checkpointed before the next provider request. Compaction is a local extractive summary, not a call to another model.
+- `pi --export session.jsonl view.html` and `pi --export-jsonl session.jsonl exchange.jsonl` are local operations. A `.jsonl` destination also selects Pi v3 with `--export`. Use `--session ID --export view.html` or `--continue --export view.html` for saved sessions. Only an explicit `-p MSG --export OUT.html` runs a model first. Both formats project **only the active branch**. Keep the original for full history. Fork and clone record a local parent path, and RPC new_session accepts parentSession as metadata only. The program never follows that pointer or includes it in portable exports. Pi v1, v2 and v3 imports are read-only: subsequent saves use a separate native file. The exchange format omits some fields, see the [notes](docs/zig-port-verification.md).
+- `--system-prompt @instructions.md` replaces the default system message. Repeat `--append-system-prompt @more.md` or provide literal text. Use `@@` to start a literal with `@`. Unlike upstream, a plain string is **never** read as a file just because the name exists. Explicit files must be ordinary UTF-8 files up to 1 MiB, and are read again on `/reload`. In each selected context directory `AGENTS.override.md` wins over `AGENTS.md`, then `CLAUDE.md`; uppercase `.MD` alternatives are recognized.
+- Automatic skill metadata is sent as an escaped `<available_skills>` catalog only when the enabled tools include `read` or `bash`. With neither reader, including `--no-tools`, the catalog stays out of the system prompt. Explicit `/skill:name` still supplies that skill’s Markdown as user input.
+- Global `settings.json`, skills and prompts live under the agent directory. Project settings, instructions and resources are **off by default**. `--approve` trusts local resources, including ancestor instructions. This is not per-tool approval. Use `--no-context-files`, `--no-skills` or `--no-prompt-templates` as needed. Explicit `--skill` and `--prompt-template` accept local resources. `/reload` refreshes resources; `/commands` lists commands. Resource front matter recognizes names, comments, scalar argument hints and plain, folded (`>`) or literal (`|`) descriptions. It never evaluates YAML tags. `disable-model-invocation: true` keeps a skill out of the automatic system prompt but allows an explicit `/skill:name`. A legacy `SKILL.md` with no description contributes only its name and path, never body text, to the automatic list. Flat `.md` files at a skill root require a front-matter description. A visible `SKILL.md` takes precedence over children. Discovery skips dot entries, symlinks and `node_modules` and reads common scoped rules from `.gitignore`, `.ignore` and `.fdignore` in that order. It handles negation, anchored paths, directories, `**` and simple classes, not every Git escape convention. Ignore files are limited to 256 KiB per root. Ignore rules are not a security boundary.
+- Local Markdown packages only: `pi install path:./my-package`, `pi list`, `pi update`, `pi remove NAME`. Add `--local` for project scope. Update validates references and does not download, run package scripts or execute extensions.
+
+`/session` and RPC `get_session_stats` report the source conversation across branches separately from the active context. Native compaction labels retained copies and summaries so they never count as new calls or inflate the usage total. For newly completed chat responses with reported counts and matching prices, `usage.cost` records a **USD estimate**, not a bill. Rates per million come from the bundled snapshot (`estimateSource: pi_ai_1_10_0`) or a local descriptor (`local`). The highest strictly crossed `inputTokensAbove` threshold, counting cache reads and writes, prices the whole request. A one-hour cache write costs twice the tier input rate. Missing required rates, unknown counts and image output are not priced. Existing charges are not overwritten, and old sessions are not repriced. `costBasis` distinguishes `reported`, `estimated`, `mixed` and `unknown`; any unpriced assistant message makes the session total unknown.
+
+`/compact [focus terms]` and RPC `compact.customInstructions` select historical excerpts locally, using up to 12 case-insensitive keywords, not a paid summarization call or free-form instruction following. The original tree remains available. Interactive `/export PATH.jsonl` selects the Pi v3 archive format.
+
+Manual and automatic compaction results expose `estimatedTokensAfter` for the projected messages. Each message is estimated separately at four UTF-16 units per token, rounded up. The estimate counts retained custom text and a tool call's name and compact argument JSON, not the call ID, transport wrapper, system prompt or tool schemas. This is not a usage receipt or a tokenizer. Archived numeric and escape spellings can differ from JavaScript. The field is omitted for unreadable legacy calls or a call envelope over 1 MiB. The conservative request budget and provider-reported cost counters are unchanged.
+
+Pi imports retain the `length` stop reason on truncated assistant text. A `pending` or `deferred` response is not a completed reply: its projection fails with `IncompleteProviderSession` instead of claiming success or pursuing a remote handle. Select an earlier completed `--session-leaf` if needed. This does not change the stricter rejection of truncated responses from a live provider.
+
+Use `pi --convert-tree IN.jsonl NEW.jsonl` **only to transfer all message branches, including inactive private history**. This local, provider-free operation detects the input: native becomes Pi v3, or Pi v1-v3 becomes native. It keeps supported message IDs, forks, labels, name and selected message. In the Pi format, the last metadata row points back to the selected ancestry. Metadata is never sent as instructions; labels and the session name are file-wide, while message edits are branch-specific. Private reasoning, binary attachments, failed assistant messages and extension data do not round-trip. Edited or compacted trees and in-context shell records requiring a projection are refused rather than silently widening history or duplicating usage. Use `--session-leaf` with `--export-jsonl` to exchange a single projected branch instead. Both formats can contain private data. Conversion is not a backup.
+
+Use `/backup copy.jsonl` for a **native** backup of all persisted branches, bookmarks and the selected tip. It only creates new files. Keep backups outside the active session directory to avoid duplicate ID headers. This is different from the Pi v3 `/export` format, which exchanges only one branch. Backups can include inactive private conversations; they do not include in-memory attachment bytes or opaque provider continuations.
+
+`/import FILE` copies a native backup (or a Pi v1–v3 active projection) using its exact valid session ID. If that ID already exists or is unsuitable, `/import-copy FILE` uses a fresh ID. The source is not overwritten. The archived working directory stays **metadata**: neither command changes the execution directory, permissions, model or loaded resources. Unlike upstream, this does not switch project trust or load arbitrary extensions. Imported history may be sent with your next prompt; inspect untrusted archives first.
+
+For new assistant messages, `timestamp` is the wall-clock start of the successful request attempt. `durationMs` measures its elapsed time with a monotonic clock, including stream processing but not earlier retries, backoff, subsequent tools or session saves. The ISO row timestamp is recorded separately at append time. These are client timings, not server performance or billing measurements.
+
+HTML transcripts work offline without scripts, remote assets or a server. Jump to labelled entries, review escaped code fences and tool arguments, and see per-message UTC times and recorded token usage. The active-branch summary marks missing counts as unknown or partial. Hidden tools and metadata remain in the file; display filters do **not** redact private information.
+
+Mark a branch point with `/label m2 Ready for review`, list bookmarks with `/labels` and select by ID with `/tree m2`. Clear with `/label m2 -`. Native RPC adds `get_labels`, `set_entry_label` (entryId, label string or null) and `set_leaf` (entryId; refuses queued work). Labels appear on `get_tree` nodes and in Pi v3 exchange for the selected branch only. They are navigation metadata, not provider input, and never add billable messages. Compaction leaves bookmarks attached to originals rather than duplicating them on replay copies. Treat labels as part of an exported archive when sharing it.
+
+Provider replay follows the selected branch only. If a leaf cuts through a tool batch, missing results become temporary `No result provided` errors; archived calls are **never executed again**. Duplicate, unmatched or incorrectly named results fail before transmission. Prior system records do not set runtime authority, and interrupted Pi assistant messages do not enter replay.
+
+`/context` and RPC `get_context_usage` estimate **current context**, not lifetime billed tokens. A matching assistant usage record anchors the estimate; subsequent text is counted at approximately four UTF-16 units/token. Without such a record the estimate also includes the system text and tool schemas. Pending images count as approximately 1,200 tokens each. This is not a tokenizer, and provider framing, cached context, tool formatting and changed system prompts can all affect the true count.
+
+Prompt template arguments use ECMAScript whitespace. For example, `/review "" src/index.ts` with `Review $2. Focus: ${1:-correctness}.` yields `Review src/index.ts. Focus: correctness.` Quoted empty arguments keep their position. Non-breaking spaces separate arguments unless quoted. Substitutions are single-pass; text inserted by `$1` or a default is not evaluated again. None of this changes the grant required for project templates or skills.
+
+### Find a saved conversation
+
+```sh
+pi --search-sessions "parser bug" --mode json
+pi --list-sessions --session-previews
+pi --resume --search-sessions "parser bug" --session-previews
+```
+
+Plain `--list-sessions` remains a header scan. Search explicitly reads saved conversations in the current project, newest files first. A single literal phrase (ASCII case-insensitive, up to 256 UTF-8 bytes) matches the ID, latest name or a user/assistant message on the active branch. It uses the importer's edited view, not raw JSON. Inactive turns, summaries, hidden reasoning, structured tool arguments, tool results and labelled shell output are not searched. A reply may still quote sensitive content. Only `--session-previews` displays the beginning of the first active user turn (single line, up to 160 bytes). `messageCount` counts active non-summary entries, including tool results but excluding labelled local shell records. It is not an invoice or a count of all branches.
+
+For **literal** search, a query result includes a `match` location without copying the matching text: name first, then session ID, then the first eligible message. `offsetBytes` is a zero-based UTF-8 byte offset within that value. For a message, `row` is the one-based position in `--view-session --mode json`, including rows with omitted bodies. Portable entry IDs (up to 128 ASCII letters, digits, dots, underscores or hyphens, starting alphanumeric) are included as `entryId`. Use `--view-session FILE --session-leaf ID` to inspect its ancestry. Read results from the same file version; session changes can move the match.
+
+Use `--selector-query` instead of `--search-sessions` to combine terms, search by quoted phrase or opt into a bounded regex. Add `--named-only` to restrict results to named sessions, and `--session-relevance` to rank rather than just list by recency:
+
+```sh
+pi --selector-query 'migration "release notes"' --session-relevance --named-only
+pi --selector-query 're:\bbuild[ -]+failed\b' --mode json
+```
+
+All terms must match. A term can match the session name, ID, stored working directory or any eligible message. Only names and working directories also allow scattered ASCII characters for unquoted terms. Quoted phrases collapse repeated whitespace, but never span messages. Double quotes must balance; otherwise they remain literal. Name hits rank above message text, which ranks above scattered matches. An exact message hit has the same weight no matter how far into the transcript it appears. `selectorScore` in JSON is a ranking value (lower is better), not a probability or single byte offset.
+
+This is a native subset. It folds ASCII case only, accepts up to 16 terms within the existing query limit, and uses the bounded grep matcher for `re:`, **not** JavaScript regex syntax. Invalid expressions fail explicitly. If the aggregate selector budget of 96 MiB of token-field passes or regex state visits runs out, results are partial. Programmatic callers use `.mode = .selector`, `.order = .relevance` and `.named_only = true` in SDK search options or `{"type":"search_sessions","mode":"selector","query":"release","order":"relevance","namedOnly":true}` in native RPC. Neither option implies preview permission.
+
+The optional content pass covers up to 128 matching-project headers and 64 MiB of raw transcript data, using the normal per-session size bound. Incomplete scans warn on stderr; files skipped by the initial header listing are not counted. No transcript index is persisted. Listing and search do not call a model; `--resume` opens the chosen session for normal use.
+
+Native RPC extension: `{"type":"search_sessions","query":"parser bug","preview":false}` returns `sessions`, `scanned`, `skipped` and `truncated`, without switching sessions. In the embedded API use `session.searchSessions(allocator, .{ .query = "parser bug", .preview = false })`, check `skipped` and `truncated`, and call `deinit()` on the result. Both require persistence and at least a query or explicit previews.
+
+To read one projected conversation without opening a provider or changing the file, use `pi --view-session FILE.jsonl`. Add `--session-leaf ID` for a different ancestry or `--mode json` for one object per entry. Use `/session history`, RPC `get_transcript` or the owned SDK snapshot `session.transcript(allocator)` (call `deinit()`) on a loaded session. This is a text view, not a backup: tool arguments and result bodies, internal summaries, marked shell records and messages containing login command lines are omitted. Conversation text, imported custom messages and identifiers may still be sensitive. JSON escapes control bytes; consumers must still treat decoded text as untrusted. Search also skips login command lines.
+
+Imported Pi `custom_message`, `custom` role and legacy `hookMessage` text is kept as **custom** context, not a user turn in the fork picker. Its body appears in transcripts, search, terminal tree previews and HTML only with explicit `display: true`. Normal and focused local compaction omit hidden excerpts. Missing display defaults to hidden. This is a presentation flag, not a security boundary: on continuation, the model receives the content as user-level text and can repeat it. Native storage, JSONL exchange, SDK raw snapshots, explicit SDK navigation drafts and RPC `get_messages`/`get_tree` retain private text, type and visibility. Treat them as confidential. Extension details, original image data and executable hooks are not restored; missing custom types export as `pi-zig:legacy`.
+
+To audit the original file before projecting it, run `pi --session-stats FILE.jsonl`, optionally with `--mode json`. The same report is available via `sdk.fileUsage(allocator, io, path)`. This is local and read-only. It validates the entry graph and totals **all branches**, counting Pi assistant usage, tool-result usage, separate usage rows, compactions and branch summaries. Native projection copies are excluded. It prints counts and costs only, never entry text, IDs, notes, model arguments or paths. Missing assistant counts, incomplete prices and archive placeholders do not become zero-priced work. This is accounting over recorded rows, not validation of a provider invoice. An ordinary message projection can omit old rows, inactive branches and separate usage events, so audit the source for the full recorded total.
+
+To count just one original parent chain, add `--session-leaf ID` to `--session-stats FILE.jsonl` (also works with `--by-model`). The selected entry itself and its ancestors count, not siblings. JSON reports `scope: "ancestry"`. The entire graph must still be valid and the ID must exist. This is neither the projected context nor a whole-file bill: pre-compaction ancestors can count even when absent from a transcript, and any old work no longer linked to this entry is excluded. The SDK equivalents are `fileUsageAt(allocator, io, path, id)` and `fileUsageByModelAt(allocator, io, path, id)`.
+
+For an **opt-in** breakdown by provider, API and model, use `pi --session-stats FILE.jsonl --by-model --mode json`. It returns `{file, byModel}` from one snapshot. Each group includes usage by source, known token totals and its own cost completeness. IDs may reveal private deployments. Only identities recorded on the individual row count; missing or invalid fields are null, never inferred from adjacent messages. This view supports up to 256 distinct tuples. Use `/session models` or RPC `get_model_stats` for stored messages rather than the original source file. SDK `fileUsageByModel(allocator, io, path)` and `session.modelStats(allocator)` return owned snapshots; call `deinit()` on either.
+
+With a known context window, `get_session_stats` and SDK `stats()` include `contextUsage` with `tokens`, `contextWindow` and `percent`. After compaction or projected Pi context edits, `tokens` and `percent` are null until fresh, matching assistant usage arrives. This avoids treating a historical bill as a measurement of the edited prompt. `/context` and RPC `get_context_usage` still return a local estimate for planning. `awaitingFreshUsage` identifies this interval. Session totals add the four token categories once for each original assistant and each tool result with reported usage (`toolUsageRecords`). A missing price for either kind makes total cost unknown. The totals cover retained records, not an account, quota, or deleted history.
+
+Local auto-compaction is **off by default**. Use `--auto-compact` or e.g. `{"compaction":{"enabled":true,"contextWindow":32768,"reserveTokens":4096,"keepRecentTokens":8000}}` in settings. `--context-window N` overrides the configured window, capped at known model capacity. `--no-auto-compact` overrides settings. Before the next prompt, if the estimated window minus reserve would be exceeded, Pi tries to replace an older prefix with a bounded local digest without splitting a tool exchange or adding any provider call. It leaves history alone if no useful cut fits. The defaults are 16,384 tokens reserved (at most a quarter on smaller models) and 20,000 recent tokens (at most half the threshold). Without any known window the fallback is 80 messages, keeping at least the latest 20. Keep your own originals; this is not provider-side overflow recovery.
+
+Pi v2–v3 message IDs survive active-branch projection, native persistence, RPC `get_entries.since` and re-export. Parent links skip omitted and metadata-only rows. The RPC entry’s UTC `timestamp` preserves a valid source row time even when the nested message has a different millisecond timestamp. If only a valid message time is known, its UTC representation is used. Projection does not restore private, deleted or inactive history.
+
+An existing transcript is checked for external edits before a new run, on receiving a provider response and again when saving. `SessionChanged` means reload the session and review what changed. A rejected rename, compaction, bookmark, leaf change or fork destination does not silently replace the active session. These are optimistic checks, **not a lock**. Keep to one writer; an update racing a local action or the last check can still require manual reconciliation. Completed filesystem or shell effects are not undone.
+
+## Local file names
+
+`read`, `edit`, `find`, `grep`, `ls` and CLI `@file` try the **given name first**. If it is missing, they can find common macOS spellings: a narrow space before `AM.`/`PM.`, decomposed accents (NFD), curly apostrophes, and then the same alternatives with Unicode spaces converted to ordinary ones. This lookup does not vary an implicitly prepended working or home directory. A directory or dangling link at the requested location stops substitution, as do permission errors. Edits report the spelling that matched. `write` creates or overwrites only the requested spelling, without alternatives. Native writes and edits still refuse links and non-regular files.
+
+`~` and `~/` select the CLI home; `~alice` and leading `@` in tool paths are literal. The SDK only expands `~` with an explicit absolute `tool_home`. Windows additionally recognizes `/c/…`, `/mnt/c/…` and `/cygdrive/c/…`. For local `file:///…` URLs use percent encoding (e.g., `%23` for `#`); remote authorities, encoded separators and malformed escapes are rejected. The filename input limit is 128 KiB before OS-specific limits. These lookups do not create a sandbox: review what you attach, especially if a near-match in another spelling might contain private information.
+
+Exact text edits compare LF, CRLF and lone CR as logical line breaks. Inserted lines inherit the starting line's LF or CRLF; the final unterminated line uses the previous ending. Files with CR but no LF use CR. Untouched ranges retain their bytes except where a CR and LF would run together across a splice and accidentally remove a line break. Edits that would be ambiguous or overlap are refused before writing.
+
+**Paging text reads.** `read` accepts a positive one-based `offset` and a positive `limit`. It can return up to 2,000 complete lines or 50 KiB of text before a continuation notice. File line counts include the empty slot after a final LF; the displayed line count ignores that slot. CRLF is normalized and an initial UTF-8 BOM is removed. A hard cap adds `truncation` to compact JSON or `tool_execution_end.result.details.truncation` to typed events, with the reason, limits, displayed counts and (when known) totals for the requested range. No text is repeated in that object. A user limit alone only gets a continuation notice. Files above 8 MiB stop at the first cutoff instead of scanning the rest for totals; missing totals are **unknown**, not zero. Long first lines return `LineExceeds50KiB` without recommending or running a shell command. This is still a text-only tool: no image decoding, binary substitution or partial lines.
+
+The same pager is available without I/O in the SDK. `page.text()` borrows just the selected bytes (no generated notice); `page.content` includes the notice. Use `page.nextOffset`, not a parsed notice or the number of newline characters, to continue. A read tool's hard-cap event includes scalar `event.read_truncation` metadata.
+
+```zig
+var page = try pi.sdk.previewRead(allocator, "first\r\nsecond", .{ .limit = 1 });
+defer page.deinit(allocator);
+// page.text() == "first"; page.nextOffset == 2
+```
+
+**Optional compatible matching.** `--fuzzy-edits` changes how `edit` searches for a span. It does **not** enable the tool or override `--read-only`. With this flag, the tool can find a typographic quote when the model sent ASCII, a ligature such as `ﬁ` for `fi`, or text with extra whitespace at line ends. The comparison uses Unicode 17 NFKC, trailing-whitespace removal per line and select punctuation/space substitutions. It is case-sensitive, not edit-distance or spelling correction. It prefers exact spans and refuses duplicate matches in the comparison text, overlapping changes and fuzzy boundaries that cut through an expansion. A model cannot request this mode in tool JSON.
+
+Unlike a whole-file rewrite, compatibility edits map the match back to the original bytes. The local preview shows the actual old span, which may differ from the requested text. Review changes in version control: compatibility matching can equate semantically different characters. This is stricter than Pi in ambiguous cases and off by default. Use UTF-8 text without NUL, 1–256 replacements; source, output, combined old and combined new text each have an 8 MiB ceiling. In compatible mode the LF source, total LF searches and each folded view are capped at 1 MiB, with a separate 1,048,576-code-point expansion limit per normalization.
+
+For a **dry run** with no file or model access, pass the bytes to the embedding API. The result owns both `content` and the bounded `details` display.
+
+```zig
+var preview = try pi.sdk.previewEdits(allocator, "ﬁle: one\n", &.{
+    .{ .oldText = "file: one", .newText = "file: two" },
+}, .{ .fuzzy = true }); // omit this field to require exact matches
+defer preview.deinit(allocator);
+```
+
+`zig build test-cli` replays 26 pinned edit cases through the native CLI with mock responses. See [the source and selection](tools/check_edit_contracts.py): 18 exact file assertions, four substring assertions, three failure classes and one successful receipt only. Recheck against the [pinned Pi tree](https://github.com/earendil-works/pi/tree/b008d46c1c1fd04c06ba26689613cc7a0b1c58ca) with `python -I -B tools/check_edit_contracts.py /path/to/pi`. No upstream code executes. `zig build test-edit-parity` separately checks 3,000 generated byte-for-byte plans (6,000 replacements) with a local Node Unicode 17.0 oracle. This is not a test of every Pi edit behavior.
+
+The native CLI already runs tool calls sequentially. For cooperating **low-level** Zig callers, create `var q = pi.agent.MutationQueue{ .io = io };` and pass `.mutation_queue = &q` in each `ToolContext` or `AgentConfig` on the same I/O runtime. Keep the queue and call arenas alive at stable addresses. A write reserves its destination; an edit reserves all potential spellings together before selecting a file. Overlapping mutations wait in registration order; disjoint requests need not wait for file writes. Keys use resolved lexical paths, real parent paths where available, and case folding on Windows. Up to 512 requests can register per queue. This is opt-in in-process ordering, not a cross-process lock or a guarantee against aliases, filesystem races or changes outside the queue. The higher-level embedding API still grants read tools only.
+
+With Node configured for Unicode 17.0, `zig build test-path-parity` compares 2,048 ordered filename/URL candidate lists with a separate offline Node reference on the current host OS. It uses no Pi code, provider, network, or filesystem probe for the generated candidates.
+
+## Read-only MCP diagnostics
+
+`pi mcp list` inspects **names and configuration status only** in the agent's `mcp.json`; use `--config FILE` to select another file or `--json` for JSONL. `/mcp` is the interactive equivalent. No server starts or connects automatically. `--no-mcp` and `--no-extensions` disable interactive inspection. This build has no JavaScript extension runtime.
+
+To inspect a trusted local test server, explicitly supply both its configured name and port, e.g. `pi mcp list --config fixture.json --probe demo --port 8080`. Only a matching `{"mcpServers":{"demo":{"url":"http://127.0.0.1:8080/mcp"}}}` entry is eligible. The port must be 1024–65535. The [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) subset sends `initialize`, `notifications/initialized` and paginated `tools/list` only. It accepts JSON or single-response SSE, with a five-second probe deadline, 256 KiB per response, eight pages and 256 tool names. No external hosts, redirects, credentials, stdio processes, resource content, model exposure, tools/call or server-supplied instructions. Offline mode disables probing.
+
+## Interactive terminal
+
+Use `/paste` to enter a literal multi-line prompt. Finish with `/send` or discard with `/cancel` on their own lines. On supporting terminals, bracketed paste also groups a multi-line block into one literal message. Slash commands inside the block are not run locally. Pasted `/login` commands are rejected to avoid forwarding a key; this is not a general secret detector.
+
+The fullscreen status distinguishes the active branch (entry count and context) from total recorded usage across the stored session. `~` denotes an estimate, `pending` a reset without fresh usage, `?` missing counters or prices, and `+?` a partial token total. Costs are labeled by source, not a quota or invoice.
+
+Regular mode keeps the terminal's scrollback. `--tui-mode fullscreen` (also `tuiMode` in settings) uses an alternate screen, a model/session status area and a keyboard editor on supported terminals. It temporarily changes input mode during editing and provider waits, restoring the prior mode before local commands and tools. During a provider wait or retry delay, a leading Ctrl+C cancels that request and returns to the editor. Buffered text stays queued; a Ctrl+C behind it belongs to that draft. Cancellation depends on the underlying I/O and cannot undo completed tools or retract a billed request. Redirected sessions never switch screens. With `NO_COLOR` set, output has no color styling. Windows console I/O uses Unicode without changing the user's code page. Regular and unsupported terminals retain line input.
+
+In the fullscreen editor, arrows move by Unicode extended grapheme cluster or recall prompts. Home/end, Ctrl+A/E, Ctrl+left/right, Backspace, Delete and Ctrl+U/K/W edit the draft. Ctrl+Y restores the last Ctrl+U/K/W cut, Alt+Y cycles up to eight cuts immediately after restoring one, and Ctrl+- (byte 0x1F or CSI 45;5u) undoes grouped edits. These are local to the current draft, reset on history navigation, and disabled for masked or over-64-KiB text. Undo retains up to 32 snapshots. Tab completes slash names including loaded Markdown resources. At 12 columns by 8 rows or larger, ambiguous names show up to four suggestions. Up/Down or Page Up/Down move the highlight. Enter or Tab fills the draft without dispatching it; add arguments or press Enter again to submit. Alt+Enter inserts a literal newline; Ctrl+C discards the input. With an empty draft, Ctrl+D exits, Ctrl+P cycles models, Ctrl+R reloads resources. Shift+Tab cycles thinking guidance, Ctrl+L opens the model picker, Alt+P cycles backward and Ctrl+O toggles tool output for future turns. See `/hotkeys`. History is in-memory only, up to 40 short typed prompts, excluding slash commands and pasted messages. A multiline draft shows up to five logical lines on a terminal of at least 12 columns by 8 rows. Up/Down retain your grapheme column across short lines, Home/End and Ctrl+U/K target the current line, and Ctrl+Home/End jump across the draft. Enter sends it as **one literal message**, even after joining all the lines. Narrow, unknown-size and over-64-KiB views use a single clipped row. Arrow keys, Backspace, Delete and picker-query deletion follow Unicode 17 extended grapheme boundaries, including combining accents, joined emoji, flags and Indic conjuncts. Input bytes are not normalized. Lines do not soft-wrap. Rendering uses conservative cell bounds rather than exact font or terminal widths.
+
+The offline editor ships [Unicode 17](https://www.unicode.org/reports/tr29/tr29-47.html) property transitions and 766 conformance fixtures under the [Unicode License v3](LICENSES/Unicode-3.0.txt). To verify or regenerate from local data, see `tools/project_graphemes.py`; the generator validates source digests and does not run as part of a normal build. For an additional offline comparison, `zig build test-grapheme-parity` checks 8,192 deterministic mixed strings against `Intl.Segmenter` (requires a local Node with Unicode 17.0, no packages). Node is not used by `pi` or the standard test suite.
+
+NFD, NFC, NFKD and NFKC tables are also derived from Unicode 17, separately from cursor segmentation. The optional conformance check covers all five fields of each of 20,034 cases for each of the four forms. Build and unit tests are offline. To check the pinned sources, place the unmodified [UnicodeData.txt](https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt), [DerivedNormalizationProps.txt](https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt) and [NormalizationTest.txt](https://www.unicode.org/Public/17.0.0/ucd/NormalizationTest.txt) in a directory and run:
+
+```sh
+python -I -B tools/project_normalization.py --check --verify-cases /path/to/ucd
+zig build test-normalization "-Dnormalization-cases=/path/to/ucd/NormalizationTest.txt"
+```
+
+On a supported fullscreen terminal, `/model`, `/tree`, `/resume` and `/fork` without arguments open searchable pickers. Type a substring, use Up/Down to navigate, Ctrl+U to clear, Enter to select or Ctrl+C to cancel. In `/resume` and the startup selector, Ctrl+N limits results to named sessions, Ctrl+P toggles path display, and Ctrl+S toggles recent/match ordering. Match order prefers earlier literal matches in the displayed title, breaking ties by recency. Toggling paths does not expose additional text to search. `/tree` groups branches with the active path first. `*` marks the tip and `.` its ancestors. Left folds a branch or moves to its parent, Right unfolds or enters its first child. Search includes folded branches. Ctrl+T hides tool results, Ctrl+U with an empty query isolates user turns, Ctrl+L selects labeled turns, Ctrl+O cycles filters, and Ctrl+A shows all. Each filter combines with search without changing saved labels or folds. Page Up/Down move a screen at a time. Selecting a tip never deletes siblings. `/fork` selects a past user turn, creates a branch **before** it and puts its text in the editor for review. It does not send anything automatically: Enter sends the edited text as a literal prompt; Ctrl+C discards the draft. Imported slash text never runs as a command. The picker previews at most 256 bytes per item and supports up to 20,000 entries; a draft must be valid UTF-8, at most 64 KiB and free of terminal escapes, NULs and login commands. Plain, redirected and explicit-argument commands keep their non-picker behavior.
+
+`/settings` separates currently active permissions, model and flags from startup defaults. In fullscreen it opens a runtime menu: Enter on the first row prints the report. Other rows change the current model, model cycle, thinking guidance, theme, streaming or tool output for future turns. The menu cannot grant trust, enable a tool, change credentials or save these changes to disk. Bare `/theme` and `/thinking` also open their own selectors. In the fullscreen `/scoped-models` checklist press Space to toggle a model, Enter to apply or Ctrl+C to cancel. Ctrl+A selects all, Ctrl+X clears all and Ctrl+P toggles the current provider's entire list. Clear the filter with Ctrl+U, then press Alt+Up/Down on an enabled row to reorder it. Ctrl+S applies the selection for this process only, like Enter. An empty selection leaves the scope unchanged. Existing models keep their thinking suffixes; new choices start after the existing scope in catalog order. `/trust` reports the current project's status and never saves an approval. The upstream-only `/share` and `/bug` commands do not publish and cannot be shadowed by local Markdown prompts. Lines beginning with a `/login` command are also rejected in noninteractive prompts, queued RPC inputs and template expansions. This is a guard against accidental forwarding of local commands, not general secret scanning.
+
+`/reload` stages the explicit keymap alongside themes and prompt resources. Invalid files leave the previous keymap, palette and prompts in place. Supply `--keybindings keys.json` for a local, fixed-action keymap. For example `{"app.model.select":["ctrl+l","f2"],"app.tools.expand":"f5","pi.reload":[]}`. Supported actions: `app.model.cycleForward`, `app.model.cycleBackward`, `app.model.select`, `app.thinking.cycle`, `app.tools.expand`, `app.session.tree`, `app.session.new`, `app.session.resume`, `app.session.fork`, `pi.settings`, `pi.sessionInfo`, `pi.help` and `pi.reload`. Keys: `ctrl+p/r/l/o/n/t/x` (one letter per binding), `alt+p`, `shift+tab`, `ctrl+shift+p`, `f1` to `f12`. Keys must reach the terminal; some programs intercept them. Explicit entries replace the action's defaults. No external commands, ambiguous assignments or overrides of cancel/exit are accepted.
+
+`/scoped-models` shows the current cycling list. Supply a comma-separated model pattern list, `*` for all current-provider models, or `reset` for the startup selection. A scope change only affects cycling, not the live model or saved settings. `/reload` stages new theme files alongside Markdown resources; a broken explicit theme does not replace the live palette.
+
+Use `/theme` to list colors, `/theme NAME` to switch or `--use-theme NAME` to select on startup. The default `dark` and `light` schemes are native presets. The optional `theme` setting selects by name. Load Pi JSON files with `--theme FILE` or `--theme DIR` (repeatable; flat directory, 64 files total, 64 KiB each). Automatic discovery checks the agent's `themes/` and, only with `--approve`, the project's `.pi/themes/`. Explicit paths override discovered names. `--no-themes` skips all file loading. Theme colors support indices 0–255, `#RGB`, `#RRGGBB`, OKHSL, OKLCH and `vars` references. Headers, tools and non-streamed replies use a subset of Pi color roles. The renderer keeps literal Markdown, with headings, quotes, list items, bold, code spans, and link text (no clickable terminal sequences). Fenced code uses the block and border colors plus lightweight lexical hints for comments, keywords, types, functions, strings and numbers in common languages. It is not a parser: at most 128 highlighted spans per line, with flat color above 8 KiB. Streaming text is not highlighted. This is not a complete Pi widget, keybinding or Markdown renderer.
+
+## JSONL RPC
+
+RPC emits paired `compaction_start` / `compaction_end` records for attempted manual and threshold digests. A successful result includes the local summary and an estimated token count; a skipped cut has no result. Interrupted Pi streams close their open message/turn with an empty, transient `error` or `aborted` assistant record. This is not a model answer or a saved message. Use `get_messages` for the committed context.
+
+Run `pi --mode rpc --no-session --no-tools --offline --mock-script answers.json` and send one object per line:
+
+```json
+{"id":"s","type":"get_state"}
+{"id":"q","type":"prompt","message":"hello"}
+{"id":"m","type":"get_messages"}
+```
+
+In typed RPC and `--mode json --event-format pi` with `--stream`, text updates use `text_start`, `text_delta`, `text_end` and `stopReason: pending`. Each delta carries both `assistantMessageEvent.delta` and the cumulative `assistantMessageEvent.partial` (also `message`). Use one representation, not both. A first chunk is sent immediately; after 256 bytes, updates may be coalesced until the prefix grows by 25% or the response finishes. Only `message_end` with a successful stop reason is final. Interim numeric usage/cost fields are placeholders marked unknown. Tools are assembled and validated before execution. By default, `toolcall_start` and `toolcall_end` use full, validated arguments. Large parallel tool batches above a nominal 8 MiB snapshot budget are delivered in `message_end` without incremental tool updates.
+
+For clients that assemble JSON arguments, add `--tool-call-deltas` to `--mode rpc --stream` or `--mode json --event-format pi --stream`. Each eligible tool starts with `arguments: {}`, emits **one** `toolcall_delta` with the validated arguments serialized as a JSON string, then emits `toolcall_end`. Indexes count any preceding text block. This is a compatibility adapter, not the provider's original byte stream. It neither exposes unvalidated fragments nor grants tool permissions. The extra frame counts against the snapshot budget. Always accept a final message without intermediate tool events for large batches.
+
+Search caps are reported only when the result count is **greater** than the requested limit. The Pi-shaped tool-end event exposes `result.details.matchLimitReached` (grep), `resultLimitReached` (find), `entryLimitReached` (ls) and `linesTruncated` for clipped grep lines. Native JSON uses `searchDetails` and SDK events use `search_details`. An exact page has no limit warning. To check for overflow, grep/find can examine the rest of the current file and up to 128 additional directory entries. After reading 16 MiB of extra file data, no further file is opened for this check (each read is capped at 8 MiB). A cut-short probe reports `moreResultsUnknown` instead of claiming another match. Byte clipping is separate. Limits remain positive integers, and native text markers and ordering are not exact replicas of Pi or ripgrep.
+
+Successful text reads expose `result.structuredContent` (including the notice) on the Pi-shaped `tool_execution_end` event only. The same text appears in the first content block; use one copy. Hard caps add scalar `result.details.truncation` counts, not a third copy of the payload. These extra fields are not saved to history or sent back to the model. Failed reads do not set `structuredContent`.
+
+The default server processes commands in order. With `--rpc-async`, clients can query state, `steer`, `follow_up`, `get_queue`, `clear_queue` and `abort` while a prompt runs. Match responses by ID and consume interleaved events. Acknowledgement is not completion: wait for the terminal agent event before changing session or model. Async abort wakes a pending provider request, including while awaiting the first response or next stream byte. It still relies on cancellation support in the underlying I/O. It does not kill a model-initiated shell command already running or roll back completed tools. The old `{id,method,params}` envelope is also accepted. This is a local stdin/stdout protocol, **not** a network service.
+
+Direct `{"type":"bash","command":"echo hello"}` requires **`--rpc-shell`** plus an enabled `bash` tool. Only use trusted stdin clients: they can execute local commands with your privileges. The tool uses the platform shell (`cmd.exe` on Windows, `sh` on POSIX), filters known credential variables, limits captured output and sets a 30-second output deadline, not a process-tree lifetime limit. Responses contain sanitized, labelled output, exit code and truncation/cancellation flags. By default this runs outside the conversation. Only `"excludeFromContext":false` saves output as a labelled user message for future model requests. In `--rpc-async` mode, `abort_bash` targets just the current direct command, not other applications, the worker's descendants or the model's own tools.
+
+## Embedding in Zig
+
+For a standalone local consumer, `cd examples/consumer` and run `zig build` with Zig 0.16. This [small project](examples/consumer/build.zig) resolves this checkout via a [path dependency](examples/consumer/build.zig.zon), imports the public `pi_zig` module, and verifies the two-turn sample's stdout. For your own program, set the dependency path relative to your manifest and use `b.path("main.zig")` as the root source instead of the example.
+
+`zig build example` builds and runs [a two-turn program](examples/embedded.zig) with a deterministic in-memory client. `zig build test-sdk` checks its exact output and is part of `zig build check`. The `pi_zig` module exports `sdk.createAgentSession`:
+
+```zig
+var session = try pi.sdk.createAgentSession(gpa, io, .{ .client = model.client() });
+defer session.deinit();
+var answer = try session.prompt("Say hello", null);
+defer answer.deinit(gpa);
+```
+
+This is a **native Zig API**, not the JavaScript SDK. The supplied model client must remain alive until replacement or session deinitialization. It chooses transport, credentials and billing; the facade does not discover providers or read global settings. Prompts are literal text. Transcript persistence and tool access are disabled by default. Supply `.directory` and `.id` for an exact named session; opt into read tools individually with `.tools = &.{.ls, .read}`. Read access is not a filesystem sandbox.
+
+Between turns with an empty queue, `setModel(.{ .client = next.client(), .provider = "test", .api = "mock", .model = "local" })` swaps in a caller-provided client. **Subsequent prompts share active history with that client.** An explicit replacement clears in-memory opaque provider continuation bytes, even when both clients use the same public identity. Active messages and tool results are still shared. Optional `.model_window`, `.cost` and `.supports_images` are reset on replacement, not inherited; local context limits and startup image permissions still apply. `setActiveTools(&.{.ls})` limits tools to a subset of the initial read grants; `&.{}` disables them. `getActiveTools()` returns a set. `setStreaming` and `setAutoCompaction` adjust behavior, not permissions. No settings file is written.
+
+Use `setScopedModels(&.{ first, second })` to define a cycling order of up to 64 distinct provider/API/model tuples. `cycleModel(.next)` and `cycleModel(.previous)` switch clients without prompting, applying the same history and permission rules as `setModel`. The return value is null when there is no alternative. `getScopedModels()` and `currentModel()` expose borrowed identity fields, not callbacks. A scope change does not switch the active model. Client objects must remain alive for as long as they are active **or** included in a scope. Descriptors and pricing tiers are copied. Pass `&.{}` to clear the scope.
+
+Set `.allow_images = true` to pass raw bytes (not paths or base64) through `promptInput(.{ .text = "Describe", .images = &.{bytes} }, listener)` or `queueInput(.steer, input)`. The same limits and history omissions apply as in the CLI. The supplied client must support images. Optional `.cost` rates and tiers are validated and copied; estimates use measured usage, not retroactive pricing. `.retry` is disabled by default. If enabled, listener retry events include attempt, retry budget and delay. From an `auto_retry_start` listener, `isRetrying()` reports a pending backoff and `abortRetry()` cancels only that wait. A cancelled prompt returns `RetryCancelled` without making the retry. Between prompts use `autoRetryEnabled()` or `setAutoRetryEnabled(false)`. Re-enabling requires an originally granted, nonzero retry policy.
+
+`subscribe(listener)` registers a persistent prompt observer and returns an opaque token scoped to that `AgentSession`. Up to 64 observers run synchronously in registration order, then the listener passed to the individual prompt. Register between calls. `unsubscribe(token)` is safe inside a callback and disarms that slot immediately, including for the current event. Keep the listener context alive through removal. Subscriptions survive session and client changes; remove them before a change of audience. They receive private prompt text and tool events too. The [embedded example](examples/embedded.zig) exercises subscription across two prompts.
+
+`state()` returns borrowed IDs, paths, model identity, activity flags, queue modes and the active tool set. It can be read in a callback; copy strings before the next mutation or the end of the callback. `getGrantedTools()` distinguishes the original read-only grants from `getActiveTools()`. Between prompts, `toolSchemasJson(allocator)` returns exactly the advertised schema array, not a tool result. Free it with that allocator.
+
+One owner calls `prompt` synchronously. An optional listener can observe borrowed deltas, queue `steer` or `followUp` text and request cooperative `abort`. Set `.steering_mode` and `.follow_up_mode` at construction or use `setQueueMode(.steer, .all)` and `queueMode(.followUp)`. The default is one message at a time per channel. `getQueue(allocator)` returns a text snapshot, including empty strings for image-only messages, not attachment data. Call `deinit()` on the snapshot. Copy callback data before retaining it. No recursive runs, background worker or implicit tool approval. Between prompts use `stats`, `contextUsage`, `setSessionName`, `label` or `clearQueue`. The caller frees `exportJsonl` and `exportHtml` bytes with the allocator it supplied. For a supported whole message tree, `exportTreeJsonl` explicitly includes inactive branches as well.
+
+In a persistent session, `listSessions(allocator)` returns a newest-first snapshot of saved headers matching `.cwd`. Its `entries` hold IDs, names, paths and modification times, not message bodies. Call `deinit()` on the snapshot. This reads up to 64 KiB per header and does not check the rest of each file; names may be absent, IDs ambiguous, and Pi archives are not writable native sessions. Use an absolute `.cwd`, particularly for a shared store.
+
+To inspect bytes with no path, I/O handle or model, use `sdk.jsonlBranches(allocator, bytes)` and `sdk.jsonlUsage(allocator, bytes, leaf)`. For usage, pass `null` for all original entries or an exact ID for its ancestry. `sdk.jsonlUsageByModel(allocator, bytes, leaf)` adds a model breakdown. All accept at most 32 MiB. The aggregate is a value; call `deinit()` on the branch list and the grouped report. Their identifiers survive release of the input buffer.
+
+New session titles and the last-assistant-text helper trim ECMAScript boundary whitespace, leaving stored message text untouched. RPC `set_session_name` and interactive `/name` require non-empty names. New names must be valid labels (at most 256 UTF-8 bytes; no control or directional override characters). The embedding API can explicitly clear the name. In JSONL clients, split on LF rather than treating Unicode line separators inside JSON strings as frame boundaries.
+
+`sdk.inspectPiProjection(allocator, pi_bytes, leaf_id)` explains a **Pi** JSONL branch in one parse. Pass `null` for the file's current leaf; call `deinit()` on the result. Its `history` holds the same projected messages as inspection. Its `context.entries` preserve the selected source records in context order, including inert metadata. `source_index` counts nonblank entries after the header from zero. `message_index` points into `history.entries` when a message survives; `edit_id` identifies the last retained edit targeting the source message or summary, not necessarily a visible change. `context.selected_leaf` can be a metadata ID even if `history.leaf` is a different ID or null. A retained older checkpoint cannot duplicate a summary. Redacted summaries and shell records stay out of the projection. Missing or null legacy message content preserves an empty turn; malformed replacement content is rejected. `context.thinking_level` and `context.model` report historical labels along the selected path, even before a checkpoint; they never change your provider or permissions. The context omits raw payloads; the separate history may still contain sensitive text. Do not print IDs without escaping them.
+
+`sdk.inspectJsonl(allocator, bytes, .active)` parses native or Pi JSONL (up to 32 MiB) into a caller-owned, read-only history. Choose `.{ .leaf = id }` for a particular ancestry or `.tree` to include inactive private branches where supported. `session.importJsonl(bytes, view)` stages the same selection under a fresh ID, preserving local client, tools, and working directory. It saves in the configured session store if enabled. The copy records the local project, not the archive’s working directory or parent path. No model is called, no archived path is opened, and no slash text is executed. Review the text first: future turns can send the new active history to the client.
+
+Set `.thinking_level` when creating a session, or use `try session.setThinkingLevel("high")`, `try session.cycleThinkingLevel(.previous)` and `session.state().thinking_level` between turns. Like `--thinking`, these are system-prompt hints, **not** a provider's native reasoning controls; `getAvailableThinkingLevels()` returns allowed hints, not a capability probe. Setting `"off"` restores the exact original system text. A scoped or replacement model may supply its own `.thinking_level`. Null preserves the current setting. Changing the level doesn't start a request, write global settings or load project context.
+
+For idle, non-triggering custom context, call `try session.sendCustomMessage(.{ .custom_type = "note", .content = "Use SI units", .display = true });`. This copies a nonempty UTF-8 body up to 64 KiB into the selected branch and saves atomically if persistent. It rejects busy sessions, pending inputs, bad types and conflicting file changes. It does not invoke the provider, run commands or emit prompt events. A later prompt sends this text to the configured client **even with `.display = false`**. This API does not implement upstream live custom-message scheduling or arbitrary extension payloads.
+
+`getLastAssistantText(allocator)` returns a trimmed copy of the last active response. Empty tool-only and truncated turns are skipped; a normal reply with no visible text returns null. Free the copy with that allocator. `getUserMessagesForForking(allocator)` copies original user turns across branches, with entry IDs. Call `deinit()` on the result.
+
+To inspect individual turns **between** prompts, use `getEntryCount()`, `getLeafEntry(allocator)` or `getEntry(allocator, id)`. The last two return an optional owned snapshot; read `snapshot.entry` and call `snapshot.deinit()`. `getLabel(allocator, id)` returns a separate optional copy; free it with the supplied allocator.
+
+`getBranch(allocator, id)` follows the parents of any entry back to its root and returns that path in chronological order. `getChildren(allocator, id)` returns direct children in file order. A null ID means the active leaf for a branch, or roots for children. Unknown IDs here and in `getEntriesSince` return `error.UnknownEntry` rather than silently choosing another branch. Inspecting past entries does not change the active leaf reported by `history.leaf`.
+
+For incremental readers, `getEntriesSince(allocator, cursor)` copies just the rows **after** an ID in append order, like RPC `get_entries.since`. Use the last row’s ID, not the selected leaf, as an append cursor. Keep this copy alive or duplicate the ID. A null cursor starts at the beginning. Reset on session replacement: IDs are session-local. This is not a change feed; label updates and leaf movement need a fresh read.
+
+`getMessages(allocator)` copies the active ancestry. `getEntries(allocator)` copies the entire tree, including inactive branches and compaction projections. Call `deinit()` on each returned history. The copies outlive session replacement and exclude provider-private continuation data, but can contain sensitive prompt text, tool arguments and output. In contrast, `stats()` and `compact(options)` borrow strings until the next mutation.
+
+Use `newSession` for a fresh tree, `cloneSession` for an independent copy, `selectLeaf` to navigate, or `forkBefore(allocator, user_entry_id)` to copy the preceding ancestry and get an unsent draft to review and free. `switchSession(id)` only opens an existing, unambiguous native ID inside the configured directory, not a path or prefix. Tree changes and compaction require an idle session and an empty input queue. Permissions, working directory and client do not change when switching sessions.
+
+For Pi-style navigation without a model call, use `previewTreeNavigation(allocator, id)` and then `navigateTree(allocator, id)`. Each returns its own snapshot; call `deinit()` on both. The preview does not authorize or cache a later move. User and custom entries return unsent `editor_text` and move to their parent; other entries, including synthetic summaries, become the active leaf. Text from a hidden custom entry is still private: check `custom_display` before presenting it. The result keeps the old and new leaf IDs, deepest common ancestor and chronological IDs leaving context. No summary is generated and no entries are deleted.
+
+Selecting the first user or custom message can leave **no active branch**. A later prompt starts a new root. With inactive records present, a native save marks this as `"tipId":{"emptyRoot":true}`; older builds reject this new marker instead of replaying the last branch. Missing or null legacy tips still select the last record. Pi tree export refuses this empty selection until a real entry is selected; the ordinary active export omits the inactive messages. Use `selectLeaf` when you want an exact entry, not an editable draft.
+
+## Source
+
+`src/root.zig` exposes the `pi_zig` module. `src/ai/` implements provider codecs, streaming and transport; `src/agent/` handles turns, tools, queues and the session tree; `src/coding_agent/` handles modes, resources, commands and exports; `src/tui/` contains the terminal renderer. `tests/cli.py` drives the installed executable. See the [verification notes](docs/zig-port-verification.md) for build targets and limitations.

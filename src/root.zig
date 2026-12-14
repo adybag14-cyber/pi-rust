@@ -1,6 +1,7 @@
 //! pi-zig library root: full coding agent modules.
 const std = @import("std");
 
+pub const sdk = @import("sdk.zig");
 pub const config = @import("config.zig");
 pub const ai = @import("ai/root.zig");
 pub const agent = @import("agent/root.zig");

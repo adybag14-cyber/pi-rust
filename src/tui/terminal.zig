@@ -1,0 +1,260 @@
+//! Temporary, foreground-only keyboard mode for the interactive editor.
+//! No code-page, terminal profile or signal-handler changes. Restore the
+//! original input before tools and local commands. During a provider wait,
+//! an explicitly attached foreground monitor can accept a leading Ctrl+C.
+const std = @import("std");
+const Io = std.Io;
+const os = @import("builtin").os.tag;
+const supported_posix = switch (os) {
+    .linux, .macos, .freebsd, .openbsd, .netbsd => true,
+    else => false,
+};
+
+pub const Keyboard = if (os == .windows) Windows else if (supported_posix) Posix else Unsupported;
+
+/// Standard file I/O on Windows console handles uses the system code page.
+/// Use UTF-16 only for real console handles, never for a redirected pipe and
+/// never by changing the shared input or output code page.
+pub fn consoleReader(buffer: *[4096]u8) ?Io.Reader {
+    if (os != .windows) return null;
+    var mode: u32 = 0;
+    if (Windows.GetConsoleMode(Io.File.stdin().handle, &mode) == 0) return null;
+    return .{ .vtable = &.{ .stream = Windows.consoleStream }, .buffer = buffer, .seek = 0, .end = 0 };
+}
+
+pub fn consoleOutput() bool {
+    if (os != .windows) return false;
+    var mode: u32 = 0;
+    return Windows.GetConsoleMode(Io.File.stdout().handle, &mode) != 0;
+}
+
+pub fn writeConsole(bytes: []const u8) !void {
+    if (os != .windows) unreachable;
+    var units: [1024]u16 = undefined;
+    var rest = bytes;
+    while (rest.len != 0) {
+        var n = @min(rest.len, units.len);
+        while (n != 0 and n < rest.len and (rest[n] & 0xc0) == 0x80) n -= 1;
+        if (n == 0) return error.InvalidUtf8;
+        const count = try std.unicode.utf8ToUtf16Le(&units, rest[0..n]);
+        var offset: usize = 0;
+        while (offset < count) {
+            var written: u32 = 0;
+            if (Windows.WriteConsoleW(Io.File.stdout().handle, units[offset..].ptr, @intCast(count - offset), &written, null) == 0 or written == 0 or written > count - offset) return error.WriteFailed;
+            offset += written;
+        }
+        rest = rest[n..];
+    }
+}
+
+// Darwin's public ioctl declaration takes unsigned long, not the common
+// libc wrapper's c_int. Pass the actual winsize pointer through its C varargs.
+// See XNU bsd/sys/ioctl.h and bsd/sys/ttycom.h.
+const Darwin = struct {
+    extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+    fn dimensions(fd: c_int, size: *std.posix.winsize) bool {
+        while (true) switch (std.posix.errno(ioctl(fd, std.posix.T.IOCGWINSZ, size))) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        };
+    }
+};
+
+const Posix = struct {
+    saved: std.posix.termios,
+    columns: usize,
+    rows: usize,
+
+    pub fn enter(io: Io) ?Posix {
+        const handle = Io.File.stdin().handle;
+        const saved = std.posix.tcgetattr(handle) catch return null;
+        // Avoid taking over a tty already owned by a raw-mode application.
+        if (!saved.lflag.ICANON or !saved.lflag.ECHO) return null;
+        var next = saved;
+        next.lflag.ICANON = false;
+        next.lflag.ECHO = false;
+        next.lflag.ECHONL = false;
+        next.lflag.IEXTEN = false;
+        next.lflag.ISIG = false;
+        next.iflag.ICRNL = false;
+        next.iflag.IXON = false;
+        next.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+        next.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+
+        var size = std.mem.zeroes(std.posix.winsize);
+        // Query the actual editor tty. Keep the compact layout on failure
+        // instead of reading an undefined ioctl result or assuming 24 rows.
+        if (os == .macos) {
+            if (!Darwin.dimensions(handle, &size)) size = std.mem.zeroes(std.posix.winsize);
+        } else {
+            const result = io.operate(.{ .device_io_control = .{
+                .file = .stdin(),
+                .code = std.posix.T.IOCGWINSZ,
+                .arg = &size,
+            } }) catch return null;
+            if (result.device_io_control < 0) size = std.mem.zeroes(std.posix.winsize);
+        }
+        std.posix.tcsetattr(handle, .NOW, next) catch return null;
+        return .{ .saved = saved, .columns = if (size.col > 0) size.col else 80, .rows = @max(1, size.row) };
+    }
+
+    fn interrupt(reader: *Io.Reader) !bool {
+        var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&descriptors, 0) == 0) return false;
+        if (descriptors[0].revents & std.posix.POLL.IN == 0) return error.EndOfStream;
+        if (try reader.peekByte() != 3) return false;
+        reader.toss(1);
+        return true;
+    }
+
+    pub fn restore(self: Posix) !void {
+        try std.posix.tcsetattr(Io.File.stdin().handle, .NOW, self.saved);
+    }
+};
+
+const Windows = struct {
+    const Handle = std.os.windows.HANDLE;
+    const Coord = extern struct { x: i16, y: i16 };
+    const Rect = extern struct { left: i16, top: i16, right: i16, bottom: i16 };
+    const Info = extern struct { size: Coord, cursor: Coord, attributes: u16, window: Rect, max: Coord };
+    extern "kernel32" fn ReadConsoleW(handle: Handle, data: [*]u16, count: u32, read: *u32, control: ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn WriteConsoleW(handle: Handle, data: [*]const u16, count: u32, written: *u32, reserved: ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GetConsoleMode(handle: Handle, mode: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn SetConsoleMode(handle: Handle, mode: u32) callconv(.winapi) i32;
+    extern "kernel32" fn GetConsoleScreenBufferInfo(handle: Handle, info: *Info) callconv(.winapi) i32;
+
+    saved: u32,
+    columns: usize,
+    rows: usize,
+
+    // The line reader and editor consume bytes one scalar at a time. Retain
+    // the rest of a console burst across consecutive interactive prompts.
+    fn consoleStream(reader: *Io.Reader, _: *Io.Writer, _: Io.Limit) Io.Reader.StreamError!usize {
+        if (reader.bufferedLen() != 0 or reader.buffer.len < 4096) return error.ReadFailed;
+        var chars: [1025]u16 = undefined;
+        var n: u32 = 0;
+        const handle = Io.File.stdin().handle;
+        if (ReadConsoleW(handle, &chars, chars.len - 1, &n, null) == 0) return error.ReadFailed;
+        if (n == 0) return error.EndOfStream;
+        if (chars[n - 1] >= 0xd800 and chars[n - 1] <= 0xdbff) {
+            var extra: u32 = 0;
+            if (ReadConsoleW(handle, chars[n..].ptr, 1, &extra, null) == 0 or extra != 1) return error.ReadFailed;
+            n += 1;
+        }
+        reader.seek = 0;
+        reader.end = std.unicode.utf16LeToUtf8(reader.buffer, chars[0..n]) catch return error.ReadFailed;
+        return 0;
+    }
+
+    pub fn enter(_: Io) ?Windows {
+        const stdin = Io.File.stdin().handle;
+        const stdout = Io.File.stdout().handle;
+        var input: u32 = 0;
+        var output: u32 = 0;
+        if (GetConsoleMode(stdin, &input) == 0 or GetConsoleMode(stdout, &output) == 0) return null;
+        const processed = 0x01;
+        const line = 0x02;
+        const echo = 0x04;
+        const vt_input = 0x0200;
+        const vt_output = 0x04;
+        if (output & vt_output == 0 or input & (echo | line) != (echo | line)) return null;
+        var info: Info = undefined;
+        if (GetConsoleScreenBufferInfo(stdout, &info) == 0) return null;
+        const width = @as(i32, info.window.right) - info.window.left + 1;
+        const height = @as(i32, info.window.bottom) - info.window.top + 1;
+        if (width <= 0 or height <= 0) return null;
+        const next = (input & ~@as(u32, processed | line | echo)) | vt_input;
+        if (SetConsoleMode(stdin, next) == 0) return null;
+        return .{ .saved = input, .columns = @intCast(width), .rows = @intCast(height) };
+    }
+
+    const ConsoleEvent = extern struct {
+        kind: u16,
+        key: extern struct { down: i32, repeat: u16, vkey: u16, scan: u16, unit: u16, flags: u32 },
+    };
+    extern "kernel32" fn PeekConsoleInputW(handle: Handle, events: [*]ConsoleEvent, capacity: u32, count: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn ReadConsoleInputW(handle: Handle, events: [*]ConsoleEvent, capacity: u32, count: *u32) callconv(.winapi) i32;
+
+    fn interrupt(_: *Io.Reader) !bool {
+        comptime std.debug.assert(@sizeOf(ConsoleEvent) == 20 and @offsetOf(ConsoleEvent, "key") == 4);
+        const handle = Io.File.stdin().handle;
+        var events: [32]ConsoleEvent = undefined;
+        var count: u32 = 0;
+        if (PeekConsoleInputW(handle, &events, events.len, &count) == 0) return error.ReadFailed;
+        for (events[0..count], 0..) |event, i| {
+            if (event.kind != 1 or event.key.down == 0) continue;
+            // Ignore key releases, modifiers and resize records. Never eat a
+            // regular key or a pending multi-key escape sequence to find a Ctrl+C.
+            if (event.key.vkey >= 0x10 and event.key.vkey <= 0x12 and event.key.unit == 0) continue;
+            if (event.key.unit != 3 and !(event.key.vkey == 0x43 and event.key.flags & 0x0c != 0)) return false;
+            var read: u32 = 0;
+            if (ReadConsoleInputW(handle, &events, @intCast(i + 1), &read) == 0 or read != i + 1) return error.ReadFailed;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn restore(self: Windows) !void {
+        if (SetConsoleMode(Io.File.stdin().handle, self.saved) == 0) return error.TerminalRestoreFailed;
+    }
+};
+
+const Unsupported = struct {
+    columns: usize = 80,
+    rows: usize = 1,
+    pub fn enter(_: Io) ?Unsupported {
+        return null;
+    }
+    fn interrupt(_: *Io.Reader) !bool {
+        return false;
+    }
+    pub fn restore(_: Unsupported) !void {}
+};
+
+/// No global signal handler and no background keyboard reader. While waiting
+/// on HTTP, consume a leading Ctrl+C only. Typed-ahead prompts and bracketed
+/// pastes stay queued for the editor; Ctrl+C behind them belongs to that draft.
+pub const Foreground = struct {
+    reader: *Io.Reader,
+    keyboard: ?Keyboard = null,
+
+    pub fn monitor(self: *Foreground) @import("../agent/loop.zig").RequestMonitor {
+        return .{ .context = self, .enter = enter, .poll = poll, .leave = leave };
+    }
+
+    fn enter(raw: *anyopaque, io: Io) bool {
+        const self: *Foreground = @ptrCast(@alignCast(raw));
+        std.debug.assert(self.keyboard == null);
+        self.keyboard = Keyboard.enter(io) orelse return false;
+        return true;
+    }
+    fn poll(raw: *anyopaque) !bool {
+        const self: *Foreground = @ptrCast(@alignCast(raw));
+        if (self.reader.bufferedLen() != 0) {
+            if (self.reader.buffered()[0] != 3) return false;
+            self.reader.toss(1);
+            return true;
+        }
+        return Keyboard.interrupt(self.reader);
+    }
+    fn leave(raw: *anyopaque) !void {
+        const self: *Foreground = @ptrCast(@alignCast(raw));
+        if (self.keyboard) |keyboard| try keyboard.restore();
+        self.keyboard = null;
+    }
+};
+
+test "foreground cancellation does not intercept typed ahead prompts or paste blocks" {
+    var reader = Io.Reader.fixed("\x03later\r");
+    var foreground = Foreground{ .reader = &reader };
+    const driver = foreground.monitor();
+    try std.testing.expect(try driver.poll(driver.context));
+    try std.testing.expect(!try driver.poll(driver.context));
+    try std.testing.expectEqualStrings("later\r", reader.buffered());
+    var pasted = Io.Reader.fixed("\x1b[200~\x03\x1b[201~");
+    foreground.reader = &pasted;
+    try std.testing.expect(!try driver.poll(driver.context));
+    try std.testing.expectEqual(@as(u8, 0x1b), try pasted.takeByte());
+}

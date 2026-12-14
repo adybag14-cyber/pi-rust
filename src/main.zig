@@ -9,14 +9,61 @@ const agent = pi_zig.agent;
 const tui = pi_zig.tui;
 const coding = pi_zig.coding_agent;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) void {
+    start(init) catch |err| {
+        // Keep diagnostics out of stdout, which may carry JSONL or RPC.
+        std.debug.print("pi: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+fn displayId(a: std.mem.Allocator, id: []const u8) ![]const u8 {
+    // Imported IDs can contain newlines, direction changes and escape bytes.
+    // Keep the compact format for simple identifiers and quote everything else.
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._:-", c) == null)
+            return try std.json.Stringify.valueAlloc(a, id, .{ .escape_unicode = true });
+    }
+    return id;
+}
+
+fn listTree(gpa: std.mem.Allocator, io: Io, path: []const u8, json: bool) !void {
+    var tree = try agent.session.fileTree(gpa, io, path);
+    defer tree.deinit();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for (tree.entries) |node| {
+        defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        if (json) {
+            try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(a, node, .{ .escape_unicode = true }));
+            try tui.render.writeAll(io, "\n");
+        } else {
+            const marker: u8 = if (node.active) '*' else if (node.onActivePath) '.' else ' ';
+            // Numeric depth, not indentation: output stays linear on long chains.
+            const parent = if (node.parentId) |p| try std.json.Stringify.valueAlloc(a, p, .{ .escape_unicode = true }) else "null";
+            const id = try std.json.Stringify.valueAlloc(a, node.entryId, .{ .escape_unicode = true });
+            try tui.render.printLine(io, try std.fmt.allocPrint(a, "{c} {s} parent={s} depth={d} children={d}", .{ marker, id, parent, node.depth, node.childCount }));
+        }
+    }
+}
+
+fn start(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const gpa = init.gpa;
     const io = init.io;
     const environ: *const std.process.Environ.Map = init.environ_map;
 
+    tui.render.setColor(environ.get("NO_COLOR") == null and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb") and (Io.File.stdout().isTty(io) catch false));
+
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
+    if (cli.agent_dir) |d| try config.applyAgentDir(arena, io, init.environ_map, d);
+    if (environ.get("PI_OFFLINE")) |offline| {
+        const flag = std.mem.trim(u8, offline, " \t\r\n");
+        if (std.mem.eql(u8, flag, "1") or std.ascii.eqlIgnoreCase(flag, "true") or std.ascii.eqlIgnoreCase(flag, "yes")) cli.offline = true;
+    }
 
     if (cli.help) {
         var buf: [64]u8 = undefined;
@@ -30,48 +77,246 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (cli.view_session) |input| {
+        var source = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
+        defer source.deinit();
+        return tui.render.transcript(io, gpa, &source, cli.mode == .json);
+    }
+
+    if (cli.list_models) {
+        try listModels(arena, io, cli);
+        return;
+    }
+
+    const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch |err| switch (err) {
+        error.NoHomeDir => null,
+        else => return err,
+    };
+
     // Package manager subcommands
     if (cli.command) |cmd| {
+        if (std.mem.eql(u8, cmd, "mcp")) return coding.mcp.run(gpa, io, agent_dir, cli.command_args.items, cli.offline);
         try runPackageCommand(gpa, io, environ, arena, cmd, cli.command_args.items);
         return;
     }
 
     const cwd = try std.process.currentPathAlloc(io, arena);
 
-    // Agent dir
-    const agent_dir: ?[]const u8 = config.agentDir(arena, environ) catch null;
+    if (cli.session_stats) |path| {
+        var detail = if (cli.by_model) try agent.session.fileUsageByModelAt(gpa, io, path, cli.session_leaf) else null;
+        defer if (detail) |*grouped| grouped.deinit();
+        const file = if (detail) |grouped| grouped.file else try agent.session.fileUsageAt(gpa, io, path, cli.session_leaf);
+        if (cli.mode == .json) {
+            const json = if (detail) |grouped|
+                try std.json.Stringify.valueAlloc(arena, grouped, .{})
+            else
+                try std.json.Stringify.valueAlloc(arena, file, .{});
+            try tui.render.writeAll(io, json);
+            try tui.render.writeAll(io, "\n");
+        } else {
+            const t = file.totals;
+            const kinds = file.byKind;
+            var cost_buf: [80]u8 = undefined;
+            const cost = if (t.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{t.cost.float}) catch "out of range" else "unknown";
+            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s} ({s}): {d} entries; {d} native projections excluded\n" ++
+                "Usage sources: assistant={d} tool={d} usage={d} compaction={d} branch_summary={d}\n" ++
+                "Known tokens={d} (input={d} output={d} cache read={d} write={d}; complete={})\n" ++
+                "Cost={s} ({s})", .{ if (file.scope == .ancestry) "Selected ancestry" else "Whole file", @tagName(file.format), file.entries, file.projectionEntries, kinds.assistant, kinds.toolResult, kinds.usage, kinds.compaction, kinds.branch_summary, t.tokens.total, t.tokens.input, t.tokens.output, t.tokens.cacheRead, t.tokens.cacheWrite, t.usageComplete, cost, @tagName(t.costBasis) }));
+            if (detail) |grouped| try tui.render.modelUsage(io, grouped.byModel);
+        }
+        return;
+    }
 
-    // Project trust: default true; --no-approve disables project .pi resources
-    const trust_project = cli.approve orelse true;
+    if (cli.list_branches) |path| {
+        if (cli.branch_tree) return listTree(gpa, io, path, cli.mode == .json);
+        const leaves = try agent.session.listBranches(arena, io, path);
+        for (leaves) |leaf| {
+            if (cli.mode == .json) {
+                try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(arena, leaf, .{ .escape_unicode = true }));
+                try tui.render.writeAll(io, "\n");
+            } else {
+                try tui.render.writeAll(io, if (leaf.active) "* " else "  ");
+                try tui.render.printLine(io, try displayId(arena, leaf.entryId));
+            }
+        }
+        return;
+    }
+
+    if (cli.archive_path) |input| {
+        if (cli.messages.items.len != 1) return error.ExpectedSingleOutputPath;
+        if (cli.convert_tree) {
+            const target = try coding.pi_archive.convertTree(gpa, io, input, cli.messages.items[0]);
+            try tui.render.printLine(io, switch (target) {
+                .native => "Converted all supported message branches to native JSONL.",
+                .pi_v3 => "Converted all message branches to Pi v3 JSONL.",
+            });
+            return;
+        }
+        var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
+        defer archived.deinit();
+        try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
+        try tui.render.printLine(io, "Exported active branch in Pi v3 format.");
+        return;
+    }
+
+    // A mistyped input archive name must never fall through to a provider.
+    // Legacy run-then-export is enabled only by an explicit -p/--print and
+    // an HTML destination, not merely by receiving redirected stdin.
+    if (cli.export_path) |ep| {
+        const post_run = cli.print and (std.ascii.endsWithIgnoreCase(ep, ".html") or std.ascii.endsWithIgnoreCase(ep, ".htm"));
+        if (!post_run) {
+            const selector = cli.session != null or cli.continue_session;
+            if (cli.messages.items.len > @as(usize, if (selector) 0 else 1) or cli.file_args.items.len > 0 or cli.prompt_templates.items.len > 0 or cli.print) return error.ConflictingExport;
+            const input = if (selector) blk: {
+                var profile = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, cli.approve orelse false);
+                defer profile.deinit(gpa);
+                const dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse profile.session_dir);
+                if (cli.session) |name| break :blk try agent.session.resolvePath(arena, io, dir, name);
+                break :blk try agent.session.mostRecentSessionPathForCwd(arena, io, dir, cwd) orelse return error.NoSession;
+            } else ep;
+            const output = if (selector) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
+            var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
+            defer archived.deinit();
+            if (cli.continue_session and !agent.session.sameProject(archived.cwd, cwd)) return error.SessionChanged;
+            if (std.ascii.endsWithIgnoreCase(output, ".jsonl")) {
+                try coding.pi_archive.writeFile(gpa, io, &archived, output);
+            } else try coding.export_html.writeFile(gpa, io, &archived, input, output);
+            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Exported to: {s}", .{output}));
+            return;
+        }
+    }
+
+    // Noninteractive sessions cannot grant trust on the user's behalf.
+    const trust_project = cli.approve orelse false;
 
     // Settings
     var settings = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, trust_project);
     defer settings.deinit(gpa);
 
-    if (cli.list_models) {
-        try listModels(io, cli.list_models_query);
-        return;
+    const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse settings.session_dir);
+    // Keep the positional arguments separate from the first prompt's
+    // stdin, attachments and legacy template prefixes in sequence mode.
+    const sequence: []const []const u8 = if (cli.prompt_sequence) cli.messages.items else &.{};
+    if (cli.prompt_sequence) cli.messages = .empty;
+    var stdin_buf: [8192]u8 = undefined;
+    var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
+    const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
+    var console_buffer: [4096]u8 = undefined;
+    var wide_console = tui.input.consoleReader(&console_buffer);
+    const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
+    if (cli.list_sessions or cli.resume_session) {
+        const sessions = if (cli.search_sessions != null or cli.session_previews) blk: {
+            var results = try agent.discovery.search(gpa, io, session_dir, cwd, .{
+                .query = cli.search_sessions,
+                .preview = cli.session_previews,
+                .mode = if (cli.selector_query) .selector else .literal,
+                .order = if (cli.session_relevance) .relevance else .recent,
+                .named_only = cli.named_only,
+            });
+            errdefer results.deinit();
+            if (results.skipped != 0 or results.truncated) {
+                std.debug.print("pi: partial session scan: {d} examined, {d} skipped, limit reached: {any}\n", .{
+                    results.scanned, results.skipped, results.truncated,
+                });
+            }
+            break :blk results.entries;
+        } else try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
+        defer agent.session.freeSessions(gpa, sessions);
+        const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or
+            (!cli.interactive and !try Io.File.stdin().isTty(io));
+        if (list_only) {
+            try printSessions(gpa, io, sessions, cli.mode == .json);
+            if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
+            return;
+        }
+        cli.session = try selectSession(gpa, io, prompt_reader, sessions, arena, fullscreen) orelse return;
+    } else if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
+        cli.print = true;
+        // Zig 0.16 reports StreamTooLong when the limit is reached.
+        const text = try stdin_reader.interface.allocRemaining(arena, .limited(PromptBudget.max_bytes + 1));
+        if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.BinaryInputNotSupported;
+        if (text.len > 0) try cli.messages.insert(arena, 0, text);
     }
 
-    // Resolve provider / model / keys
-    var provider = ai.resolveProvider(cli.provider orelse settings.provider, environ);
-    if (cli.mock_script == null) {
-        if (environ.get(config.ENV_MOCK_SCRIPT)) |p| {
-            cli.mock_script = p;
+    // Catalogs are opt-in data, not credential or command sources. Only
+    // an explicit CLI provider can select a configured custom destination.
+    const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    if (cli.provider) |p| cli.provider = catalog.providerName(p) orelse return error.UnknownProvider;
+    if (cli.model) |model_id| {
+        if (catalog.qualified(model_id)) |ref| {
+            if (cli.provider) |p| if (!std.mem.eql(u8, p, ref.provider)) return error.ProviderMismatch;
+            cli.provider = ref.provider;
+            cli.model = ref.id;
         }
     }
+    const chosen_provider = cli.provider orelse settings.provider orelse environ.get(config.ENV_PROVIDER);
+    const endpoint = if (chosen_provider) |p| catalog.endpointFor(p) else null;
+    if (chosen_provider) |p| if (catalog.providerName(p) == null) return error.UnknownProvider;
+    if (endpoint != null and cli.provider == null) return error.CustomProviderRequiresExplicitSelection;
+    if (endpoint != null and (cli.base_url != null or cli.api != null)) return error.ConflictingEndpoint;
+    var provider = if (endpoint) |ep| ep.backend else ai.resolveProvider(chosen_provider, environ);
+    if (cli.mock_script == null) cli.mock_script = environ.get(config.ENV_MOCK_SCRIPT);
     if (cli.mock_script != null) provider = .mock;
-    if (cli.offline and cli.mock_script == null) {
-        try tui.render.printLine(io, "error: --offline requires --mock-script <file> or PI_MOCK_SCRIPT");
-        std.process.exit(2);
+    if ((cli.offline or provider == .mock) and cli.mock_script == null) return error.ExpectedMockScript;
+
+    const vendor = if (provider == .mock) provider.name() else if (endpoint) |ep| ep.provider else provider.name();
+    var provider_name: ?[]const u8 = vendor;
+    const available = try catalog.providerModels(arena, vendor);
+    const has_custom = endpoint != null and provider != .mock;
+    const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
+    const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
+        if (provider != .openai) return error.ProviderMismatch;
+        if (std.mem.eql(u8, api, "openai-responses")) break :blk true;
+        if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
+        return error.UnknownApi;
+    } else custom_base == null;
+    const api_name: []const u8 = switch (provider) {
+        .mock => "mock",
+        .openai => if (responses_api) "openai-responses" else "openai-completions",
+        .anthropic => "anthropic-messages",
+        .google => "google-generative-ai",
+    };
+    for (available) |*item| {
+        // A user-supplied URL may use the same IDs but has no obligation
+        // to implement the first-party provider's prices or capabilities.
+        if (custom_base != null and !has_custom) item.* = .{ .provider = item.provider, .id = item.id, .name = item.name };
+        item.api = api_name;
     }
+    const patterns = cli.models orelse settings.enabled_models;
+    const choices = try coding.models.scope(arena, available, patterns);
+    const scoped = if (patterns) |items| items.len != 0 else false;
+    const selected_id = cli.model orelse if (has_custom or scoped)
+        choices[0].model.id
+    else
+        settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
+    const ref = if (coding.models.find(available, selected_id) != null)
+        coding.models.Reference{ .id = selected_id }
+    else
+        coding.models.reference(selected_id);
+    try coding.models.validateId(ref.id);
+    if (has_custom and coding.models.find(available, ref.id) == null) return error.UnknownCustomModel;
+    var model: ?[]const u8 = ref.id;
+    var scoped_thinking: ?[]const u8 = null;
+    for (choices) |choice| {
+        if (std.mem.eql(u8, choice.model.id, ref.id)) {
+            scoped_thinking = choice.thinking;
+            break;
+        }
+    }
+    cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse settings.thinking;
 
-    var model: ?[]const u8 = cli.model orelse settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
-    var provider_name: ?[]const u8 = try arena.dupe(u8, provider.name());
-
-    var api_key = ai.resolveApiKey(provider, cli.api_key, environ);
+    if (provider != .mock) {
+        if (custom_base) |base| try coding.models.validateBase(base);
+        if (cli.key_env != null and cli.provider == null) return error.KeyVariableRequiresExplicitProvider;
+        if (cli.key_env != null and custom_base != null and !has_custom and cli.base_url == null) return error.KeyVariableRequiresExplicitBase;
+    }
+    const explicit_key = if (provider == .mock) null else if (cli.key_env) |name| environ.get(name) orelse return error.MissingKeyVariable else cli.api_key;
+    if (provider != .mock and custom_base != null and explicit_key == null) return error.CustomBaseRequiresExplicitKey;
+    var api_key = if (provider == .mock) null else ai.resolveApiKey(provider, explicit_key, environ);
     // credentials file fallback
-    if (api_key == null and agent_dir != null) {
+    if (provider != .mock and api_key == null and agent_dir != null) {
         const key_name = switch (provider) {
             .openai => "OPENAI_API_KEY",
             .anthropic => "ANTHROPIC_API_KEY",
@@ -83,177 +328,97 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const base_url: []const u8 = cli.base_url orelse environ.get(config.ENV_OPENAI_BASE) orelse ai.providers.defaultBaseUrl(provider);
+    const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
+
+    if (api_key) |key| if (std.mem.trim(u8, key, " \t\r\n").len == 0) return error.EmptyApiKey;
 
     // Session directory
-    const session_dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir);
-    if (!cli.no_session) {
-        config.ensureDir(io, session_dir) catch {};
-    }
-
-    // Session load / create
-    var sess = try agent.session.Session.init(gpa, "pending", cwd);
-    defer sess.deinit();
-    var session_path: ?[]const u8 = null;
-
-    if (cli.fork) |fork_src| {
-        const src_path = try resolveSessionPath(arena, io, session_dir, fork_src);
-        var loaded = agent.session.Session.load(gpa, io, src_path) catch {
-            try tui.render.printLine(io, "error: could not fork session");
-            std.process.exit(2);
-        };
-        defer loaded.deinit();
-        sess.deinit();
-        const new_id = try agent.session.generateSessionId(arena);
-        sess = try loaded.fork(gpa, new_id);
-        session_path = try agent.session.newSessionPath(arena, session_dir, new_id);
-    } else if (cli.session) |sp| {
-        const path = try resolveSessionPath(arena, io, session_dir, sp);
-        if (agent.session.Session.load(gpa, io, path)) |loaded| {
-            sess.deinit();
-            sess = loaded;
-            session_path = path;
-        } else |_| {
-            // new session at path
-            const id = try agent.session.generateSessionId(arena);
-            gpa.free(sess.id);
-            sess.id = try gpa.dupe(u8, id);
-            session_path = path;
-        }
-    } else if (cli.continue_session) {
-        if (try agent.session.mostRecentSessionPath(arena, io, session_dir)) |path| {
-            if (agent.session.Session.load(gpa, io, path)) |loaded| {
-                sess.deinit();
-                sess = loaded;
-                session_path = path;
-            } else |_| {}
-        }
-    } else if (!cli.no_session) {
-        const id = try agent.session.generateSessionId(arena);
-        gpa.free(sess.id);
-        sess.id = try gpa.dupe(u8, id);
-        session_path = try agent.session.newSessionPath(arena, session_dir, id);
-    }
+    var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
+        .source = cli.session,
+        .session_id = cli.session_id,
+        .leaf_id = cli.session_leaf,
+        .fork_source = cli.fork,
+        .latest = cli.continue_session,
+        .require_existing = cli.resume_session,
+        .project_only = cli.resume_session,
+        .persist = !cli.no_session,
+    });
+    defer store.deinit();
+    const sess = &store.session;
 
     if (cli.name) |n| try sess.setName(n);
 
-    // Context / skills / prompts
-    var context_count: usize = 0;
-    var skills_count: usize = 0;
-    var system_body: []const u8 = agent.default_system_prompt;
-    var context_prompt: []const u8 = "";
-    var owned_system: ?[]u8 = null;
-    defer if (owned_system) |s| gpa.free(s);
+    // Tool filter (--no-builtin-tools disables the built-in suite)
+    const selected = settings.tools orelse &coding.settings.default_tools;
+    const tool_filter = agent.tools.ToolFilter{
+        .allow = if (cli.tools) |names| try coding.settings.resolveTools(arena, selected, names) else selected,
+        .exclude = cli.exclude_tools,
+        .no_tools = cli.no_tools or cli.no_builtin_tools,
+        .read_only = cli.read_only,
+    };
+
+    var snapshot = try coding.resources.Snapshot.load(gpa, io, cwd, agent_dir, .{
+        .trusted = trust_project,
+        .no_context_files = cli.no_context_files,
+        .no_skills = cli.no_skills,
+        .skill_reader = if (tool_filter.isEnabled("read")) .read else if (tool_filter.isEnabled("bash")) .bash else null,
+        .no_prompt_templates = cli.no_prompt_templates,
+        .skill_args = cli.skills.items,
+        .template_args = cli.prompt_templates.items,
+        .system_prompt = cli.system_prompt,
+        .append_system = cli.append_system_prompt.items,
+    });
+    defer snapshot.deinit();
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, cli.thinking);
+    defer if (owned_system) |p| gpa.free(p);
     var owned_context: ?[]u8 = null;
-    defer if (owned_context) |c| gpa.free(c);
+    defer if (owned_context) |p| gpa.free(p);
 
-    if (!cli.no_context_files) {
-        var bundle = try coding.context.discoverTrusted(gpa, io, cwd, agent_dir, trust_project);
-        defer bundle.deinit(gpa);
-        context_count = bundle.files.len;
-        owned_context = try coding.context.assembleContextPrompt(gpa, bundle.files);
-        context_prompt = owned_context.?;
-
-        // packages skills dirs
-        var pkg_skill_dirs: []const []const u8 = &.{};
-        var pkg_dirs_owned: ?[]const []const u8 = null;
-        defer if (pkg_dirs_owned) |dirs| {
-            for (dirs) |d| gpa.free(d);
-            gpa.free(dirs);
-        };
-        if (agent_dir) |ad| {
-            const pkgs = try coding.packages.list(gpa, io, ad);
-            defer {
-                for (pkgs) |*p| {
-                    var mut = p.*;
-                    mut.deinit(gpa);
-                }
-                gpa.free(pkgs);
-            }
-            pkg_dirs_owned = try coding.packages.packageSkillDirs(gpa, pkgs);
-            pkg_skill_dirs = pkg_dirs_owned.?;
-        }
-
-        var skills_summary: []const u8 = "";
-        var owned_skills_sum: ?[]u8 = null;
-        defer if (owned_skills_sum) |s| gpa.free(s);
-
-        if (!cli.no_skills) {
-            var skills_list = try coding.skills.discoverTrusted(gpa, io, cwd, agent_dir, pkg_skill_dirs, trust_project);
-            if (cli.skills.items.len > 0) {
-                skills_list = try coding.skills.filterByNames(gpa, skills_list, cli.skills.items);
-            }
-            defer {
-                for (skills_list) |*s| {
-                    var mut = s.*;
-                    mut.deinit(gpa);
-                }
-                gpa.free(skills_list);
-            }
-            skills_count = skills_list.len;
-            owned_skills_sum = try coding.skills.summarize(gpa, skills_list);
-            skills_summary = owned_skills_sum.?;
-        }
-
-        // CLI system prompt overrides + optional thinking guidance
-        const base = cli.system_prompt orelse bundle.system_override orelse agent.default_system_prompt;
-        owned_system = try coding.system_prompt.assemble(gpa, .{
-            .base_prompt = base,
-            .system_override = if (cli.system_prompt != null) cli.system_prompt else bundle.system_override,
-            .append_system = bundle.append_system,
-            .context_prompt = "", // context passed separately to agent as context_prompt
-            .skills_summary = skills_summary,
-            .extra_appends = cli.append_system_prompt.items,
-            .thinking_level = cli.thinking,
-        });
-        system_body = owned_system.?;
-    } else if (cli.system_prompt) |sp| {
-        if (cli.thinking) |level| {
-            owned_system = try std.fmt.allocPrint(gpa, "{s}\n\nThinking level: {s}. Reason carefully at this depth.", .{ sp, level });
-            system_body = owned_system.?;
-        } else {
-            system_body = sp;
-        }
-    } else if (cli.thinking) |level| {
-        owned_system = try std.fmt.allocPrint(gpa, "{s}\n\nThinking level: {s}. Reason carefully at this depth.", .{ agent.default_system_prompt, level });
-        system_body = owned_system.?;
-    }
-
-    // File args @file into messages
+    // Explicit attachments must not silently disappear.
+    const block_images = cli.no_images or settings.block_images;
+    const model_blocks_images = coding.models.blocksImages(available, ref.id);
+    var text_budget = PromptBudget{};
+    for (cli.messages.items) |piece| try text_budget.add(piece.len);
+    for (sequence) |piece| try text_budget.add(piece.len);
+    var pictures = ai.images.Builder{};
     for (cli.file_args.items) |fp| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, fp, arena, .limited(2 * 1024 * 1024)) catch continue;
-        const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ fp, data });
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const located = try agent.tool_path.existing(scratch.allocator(), io, cwd, config.homeDir(environ), fp);
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, located.full, arena, .limited(ai.images.max_file_bytes + 1));
+        if (ai.images.identify(data) != null) {
+            if (block_images or model_blocks_images) return error.ImagesBlocked;
+            try pictures.add(arena, data);
+            continue;
+        }
+        if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.BinaryAttachmentNotSupported;
+        try text_budget.add("File :\n".len + located.spelling.len + data.len);
+        const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ located.spelling, data });
         try cli.messages.append(arena, labeled);
     }
 
-    // Prompt templates
-    if (!cli.no_prompt_templates and cli.prompt_templates.items.len > 0) {
-        const templates = try coding.prompts.discover(gpa, io, cwd, agent_dir);
-        defer {
-            for (templates) |*t| {
-                var mut = t.*;
-                mut.deinit(gpa);
-            }
-            gpa.free(templates);
-        }
-        for (cli.prompt_templates.items) |tn| {
-            if (coding.prompts.findByName(templates, tn)) |t| {
-                const keys = [_][]const u8{ "cwd", "model", "provider" };
-                const values = [_][]const u8{ cwd, model orelse "", provider_name orelse "" };
-                const expanded = try coding.prompts.expand(arena, t.content, &keys, &values);
-                try cli.messages.append(arena, expanded);
-            }
+    // Legacy bare names append a template; paths register commands only.
+    for (cli.prompt_templates.items) |arg| {
+        if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| {
+            try text_budget.add(text.len);
+            try cli.messages.append(arena, text);
         }
     }
+    if (cli.prompt_sequence) try cli.messages.append(arena, sequence[0]);
+    try text_budget.add(cli.messages.items.len -| 1); // Join separators.
 
-    // Tool filter (--no-builtin-tools disables the built-in suite)
-    const tool_filter = agent.tools.ToolFilter{
-        .allow = cli.tools orelse settings.tools,
-        .exclude = cli.exclude_tools,
-        .no_tools = cli.no_tools or cli.no_builtin_tools,
-    };
-
-    const max_turns = settings.max_turns;
+    if (pictures.items.items.len != 0 and cli.messages.items.len == 0) try cli.messages.append(arena, "Describe the attached image(s).");
+    var shell_env = if (tool_filter.isEnabled("bash")) try agent.tools.shellEnvironment(gpa, environ) else null;
+    defer if (shell_env) |*env| env.deinit();
+    if (shell_env) |*env| {
+        if (cli.key_env) |name| _ = env.swapRemove(name);
+    }
+    const max_turns = cli.max_turns orelse settings.max_turns;
+    if (cli.retries) |n| {
+        settings.retry.enabled = n != 0;
+        settings.retry.max_retries = n;
+    }
+    if (cli.retry_delay_ms) |delay| settings.retry.base_delay_ms = delay;
 
     // Model client storage (fields remain live so /model can mutate `.model`)
     var mock_storage: ?ai.mock.MockModel = null;
@@ -262,11 +427,14 @@ pub fn main(init: std.process.Init) !void {
     var anthropic_storage: ?ai.anthropic.AnthropicClient = null;
     var google_storage: ?ai.google.GoogleClient = null;
     var active_model_field: ?*[]const u8 = null;
+    var output_field: ?*?usize = null;
+    var input_field: ?*ai.transport.InputLimits = null;
     var model_display_owned: bool = false;
+    defer if (model_display_owned) gpa.free(model.?);
 
     const client: ai.ModelClient = blk: {
         if (cli.mock_script) |path| {
-            const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024));
+            const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024 + 1));
             defer gpa.free(raw);
             mock_storage = try ai.mock.MockModel.loadFromJson(gpa, raw);
             break :blk mock_storage.?.client();
@@ -279,10 +447,12 @@ pub fn main(init: std.process.Init) !void {
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
-                .base_url = if (cli.base_url != null) base_url else ai.providers.defaultBaseUrl(.anthropic),
+                .base_url = base_url,
                 .model = model.?,
             };
             active_model_field = &anthropic_storage.?.model;
+            output_field = &anthropic_storage.?.max_output_tokens;
+            input_field = &anthropic_storage.?.input_limits;
             break :blk anthropic_storage.?.client();
         } else if (provider == .google) {
             const key = api_key orelse {
@@ -293,13 +463,16 @@ pub fn main(init: std.process.Init) !void {
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
-                .base_url = if (cli.base_url != null) base_url else ai.providers.defaultBaseUrl(.google),
+                .base_url = base_url,
                 .model = model.?,
             };
             active_model_field = &google_storage.?.model;
+            output_field = &google_storage.?.max_output_tokens;
+            input_field = &google_storage.?.input_limits;
             break :blk google_storage.?.client();
         } else if (api_key) |key| {
             openai_storage = .{
+                .api = if (responses_api) .responses else .chat,
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
@@ -307,6 +480,8 @@ pub fn main(init: std.process.Init) !void {
                 .model = model.?,
             };
             active_model_field = &openai_storage.?.model;
+            output_field = &openai_storage.?.max_output_tokens;
+            input_field = &openai_storage.?.input_limits;
             break :blk openai_storage.?.client();
         } else {
             try tui.render.printLine(io, "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
@@ -317,13 +492,29 @@ pub fn main(init: std.process.Init) !void {
 
     // Mutable agent config so /reload can update prompts for subsequent turns
     var agent_cfg = agent.AgentConfig{
+        .api = api_name,
+        .model = model,
+        .provider = vendor,
         .max_turns = max_turns,
-        .system_prompt = system_body,
-        .context_prompt = context_prompt,
+        .retry = settings.retry,
+        .request_timeout_ms = cli.request_timeout_ms,
+        .interruptible_requests = cli.rpc_async,
+        .auto_compact = cli.auto_compact orelse settings.auto_compaction,
+        .compaction = settings.compaction,
+        .system_prompt = owned_system.?,
+        .context_prompt = snapshot.context_prompt,
         .tool_filter = tool_filter,
+        .input_images = pictures.items.items,
+        .block_images = block_images,
+        .model_blocks_images = model_blocks_images,
+        .tool_home = config.homeDir(environ),
+        .fuzzy_edits = cli.fuzzy_edits,
+        .shell_env = if (shell_env) |*env| env else null,
         .verbose = cli.verbose,
+        .stream = cli.stream,
     };
 
+    if (cli.context_window) |n| agent_cfg.compaction.context_window = n;
     var live = coding.live_state.LiveState{
         .gpa = gpa,
         .io = io,
@@ -331,114 +522,167 @@ pub fn main(init: std.process.Init) !void {
         .agent_dir = agent_dir,
         .trust_project = trust_project,
         .thinking = cli.thinking,
+        .catalog = catalog,
+        .available = available,
+        .choices = choices,
+        .scoped = scoped,
+        .custom = has_custom,
         .agent_cfg = &agent_cfg,
+        .snapshot = &snapshot,
         .owned_system = &owned_system,
         .owned_context = &owned_context,
         .model_display = &model,
         .active_model = active_model_field,
+        .active_output_limit = output_field,
+        .active_input_limits = input_field,
+        .requested_input_bytes = cli.max_request_bytes,
+        .requested_output_limit = cli.max_output_tokens orelse settings.max_output_tokens,
         .model_display_owned = &model_display_owned,
     };
-    _ = &live;
 
-    // Export only mode
+    live.applyMetadata(ref.id);
+    defer coding.live_state.resetScope(&live);
+
+    // Explicit print-and-export mode
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
             // run first then export
-            const prompt = try joinMessages(arena, cli.messages.items);
-            var result = try agent.run(gpa, io, cwd, client, &sess, prompt, agent_cfg, null, null);
+            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+            var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
+            if (result.hit_turn_limit) {
+                try store.save(io);
+                return error.TurnLimit;
+            }
         }
-        const html = try coding.export_html.exportHtml(gpa, &sess);
-        defer gpa.free(html);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ep, .data = html });
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        try coding.export_html.writeFile(gpa, io, sess, store.path, ep);
+        try store.save(io);
         return;
     }
 
-    // RPC mode
-    if (cli.mode == .rpc) {
-        try runRpcMode(gpa, io, arena, cwd, client, &sess, agent_cfg, session_path, cli.no_session);
+    // Validate the entire sequence before issuing even one model call.
+    const prompts: []const []const u8 = if (cli.print or cli.mode == .json)
+        try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns)
+    else
+        &.{};
+
+    // RPC control mode and Pi-style print JSON share an event codec.
+    if (cli.mode == .rpc or cli.event_format == .pi) {
+        var server = coding.rpc.Server{
+            .live = &live,
+            .store = &store,
+            .client = client,
+            .provider = vendor,
+            .queue = .{ .gpa = gpa, .io = io },
+            .concurrent = cli.rpc_async,
+            .allow_shell = cli.rpc_shell,
+            .tool_call_deltas = cli.tool_call_deltas,
+        };
+        defer server.deinit();
+        if (cli.event_format == .pi) return server.printSequence(arena, prompts);
+        try runRpcMode(gpa, io, &server);
+        try server.join();
         return;
     }
 
-    // Print / one-shot
-    if (cli.print or cli.mode == .json) {
-        const prompt = try joinMessages(arena, cli.messages.items);
-        if (prompt.len == 0) {
-            try tui.render.printLine(io, "error: print mode requires a prompt message");
-            std.process.exit(2);
-        }
-
-        if (cli.mode == .json) {
-            var emitter = coding.modes.JsonEmitter{ .io = io };
-            var result = try agent.run(gpa, io, cwd, client, &sess, prompt, agent_cfg, coding.modes.JsonEmitter.onEvent, &emitter);
+    if (prompts.len != 0) {
+        for (prompts, 0..) |prompt, i| {
+            if (agent_cfg.max_turns == 0) return error.TurnLimit;
+            if (i != 0) agent_cfg.input_images = &.{};
+            var json = coding.modes.JsonEmitter{ .io = io };
+            var plain = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
+            var result = if (cli.mode == .json)
+                try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &json)
+            else
+                try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &plain);
             defer result.deinit(gpa);
-            // done event already emitted by agent loop
-        } else {
-            var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose };
-            var result = try agent.run(gpa, io, cwd, client, &sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
-            defer result.deinit(gpa);
-            if (!cli.verbose) try tui.render.printLine(io, result.final_text);
-        }
-
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
+            agent_cfg.max_turns -|= result.turns;
+            if (result.hit_turn_limit) return error.TurnLimit;
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose)
+                try tui.render.printLine(io, result.final_text);
         }
         return;
     }
 
     // Interactive REPL
-    try tui.render.renderHeader(io, config.version, context_count, skills_count);
-    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session");
+    var themes = try tui.theme.Snapshot.init(gpa, io, .{
+        .agent_dir = agent_dir,
+        .project_dir = if (trust_project) cwd else null,
+        .paths = cli.themes.items,
+        .disabled = cli.no_themes,
+    });
+    defer themes.deinit();
+    if (cli.use_theme) |name| {
+        try themes.registry.select(name);
+    } else if (!cli.no_themes) {
+        if (settings.theme) |name| themes.registry.select(name) catch {};
+    }
+    tui.render.setPalette(themes.registry.get());
+    defer tui.render.setPalette(.{});
+    var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
+    if (interactive_terminal) try tui.render.writeAll(io, tui.input.enable_paste);
+    defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
+    if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
+    defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
+    try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
+    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
+
+    var foreground = tui.input.Foreground{ .reader = prompt_reader };
+    if (fullscreen and provider != .mock) {
+        agent_cfg.request_monitor = foreground.monitor();
+        try tui.render.printLine(io, "Press Ctrl+C first while waiting for a model to cancel that request.");
+    }
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
 
     if (cli.messages.items.len > 0) {
-        const prompt = try joinMessages(arena, cli.messages.items);
-        try runOne(gpa, io, cwd, client, &sess, prompt, agent_cfg, cli.verbose);
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose);
+        agent_cfg.input_images = &.{};
+        try store.save(io);
     }
 
-    // --resume lists sessions then continues REPL
-    if (cli.resume_session) {
-        try tui.render.printLine(io, "Sessions:");
-        const sessions = try agent.session.listSessions(gpa, io, session_dir);
-        defer {
-            for (sessions) |*s| {
-                var mut = s.*;
-                mut.deinit(gpa);
-            }
-            gpa.free(sessions);
-        }
-        for (sessions) |s| {
-            const msg = try std.fmt.allocPrint(arena, "  {s}  {s}", .{ s.id, s.path });
-            try tui.render.printLine(io, msg);
-        }
-    }
-
-    var stdin_buf: [4096]u8 = undefined;
-    var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
-
+    var next_draft: ?[]u8 = null;
+    defer if (next_draft) |draft| gpa.free(draft);
+    var history: tui.editor.History = .{};
+    defer history.clear(gpa);
+    var command_names: [coding.resources.builtins.len + coding.resources.max_commands][]const u8 = undefined;
+    const reserved = &coding.resources.builtins;
+    @memcpy(command_names[0..reserved.len], reserved);
     while (true) {
-        try tui.render.writeAll(io, "> ");
-        const line = readLine(&stdin_reader, arena) catch |err| switch (err) {
+        for (snapshot.commands, reserved.len..) |cmd, index| command_names[index] = cmd.name;
+        if (fullscreen) {
+            try tui.render.status(io, vendor, model orelse "", sess.entries.items.len);
+            const active = try agent_cfg.contextUsage(gpa, sess);
+            try tui.render.sessionUsage(io, active, sess.usageTotals());
+        }
+        const draft = next_draft;
+        next_draft = null;
+        defer if (draft) |text| gpa.free(text);
+        const input = tui.input.readWithDraft(prompt_reader, gpa, io, fullscreen, &history, command_names[0 .. reserved.len + snapshot.commands.len], keymap, draft) catch |err| switch (err) {
             error.EndOfStream => break,
+            error.CredentialsInPaste => {
+                try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
+                continue;
+            },
             else => return err,
         };
-        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        defer gpa.free(input.text);
+        const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
 
-        if (trimmed[0] == '/') {
+        const expanded = if (input.literal) null else snapshot.expand(gpa, trimmed, model orelse "", vendor) catch |err| {
+            try tui.render.printLine(io, @errorName(err));
+            continue;
+        };
+        defer if (expanded) |msg| gpa.free(msg);
+        if (!input.literal and expanded == null and trimmed[0] == '/') {
             const slash_ctx = coding.slash.SlashContext{
                 .gpa = gpa,
                 .io = io,
                 .cwd = cwd,
-                .sess = &sess,
-                .session_path = session_path,
+                .sess = sess,
+                .store = &store,
                 .session_dir = session_dir,
                 .agent_dir = agent_dir,
                 .model = &model,
@@ -446,14 +690,45 @@ pub fn main(init: std.process.Init) !void {
                 .settings_text = settings_text,
                 .trust_project = trust_project,
                 .live = &live,
+                .themes = &themes,
+                .mcp_disabled = cli.no_mcp,
+                .bindings = &keymap,
+                .keybindings_path = cli.keybindings,
             };
-            const sr = try coding.slash.handle(slash_ctx, trimmed);
+            if (fullscreen) {
+                const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
+                    // Do not interpret trailing bytes of a malformed or oversized
+                    // paste as commands after returning from a selector.
+                    error.EndOfStream => break,
+                    error.InvalidPaste, error.InvalidInput, error.UnterminatedPaste, error.LineTooLong, error.TerminalRestoreFailed, error.ReadFailed, error.WriteFailed => return err,
+                    else => {
+                        try tui.render.printLine(io, @errorName(err));
+                        continue;
+                    },
+                };
+                switch (result) {
+                    .skip => {},
+                    .handled => continue,
+                    .switched => |prefill| {
+                        next_draft = prefill;
+                        history.clear(gpa);
+                        try store.save(io);
+                        continue;
+                    },
+                }
+                const cmd = std.mem.sliceTo(trimmed, ' ');
+                for ([_][]const u8{ "/new", "/resume", "/import", "/import-copy", "/fork", "/clone", "/tree" }) |action| {
+                    if (std.mem.eql(u8, cmd, action)) history.clear(gpa);
+                }
+            }
+            const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
+                try tui.render.printLine(io, @errorName(err));
+                continue;
+            };
             switch (sr) {
                 .quit => break,
                 .handled => {
-                    if (session_path) |sp| {
-                        if (!cli.no_session) try sess.save(io, sp);
-                    }
+                    try store.save(io);
                     continue;
                 },
                 .not_command, .run_prompt => {},
@@ -461,15 +736,11 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &sess, trimmed, agent_cfg, cli.verbose);
-        if (session_path) |sp| {
-            if (!cli.no_session) try sess.save(io, sp);
-        }
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose);
+        try store.save(io);
     }
 
-    if (session_path) |sp| {
-        if (!cli.no_session) try sess.save(io, sp);
-    }
+    try store.save(io);
 }
 
 fn runOne(
@@ -477,64 +748,54 @@ fn runOne(
     io: Io,
     cwd: []const u8,
     client: ai.ModelClient,
-    sess: *agent.session.Session,
+    store: *agent.session.Store,
     prompt: []const u8,
     agent_cfg: agent.AgentConfig,
     verbose: bool,
 ) !void {
-    var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose };
-    var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, coding.modes.PrintEmitter.onEvent, &emitter);
+    if (tui.input.containsLogin(prompt)) {
+        try tui.render.printLine(io, "Local login command discarded from prompt.");
+        return;
+    }
+    var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
+    var result = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter) catch |err| switch (err) {
+        error.Aborted, error.RetryCancelled => {
+            if (emitter.has_text) try tui.render.writeAll(io, "\n");
+            try tui.render.printLine(io, "Model request cancelled.");
+            return;
+        },
+        // A single bad provider response should not close the REPL. Local
+        // persistence, fixture contract, resource and program errors stay fatal.
+        error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.ImageLimitExceeded, error.PromptTooLarge => {
+            if (emitter.has_text) try tui.render.writeAll(io, "\n");
+            try tui.render.writeAll(io, "Turn failed: ");
+            try tui.render.printLine(io, @errorName(err));
+            return;
+        },
+        else => return err,
+    };
     defer result.deinit(gpa);
-    if (!verbose) try tui.render.printLine(io, result.final_text);
+    if (result.hit_turn_limit) {
+        try tui.render.printLine(io, "Turn limit reached without a final answer.");
+        return;
+    }
+    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistant(io, result.final_text);
 }
 
-fn runRpcMode(
-    gpa: std.mem.Allocator,
-    io: Io,
-    arena: std.mem.Allocator,
-    cwd: []const u8,
-    client: ai.ModelClient,
-    sess: *agent.session.Session,
-    agent_cfg: agent.AgentConfig,
-    session_path: ?[]const u8,
-    no_session: bool,
-) !void {
+fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
 
     while (true) {
-        const line = readLine(&stdin_reader, arena) catch |err| switch (err) {
+        const line = readLine(&stdin_reader, gpa) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
         };
+        defer gpa.free(line);
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
 
-        var req = coding.modes.parseRpcLine(gpa, trimmed) catch {
-            try coding.modes.writeRpcError(io, "?", "invalid request");
-            continue;
-        };
-        defer coding.modes.freeRpcRequest(gpa, &req);
-
-        if (std.mem.eql(u8, req.method, "quit") or std.mem.eql(u8, req.method, "exit")) {
-            try coding.modes.writeRpcResult(io, req.id, "bye");
-            break;
-        }
-        if (std.mem.eql(u8, req.method, "ping")) {
-            try coding.modes.writeRpcResult(io, req.id, "pong");
-            continue;
-        }
-        if (std.mem.eql(u8, req.method, "prompt")) {
-            const prompt = req.params_prompt orelse "";
-            var result = try agent.run(gpa, io, cwd, client, sess, prompt, agent_cfg, null, null);
-            defer result.deinit(gpa);
-            try coding.modes.writeRpcResult(io, req.id, result.final_text);
-            if (session_path) |sp| {
-                if (!no_session) try sess.save(io, sp);
-            }
-            continue;
-        }
-        try coding.modes.writeRpcError(io, req.id, "unknown method");
+        if (!try server.line(trimmed)) break;
     }
 }
 
@@ -546,23 +807,30 @@ fn runPackageCommand(
     cmd: []const u8,
     cmd_args: []const []const u8,
 ) !void {
-    const agent_dir = config.agentDir(arena, environ) catch {
-        try tui.render.printLine(io, "error: cannot resolve agent dir (set HOME/USERPROFILE or PI_AGENT_DIR)");
-        std.process.exit(2);
-    };
-    config.ensureDir(io, agent_dir) catch {};
     const cwd = try std.process.currentPathAlloc(io, arena);
-
-    if (std.mem.eql(u8, cmd, "install")) {
-        if (cmd_args.len == 0) {
-            try tui.render.printLine(io, "usage: pi install path:./local-pkg");
-            std.process.exit(2);
+    var local = false;
+    var source: ?[]const u8 = null;
+    for (cmd_args) |arg| {
+        if (std.mem.eql(u8, arg, "--local") or std.mem.eql(u8, arg, "-l")) {
+            local = true;
+        } else {
+            if (source != null or std.mem.startsWith(u8, arg, "-")) return error.InvalidPackageArguments;
+            source = arg;
         }
-        var installed = try coding.packages.install(gpa, io, agent_dir, cmd_args[0], cwd);
+    }
+    const agent_dir = if (local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
+    if (std.mem.eql(u8, cmd, "update")) {
+        const count = try coding.packages.verify(gpa, io, agent_dir, source);
+        try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Validated {d} local package(s). Their files are loaded directly; no downloads.", .{count}));
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "install")) {
+        var installed = try coding.packages.install(gpa, io, agent_dir, source orelse return error.MissingPackagePath, cwd);
         defer installed.deinit(gpa);
         const msg = try std.fmt.allocPrint(arena, "Installed package {s} -> {s}", .{ installed.name, installed.path });
         try tui.render.printLine(io, msg);
     } else if (std.mem.eql(u8, cmd, "list")) {
+        if (source != null) return error.InvalidPackageArguments;
         const packages = try coding.packages.list(gpa, io, agent_dir);
         defer {
             for (packages) |*p| {
@@ -580,47 +848,146 @@ fn runPackageCommand(
             }
         }
     } else if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall")) {
-        if (cmd_args.len == 0) {
-            try tui.render.printLine(io, "usage: pi remove <name>");
-            std.process.exit(2);
-        }
-        if (try coding.packages.remove(gpa, io, agent_dir, cmd_args[0])) {
+        if (try coding.packages.remove(gpa, io, agent_dir, source orelse return error.MissingPackageName)) {
             try tui.render.printLine(io, "Removed.");
         } else {
-            try tui.render.printLine(io, "Package not found.");
+            return error.PackageNotFound;
         }
     }
 }
 
-fn listModels(io: Io, query: ?[]const u8) !void {
-    for (ai.providers.known_models) |m| {
-        if (query) |q| {
-            if (std.mem.indexOf(u8, m.id, q) == null and std.mem.indexOf(u8, m.display, q) == null) continue;
+fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session.SessionInfo, json: bool) !void {
+    if (sessions.len == 0 and !json) try tui.render.printLine(io, "(no sessions)");
+    for (sessions, 1..) |entry, index| {
+        if (json) {
+            const line = try std.json.Stringify.valueAlloc(gpa, entry.display(), .{ .emit_null_optional_fields = false });
+            defer gpa.free(line);
+            try tui.render.writeAll(io, line);
+            try tui.render.writeAll(io, "\n");
+        } else {
+            const line = try std.fmt.allocPrint(gpa, "{d}. {s}  {s}  {s}", .{ index, entry.id, entry.name, entry.path });
+            defer gpa.free(line);
+            try tui.render.printLine(io, line);
+            if (entry.message_count) |count| {
+                const details = try std.fmt.allocPrint(gpa, "   {d} messages{s}{s}", .{
+                    count, if (entry.first_message != null) ": " else "", entry.first_message orelse "",
+                });
+                defer gpa.free(details);
+                try tui.render.printLine(io, details);
+            }
+            if (entry.match) |hit| {
+                const details = if (hit.row) |row|
+                    try std.fmt.allocPrint(gpa, "   match: {s}, transcript row {d}{s}{s}, byte {d}", .{
+                        @tagName(hit.source), row, if (hit.entryId == null) "" else ", entry ", hit.entryId orelse "", hit.offsetBytes,
+                    })
+                else
+                    try std.fmt.allocPrint(gpa, "   match: {s}, byte {d}", .{ @tagName(hit.source), hit.offsetBytes });
+                defer gpa.free(details);
+                try tui.render.printLine(io, details);
+            }
         }
-        var buf: [256]u8 = undefined;
-        const line = try std.fmt.bufPrint(&buf, "{s}/{s}\t{s}", .{ m.provider.name(), m.id, m.display });
+    }
+}
+
+/// Keep the same buffered stdin reader for the picker and the REPL. Opening
+/// a second reader would lose already-buffered commands in interactive pipes.
+fn selectSession(
+    gpa: std.mem.Allocator,
+    io: Io,
+    reader: *Io.Reader,
+    sessions: []const agent.session.SessionInfo,
+    arena: std.mem.Allocator,
+    fullscreen: bool,
+) !?[]const u8 {
+    if (fullscreen and sessions.len <= 20000) select: {
+        try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
+        defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
+        const choice = coding.pickers.savedSession(gpa, io, reader, sessions) catch |err| switch (err) {
+            error.PickerUnavailable => break :select,
+            else => return err,
+        };
+        return try arena.dupe(u8, sessions[choice orelse return null].path);
+    }
+    try printSessions(gpa, io, sessions, false);
+    while (true) {
+        try tui.render.writeAll(io, "Resume number or ID (blank cancels)> ");
+        const raw = tui.input.line(reader, gpa) catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => return err,
+        };
+        defer gpa.free(raw);
+        const token = std.mem.trim(u8, raw, " \r\n\t");
+        if (token.len == 0) return null;
+        if (std.fmt.parseInt(usize, token, 10)) |n| {
+            if (n > 0 and n <= sessions.len) return try arena.dupe(u8, sessions[n - 1].path);
+        } else |_| {}
+        var found: ?[]const u8 = null;
+        var ambiguous = false;
+        for (sessions) |entry| {
+            if (!std.mem.startsWith(u8, entry.id, token)) continue;
+            if (found != null) ambiguous = true;
+            found = entry.path;
+        }
+        if (!ambiguous) if (found) |path| return try arena.dupe(u8, path);
+        try tui.render.printLine(io, if (ambiguous) "Ambiguous ID. Choose a number." else "No matching session.");
+    }
+}
+
+fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
+    const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    const provider = if (cli.provider) |name| catalog.providerName(name) orelse return error.UnknownProvider else null;
+    const list = try catalog.providerModels(arena, provider);
+    const choices = try coding.models.scope(arena, list, cli.models);
+    for (choices) |choice| {
+        const m = choice.model;
+        if (cli.list_models_query) |q| if (!coding.models.matches(m, q)) continue;
+        if (cli.mode == .json) {
+            try tui.render.writeAll(io, try std.json.Stringify.valueAlloc(arena, m, .{ .emit_null_optional_fields = false }));
+            try tui.render.writeAll(io, "\n");
+            continue;
+        }
+        var buf: [640]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "{s}/{s}\t{s}", .{ m.provider, m.id, m.name });
         try tui.render.printLine(io, line);
     }
 }
 
-fn resolveSessionPath(arena: std.mem.Allocator, io: Io, session_dir: []const u8, path_or_id: []const u8) ![]const u8 {
-    // Absolute or exists as path
-    if (std.mem.indexOfScalar(u8, path_or_id, '/') != null or std.mem.indexOfScalar(u8, path_or_id, '\\') != null or std.mem.endsWith(u8, path_or_id, ".jsonl")) {
-        return path_or_id;
+// Limit raw and expanded text separately. Do not accumulate an unbounded
+// number of individually valid 2 MiB files in the startup arena.
+const PromptBudget = struct {
+    const max_bytes = 8 * 1024 * 1024;
+    remaining: usize = max_bytes,
+
+    fn add(self: *PromptBudget, len: usize) !void {
+        if (len > self.remaining) return error.PromptTooLarge;
+        self.remaining -= len;
     }
-    // try as file in session dir
-    const candidate = try agent.session.newSessionPath(arena, session_dir, path_or_id);
-    std.Io.Dir.cwd().access(io, candidate, .{}) catch {
-        // partial id match
-        const sessions = try agent.session.listSessions(arena, io, session_dir);
-        for (sessions) |s| {
-            if (std.mem.indexOf(u8, s.id, path_or_id) != null or std.mem.startsWith(u8, s.id, path_or_id)) {
-                return s.path;
-            }
-        }
-        return candidate;
-    };
-    return candidate;
+};
+
+fn preparePrompts(
+    arena: std.mem.Allocator,
+    live: *const coding.live_state.LiveState,
+    vendor: []const u8,
+    initial_parts: []const []const u8,
+    sequence: []const []const u8,
+    max_turns: usize,
+) ![]const []const u8 {
+    const count = @max(1, sequence.len);
+    if (count > max_turns) return error.TurnLimit;
+    const prompts = try arena.alloc([]const u8, count);
+    var budget = PromptBudget{};
+    for (prompts, 0..) |*slot, i| {
+        const raw = if (i != 0)
+            sequence[i]
+        else if (sequence.len != 0)
+            try std.mem.join(arena, "\n", initial_parts)
+        else
+            try joinMessages(arena, initial_parts);
+        slot.* = try coding.live_state.expand(live, arena, raw, vendor);
+        if (std.mem.trim(u8, slot.*, " \r\n\t").len == 0) return error.ExpectedPrompt;
+        try budget.add(slot.len);
+    }
+    return prompts;
 }
 
 fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 {
@@ -635,21 +1002,7 @@ fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 
 }
 
 fn readLine(reader: *Io.File.Reader, arena: std.mem.Allocator) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(arena);
-    while (true) {
-        const n = reader.interface.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                if (list.items.len == 0) return error.EndOfStream;
-                break;
-            },
-            else => return err,
-        };
-        if (n == '\n') break;
-        if (n == '\r') continue;
-        try list.append(arena, n);
-    }
-    return try list.toOwnedSlice(arena);
+    return tui.input.line(&reader.interface, arena);
 }
 
 test "identity stable" {

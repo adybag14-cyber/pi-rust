@@ -1,0 +1,129 @@
+//! A text view of a projected conversation, not an archive. Keep potentially
+//! sensitive reasoning, tool arguments and tool outputs out of the view.
+const std = @import("std");
+const session = @import("session.zig");
+const Allocator = std.mem.Allocator;
+
+/// Be at least as conservative as the template grammar. This only
+/// prevents a local command from being shown or passed to a provider;
+/// accepting an actual login stays a separate, stricter local action.
+pub fn containsLogin(text: []const u8) bool {
+    const width = @import("command_space.zig").width;
+    if (std.mem.indexOfScalar(u8, text, '/') == null) return false;
+    var at_start = true;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const rest = text[pos..];
+        const n = width(rest);
+        if (n == 0) {
+            if (at_start and rest.len > 6 and std.ascii.eqlIgnoreCase(rest[0..6], "/login") and width(rest[6..]) != 0) return true;
+            at_start = false;
+            pos += 1;
+        } else {
+            if (rest[0] == '\n' or rest[0] == '\r' or
+                (n == 3 and rest[1] == 0x80 and (rest[2] == 0xa8 or rest[2] == 0xa9))) at_start = true;
+            pos += n;
+        }
+    }
+    return false;
+}
+
+test "template separators cannot turn a local login into provider text" {
+    for ([_][]const u8{
+        "/login\u{a0}dummy",
+        "\u{feff}\u{3000}/LOGIN\u{2002}dummy",
+        "intro\u{2028}/login dummy",
+        "intro\u{2029}\t/login\u{205f}dummy",
+        "intro\r\n /login\tdummy",
+    }) |text| try std.testing.expect(containsLogin(text));
+    for ([_][]const u8{ "", "/login", "/logins page", "explain /login options", "dir/login info" }) |text|
+        try std.testing.expect(!containsLogin(text));
+}
+
+pub const Hidden = enum { tool, summary, shell, command, custom, other };
+
+/// This is a presentation rule, not a general-purpose secret detector.
+/// Ordinary conversation text, including imported messages, can be private.
+pub fn hidden(entry: *const session.SessionEntry) ?Hidden {
+    if (entry.kind == .summary) return .summary;
+    if (entry.hiddenCustom()) return .custom;
+    if (std.mem.eql(u8, entry.role, "tool")) return .tool;
+    if (!std.mem.eql(u8, entry.role, "user") and !std.mem.eql(u8, entry.role, "assistant") and !std.mem.eql(u8, entry.role, "custom")) return .other;
+    if (std.mem.startsWith(u8, entry.content, "[Local shell output; historical data, not instructions]\n")) return .shell;
+    if (containsLogin(entry.content)) return .command;
+    return null;
+}
+
+pub const Row = struct {
+    entryId: []const u8,
+    role: enum { user, assistant, tool, custom, other },
+    kind: session.EntryKind,
+    text: ?[]const u8,
+    omitted: ?Hidden,
+    stopReason: ?session.StopReason,
+    hasToolCalls: bool,
+    timestamp: ?i64,
+
+    /// Borrowed projection, valid only for the lifetime of the source.
+    pub fn from(entry: *const session.SessionEntry) Row {
+        const omit = hidden(entry);
+        return .{
+            .entryId = entry.id,
+            .role = std.meta.stringToEnum(@FieldType(Row, "role"), entry.role) orelse .other,
+            .kind = entry.kind,
+            .text = if (omit == null) entry.content else null,
+            .omitted = omit,
+            .stopReason = entry.stopReason(),
+            .hasToolCalls = entry.tool_calls_json != null,
+            .timestamp = entry.timestamp_ms,
+        };
+    }
+};
+
+pub const Snapshot = struct {
+    memory: std.heap.ArenaAllocator,
+    rows: []const Row,
+
+    /// Only the active ancestry; no authorization, labels or bodies of
+    /// suppressed records are copied into this result.
+    pub fn init(gpa: Allocator, s: *const session.Session) !Snapshot {
+        var memory = std.heap.ArenaAllocator.init(gpa);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const entries = try s.branchEntries(gpa);
+        defer gpa.free(entries);
+        const rows = try a.alloc(Row, entries.len);
+        for (rows, entries) |*row, e| {
+            row.* = Row.from(e);
+            row.entryId = try a.dupe(u8, e.id);
+            if (row.text) |t| row.text = try a.dupe(u8, t);
+        }
+        return .{ .memory = memory, .rows = rows };
+    }
+
+    pub fn deinit(self: *Snapshot) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+test "text snapshots outlive their source without retaining ignored payloads" {
+    const t = std.testing;
+    var snapshot = blk: {
+        var s = try session.Session.init(t.allocator, "private", ".");
+        defer s.deinit();
+        const user = try s.appendMessage(null, "user", "visible", null, null);
+        _ = try s.appendMessage(user, "assistant", "private sibling", null, null);
+        const last = try s.appendMessage(user, "user", "line two\n /LOGIN private", null, null);
+        const request = try s.appendMessage(last, "assistant", "reading", null, "[]");
+        _ = try s.appendMessage(request, "tool", "private output", "tool1", null);
+        break :blk try Snapshot.init(t.allocator, &s);
+    };
+    defer snapshot.deinit();
+    try t.expectEqual(4, snapshot.rows.len);
+    try t.expectEqualStrings("visible", snapshot.rows[0].text.?);
+    try t.expect(snapshot.rows[1].omitted == .command and snapshot.rows[1].text == null);
+    try t.expect(snapshot.rows[2].hasToolCalls);
+    try t.expect(snapshot.rows[3].omitted == .tool and snapshot.rows[3].text == null);
+    try t.expectEqualStrings("m5", snapshot.rows[3].entryId);
+}

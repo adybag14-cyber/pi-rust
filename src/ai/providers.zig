@@ -32,7 +32,19 @@ pub const ModelInfo = struct {
     display: []const u8,
 };
 
+/// Built-in presets are not a claim of API entitlement. Additional custom IDs
+/// are accepted. Keep legacy defaults, rather than changing users' spend.
 pub const known_models = [_]ModelInfo{
+    .{ .provider = .openai, .id = "gpt-6.3-astra", .display = "GPT-6.3 Astra" },
+    .{ .provider = .openai, .id = "gpt-6.2-sol", .display = "GPT-6.2 Sol" },
+    .{ .provider = .openai, .id = "gpt-6.1-terra", .display = "GPT-6.1 Terra" },
+    .{ .provider = .anthropic, .id = "claude-opus-5-5", .display = "Claude Opus 5.5" },
+    .{ .provider = .anthropic, .id = "claude-sonnet-5-5", .display = "Claude Sonnet 5.5" },
+    .{ .provider = .anthropic, .id = "claude-haiku-5-5", .display = "Claude Haiku 5.5" },
+    .{ .provider = .anthropic, .id = "claude-fable-5-2", .display = "Claude Fable 5.2" },
+    .{ .provider = .google, .id = "gemini-4-argon", .display = "Gemini 4 Argon" },
+    .{ .provider = .google, .id = "gemini-flash-latest", .display = "Gemini Flash (latest)" },
+    .{ .provider = .google, .id = "gemini-flash-lite-latest", .display = "Gemini Flash Lite (latest)" },
     .{ .provider = .openai, .id = "gpt-4o-mini", .display = "OpenAI GPT-4o mini" },
     .{ .provider = .openai, .id = "gpt-4o", .display = "OpenAI GPT-4o" },
     .{ .provider = .openai, .id = "gpt-4.1-mini", .display = "OpenAI GPT-4.1 mini" },

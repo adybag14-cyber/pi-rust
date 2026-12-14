@@ -3,23 +3,132 @@ const std = @import("std");
 const Io = std.Io;
 const tools = @import("tools.zig");
 const session_mod = @import("session.zig");
+const context_budget = @import("budget.zig");
+const Inbox = @import("inbox.zig").Inbox;
 const ai = @import("../ai/root.zig");
 
 pub const default_system_prompt =
-    \\You are pi, a coding agent. Use the provided tools (read, write, edit, bash, grep, find, ls) to fulfill the user's request.
+    \\You are pi, a coding agent. Use only the tools provided in this session to fulfill the user's request.
     \\Be concise. Prefer tools over inventing file contents.
 ;
 
+pub const RetryPolicy = struct {
+    // No implicit replay/billing. Only explicit transient status responses,
+    // never transport failures, ambiguous timeouts, partial streams or tools.
+    enabled: bool = false,
+    max_retries: usize = 3,
+    base_delay_ms: usize = 2000,
+
+    pub fn valid(self: RetryPolicy) bool {
+        return self.max_retries <= 5 and self.base_delay_ms >= 10 and self.base_delay_ms <= 60_000;
+    }
+    pub fn delay(self: RetryPolicy, attempt: usize) usize {
+        std.debug.assert(self.valid() and attempt > 0 and attempt <= 5);
+        return @min(60_000, self.base_delay_ms << @intCast(attempt - 1));
+    }
+};
+
+/// Optional foreground-only cancellation driver. The caller owns the
+/// context. It is consulted on the submitting thread, not the network worker,
+/// and its lifetime never spans a tool invocation.
+pub const RequestMonitor = struct {
+    context: *anyopaque,
+    enter: *const fn (*anyopaque, Io) bool,
+    poll: *const fn (*anyopaque) anyerror!bool,
+    leave: *const fn (*anyopaque) anyerror!void,
+
+    fn tick(io: Io, until: Io.Timeout) Io.Timeout {
+        const quantum = std.Io.Duration.fromMilliseconds(50);
+        if (until.toDurationFromNow(io)) |left| {
+            if (left.raw.toNanoseconds() <= quantum.toNanoseconds()) return until;
+        }
+        return .{ .duration = .{ .raw = quantum, .clock = .awake } };
+    }
+
+    fn delay(self: RequestMonitor, io: Io, ms: usize) !void {
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(ms)), .clock = .awake } };
+        if (!self.enter(self.context, io)) return timeout.sleep(io);
+        const result = self.waitDelay(io, timeout);
+        self.leave(self.context) catch return error.TerminalRestoreFailed;
+        return result;
+    }
+
+    fn waitDelay(self: RequestMonitor, io: Io, timeout: Io.Timeout) !void {
+        const until = timeout.toDeadline(io);
+        while (until.deadline.durationFromNow(io).raw.toNanoseconds() > 0) {
+            if (try self.poll(self.context)) return error.RetryCancelled;
+            try tick(io, until).sleep(io);
+        }
+    }
+};
+
 pub const AgentConfig = struct {
+    /// Borrow the event context once per logical model turn, before history
+    /// construction, retries and deltas. A frontend may fail closed here.
+    before_request: ?*const fn (?*anyopaque) anyerror!void = null,
+    request_monitor: ?RequestMonitor = null,
+    retry: RetryPolicy = .{},
+    price_book: ?ai.pricing.PriceBook = null,
+    request_timeout_ms: ?usize = null,
+    interruptible_requests: bool = false,
     max_turns: usize = 16,
+    checkpoint: ?*session_mod.Store = null,
+    input_images: []const ai.images.Image = &.{},
+    block_images: bool = false,
+    model_blocks_images: bool = false,
+    compaction: context_budget.Policy = .{},
+    auto_compact: bool = false,
+    inbox: ?*Inbox = null,
     system_prompt: []const u8 = default_system_prompt,
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
+    shell_env: ?*const std.process.Environ.Map = null,
+    /// Optional tilde expansion for file tools. The SDK never consults the process environment.
+    tool_home: ?[]const u8 = null,
+    /// Share one queue across cooperating concurrent file-tool callers.
+    mutation_queue: ?*@import("mutations.zig").Queue = null,
+    /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
+    fuzzy_edits: bool = false,
     verbose: bool = false,
+    stream: bool = false,
+    api: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+
+    fn usage(config: AgentConfig, path: []const *const session_mod.SessionEntry, schemas: []const u8) context_budget.Usage {
+        return context_budget.estimate(path, .{
+            .policy = config.compaction,
+            .system = config.system_prompt,
+            .context = config.context_prompt,
+            .provider = config.provider,
+            .api = config.api,
+            .model = config.model,
+            .schemas = schemas,
+        });
+    }
+
+    pub fn sessionStats(config: AgentConfig, gpa: std.mem.Allocator, sess: *const session_mod.Session, path: ?[]const u8) !session_mod.Session.Stats {
+        var stats = try sess.stats(path);
+        if (config.compaction.window() != null) stats.contextUsage = (try config.contextUsage(gpa, sess)).forStats();
+        return stats;
+    }
+
+    pub fn contextUsage(config: AgentConfig, gpa: std.mem.Allocator, sess: *const session_mod.Session) !context_budget.Usage {
+        const active = try sess.branchEntries(gpa);
+        defer gpa.free(active);
+        const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
+        defer gpa.free(schemas);
+        return config.usage(active, schemas);
+    }
 };
 
 pub const EventKind = enum {
     user,
+    text_delta,
+    compaction_start,
+    compaction_end,
+    auto_retry_start,
+    auto_retry_end,
     assistant,
     tool_call,
     tool_result,
@@ -28,13 +137,212 @@ pub const EventKind = enum {
 };
 
 pub const AgentEvent = struct {
+    /// Display-only. Borrowed for the callback; excluded from provider replay.
+    details: ?tools.EditDetails = null,
+    truncation: ?tools.ReadTruncation = null,
+    search_details: ?tools.SearchDetails = null,
+    /// Shared by all text chunks and the final assistant record for an attempt.
+    request_timestamp_ms: ?i64 = null,
     kind: EventKind,
+    compacted: ?@import("compaction.zig").Result = null,
+    attempt: usize = 0,
+    max_attempts: usize = 0,
+    delay_ms: usize = 0,
     text: []const u8 = "",
     name: []const u8 = "",
     id: []const u8 = "",
+    is_error: bool = false,
+    /// Borrowed from the session and valid only during the callback.
+    entry: ?*const session_mod.SessionEntry = null,
 };
 
 pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
+
+const DeltaBridge = struct {
+    started_ms: ?i64 = null,
+    duration_ms: ?f64 = null,
+    started: bool = false,
+    handler: ?EventHandler,
+    inbox: ?*Inbox,
+    ctx: ?*anyopaque,
+    fn receive(raw: ?*anyopaque, part: []const u8) anyerror!void {
+        const self: *DeltaBridge = @ptrCast(@alignCast(raw.?));
+        if (self.inbox) |q| if (q.aborted()) return error.Aborted;
+        self.started = true;
+        emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part, .request_timestamp_ms = self.started_ms });
+    }
+};
+
+/// The cancellation boundary is one model request, never the surrounding
+/// turn, a tool process or persistence. The caller joins the exact request
+/// before reclaiming borrowed arguments or touching stream state again.
+const Request = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    client: ai.ModelClient,
+    chat: []const ai.ChatMessage,
+    schemas: []const u8,
+    stream: bool,
+    bridge: *DeltaBridge,
+    wake: *Io.Event,
+
+    fn perform(self: *Request) anyerror!ai.ModelResponse {
+        defer self.wake.set(self.io);
+        if (self.bridge.inbox) |q| if (q.aborted()) return error.Aborted;
+        if (self.stream) return self.client.stream(self.gpa, self.chat, self.schemas, .{
+            .ptr = self,
+            .emitFn = emitPart,
+        });
+        return self.client.complete(self.gpa, self.chat, self.schemas);
+    }
+
+    fn emitPart(ctx: ?*anyopaque, part: []const u8) anyerror!void {
+        const self: *Request = @ptrCast(@alignCast(ctx.?));
+        // A cancellation must not truncate a JSONL record in the output pipe.
+        const previous = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(previous);
+        return DeltaBridge.receive(self.bridge, part);
+    }
+
+    fn submit(
+        gpa: std.mem.Allocator,
+        io: Io,
+        config: AgentConfig,
+        client: ai.ModelClient,
+        chat: []const ai.ChatMessage,
+        schemas: []const u8,
+        bridge: *DeltaBridge,
+    ) anyerror!ai.ModelResponse {
+        const monitor = if (config.request_monitor) |driver| if (driver.enter(driver.context, io)) driver else null else null;
+        const result = dispatch(gpa, io, config, client, chat, schemas, bridge, monitor);
+        if (monitor) |driver| driver.leave(driver.context) catch {
+            if (result) |value| {
+                var removed = value;
+                removed.deinit(gpa);
+            } else |_| {}
+            return error.TerminalRestoreFailed;
+        };
+        return result;
+    }
+
+    fn dispatch(
+        gpa: std.mem.Allocator,
+        io: Io,
+        config: AgentConfig,
+        client: ai.ModelClient,
+        chat: []const ai.ChatMessage,
+        schemas: []const u8,
+        bridge: *DeltaBridge,
+        monitor: ?RequestMonitor,
+    ) anyerror!ai.ModelResponse {
+        if (monitor == null and !config.interruptible_requests and config.request_timeout_ms == null) {
+            if (config.stream) return client.stream(gpa, chat, schemas, .{ .ptr = bridge, .emitFn = DeltaBridge.receive });
+            return client.complete(gpa, chat, schemas);
+        }
+        var event: Io.Event = .unset;
+        const wake = if (bridge.inbox) |q| try q.requestEvent() else &event;
+        const timeout: Io.Timeout = if (config.request_timeout_ms) |ms| blk: {
+            if (ms == 0 or ms > 3_600_000) return error.InvalidRequestTimeout;
+            break :blk .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) } };
+        } else .none;
+        const until = timeout.toDeadline(io);
+        var task = Request{
+            .gpa = gpa,
+            .io = io,
+            .client = client,
+            .chat = chat,
+            .schemas = schemas,
+            .stream = config.stream,
+            .bridge = bridge,
+            .wake = wake,
+        };
+        if (monitor) |driver| if (try driver.poll(driver.context)) return error.Aborted;
+        var future = try io.concurrent(perform, .{&task});
+        // Cancellation can race a completed response. Free a winning response
+        // rather than leaking it or executing tools from a rejected turn.
+        var joined = false;
+        defer if (!joined) {
+            if (future.cancel(io)) |response| {
+                var removed = response;
+                removed.deinit(gpa);
+            } else |_| {}
+        };
+        while (true) {
+            if (monitor) |driver| if (try driver.poll(driver.context)) return error.Aborted;
+            if (wake.isSet()) {
+                // Abort also sets wake. Read the flag after the acquire, never
+                // enter an unbounded await because abort raced this check.
+                if (bridge.inbox) |q| if (q.aborted()) return error.Aborted;
+                joined = true;
+                return future.await(io);
+            }
+            if (until == .deadline and until.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.ProviderTimeout;
+            const next = if (monitor == null) until else RequestMonitor.tick(io, until);
+            wake.waitTimeout(io, next) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
+        }
+    }
+};
+
+fn complete(
+    gpa: std.mem.Allocator,
+    io: Io,
+    config: AgentConfig,
+    client: ai.ModelClient,
+    chat: []const ai.ChatMessage,
+    schemas: []const u8,
+    bridge: *DeltaBridge,
+    turns: *usize,
+) anyerror!ai.ModelResponse {
+    const policy = config.retry;
+    if (!policy.valid()) return error.InvalidRetryPolicy;
+    const budget = @min(policy.max_retries, (config.max_turns -| turns.*) -| 1);
+    var attempt: usize = 0;
+    errdefer |err| if (attempt != 0) emit(bridge.handler, bridge.ctx, .{
+        .kind = .auto_retry_end,
+        .attempt = attempt,
+        .is_error = true,
+        .text = @errorName(err),
+    });
+    while (true) {
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        // Measure the successful attempt, not retry backoff or tool time.
+        bridge.started_ms = Io.Timestamp.now(io, .real).toMilliseconds();
+        const start = Io.Timestamp.now(io, .awake);
+        const response = Request.submit(gpa, io, config, client, chat, schemas, bridge) catch |err| {
+            if (!policy.enabled or bridge.started or attempt >= budget)
+                return @as(anyerror!ai.ModelResponse, err);
+            if (err != error.ProviderRateLimited and err != error.ProviderUnavailable) return @as(anyerror!ai.ModelResponse, err);
+            attempt += 1;
+            const delay = policy.delay(attempt);
+            // A foreground terminal may also have an inbox solely for
+            // cancelling failed output. Keep its keyboard driver active.
+            const retry_queue = if (config.request_monitor == null) config.inbox else null;
+            if (retry_queue) |q| try q.beginRetry();
+            emit(bridge.handler, bridge.ctx, .{
+                .kind = .auto_retry_start,
+                .attempt = attempt,
+                .max_attempts = budget,
+                .delay_ms = delay,
+                .text = @errorName(err),
+            });
+            if (retry_queue) |q| {
+                try q.waitRetry(delay);
+            } else if (config.request_monitor) |monitor| {
+                if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+                try monitor.delay(io, delay);
+            } else try io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+            turns.* += 1;
+            continue;
+        };
+        const elapsed = start.durationTo(Io.Timestamp.now(io, .awake));
+        bridge.duration_ms = @as(f64, @floatFromInt(@max(0, elapsed.toNanoseconds()))) / std.time.ns_per_ms;
+        if (attempt != 0) emit(bridge.handler, bridge.ctx, .{ .kind = .auto_retry_end, .attempt = attempt });
+        return response;
+    }
+}
 
 pub const RunResult = struct {
     final_text: []u8,
@@ -47,6 +355,75 @@ pub const RunResult = struct {
     }
 };
 
+/// Live image payloads stay outside Session. Associate them with the exact
+/// user entry throughout a tool loop/steering run and release at agent_end.
+const Attachments = struct {
+    const Input = struct { text_len: usize, images: []const ai.images.Image };
+    arena: std.mem.Allocator,
+    by_id: std.StringHashMapUnmanaged(Input) = .empty,
+    bytes: usize = 0,
+    blocked: bool,
+};
+
+fn appendUser(io: Io, sess: *session_mod.Session, user_message: []const u8, images: []const ai.images.Image, media: *Attachments, on_event: ?EventHandler, event_ctx: ?*anyopaque) !void {
+    var content = user_message;
+    var copied: []const ai.images.Image = &.{};
+    if (images.len != 0) {
+        if (media.blocked) return error.ImagesBlocked;
+        const n = ai.images.encodedSize(images);
+        if (n > ai.images.max_session_bytes - media.bytes) return error.ImageLimitExceeded;
+        media.bytes += n;
+        try media.by_id.ensureUnusedCapacity(media.arena, 1);
+        copied = try ai.images.clone(media.arena, images);
+        content = try std.fmt.allocPrint(media.arena, "{s}{s}[{d} image attachment(s) omitted from history]", .{ user_message, if (user_message.len > 0) "\n" else "", images.len });
+    }
+    const parent = sess.lastEntryId();
+    const user_id = try sess.append(.{
+        .id = "",
+        .parent_id = parent,
+        .role = "user",
+        .content = content,
+        .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+    });
+    const entry = sess.entry(user_id).?;
+    if (copied.len != 0) media.by_id.putAssumeCapacityNoClobber(entry.id, .{ .text_len = user_message.len, .images = copied });
+    emit(on_event, event_ctx, .{ .kind = .user, .text = content, .entry = entry });
+}
+
+fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, media: *Attachments, on_event: ?EventHandler, ctx: ?*anyopaque) !bool {
+    const batch = try q.pop(final) orelse return false;
+    defer batch.deinit();
+    for (batch.items) |item| try appendUser(io, sess, item.text, item.images, media, on_event, ctx);
+    return true;
+}
+
+/// Commit completed history before returning to any frontend. If a later
+/// provider request fails, an already-executed tool must not disappear from
+/// disk or appear to have never run. A rejected initial request alone does
+/// not create a new file.
+pub fn runStored(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: ai.ModelClient,
+    store: *session_mod.Store,
+    user_message: []const u8,
+    config: AgentConfig,
+    on_event: ?EventHandler,
+    event_ctx: ?*anyopaque,
+) !RunResult {
+    const before = store.session.next_seq;
+    var cfg = config;
+    cfg.checkpoint = store;
+    var result = run(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx) catch |err| {
+        if (store.session.next_seq > before +| 1) try store.save(io);
+        return err;
+    };
+    errdefer result.deinit(gpa);
+    try store.save(io);
+    return result;
+}
+
 pub fn run(
     gpa: std.mem.Allocator,
     io: Io,
@@ -58,38 +435,104 @@ pub fn run(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
-    const parent = sess.lastEntryId();
-    _ = try sess.appendMessage(parent, "user", user_message, null, null);
-    emit(on_event, event_ctx, .{ .kind = .user, .text = user_message });
-
+    if (config.checkpoint) |store| {
+        if (&store.session != sess) return error.InvalidSessionCheckpoint;
+        try store.ensureCurrent(io);
+    }
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
     defer gpa.free(schemas);
+    if (config.auto_compact and sess.entries.items.len >= 3) {
+        const active = try sess.branchEntries(gpa);
+        defer gpa.free(active);
+        const usage = config.usage(active, schemas);
+        if (context_budget.plan(active, usage, context_budget.pendingTokens(user_message, config.input_images.len))) |plan| {
+            if (config.inbox) |queue| queue.compacting.store(true, .release);
+            defer if (config.inbox) |queue| queue.compacting.store(false, .release);
+            emit(on_event, event_ctx, .{ .kind = .compaction_start });
+            const compaction = @import("compaction.zig");
+            const options = compaction.CompactOptions{
+                .keep_recent = plan.keep,
+                .max_summary_bytes = plan.summary_bytes,
+                .only_if_smaller = usage.threshold != null,
+            };
+            const compacted = (if (config.checkpoint) |store| compaction.compactStored(store, io, options, usage.tokens) else compaction.compactWithResult(sess, options, usage.tokens)) catch |err| {
+                emit(on_event, event_ctx, .{ .kind = .compaction_end, .is_error = true, .text = @errorName(err) });
+                return err;
+            };
+            if (compacted) |result| {
+                if (config.inbox) |queue| queue.message_count.store(result.activeMessages, .release);
+            }
+            emit(on_event, event_ctx, .{ .kind = .compaction_end, .compacted = compacted });
+        }
+    }
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images or config.model_blocks_images };
+    var pending = sess.beforeInput();
+    errdefer sess.discardRejectedInput(pending);
+    try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
 
     var turns: usize = 0;
     var last_text: []u8 = try gpa.dupe(u8, "");
     errdefer gpa.free(last_text);
 
     while (turns < config.max_turns) : (turns += 1) {
-        const chat = try buildChatMessages(gpa, sess, config);
-        defer freeChatMessages(gpa, chat);
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        if (config.before_request) |begin| try begin(event_ctx);
+        var request = std.heap.ArenaAllocator.init(gpa);
+        defer request.deinit();
+        const chat = try buildChatMessages(request.allocator(), sess, config, &media);
 
-        var response = try client.complete(gpa, chat, schemas);
+        var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox };
+        var response = try complete(gpa, io, config, client, chat, schemas, &bridge, &turns);
         defer response.deinit(gpa);
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+
+        if (config.price_book) |book| {
+            if (response.usage) |*usage| book.apply(usage);
+        }
 
         var tool_calls_json: ?[]u8 = null;
         defer if (tool_calls_json) |t| gpa.free(t);
+        if (config.checkpoint) |store| try store.ensureCurrent(io);
         if (response.tool_calls.len > 0) {
             tool_calls_json = try serializeToolCallsOpenAI(gpa, response.tool_calls);
         }
 
         const prev = sess.lastEntryId();
-        _ = try sess.appendMessage(prev, "assistant", response.content, null, tool_calls_json);
+        const assistant_id = try sess.append(.{
+            .id = "",
+            .parent_id = prev,
+            .role = "assistant",
+            .content = response.content,
+            .tool_calls_json = tool_calls_json,
+            .api = config.api,
+            .provider = config.provider,
+            .model = config.model,
+            .usage = response.usage,
+            .continuation = response.continuation,
+            .timestamp_ms = bridge.started_ms,
+            .duration_ms = bridge.duration_ms,
+            .source_stamp = session_mod.isoTimestamp(try session_mod.iso(request.allocator(), Io.Timestamp.now(io, .real).toMilliseconds())),
+        });
 
+        const current_text = try gpa.dupe(u8, response.content);
         gpa.free(last_text);
-        last_text = try gpa.dupe(u8, response.content);
-        emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content });
+        last_text = current_text;
+        emit(on_event, event_ctx, .{ .kind = .assistant, .text = response.content, .entry = sess.entry(assistant_id), .request_timestamp_ms = bridge.started_ms });
 
         if (response.tool_calls.len == 0) {
+            pending = sess.beforeInput();
+            if (config.inbox) |q| {
+                if (turns + 1 >= config.max_turns) {
+                    q.finish();
+                    if (q.aborted()) return error.Aborted;
+                    if (q.count() != 0) {
+                        turns += 1;
+                        break;
+                    }
+                } else if (try receiveQueued(io, sess, q, true, &media, on_event, event_ctx)) continue;
+            }
             emit(on_event, event_ctx, .{ .kind = .done, .text = last_text });
             return .{
                 .final_text = last_text,
@@ -98,12 +541,14 @@ pub fn run(
             };
         }
 
-        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd };
+        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd, .shell_env = config.shell_env, .tool_home = config.tool_home, .mutation_queue = config.mutation_queue, .fuzzy_edits = config.fuzzy_edits };
         for (response.tool_calls) |tc| {
             emit(on_event, event_ctx, .{ .kind = .tool_call, .name = tc.name, .id = tc.id, .text = tc.arguments });
 
             var result: tools.ToolResult = undefined;
-            if (!config.tool_filter.isEnabled(tc.name)) {
+            if (config.inbox != null and config.inbox.?.aborted()) {
+                result = .{ .content = try gpa.dupe(u8, "Aborted before execution"), .is_error = true };
+            } else if (!config.tool_filter.isEnabled(tc.name)) {
                 result = .{
                     .content = try std.fmt.allocPrint(gpa, "tool disabled: {s}", .{tc.name}),
                     .is_error = true,
@@ -113,10 +558,25 @@ pub fn run(
             }
             defer result.deinit(gpa);
 
-            emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content });
-
-            const p = sess.lastEntryId();
-            _ = try sess.appendMessage(p, "tool", result.content, tc.id, null);
+            const result_id = try sess.append(.{
+                .id = "",
+                .parent_id = sess.lastEntryId(),
+                .role = "tool",
+                .content = result.content,
+                .tool_call_id = tc.id,
+                .tool_name = tc.name,
+                .is_error = result.is_error,
+                .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+            });
+            emit(on_event, event_ctx, .{ .kind = .tool_result, .name = tc.name, .id = tc.id, .text = result.content, .is_error = result.is_error, .entry = sess.entry(result_id), .details = result.details, .truncation = result.truncation, .search_details = result.search_details });
+        }
+        // A complete tool batch is a provider-replayable boundary. Do not
+        // issue another request until its effects have a durable transcript.
+        if (config.checkpoint) |store| try store.save(io);
+        pending = sess.beforeInput();
+        if (config.inbox) |q| {
+            if (q.aborted()) return error.Aborted;
+            if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx);
         }
     }
 
@@ -132,61 +592,42 @@ fn emit(handler: ?EventHandler, ctx: ?*anyopaque, event: AgentEvent) void {
     if (handler) |h| h(ctx, event);
 }
 
-fn buildChatMessages(gpa: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig) ![]ai.ChatMessage {
-    var list: std.ArrayList(ai.ChatMessage) = .empty;
-    errdefer list.deinit(gpa);
-
-    const system_body = if (config.context_prompt.len > 0)
-        try std.fmt.allocPrint(gpa, "{s}\n\n{s}", .{ config.system_prompt, config.context_prompt })
-    else
-        try gpa.dupe(u8, config.system_prompt);
-    try list.append(gpa, .{
-        .role = "system",
-        .content = system_body,
-    });
-
-    // Prefer active branch if tree exists
-    const branch = try sess.branchEntries(gpa);
-    defer gpa.free(branch);
-    if (branch.len > 0) {
-        for (branch) |e| {
-            if (std.mem.eql(u8, e.role, "user") or
-                std.mem.eql(u8, e.role, "assistant") or
-                std.mem.eql(u8, e.role, "tool") or
-                std.mem.eql(u8, e.role, "system"))
-            {
-                try list.append(gpa, .{
-                    .role = e.role,
-                    .content = e.content,
-                    .tool_call_id = e.tool_call_id,
-                    .tool_calls_json = e.tool_calls_json,
-                });
-            }
-        }
-    } else {
-        for (sess.entries.items) |e| {
-            if (std.mem.eql(u8, e.role, "user") or
-                std.mem.eql(u8, e.role, "assistant") or
-                std.mem.eql(u8, e.role, "tool"))
-            {
-                try list.append(gpa, .{
-                    .role = e.role,
-                    .content = e.content,
-                    .tool_call_id = e.tool_call_id,
-                    .tool_calls_json = e.tool_calls_json,
-                });
-            }
-        }
-    }
-
-    return try list.toOwnedSlice(gpa);
+fn sameField(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |v| return std.mem.eql(u8, v, b orelse return false);
+    return b == null;
 }
 
-fn freeChatMessages(gpa: std.mem.Allocator, messages: []ai.ChatMessage) void {
-    if (messages.len > 0) {
-        gpa.free(messages[0].content);
+// Opaque provider state (e.g. Gemini signatures) never travels across
+// providers, APIs or model IDs. Do this before handing history to an
+// injected client, not just in a particular transport serializer.
+fn continuationFor(e: *const session_mod.SessionEntry, config: AgentConfig) ?[]const u8 {
+    if (e.continuation == null or !std.mem.eql(u8, e.role, "assistant")) return null;
+    if (!sameField(e.provider, config.provider) or !sameField(e.model, config.model) or !sameField(e.api, config.api)) return null;
+    return e.continuation;
+}
+
+fn buildChatMessages(arena: std.mem.Allocator, sess: *session_mod.Session, config: AgentConfig, media: *const Attachments) ![]const ai.ChatMessage {
+    const system_body = if (config.context_prompt.len > 0)
+        try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ config.system_prompt, config.context_prompt })
+    else
+        config.system_prompt;
+    var history = try ai.replay.History.init(arena, system_body);
+    for (try sess.branchEntries(arena)) |e| {
+        const attached = media.by_id.get(e.id);
+        try history.append(.{
+            // Match Pi's convertToLlm: custom context is inert, user-level
+            // text on the wire, never a system message or an executable hook.
+            .role = if (std.mem.eql(u8, e.role, "custom")) "user" else e.role,
+            .content = if (attached) |input| e.content[0..input.text_len] else e.content,
+            .images = if (attached) |input| input.images else &.{},
+            .tool_call_id = e.tool_call_id,
+            .tool_calls_json = e.tool_calls_json,
+            .tool_name = e.tool_name,
+            .continuation = continuationFor(e, config),
+            .is_error = e.is_error,
+        });
     }
-    gpa.free(messages);
+    return history.finish();
 }
 
 fn serializeToolCallsOpenAI(gpa: std.mem.Allocator, tcs: []const ai.ToolCall) ![]u8 {
@@ -302,4 +743,14 @@ test "updated agent_cfg.context_prompt appears in next chat system message" {
     var result2 = try run(gpa, io, tmp_path, recorder.client(), &sess, "again", cfg, null, null);
     defer result2.deinit(gpa);
     try std.testing.expect(std.mem.indexOf(u8, recorder.last_system.?, "CONTEXT-V2-RELOADED") != null);
+}
+
+test "retry policy backoff is capped and never changes the turn limit" {
+    const ordinary = RetryPolicy{};
+    try std.testing.expect(!ordinary.enabled);
+    try std.testing.expectEqual(@as(usize, 2000), ordinary.delay(1));
+    try std.testing.expectEqual(@as(usize, 8000), ordinary.delay(3));
+    const large = RetryPolicy{ .base_delay_ms = 30000 };
+    try std.testing.expectEqual(@as(usize, 60000), large.delay(5));
+    try std.testing.expect(!(RetryPolicy{ .max_retries = 6 }).valid());
 }

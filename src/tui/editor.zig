@@ -1,0 +1,913 @@
+//! Bounded VT keyboard editor. Terminal mode changes are kept in terminal.zig.
+//! Cursor offsets are always UTF-8 scalar boundaries, not grapheme clusters.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const render = @import("render.zig");
+const input = @import("input.zig");
+const keys = @import("keys.zig");
+
+pub const History = struct {
+    entries: [40][]u8 = undefined,
+    len: usize = 0,
+
+    pub fn clear(self: *History, a: Allocator) void {
+        for (self.entries[0..self.len]) |entry| a.free(entry);
+        self.len = 0;
+    }
+
+    pub fn remember(self: *History, a: Allocator, message: input.Message) !void {
+        const text = std.mem.trim(u8, message.text, " \t\r\n");
+        // Never recall local commands (notably /login), clipboard contents
+        // or multiline text. History is memory-only and session-scoped.
+        if (message.literal or text.len == 0 or text.len > 4096 or text[0] == '/' or std.mem.indexOfAny(u8, text, "\r\n\x1b") != null) return;
+        if (self.len != 0 and eq(self.entries[self.len - 1], text)) return;
+        const copy = try a.dupe(u8, text);
+        if (self.len == self.entries.len) {
+            a.free(self.entries[0]);
+            std.mem.copyForwards([]u8, self.entries[0 .. self.len - 1], self.entries[1..self.len]);
+            self.len -= 1;
+        }
+        self.entries[self.len] = copy;
+        self.len += 1;
+    }
+};
+
+pub const Options = struct {
+    history: *const History,
+    commands: []const []const u8,
+    columns: usize = 80,
+    rows: usize = 1,
+    bindings: keys.Bindings = .{},
+    initial_literal: ?[]const u8 = null,
+};
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const clusters = @import("grapheme.zig");
+const previous = clusters.previous;
+const next = clusters.next;
+
+fn previousWord(text: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i > 0 and std.ascii.isWhitespace(text[i - 1])) i -= 1;
+    while (i > 0 and !std.ascii.isWhitespace(text[i - 1])) i -= 1;
+    return if (clusters.boundary(text, i)) i else previous(text, i);
+}
+
+fn nextWord(text: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+    while (i < text.len and !std.ascii.isWhitespace(text[i])) i += 1;
+    return clusters.ceil(text, i);
+}
+
+fn lineStart(text: []const u8, at: usize) usize {
+    const i = std.mem.lastIndexOfScalar(u8, text[0..at], '\n') orelse return 0;
+    return i + 1;
+}
+
+fn lineEnd(text: []const u8, at: usize) usize {
+    return std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+}
+
+/// Imported drafts can contain CRLF. The editor treats the pair as one
+/// cluster and must never leave the caret between the two bytes.
+fn contentEnd(text: []const u8, at: usize) usize {
+    const lf = lineEnd(text, at);
+    if (lf < text.len and lf > at and text[lf - 1] == '\r') return lf - 1;
+    return lf;
+}
+
+fn login(text: []const u8) bool {
+    const t = std.mem.trimStart(u8, text, " \t\r\n");
+    return t.len > 6 and eq(t[0..6], "/login") and std.ascii.isWhitespace(t[6]);
+}
+
+const Buffer = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    preferred_column: ?usize = null,
+    literal: bool = false,
+    masked: bool = false,
+    draft: ?[]u8 = null,
+    recalled: usize = 0,
+    // Borrow only the already validated command tokens from Options.
+    suggestions: std.ArrayList([]const u8) = .empty,
+    selected: usize = 0,
+
+    fn deinit(self: *Buffer, a: Allocator) void {
+        self.suggestions.deinit(a);
+        self.bytes.deinit(a);
+        if (self.draft) |d| a.free(d);
+    }
+
+    fn insert(self: *Buffer, a: Allocator, text: []const u8, budget: usize) !void {
+        if (text.len > budget - self.bytes.items.len) return error.LineTooLong;
+        try self.bytes.insertSlice(a, self.cursor, text);
+        self.cursor += text.len;
+        // Once secret entry starts, deleting or moving over the prefix
+        // must not make key material visible to the terminal.
+        self.checkLogin(self.cursor - text.len);
+    }
+
+    fn checkLogin(self: *Buffer, from: usize) void {
+        if (self.masked) return;
+        // Include each *changed* line, including a prefix newly formed by
+        // joining two lines. Never unmask on a later edit.
+        const text = self.bytes.items;
+        const start = if (self.literal) lineStart(text, from) else 0;
+        const end = lineEnd(text, self.cursor);
+        self.masked = input.containsLogin(text[start..end]);
+    }
+
+    fn cut(self: *Buffer, from: usize, to: usize) void {
+        self.bytes.replaceRangeAssumeCapacity(from, to - from, "");
+        self.cursor = from;
+        self.checkLogin(from);
+    }
+
+    fn vertical(self: *Buffer, up: bool) void {
+        const text = self.bytes.items;
+        const start = lineStart(text, self.cursor);
+        if (self.preferred_column == null) {
+            self.preferred_column = clusters.count(text[start..self.cursor]);
+        }
+        if (up) {
+            if (start == 0) return;
+            self.cursor = lineStart(text, start - 1);
+        } else {
+            const end = lineEnd(text, self.cursor);
+            if (end == text.len) return;
+            self.cursor = end + 1;
+        }
+        const limit = contentEnd(text, self.cursor);
+        for (0..self.preferred_column.?) |_| {
+            if (self.cursor >= limit) break;
+            self.cursor = next(text, self.cursor);
+        }
+    }
+
+    fn recall(self: *Buffer, a: Allocator, history: *const History, older: bool, budget: usize) !void {
+        if (self.literal or self.masked) return;
+        if (older) {
+            if (self.recalled == history.len) return;
+            if (self.recalled == 0) {
+                const draft = try a.dupe(u8, self.bytes.items);
+                if (self.draft) |last| a.free(last);
+                self.draft = draft;
+            }
+            self.recalled += 1;
+        } else {
+            if (self.recalled == 0) return;
+            self.recalled -= 1;
+        }
+        const line = if (self.recalled == 0) self.draft.? else history.entries[history.len - self.recalled];
+        self.cut(0, self.bytes.items.len);
+        try self.insert(a, line, budget);
+    }
+
+    fn complete(self: *Buffer, a: Allocator, opts: Options, budget: usize) !void {
+        const show = opts.rows >= 8 and opts.columns >= 12;
+        self.suggestions.clearRetainingCapacity();
+        self.selected = 0;
+        const text = self.bytes.items;
+        if (self.literal or self.masked or self.cursor != text.len or text.len < @as(usize, if (show) 1 else 2) or text[0] != '/') return;
+        const prefix = text[1..];
+        var common: ?[]const u8 = null;
+        var matches: usize = 0;
+        for (opts.commands) |name| {
+            if (name.len == 0 or name.len > 256 or !std.mem.startsWith(u8, name, prefix)) continue;
+            for (name) |b| {
+                if (b < 33 or b > 126) break;
+            } else {
+                matches += 1;
+                if (show) try self.suggestions.append(a, name);
+                if (common) |last| {
+                    var n: usize = prefix.len;
+                    while (n < last.len and n < name.len and last[n] == name[n]) n += 1;
+                    common = last[0..n];
+                } else common = name;
+            }
+        }
+        if (common) |found| {
+            try self.insert(a, found[prefix.len..], budget);
+            if (matches == 1) {
+                self.suggestions.clearRetainingCapacity();
+                try self.insert(a, " ", budget);
+            }
+        }
+    }
+
+    fn accept(self: *Buffer, a: Allocator, budget: usize) !void {
+        // A highlighted name first becomes editable input; never dispatch
+        // it directly. This matters for /login, /logout and local actions.
+        const name = self.suggestions.items[self.selected];
+        self.suggestions.clearRetainingCapacity();
+        self.cut(1, self.bytes.items.len);
+        try self.insert(a, name, budget);
+        try self.insert(a, " ", budget);
+    }
+
+    fn moveSuggestion(self: *Buffer, action: Action) bool {
+        const count = self.suggestions.items.len;
+        if (count == 0) return false;
+        switch (action) {
+            .older => self.selected = if (self.selected == 0) count - 1 else self.selected - 1,
+            .newer => self.selected = (self.selected + 1) % count,
+            .page_up => self.selected -|= 4,
+            .page_down => self.selected = @min(count - 1, self.selected + 4),
+            else => return false,
+        }
+        return true;
+    }
+
+    fn submit(self: *Buffer, a: Allocator) ![]u8 {
+        if (self.masked and !login(self.bytes.items)) return error.CredentialsInPaste;
+        if (self.literal) return std.mem.concat(a, u8, &.{ input.start, self.bytes.items, input.end });
+        return self.bytes.toOwnedSlice(a);
+    }
+
+    // Reserve a conservative two cells per non-ASCII scalar. Saving the
+    // actual cursor avoids trying to infer grapheme widths for repositioning.
+    fn draw(self: *const Buffer, writer: *Io.Writer, columns: usize, block: bool) !void {
+        return drawRow(writer, self.bytes.items, self.cursor, columns, if (self.literal or block) "| " else "> ", self.masked);
+    }
+
+    fn drawRow(writer: *Io.Writer, text: []const u8, at: ?usize, columns: usize, prefix: []const u8, masked: bool) !void {
+        try writer.writeAll("\r\x1b[2K");
+        if (columns < 8) return;
+        try writer.writeAll(prefix);
+        if (masked) {
+            const hidden = "/login [hidden]";
+            return writer.writeAll(hidden[0..@min(hidden.len, columns - 3)]);
+        }
+        const cursor = at orelse 0;
+        const width = @min(columns - 5, 320);
+        var left = cursor;
+        var cells: usize = 0;
+        const start = clusters.window(text, cursor, width * 4);
+        while (left > start) {
+            const prev = start + previous(text[start..], left - start);
+            const cost = clusters.cellBound(text[prev..left]);
+            if (cells + cost > width) break;
+            left = prev;
+            cells += cost;
+        }
+        if (left != 0) try writer.writeByte('<');
+        try writeSegment(writer, text[left..cursor]);
+        if (cursor == text.len) return;
+        if (at != null) try writer.writeAll("\x1b7");
+        var right = cursor;
+        while (right < text.len) {
+            const end = next(text, right);
+            const cost = clusters.cellBound(text[right..end]);
+            if (cells + cost > width) break;
+            cells += cost;
+            right = end;
+        }
+        try writeSegment(writer, text[cursor..right]);
+        if (right < text.len) try writer.writeByte('>');
+        if (at != null) try writer.writeAll("\x1b8");
+    }
+
+    fn writeSegment(writer: *Io.Writer, text: []const u8) !void {
+        var from: usize = 0;
+        for (text, 0..) |c, i| {
+            if (c != '\t' and c != '\n') continue;
+            try render.safeText(writer, text[from..i]);
+            try writer.writeByte(if (c == '\t') ' ' else '|');
+            from = i + 1;
+        }
+        try render.safeText(writer, text[from..]);
+    }
+};
+
+/// All editing memory belongs to one draft. Never put cuts, snapshots,
+/// clipboard text or secret material in the cross-prompt History. Undo
+/// restores bytes and cursor only: literal/masked are one-way safety flags.
+const Edits = struct {
+    const limit = 64 * 1024;
+    const State = struct { text: []u8, pos: usize };
+    undo: [32]State = undefined,
+    len: usize = 0,
+    cuts: [8][]u8 = undefined,
+    count: usize = 0,
+    typed: usize = 0,
+    yanked: ?usize = null,
+
+    fn clear(self: *Edits, a: Allocator) void {
+        for (self.undo[0..self.len]) |snapshot| a.free(snapshot.text);
+        for (self.cuts[0..self.count]) |text| a.free(text);
+        self.len = 0;
+        self.count = 0;
+        self.yanked = null;
+        self.typed = 0;
+    }
+
+    fn save(self: *Edits, a: Allocator, buf: *const Buffer) !void {
+        if (buf.masked or buf.bytes.items.len > limit) {
+            self.clear(a);
+            return;
+        }
+        if (self.len == self.undo.len) {
+            a.free(self.undo[0].text);
+            std.mem.copyForwards(State, self.undo[0 .. self.len - 1], self.undo[1..]);
+            self.len -= 1;
+        }
+        self.undo[self.len] = .{ .text = try a.dupe(u8, buf.bytes.items), .pos = buf.cursor };
+        self.len += 1;
+    }
+
+    fn restore(self: *Edits, a: Allocator, buf: *Buffer) void {
+        if (buf.masked or self.len == 0) return;
+        self.len -= 1;
+        const state = self.undo[self.len];
+        defer a.free(state.text);
+        buf.bytes.clearRetainingCapacity();
+        buf.bytes.appendSliceAssumeCapacity(state.text);
+        buf.cursor = state.pos;
+        buf.recalled = 0;
+        buf.checkLogin(0);
+    }
+
+    fn kill(self: *Edits, a: Allocator, buf: *Buffer, from: usize, to: usize) !void {
+        if (from == to) return;
+        try self.save(a, buf);
+        if (!buf.masked and buf.bytes.items.len <= limit) {
+            if (self.count == self.cuts.len) {
+                a.free(self.cuts[0]);
+                std.mem.copyForwards([]u8, self.cuts[0 .. self.count - 1], self.cuts[1..]);
+                self.count -= 1;
+            }
+            self.cuts[self.count] = try a.dupe(u8, buf.bytes.items[from..to]);
+            self.count += 1;
+        }
+        buf.cut(from, to);
+    }
+
+    fn yank(self: *Edits, a: Allocator, buf: *Buffer, budget: usize, cycle: bool) !void {
+        if (buf.masked or self.count == 0) return;
+        const last = if (cycle) self.yanked orelse return else null;
+        const index = if (last) |i| (i + self.count - 1) % self.count else self.count - 1;
+        const start = if (last) |i| buf.cursor - self.cuts[i].len else buf.cursor;
+        const text = self.cuts[index];
+        if (text.len > budget - (buf.bytes.items.len - (buf.cursor - start))) return;
+        try self.save(a, buf);
+        buf.cut(start, buf.cursor);
+        try buf.insert(a, text, budget);
+        self.yanked = index;
+    }
+};
+
+/// Keep a small, relative viewport. No absolute terminal coordinates, no
+/// scrollback scraping, and no escape sequences from the draft itself.
+const Frame = struct {
+    height: usize = 1,
+    above: usize = 0,
+
+    fn draw(self: *Frame, writer: *Io.Writer, buf: *const Buffer, opts: Options, block: bool) !void {
+        if (self.above > 0) try writer.print("\x1b[{d}A", .{self.above});
+        const text = buf.bytes.items;
+        const multiline = opts.rows >= 8 and opts.columns >= 12 and buf.literal and !buf.masked and text.len <= 65536;
+        const start = if (multiline) lineStart(text, buf.cursor) else 0;
+        const end = if (multiline) lineEnd(text, buf.cursor) else text.len;
+        var top = start;
+        var bottom = end;
+        var above: usize = 0;
+        var height: usize = 1;
+        while (height < 5 and (top != 0 or bottom != text.len)) : (height += 1) {
+            if (top != 0 and (above < 2 or bottom == text.len)) {
+                top = lineStart(text, top - 1);
+                above += 1;
+            } else {
+                bottom = lineEnd(text, bottom + 1);
+            }
+        }
+        const matches = if (!block and !buf.literal and !buf.masked) buf.suggestions.items.len else 0;
+        const first_match = if (matches == 0) 0 else @min(buf.selected -| 1, matches -| 4);
+        if (matches > 0) height = 1 + @min(matches, 4);
+        const total = @max(height, self.height);
+        var pos = top;
+        for (0..total) |i| {
+            if (i != 0) try writer.writeAll("\r\n");
+            if (i >= height) {
+                try writer.writeAll("\r\x1b[2K");
+                continue;
+            }
+            if (matches > 0 and i > 0) {
+                const index = first_match + i - 1;
+                try Buffer.drawRow(writer, buf.suggestions.items[index], null, opts.columns, if (index == buf.selected) ">/" else " /", false);
+                continue;
+            }
+            // Paint the active row after all scrolling has finished.
+            const bound = if (i == above) end else lineEnd(text, pos);
+            if (i != above) {
+                const prefix: []const u8 = if (i == 0 and top > 0) "^ " else if (i + 1 == height and bottom < text.len) "v " else ": ";
+                try Buffer.drawRow(writer, text[pos..bound], null, opts.columns, prefix, false);
+            }
+            pos = bound + 1;
+        }
+        if (total - 1 > above) try writer.print("\x1b[{d}A", .{total - 1 - above});
+        if (height == 1 or matches > 0) {
+            try buf.draw(writer, opts.columns, block);
+        } else {
+            try Buffer.drawRow(writer, text[start..end], buf.cursor - start, opts.columns, "| ", false);
+        }
+        self.* = .{ .height = height, .above = above };
+    }
+
+    fn paint(self: *Frame, io: ?Io, buf: *const Buffer, opts: Options, block: bool, finish: bool) !void {
+        const channel = io orelse return;
+        var storage: [8192]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try self.draw(&writer, buf, opts, block);
+        if (finish) {
+            const below = self.height - 1 - self.above;
+            if (below > 0) try writer.print("\x1b[{d}B", .{below});
+            try writer.writeAll("\r\n");
+        }
+        try render.writeAll(channel, writer.buffered());
+    }
+
+    fn cancel(self: Frame, io: Io) !void {
+        var storage: [128]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        if (self.above > 0) try writer.print("\x1b[{d}A", .{self.above});
+        for (1..self.height) |_| try writer.writeAll("\r\x1b[2K\r\n");
+        try writer.writeAll("\r\x1b[2K^C\r\n");
+        try render.writeAll(io, writer.buffered());
+    }
+};
+
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, undo, yank, yank_pop, literal_newline, paste, ignore };
+
+pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
+    const initial = try reader.takeByte();
+    switch (initial) {
+        '\r', '\n' => return .literal_newline,
+        'p' => {
+            shortcut.* = .@"alt+p";
+            return .ignore;
+        },
+        'y' => return .yank_pop,
+        'b' => return .previous_word,
+        'f' => return .next_word,
+        'O', '[' => {},
+        else => return .ignore,
+    }
+    var sequence: [24]u8 = undefined;
+    for (&sequence, 0..) |*byte, i| {
+        byte.* = try reader.takeByte();
+        if (byte.* < 0x20 or byte.* > 0x7e) return error.InvalidInput;
+        if (byte.* < 0x40) continue;
+        const key = sequence[0 .. i + 1];
+        shortcut.* = keys.Key.sequence(key);
+        if (eq(key, "A")) return .older;
+        if (eq(key, "B")) return .newer;
+        if (eq(key, "C")) return .right;
+        if (eq(key, "D")) return .left;
+        if (eq(key, "H") or eq(key, "1~") or eq(key, "7~")) return .home;
+        if (eq(key, "F") or eq(key, "4~") or eq(key, "8~")) return .end;
+        if (eq(key, "1;5H") or eq(key, "1;5~")) return .buffer_home;
+        if (eq(key, "1;5F") or eq(key, "4;5~")) return .buffer_end;
+        if (eq(key, "1;3A")) return .reorder_up;
+        if (eq(key, "1;3B")) return .reorder_down;
+        if (eq(key, "5~")) return .page_up;
+        if (eq(key, "6~")) return .page_down;
+        if (eq(key, "3~")) return .delete;
+        if (eq(key, "1;5D") or eq(key, "1;3D")) return .previous_word;
+        if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
+        if (eq(key, "45;5u")) return .undo;
+        if (eq(key, "13;2u")) return .literal_newline;
+        if (eq(key, "200~") and initial == '[') return .paste;
+        if (eq(key, "201~")) return error.InvalidPaste;
+        return .ignore;
+    }
+    return error.InvalidInput;
+}
+
+pub fn pasted(reader: *Io.Reader, a: Allocator, budget: usize) ![]u8 {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(a);
+    var cr = false;
+    while (true) {
+        const b = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => return error.UnterminatedPaste,
+            else => return err,
+        };
+        if (b == 0x1b) {
+            for (input.end[1..]) |expected| {
+                if ((reader.takeByte() catch return error.UnterminatedPaste) != expected) return error.InvalidPaste;
+            }
+            break;
+        }
+        if (b == '\n' and cr) {
+            cr = false;
+            continue;
+        }
+        cr = b == '\r';
+        if (result.items.len == budget) return error.LineTooLong;
+        if (b < 0x20 and b != '\r' and b != '\n' and b != '\t') return error.InvalidPaste;
+        try result.append(a, if (cr) '\n' else b);
+    }
+    if (!std.unicode.utf8ValidateSlice(result.items)) return error.InvalidInput;
+    return result.toOwnedSlice(a);
+}
+
+pub fn validDraft(text: []const u8) bool {
+    return text.len <= 65536 and std.mem.indexOfAny(u8, text, "\x00\x1b") == null and
+        std.unicode.utf8ValidateSlice(text) and !input.containsLogin(text);
+}
+
+/// Work against a reader, not individual OS events. File-reader buffering
+/// allows adjacent commands and split escape/UTF-8 sequences on one tty.
+pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: usize, block: bool) ![]u8 {
+    var buf: Buffer = .{};
+    defer buf.deinit(a);
+    if (!block) if (opts.initial_literal) |initial| {
+        if (!validDraft(initial)) return error.InvalidDraft;
+        try buf.insert(a, initial, budget);
+        buf.literal = true;
+    };
+    var edits: Edits = .{};
+    defer edits.clear(a);
+    var frame: Frame = .{};
+    if (block or buf.literal) try frame.paint(io, &buf, opts, block, false);
+    while (true) {
+        const b = try reader.takeByte();
+        const prior_typed = edits.typed;
+        edits.typed = 0;
+        const had_suggestions = buf.suggestions.items.len > 0;
+        if (had_suggestions and (b == '\r' or b == '\n' or b == '\t')) {
+            try edits.save(a, &buf);
+            try buf.accept(a, budget);
+            edits.yanked = null;
+            if (buf.masked) edits.clear(a);
+            if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
+            continue;
+        }
+        var shortcut = keys.Key.control(b);
+        const action: Action = switch (b) {
+            0x1b => try escape(reader, &shortcut),
+            '\r', '\n' => {
+                try frame.paint(io, &buf, opts, block, true);
+                return buf.submit(a);
+            },
+            0x03 => {
+                if (io) |channel| try frame.cancel(channel);
+                return a.dupe(u8, if (block) "/cancel" else "");
+            },
+            0x01 => .home, // Ctrl+A
+            0x02 => .left,
+            0x05 => .end,
+            0x06 => .right,
+            0x04 => if (buf.bytes.items.len == 0) return error.EndOfStream else .delete,
+            0x08, 0x7f => .backspace,
+            0x1f => .undo,
+            0x19 => .yank,
+            0x0b => blk: { // Ctrl+K
+                const end = contentEnd(buf.bytes.items, buf.cursor);
+                try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end);
+                break :blk .ignore;
+            },
+            0x15 => blk: { // Ctrl+U
+                const start = lineStart(buf.bytes.items, buf.cursor);
+                try edits.kill(a, &buf, if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor);
+                break :blk .ignore;
+            },
+            0x17 => blk: { // Ctrl+W
+                try edits.kill(a, &buf, previousWord(buf.bytes.items, buf.cursor), buf.cursor);
+                break :blk .ignore;
+            },
+            '\t' => blk: {
+                if (!block) {
+                    try edits.save(a, &buf);
+                    try buf.complete(a, opts, budget);
+                }
+                break :blk .ignore;
+            },
+            else => blk: {
+                if (b < 0x20) break :blk .ignore;
+                const n = std.unicode.utf8ByteSequenceLength(b) catch return error.InvalidInput;
+                var bytes: [4]u8 = undefined;
+                bytes[0] = b;
+                for (bytes[1..n]) |*byte| byte.* = try reader.takeByte();
+                if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
+                // Coalesce consecutive typing, with a new checkpoint per
+                // word or every 64 scalars for a long unbroken sequence.
+                if (prior_typed == 0 or prior_typed == 64 or b == ' ') {
+                    try edits.save(a, &buf);
+                    edits.typed = 1;
+                } else edits.typed = prior_typed + 1;
+                try buf.insert(a, bytes[0..n], budget);
+                break :blk .ignore;
+            },
+        };
+        if (had_suggestions) {
+            if (buf.moveSuggestion(action)) {
+                if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
+                continue;
+            }
+            buf.suggestions.clearRetainingCapacity();
+        }
+        if (shortcut) |key| {
+            if (!block and !buf.literal and !buf.masked and buf.bytes.items.len == 0) {
+                if (opts.bindings.lookup(key)) |command| {
+                    if (io) |channel| try render.printLine(channel, command);
+                    return a.dupe(u8, command);
+                }
+            }
+        }
+        if (action != .older and action != .newer) buf.preferred_column = null;
+        if (action != .yank_pop) edits.yanked = null;
+        if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
+        switch (action) {
+            .ignore, .page_up, .page_down, .reorder_up, .reorder_down => {},
+            .undo => edits.restore(a, &buf),
+            .yank, .yank_pop => try edits.yank(a, &buf, budget, action == .yank_pop),
+            .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
+            .right => buf.cursor = next(buf.bytes.items, buf.cursor),
+            .home => buf.cursor = lineStart(buf.bytes.items, buf.cursor),
+            .end => buf.cursor = contentEnd(buf.bytes.items, buf.cursor),
+            .buffer_home => buf.cursor = 0,
+            .buffer_end => buf.cursor = buf.bytes.items.len,
+            .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
+            .backspace => buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor),
+            .previous_word => buf.cursor = previousWord(buf.bytes.items, buf.cursor),
+            .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
+            .older, .newer => if (buf.literal) {
+                buf.vertical(action == .older);
+            } else if (!block) {
+                edits.clear(a);
+                try buf.recall(a, opts.history, action == .older, budget);
+            },
+            .literal_newline => {
+                try buf.insert(a, "\n", budget);
+                buf.literal = true;
+            },
+            .paste => {
+                const text = try pasted(reader, a, budget - buf.bytes.items.len);
+                defer a.free(text);
+                try buf.insert(a, text, budget);
+                buf.literal = true;
+            },
+        }
+        // Inserting a base before a combining mark, or joining two
+        // regional indicators, can remove the old cursor boundary. A
+        // subsequent yank-pop must never erase the newly joined suffix.
+        const snapped = clusters.ceil(buf.bytes.items, buf.cursor);
+        if (snapped != buf.cursor) {
+            buf.cursor = snapped;
+            edits.yanked = null;
+        }
+        if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
+        if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
+    }
+}
+
+test "editor preserves scalar boundaries, draft history, editing keys and slash completions" {
+    const a = std.testing.allocator;
+    var history: History = .{};
+    defer history.clear(a);
+    var prompt: [5]u8 = "prior".*;
+    try history.remember(a, .{ .text = &prompt, .literal = true });
+    try std.testing.expectEqual(0, history.len);
+    try history.remember(a, .{ .text = &prompt, .literal = false });
+    const opts = Options{ .history = &history, .commands = &.{ "model", "models", "quit", "skill:demo" } };
+    for ([_]struct { typed: []const u8, want: []const u8 }{
+        .{ .typed = "a🙂界c\x1b[D\x7fβ\r", .want = "a🙂βc" },
+        .{ .typed = "word\x01a\x05b\x1b[H\x1b[3~\r", .want = "wordb" },
+        .{ .typed = "x\x1b[A\x1b[B\r", .want = "x" },
+        .{ .typed = "\x1b[A!\r", .want = "prior!" },
+        .{ .typed = "foo bar\x17baz\r", .want = "foo baz" },
+        .{ .typed = "foo bar\x1b[1;5D\x0bbaz\r", .want = "foo baz" },
+        .{ .typed = "foo\x15bar\r", .want = "bar" },
+        .{ .typed = "/mo\t\r", .want = "/model" },
+        .{ .typed = "/sk\targ\r", .want = "/skill:demo arg" },
+        .{ .typed = "\x10", .want = "/cycle-model" },
+        .{ .typed = "\x12", .want = "/reload" },
+        .{ .typed = "\x1bp", .want = "/cycle-model previous" },
+        .{ .typed = "\x1b[Z", .want = "/thinking next" },
+        .{ .typed = "\x0c", .want = "/model" },
+        .{ .typed = "\x0f", .want = "/tool-output" },
+        .{ .typed = "\x1bOP", .want = "/help" },
+        .{ .typed = "text\x0f\x10\x1b[Z\r", .want = "text" },
+        .{ .typed = "do not submit\x03", .want = "" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item.typed);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item.want, line);
+    }
+}
+
+test "ambiguous fullscreen suggestions remain editable and never dispatch on selection" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{ "model", "models", "mode\x1b[1m", "help", "login", "logout", "quit" }, .rows = 20 };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "/mo\t\x1b[B\rarg\r", "/models arg" },
+        .{ "/mo\t\x1b[A\t\r", "/models " },
+        .{ "/mo\t\x1b[B\r\x03", "" },
+        .{ "/mo\ts\r", "/models" },
+        .{ "/lo\t\x1b[B\r\x03", "" },
+        .{ "/\t\x1b[A\r\x03", "" },
+        .{ "/lo\t\x1b[B" ++ input.start ++ "x" ++ input.end ++ "\r", input.start ++ "/logx" ++ input.end },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+    var buf = Buffer{};
+    defer buf.deinit(a);
+    try buf.insert(a, "/mo", 100);
+    try buf.complete(a, opts, 100);
+    var storage: [8192]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    var frame = Frame{};
+    try frame.draw(&writer, &buf, opts, false);
+    try std.testing.expectEqual(3, frame.height);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), ">/model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), " /models") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\x1b[1m") == null);
+}
+
+test "draft-local cut ring, undo, and literal protection after editing" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{"model"} };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "alpha price\x1f\r", "alpha" },
+        .{ "zero two\x1b[45;5u\r", "zero" },
+        .{ "left\x1b[D\x7f\x1f!\r", "lef!t" },
+        .{ "abc\x01\x0b\x19\r", "abc" },
+        .{ "abc\x15\x19\x1f\r", "" },
+        .{ "red blue\x17\x17\x19\x1by\r", "blue" },
+        .{ "red blue\x17\x17\x19x\x1by\r", "red x" },
+        .{ "abc\xc3\xa9\x17\x19\r", "abc\xc3\xa9" },
+        .{ "/mod\t\x1f\r", "/mod" },
+        .{ "/quit\x1b\r\x1f\r", input.start ++ "/quit" ++ input.end },
+        .{ "/new" ++ input.start ++ "more" ++ input.end ++ "\x1f\r", input.start ++ "/new" ++ input.end },
+        .{ "\x19\x1by\x1f\r", "" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+    var secret = Io.Reader.fixed("/login mock DUMMY-SECRET\x15\x19\x1f\r");
+    try std.testing.expectError(error.CredentialsInPaste, edit(&secret, a, null, opts, 1024, false));
+}
+
+test "cut and undo history evicts old records and clears on oversize drafts" {
+    const a = std.testing.allocator;
+    var buf = Buffer{};
+    defer buf.deinit(a);
+    var edits = Edits{};
+    defer edits.clear(a);
+    for (0..40) |i| {
+        const byte = [1]u8{'0' + @as(u8, @intCast(i % 10))};
+        try buf.insert(a, &byte, 100);
+        try edits.kill(a, &buf, 0, 1);
+    }
+    try std.testing.expectEqual(8, edits.count);
+    try std.testing.expectEqualStrings("2", edits.cuts[0]);
+    try std.testing.expectEqual(32, edits.len);
+    try std.testing.expectEqualStrings("8", edits.undo[0].text);
+    const big = try a.alloc(u8, Edits.limit + 1);
+    defer a.free(big);
+    @memset(big, 'd');
+    try buf.insert(a, big, big.len);
+    try edits.kill(a, &buf, 0, big.len);
+    try std.testing.expectEqual(0, edits.count);
+    try std.testing.expectEqual(0, edits.len);
+}
+
+test "editor renders only safe text and does not replay local login commands" {
+    const a = std.testing.allocator;
+    var buf: Buffer = .{};
+    defer buf.deinit(a);
+    try buf.insert(a, "  /login mock NOT-A-SECRET", 128);
+    var memory: [512]u8 = undefined;
+    var writer = Io.Writer.fixed(&memory);
+    try buf.draw(&writer, 80, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "NOT-A-SECRET") == null);
+    var history: History = .{};
+    defer history.clear(a);
+    try history.remember(a, .{ .text = buf.bytes.items, .literal = false });
+    try std.testing.expectEqual(0, history.len);
+    buf.cut(0, 8);
+    try std.testing.expectError(error.CredentialsInPaste, buf.submit(a));
+}
+
+test "archived draft needs confirmation and never enters the slash command path" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    const opts = Options{ .history = &history, .commands = &.{}, .initial_literal = "/new" };
+    var enter = Io.Reader.fixed("!\r");
+    const raw = try edit(&enter, a, null, opts, 100, false);
+    defer a.free(raw);
+    try std.testing.expectEqualStrings(input.start ++ "/new!" ++ input.end, raw);
+    var cancel = Io.Reader.fixed("\x03");
+    const discarded = try edit(&cancel, a, null, opts, 100, false);
+    defer a.free(discarded);
+    try std.testing.expectEqual(@as(usize, 0), discarded.len);
+    for ([_][]const u8{ "secret\n/login openai example", "\x1b[201~\r/quit", "a\x00b", "\xff" }) |bad| try std.testing.expect(!validDraft(bad));
+}
+
+test "literal vertical edits retain a grapheme goal across short lines, never dispatch commands" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    const opts = Options{ .history = &history, .commands = &.{}, .rows = 22 };
+    for ([_]struct { typed: []const u8, want: []const u8 }{
+        .{ .typed = "a😀éde\x1b\rZ\x1b\rabc\x1b[A\x1b[A!\r", .want = "a😀é!de\nZ\nabc" },
+        .{ .typed = "abc\x1b\r\x1b\rdefg\x1b[1;5H\x05\x1b[B\x1b[B!\r", .want = "abc\n\ndef!g" },
+        .{ .typed = "abc\x1b\rdef\x1b[A\x01>\x05<\x1b[1;5F!\r", .want = ">abc<\ndef!" },
+        .{ .typed = input.start ++ "abc\ndef\nghi" ++ input.end ++ "\x1b[A\x15x\x0b\r", .want = "abc\nxghi" },
+        .{ .typed = input.start ++ "abc\ndef\nghi" ++ input.end ++ "\x01\x15\x01\x1b[C\x0b\r", .want = "abc\nd" },
+        .{ .typed = "/quit\x1b\r\x01\x15\r", .want = "/quit" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item.typed);
+        const raw = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, input.start));
+        try std.testing.expect(std.mem.endsWith(u8, raw, input.end));
+        try std.testing.expectEqualStrings(item.want, raw[input.start.len .. raw.len - input.end.len]);
+    }
+}
+
+test "five-row draft viewport follows active line, clears stale rows and masks credentials" {
+    const a = std.testing.allocator;
+    const history: History = .{};
+    var opts = Options{ .history = &history, .commands = &.{}, .rows = 22 };
+    var buf: Buffer = .{ .literal = true };
+    defer buf.deinit(a);
+    try buf.insert(a, "zero\none\ntwo\nthree\nfour\nfive\nsix", 128);
+    var memory: [8192]u8 = undefined;
+    var writer = Io.Writer.fixed(&memory);
+    var frame: Frame = .{};
+    for (0..3) |_| buf.vertical(true);
+    try frame.draw(&writer, &buf, opts, false);
+    try std.testing.expectEqual(5, frame.height);
+    try std.testing.expectEqual(2, frame.above);
+    for ([_][]const u8{ "^ one", ": two", "| thr", ": four", "v five", "\x1b[2A" }) |piece| {
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), piece) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "zero") == null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "six") == null);
+    opts.rows = 3;
+    writer = Io.Writer.fixed(&memory);
+    try frame.draw(&writer, &buf, opts, false);
+    try std.testing.expectEqual(1, frame.height);
+    try std.testing.expectEqual(0, frame.above);
+    try std.testing.expectEqual(5, std.mem.count(u8, writer.buffered(), "\x1b[2K"));
+    buf.cut(0, buf.bytes.items.len);
+    try buf.insert(a, "prefix\n  /LO\nGIN fake", 128);
+    try std.testing.expect(!buf.masked);
+    const join = std.mem.lastIndexOfScalar(u8, buf.bytes.items, '\n').?;
+    buf.cut(join, join + 1);
+    try std.testing.expect(buf.masked);
+    opts.rows = 10;
+    writer = Io.Writer.fixed(&memory);
+    try frame.draw(&writer, &buf, opts, false);
+    try std.testing.expectEqual(1, frame.height);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fake") == null);
+    try std.testing.expectError(error.CredentialsInPaste, buf.submit(a));
+}
+
+test "editing treats decomposed letters, joined emoji, flags and Indic conjuncts as single units" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    const woman_scientist = "\u{1f469}\u{1f3fd}\u{200d}\u{1f52c}";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "ab\u{301}\x7f\r", "a" },
+        .{ "e\u{301}\x1b[D!\r", "!e\u{301}" },
+        .{ "a" ++ woman_scientist ++ "c\x1b[D\x7f\r", "ac" },
+        .{ woman_scientist ++ "c\x01\x1b[3~\r", "c" },
+        .{ "a\u{1f1ec}\u{1f1e7}\x7f\x1f\r", "a\u{1f1ec}\u{1f1e7}" },
+        .{ "a\u{915}\u{94d}\u{937}\x7f\r", "a" },
+        .{ "\u{301}z\x01A!\r", "A\u{301}!z" },
+        .{ "e\u{301}z\x01\x06!\r", "e\u{301}!z" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const actual = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(item[1], actual);
+    }
+}
+
+test "literal cluster movement preserves bytes and login-safe viewport clipping" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{}, .initial_literal = "e\u{301}z\r\n12" };
+    var reader = Io.Reader.fixed("\x1b[D\x1b[A!\x05?\r");
+    const line = try edit(&reader, a, null, opts, 256, false);
+    defer a.free(line);
+    try std.testing.expectEqualStrings(input.start ++ "e\u{301}!z?\r\n12" ++ input.end, line);
+    var raw: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&raw);
+    const cluster = "a" ++ "\u{301}" ** 150;
+    try Buffer.drawRow(&w, cluster ++ "!", cluster.len + 1, 20, "> ", false);
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "<!"));
+}

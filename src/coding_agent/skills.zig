@@ -1,6 +1,8 @@
 //! Discover SKILL.md under skills directories.
 const std = @import("std");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const markdown = @import("markdown.zig");
 
 pub const Skill = struct {
     name: []const u8,
@@ -70,80 +72,231 @@ pub fn discoverTrusted(
     return try skills.toOwnedSlice(gpa);
 }
 
-fn scanSkillsDir(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)) !void {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Skill {
+    return (try loadMarkdown(gpa, io, path, false)) orelse unreachable;
+}
+
+fn loadMarkdown(gpa: Allocator, io: Io, path: []const u8, flat: bool) !?Skill {
+    if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidSkillPath;
+    if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
+    const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
+    errdefer gpa.free(content);
+    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidSkillEncoding;
+    const doc = markdown.parse(content);
+    if (flat and !doc.has_description) {
+        // An arbitrary README in a skills directory is not a skill.
+        gpa.free(content);
+        return null;
+    }
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const name = doc.name orelse if (std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) std.fs.path.basename(parent) else std.fs.path.stem(path);
+    if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, " \t\r\n/\\:") != null) return error.InvalidSkillName;
+    for (name) |c| if (c < 0x20 or c == 0x7f or c == '"' or c == '<' or c == '>') return error.InvalidSkillName;
+    const owned = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned);
+    return .{ .name = owned, .path = try gpa.dupe(u8, path), .content = content };
+}
+
+const SkillPattern = @import("../agent/path_glob.zig").SkillPattern;
+
+// One bounded data-only rule stack per discovery root. Rules from a child
+// directory never affect a sibling, even when the two share a basename.
+const Scan = struct {
+    arena: Allocator,
+    rules: std.ArrayList(Rule) = .empty,
+    files_left: usize = 16384,
+    rule_bytes: usize = 256 * 1024,
+    work: usize = 64 * 1024 * 1024,
+
+    const Rule = struct {
+        skip: usize,
+        pattern: SkillPattern,
+        directory: bool,
+        negate: bool,
+    };
+
+    fn load(self: *Scan, dir: Io.Dir, io: Io, base: []const u8) !void {
+        const skip = std.mem.trimEnd(u8, base, std.fs.path.sep_str).len + 1;
+        for ([_][]const u8{ ".gitignore", ".ignore", ".fdignore" }) |file| {
+            const info = dir.statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (info.kind != .file or info.size > self.rule_bytes) return error.InvalidSkillIgnoreFile;
+            const text = try dir.readFileAlloc(io, file, self.arena, .limited(self.rule_bytes));
+            self.rule_bytes -= text.len;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |raw| {
+                var rule = std.mem.trimEnd(u8, raw, " \t\r");
+                if (rule.len == 0 or rule[0] == '#') continue;
+                const negate = rule[0] == '!';
+                if (negate) rule = rule[1..];
+                const anchored = std.mem.startsWith(u8, rule, "/");
+                if (anchored) rule = rule[1..];
+                const directory = std.mem.endsWith(u8, rule, "/");
+                if (directory) rule = rule[0 .. rule.len - 1];
+                if (std.mem.startsWith(u8, rule, "\\!") or std.mem.startsWith(u8, rule, "\\#")) rule = rule[1..];
+                if (rule.len == 0) continue;
+                if (self.rules.items.len >= 4096) return error.TooManySkillIgnoreRules;
+                try self.rules.append(self.arena, .{ .skip = skip, .pattern = try SkillPattern.init(self.arena, rule, anchored), .directory = directory, .negate = negate });
+            }
+        }
+    }
+
+    fn ignored(self: *Scan, path: []const u8, dir: bool) !bool {
+        var hidden = false;
+        for (self.rules.items) |rule| {
+            if (rule.directory and !dir) continue;
+            if (rule.skip >= path.len) return error.InvalidSkillPath;
+            if (try rule.pattern.matches(path[rule.skip..], &self.work)) hidden = !rule.negate;
+        }
+        return hidden;
+    }
+};
+
+pub fn scanSkillsDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)) !void {
+    var storage = std.heap.ArenaAllocator.init(gpa);
+    defer storage.deinit();
+    var state = Scan{ .arena = storage.allocator() };
+    try scan(gpa, io, dir_path, out, 0, &state);
+}
+
+const Child = struct {
+    path: []const u8,
+    dir: bool,
+    fn less(_: void, a: Child, b: Child) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+};
+
+fn scan(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill), depth: usize, state: *Scan) !void {
+    if (depth > 12) return;
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop => return,
+        else => return err,
+    };
     defer dir.close(io);
-
+    const restore = state.rules.items.len;
+    defer state.rules.shrinkRetainingCapacity(restore);
+    try state.load(dir, io, dir_path);
     var it = dir.iterate();
+    // A visible SKILL.md terminates discovery: its examples and nested
+    // directories are not separate skills. Flat files are root-only.
+    var children: std.ArrayList(Child) = .empty;
     while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const skill_path = try std.fs.path.join(gpa, &.{ dir_path, entry.name, "SKILL.md" });
-        defer gpa.free(skill_path);
-        const content = std.Io.Dir.cwd().readFileAlloc(io, skill_path, gpa, .limited(512 * 1024)) catch continue;
-        errdefer gpa.free(content);
-        try out.append(gpa, .{
-            .name = try gpa.dupe(u8, entry.name),
-            .path = try gpa.dupe(u8, skill_path),
-            .content = content,
-        });
-    }
-}
-
-/// Keep only skills whose names appear in `allow`. Empty `allow` keeps all.
-/// Takes ownership of `skills` slice and frees non-matching entries.
-pub fn filterByNames(gpa: std.mem.Allocator, skills: []Skill, allow: []const []const u8) ![]Skill {
-    if (allow.len == 0) return skills;
-    var kept: std.ArrayList(Skill) = .empty;
-    errdefer {
-        for (kept.items) |*s| s.deinit(gpa);
-        kept.deinit(gpa);
-    }
-    for (skills) |s| {
-        var match = false;
-        for (allow) |name| {
-            if (std.mem.eql(u8, s.name, name)) {
-                match = true;
-                break;
-            }
+        if (state.files_left == 0) return error.SkillDirectoryTooLarge;
+        state.files_left -= 1;
+        if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "node_modules")) continue;
+        const main = std.mem.eql(u8, entry.name, "SKILL.md");
+        const is_dir = entry.kind == .directory;
+        if (!is_dir and !(entry.kind == .file and (main or (depth == 0 and std.mem.endsWith(u8, entry.name, ".md"))))) continue;
+        const path = try std.fs.path.join(state.arena, &.{ dir_path, entry.name });
+        if (try state.ignored(path, is_dir)) continue;
+        if (!is_dir and main) {
+            if (out.items.len >= 512) return error.TooManySkills;
+            var skill = try loadFile(gpa, io, path);
+            errdefer skill.deinit(gpa);
+            try out.append(gpa, skill);
+            return;
         }
-        if (match) {
-            try kept.append(gpa, s);
+        try children.append(state.arena, .{ .path = path, .dir = is_dir });
+    }
+    std.mem.sort(Child, children.items, {}, Child.less);
+    for (children.items) |child| {
+        if (child.dir) {
+            try scan(gpa, io, child.path, out, depth + 1, state);
         } else {
-            var mut = s;
-            mut.deinit(gpa);
+            if (out.items.len >= 512) return error.TooManySkills;
+            var skill = (try loadMarkdown(gpa, io, child.path, true)) orelse continue;
+            errdefer skill.deinit(gpa);
+            try out.append(gpa, skill);
         }
     }
-    gpa.free(skills);
-    return try kept.toOwnedSlice(gpa);
 }
 
-/// Build a short skills summary for the system prompt.
-pub fn summarize(gpa: std.mem.Allocator, skills: []const Skill) ![]u8 {
-    if (skills.len == 0) return try gpa.dupe(u8, "");
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, "# Available skills\n");
-    for (skills) |s| {
-        // First non-empty line as description
-        var desc: []const u8 = s.name;
-        var lines = std.mem.splitScalar(u8, s.content, '\n');
-        while (lines.next()) |line| {
-            const t = std.mem.trim(u8, line, " \t\r#");
-            if (t.len > 0) {
-                desc = t;
+/// Takes ownership, including on allocation failure.
+pub fn filterByNames(gpa: Allocator, skills: []Skill, allow: []const []const u8) ![]Skill {
+    if (allow.len == 0) return skills;
+    var count: usize = 0;
+    for (skills) |*s| {
+        for (allow) |name| {
+            if (std.mem.eql(u8, name, s.name)) {
+                skills[count] = s.*;
+                count += 1;
                 break;
             }
-        }
-        const line = try std.fmt.allocPrint(gpa, "- **{s}**: {s}\n", .{ s.name, truncate(desc, 120) });
-        defer gpa.free(line);
-        try out.appendSlice(gpa, line);
+        } else s.deinit(gpa);
     }
-    return try out.toOwnedSlice(gpa);
+    defer gpa.free(skills);
+    errdefer for (skills[0..count]) |*skill| skill.deinit(gpa);
+    return gpa.dupe(Skill, skills[0..count]);
 }
 
-fn truncate(s: []const u8, max: usize) []const u8 {
-    if (s.len <= max) return s;
-    return s[0..max];
+pub const Reader = enum { read, bash };
+
+/// Serialize one metadata field, not the skill's Markdown body. Keep even
+/// unusual filenames on one line and unable to introduce a new XML node.
+fn appendXml(out: *std.ArrayList(u8), a: Allocator, value: []const u8) !void {
+    var start: usize = 0;
+    for (value, 0..) |c, i| {
+        const escaped: []const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            0...31, 127 => " ",
+            else => continue,
+        };
+        try out.appendSlice(a, value[start..i]);
+        try out.appendSlice(a, escaped);
+        start = i + 1;
+    }
+    try out.appendSlice(a, value[start..]);
+}
+
+pub fn invocation(a: Allocator, skill: Skill, cwd: []const u8, args: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "<skill name=\"");
+    try appendXml(&out, a, skill.name);
+    try out.appendSlice(a, "\" location=\"");
+    try appendXml(&out, a, skill.path);
+    try out.appendSlice(a, "\">\nReferences are relative to ");
+    try appendXml(&out, a, std.fs.path.dirname(skill.path) orelse cwd);
+    try out.print(a, ".\n\n{s}\n</skill>\n\n{s}", .{ markdown.parse(skill.content).body, args });
+    return out.toOwnedSlice(a);
+}
+
+pub fn summarize(gpa: Allocator, skills: []const Skill) ![]u8 {
+    return summarizeFor(gpa, skills, .read);
+}
+
+pub fn summarizeFor(a: Allocator, skills: []const Skill, reader: Reader) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (skills) |skill| {
+        const doc = markdown.parse(skill.content);
+        if (doc.manual_only) continue;
+        if (out.items.len == 0) {
+            try out.print(a, "When a task matches a skill, use {s} to read its file. Resolve relative references from its directory.\n<available_skills>\n", .{@tagName(reader)});
+        }
+        try out.appendSlice(a, "  <skill>\n    <name>");
+        try appendXml(&out, a, skill.name);
+        try out.appendSlice(a, "</name>\n    <description>");
+        // Legacy native skills may lack metadata. Never promote their
+        // first body line to a system instruction.
+        if (doc.has_description) {
+            const description = try doc.describe(a, 1024);
+            defer a.free(description);
+            try appendXml(&out, a, description);
+        }
+        try out.appendSlice(a, "</description>\n    <location>");
+        try appendXml(&out, a, skill.path);
+        try out.appendSlice(a, "</location>\n  </skill>\n");
+    }
+    if (out.items.len > 0) try out.appendSlice(a, "</available_skills>");
+    return out.toOwnedSlice(a);
 }
 
 test "discover skills from temp dir" {
@@ -177,4 +330,5 @@ test "discover skills from temp dir" {
     const sum = try summarize(gpa, skills);
     defer gpa.free(sum);
     try std.testing.expect(std.mem.indexOf(u8, sum, "demo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sum, "Demo skill") == null);
 }

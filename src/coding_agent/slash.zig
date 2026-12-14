@@ -7,6 +7,7 @@ const export_html = @import("export_html.zig");
 const settings_mod = @import("settings.zig");
 const context_mod = @import("context.zig");
 const skills_mod = @import("skills.zig");
+const theme = @import("../tui/theme.zig");
 const tui_render = @import("../tui/render.zig");
 const live_state = @import("live_state.zig");
 
@@ -24,7 +25,7 @@ pub const SlashContext = struct {
     io: Io,
     cwd: []const u8,
     sess: *session_mod.Session,
-    session_path: ?[]const u8,
+    store: ?*session_mod.Store = null,
     session_dir: ?[]const u8,
     agent_dir: ?[]const u8,
     model: *?[]const u8,
@@ -33,6 +34,10 @@ pub const SlashContext = struct {
     trust_project: bool = true,
     /// When set, /model and /reload mutate live agent/client state for subsequent turns.
     live: ?*live_state.LiveState = null,
+    themes: ?*theme.Snapshot = null,
+    mcp_disabled: bool = false,
+    bindings: ?*@import("../tui/keys.zig").Bindings = null,
+    keybindings_path: ?[]const u8 = null,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -46,37 +51,74 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
-            \\  /help /quit /exit /session /new /name <n> /model <id>
-            \\  /compact /export [path] /import <path> /fork /clone
-            \\  /tree /reload /hotkeys /changelog /copy
-            \\  /login <provider> <key> /logout /settings /resume
+            \\  /help /quit /exit /session [models|history] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
+            \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone
+            \\  /backup <new.jsonl> /import <path> /import-copy <path>
+            \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
+            \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
+            \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
         );
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit")) {
         return .quit;
     }
+    if (std.mem.eql(u8, cmd, "mcp")) {
+        if (ctx.mcp_disabled) return error.McpDisabled;
+        if (arg.len != 0) return error.InvalidMcpArguments;
+        try @import("mcp.zig").run(ctx.gpa, ctx.io, ctx.agent_dir, &.{"list"}, true);
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "theme")) {
+        const themes = &(ctx.themes orelse return error.NoThemeRegistry).registry;
+        if (arg.len != 0) {
+            try themes.select(arg);
+            tui_render.setPalette(themes.get());
+        }
+        for (themes.items.items, 0..) |item, i| {
+            if (arg.len != 0 and i != themes.active) continue;
+            try tui_render.writeAll(ctx.io, if (i == themes.active) "* " else "  ");
+            try tui_render.printLine(ctx.io, item.name);
+        }
+        return .handled;
+    }
     if (std.mem.eql(u8, cmd, "session")) {
-        const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}", .{
-            ctx.sess.id,
-            if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)",
-            ctx.sess.entries.items.len,
-            ctx.sess.lastEntryId() orelse "none",
-        });
+        if (std.mem.eql(u8, arg, "history")) {
+            try tui_render.transcript(ctx.io, ctx.gpa, ctx.sess, false);
+            return .handled;
+        }
+        if (std.mem.eql(u8, arg, "models")) {
+            var report = try ctx.sess.modelStats(ctx.gpa);
+            defer report.deinit();
+            try tui_render.modelUsage(ctx.io, report);
+            return .handled;
+        }
+        const path = if (ctx.store) |store| store.path else null;
+        const stats = if (ctx.live) |live| try live.agent_cfg.sessionStats(ctx.gpa, ctx.sess, path) else try ctx.sess.stats(path);
+        var cost_buf: [80]u8 = undefined;
+        const cost = if (stats.cost == .float) std.fmt.bufPrint(&cost_buf, "{d}", .{stats.cost.float}) catch "out of range" else "unknown";
+        const msg = try std.fmt.allocPrint(ctx.gpa, "session id={s} name={s} messages={d} tip={s}\n" ++
+            "active context={d}  user={d} assistant={d}  tool calls={d} results={d}\n" ++
+            "tokens={d} (input={d} output={d} cache read={d} write={d}; usage reported={d}/{d})  cost={s} ({s})", .{ stats.sessionId, if (ctx.sess.name.len > 0) ctx.sess.name else "(unnamed)", stats.totalMessages, ctx.sess.lastEntryId() orelse "none", stats.activeContextEntries, stats.userMessages, stats.assistantMessages, stats.toolCalls, stats.toolResults, stats.tokens.total, stats.tokens.input, stats.tokens.output, stats.tokens.cacheRead, stats.tokens.cacheWrite, stats.usageRecords, stats.assistantMessages, cost, @tagName(stats.costBasis) });
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);
+        if (stats.toolUsageRecords != 0) {
+            var buf: [96]u8 = undefined;
+            try tui_render.printLine(ctx.io, try std.fmt.bufPrint(&buf, "Tool result usage records included: {d}", .{stats.toolUsageRecords}));
+        }
+        if (stats.contextUsage) |usage| {
+            var buf: [180]u8 = undefined;
+            const line_out = if (usage.tokens) |n|
+                try std.fmt.bufPrint(&buf, "Context estimate: {d} / {d} tokens ({d:.1}%)", .{ n, usage.contextWindow, usage.percent.? })
+            else
+                try std.fmt.bufPrint(&buf, "Context: awaiting fresh usage after projection (window {d}); /context for a local estimate.", .{usage.contextWindow});
+            try tui_render.printLine(ctx.io, line_out);
+        }
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "new")) {
-        for (ctx.sess.entries.items) |*e| e.deinit(ctx.gpa);
-        ctx.sess.entries.clearRetainingCapacity();
-        ctx.gpa.free(ctx.sess.id);
-        ctx.sess.id = try session_mod.generateSessionId(ctx.gpa);
-        ctx.sess.next_seq = 1;
-        if (ctx.sess.tip_id) |t| {
-            ctx.gpa.free(t);
-            ctx.sess.tip_id = null;
-        }
+        const store = ctx.store orelse return error.NoSessionStore;
+        try store.switchTo(ctx.io, .{ .fresh = ctx.cwd });
         try tui_render.printLine(ctx.io, "Started new session.");
         return .handled;
     }
@@ -85,8 +127,34 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             try tui_render.printLine(ctx.io, "usage: /name <session-name>");
             return .handled;
         }
-        try ctx.sess.setName(arg);
+        const title = try session_mod.displayName(arg, false);
+        if (ctx.store) |store| try store.rename(ctx.io, title) else try ctx.sess.setName(title);
         try tui_render.printLine(ctx.io, "Session named.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "models") or std.mem.eql(u8, cmd, "scoped-models")) {
+        const live = ctx.live orelse return error.NoModelState;
+        if (std.mem.eql(u8, cmd, "scoped-models") and arg.len != 0) try live_state.setScope(live, arg);
+        for (live.choices) |entry| {
+            var buf: [380]u8 = undefined;
+            const label = try std.fmt.bufPrint(&buf, "{s} {s}/{s}{s}{s}", .{
+                if (std.mem.eql(u8, ctx.model.* orelse "", entry.model.id)) "*" else " ",
+                entry.model.provider,
+                entry.model.id,
+                if (entry.thinking != null) ":" else "",
+                entry.thinking orelse "",
+            });
+            try tui_render.printLine(ctx.io, label);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "cycle-model")) {
+        const live = ctx.live orelse return error.NoModelState;
+        const previous = std.mem.eql(u8, arg, "previous");
+        if (arg.len != 0 and !previous and !std.mem.eql(u8, arg, "next")) return error.InvalidCycleDirection;
+        if (try live_state.cycleModel(live, previous)) |target| {
+            try tui_render.printLine(ctx.io, target.id);
+        } else try tui_render.printLine(ctx.io, "No alternate model in scope.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "model")) {
@@ -106,63 +174,169 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io, "Model updated for subsequent turns.");
         return .handled;
     }
+    if (std.mem.eql(u8, cmd, "context")) {
+        const live = ctx.live orelse return error.LiveStateUnavailable;
+        const usage = try live.agent_cfg.contextUsage(ctx.gpa, ctx.sess);
+        const line_out = try std.fmt.allocPrint(ctx.gpa, "Context estimate: {d} tokens ({s}, {d} active messages), window={?d}, threshold={?d}, auto_compact={}", .{
+            usage.tokens, @tagName(usage.method), usage.activeMessages, usage.contextWindow, usage.threshold, live.agent_cfg.auto_compact,
+        });
+        defer ctx.gpa.free(line_out);
+        try tui_render.printLine(ctx.io, line_out);
+        return .handled;
+    }
     if (std.mem.eql(u8, cmd, "compact")) {
-        try compaction.compact(ctx.sess, .{});
-        try tui_render.printLine(ctx.io, "Session compacted.");
+        const before = ctx.sess.entries.items.len;
+        if (ctx.store) |store| {
+            _ = try compaction.compactStored(store, ctx.io, .{ .focus = arg }, 0);
+        } else try compaction.compact(ctx.sess, .{ .focus = arg });
+        try tui_render.printLine(ctx.io, if (ctx.sess.entries.items.len == before) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "export-jsonl") or (std.mem.eql(u8, cmd, "export") and std.ascii.endsWithIgnoreCase(arg, ".jsonl"))) {
+        if (arg.len == 0) return error.MissingOutputPath;
+        try @import("pi_archive.zig").writeFile(ctx.gpa, ctx.io, ctx.sess, arg);
+        try tui_render.printLine(ctx.io, "Exported active branch in Pi v3 format.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "export")) {
         const path = if (arg.len > 0) arg else "session.html";
-        const html = try export_html.exportHtml(ctx.gpa, ctx.sess);
-        defer ctx.gpa.free(html);
-        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = html });
+        export_html.writeFile(ctx.gpa, ctx.io, ctx.sess, if (ctx.store) |store| store.path else null, path) catch |err| {
+            try tui_render.printLine(ctx.io, @errorName(err));
+            return .handled;
+        };
         const msg = try std.fmt.allocPrint(ctx.gpa, "Exported to {s}", .{path});
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);
         return .handled;
     }
-    if (std.mem.eql(u8, cmd, "import")) {
+    if (std.mem.eql(u8, cmd, "backup")) {
+        if (arg.len == 0) return error.MissingOutputPath;
+        try ctx.sess.backup(ctx.io, arg);
+        try tui_render.printLine(ctx.io, "Saved native session backup with all branches.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "import") or std.mem.eql(u8, cmd, "import-copy")) {
         if (arg.len == 0) {
-            try tui_render.printLine(ctx.io, "usage: /import <session.jsonl>");
+            try tui_render.printLine(ctx.io, "usage: /import <session.jsonl> or /import-copy <session.jsonl> for a fresh ID");
             return .handled;
         }
-        const loaded = session_mod.Session.load(ctx.gpa, ctx.io, arg) catch {
-            try tui_render.printLine(ctx.io, "import failed");
-            return .handled;
-        };
-        ctx.sess.deinit();
-        ctx.sess.* = loaded;
-        try tui_render.printLine(ctx.io, "Session imported.");
+        const store = ctx.store orelse return error.NoSessionStore;
+        if (std.mem.eql(u8, cmd, "import-copy")) {
+            try store.switchTo(ctx.io, .{ .import_file = arg });
+        } else {
+            store.importFile(ctx.io, arg) catch |err| switch (err) {
+                error.SessionIdTaken, error.InvalidSessionId, error.AmbiguousSession => {
+                    try tui_render.printLine(ctx.io, "Session ID unavailable. Use /import-copy <path> for a fresh ID. Current session unchanged.");
+                    return .handled;
+                },
+                else => return err,
+            };
+        }
+        try tui_render.printLine(ctx.io, "Session imported. Working directory, tool permissions and model unchanged.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "fork") or std.mem.eql(u8, cmd, "clone")) {
-        const new_id = try session_mod.generateSessionId(ctx.gpa);
-        defer ctx.gpa.free(new_id);
-        var forked = try ctx.sess.fork(ctx.gpa, new_id);
-        if (ctx.session_dir) |sd| {
-            const path = try session_mod.newSessionPath(ctx.gpa, sd, new_id);
-            defer ctx.gpa.free(path);
-            try forked.save(ctx.io, path);
-            const msg = try std.fmt.allocPrint(ctx.gpa, "Forked to {s}", .{path});
-            defer ctx.gpa.free(msg);
-            try tui_render.printLine(ctx.io, msg);
-        } else {
-            try tui_render.printLine(ctx.io, "Forked in-memory (no session-dir).");
+        const store = ctx.store orelse return error.NoSessionStore;
+        const is_clone = std.mem.eql(u8, cmd, "clone");
+        const target: session_mod.Store.Destination = if (is_clone)
+            .clone
+        else
+            .{ .branch = if (arg.len > 0) arg else ctx.sess.lastEntryId() };
+        store.switchTo(ctx.io, target) catch |err| switch (err) {
+            error.UnknownEntry => {
+                try tui_render.printLine(ctx.io, "Unknown entry. Use /tree to list entry IDs.");
+                return .handled;
+            },
+            else => return err,
+        };
+        try tui_render.printLine(ctx.io, if (is_clone) "Session cloned." else "Branch forked.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "labels")) {
+        const labels = try ctx.sess.labels(ctx.gpa);
+        defer ctx.gpa.free(labels);
+        if (labels.len == 0) try tui_render.printLine(ctx.io, "No labels. Use /label <entry-id> <name>.");
+        for (labels) |item| {
+            const line_out = try std.fmt.allocPrint(ctx.gpa, "{s}  {s}", .{ item.entryId, item.label });
+            defer ctx.gpa.free(line_out);
+            try tui_render.printLine(ctx.io, line_out);
         }
-        ctx.sess.deinit();
-        ctx.sess.* = forked;
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "label")) {
+        const split = std.mem.indexOfAny(u8, arg, " \t") orelse {
+            try tui_render.printLine(ctx.io, "Usage: /label <entry-id> <name|->");
+            return .handled;
+        };
+        const id = arg[0..split];
+        const value = std.mem.trim(u8, arg[split..], " \t");
+        const name = if (std.mem.eql(u8, value, "-")) null else value;
+        if (ctx.store) |store| try store.bookmark(ctx.io, id, name) else try ctx.sess.labelNow(ctx.io, id, name);
+        try tui_render.printLine(ctx.io, if (name == null) "Label cleared." else "Label saved.");
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "tree")) {
+        if (arg.len > 0) {
+            (if (ctx.store) |store| store.selectLeaf(ctx.io, arg) else ctx.sess.setTip(arg)) catch |err| switch (err) {
+                error.UnknownEntry => {
+                    try tui_render.printLine(ctx.io, "Unknown entry. Use /tree to list entry IDs.");
+                    return .handled;
+                },
+                else => return err,
+            };
+        }
         const tree = try ctx.sess.treeSummary(ctx.gpa);
         defer ctx.gpa.free(tree);
-        try tui_render.writeAll(ctx.io, tree);
+        try tui_render.writeText(ctx.io, tree);
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "commands")) {
+        if (ctx.live) |live| if (live.snapshot) |snap| {
+            if (snap.commands.len == 0) try tui_render.printLine(ctx.io, "No Markdown commands loaded.");
+            for (snap.commands) |command| {
+                const line_out = try std.fmt.allocPrint(ctx.gpa, "/{s} [{s}] {s}", .{ command.name, command.sourceInfo.scope, command.description });
+                defer ctx.gpa.free(line_out);
+                try tui_render.printLine(ctx.io, line_out);
+            }
+        };
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "tool-output")) {
+        const live = ctx.live orelse return error.NoModelState;
+        const prev = live.agent_cfg.verbose;
+        live.agent_cfg.verbose = if (arg.len == 0) !prev else if (std.mem.eql(u8, arg, "on")) true else if (std.mem.eql(u8, arg, "off")) false else return error.InvalidToolOutput;
+        try tui_render.printLine(ctx.io, if (live.agent_cfg.verbose) "Tool output: expanded" else "Tool output: collapsed");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "thinking")) {
+        if (ctx.live) |live| {
+            if (std.mem.eql(u8, arg, "next")) {
+                _ = try live_state.cycleThinking(live);
+            } else if (arg.len != 0) try live_state.applyThinking(live, arg);
+            const msg = try std.fmt.allocPrint(ctx.gpa, "Thinking (prompt guidance): {s}", .{live.thinking orelse "off"});
+            defer ctx.gpa.free(msg);
+            try tui_render.printLine(ctx.io, msg);
+        }
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "reload")) {
         if (ctx.live) |live| {
+            // Stage every resource before changing the live prompt, palette
+            // or keymap. A bad file leaves the last good snapshot intact.
+            const keys = @import("../tui/keys.zig");
+            const bindings = if (ctx.bindings != null) try keys.Bindings.load(ctx.gpa, ctx.io, ctx.keybindings_path) else null;
+            var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
+            defer if (replacement) |*fresh| fresh.deinit();
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
+            if (bindings) |map| ctx.bindings.?.* = map;
+            if (replacement) |fresh| {
+                const old = ctx.themes.?;
+                old.deinit();
+                old.* = fresh;
+                replacement = null;
+                tui_render.setPalette(old.registry.get());
+            }
             try tui_render.printLine(ctx.io, msg);
         } else {
             // Discovery-only fallback (no live agent_cfg) — still reports disk state.
@@ -188,15 +362,29 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "hotkeys")) {
         try tui_render.printLine(ctx.io,
-            \\Hotkeys (line REPL):
-            \\  Enter — send  |  /quit — exit  |  /help — commands
+            \\Fullscreen on a supported terminal:
+            \\  Left/right, Home/end, Ctrl+A/E, Ctrl+left/right. Ctrl+Home/End jump across a draft.
+            \\  Up/down move between literal lines or recall typed prompts. Page Up/Down move in menus.
+            \\  Tab completes slash names. In the suggestions, Up/Down select, Enter/Tab fills the draft.
+            \\  Alt+Enter inserts a literal newline. Ctrl+C discards input.
+            \\  Ctrl+U/K/W cut before/after/previous word. Ctrl+D exits on empty input.
+            \\  Ctrl+Y restores a cut, Alt+Y cycles cuts, Ctrl+- undoes within this draft.
+            \\  Tree filters: Ctrl+A all, Ctrl+T hide tools, Ctrl+U users (empty query), Ctrl+L labels, Ctrl+O cycle.
+            \\  Model scope: Ctrl+A select all, Ctrl+X clear, Space toggle, Enter apply.
+            \\All modes:
+            \\  Enter — send  |  /paste - multiline (/send or /cancel)  |  /quit — exit  |  /help — commands
         );
+        const defaults = @import("../tui/keys.zig").Bindings{};
+        const bindings = try (ctx.bindings orelse &defaults).describe(ctx.gpa);
+        defer ctx.gpa.free(bindings);
+        try tui_render.printLine(ctx.io, bindings);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "changelog")) {
         try tui_render.printLine(ctx.io,
             \\pi-zig changelog (summary):
-            \\  0.2.0 — full multi-provider, 7 tools, sessions, skills, modes
+            \\  Unreleased - branch labels, Pi exchange, context estimates, streaming, RPC, native SDK
+            \\  0.2.0 - multiple providers, 7 tools, sessions, skills and modes
             \\  0.1.0 — minimal agent loop
         );
         return .handled;
@@ -220,16 +408,10 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             return .handled;
         };
         if (ctx.agent_dir) |ad| {
-            const env_key = if (std.mem.eql(u8, prov, "openai"))
-                "OPENAI_API_KEY"
-            else if (std.mem.eql(u8, prov, "anthropic"))
-                "ANTHROPIC_API_KEY"
-            else if (std.mem.eql(u8, prov, "google"))
-                "GOOGLE_API_KEY"
-            else
-                "PI_API_KEY";
+            if (it.next() != null) return error.InvalidCredential;
+            const env_key = try settings_mod.credentialKey(prov);
             try settings_mod.saveCredential(ctx.gpa, ctx.io, ad, env_key, key);
-            try tui_render.printLine(ctx.io, "Credential stored.");
+            try tui_render.printLine(ctx.io, "Stored locally as plaintext. Restart to use file credentials; environment keys take priority.");
         } else {
             try tui_render.printLine(ctx.io, "No agent dir; cannot store credentials.");
         }
@@ -237,25 +419,61 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "logout")) {
         if (ctx.agent_dir) |ad| {
-            try settings_mod.clearCredentials(ctx.io, ad);
-            try tui_render.printLine(ctx.io, "Credentials cleared.");
+            const provider = if (arg.len != 0) arg else ctx.provider.* orelse return error.UnknownProvider;
+            const removed = try settings_mod.removeCredential(ctx.gpa, ctx.io, ad, try settings_mod.credentialKey(provider));
+            try tui_render.printLine(ctx.io, if (removed) "Removed local key. This session and environment are unchanged." else "No local key for this provider.");
         }
         return .handled;
     }
+    if (std.mem.eql(u8, cmd, "trust")) {
+        try tui_render.printLine(ctx.io, if (ctx.trust_project)
+            "Project resources: approved for this run. Restart with --no-approve to ignore them."
+        else
+            "Project resources: ignored. Restart with --approve to include trusted project files for one run.");
+        try tui_render.printLine(ctx.io, "Trust is not saved. Tool permissions are separate.");
+        return .handled;
+    }
+    if (std.mem.eql(u8, cmd, "share") or std.mem.eql(u8, cmd, "bug")) {
+        try tui_render.printLine(ctx.io, "Remote publishing is unavailable. Nothing was sent. Use /export for a local copy.");
+        return .handled;
+    }
     if (std.mem.eql(u8, cmd, "settings")) {
+        if (ctx.live) |live| {
+            const cfg = live.agent_cfg;
+            const names = try cfg.tool_filter.enabledNames(ctx.gpa);
+            defer ctx.gpa.free(names);
+            const tools = try std.mem.join(ctx.gpa, ",", names);
+            defer ctx.gpa.free(tools);
+            const line_out = try std.fmt.allocPrint(ctx.gpa,
+                \\Current session:
+                \\model={s} provider={s} thinking={s} max_turns={d} max_output_tokens={?d} max_request_bytes={?d}
+                \\tools={s} read_only={} stream={} tool_output={}
+                \\auto_compaction={} context_window={?d} retry={} trust_project={}
+            , .{
+                cfg.model orelse "(default)",            cfg.provider orelse "(default)", live.thinking orelse "off", cfg.max_turns, if (live.active_output_limit) |limit| limit.* else null, if (live.active_input_limits) |limits| limits.maxRequestBytes else null,
+                if (tools.len == 0) "(none)" else tools, cfg.tool_filter.read_only,       cfg.stream,                 cfg.verbose,   cfg.auto_compact,                                        cfg.compaction.window(),
+                cfg.retry.enabled,                       ctx.trust_project,
+            });
+            defer ctx.gpa.free(line_out);
+            try tui_render.printLine(ctx.io, line_out);
+            try tui_render.printLine(ctx.io, "Startup settings file defaults:");
+        }
         try tui_render.printLine(ctx.io, ctx.settings_text);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "resume")) {
+        if (arg.len > 0) {
+            const store = ctx.store orelse return error.NoSessionStore;
+            store.resumeSession(ctx.io, arg) catch |err| {
+                try tui_render.printLine(ctx.io, @errorName(err));
+                return .handled;
+            };
+            try tui_render.printLine(ctx.io, "Session resumed.");
+            return .handled;
+        }
         if (ctx.session_dir) |sd| {
-            const sessions = try session_mod.listSessions(ctx.gpa, ctx.io, sd);
-            defer {
-                for (sessions) |*s| {
-                    var mut = s.*;
-                    mut.deinit(ctx.gpa);
-                }
-                ctx.gpa.free(sessions);
-            }
+            const sessions = try session_mod.listSessionsForCwd(ctx.gpa, ctx.io, sd, ctx.cwd);
+            defer session_mod.freeSessions(ctx.gpa, sessions);
             if (sessions.len == 0) {
                 try tui_render.printLine(ctx.io, "(no sessions)");
             } else {
@@ -287,8 +505,9 @@ test "slash session new model quit drive real session state" {
     const n = try tmp.dir.realPath(io, &path_buf);
     const tmp_path = path_buf[0..n];
 
-    var sess = try session_mod.Session.init(gpa, "slash-test", tmp_path);
-    defer sess.deinit();
+    var store = try session_mod.Store.open(gpa, io, tmp_path, tmp_path, .{ .persist = false });
+    defer store.deinit();
+    const sess = &store.session;
     _ = try sess.appendMessage(null, "user", "hello", null, null);
     _ = try sess.appendMessage(sess.lastEntryId(), "assistant", "hi there", null, null);
 
@@ -320,8 +539,8 @@ test "slash session new model quit drive real session state" {
         .gpa = gpa,
         .io = io,
         .cwd = tmp_path,
-        .sess = &sess,
-        .session_path = null,
+        .sess = sess,
+        .store = &store,
         .session_dir = null,
         .agent_dir = null,
         .model = &model,
@@ -388,7 +607,7 @@ test "handle /reload applies AGENTS.md into live agent_cfg" {
         .io = io,
         .cwd = tmp_path,
         .sess = &sess,
-        .session_path = null,
+        .store = null,
         .session_dir = null,
         .agent_dir = null,
         .model = &model,

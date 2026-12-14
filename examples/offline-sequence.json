@@ -1,0 +1,10 @@
+[
+  {
+    "expect": {"tools": [], "roles": ["system", "user"], "last_contains": "Remember cobalt"},
+    "content": "Noted."
+  },
+  {
+    "expect": {"tools": [], "roles": ["system", "user", "assistant", "user"], "last_contains": "Which colour?"},
+    "chunks": ["Co", "balt."]
+  }
+]

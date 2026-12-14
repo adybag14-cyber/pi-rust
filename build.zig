@@ -51,4 +51,103 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+
+    // Developer-only comparison, not a dependency of install, test or check.
+    // The JS reference emits data. It never loads upstream code or a package.
+    const reference = b.addSystemCommand(&.{"node"});
+    reference.addFileArg(b.path("tests/grapheme_reference.mjs"));
+    reference.has_side_effects = true; // rerun after a local ICU/Node change
+    const parity = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tui/grapheme_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    parity.root_module.addAnonymousImport("intl-cases", .{
+        .root_source_file = reference.captureStdOut(.{ .basename = "cases.txt" }),
+    });
+    b.step("test-grapheme-parity", "Compare Unicode 17 cursor breaks with Node Intl.Segmenter").dependOn(&b.addRunArtifact(parity).step);
+
+    const path_reference = b.addSystemCommand(&.{"node"});
+    path_reference.addFileArg(b.path("tests/path_reference.mjs"));
+    path_reference.has_side_effects = true;
+    const path_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/agent/tool_path_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    path_test.root_module.addAnonymousImport("path-cases", .{
+        .root_source_file = path_reference.captureStdOut(.{ .basename = "paths.jsonl" }),
+    });
+    b.step("test-path-parity", "Compare local filename spellings with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(path_test).step);
+
+    const edit_reference = b.addSystemCommand(&.{"node"});
+    edit_reference.addFileArg(b.path("tests/edit_reference.mjs"));
+    edit_reference.has_side_effects = true;
+    const edit_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/agent/edit_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    edit_test.root_module.addAnonymousImport("edit-cases", .{
+        .root_source_file = edit_reference.captureStdOut(.{ .basename = "edits.jsonl" }),
+    });
+    b.step("test-edit-parity", "Compare byte-level edit output with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(edit_test).step);
+
+    const projection_reference = b.addSystemCommand(&.{"node"});
+    projection_reference.addFileArg(b.path("tests/projection_reference.mjs"));
+    projection_reference.has_side_effects = true;
+    const projection_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/projection_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    projection_test.root_module.addAnonymousImport("projection-cases", .{
+        .root_source_file = projection_reference.captureStdOut(.{ .basename = "projections.jsonl" }),
+    });
+    b.step("test-projection-parity", "Compare Pi v3 source and message positions with an offline Node oracle").dependOn(&b.addRunArtifact(projection_test).step);
+
+    // Supply an official, unmodified NormalizationTest.txt on demand.
+    // This step is not a dependency of test or install.
+    const nfd_step = b.step("test-normalization", "Check NFD, NFC, NFKD and NFKC against Unicode 17.0.0");
+    if (b.option(std.Build.LazyPath, "normalization-cases", "Path to Unicode 17 NormalizationTest.txt")) |cases| {
+        const nfd = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/agent/normalization_reference.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        nfd.root_module.addAnonymousImport("normalization-cases", .{ .root_source_file = cases });
+        nfd_step.dependOn(&b.addRunArtifact(nfd).step);
+    } else nfd_step.dependOn(&b.addFail("Supply -Dnormalization-cases=/path/to/NormalizationTest.txt").step);
+
+    // Optional black-box tests exercise the actual installed native executable.
+    // Neither the default build nor unit tests require Python or network access.
+    const python = b.option([]const u8, "python", "Python 3.10+ executable for CLI tests") orelse
+        if (@import("builtin").os.tag == .windows) "python" else "python3";
+    const cli_tests = b.addSystemCommand(&.{ python, "-I", "-B" });
+    cli_tests.addFileArg(b.path("tests/cli.py"));
+    cli_tests.setEnvironmentVariable("PI_TEST_BIN", b.getInstallPath(.bin, exe.out_filename));
+    cli_tests.step.dependOn(b.getInstallStep());
+    const cli_step = b.step("test-cli", "Run offline native CLI tests (requires Python 3.10+)");
+    cli_step.dependOn(&cli_tests.step);
+    const example = b.addExecutable(.{
+        .name = "pi-embedded",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/embedded.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = true,
+            .imports = &.{.{ .name = "pi_zig", .module = mod }},
+        }),
+    });
+    const run_example = b.addRunArtifact(example);
+    b.step("example", "Run an in-memory, offline SDK session").dependOn(&run_example.step);
+    const test_example = b.addRunArtifact(example);
+    test_example.expectStdOutEqual("Hello Zig\nTwo turns\n");
+    b.step("test-sdk", "Build and verify the offline SDK example").dependOn(&test_example.step);
+    const check_step = b.step("check", "Run unit, native CLI and embedding tests");
+    check_step.dependOn(&test_example.step);
+    check_step.dependOn(test_step);
+    check_step.dependOn(cli_step);
 }

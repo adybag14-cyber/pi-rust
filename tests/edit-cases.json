@@ -1,0 +1,335 @@
+{
+  "reference": "https://github.com/earendil-works/pi/blob/b008d46c1c1fd04c06ba26689613cc7a0b1c58ca/packages/coding-agent/test/tools.test.ts",
+  "license": "LICENSES/pi.txt",
+  "sha256LF": "f575bdba695825babcc82823af2cc0ecfcee24ff75033137555a98af913ac4a8",
+  "cases": [
+    {
+      "line": 2237,
+      "fuzzy": true,
+      "source": "line one   \nline two  \nline three\n",
+      "edits": [
+        {
+          "oldText": "line one\nline two\n",
+          "newText": "replaced\n"
+        }
+      ],
+      "equal": "replaced\nline three\n"
+    },
+    {
+      "line": 2253,
+      "fuzzy": true,
+      "source": "\u4f60\u597d\uff0c\u4e16\u754c\n\u4f60\u597d\uff08\u4e16\u754c\uff09\n",
+      "edits": [
+        {
+          "oldText": "\u4f60\u597d,\u4e16\u754c\n\u4f60\u597d(\u4e16\u754c)\n",
+          "newText": "\u4f60\u597d\uff0cpi\n\u4f60\u597d(pi)\n"
+        }
+      ],
+      "equal": "\u4f60\u597d\uff0cpi\n\u4f60\u597d(pi)\n"
+    },
+    {
+      "line": 2267,
+      "fuzzy": true,
+      "source": "\uff21\uff22\uff23\uff11\uff12\uff13\ncafe\u0301\n",
+      "edits": [
+        {
+          "oldText": "ABC123\ncaf\u00e9\n",
+          "newText": "XYZ789\ncoffee\n"
+        }
+      ],
+      "equal": "XYZ789\ncoffee\n"
+    },
+    {
+      "line": 2281,
+      "fuzzy": true,
+      "source": "console.log(\u2018hello\u2019);\n",
+      "edits": [
+        {
+          "oldText": "console.log('hello');",
+          "newText": "console.log('world');"
+        }
+      ],
+      "contains": "world"
+    },
+    {
+      "line": 2297,
+      "fuzzy": true,
+      "source": "const msg = \u201cHello World\u201d;\n",
+      "edits": [
+        {
+          "oldText": "const msg = \"Hello World\";",
+          "newText": "const msg = \"Goodbye\";"
+        }
+      ],
+      "contains": "Goodbye"
+    },
+    {
+      "line": 2313,
+      "fuzzy": true,
+      "source": "range: 1\u20135\nbreak\u2014here\n",
+      "edits": [
+        {
+          "oldText": "range: 1-5\nbreak-here",
+          "newText": "range: 10-50\nbreak--here"
+        }
+      ],
+      "contains": "10-50"
+    },
+    {
+      "line": 2329,
+      "fuzzy": true,
+      "source": "hello\u00a0world\n",
+      "edits": [
+        {
+          "oldText": "hello world",
+          "newText": "hello universe"
+        }
+      ],
+      "contains": "universe"
+    },
+    {
+      "line": 2345,
+      "fuzzy": true,
+      "source": "const x = 'exact';\nconst y = 'other';\n",
+      "edits": [
+        {
+          "oldText": "const x = 'exact';",
+          "newText": "const x = 'changed';"
+        }
+      ],
+      "equal": "const x = 'changed';\nconst y = 'other';\n"
+    },
+    {
+      "line": 2360,
+      "fuzzy": true,
+      "source": "completely different content\n",
+      "edits": [
+        {
+          "oldText": "this does not exist",
+          "newText": "replacement"
+        }
+      ],
+      "error": "OldTextNotFound"
+    },
+    {
+      "line": 2372,
+      "fuzzy": true,
+      "source": "hello world   \nhello world\n",
+      "edits": [
+        {
+          "oldText": "hello world",
+          "newText": "replaced"
+        }
+      ],
+      "error": "OldTextNotUnique"
+    },
+    {
+      "line": 2385,
+      "fuzzy": true,
+      "source": "console.log(\u2018hello\u2019);\nhello\u00a0world\n",
+      "edits": [
+        {
+          "oldText": "console.log('hello');\n",
+          "newText": "console.log('world');\n"
+        },
+        {
+          "oldText": "hello world\n",
+          "newText": "hello universe\n"
+        }
+      ],
+      "equal": "console.log('world');\nhello universe\n"
+    },
+    {
+      "line": 2400,
+      "fuzzy": true,
+      "source": "replace me   \nafter   \n",
+      "edits": [
+        {
+          "oldText": "replace me\n",
+          "newText": "after\n"
+        }
+      ],
+      "equal": "after\nafter   \n"
+    },
+    {
+      "line": 2415,
+      "fuzzy": true,
+      "source": "keep before  \nfirst target  \nfirst after\nkeep middle   \nsecond target  \nsecond after\nkeep after  \n",
+      "edits": [
+        {
+          "oldText": "first target\nfirst after",
+          "newText": "FIRST\nFIRST2"
+        },
+        {
+          "oldText": "second target\nsecond after",
+          "newText": "SECOND\nSECOND2"
+        }
+      ],
+      "equal": "keep before  \nFIRST\nFIRST2\nkeep middle   \nSECOND\nSECOND2\nkeep after  \n"
+    },
+    {
+      "line": 2464,
+      "fuzzy": false,
+      "source": "line one\r\nline two\r\nline three\r\n",
+      "edits": [
+        {
+          "oldText": "line two\n",
+          "newText": "replaced line\n"
+        }
+      ],
+      "successOnly": true
+    },
+    {
+      "line": 2477,
+      "fuzzy": false,
+      "source": "first\r\nsecond\r\nthird\r\n",
+      "edits": [
+        {
+          "oldText": "second\n",
+          "newText": "REPLACED\n"
+        }
+      ],
+      "equal": "first\r\nREPLACED\r\nthird\r\n"
+    },
+    {
+      "line": 2490,
+      "fuzzy": false,
+      "source": "first\nsecond\nthird\n",
+      "edits": [
+        {
+          "oldText": "second\n",
+          "newText": "REPLACED\n"
+        }
+      ],
+      "equal": "first\nREPLACED\nthird\n"
+    },
+    {
+      "line": 2503,
+      "fuzzy": false,
+      "source": "hello\r\nworld\r\n---\r\nhello\nworld\n",
+      "edits": [
+        {
+          "oldText": "hello\nworld\n",
+          "newText": "replaced\n"
+        }
+      ],
+      "error": "OldTextNotUnique"
+    },
+    {
+      "line": 2516,
+      "fuzzy": false,
+      "source": "\ufefffirst\r\nsecond\r\nthird\r\n",
+      "edits": [
+        {
+          "oldText": "second\n",
+          "newText": "REPLACED\n"
+        }
+      ],
+      "equal": "\ufefffirst\r\nREPLACED\r\nthird\r\n"
+    },
+    {
+      "line": 2529,
+      "fuzzy": false,
+      "source": "\ufefffirst\r\nsecond\r\nthird\r\nfourth\r\n",
+      "edits": [
+        {
+          "oldText": "second\n",
+          "newText": "SECOND\n"
+        },
+        {
+          "oldText": "fourth\n",
+          "newText": "FOURTH\n"
+        }
+      ],
+      "equal": "\ufefffirst\r\nSECOND\r\nthird\r\nFOURTH\r\n"
+    },
+    {
+      "line": 2545,
+      "fuzzy": false,
+      "source": "first\r\nsecond\r\nthird",
+      "edits": [
+        {
+          "oldText": "second\nthird",
+          "newText": "2a\r\n2b\nthird!"
+        }
+      ],
+      "equal": "first\r\n2a\r\n2b\r\nthird!"
+    },
+    {
+      "line": 2557,
+      "fuzzy": false,
+      "source": "first\nsecond\nthird",
+      "edits": [
+        {
+          "oldText": "second\nthird",
+          "newText": "2a\r\n2b\nthird!"
+        }
+      ],
+      "equal": "first\n2a\n2b\nthird!"
+    },
+    {
+      "line": 2570,
+      "fuzzy": false,
+      "source": "a\nb\r\nX = 1\r\n",
+      "edits": [
+        {
+          "oldText": "X = 1",
+          "newText": "X = 2"
+        }
+      ],
+      "equal": "a\nb\r\nX = 2\r\n"
+    },
+    {
+      "line": 2583,
+      "fuzzy": false,
+      "source": "a\r\nb\nc",
+      "edits": [
+        {
+          "oldText": "c",
+          "newText": "C"
+        }
+      ],
+      "equal": "a\r\nb\nC"
+    },
+    {
+      "line": 2593,
+      "fuzzy": false,
+      "source": "a\rb\nX = 1\n",
+      "edits": [
+        {
+          "oldText": "X = 1",
+          "newText": "X = 2"
+        }
+      ],
+      "equal": "a\rb\nX = 2\n"
+    },
+    {
+      "line": 2603,
+      "fuzzy": false,
+      "source": "lf1\nlf2\ncr1\r\ncr2\r\n",
+      "edits": [
+        {
+          "oldText": "lf1\n",
+          "newText": "A\nB\n"
+        },
+        {
+          "oldText": "cr1\n",
+          "newText": "C\nD\n"
+        }
+      ],
+      "equal": "A\nB\nlf2\nC\r\nD\r\ncr2\r\n"
+    },
+    {
+      "line": 2619,
+      "fuzzy": true,
+      "source": "a\r\nfoo   \r\nb\n",
+      "edits": [
+        {
+          "oldText": "foo\n",
+          "newText": "FOO\n"
+        }
+      ],
+      "equal": "a\r\nFOO\r\nb\n"
+    }
+  ]
+}

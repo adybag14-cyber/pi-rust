@@ -2,13 +2,27 @@
 const std = @import("std");
 const Io = std.Io;
 const builtin = @import("builtin");
+const files = @import("files.zig");
+const paths = @import("tool_path.zig");
+const Lease = @import("mutations.zig").Lease;
+const search = @import("search.zig");
+const config = @import("../config.zig");
 
+pub const EditDetails = files.EditDetails;
+pub const ReadTruncation = files.Truncation;
+pub const SearchDetails = search.Details;
 pub const ToolResult = struct {
+    details: ?EditDetails = null,
+    truncation: ?ReadTruncation = null,
+    search_details: ?SearchDetails = null,
     content: []u8,
     is_error: bool,
+    exit_code: ?i64 = null,
+    truncated: bool = false,
 
     pub fn deinit(self: *ToolResult, gpa: std.mem.Allocator) void {
         gpa.free(self.content);
+        if (self.details) |details| details.deinit(gpa);
         self.* = undefined;
     }
 };
@@ -17,7 +31,29 @@ pub const ToolContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
     cwd: []const u8,
+    shell_env: ?*const std.process.Environ.Map = null,
+    /// Optional tilde expansion for file tools. The SDK never consults the process environment.
+    tool_home: ?[]const u8 = null,
+    /// Share one queue across cooperating concurrent file-tool callers.
+    mutation_queue: ?*@import("mutations.zig").Queue = null,
+    /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
+    fuzzy_edits: bool = false,
 };
+
+/// Defense in depth only: a shell running as the current user is not a sandbox.
+pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var map = try source.clone(gpa);
+    errdefer map.deinit();
+    // The native tool uses cmd.exe on Windows. If a command invokes pwsh,
+    // mirror Pi's child-only default without changing the parent environment.
+    const telemetry = "POWERSHELL_TELEMETRY_OPTOUT";
+    if (builtin.os.tag == .windows and map.get(telemetry) == null) try map.put(telemetry, "1");
+    for ([_][]const u8{
+        config.ENV_API_KEY,    config.ENV_OPENAI_KEY, config.ENV_ANTHROPIC_KEY,
+        config.ENV_GOOGLE_KEY, config.ENV_GEMINI_KEY,
+    }) |name| _ = map.swapRemove(name);
+    return map;
+}
 
 pub const ToolName = enum {
     read,
@@ -48,13 +84,16 @@ pub const ToolFilter = struct {
     /// Tools to exclude (applied after allow).
     exclude: ?[]const []const u8 = null,
     no_tools: bool = false,
+    read_only: bool = false,
 
     pub fn isEnabled(self: ToolFilter, name: []const u8) bool {
         if (self.no_tools) return false;
+        const tool = ToolName.fromString(name) orelse return false;
+        if (self.read_only and (tool == .write or tool == .edit or tool == .bash)) return false;
         if (self.allow) |a| {
             var found = false;
             for (a) |t| {
-                if (std.mem.eql(u8, t, name)) {
+                if (matchGlob(t, name)) {
                     found = true;
                     break;
                 }
@@ -63,7 +102,7 @@ pub const ToolFilter = struct {
         }
         if (self.exclude) |ex| {
             for (ex) |t| {
-                if (std.mem.eql(u8, t, name)) return false;
+                if (matchGlob(t, name)) return false;
             }
         }
         return true;
@@ -80,25 +119,25 @@ pub const ToolFilter = struct {
 };
 
 const schema_read =
-    \\{"type":"function","function":{"name":"read","description":"Read a file from the filesystem.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read"}},"required":["path"]}}}
+    \\{"type":"function","function":{"name":"read","description":"Read a UTF-8 text file, at most 2000 lines or 50 KiB. Use offset and limit for paging.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"First line, 1-indexed"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}}
 ;
 const schema_write =
     \\{"type":"function","function":{"name":"write","description":"Write content to a file, creating parent directories as needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}
 ;
 const schema_edit =
-    \\{"type":"function","function":{"name":"edit","description":"Replace an exact string in a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}}}
+    \\{"type":"function","function":{"name":"edit","description":"Apply unique, non-overlapping exact replacements against one original UTF-8 file in a single operation.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path","edits"]}}}
 ;
 const schema_bash =
-    \\{"type":"function","function":{"name":"bash","description":"Run a shell command and return stdout, stderr, and exit code.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
+    \\{"type":"function","function":{"name":"bash","description":"Run a shell command and return stdout, stderr, and exit code.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","description":"Optional command output timeout in seconds (positive, at most 2147483.647)."}},"required":["command"]}}}
 ;
 const schema_grep =
-    \\{"type":"function","function":{"name":"grep","description":"Search files for a pattern (substring). Supports optional path, glob filter, ignoreCase, limit.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"limit":{"type":"number"}},"required":["pattern"]}}}
+    \\{"type":"function","function":{"name":"grep","description":"Search source lines using a bounded regex subset (classes, anchors, groups, |, +, ?, *, {n}, {n,m}, {n,}) or literal text. Up to 32 context lines either side.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":32},"limit":{"type":"integer","minimum":1}},"required":["pattern"]}}}
 ;
 const schema_find =
-    \\{"type":"function","function":{"name":"find","description":"Find files by glob-like pattern (* and **).","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"number"}},"required":["pattern"]}}}
+    \\{"type":"function","function":{"name":"find","description":"Find by basename at any depth or a path relative to the search directory, e.g. src/**/*.{ts,tsx}. Lowercase patterns ignore ASCII case.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":["pattern"]}}}
 ;
 const schema_ls =
-    \\{"type":"function","function":{"name":"ls","description":"List directory entries.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"number"}},"required":[]}}}
+    \\{"type":"function","function":{"name":"ls","description":"List directory entries.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100000}},"required":[]}}}
 ;
 
 fn schemaFor(name: []const u8) ?[]const u8 {
@@ -130,9 +169,7 @@ pub fn toolSchemasJson(gpa: std.mem.Allocator, filter: ToolFilter) ![]u8 {
 }
 
 /// Default full schema JSON (all tools) as a static string for simple cases.
-pub const tool_schemas_json_all =
-    \\[{"type":"function","function":{"name":"read","description":"Read a file from the filesystem.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read"}},"required":["path"]}}},{"type":"function","function":{"name":"write","description":"Write content to a file, creating parent directories as needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","description":"Replace an exact string in a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}}},{"type":"function","function":{"name":"bash","description":"Run a shell command and return stdout, stderr, and exit code.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},{"type":"function","function":{"name":"grep","description":"Search files for a pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"limit":{"type":"number"}},"required":["pattern"]}}},{"type":"function","function":{"name":"find","description":"Find files by glob-like pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"number"}},"required":["pattern"]}}},{"type":"function","function":{"name":"ls","description":"List directory entries.","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"number"}},"required":[]}}}]
-;
+pub const tool_schemas_json_all = "[" ++ schema_read ++ "," ++ schema_write ++ "," ++ schema_edit ++ "," ++ schema_bash ++ "," ++ schema_grep ++ "," ++ schema_find ++ "," ++ schema_ls ++ "]";
 
 pub fn execute(ctx: ToolContext, name: []const u8, arguments_json: []const u8) !ToolResult {
     if (std.mem.eql(u8, name, "read")) return executeRead(ctx, arguments_json);
@@ -157,392 +194,327 @@ fn okMsg(gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !ToolR
     return ownedResult(try std.fmt.allocPrint(gpa, fmt, args), false);
 }
 
-fn resolvePath(gpa: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) return try gpa.dupe(u8, path);
-    return try std.fs.path.join(gpa, &.{ cwd, path });
-}
-
-fn parseStringField(gpa: std.mem.Allocator, arguments_json: []const u8, field: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, arguments_json, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const v = parsed.value.object.get(field) orelse return null;
-    if (v != .string) return null;
-    return try gpa.dupe(u8, v.string);
-}
-
-fn parseBoolField(gpa: std.mem.Allocator, arguments_json: []const u8, field: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, arguments_json, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const v = parsed.value.object.get(field) orelse return false;
-    return switch (v) {
-        .bool => |b| b,
-        else => false,
-    };
-}
-
-fn parseIntField(gpa: std.mem.Allocator, arguments_json: []const u8, field: []const u8, default: i64) i64 {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, arguments_json, .{}) catch return default;
-    defer parsed.deinit();
-    if (parsed.value != .object) return default;
-    const v = parsed.value.object.get(field) orelse return default;
-    return switch (v) {
-        .integer => |i| i,
-        .float => |f| @intFromFloat(f),
-        else => default,
-    };
-}
-
 fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const path_owned = try parseStringField(ctx.gpa, arguments_json, "path") orelse
-        return try errMsg(ctx.gpa, "read: missing path", .{});
-    defer ctx.gpa.free(path_owned);
-
-    const full = try resolvePath(ctx.gpa, ctx.cwd, path_owned);
-    defer ctx.gpa.free(full);
-
-    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, full, ctx.gpa, .limited(8 * 1024 * 1024)) catch |err| {
-        return try errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
+    const parsed = std.json.parseFromSlice(files.Read, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "read: invalid parameters ({s})", .{@errorName(err)});
+    defer parsed.deinit();
+    const req = parsed.value;
+    if (req.path.len == 0 or std.mem.indexOfScalar(u8, req.path, 0) != null) return errMsg(ctx.gpa, "read: missing path", .{});
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.path) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
+    const full = located.full;
+    var total: usize = 0;
+    const data = files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, &total) catch |err| switch (err) {
+        error.OffsetBeyondEndOfFile => return errMsg(ctx.gpa, "read failed: Offset {d} is beyond end of file ({d} lines total)", .{ req.offset, total }),
+        error.FileNotFound => return errMsg(ctx.gpa, "read failed: FileNotFound (ENOENT)", .{}),
+        else => return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)}),
     };
-    return ownedResult(data, false);
+    return .{
+        .content = data.content,
+        .is_error = false,
+        .truncated = data.truncation != null,
+        .truncation = data.truncation,
+    };
 }
 
 fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const path_owned = try parseStringField(ctx.gpa, arguments_json, "path") orelse
-        return try errMsg(ctx.gpa, "write: missing path", .{});
-    defer ctx.gpa.free(path_owned);
-    const content_owned = try parseStringField(ctx.gpa, arguments_json, "content") orelse
-        return try errMsg(ctx.gpa, "write: missing content", .{});
-    defer ctx.gpa.free(content_owned);
-
-    const full = try resolvePath(ctx.gpa, ctx.cwd, path_owned);
-    defer ctx.gpa.free(full);
-
-    if (std.fs.path.dirname(full)) |parent| {
-        if (parent.len > 0) {
-            std.Io.Dir.cwd().createDirPath(ctx.io, parent) catch |err| {
-                return try errMsg(ctx.gpa, "write mkdir failed: {s}", .{@errorName(err)});
-            };
-        }
-    }
-
-    std.Io.Dir.cwd().writeFile(ctx.io, .{
-        .sub_path = full,
-        .data = content_owned,
-    }) catch |err| {
-        return try errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
+    const req = std.json.parseFromSlice(struct { path: []const u8, content: []const u8 }, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "write: invalid parameters ({s})", .{@errorName(err)});
+    defer req.deinit();
+    if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "write: missing path", .{});
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.destination(temp.allocator(), ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
+    const full = located.full;
+    var lease = Lease{};
+    try lease.acquire(ctx.mutation_queue, temp.allocator(), &.{located});
+    defer lease.release();
+    var result = try okMsg(ctx.gpa, "Wrote {d} bytes to {s}", .{ req.value.content.len, req.value.path });
+    files.write(ctx.io, full, req.value.content) catch |err| {
+        result.deinit(ctx.gpa);
+        return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
     };
-
-    return try okMsg(ctx.gpa, "Wrote {d} bytes to {s}", .{ content_owned.len, path_owned });
+    return result;
 }
 
 fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const path_owned = try parseStringField(ctx.gpa, arguments_json, "path") orelse
-        return try errMsg(ctx.gpa, "edit: missing path", .{});
-    defer ctx.gpa.free(path_owned);
-    const old_owned = try parseStringField(ctx.gpa, arguments_json, "old_string") orelse
-        return try errMsg(ctx.gpa, "edit: missing old_string", .{});
-    defer ctx.gpa.free(old_owned);
-    const new_owned = try parseStringField(ctx.gpa, arguments_json, "new_string") orelse
-        return try errMsg(ctx.gpa, "edit: missing new_string", .{});
-    defer ctx.gpa.free(new_owned);
-
-    const full = try resolvePath(ctx.gpa, ctx.cwd, path_owned);
-    defer ctx.gpa.free(full);
-
-    const original = std.Io.Dir.cwd().readFileAlloc(ctx.io, full, ctx.gpa, .limited(8 * 1024 * 1024)) catch |err| {
-        return try errMsg(ctx.gpa, "edit read failed: {s}", .{@errorName(err)});
+    const req = std.json.parseFromSlice(files.Request, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "edit: invalid parameters ({s})", .{@errorName(err)});
+    defer req.deinit();
+    if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "edit: missing path", .{});
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    var single: [1]files.Edit = undefined;
+    const edits = req.value.changes(&single) catch |err| return errMsg(ctx.gpa, "edit: {s}", .{@errorName(err)});
+    const options = paths.candidates(temp.allocator(), ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
+    var lease = Lease{};
+    try lease.acquire(ctx.mutation_queue, temp.allocator(), options);
+    defer lease.release();
+    const located = paths.select(ctx.io, options) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
+    const full = located.full;
+    // Allocate both the receipt and the preview before committing the file.
+    const note: []const u8 = if (ctx.fuzzy_edits) "; compatible matching enabled" else "";
+    var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements{s})", .{ located.spelling, edits.len, note });
+    result.details = files.editWith(ctx.gpa, ctx.io, full, edits, ctx.fuzzy_edits) catch |err| {
+        result.deinit(ctx.gpa);
+        return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
     };
-    defer ctx.gpa.free(original);
+    return result;
+}
 
-    const idx = std.mem.indexOf(u8, original, old_owned) orelse {
-        return try errMsg(ctx.gpa, "edit: old_string not found", .{});
-    };
-    if (std.mem.indexOfPos(u8, original, idx + old_owned.len, old_owned) != null) {
-        return try errMsg(ctx.gpa, "edit: old_string is not unique", .{});
+const BashRequest = struct {
+    command: []const u8,
+    timeout: ?f64 = null,
+
+    fn deadline(req: BashRequest, io: Io) !Io.Timeout {
+        const seconds = req.timeout orelse return .none;
+        if (!std.math.isFinite(seconds) or seconds <= 0 or seconds > 2_147_483.647) return error.InvalidTimeout;
+        const ms: i64 = @intFromFloat(@ceil(seconds * 1000));
+        const duration: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } };
+        return duration.toDeadline(io);
     }
+};
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(ctx.gpa);
-    try out.appendSlice(ctx.gpa, original[0..idx]);
-    try out.appendSlice(ctx.gpa, new_owned);
-    try out.appendSlice(ctx.gpa, original[idx + old_owned.len ..]);
+fn tail(raw: []const u8, bytes: usize, lines: usize) []const u8 {
+    var start = raw.len -| bytes;
+    while (start < raw.len and raw[start] & 0xc0 == 0x80) start += 1;
+    var remaining = lines;
+    var i = raw.len;
+    if (i > start and raw[i - 1] == '\n') i -= 1;
+    while (i > start) {
+        i -= 1;
+        if (raw[i] == '\n') {
+            remaining -= 1;
+            if (remaining == 0) return raw[i + 1 ..];
+        }
+    }
+    return raw[start..];
+}
 
-    std.Io.Dir.cwd().writeFile(ctx.io, .{
-        .sub_path = full,
-        .data = out.items,
-    }) catch |err| {
-        return try errMsg(ctx.gpa, "edit write failed: {s}", .{@errorName(err)});
-    };
+fn shellOutput(gpa: std.mem.Allocator, code: i64, stdout: []const u8, stderr: []const u8) !ToolResult {
+    const binary_out = std.mem.indexOfScalar(u8, stdout, 0) != null or !std.unicode.utf8ValidateSlice(stdout);
+    const binary_err = std.mem.indexOfScalar(u8, stderr, 0) != null or !std.unicode.utf8ValidateSlice(stderr);
+    const omitted = "[non-UTF8 or binary stream omitted]";
+    const out = if (binary_out) omitted else stdout;
+    const err = if (binary_err) omitted else stderr;
+    // Keep room for labels and truncation markers. Prefer recent diagnostics.
+    const total_bytes: usize = files.max_bytes - 256;
+    const trimmed_out = tail(out, total_bytes - @min(err.len, total_bytes / 2), if (err.len > 0) 990 else 1980);
+    const trimmed_err = tail(err, total_bytes - trimmed_out.len, if (out.len > 0) 990 else 1980);
+    var result = ownedResult(try std.fmt.allocPrint(gpa, "exit={d}\nstdout:\n{s}{s}\nstderr:\n{s}{s}", .{
+        code,
+        if (out.len != trimmed_out.len) "[stdout truncated; showing tail]\n" else "",
+        trimmed_out,
+        if (err.len != trimmed_err.len) "[stderr truncated; showing tail]\n" else "",
+        trimmed_err,
+    }), code != 0);
+    result.exit_code = code;
+    result.truncated = binary_out or binary_err or out.len != trimmed_out.len or err.len != trimmed_err.len;
+    return result;
+}
 
-    return try okMsg(ctx.gpa, "Edited {s}", .{path_owned});
+const WindowsShell = struct {
+    extern "kernel32" fn GetSystemDirectoryW(buf: [*]u16, len: u32) callconv(.winapi) u32;
+
+    /// Resolve directly from the OS, not the project, PATH, COMSPEC, where.exe
+    /// or another child process. Do not fall back to an ambiguous bare name.
+    fn path(a: std.mem.Allocator) ![]u8 {
+        var wide: [1024]u16 = undefined;
+        const n = GetSystemDirectoryW(&wide, wide.len);
+        if (n == 0 or n >= wide.len) return error.SystemDirectoryUnavailable;
+        const dir = try std.unicode.utf16LeToUtf8Alloc(a, wide[0..n]);
+        defer a.free(dir);
+        if (!std.fs.path.isAbsolute(dir)) return error.SystemDirectoryUnavailable;
+        return std.fs.path.join(a, &.{ dir, "cmd.exe" });
+    }
+};
+
+test "Windows interpreter is absolute and resolved directly from the OS" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const exe = try WindowsShell.path(std.testing.allocator);
+    defer std.testing.allocator.free(exe);
+    try std.testing.expect(std.fs.path.isAbsolute(exe));
+    try std.testing.expectEqualStrings("cmd.exe", std.fs.path.basename(exe));
+    const stat = try Io.Dir.cwd().statFile(std.testing.io, exe, .{});
+    try std.testing.expectEqual(.file, stat.kind);
 }
 
 fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const command = try parseStringField(ctx.gpa, arguments_json, "command") orelse
-        return try errMsg(ctx.gpa, "bash: missing command", .{});
-    defer ctx.gpa.free(command);
+    const req = std.json.parseFromSlice(BashRequest, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "bash: invalid parameters ({s})", .{@errorName(err)});
+    defer req.deinit();
+    const command = req.value.command;
+    if (std.mem.trim(u8, command, " \t\n\r").len == 0 or std.mem.indexOfScalar(u8, command, 0) != null)
+        return errMsg(ctx.gpa, "bash: invalid command", .{});
+    const timeout = req.value.deadline(ctx.io) catch return errMsg(ctx.gpa, "bash: invalid timeout", .{});
 
-    const argv: []const []const u8 = if (builtin.os.tag == .windows)
-        &[_][]const u8{ "cmd.exe", "/C", command }
+    const interpreter: ?[]u8 = if (builtin.os.tag == .windows) WindowsShell.path(ctx.gpa) catch |err|
+        return errMsg(ctx.gpa, "bash: system shell unavailable ({s})", .{@errorName(err)}) else null;
+    defer if (interpreter) |exe| ctx.gpa.free(exe);
+    const argv: []const []const u8 = if (interpreter) |exe|
+        &[_][]const u8{ exe, "/D", "/C", command }
     else
         &[_][]const u8{ "sh", "-c", command };
 
     const run_result = std.process.run(ctx.gpa, ctx.io, .{
         .argv = argv,
         .cwd = .{ .path = ctx.cwd },
+        .environ_map = ctx.shell_env,
+        .create_no_window = true,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
-    }) catch |err| {
-        return try errMsg(ctx.gpa, "bash spawn failed: {s}", .{@errorName(err)});
+        .timeout = timeout,
+    }) catch |err| switch (err) {
+        error.Timeout => return errMsg(ctx.gpa, "bash: output timeout after {d} seconds", .{req.value.timeout orelse 0}),
+        error.StreamTooLong => return errMsg(ctx.gpa, "bash: output exceeded the 1 MiB per-stream capture limit", .{}),
+        else => return errMsg(ctx.gpa, "bash failed: {s}", .{@errorName(err)}),
     };
     defer ctx.gpa.free(run_result.stdout);
     defer ctx.gpa.free(run_result.stderr);
 
-    const code: i32 = switch (run_result.term) {
+    const code: i64 = switch (run_result.term) {
         .exited => |c| @intCast(c),
-        .signal => -1,
-        .stopped => -1,
-        .unknown => |u| -@as(i32, @intCast(u)),
+        .signal, .stopped => -1,
+        .unknown => |u| -@as(i64, @max(1, u)),
     };
-
-    return ownedResult(try std.fmt.allocPrint(ctx.gpa, "exit={d}\nstdout:\n{s}\nstderr:\n{s}", .{
-        code,
-        run_result.stdout,
-        run_result.stderr,
-    }), code != 0);
+    return shellOutput(ctx.gpa, code, run_result.stdout, run_result.stderr);
 }
 
-/// Simple glob match: supports `*` (segment) and `**` (recursive path).
-pub fn matchGlob(pattern: []const u8, path: []const u8) bool {
-    // Normalize to forward slashes for matching
-    return matchGlobRec(pattern, path);
-}
-
-fn matchGlobRec(pattern: []const u8, path: []const u8) bool {
-    var pi: usize = 0;
-    var si: usize = 0;
-    while (pi < pattern.len) {
-        if (pi + 1 < pattern.len and pattern[pi] == '*' and pattern[pi + 1] == '*') {
-            // ** — match any number of path chars
-            pi += 2;
-            if (pi < pattern.len and (pattern[pi] == '/' or pattern[pi] == '\\')) pi += 1;
-            if (pi >= pattern.len) return true;
-            while (si <= path.len) : (si += 1) {
-                if (matchGlobRec(pattern[pi..], path[si..])) return true;
-            }
-            return false;
-        } else if (pattern[pi] == '*') {
-            pi += 1;
-            // match within segment (no /)
-            if (pi >= pattern.len) {
-                // rest of segment only
-                while (si < path.len and path[si] != '/' and path[si] != '\\') si += 1;
-                return si >= path.len or path[si] == '/' or path[si] == '\\' or matchGlobRec(pattern[pi..], path[si..]);
-            }
-            while (si < path.len) {
-                if (path[si] == '/' or path[si] == '\\') break;
-                if (matchGlobRec(pattern[pi..], path[si..])) return true;
-                si += 1;
-            }
-            return matchGlobRec(pattern[pi..], path[si..]);
-        } else if (pattern[pi] == '?' ) {
-            if (si >= path.len) return false;
-            if (path[si] == '/' or path[si] == '\\') return false;
-            pi += 1;
-            si += 1;
-        } else {
-            if (si >= path.len) return false;
-            const pc = if (pattern[pi] == '\\') '/' else pattern[pi];
-            const sc = if (path[si] == '\\') '/' else path[si];
-            if (pc != sc) return false;
-            pi += 1;
-            si += 1;
-        }
-    }
-    return si >= path.len;
-}
+pub const matchGlob = @import("pattern.zig").globMatch;
 
 fn executeGrep(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const pattern = try parseStringField(ctx.gpa, arguments_json, "pattern") orelse
-        return try errMsg(ctx.gpa, "grep: missing pattern", .{});
-    defer ctx.gpa.free(pattern);
-    const path_opt = try parseStringField(ctx.gpa, arguments_json, "path");
-    defer if (path_opt) |p| ctx.gpa.free(p);
-    const glob_opt = try parseStringField(ctx.gpa, arguments_json, "glob");
-    defer if (glob_opt) |g| ctx.gpa.free(g);
-    const ignore_case = parseBoolField(ctx.gpa, arguments_json, "ignoreCase");
-    const limit: usize = @intCast(@max(1, parseIntField(ctx.gpa, arguments_json, "limit", 100)));
-
-    const search_root = try resolvePath(ctx.gpa, ctx.cwd, path_opt orelse ".");
-    defer ctx.gpa.free(search_root);
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(ctx.gpa);
-    var matches: usize = 0;
-
-    // If single file
-    const is_dir = blk: {
-        std.Io.Dir.cwd().access(ctx.io, search_root, .{}) catch {
-            return try errMsg(ctx.gpa, "grep: path not found: {s}", .{search_root});
-        };
-        var d = std.Io.Dir.cwd().openDir(ctx.io, search_root, .{ .iterate = true }) catch {
-            break :blk false;
-        };
-        d.close(ctx.io);
-        break :blk true;
-    };
-
-    if (!is_dir) {
-        try grepFile(ctx, search_root, search_root, pattern, ignore_case, &out, &matches, limit);
-    } else {
-        var dir = std.Io.Dir.cwd().openDir(ctx.io, search_root, .{ .iterate = true }) catch |err| {
-            return try errMsg(ctx.gpa, "grep open failed: {s}", .{@errorName(err)});
-        };
-        defer dir.close(ctx.io);
-        var walker = try dir.walk(ctx.gpa);
-        defer walker.deinit();
-        while (try walker.next(ctx.io)) |entry| {
-            if (matches >= limit) break;
-            if (entry.kind != .file) continue;
-            if (glob_opt) |g| {
-                if (!matchGlob(g, entry.path)) continue;
-            }
-            // skip common heavy dirs
-            if (std.mem.indexOf(u8, entry.path, "node_modules") != null) continue;
-            if (std.mem.indexOf(u8, entry.path, ".git") != null) continue;
-            if (std.mem.indexOf(u8, entry.path, "zig-cache") != null) continue;
-
-            const full = try std.fs.path.join(ctx.gpa, &.{ search_root, entry.path });
-            defer ctx.gpa.free(full);
-            try grepFile(ctx, full, entry.path, pattern, ignore_case, &out, &matches, limit);
-        }
-    }
-
-    if (out.items.len == 0) {
-        return try okMsg(ctx.gpa, "No matches for {s}", .{pattern});
-    }
-    return ownedResult(try out.toOwnedSlice(ctx.gpa), false);
-}
-
-fn grepFile(
-    ctx: ToolContext,
-    full_path: []const u8,
-    display_path: []const u8,
-    pattern: []const u8,
-    ignore_case: bool,
-    out: *std.ArrayList(u8),
-    matches: *usize,
-    limit: usize,
-) !void {
-    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, full_path, ctx.gpa, .limited(2 * 1024 * 1024)) catch return;
-    defer ctx.gpa.free(data);
-
-    var line_no: usize = 1;
-    var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |line| {
-        if (matches.* >= limit) return;
-        const hit = if (ignore_case)
-            containsIgnoreCase(line, pattern)
-        else
-            std.mem.indexOf(u8, line, pattern) != null;
-        if (hit) {
-            const line_out = try std.fmt.allocPrint(ctx.gpa, "{s}:{d}:{s}\n", .{ display_path, line_no, line });
-            defer ctx.gpa.free(line_out);
-            try out.appendSlice(ctx.gpa, line_out);
-            matches.* += 1;
-        }
-        line_no += 1;
-    }
-}
-
-fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (hay.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= hay.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+    return executeSearch(ctx, arguments_json, false);
 }
 
 fn executeFind(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const pattern = try parseStringField(ctx.gpa, arguments_json, "pattern") orelse
-        return try errMsg(ctx.gpa, "find: missing pattern", .{});
-    defer ctx.gpa.free(pattern);
-    const path_opt = try parseStringField(ctx.gpa, arguments_json, "path");
-    defer if (path_opt) |p| ctx.gpa.free(p);
-    const limit: usize = @intCast(@max(1, parseIntField(ctx.gpa, arguments_json, "limit", 1000)));
+    return executeSearch(ctx, arguments_json, true);
+}
 
-    const search_root = try resolvePath(ctx.gpa, ctx.cwd, path_opt orelse ".");
-    defer ctx.gpa.free(search_root);
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(ctx.gpa);
-    var count: usize = 0;
-
-    var dir = std.Io.Dir.cwd().openDir(ctx.io, search_root, .{ .iterate = true }) catch |err| {
-        return try errMsg(ctx.gpa, "find open failed: {s}", .{@errorName(err)});
-    };
-    defer dir.close(ctx.io);
-    var walker = try dir.walk(ctx.gpa);
-    defer walker.deinit();
-    while (try walker.next(ctx.io)) |entry| {
-        if (count >= limit) break;
-        if (entry.kind != .file and entry.kind != .directory) continue;
-        if (std.mem.indexOf(u8, entry.path, "node_modules") != null) continue;
-        if (std.mem.indexOf(u8, entry.path, ".git") != null) continue;
-        if (matchGlob(pattern, entry.path) or matchGlob(pattern, entry.basename)) {
-            try out.appendSlice(ctx.gpa, entry.path);
-            try out.append(ctx.gpa, '\n');
-            count += 1;
-        }
-    }
-
-    if (out.items.len == 0) {
-        return try okMsg(ctx.gpa, "No files matching {s}", .{pattern});
-    }
-    return ownedResult(try out.toOwnedSlice(ctx.gpa), false);
+fn executeSearch(ctx: ToolContext, arguments_json: []const u8, find: bool) !ToolResult {
+    const parsed = std.json.parseFromSlice(search.Search, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "search: invalid parameters ({s})", .{@errorName(err)});
+    defer parsed.deinit();
+    var report: ?SearchDetails = null;
+    const result = search.executeDetailed(ctx, parsed.value, find, &report) catch |err| return errMsg(ctx.gpa, "search failed: {s}", .{@errorName(err)});
+    return .{ .content = result, .is_error = false, .search_details = report };
 }
 
 fn executeLs(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
-    const path_opt = try parseStringField(ctx.gpa, arguments_json, "path");
-    defer if (path_opt) |p| ctx.gpa.free(p);
-    const limit: usize = @intCast(@max(1, parseIntField(ctx.gpa, arguments_json, "limit", 500)));
-
-    const full = try resolvePath(ctx.gpa, ctx.cwd, path_opt orelse ".");
-    defer ctx.gpa.free(full);
+    const parsed = std.json.parseFromSlice(struct { path: []const u8 = ".", limit: usize = 500 }, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "ls: invalid parameters ({s})", .{@errorName(err)});
+    defer parsed.deinit();
+    const limit = parsed.value.limit;
+    if (std.mem.indexOfScalar(u8, parsed.value.path, 0) != null) return errMsg(ctx.gpa, "ls: invalid path", .{});
+    if (limit == 0 or limit > 100_000) return errMsg(ctx.gpa, "ls: invalid limit", .{});
+    var temp = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer temp.deinit();
+    const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, parsed.value.path) catch |err| return errMsg(ctx.gpa, "ls failed: {s}", .{@errorName(err)});
+    const full = located.full;
 
     var dir = std.Io.Dir.cwd().openDir(ctx.io, full, .{ .iterate = true }) catch |err| {
         return try errMsg(ctx.gpa, "ls failed: {s}", .{@errorName(err)});
     };
     defer dir.close(ctx.io);
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(ctx.gpa);
-    var count: usize = 0;
-    var it = dir.iterate();
-    while (try it.next(ctx.io)) |entry| {
-        if (count >= limit) {
-            try out.appendSlice(ctx.gpa, "... (limit reached)\n");
-            break;
+    const Row = struct {
+        kind: u8,
+        name: []const u8,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return switch (std.ascii.orderIgnoreCase(a.name, b.name)) {
+                .eq => std.mem.lessThan(u8, a.name, b.name),
+                .lt => true,
+                .gt => false,
+            };
         }
-        const kind_ch: u8 = switch (entry.kind) {
+    };
+    var rows: std.ArrayList(Row) = .empty;
+    defer {
+        for (rows.items) |row| ctx.gpa.free(row.name);
+        rows.deinit(ctx.gpa);
+    }
+    var names: usize = 0;
+    var it = dir.iterate();
+    var skipped = false;
+    while (it.next(ctx.io) catch |err| return errMsg(ctx.gpa, "ls failed: {s}", .{@errorName(err)})) |entry| {
+        names += entry.name.len;
+        if (rows.items.len >= 100_000 or names > 8 * 1024 * 1024) return errMsg(ctx.gpa, "ls: directory too large to sort safely", .{});
+        if (!std.unicode.utf8ValidateSlice(entry.name) or std.mem.indexOfAny(u8, entry.name, "\r\n") != null) {
+            skipped = true;
+            continue;
+        }
+        const kind: u8 = switch (entry.kind) {
             .directory => 'd',
             .file => 'f',
             .sym_link => 'l',
             else => '?',
         };
-        const line_out = try std.fmt.allocPrint(ctx.gpa, "{c} {s}\n", .{ kind_ch, entry.name });
-        defer ctx.gpa.free(line_out);
-        try out.appendSlice(ctx.gpa, line_out);
-        count += 1;
+        try rows.ensureUnusedCapacity(ctx.gpa, 1);
+        rows.appendAssumeCapacity(.{ .kind = kind, .name = try ctx.gpa.dupe(u8, entry.name) });
     }
-    if (out.items.len == 0) {
-        return try okMsg(ctx.gpa, "(empty directory)", .{});
+    std.mem.sort(Row, rows.items, {}, Row.lessThan);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(ctx.gpa);
+    var report: ?SearchDetails = null;
+    for (rows.items, 0..) |row, i| {
+        if (i >= limit or out.items.len + row.name.len + 128 > files.max_bytes) {
+            report = .{
+                .entryLimitReached = if (rows.items.len > limit) limit else null,
+                .byteLimitReached = if (i < limit) files.max_bytes else null,
+            };
+            try out.appendSlice(ctx.gpa, "... (limit reached)\n");
+            break;
+        }
+        try out.appendSlice(ctx.gpa, &.{ row.kind, ' ' });
+        try out.appendSlice(ctx.gpa, row.name);
+        try out.append(ctx.gpa, '\n');
     }
-    return ownedResult(try out.toOwnedSlice(ctx.gpa), false);
+    if (skipped) try out.appendSlice(ctx.gpa, "[non-UTF8 or multiline names skipped]\n");
+    if (out.items.len == 0) return okMsg(ctx.gpa, "(empty directory)", .{});
+    return .{ .content = try out.toOwnedSlice(ctx.gpa), .is_error = false, .search_details = report };
+}
+
+test "output tails keep recent complete Unicode and exclude binary bytes" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqualStrings("b\nc\n", tail("a\nb\nc\n", 50, 2));
+    try std.testing.expectEqualStrings("c", tail("a\nb\nc", 50, 1));
+    try std.testing.expectEqualStrings("!", tail("🐣!", 4, 2));
+    var result = try shellOutput(gpa, 1, "data\n" ** 2000 ++ "completed", "\xff\x00");
+    defer result.deinit(gpa);
+    try std.testing.expect(result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "truncated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.content, "omitted") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result.content));
+}
+
+test "do not inherit Pi credential variables in CLI shell tools" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "fixture");
+    try env.put("PI_API_KEY", "dummy");
+    try env.put("GEMINI_API_KEY", "dummy");
+    var filtered = try shellEnvironment(gpa, &env);
+    defer filtered.deinit();
+    try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
+    try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
+    try std.testing.expect(env.get("PI_API_KEY") != null);
+}
+
+test "PowerShell telemetry stays a Windows child default, preserving explicit choices" {
+    const a = std.testing.allocator;
+    const key = "POWERSHELL_TELEMETRY_OPTOUT";
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var child = try shellEnvironment(a, &env);
+    defer child.deinit();
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqualStrings("1", child.get(key).?);
+    } else try std.testing.expect(child.get(key) == null);
+    try std.testing.expect(env.get(key) == null);
+    for ([_][]const u8{ "", "0", "false", "1" }) |choice| {
+        try env.put(key, choice);
+        var explicit = try shellEnvironment(a, &env);
+        defer explicit.deinit();
+        try std.testing.expectEqualStrings(choice, explicit.get(key).?);
+        try std.testing.expectEqualStrings(choice, env.get(key).?);
+    }
 }
 
 test "read write edit tools on temp fixture" {
@@ -664,4 +636,113 @@ test "matchGlob basics" {
     try std.testing.expect(!matchGlob("*.txt", "a.md"));
     try std.testing.expect(matchGlob("**/*.md", "sub/b.md"));
     try std.testing.expect(matchGlob("sub/*", "sub/b.md"));
+}
+
+test "wildcard allow, deny and read-only guards agree with published schemas" {
+    const filter = ToolFilter{
+        .allow = &.{ "r*", "w*", "bash", "edit", "ls", "g*" },
+        .exclude = &.{"gr*"},
+        .read_only = true,
+    };
+    try std.testing.expect(filter.isEnabled("read"));
+    try std.testing.expect(filter.isEnabled("ls"));
+    for ([_][]const u8{ "grep", "bash", "write", "edit", "unknown" }) |name| {
+        try std.testing.expect(!filter.isEnabled(name));
+    }
+    const gpa = std.testing.allocator;
+    const all = try toolSchemasJson(gpa, .{});
+    defer gpa.free(all);
+    try std.testing.expectEqualStrings(tool_schemas_json_all, all);
+    const names = try filter.enabledNames(gpa);
+    defer gpa.free(names);
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+}
+
+test "explicit queue releases after a failed edit, a successful variant and a literal write" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var queue = @import("mutations.zig").Queue{ .io = t.io };
+    const ctx = ToolContext{ .gpa = t.allocator, .io = t.io, .cwd = cwd, .mutation_queue = &queue };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "10\u{202f}AM.txt", .data = "start" });
+    var bad = try execute(ctx, "edit",
+        \\{"path":"10 AM.txt","oldText":"not present","newText":"wrong"}
+    );
+    defer bad.deinit(t.allocator);
+    try t.expect(bad.is_error);
+    try t.expectEqual(0, queue.count);
+    var edit = try execute(ctx, "edit",
+        \\{"path":"10 AM.txt","oldText":"start","newText":"edited"}
+    );
+    defer edit.deinit(t.allocator);
+    try t.expect(!edit.is_error);
+    try t.expectEqual(0, queue.count);
+    var written = try execute(ctx, "write",
+        \\{"path":"10 AM.txt","content":"created"}
+    );
+    defer written.deinit(t.allocator);
+    try t.expect(!written.is_error);
+    try t.expectEqual(0, queue.count);
+    for ([_][2][]const u8{ .{ "10\u{202f}AM.txt", "edited" }, .{ "10 AM.txt", "created" } }) |pair| {
+        const bytes = try tmp.dir.readFileAlloc(t.io, pair[0], t.allocator, .limited(32));
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(pair[1], bytes);
+    }
+}
+
+test "a queued edit resolves the filename after a preceding writer creates a literal match" {
+    const t = std.testing;
+    const io = t.io;
+    const alternate = "10\u{202f}AM.txt";
+    const literal = "10 AM.txt";
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = alternate, .data = "unrelated" });
+
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var q = @import("mutations.zig").Queue{ .io = io };
+    var held = Lease{};
+    try held.acquire(&q, a, &.{try paths.destination(a, cwd, null, literal)});
+    defer held.release();
+    const Worker = struct {
+        fn edit(ctx: ToolContext) !void {
+            var result = try execute(ctx, "edit",
+                \\{"path":"10 AM.txt","oldText":"created","newText":"edited"}
+            );
+            defer result.deinit(ctx.gpa);
+            if (result.is_error) return error.FailedEdit;
+        }
+    };
+    const ctx = ToolContext{ .gpa = t.allocator, .io = io, .cwd = cwd, .mutation_queue = &q };
+    var pending = try io.concurrent(Worker.edit, .{ctx});
+    var joined = false;
+    defer if (!joined) {
+        pending.cancel(io) catch {};
+    };
+    // Synchronize on actual queue registration, not a presumed thread order.
+    // A missing reservation is a bounded failure rather than an infinite wait.
+    for (0..500) |_| {
+        try q.mutex.lock(io);
+        const registered = q.count == 2;
+        q.mutex.unlock(io);
+        if (registered) break;
+        try io.sleep(.fromMilliseconds(4), .awake);
+    } else return error.MissingReservation;
+    try tmp.dir.writeFile(io, .{ .sub_path = literal, .data = "created" });
+    held.release();
+    joined = true;
+    try pending.await(io);
+    try t.expectEqual(0, q.count);
+    const exact = try tmp.dir.readFileAlloc(io, literal, t.allocator, .limited(32));
+    defer t.allocator.free(exact);
+    try t.expectEqualStrings("edited", exact);
+    const variant = try tmp.dir.readFileAlloc(io, alternate, t.allocator, .limited(32));
+    defer t.allocator.free(variant);
+    try t.expectEqualStrings("unrelated", variant);
 }
