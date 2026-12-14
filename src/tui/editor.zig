@@ -40,6 +40,13 @@ pub const Options = struct {
     rows: usize = 1,
     bindings: keys.Bindings = .{},
     initial_literal: ?[]const u8 = null,
+    autocomplete_max_visible: usize = 4,
+
+    fn suggestionCapacity(self: Options) usize {
+        if (self.rows < 8 or self.columns < 12) return 0;
+        // Leave space for the surrounding status and editable prompt.
+        return @min(@min(self.autocomplete_max_visible, 20), self.rows -| 4);
+    }
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -170,7 +177,7 @@ const Buffer = struct {
     }
 
     fn complete(self: *Buffer, a: Allocator, opts: Options, budget: usize) !void {
-        const show = opts.rows >= 8 and opts.columns >= 12;
+        const show = opts.suggestionCapacity() != 0;
         self.suggestions.clearRetainingCapacity();
         self.selected = 0;
         const text = self.bytes.items;
@@ -211,14 +218,14 @@ const Buffer = struct {
         try self.insert(a, " ", budget);
     }
 
-    fn moveSuggestion(self: *Buffer, action: Action) bool {
+    fn moveSuggestion(self: *Buffer, action: Action, page: usize) bool {
         const count = self.suggestions.items.len;
         if (count == 0) return false;
         switch (action) {
             .older => self.selected = if (self.selected == 0) count - 1 else self.selected - 1,
             .newer => self.selected = (self.selected + 1) % count,
-            .page_up => self.selected -|= 4,
-            .page_down => self.selected = @min(count - 1, self.selected + 4),
+            .page_up => self.selected -|= @max(1, page),
+            .page_down => self.selected = @min(count - 1, self.selected + @max(1, page)),
             else => return false,
         }
         return true;
@@ -245,16 +252,16 @@ const Buffer = struct {
             return writer.writeAll(hidden[0..@min(hidden.len, columns - 3)]);
         }
         const cursor = at orelse 0;
-        const width = @min(columns - 5, 320);
+        const width: usize = @min(columns - 5, 320);
         var left = cursor;
-        var cells: usize = 0;
+        if (cursor > text.len) return error.InvalidDisplayBoundary;
+        var remaining: usize = width;
         const start = clusters.window(text, cursor, width * 4);
         while (left > start) {
             const prev = start + previous(text[start..], left - start);
-            const cost = clusters.cellBound(text[prev..left]);
-            if (cells + cost > width) break;
+            if (prev < start or prev >= left) return error.InvalidDisplayBoundary;
+            remaining = clusters.remainingCells(text[prev..left], remaining) orelse break;
             left = prev;
-            cells += cost;
         }
         if (left != 0) try writer.writeByte('<');
         try writeSegment(writer, text[left..cursor]);
@@ -263,9 +270,8 @@ const Buffer = struct {
         var right = cursor;
         while (right < text.len) {
             const end = next(text, right);
-            const cost = clusters.cellBound(text[right..end]);
-            if (cells + cost > width) break;
-            cells += cost;
+            if (end <= right or end > text.len) return error.InvalidDisplayBoundary;
+            remaining = clusters.remainingCells(text[right..end], remaining) orelse break;
             right = end;
         }
         try writeSegment(writer, text[cursor..right]);
@@ -386,9 +392,11 @@ const Frame = struct {
                 bottom = lineEnd(text, bottom + 1);
             }
         }
-        const matches = if (!block and !buf.literal and !buf.masked) buf.suggestions.items.len else 0;
-        const first_match = if (matches == 0) 0 else @min(buf.selected -| 1, matches -| 4);
-        if (matches > 0) height = 1 + @min(matches, 4);
+        const slots = opts.suggestionCapacity();
+        const matches = if (!block and !buf.literal and !buf.masked and slots != 0) buf.suggestions.items.len else 0;
+        const visible = @min(matches, slots);
+        const first_match = if (visible == 0) 0 else @min(buf.selected -| 1, matches -| visible);
+        if (visible != 0) height = 1 + visible;
         const total = @max(height, self.height);
         var pos = top;
         for (0..total) |i| {
@@ -607,7 +615,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             },
         };
         if (had_suggestions) {
-            if (buf.moveSuggestion(action)) {
+            if (buf.moveSuggestion(action, opts.suggestionCapacity())) {
                 if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
                 continue;
             }
@@ -910,4 +918,60 @@ test "literal cluster movement preserves bytes and login-safe viewport clipping"
     const cluster = "a" ++ "\u{301}" ** 150;
     try Buffer.drawRow(&w, cluster ++ "!", cluster.len + 1, 20, "> ", false);
     try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "<!"));
+}
+
+test "autocomplete viewport respects preference and terminal capacity" {
+    const t = std.testing;
+    const opts = Options{
+        .history = &.{},
+        .commands = &.{ "picker-a", "picker-b", "picker-c", "picker-d", "picker-e", "picker-f" },
+        .rows = 20,
+        .autocomplete_max_visible = 3,
+    };
+    var buf: Buffer = .{};
+    defer buf.deinit(t.allocator);
+    try buf.insert(t.allocator, "/picker-", 100);
+    try buf.complete(t.allocator, opts, 100);
+    try t.expectEqual(6, buf.suggestions.items.len);
+    var storage: [8192]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    var frame: Frame = .{};
+    try frame.draw(&writer, &buf, opts, false);
+    try t.expectEqual(4, frame.height);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), " /picker-c") != null);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), " /picker-d") == null);
+    var small = opts;
+    small.rows = 8;
+    small.autocomplete_max_visible = 20;
+    try t.expectEqual(4, small.suggestionCapacity());
+    try t.expect(buf.moveSuggestion(.page_down, small.suggestionCapacity()));
+    try t.expectEqual(4, buf.selected);
+    writer = Io.Writer.fixed(&storage);
+    frame = .{};
+    try frame.draw(&writer, &buf, small, false);
+    try t.expectEqual(5, frame.height);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), ">/picker-e") != null);
+
+    var backing: [24][256]u8 = undefined;
+    var longest: [24][]const u8 = undefined;
+    for (&backing, &longest, 0..) |*line, *name, i| {
+        @memset(line, 'x');
+        @memcpy(line[0..7], "picker-");
+        line[255] = 'a' + @as(u8, @intCast(i));
+        name.* = line;
+    }
+    var wide = opts;
+    wide.columns = 330;
+    wide.rows = 30;
+    wide.autocomplete_max_visible = 20;
+    wide.commands = &longest;
+    var tall: Buffer = .{};
+    defer tall.deinit(t.allocator);
+    try tall.insert(t.allocator, "/picker-", 1024);
+    try tall.complete(t.allocator, wide, 1024);
+    writer = Io.Writer.fixed(&storage);
+    frame = .{};
+    try frame.draw(&writer, &tall, wide, false);
+    try t.expectEqual(21, frame.height);
+    try t.expect(writer.buffered().len < storage.len);
 }
