@@ -1,5 +1,22 @@
 const std = @import("std");
 
+// An optional developer parity check can use frozen output from the same
+// external oracle. Supplying it never starts Node, and the native parity test
+// still enforces its complete fixture counts and expected values.
+fn parityFixture(
+    b: *std.Build,
+    option: []const u8,
+    description: []const u8,
+    script: []const u8,
+    generated_name: []const u8,
+) std.Build.LazyPath {
+    if (b.option(std.Build.LazyPath, option, description)) |existing| return existing;
+    const reference = b.addSystemCommand(&.{"node"});
+    reference.addFileArg(b.path(script));
+    reference.has_side_effects = true; // recheck the current independent oracle
+    return reference.captureStdOut(.{ .basename = generated_name });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -54,9 +71,6 @@ pub fn build(b: *std.Build) void {
 
     // Developer-only comparison, not a dependency of install, test or check.
     // The JS reference emits data. It never loads upstream code or a package.
-    const reference = b.addSystemCommand(&.{"node"});
-    reference.addFileArg(b.path("tests/grapheme_reference.mjs"));
-    reference.has_side_effects = true; // rerun after a local ICU/Node change
     const parity = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tui/grapheme_reference.zig"),
@@ -65,59 +79,47 @@ pub fn build(b: *std.Build) void {
         }),
     });
     parity.root_module.addAnonymousImport("intl-cases", .{
-        .root_source_file = reference.captureStdOut(.{ .basename = "cases.txt" }),
+        .root_source_file = parityFixture(b, "grapheme-cases", "Replay frozen Unicode 17 grapheme fixture text, without Node", "tests/grapheme_reference.mjs", "cases.txt"),
     });
     b.step("test-grapheme-parity", "Compare Unicode 17 cursor breaks with Node Intl.Segmenter").dependOn(&b.addRunArtifact(parity).step);
 
-    const path_reference = b.addSystemCommand(&.{"node"});
-    path_reference.addFileArg(b.path("tests/path_reference.mjs"));
-    path_reference.has_side_effects = true;
     const path_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/agent/tool_path_reference.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     path_test.root_module.addAnonymousImport("path-cases", .{
-        .root_source_file = path_reference.captureStdOut(.{ .basename = "paths.jsonl" }),
+        .root_source_file = parityFixture(b, "path-cases", "Replay frozen same-platform path/URL fixture JSONL, without Node", "tests/path_reference.mjs", "paths.jsonl"),
     });
     b.step("test-path-parity", "Compare local filename spellings with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(path_test).step);
 
-    const edit_reference = b.addSystemCommand(&.{"node"});
-    edit_reference.addFileArg(b.path("tests/edit_reference.mjs"));
-    edit_reference.has_side_effects = true;
     const edit_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/agent/edit_reference.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     edit_test.root_module.addAnonymousImport("edit-cases", .{
-        .root_source_file = edit_reference.captureStdOut(.{ .basename = "edits.jsonl" }),
+        .root_source_file = parityFixture(b, "edit-cases", "Replay frozen byte-oriented edit fixture JSONL, without Node", "tests/edit_reference.mjs", "edits.jsonl"),
     });
     b.step("test-edit-parity", "Compare byte-level edit output with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(edit_test).step);
 
-    const model_reference = b.addSystemCommand(&.{"node"});
-    model_reference.addFileArg(b.path("tests/model_reference.mjs"));
-    model_reference.has_side_effects = true;
     const model_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/model_search_reference.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     model_test.root_module.addAnonymousImport("model-cases", .{
-        .root_source_file = model_reference.captureStdOut(.{ .basename = "models.jsonl" }),
+        .root_source_file = parityFixture(b, "model-cases", "Replay frozen Unicode/model-search text digest and JSONL, without Node", "tests/model_reference.mjs", "models.jsonl"),
     });
     b.step("test-model-parity", "Compare model searches and all Unicode scalars with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(model_test).step);
 
-    const projection_reference = b.addSystemCommand(&.{"node"});
-    projection_reference.addFileArg(b.path("tests/projection_reference.mjs"));
-    projection_reference.has_side_effects = true;
     const projection_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/projection_reference.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     projection_test.root_module.addAnonymousImport("projection-cases", .{
-        .root_source_file = projection_reference.captureStdOut(.{ .basename = "projections.jsonl" }),
+        .root_source_file = parityFixture(b, "projection-cases", "Replay frozen Pi v3 source/branch projection fixture JSONL, without Node", "tests/projection_reference.mjs", "projections.jsonl"),
     });
     b.step("test-projection-parity", "Compare Pi v3 source and message positions with an offline Node oracle").dependOn(&b.addRunArtifact(projection_test).step);
 
