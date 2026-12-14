@@ -22,11 +22,13 @@ pub const cases = .{
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
+    .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
+    .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
@@ -56,6 +58,23 @@ fn characterJump(ctx: *Case) !void {
     try Case.contains(output, "Ctrl+] then a character jumps forward");
     try Case.contains(output, "multiline jump receipt");
     try Case.contains(output, "direct jump receipt");
+}
+
+fn pageNavigation(ctx: *Case) !void {
+    try ctx.answers(&.{"multiline page receipt"});
+    const paste = "\x1b[200~a🙂bc\none\ntwo\nthree\nfour\nlast\x1b[201~";
+    const keys = paste ++ "\x1b[1;5H\x1b[C\x1b[C\x1b[6~!\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{"a🙂bc\none\ntwo\nthree\nfour\nla!st"});
+    try Case.contains(output, "multiline page receipt");
+}
+
+fn unicodeWordMoves(ctx: *Case) !void {
+    try ctx.answers(&.{"unicode word receipt"});
+    const keys = "alpha\u{a0}bravo\u{3000}charlie\x1b[1;5DX\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{"alpha\u{a0}bravo\u{3000}Xcharlie"});
+    try Case.contains(output, "unicode word receipt");
 }
 
 fn posixExitedTail(ctx: *Case) !void {
