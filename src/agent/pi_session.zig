@@ -39,14 +39,122 @@ pub fn project(gpa: Allocator, raw: []const u8) !Session {
 }
 
 pub fn projectAt(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
-    return convert(gpa, raw, leaf, false);
+    return convert(gpa, raw, leaf, false, null);
 }
 
 pub fn projectTree(gpa: Allocator, raw: []const u8) !Session {
-    return convert(gpa, raw, null, true);
+    return convert(gpa, raw, null, true, null);
 }
 
-fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Session {
+/// Source-to-message provenance for a single Pi context. Source ordinals
+/// count records after the header, not physical lines. Entries do not retain
+/// payloads, unprojected siblings, old replacements or hidden reasoning.
+pub const Context = struct {
+    memory: std.heap.ArenaAllocator,
+    entries: []const Entry = &.{},
+    selected_leaf: ?[]const u8 = null,
+    /// Optional historical descriptors. These do not configure a provider.
+    model: ?Model = null,
+    thinking_level: []const u8 = "off",
+
+    pub const Model = struct { provider: []const u8, model_id: []const u8 };
+
+    pub const Entry = struct {
+        id: []const u8,
+        kind: []const u8,
+        source_index: usize,
+        edit_id: ?[]const u8,
+        message_index: ?usize,
+    };
+
+    pub fn deinit(self: *Context) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+const Edit = struct {
+    id: []const u8,
+    replacement: Value,
+};
+
+const Edits = std.StringHashMapUnmanaged(Edit);
+
+fn removed(edits: *const Edits, id: []const u8) bool {
+    return if (edits.get(id)) |edit| edit.replacement == .null else false;
+}
+
+/// Takes an uninitialized output. On success, deinit both the returned
+/// session and the context; on failure no output needs to be freed.
+pub fn explain(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, context: *Context) !Session {
+    if (raw.len > Session.max_session_bytes) return error.SessionTooLarge;
+    context.* = .{ .memory = std.heap.ArenaAllocator.init(gpa) };
+    errdefer context.deinit();
+    return convert(gpa, raw, leaf, false, context);
+}
+
+fn descriptor(obj: Value, key: []const u8) ?[]const u8 {
+    const value = string(obj, key) catch return null;
+    return if (@import("session.zig").validLabel(value)) value else null;
+}
+
+fn modelDescriptor(obj: Value, key: []const u8) ?Context.Model {
+    return .{
+        .provider = descriptor(obj, "provider") orelse return null,
+        .model_id = descriptor(obj, key) orelse return null,
+    };
+}
+
+fn record(context: *Context, session: *const Session, branch: []const Row, start: usize, latest: ?usize, edits: *const Edits, index: *const std.StringHashMapUnmanaged(usize)) !void {
+    const a = context.memory.allocator();
+    if (branch.len != 0) context.selected_leaf = try a.dupe(u8, branch[branch.len - 1].id);
+    // Settings follow the entire selected ancestry, including the portion
+    // summarized by a later checkpoint. Copy only the final labels. Never
+    // use archive metadata to select or authorize a model.
+    var thinking: []const u8 = "off";
+    var model: ?Context.Model = null;
+    for (branch) |row| {
+        if (eq(row.kind, "thinking_level_change")) {
+            thinking = descriptor(row.data, "thinkingLevel") orelse "off";
+        } else if (eq(row.kind, "model_change")) {
+            model = modelDescriptor(row.data, "modelId");
+        } else if (eq(row.kind, "message")) {
+            const msg = row.data.object.get("message") orelse continue;
+            if (eq(descriptor(msg, "role") orelse "", "assistant")) model = modelDescriptor(msg, "model");
+        }
+    }
+    context.thinking_level = try a.dupe(u8, thinking);
+    if (model) |m| context.model = .{ .provider = try a.dupe(u8, m.provider), .model_id = try a.dupe(u8, m.model_id) };
+    const entries = try a.alloc(Context.Entry, branch.len - start);
+    var next: usize = 0;
+    var retained: usize = 0;
+    for (0..entries.len) |i| {
+        // The newest checkpoint moves to the front. Older checkpoints in
+        // its retained range remain in the source view but emit no message.
+        const pos = if (latest) |last| if (i == 0) last else if (start + i <= last) start + i - 1 else start + i else start + i;
+        const row = branch[pos];
+        if (latest) |last| {
+            if (pos < last and eq(row.kind, "message") and eq(try string(try field(row.data, "message"), "role"), "system")) continue;
+        }
+        const entry = &entries[retained];
+        retained += 1;
+        const projected = next < session.entries.items.len and eq(session.entries.items[next].id, row.id);
+        const editable = eq(row.kind, "message") or eq(row.kind, "custom_message") or eq(row.kind, "branch_summary") or eq(row.kind, "compaction");
+        const edit = if (editable) edits.get(row.id) else null;
+        entry.* = .{
+            .id = try a.dupe(u8, row.id),
+            .kind = try a.dupe(u8, row.kind),
+            .source_index = index.get(row.id).?,
+            .edit_id = if (edit) |e| try a.dupe(u8, e.id) else null,
+            .message_index = if (projected) next else null,
+        };
+        if (projected) next += 1;
+    }
+    if (next != session.entries.items.len) return error.InvalidSession;
+    context.entries = entries[0..retained];
+}
+
+fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, context: ?*Context) !Session {
     var temp = std.heap.ArenaAllocator.init(gpa);
     defer temp.deinit();
     const arena = temp.allocator();
@@ -147,16 +255,23 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
                 }
             } else return error.InvalidCompaction;
         }
-        try addSummary(&session, arena, branch.items[i], "Compaction", try string(compaction, "summary"));
     }
     // Only edits in the retained context apply; latest edit for a target wins.
-    var edits: std.StringHashMapUnmanaged(Value) = .empty;
+    var edits: Edits = .empty;
     var reset_at = last_compaction;
     for (branch.items[start..], start..) |row, i| {
         if (eq(row.kind, "context_edit")) {
             reset_at = i;
-            try edits.put(arena, try string(row.data, "targetId"), try field(row.data, "replacement"));
+            try edits.put(arena, try string(row.data, "targetId"), .{
+                .id = row.id,
+                .replacement = try field(row.data, "replacement"),
+            });
         }
+    }
+    if (last_compaction) |i| {
+        const checkpoint = branch.items[i];
+        if (!removed(&edits, checkpoint.id))
+            try addSummary(&session, arena, checkpoint, "Compaction", try string(checkpoint.data, "summary"));
     }
     for (branch.items[start..], start..) |row, i| {
         // Parents have been seen already. Discarding inert metadata collapses
@@ -166,7 +281,9 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
             break :blk retained[i];
         } else session.lastEntryId();
         if (eq(row.kind, "branch_summary")) {
-            try addSummary(&session, arena, row, "Branch", try string(row.data, "summary"));
+            if (removed(&edits, row.id)) continue;
+            const summary = try string(row.data, "summary");
+            if (summary.len != 0) try addSummary(&session, arena, row, "Branch", summary);
             continue;
         }
         const custom = eq(row.kind, "custom_message");
@@ -190,6 +307,7 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
             }
         }
         if (eq(role, "bashExecution")) {
+            if (removed(&edits, row.id)) continue;
             if (message.object.get("excludeFromContext")) |v| {
                 if (v != .bool) return error.InvalidSession;
                 if (v.bool) continue;
@@ -198,10 +316,12 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
             try addSummary(&session, arena, row, "Past shell output", try string(message, "output"));
             continue;
         }
-        const content = if (edits.get(row.id)) |replacement| blk: {
-            if (replacement == .null) continue;
-            break :blk try field(replacement, "content");
-        } else try field(message, "content");
+        const content = if (edits.get(row.id)) |edit| editing: {
+            if (edit.replacement == .null) continue;
+            const value = try field(edit.replacement, "content");
+            if (value != .array and value != .string) return error.InvalidSession;
+            break :editing value;
+        } else message.object.get("content") orelse Value.null;
         const reset = message.object.get("piZigContextReset") orelse Value{ .bool = false };
         if (reset != .bool) return error.InvalidSession;
         // A retained pre-compaction response, or an edited prefix, no
@@ -221,6 +341,7 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Sess
         const active = retained[retained.len - 1] orelse return error.NoActiveMessage;
         try session.setTip(active);
     }
+    if (context) |dest| try record(dest, &session, branch.items, start, last_compaction, &edits, &index);
     session.dirty = false;
     return session;
 }
@@ -261,7 +382,9 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
                 return error.UnsupportedContentBlock;
             }
         }
-    } else return error.InvalidSession;
+    } else if (content != .null) return error.InvalidSession;
+    // Legacy Pi records sometimes have absent or null content. They retain
+    // their identity and message position, with no synthesized visible text.
     if (calls.written().len > 0) try calls.writer.writeByte(']');
     const usage_known = msg.object.get("piZigUsageKnown") orelse Value{ .bool = true };
     const time_known = msg.object.get("piZigTimestampKnown") orelse Value{ .bool = true };

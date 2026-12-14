@@ -95,6 +95,19 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test-edit-parity", "Compare byte-level edit output with a Node Unicode 17 oracle").dependOn(&b.addRunArtifact(edit_test).step);
 
+    const projection_reference = b.addSystemCommand(&.{"node"});
+    projection_reference.addFileArg(b.path("tests/projection_reference.mjs"));
+    projection_reference.has_side_effects = true;
+    const projection_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/projection_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    projection_test.root_module.addAnonymousImport("projection-cases", .{
+        .root_source_file = projection_reference.captureStdOut(.{ .basename = "projections.jsonl" }),
+    });
+    b.step("test-projection-parity", "Compare Pi v3 source and message positions with an offline Node oracle").dependOn(&b.addRunArtifact(projection_test).step);
+
     // Supply an official, unmodified NormalizationTest.txt on demand.
     // This step is not a dependency of test or install.
     const nfd_step = b.step("test-normalization", "Check NFD, NFC, NFKD and NFKC against Unicode 17.0.0");

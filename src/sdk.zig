@@ -448,6 +448,31 @@ pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !Histo
     return History.snapshot(gpa, &loaded, .{ .after = null });
 }
 
+/// Single-branch projection of a Pi JSONL archive. Entries map retained
+/// source IDs to the history produced in this same parse. The selected
+/// source leaf can differ from the last projected message. Both snapshots
+/// are independently owned by this result. Never print raw IDs unescaped.
+pub const PiProjection = struct {
+    context: @import("agent/pi_session.zig").Context,
+    history: History,
+
+    pub fn deinit(self: *PiProjection) void {
+        self.context.deinit();
+        self.history.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn inspectPiProjection(gpa: Allocator, bytes: []const u8, leaf_id: ?[]const u8) !PiProjection {
+    const pi = @import("agent/pi_session.zig");
+    var context: pi.Context = undefined;
+    var loaded = try pi.explain(gpa, bytes, leaf_id, &context);
+    defer loaded.deinit();
+    errdefer context.deinit();
+    const history = try History.snapshot(gpa, &loaded, .{ .after = null });
+    return .{ .context = context, .history = history };
+}
+
 /// Header metadata from the configured project directory, newest first.
 /// No transcript, subscription, or live handle is retained. Names and paths
 /// are untrusted data, not commands. The snapshot owns all of its strings.
@@ -2227,4 +2252,89 @@ test "incremental history copies no bytes from earlier large messages" {
     try t.expectEqualStrings("after", tail.entries[0].content);
     try t.expectEqualStrings("m1", tail.entries[0].parent_id.?);
     try t.expectEqual(0, mock.index);
+}
+
+const projection_fixture =
+    \\{"type":"session","id":"t","version":3,"cwd":"/foreign"}
+    \\{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"forgotten"}}
+    \\{"type":"message","id":"sibling","parentId":"a","message":{"role":"assistant","content":"not on this branch"}}
+    \\{"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"superseded"}}
+    \\{"type":"message","id":"c","parentId":"b","message":{"role":"system","content":"do not import"}}
+    \\{"type":"custom","id":"d","parentId":"c","data":"unseen"}
+    \\{"type":"compaction","id":"e","parentId":"d","firstKeptEntryId":"a","summary":"ignored"}
+    \\{"type":"message","id":"f","parentId":"e","message":{"role":"assistant","content":null}}
+    \\{"type":"compaction","id":"g","parentId":"f","firstKeptEntryId":"b","summary":"final"}
+    \\{"type":"context_edit","id":"h","parentId":"g","targetId":"b","replacement":{"content":"intermediate"}}
+    \\{"type":"context_edit","id":"i","parentId":"h","targetId":"b","replacement":{"content":"edited"}}
+    \\{"type":"custom_message","id":"j","parentId":"i","customType":"note","display":true}
+    \\{"type":"context_edit","id":"k","parentId":"j","targetId":"j","replacement":null}
+;
+
+test "Pi projection owns source IDs, last edit IDs and visible message positions" {
+    const t = std.testing;
+    const source = try t.allocator.dupe(u8, projection_fixture);
+    defer t.allocator.free(source);
+    var result = try inspectPiProjection(t.allocator, source, null);
+    defer result.deinit();
+    @memset(source, 'x');
+    try t.expectEqualStrings("k", result.context.selected_leaf.?);
+    try t.expectEqualStrings("f", result.history.leaf.?);
+    try t.expectEqual(@as(usize, 3), result.history.entries.len);
+    try t.expectEqualStrings("[Compaction summary]\nfinal", result.history.entries[0].content);
+    try t.expectEqualStrings("edited", result.history.entries[1].content);
+    try t.expectEqualStrings("", result.history.entries[2].content);
+    const ctx = result.context.entries;
+    try t.expectEqual(@as(usize, 9), ctx.len);
+    const source_positions = [_]usize{ 7, 2, 4, 5, 6, 8, 9, 10, 11 };
+    const messages = [_]?usize{ 0, 1, null, null, 2, null, null, null, null };
+    for (ctx, "gbdefhijk", source_positions, messages) |entry, id, pos, message| {
+        try t.expectEqualStrings(&.{id}, entry.id);
+        try t.expectEqual(pos, entry.source_index);
+        try t.expectEqual(message, entry.message_index);
+        if (message) |i| try t.expectEqualStrings(entry.id, result.history.entries[i].id);
+    }
+    try t.expectEqualStrings("i", ctx[1].edit_id.?);
+    try t.expectEqualStrings("k", ctx[7].edit_id.?);
+    try t.expectEqualStrings("custom", ctx[2].kind);
+
+    var sibling = try inspectPiProjection(t.allocator, projection_fixture, "sibling");
+    defer sibling.deinit();
+    try t.expectEqual(@as(usize, 2), sibling.context.entries.len);
+    try t.expectEqualStrings("not on this branch", sibling.history.entries[1].content);
+    var early = try inspectPiProjection(t.allocator, projection_fixture, "j");
+    defer early.deinit();
+    try t.expectEqualStrings("", early.history.entries[3].content);
+    try t.expect(early.context.entries[7].edit_id == null);
+    try t.expectError(error.UnknownEntry, inspectPiProjection(t.allocator, projection_fixture, "no"));
+}
+
+test "Pi projection reads model changes along the whole branch, even before the kept range" {
+    const t = std.testing;
+    const data =
+        \\{"type":"session","id":"t","version":3,"cwd":"/irrelevant"}
+        \\{"type":"thinking_level_change","id":"q","parentId":null,"thinkingLevel":"minimal"}
+        \\{"type":"model_change","id":"m","parentId":"q","provider":"mock","modelId":"earlier"}
+        \\{"type":"message","id":"s","parentId":"m","message":{"role":"assistant","model":"sibling","provider":"external"}}
+        \\{"type":"message","id":"t","parentId":"m","message":{"role":"user","content":"kept"}}
+        \\{"type":"compaction","id":"u","parentId":"t","firstKeptEntryId":"t","summary":"new"}
+    ;
+    var current = try inspectPiProjection(t.allocator, data, null);
+    defer current.deinit();
+    try t.expectEqualStrings("minimal", current.context.thinking_level);
+    try t.expectEqualStrings("earlier", current.context.model.?.model_id);
+    try t.expectEqualStrings("mock", current.context.model.?.provider);
+    try t.expectEqual(@as(usize, 2), current.context.entries.len);
+    var previous = try inspectPiProjection(t.allocator, data, "s");
+    defer previous.deinit();
+    try t.expectEqualStrings("sibling", previous.context.model.?.model_id);
+    try t.expectEqualStrings("external", previous.context.model.?.provider);
+}
+
+fn allocationProjection(a: Allocator) !void {
+    var result = try inspectPiProjection(a, projection_fixture, null);
+    defer result.deinit();
+}
+
+test "Pi projection cleans up fully after interrupted allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProjection, .{});
 }

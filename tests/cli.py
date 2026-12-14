@@ -339,6 +339,36 @@ class Cli(unittest.TestCase):
         self.assertEqual(forked[0]["id"], "New.1")
         self.assertEqual(source.read_bytes(), before)
 
+    def test_pi_projection_missing_content_null_edits_and_compaction_positions(self):
+        archive = self.root / "projection.jsonl"
+        rows = [
+            dict(type="session", version=3, id="pi", cwd="/archive"),
+            dict(type="message", id="a", parentId=None, message={"role": "user"}),
+            dict(type="message", id="b", parentId="a", message={"role": "assistant", "content": None}),
+            dict(type="branch_summary", id="c", parentId="b", summary="hidden branch"),
+            dict(type="compaction", id="d", parentId="c", summary="hidden checkpoint", firstKeptEntryId="a"),
+            dict(type="message", id="e", parentId="d", message={"role": "bashExecution", "output": "hidden shell"}),
+            dict(type="context_edit", id="f", parentId="e", targetId="c", replacement=None),
+            dict(type="context_edit", id="g", parentId="f", targetId="d", replacement=None),
+            dict(type="context_edit", id="h", parentId="g", targetId="e", replacement=None),
+            dict(type="branch_summary", id="i", parentId="h", summary=""),
+            dict(type="context_edit", id="j", parentId="i", targetId="a", replacement={"content": "restored"}),
+        ]
+        self.markdown(archive, "\n".join(map(json.dumps, rows)))
+        before = archive.read_bytes()
+        self.pi("--export-jsonl", archive, "out.jsonl", mock=False)
+        result = self.rows(self.root / "out.jsonl")
+        self.assertEqual([item["id"] for item in result[1:]], ["a", "b"])
+        self.assertIn("restored", json.dumps(result))
+        self.assertNotIn("hidden", json.dumps(result))
+        self.assertEqual(archive.read_bytes(), before)
+        for invalid in ({}, {"content": None}, {"content": False}):
+            rows[-1]["replacement"] = invalid
+            self.markdown(archive, "\n".join(map(json.dumps, rows)))
+            failed = self.pi("--export-jsonl", archive, "bad.jsonl", mock=False, ok=False)
+            self.assertIn("InvalidSession", failed.stderr)
+            self.assertFalse((self.root / "bad.jsonl").exists())
+
     def test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append(self):
         source = self.root / "rows.jsonl"
         stamp = "2024-02-29T20:07:13.129Z"
