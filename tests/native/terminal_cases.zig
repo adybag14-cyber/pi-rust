@@ -8,6 +8,8 @@ const Endpoint = @import("loopback.zig");
 
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
+    .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
+    .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
@@ -15,6 +17,7 @@ pub const cases = .{
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
+    .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
@@ -57,11 +60,57 @@ fn conptyUnicode(ctx: *Case) !void {
     try Case.contains(output, "\x1b[?1049l");
 }
 
+fn suggestionsBeforeArguments(ctx: *Case) !void {
+    try ctx.write("agent/prompts/flavor-a.md", "First $1");
+    try ctx.write("agent/prompts/flavor-b.md", "Second $1");
+    try ctx.answers(&.{"completion fixture reply"});
+    const original = "/flav  juice";
+    const keys = original ++ "\x1b[D" ** (original.len - "/flav".len) ++ "\t\x1b[B\r\r/quit\r";
+    _ = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{"Second juice"});
+}
+
 fn suggestions(ctx: *Case) !void {
     try ctx.write("agent/prompts/flavor-a.md", "First $1");
     try ctx.write("agent/prompts/flavor-b.md", "Second $1");
     _ = try run(ctx, "/flav\t\x1b[B\rjuice\r" ++ "/lo\t\x1b[B\r\x03" ++ "/quit\r", false);
     try ctx.expectUsers("windows.jsonl", &.{"Second juice"});
+}
+
+fn bomProfileSettings(ctx: *Case) !void {
+    const bom = "\xef\xbb\xbf";
+    const profile = bom ++ "{\"enableSkillCommands\":false}";
+    const project = bom ++ "{\"enableSkillCommands\":true}";
+    const content = "A harmless local BOM profile fixture.";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write(".pi/settings.json", project);
+    try ctx.write("agent/skills/bom-profile-fixture/SKILL.md", "---\ndescription: Offline BOM profile coverage\n---\n" ++ content);
+    try ctx.answers(&.{"offline UTF-8 BOM profile reply"});
+    const keys = "/skill:bom-pro\t\r/quit\r";
+    const untrusted = try checkTerm(try terminal.run(ctx, .{ .keys = keys, .session = "bom-untrusted.jsonl" }));
+    try Case.contains(untrusted, "UnknownSkill");
+    try Case.absent(untrusted, "offline UTF-8 BOM profile reply");
+    const trusted = try checkTerm(try terminal.run(ctx, .{ .keys = keys, .session = "bom-trusted.jsonl", .flags = &.{"--approve"} }));
+    try Case.absent(trusted, "UnknownSkill");
+    try Case.contains(trusted, "offline UTF-8 BOM profile reply");
+    try Case.contains(try ctx.read("bom-trusted.jsonl"), content);
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(project, try ctx.read(".pi/settings.json"));
+}
+
+fn editorPadding(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"editorPaddingX\":3}");
+    try ctx.answers(&.{"offline padded editor fixture"});
+    const output = try run(ctx, "a界b\x1b[D!\r/quit\r", false);
+    try Case.contains(output, "   > ");
+    try ctx.expectUsers("windows.jsonl", &.{"a界!b"});
+    const plain = try ctx.pi(&.{ "--no-session", "--no-tools", "-p", "plain fixture prompt" }, .{});
+    try Case.expectLine(plain.stdout, "offline padded editor fixture");
+    try Case.absent(plain.stdout, "   > ");
 }
 
 fn settings(ctx: *Case) !void {

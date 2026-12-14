@@ -33,6 +33,23 @@ pub const History = struct {
     }
 };
 
+// Preserve a twelve-column editing area and use at most a three-cell margin.
+test "fullscreen editor margins keep the content area bounded" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), horizontalPadding(7, 3));
+    try t.expectEqual(@as(usize, 0), horizontalPadding(12, 3));
+    try t.expectEqual(@as(usize, 1), horizontalPadding(14, 3));
+    try t.expectEqual(@as(usize, 3), horizontalPadding(20, 999));
+    var storage: [160]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    try Buffer.drawRowPadded(&writer, "wide界", 7, 20, "> ", false, 3);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), "   > wide界") != null);
+}
+
+pub fn horizontalPadding(columns: usize, requested: usize) usize {
+    return @min(@min(requested, 3), (columns -| 12) / 2);
+}
+
 pub const Options = struct {
     history: *const History,
     commands: []const []const u8,
@@ -41,6 +58,7 @@ pub const Options = struct {
     bindings: keys.Bindings = .{},
     initial_literal: ?[]const u8 = null,
     autocomplete_max_visible: usize = 4,
+    editor_padding_x: usize = 0,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -176,17 +194,25 @@ const Buffer = struct {
         try self.insert(a, line, budget);
     }
 
+    fn commandWordEnd(self: *const Buffer) usize {
+        return std.mem.indexOfAny(u8, self.bytes.items, " \t") orelse self.bytes.items.len;
+    }
+
     fn complete(self: *Buffer, a: Allocator, opts: Options, budget: usize) !void {
         const show = opts.suggestionCapacity() != 0;
         self.suggestions.clearRetainingCapacity();
         self.selected = 0;
         const text = self.bytes.items;
-        if (self.literal or self.masked or self.cursor != text.len or text.len < @as(usize, if (show) 1 else 2) or text[0] != '/') return;
-        const prefix = text[1..];
+        const word_end = self.commandWordEnd();
+        if (self.literal or self.masked or self.cursor != word_end or word_end < @as(usize, if (show) 1 else 2) or text[0] != '/') return;
+        const has_arguments = word_end < text.len;
+        const prefix = text[1..word_end];
         var common: ?[]const u8 = null;
         var matches: usize = 0;
         for (opts.commands) |name| {
             if (name.len == 0 or name.len > 256 or !std.mem.startsWith(u8, name, prefix)) continue;
+            // Do not reinterpret existing arguments as authentication data.
+            if (has_arguments and (eq(name, "login") or eq(name, "logout"))) continue;
             for (name) |b| {
                 if (b < 33 or b > 126) break;
             } else {
@@ -200,22 +226,31 @@ const Buffer = struct {
             }
         }
         if (common) |found| {
+            const new_bytes = found.len - prefix.len + @as(usize, @intFromBool(matches == 1 and !has_arguments));
+            if (new_bytes > budget -| text.len) return error.LineTooLong;
             try self.insert(a, found[prefix.len..], budget);
             if (matches == 1) {
                 self.suggestions.clearRetainingCapacity();
-                try self.insert(a, " ", budget);
+                if (has_arguments) self.cursor = next(self.bytes.items, self.cursor) else try self.insert(a, " ", budget);
             }
         }
     }
 
     fn accept(self: *Buffer, a: Allocator, budget: usize) !void {
-        // A highlighted name first becomes editable input; never dispatch
-        // it directly. This matters for /login, /logout and local actions.
+        // Only edit the visible command token; an explicit subsequent Enter
+        // is required to execute it. Never rewrite its original arguments.
         const name = self.suggestions.items[self.selected];
         self.suggestions.clearRetainingCapacity();
-        self.cut(1, self.bytes.items.len);
+        const word_end = self.commandWordEnd();
+        if (self.cursor != word_end or word_end == 0 or self.bytes.items[0] != '/' or self.literal or self.masked) return;
+        const has_arguments = word_end < self.bytes.items.len;
+        if (has_arguments and (eq(name, "login") or eq(name, "logout"))) return;
+        const preserved = 1 + self.bytes.items.len - word_end;
+        const new_bytes = name.len + @as(usize, @intFromBool(!has_arguments));
+        if (new_bytes > budget -| preserved) return error.LineTooLong;
+        self.cut(1, word_end);
         try self.insert(a, name, budget);
-        try self.insert(a, " ", budget);
+        if (has_arguments) self.cursor = next(self.bytes.items, self.cursor) else try self.insert(a, " ", budget);
     }
 
     fn moveSuggestion(self: *Buffer, action: Action, page: usize) bool {
@@ -240,12 +275,23 @@ const Buffer = struct {
     // Reserve a conservative two cells per non-ASCII scalar. Saving the
     // actual cursor avoids trying to infer grapheme widths for repositioning.
     fn draw(self: *const Buffer, writer: *Io.Writer, columns: usize, block: bool) !void {
-        return drawRow(writer, self.bytes.items, self.cursor, columns, if (self.literal or block) "| " else "> ", self.masked);
+        return self.drawPadded(writer, columns, block, 0);
+    }
+
+    fn drawPadded(self: *const Buffer, writer: *Io.Writer, columns: usize, block: bool, padding: usize) !void {
+        return drawRowPadded(writer, self.bytes.items, self.cursor, columns, if (self.literal or block) "| " else "> ", self.masked, padding);
     }
 
     fn drawRow(writer: *Io.Writer, text: []const u8, at: ?usize, columns: usize, prefix: []const u8, masked: bool) !void {
+        return drawRowPadded(writer, text, at, columns, prefix, masked, 0);
+    }
+
+    fn drawRowPadded(writer: *Io.Writer, text: []const u8, at: ?usize, raw_columns: usize, prefix: []const u8, masked: bool, requested_padding: usize) !void {
         try writer.writeAll("\r\x1b[2K");
+        const padding = horizontalPadding(raw_columns, requested_padding);
+        const columns = raw_columns - 2 * padding;
         if (columns < 8) return;
+        try writer.writeAll("   "[0..padding]);
         try writer.writeAll(prefix);
         if (masked) {
             const hidden = "/login [hidden]";
@@ -407,22 +453,22 @@ const Frame = struct {
             }
             if (matches > 0 and i > 0) {
                 const index = first_match + i - 1;
-                try Buffer.drawRow(writer, buf.suggestions.items[index], null, opts.columns, if (index == buf.selected) ">/" else " /", false);
+                try Buffer.drawRowPadded(writer, buf.suggestions.items[index], null, opts.columns, if (index == buf.selected) ">/" else " /", false, opts.editor_padding_x);
                 continue;
             }
             // Paint the active row after all scrolling has finished.
             const bound = if (i == above) end else lineEnd(text, pos);
             if (i != above) {
                 const prefix: []const u8 = if (i == 0 and top > 0) "^ " else if (i + 1 == height and bottom < text.len) "v " else ": ";
-                try Buffer.drawRow(writer, text[pos..bound], null, opts.columns, prefix, false);
+                try Buffer.drawRowPadded(writer, text[pos..bound], null, opts.columns, prefix, false, opts.editor_padding_x);
             }
             pos = bound + 1;
         }
         if (total - 1 > above) try writer.print("\x1b[{d}A", .{total - 1 - above});
         if (height == 1 or matches > 0) {
-            try buf.draw(writer, opts.columns, block);
+            try buf.drawPadded(writer, opts.columns, block, opts.editor_padding_x);
         } else {
-            try Buffer.drawRow(writer, text[start..end], buf.cursor - start, opts.columns, "| ", false);
+            try Buffer.drawRowPadded(writer, text[start..end], buf.cursor - start, opts.columns, "| ", false, opts.editor_padding_x);
         }
         self.* = .{ .height = height, .above = above };
     }
@@ -918,6 +964,49 @@ test "literal cluster movement preserves bytes and login-safe viewport clipping"
     const cluster = "a" ++ "\u{301}" ** 150;
     try Buffer.drawRow(&w, cluster ++ "!", cluster.len + 1, 20, "> ", false);
     try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "<!"));
+}
+
+test "slash completion preserves an existing argument tail and needs selection" {
+    const t = std.testing;
+    const opts = Options{
+        .history = &.{},
+        .commands = &.{ "flavor-a", "flavor-b", "login" },
+        .rows = 24,
+    };
+    var buf: Buffer = .{};
+    defer buf.deinit(t.allocator);
+    try buf.insert(t.allocator, "/flav   blue café", 128);
+    buf.cursor = "/flav".len;
+    try buf.complete(t.allocator, opts, 128);
+    try t.expectEqual(@as(usize, 2), buf.suggestions.items.len);
+    try t.expectEqualStrings("/flavor-   blue café", buf.bytes.items);
+    buf.selected = 1;
+    try buf.accept(t.allocator, 128);
+    try t.expectEqualStrings("/flavor-b   blue café", buf.bytes.items);
+    try t.expectEqual(@as(usize, "/flavor-b ".len), buf.cursor);
+
+    buf.cut(0, buf.bytes.items.len);
+    try buf.insert(t.allocator, "/flavor-a\tα", 128);
+    buf.cursor = "/flavor-a".len;
+    try buf.complete(t.allocator, opts, 128);
+    try t.expectEqualStrings("/flavor-a\tα", buf.bytes.items);
+    try t.expectEqual(@as(usize, "/flavor-a\t".len), buf.cursor);
+    try t.expectEqual(@as(usize, 0), buf.suggestions.items.len);
+
+    buf.cut(0, buf.bytes.items.len);
+    try buf.insert(t.allocator, "/flavor-a \u{301}juice", 128);
+    buf.cursor = "/flavor-a".len;
+    try buf.complete(t.allocator, opts, 128);
+    try t.expectEqualStrings("/flavor-a \u{301}juice", buf.bytes.items);
+    try t.expectEqual(@as(usize, "/flavor-a \u{301}".len), buf.cursor);
+    try t.expect(clusters.boundary(buf.bytes.items, buf.cursor));
+
+    buf.cut(0, buf.bytes.items.len);
+    try buf.insert(t.allocator, "/lo fixture-argument", 128);
+    buf.cursor = "/lo".len;
+    try buf.complete(t.allocator, opts, 128);
+    try t.expectEqual(@as(usize, 0), buf.suggestions.items.len);
+    try t.expectEqualStrings("/lo fixture-argument", buf.bytes.items);
 }
 
 test "autocomplete viewport respects preference and terminal capacity" {
