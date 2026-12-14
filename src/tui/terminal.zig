@@ -47,6 +47,21 @@ pub fn writeConsole(bytes: []const u8) !void {
     }
 }
 
+// Darwin's public ioctl declaration takes unsigned long, not the common
+// libc wrapper's c_int. Pass the actual winsize pointer through its C varargs.
+// See XNU bsd/sys/ioctl.h and bsd/sys/ttycom.h.
+const Darwin = struct {
+    extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+    fn dimensions(fd: c_int, size: *std.posix.winsize) bool {
+        while (true) switch (std.posix.errno(ioctl(fd, std.posix.T.IOCGWINSZ, size))) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        };
+    }
+};
+
 const Posix = struct {
     saved: std.posix.termios,
     columns: usize,
@@ -69,11 +84,18 @@ const Posix = struct {
         next.cc[@intFromEnum(std.posix.V.TIME)] = 0;
 
         var size = std.mem.zeroes(std.posix.winsize);
-        _ = io.operate(.{ .device_io_control = .{
-            .file = .stdout(),
-            .code = std.posix.T.IOCGWINSZ,
-            .arg = &size,
-        } }) catch return null;
+        // Query the actual editor tty. Keep the compact layout on failure
+        // instead of reading an undefined ioctl result or assuming 24 rows.
+        if (os == .macos) {
+            if (!Darwin.dimensions(handle, &size)) size = std.mem.zeroes(std.posix.winsize);
+        } else {
+            const result = io.operate(.{ .device_io_control = .{
+                .file = .stdin(),
+                .code = std.posix.T.IOCGWINSZ,
+                .arg = &size,
+            } }) catch return null;
+            if (result.device_io_control < 0) size = std.mem.zeroes(std.posix.winsize);
+        }
         std.posix.tcsetattr(handle, .NOW, next) catch return null;
         return .{ .saved = saved, .columns = if (size.col > 0) size.col else 80, .rows = @max(1, size.row) };
     }

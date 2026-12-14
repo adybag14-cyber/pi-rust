@@ -330,8 +330,13 @@ class Cli(unittest.TestCase):
         self.assertNotIn("other private branch", json.dumps(messages))
         self.pi("--session-leaf", "picked", "--fork", str(source), "--session-id", "New.1", "-p", "more")
         target, = self.store.glob("*.jsonl")
-        self.assertNotIn("private", target.read_text())
-        self.assertEqual(self.rows(target)[0]["id"], "New.1")
+        forked = self.rows(target)
+        # /private/var is the real temp directory on macOS. Validate the
+        # entire source path, then check every other field for sibling text.
+        self.assertEqual(Path(forked[0].pop("parentSession")), source)
+        self.assertNotIn("private", json.dumps(forked))
+        self.assertIn("edited only here", json.dumps(forked))
+        self.assertEqual(forked[0]["id"], "New.1")
         self.assertEqual(source.read_bytes(), before)
 
     def test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append(self):
@@ -753,6 +758,7 @@ class Cli(unittest.TestCase):
             master, slave = pty.openpty()
             if hasattr(termios, "tcsetwinsize"):
                 termios.tcsetwinsize(slave, (24, 80))
+                self.assertEqual(termios.tcgetwinsize(slave), (24, 80))
             else:  # Python 3.10
                 import fcntl
                 import struct
