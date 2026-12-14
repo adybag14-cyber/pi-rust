@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
     .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
+    .{ "test_fullscreen_ascii_word_punctuation_matches_the_native_oracle", asciiWordNavigation },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -89,6 +90,15 @@ fn wordDeletion(ctx: *Case) !void {
     try Case.contains(output, "forward word receipt");
     try Case.contains(output, "backward word receipt");
     try Case.contains(output, "separator receipt");
+}
+
+fn asciiWordNavigation(ctx: *Case) !void {
+    try ctx.answers(&.{ "dash boundary", "numeric punctuation", "underscore run", "punctuation run" });
+    const keys = "hello-world\x01\x1bf!\r" ++ "v2.5_release\x01\x1bf#\r" ++
+        "__--x\x01\x1bf=\r" ++ "hi!_?\x1bb~\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{ "hello!-world", "v2#.5_release", "__=--x", "hi~!_?" });
+    try Case.contains(output, "punctuation run");
 }
 
 fn posixExitedTail(ctx: *Case) !void {
