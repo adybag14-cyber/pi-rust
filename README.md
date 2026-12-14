@@ -120,6 +120,27 @@ For an in-memory caller, see [the SDK example](examples/embedded.zig). `pi.sdk.s
 
 Search uses Unicode 17 default lowercase mappings. It keeps Unicode scalars intact even when a UTF-16 matcher could join unrelated surrogate halves. Deterministic ASCII-folded byte ordering is not locale-aware collation. To check the generated tables and compare with an independent offline Node Unicode 17 reference, run `zig build tools -- model-words /path/to/ucd` and `zig build test-model-parity -j1 --summary all`.
 
+### Set model-specific local defaults
+
+Pi-style settings can assign prompt-guidance levels and local context budgets to exact provider/model IDs:
+
+```json
+{
+  "defaultThinkingLevel": "medium",
+  "modelThinkingLevels": { "openai/gpt-4o": "high" },
+  "compaction": {
+    "contextWindow": 16000,
+    "reserveTokens": 3000,
+    "keepRecentTokens": 5000,
+    "modelOverrides": {
+      "openai/gpt-4o": { "reserveTokens": 2000, "keepRecentTokens": 3000 }
+    }
+  }
+}
+```
+
+An explicit thinking option or scope suffix takes precedence over the model entry, then the ordinary default. Deliberate model changes recompute the defaults for that model; an override never modifies the stored settings or switches providers. Model-specific compaction budgets fall back field by field and do not enable auto-compaction. Global values are used unless a project is explicitly trusted, in which case its model entries can override individual fields. Prompt guidance is not guaranteed server-side reasoning effort. The context estimate and extractive summary are local, not provider tokenization or upstream model-based compaction.
+
 ### Explain a model reference without running it
 
 ```sh

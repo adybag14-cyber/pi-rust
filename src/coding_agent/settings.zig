@@ -9,6 +9,15 @@ const Value = std.json.Value;
 
 /// Earendil Pi's startup list; --tools '*' opts into all native tools.
 pub const default_tools = [_][]const u8{ "read", "bash", "edit", "write" };
+/// Data-only model preferences keyed by the exact Pi provider/model ID.
+pub const ModelPreference = struct {
+    thinking: ?[]const u8 = null,
+    reserve_tokens: ?usize = null,
+    keep_recent_tokens: ?usize = null,
+};
+
+const max_model_preferences = 512;
+
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
@@ -16,6 +25,7 @@ pub const Settings = struct {
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
+    model_preferences: std.StringArrayHashMapUnmanaged(ModelPreference) = .empty,
     // The outer slice is owned; individual entries refer to static tool names.
     tools: ?[]const []const u8 = null,
     enabled_models: ?[]const []const u8 = null,
@@ -26,6 +36,43 @@ pub const Settings = struct {
     compaction: @import("../agent/budget.zig").Policy = .{},
     block_images: bool = false,
 
+    pub fn preference(self: *const Settings, provider: []const u8, id: []const u8) ModelPreference {
+        // Model IDs may contain another slash; split at the provider boundary.
+        for (self.model_preferences.keys(), self.model_preferences.values()) |key, value| {
+            if (key.len <= provider.len or key[provider.len] != '/' or
+                !std.mem.eql(u8, key[0..provider.len], provider) or
+                !std.mem.eql(u8, key[provider.len + 1 ..], id)) continue;
+            return value;
+        }
+        return .{};
+    }
+
+    fn editPreference(self: *Settings, gpa: Allocator, key: []const u8) !*ModelPreference {
+        const boundary = std.mem.indexOfScalar(u8, key, '/') orelse return error.InvalidModelPreference;
+        const model_config = @import("models.zig");
+        model_config.validateId(key[0..boundary]) catch return error.InvalidModelPreference;
+        model_config.validateId(key[boundary + 1 ..]) catch return error.InvalidModelPreference;
+        if (self.model_preferences.getPtr(key)) |existing| return existing;
+        if (self.model_preferences.count() >= max_model_preferences) return error.TooManyModelPreferences;
+        const owned = try gpa.dupe(u8, key);
+        errdefer gpa.free(owned);
+        const entry = try self.model_preferences.getOrPut(gpa, owned);
+        std.debug.assert(!entry.found_existing);
+        entry.value_ptr.* = .{};
+        return entry.value_ptr;
+    }
+
+    /// Keep the caller's explicit window separately. A per-model overlay
+    /// must not leave stale values in a session after moving to another model.
+    pub fn compactionFor(self: *const Settings, provider: []const u8, id: []const u8, context_window: ?usize) @TypeOf(self.compaction) {
+        const preference_value = self.preference(provider, id);
+        var effective = self.compaction;
+        effective.context_window = context_window orelse effective.context_window;
+        effective.reserve_tokens = preference_value.reserve_tokens orelse effective.reserve_tokens;
+        effective.keep_recent_tokens = preference_value.keep_recent_tokens orelse effective.keep_recent_tokens;
+        return effective;
+    }
+
     pub fn deinit(self: *Settings, gpa: Allocator) void {
         if (self.model) |m| gpa.free(m);
         if (self.theme) |n| gpa.free(n);
@@ -33,6 +80,8 @@ pub const Settings = struct {
         if (self.provider) |p| gpa.free(p);
         if (self.tools) |t| gpa.free(t);
         if (self.enabled_models) |patterns| freePatterns(gpa, patterns);
+        for (self.model_preferences.keys()) |key| gpa.free(key);
+        self.model_preferences.deinit(gpa);
         self.* = undefined;
     }
 };
@@ -123,6 +172,13 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.enabled_models = patterns;
     }
     if (obj.get("defaultThinkingLevel") orelse obj.get("thinking")) |v| s.thinking = try resources.thinkingLevel(try string(v));
+    if (obj.get("modelThinkingLevels")) |v| {
+        if (v != .object or v.object.count() > max_model_preferences) return error.InvalidModelPreference;
+        for (v.object.keys(), v.object.values()) |key, item| {
+            const level = try resources.thinkingLevel(try string(item));
+            (try s.editPreference(gpa, key)).thinking = level;
+        }
+    }
     if (obj.get("maxTurns") orelse obj.get("max_turns")) |v| {
         if (v != .integer or v.integer <= 0 or v.integer > 10000) return error.InvalidTurnLimit;
         s.max_turns = @intCast(v.integer);
@@ -167,6 +223,21 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             if (v.object.get(pair[0])) |limit| {
                 if (limit != .integer or limit.integer < pair[2] or limit.integer > 1_000_000_000) return error.InvalidCompaction;
                 @field(s.compaction, pair[1]) = @intCast(limit.integer);
+            }
+        }
+        if (v.object.get("modelOverrides")) |overrides| {
+            if (overrides != .object or overrides.object.count() > max_model_preferences) return error.InvalidModelCompaction;
+            for (overrides.object.keys(), overrides.object.values()) |key, values| {
+                if (values != .object) return error.InvalidModelCompaction;
+                const target = try s.editPreference(gpa, key);
+                inline for (.{ .{ "reserveTokens", "reserve_tokens", 0 }, .{ "keepRecentTokens", "keep_recent_tokens", 1 } }) |pair| {
+                    if (values.object.get(pair[0])) |limit| {
+                        if (limit != .integer or limit.integer < 0 or limit.integer > 1_000_000_000) return error.InvalidModelCompaction;
+                        // Native compaction still applies its safety floor; zero
+                        // is valid input in Pi, not a bypass of that floor.
+                        @field(target.*, pair[1]) = @intCast(@max(pair[2], limit.integer));
+                    }
+                }
             }
         }
     }
@@ -467,4 +538,65 @@ test "enabledModels settings replace rather than extend ordered scopes" {
         \\{"enabledModels":["test",1]}
     ));
     try std.testing.expectEqualStrings("x", s.enabled_models.?[0]);
+}
+
+test "per-model defaults merge by exact provider and ID, preserving fallback fields" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"defaultThinkingLevel":"medium","compaction":{"contextWindow":16384,"reserveTokens":3000,"keepRecentTokens":500,"modelOverrides":{"lab/vendor/small:latest":{"reserveTokens":100,"keepRecentTokens":40}}},"modelThinkingLevels":{"lab/vendor/small:latest":"high","other/vendor/small:latest":"max"}}
+    );
+    defer s.deinit(t.allocator);
+    try layer(t.allocator, &s,
+        \\{"compaction":{"modelOverrides":{"lab/vendor/small:latest":{"keepRecentTokens":20},"lab/big":{"reserveTokens":0},"lab/zero":{"keepRecentTokens":0}}},"modelThinkingLevels":{"lab/vendor/small:latest":"low"}}
+    );
+    try t.expectEqualStrings("low", s.preference("lab", "vendor/small:latest").thinking.?);
+    try t.expectEqualStrings("max", s.preference("other", "vendor/small:latest").thinking.?);
+    try t.expect(s.preference("Lab", "vendor/small:latest").thinking == null);
+    try t.expect(s.preference("lab", "vendor/small:LATEST").thinking == null);
+    const selected = s.compactionFor("lab", "vendor/small:latest", 4096);
+    try t.expectEqual(@as(?usize, 4096), selected.context_window);
+    try t.expectEqual(@as(?usize, 100), selected.reserve_tokens);
+    try t.expectEqual(@as(?usize, 20), selected.keep_recent_tokens);
+    const fallback = s.compactionFor("other", "vendor/small:latest", null);
+    try t.expectEqual(@as(?usize, 16384), fallback.context_window);
+    try t.expectEqual(@as(?usize, 3000), fallback.reserve_tokens);
+    try t.expectEqual(@as(?usize, 500), fallback.keep_recent_tokens);
+    try t.expectEqual(@as(?usize, 0), s.compactionFor("lab", "big", null).reserve_tokens);
+    try t.expectEqual(@as(?usize, 1), s.compactionFor("lab", "zero", null).keep_recent_tokens);
+    try t.expect(!s.auto_compaction);
+}
+
+test "mis-shaped or excessive per-model preference inputs fail closed" {
+    const t = std.testing;
+    try t.expectError(error.InvalidModelPreference, parse(t.allocator, "{\"modelThinkingLevels\":[]}"));
+    try t.expectError(error.InvalidModelPreference, parse(t.allocator, "{\"modelThinkingLevels\":{\"no-provider\":\"high\"}}"));
+    try t.expectError(error.InvalidThinkingLevel, parse(t.allocator, "{\"modelThinkingLevels\":{\"lab/model\":\"ship-it\"}}"));
+    try t.expectError(error.InvalidModelCompaction, parse(t.allocator, "{\"compaction\":{\"modelOverrides\":{\"lab/model\":true}}}"));
+    try t.expectError(error.InvalidModelCompaction, parse(t.allocator, "{\"compaction\":{\"modelOverrides\":{\"lab/model\":{\"reserveTokens\":-1}}}}"));
+    try t.expectError(error.InvalidModelCompaction, parse(t.allocator, "{\"compaction\":{\"modelOverrides\":{\"lab/model\":{\"keepRecentTokens\":1000000001}}}}"));
+}
+
+test "later settings can amend a full preference table but not expand it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    try text.appendSlice(a, "{\"modelThinkingLevels\":{");
+    for (0..max_model_preferences) |i| {
+        if (i != 0) try text.append(a, ',');
+        try text.print(a, "\"fixture/model-{d}\":\"low\"", .{i});
+    }
+    try text.appendSlice(a, "}}");
+    var settings = try parse(a, text.items);
+    defer settings.deinit(a);
+    try layer(a, &settings, "{\"compaction\":{\"modelOverrides\":{\"fixture/model-0\":{\"reserveTokens\":17}}}}");
+    try t.expectEqualStrings("low", settings.preference("fixture", "model-0").thinking.?);
+    try t.expectEqual(@as(?usize, 17), settings.preference("fixture", "model-0").reserve_tokens);
+    try t.expectError(error.TooManyModelPreferences, layer(
+        a,
+        &settings,
+        "{\"compaction\":{\"modelOverrides\":{\"fixture/new\":{\"reserveTokens\":1}}}}",
+    ));
+    try t.expectEqual(max_model_preferences, settings.model_preferences.count());
+    try t.expect(settings.preference("fixture", "new").reserve_tokens == null);
 }

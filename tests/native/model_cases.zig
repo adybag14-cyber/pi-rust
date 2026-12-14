@@ -14,6 +14,7 @@ const not = Case.absent;
 pub const cases = .{
     .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
+    .{ "test_per_model_local_defaults_are_bounded_and_trust_gated", perModelDefaults },
     .{ "test_rpc_exact_scopes_are_atomic_preserve_startup_and_cycle_both_ways", atomicScopes },
     .{ "test_interactive_scope_edits_reset_and_bad_patterns_preserve_state", interactive },
     .{ "test_reload_replaces_theme_snapshot_only_after_success", themes },
@@ -243,4 +244,64 @@ fn credentials(ctx: *Case) !void {
         const mode = (try ctx.dir.statFile(ctx.io, pth, .{})).permissions.toMode();
         try expect(mode & 0o077 == 0);
     }
+}
+
+fn perModelDefaults(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const global =
+        \\{"defaultThinkingLevel":"medium","enabledModels":["gpt-4o","gpt-4o-mini:low","gpt-4o-2024-08-06"],"modelThinkingLevels":{"openai/gpt-4o":"high","openai/gpt-4o-mini":"minimal","anthropic/gpt-4o":"max"},"compaction":{"contextWindow":1600,"reserveTokens":300,"keepRecentTokens":500,"modelOverrides":{"openai/gpt-4o":{"reserveTokens":100,"keepRecentTokens":64},"openai/gpt-4o-mini":{"reserveTokens":0}}}}
+    ;
+    const project =
+        \\{"modelThinkingLevels":{"openai/gpt-4o":"xhigh"},"compaction":{"modelOverrides":{"openai/gpt-4o":{"keepRecentTokens":24}}}}
+    ;
+    try ctx.write("agent/settings.json", global);
+    try ctx.write(".pi/settings.json", project);
+    const commands =
+        \\{"type":"get_state"}
+        \\{"type":"get_context_usage"}
+        \\{"type":"cycle_model"}
+        \\{"type":"get_context_usage"}
+        \\{"type":"cycle_model"}
+        \\{"type":"get_context_usage"}
+        \\{"type":"set_model","provider":"openai","modelId":"gpt-4o:off"}
+        \\{"type":"get_state"}
+        \\{"type":"get_context_usage"}
+        \\
+    ;
+    const base = &.{ "--mode", "rpc", "--no-session", "--no-tools", "--context-window", "1024" };
+    const result = try ctx.pi(try args(ctx, endpoint, base), .{ .mock = false, .input = commands });
+    const rows = try ctx.jsonLines(result.stdout);
+    try expect(rows.len == 9);
+    for (rows) |row| try expect(try truth(row, "success"));
+    for ([_]usize{ 0, 2, 4, 7 }, [_][]const u8{ "gpt-4o", "gpt-4o-mini", "gpt-4o-2024-08-06", "gpt-4o" }, [_][]const u8{ "high", "low", "medium", "off" }) |i, id, level| {
+        const state = try Case.data(rows[i]);
+        try eql(id, try modelId(state));
+        try eql(level, try text(state, "thinkingLevel"));
+    }
+    for ([_]usize{ 1, 3, 5, 8 }, [_]i64{ 100, 0, 300, 100 }, [_]i64{ 64, 500, 500, 64 }) |i, reserve, keep| {
+        const usage = try Case.data(rows[i]);
+        try std.testing.expectEqual(reserve, (try field(usage, "reserveTokens")).integer);
+        try std.testing.expectEqual(keep, (try field(usage, "keepRecentTokens")).integer);
+        try std.testing.expectEqual(1024 - reserve, (try field(usage, "threshold")).integer);
+    }
+    const approved = try ctx.pi(try args(ctx, endpoint, &.{ "--mode", "rpc", "--no-session", "--no-tools", "--approve", "--thinking", "off" }), .{ .mock = false, .input =
+        \\{"type":"get_state"}
+        \\{"type":"get_context_usage"}
+        \\{"type":"cycle_model"}
+        \\{"type":"cycle_model","direction":"previous"}
+        \\
+    });
+    const trusted = try ctx.jsonLines(approved.stdout);
+    try expect(trusted.len == 4);
+    for (trusted) |row| try expect(try truth(row, "success"));
+    try eql("off", try text(try Case.data(trusted[0]), "thinkingLevel"));
+    const usage = try Case.data(trusted[1]);
+    try std.testing.expectEqual(@as(i64, 100), (try field(usage, "reserveTokens")).integer);
+    try std.testing.expectEqual(@as(i64, 24), (try field(usage, "keepRecentTokens")).integer);
+    try eql("xhigh", try text(try Case.data(trusted[3]), "thinkingLevel"));
+    try expect((try fixture.finish()).len == 0);
+    try eql(global, try ctx.read("agent/settings.json"));
+    try eql(project, try ctx.read(".pi/settings.json"));
 }
