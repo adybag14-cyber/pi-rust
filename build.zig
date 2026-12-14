@@ -134,16 +134,6 @@ pub fn build(b: *std.Build) void {
         nfd_step.dependOn(&b.addRunArtifact(nfd).step);
     } else nfd_step.dependOn(&b.addFail("Supply -Dnormalization-cases=/path/to/NormalizationTest.txt").step);
 
-    // Optional black-box tests exercise the actual installed native executable.
-    // Neither the default build nor unit tests require Python or network access.
-    const python = b.option([]const u8, "python", "Python 3.10+ executable for CLI tests") orelse
-        if (@import("builtin").os.tag == .windows) "python" else "python3";
-    const cli_tests = b.addSystemCommand(&.{ python, "-I", "-B" });
-    cli_tests.addFileArg(b.path("tests/cli.py"));
-    cli_tests.setEnvironmentVariable("PI_TEST_BIN", b.getInstallPath(.bin, exe.out_filename));
-    cli_tests.step.dependOn(b.getInstallStep());
-    const cli_step = b.step("test-cli", "Run offline native CLI tests (requires Python 3.10+)");
-    cli_step.dependOn(&cli_tests.step);
     const example = b.addExecutable(.{
         .name = "pi-embedded",
         .root_module = b.createModule(.{
@@ -171,10 +161,11 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_tool.addArgs(args);
     b.step("tools", "Run Zig-only offline maintainer projections").dependOn(&run_tool.step);
     const test_tool = b.addTest(.{ .root_module = tools_module });
-    b.step("test-tools", "Run maintainer parser tests").dependOn(&b.addRunArtifact(test_tool).step);
+    const run_tool_tests = b.addRunArtifact(test_tool);
+    b.step("test-tools", "Run maintainer parser tests").dependOn(&run_tool_tests.step);
 
     // Run the actual target executable in separate per-case scratch dirs.
-    // This Zig-only suite is additive until the legacy checklist is complete.
+    // Every shipped CLI regression uses the native Zig fixture runner.
     const cli_native_mod = b.createModule(.{
         .root_source_file = b.path("tests/native/cli.zig"),
         .target = b.graph.host,
@@ -191,14 +182,22 @@ pub fn build(b: *std.Build) void {
     cli_native_mod.addAnonymousImport("read-demo", .{ .root_source_file = b.path("examples/offline-read.json") });
     const cli_native_runner = b.addExecutable(.{ .name = "pi-native-cli-tests", .root_module = cli_native_mod });
     const cli_native_run = b.addRunArtifact(cli_native_runner);
-    cli_native_run.addArtifactArg(exe);
+    if (b.option(std.Build.LazyPath, "test-cli-bin", "Existing compatible Pi executable to validate")) |bin| {
+        cli_native_run.addFileArg(bin);
+    } else {
+        cli_native_run.addArg(b.getInstallPath(.bin, exe.out_filename));
+        cli_native_run.step.dependOn(b.getInstallStep());
+    }
     _ = cli_native_run.addOutputDirectoryArg("pi-cli-native-scratch");
     cli_native_run.has_side_effects = true;
     if (b.args) |args| cli_native_run.addArgs(args);
-    b.step("test-cli-native", "Run Zig CLI tests through the real binary").dependOn(&cli_native_run.step);
+    const cli_step = b.step("test-cli", "Run offline CLI regression tests using Zig");
+    cli_step.dependOn(&cli_native_run.step);
+    b.step("test-cli-native", "Alias for the native Zig CLI regressions").dependOn(cli_step);
 
-    const check_step = b.step("check", "Run unit, native CLI and embedding tests");
+    const check_step = b.step("check", "Run unit, native CLI, SDK and maintainer tests");
     check_step.dependOn(&test_example.step);
     check_step.dependOn(test_step);
     check_step.dependOn(cli_step);
+    check_step.dependOn(&run_tool_tests.step);
 }

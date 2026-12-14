@@ -2,7 +2,7 @@
 
 A native **Zig 0.16.0** coding assistant based on [earendil-works/pi](https://github.com/earendil-works/pi). The repository name is historical: the executable and library use Zig, not Rust. A single `pi` executable runs without Node, Python or an external search program. This is a **partial, independent port**, not an official Pi release or a source-compatible TypeScript SDK. See the [compatibility and verification notes](docs/zig-port-verification.md) before using it with existing Pi data.
 
-See the [14 December integration report](docs/pi-zig-integration-20261214.md) and its [model discovery follow-up](docs/pi-zig-catalog-20261214.md) for Windows test profiles, hosted Linux and macOS results, source pins, package checks and remaining differences.
+See the [14 December integration report](docs/pi-zig-integration-20261214.md), [model discovery follow-up](docs/pi-zig-catalog-20261214.md), and [Zig-only migration](docs/pi-zig-native-migration-20261214.md) for test evidence, source pins, package checks and remaining differences.
 
 ## Build and try it offline
 
@@ -10,10 +10,10 @@ See the [14 December integration report](docs/pi-zig-integration-20261214.md) an
 zig version                          # 0.16.0
 zig build
 zig build test                       # native unit tests
-zig build check                      # unit + executable tests; Python 3.10+ for tests only
+zig build check                      # native Zig unit, CLI, SDK and maintainer tests
 ```
 
-Use `-Dpython=python3` to choose the interpreter. The binary is `zig-out/bin/pi` (`pi.exe` on Windows). Add its directory to your path for the examples below, or run `zig build run -- --help`. For a deterministic demo, save this as `answers.json`:
+The standard build and check require Zig 0.16.0, not Python or Node. The test harness uses real terminal APIs and loopback sockets; extra parity targets can use an independent Node oracle. The binary is `zig-out/bin/pi` (`pi.exe` on Windows). Add its directory to your path for the examples below, or run `zig build run -- --help`. For a deterministic demo, save this as `answers.json`:
 
 ```json
 [{"content":"Hello from the offline fixture."}]
@@ -80,7 +80,7 @@ Limit: 4 images, 2 MiB each, 4 MiB combined per input; 16 MiB encoded across one
 
 ## Local model catalog and cycling
 
-`pi --offline --list-models --mode json` prints one descriptor per line without using a provider or credentials. It includes the 82 chat entries under OpenAI Responses, Anthropic Messages and Google Generative AI in [Pi AI 1.10.0](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.10.0), plus native defaults and the scripted provider. This is a pinned, offline **metadata** snapshot, not a guarantee that a given model, feature, quota or price is available. The package version matches the comparison checkout; the release archive does not identify a git commit. The optional `cost` object is catalog pricing per million tokens, never substituted for recorded usage. To reproduce: `python3 tools/project_pi_models.py --check pi-ai-1.10.0.tgz` verifies the registry SHA-512 and projects JSON only. See [license](LICENSES/pi.txt).
+`pi --offline --list-models --mode json` prints one descriptor per line without using a provider or credentials. It includes the 82 chat entries under OpenAI Responses, Anthropic Messages and Google Generative AI in [Pi AI 1.10.0](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.10.0), plus native defaults and the scripted provider. This is a pinned, offline **metadata** snapshot, not a guarantee that a given model, feature, quota or price is available. The package version matches the comparison checkout; the release archive does not identify a git commit. The optional `cost` object is catalog pricing per million tokens, never substituted for recorded usage. To reproduce: `zig build tools -- model-catalog pi-ai-1.10.0.tgz` verifies the registry SHA-512 and projects JSON only. See [license](LICENSES/pi.txt).
 
 Custom descriptors may specify `input` (`["text"]` or `["text","image"]`), `reasoning`, `contextWindow`, `maxTokens` and `cost`. Text-only declarations block image requests, including after a model change. `--no-images` always wins. Prices and limits of first-party presets are not attributed to endpoints overridden via `--base-url`. The JSON inventory and RPC never report custom endpoint URLs or credentials.
 
@@ -118,7 +118,7 @@ Every whitespace- or slash-separated query term must match. Ordered characters m
 
 For an in-memory caller, see [the SDK example](examples/embedded.zig). `pi.sdk.searchModels(allocator, items, query, style)` takes `ModelSearchItem` metadata, not clients. Free the returned slice of `ModelSearchHit` values with the same allocator. A hit's `index` refers to the original slice. Scores are in tenths; lower is better for ranked views. Only explicit `is_default` metadata enables the selector's default-prefix priority. `pi.sdk.distinctModelName(id, name)` returns a borrowed trimmed view or null.
 
-Search uses Unicode 17 default lowercase mappings. It keeps Unicode scalars intact even when a UTF-16 matcher could join unrelated surrogate halves. Deterministic ASCII-folded byte ordering is not locale-aware collation. To check the generated tables and compare with an independent offline Node Unicode 17 reference, run `python -I -B tools/project_model_words.py --check /path/to/ucd` and `zig build test-model-parity -j1 --summary all`.
+Search uses Unicode 17 default lowercase mappings. It keeps Unicode scalars intact even when a UTF-16 matcher could join unrelated surrogate halves. Deterministic ASCII-folded byte ordering is not locale-aware collation. To check the generated tables and compare with an independent offline Node Unicode 17 reference, run `zig build tools -- model-words /path/to/ucd` and `zig build test-model-parity -j1 --summary all`.
 
 ### Explain a model reference without running it
 
@@ -139,7 +139,7 @@ A slash may be part of the ID. A named provider match normally wins over a gatew
 
 For an embedded caller, `pi.sdk.resolveModelReference(allocator, items, .{ .text = reference })` returns a snapshot with indices into the original slice. Use `defer result.deinit();`. The SDK also accepts `.fuzzy = false`, suffix policies `.none`, `.strict` (default) and `.lenient`, and caller-supplied `preferred_providers` to break ties without reading credentials. These names convey **no** authorization. Lenient warnings and miss details can contain input text; keep them private.
 
-See [the SDK example](examples/embedded.zig). To check the source pins and rebuild the fixture in memory without running upstream code, run `python -I -B tools/project_model_references.py --check /path/to/pi`. `zig build test` exercises the fixture in both catalog orders.
+See [the SDK example](examples/embedded.zig). To check the source pins and rebuild the fixture in memory without running upstream code, run `zig build tools -- model-cases /path/to/pi`. `zig build test` exercises the fixture in both catalog orders.
 
 ## Sessions and project resources
 
@@ -260,7 +260,7 @@ var preview = try pi.sdk.previewEdits(allocator, "ﬁle: one\n", &.{
 defer preview.deinit(allocator);
 ```
 
-`zig build test-cli` replays 26 pinned edit cases through the native CLI with mock responses. See [the source and selection](tools/check_edit_contracts.py): 18 exact file assertions, four substring assertions, three failure classes and one successful receipt only. Recheck against the [pinned Pi tree](https://github.com/earendil-works/pi/tree/b008d46c1c1fd04c06ba26689613cc7a0b1c58ca) with `python -I -B tools/check_edit_contracts.py /path/to/pi`. No upstream code executes. `zig build test-edit-parity` separately checks 3,000 generated byte-for-byte plans (6,000 replacements) with a local Node Unicode 17.0 oracle. This is not a test of every Pi edit behavior.
+`zig build test-cli` replays 26 pinned edit cases through the native CLI with mock responses. See [the source and selection](tools/native/projections.zig): 18 exact file assertions, four substring assertions, three failure classes and one successful receipt only. Recheck against the [pinned Pi tree](https://github.com/earendil-works/pi/tree/b008d46c1c1fd04c06ba26689613cc7a0b1c58ca) with `zig build tools -- edit-cases /path/to/pi`. No upstream code executes. `zig build test-edit-parity` separately checks 3,000 generated byte-for-byte plans (6,000 replacements) with a local Node Unicode 17.0 oracle. This is not a test of every Pi edit behavior.
 
 The native CLI already runs tool calls sequentially. For cooperating **low-level** Zig callers, create `var q = pi.agent.MutationQueue{ .io = io };` and pass `.mutation_queue = &q` in each `ToolContext` or `AgentConfig` on the same I/O runtime. Keep the queue and call arenas alive at stable addresses. A write reserves its destination; an edit reserves all potential spellings together before selecting a file. Overlapping mutations wait in registration order; disjoint requests need not wait for file writes. Keys use resolved lexical paths, real parent paths where available, and case folding on Windows. Up to 512 requests can register per queue. This is opt-in in-process ordering, not a cross-process lock or a guarantee against aliases, filesystem races or changes outside the queue. The higher-level embedding API still grants read tools only.
 
@@ -282,12 +282,12 @@ Regular mode keeps the terminal's scrollback. `--tui-mode fullscreen` (also `tui
 
 In the fullscreen editor, arrows move by Unicode extended grapheme cluster or recall prompts. Home/end, Ctrl+A/E, Ctrl+left/right, Backspace, Delete and Ctrl+U/K/W edit the draft. Ctrl+Y restores the last Ctrl+U/K/W cut, Alt+Y cycles up to eight cuts immediately after restoring one, and Ctrl+- (byte 0x1F or CSI 45;5u) undoes grouped edits. These are local to the current draft, reset on history navigation, and disabled for masked or over-64-KiB text. Undo retains up to 32 snapshots. Tab completes slash names including loaded Markdown resources. At 12 columns by 8 rows or larger, ambiguous names show up to four suggestions. Up/Down or Page Up/Down move the highlight. Enter or Tab fills the draft without dispatching it; add arguments or press Enter again to submit. Alt+Enter inserts a literal newline; Ctrl+C discards the input. With an empty draft, Ctrl+D exits, Ctrl+P cycles models, Ctrl+R reloads resources. Shift+Tab cycles thinking guidance, Ctrl+L opens the model picker, Alt+P cycles backward and Ctrl+O toggles tool output for future turns. See `/hotkeys`. History is in-memory only, up to 40 short typed prompts, excluding slash commands and pasted messages. A multiline draft shows up to five logical lines on a terminal of at least 12 columns by 8 rows. Up/Down retain your grapheme column across short lines, Home/End and Ctrl+U/K target the current line, and Ctrl+Home/End jump across the draft. Enter sends it as **one literal message**, even after joining all the lines. Narrow, unknown-size and over-64-KiB views use a single clipped row. Arrow keys, Backspace, Delete and picker-query deletion follow Unicode 17 extended grapheme boundaries, including combining accents, joined emoji, flags and Indic conjuncts. Input bytes are not normalized. Lines do not soft-wrap. Rendering uses conservative cell bounds rather than exact font or terminal widths.
 
-The offline editor ships [Unicode 17](https://www.unicode.org/reports/tr29/tr29-47.html) property transitions and 766 conformance fixtures under the [Unicode License v3](LICENSES/Unicode-3.0.txt). To verify or regenerate from local data, see `tools/project_graphemes.py`; the generator validates source digests and does not run as part of a normal build. For an additional offline comparison, `zig build test-grapheme-parity` checks 8,192 deterministic mixed strings against `Intl.Segmenter` (requires a local Node with Unicode 17.0, no packages). Node is not used by `pi` or the standard test suite.
+The offline editor ships [Unicode 17](https://www.unicode.org/reports/tr29/tr29-47.html) property transitions and 766 conformance fixtures under the [Unicode License v3](LICENSES/Unicode-3.0.txt). To verify or regenerate from local data, see `tools/native/ucd.zig`; the generator validates source digests and does not run as part of a normal build. For an additional offline comparison, `zig build test-grapheme-parity` checks 8,192 deterministic mixed strings against `Intl.Segmenter` (requires a local Node with Unicode 17.0, no packages). Node is not used by `pi` or the standard test suite.
 
 NFD, NFC, NFKD and NFKC tables are also derived from Unicode 17, separately from cursor segmentation. The optional conformance check covers all five fields of each of 20,034 cases for each of the four forms. Build and unit tests are offline. To check the pinned sources, place the unmodified [UnicodeData.txt](https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt), [DerivedNormalizationProps.txt](https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt) and [NormalizationTest.txt](https://www.unicode.org/Public/17.0.0/ucd/NormalizationTest.txt) in a directory and run:
 
 ```sh
-python -I -B tools/project_normalization.py --check --verify-cases /path/to/ucd
+zig build tools -- normalization /path/to/ucd --verify-cases
 zig build test-normalization "-Dnormalization-cases=/path/to/ucd/NormalizationTest.txt"
 ```
 
@@ -384,4 +384,4 @@ Selecting the first user or custom message can leave **no active branch**. A lat
 
 ## Source
 
-`src/root.zig` exposes the `pi_zig` module. `src/ai/` implements provider codecs, streaming and transport; `src/agent/` handles turns, tools, queues and the session tree; `src/coding_agent/` handles modes, resources, commands and exports; `src/tui/` contains the terminal renderer. `tests/cli.py` drives the installed executable. See the [verification notes](docs/zig-port-verification.md) for build targets and limitations.
+`src/root.zig` exposes the `pi_zig` module. `src/ai/` implements provider codecs, streaming and transport; `src/agent/` handles turns, tools, queues and the session tree; `src/coding_agent/` handles modes, resources, commands and exports; `src/tui/` contains the terminal renderer. `tests/native/cli.zig` drives the executable using isolated native fixtures. See the [verification notes](docs/zig-port-verification.md) for build targets and limitations.

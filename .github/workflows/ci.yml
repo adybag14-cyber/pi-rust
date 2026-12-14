@@ -35,26 +35,47 @@ jobs:
       - name: Zig version
         run: zig version
 
-      - name: Build
-        run: zig build -Doptimize=ReleaseSafe
-
-      - name: Test
-        run: zig build test --summary all
-
-      - name: Offline legacy and native Zig regression comparison
+      - name: Build, test, and check with Python blocked
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p .zig-cache/cli-receipts
-          zig build test-cli test-sdk -Doptimize=ReleaseSafe -j2 --summary all 2>&1 | tee .zig-cache/cli-receipts/legacy.log
-          zig build test-cli-native test-tools -Doptimize=ReleaseSafe -j2 --summary all 2>&1 | tee .zig-cache/cli-receipts/native.log
-          zig build tools -j2 -- compare-cli .zig-cache/cli-receipts/legacy.log .zig-cache/cli-receipts/native.log
+          mkdir -p .zig-cache
+          guard="$(mktemp -d "$PWD/.zig-cache/python-guard.XXXXXX")"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            guard_native="$(cygpath -am "$guard")"
+            ext=.exe
+          else
+            guard_native="$guard"
+            ext=
+          fi
+          zig build-exe tests/native/python_sentinel.zig -OReleaseSafe -fstrip "-femit-bin=$guard_native/python$ext"
+          cp "$guard/python$ext" "$guard/python3$ext"
+          cp "$guard/python$ext" "$guard/py$ext"
+          export PATH="$guard:$PATH"
+          for name in python python3 py; do
+            rc=0
+            "$name" --version || rc=$?
+            [[ "$rc" == 99 ]]
+            [[ -s "$guard/python-invocation" ]]
+            mv "$guard/python-invocation" "$guard/control-$name"
+          done
+          zig build check -Doptimize=ReleaseSafe -j2 --summary all
+          [[ ! -e "$guard/python-invocation" ]]
+          "./zig-out/bin/pi$ext" --version
+          shopt -s nullglob dotglob
+          install=(zig-out/bin/*)
+          [[ "${#install[@]}" == 1 && "${install[0]}" == "zig-out/bin/pi$ext" ]]
+          printf '%s\n' 'Python aliases blocked; no invocation during check; only Pi installed'
 
-      - name: Smoke --version
+      - name: Verify the Python-free source archive and consumer
         shell: bash
         run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            ./zig-out/bin/pi.exe --version
-          else
-            ./zig-out/bin/pi --version
-          fi
+          set -euo pipefail
+          test -z "$(git ls-files -- '*.py' '*.pyw' '*.pyc' 'pyproject.toml' 'requirements*.txt')"
+          directory="$(mktemp -d "$PWD/.zig-cache/source-archive.XXXXXX")"
+          git log -1 --format='Qualified source archive: %H'
+          git archive --format=tar HEAD | tar -xf - -C "$directory"
+          (
+            cd "$directory/examples/consumer"
+            zig build -Doptimize=ReleaseSafe -j2 --summary all
+          )

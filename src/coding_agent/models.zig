@@ -259,7 +259,7 @@ pub const Catalog = struct {
         });
         // Preserve the native preset order and older explicit defaults,
         // then append all additional chat IDs from the pinned Pi release.
-        // See tools/project_pi_models.py and LICENSES/pi.txt.
+        // See tools/native/catalog.zig and LICENSES/pi.txt.
         const published = try std.json.parseFromSliceLeaky([]const Model, arena, @embedFile("pi-models.json"), .{});
         for (published) |snapshot| {
             var model = snapshot;

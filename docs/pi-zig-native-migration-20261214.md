@@ -44,3 +44,39 @@ A Windows host older than build 17763 was separately excluded by the original Co
 ## Full named test draft
 
 The native test registry now contains all 229 named legacy cases and six infrastructure tests. GitHub running an exact comparison is required before any dependency changes. Previously hosted Linux and macOS ran 188/196 cases successfully on the 190-case subset (five portability or harness-field failures, three original platform skips), and Windows moved past startup but found Zig 0.16 does not implement Windows directory timestamp mutation. The next qualification uses native file attributes for exact Windows test times, keeps ANSI-colored TTY readiness, fixes fixture JSON and mixed JSON-RPC IDs, preserves the post-exit late-drain and read-only transport tests, and leaves the legacy runner enabled.
+
+## Three-platform comparison before the cutover
+
+[GitHub CI 49293268367](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367) ran both drivers and an exact named-result comparison on commit [1b9c546](https://github.com/adybag14-cyber/pi-rust/tree/1b9c546a125f0daf3679150a57fc51a2c0f352fe). The logs retain each case ID and status, and the native comparator and a separate review of the raw logs found no differences:
+
+| Hosted job | Legacy pass / skip / fail | Native pass / skip / fail | Original outcomes matched |
+| --- | ---: | ---: | ---: |
+| [Windows](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367/job/151665943699) | 222 / 7 / 0 | 228 / 7 / 0 | 229 / 229 |
+| [Ubuntu](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367/job/151665944491) | 226 / 3 / 0 | 232 / 3 / 0 | 229 / 229 |
+| [macOS](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367/job/151665944312) | 226 / 3 / 0 | 232 / 3 / 0 | 229 / 229 |
+
+The six additional native cases are not counted as replacements. They check final stdout/stderr, child timeout while pipes stay open and after they close, bounded output on either stream, a scripted CLI turn, and a clean provider environment. Tests above do not establish compatibility with an older Windows build.
+
+The follow-up [upstream comparison](https://github.com/earendil-works/pi/compare/c4798df6ca0ffbfddc40805e3e4deaa4afca28f4...e50eeb26727a4c2b21e494f39373ebb72f3c4453) changed 170 files, all in the separate P4 applications, and did not change the four compared packages. The fixture pins do not need to move.
+
+The eleven previous Python files are available in the [archived baseline tree](https://github.com/adybag14-cyber/pi-rust/tree/78ec7fab4a87af439fd22bfdfc98758106ba9806). For the new commands use `zig build tools -- --help`. The nine native projections checked all eleven pinned files in an isolated regeneration comparison. Eight families can write outputs; the CLI syntax inventory is independently checked against its pinned source. Reference sources are read as inert input files; the projections do not import or run Pi or NPM packages.
+
+The follow-up [cutover PR](https://github.com/adybag14-cyber/pi-rust/pull/4/checks) runs `zig build check` with `python`, `python3`, and `py` shadowed by locally built Zig sentinels and runs the independent SDK consumer from a fresh source archive checked for Python files. The former replacement comparison remains available as `zig build tools -- compare-cli LEGACY_LOG NATIVE_LOG` against the historical logs; normal builds never invoke those original drivers.
+
+### Fresh Windows generator receipt
+
+Zig 0.16.0 compiled the final maintainer generator source in ReleaseSafe and executed it without Python. The observed generator SHA-256 was `a5a8a8c7db2df0c567becd60717dcea4a220de8afe809a04b623781701c43851`. `zig build tools -j1 -- verify-fixtures /path/to/pinned-inputs` passed all nine checks. A private scratch copy was then regenerated using each write-enabled command and revalidated. All eleven tracked files matched exactly, including the three updated generator-attribution comments; no other runtime source changes are in this migration. The normalization run checked 20,034 Unicode conformance cases, and grapheme projection checked 766.
+
+```text
+ba38286c4798866789416193fb333c1e82bf5db3f9b50254862a03a6be99ee98  tests/cli-options.json
+f93a6c0512bc839f9f1085e3e2dcb2fe88e02108771c8792cdb00d1b97b4549e  tests/rpc-commands.json
+eedbc317921a2aaf2f0e437c80e1f296fddaa056bcc867fd7010983a778b01fb  tests/edit-cases.json
+4706c7b397d3c401a8d476ae325c318b11191290402a41d7e314b6c0322db4c4  src/coding_agent/prompt_cases.json
+dec96823875bdaad005a5da80a8f676a6ed0998e671d283711b277afc45ffa72  src/coding_agent/model_reference_cases.json
+6270526dfaaf71d08d89282686428b1d209600a06a0a1dc1e6e02681f59c185d  src/coding_agent/pi-models.json
+17be0731bc6ef46baba4ab676b08af7fa56924a99eaea420788899e7542d55be  src/tui/model_word_data.zig
+9cfc8847bcf7fe8f62b2ea9406b4c7c5ed37e992782af3ca56b56f4207d4a37b  src/tui/grapheme_data.zig
+9843821f5c440bc1a7b31559203168c1cc395a3085796c3ee77f9d7a2f9e3671  src/tui/grapheme_cases.txt
+e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96  LICENSES/Unicode-3.0.txt
+87cfd9331dbd4c78e7772258cd10ae8814fa422f4b6a56185d0dd857d78f9733  src/agent/normalization_data.zig
+```

@@ -59,16 +59,16 @@ zig build check -Doptimize=ReleaseSmall -j1 --summary all
 (cd examples/consumer && zig build -j1 --summary all)
 ```
 
-Additional **offline** comparisons use Node with Unicode 17.0, Python 3.10+, the named source snapshots and official Unicode 17.0.0 files. Use the [normalization generator](../tools/project_normalization.py) and [grapheme generator](../tools/project_graphemes.py) for input filenames and pinned digests.
+Additional **offline** comparisons use Zig, the named source snapshots and official Unicode 17.0.0 files. Separate optional oracles use Node with Unicode 17.0. Use the [normalization generator](../tools/native/ucd.zig) and [grapheme generator](../tools/native/ucd.zig) for input filenames and pinned digests.
 
 ```sh
-python -I -B tools/check_cli_options.py /path/to/pi
-python -I -B tools/check_rpc_commands.py /path/to/pi
-python -I -B tools/check_edit_contracts.py /path/to/pi
-python -I -B tools/check_prompt_contracts.py /path/to/pi
-python -I -B tools/project_pi_models.py --check /path/to/pi-ai-1.10.0.tgz
-python -I -B tools/project_normalization.py --check --verify-cases /path/to/ucd
-python -I -B tools/project_graphemes.py --check /path/to/ucd
+zig build tools -- cli-contracts /path/to/pi
+zig build tools -- rpc-contracts /path/to/pi
+zig build tools -- edit-cases /path/to/pi
+zig build tools -- prompt-cases /path/to/pi
+zig build tools -- model-catalog /path/to/pi-ai-1.10.0.tgz
+zig build tools -- normalization /path/to/ucd --verify-cases
+zig build tools -- graphemes /path/to/ucd
 zig build test-normalization "-Dnormalization-cases=/path/to/ucd/NormalizationTest.txt" -j1 --summary all
 zig build test-path-parity test-edit-parity test-grapheme-parity test-projection-parity -j1 --summary all
 ```
