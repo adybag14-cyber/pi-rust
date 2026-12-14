@@ -18,6 +18,7 @@ const usage =
     \\  model-catalog <Pi AI .tgz>    Project pinned provider metadata
     \\  model-words <UCD directory>   Project Unicode 17 model word/case data
     \\  graphemes <UCD directory>     Project Unicode 17 grapheme tables and cases
+    \\  word-boundaries <UCD dir>  Project Unicode 17 default word boundary data
     \\  verify-fixtures <input dir>   Verify all nine pinned input projections
     \\  compare-cli <old.log> <new.log> [--partial]
     \\                               Compare exact named per-host CLI results
@@ -86,6 +87,8 @@ fn start(init: std.process.Init) !void {
         try ucd.modelWords(ctx, selected.input, selected.write);
     } else if (c.eql(selected.command, "graphemes")) {
         try ucd.graphemes(ctx, selected.input, selected.write);
+    } else if (c.eql(selected.command, "word-boundaries")) {
+        try ucd.wordBoundaries(ctx, selected.input, selected.write);
     } else if (c.eql(selected.command, "normalization")) {
         try ucd.normalization(ctx, selected.input, selected.write, selected.verify_cases);
     } else if (c.eql(selected.command, "verify-fixtures")) {
