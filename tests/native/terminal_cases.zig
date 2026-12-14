@@ -11,6 +11,8 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
+    .{ "test_fullscreen_presentation_reloads_with_other_resources", presentationReload },
+    .{ "test_fullscreen_profile_keymap_is_local_and_explicit_override_wins", profileKeymap },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
@@ -18,6 +20,7 @@ pub const cases = .{
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
+    .{ "test_fullscreen_quiet_startup_only_hides_startup_output", quietStartup },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
@@ -62,6 +65,42 @@ fn suggestions(ctx: *Case) !void {
     try ctx.write("agent/prompts/flavor-b.md", "Second $1");
     _ = try run(ctx, "/flav\t\x1b[B\rjuice\r" ++ "/lo\t\x1b[B\r\x03" ++ "/quit\r", false);
     try ctx.expectUsers("windows.jsonl", &.{"Second juice"});
+}
+
+fn startupOutput(ctx: *Case, flags: []const []const u8) ![]const u8 {
+    const result = try terminal.run(ctx, .{ .keys = "/quit\r", .no_session = true, .flags = flags });
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    try Case.contains(result.output, "session entries");
+    try Case.contains(result.output, "\x1b[?1049l");
+    return result.output;
+}
+
+fn quietStartup(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"offline startup fixture reply"});
+    const banner = "pi (pi-zig)";
+    const hints = "Commands: /help";
+    const details = "  context=";
+    const ordinary = try startupOutput(ctx, &.{});
+    for ([_][]const u8{ banner, hints, details }) |marker| try Case.contains(ordinary, marker);
+
+    const profile = "{\"quietStartup\":\"header\"}";
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write(".pi/settings.json", "{\"quietStartup\":true}");
+    const untrusted = try startupOutput(ctx, &.{});
+    try Case.contains(untrusted, banner);
+    try Case.contains(untrusted, hints);
+    try Case.absent(untrusted, details);
+
+    const quiet = try startupOutput(ctx, &.{"--approve"});
+    for ([_][]const u8{ banner, hints, details }) |marker| try Case.absent(quiet, marker);
+    const verbose = try startupOutput(ctx, &.{ "--approve", "--verbose" });
+    for ([_][]const u8{ banner, hints, details }) |marker| try Case.contains(verbose, marker);
+    const printed = try ctx.pi(&.{ "--approve", "--no-session", "--no-tools", "-p", "fixture prompt" }, .{});
+    try Case.expectLine(printed.stdout, "offline startup fixture reply");
+    for ([_][]const u8{ banner, hints, details }) |marker| try Case.absent(printed.stdout, marker);
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
 }
 
 fn settings(ctx: *Case) !void {
@@ -345,6 +384,83 @@ fn toolFixture(ctx: *Case, key: []const u8, color: []const u8) !Case.Json {
         .{ .id = "two", .name = "write", .arguments = .{ .path = "theme.json", .content = config } },
     } }, .{});
     return ctx.parse(data);
+}
+
+fn profileKeymap(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"unused offline answer"});
+    const profile = "\xef\xbb\xbf{\"pi.help\":\"f8\"}";
+    try ctx.write("agent/keybindings.json", profile);
+    try ctx.write(".pi/keybindings.json", "{\"pi.help\":\"f6\"}");
+    const startup = try checkTerm(try terminal.run(ctx, .{
+        .keys = "\x1b[19~/reload\r/hotkeys\r/quit\r",
+        .flags = &.{"--approve"},
+        .no_session = true,
+    }));
+    try Case.contains(startup, "Slash commands:");
+    try Case.contains(startup, "f8 -> /help");
+    try Case.absent(startup, "f6 -> /help");
+    try Case.absent(startup, "f1 -> /help");
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/keybindings.json"));
+
+    try ctx.write("explicit-keys.json", "{\"pi.help\":\"f9\"}");
+    const overridden = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "explicit-keys.json" }, .{
+        .input = "/hotkeys\n/quit\n",
+    });
+    try Case.contains(overridden.stdout, "f9 -> /help");
+    try Case.absent(overridden.stdout, "f8 -> /help");
+
+    try ctx.write("agent/keybindings.json", "{\"pi.help\":\"not-a-native-key\"}");
+    const fallback = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "/hotkeys\n/quit\n" });
+    try Case.contains(fallback.stdout, "Couldn't load profile keybindings.");
+    try Case.contains(fallback.stdout, "f1 -> /help");
+    const strict = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "agent/keybindings.json" }, .{
+        .input = "/quit\n",
+        .success = false,
+    });
+    try Case.contains(strict.stderr, "UnknownEditorKey");
+}
+
+fn presentationReload(ctx: *Case) !void {
+    const skill = "reload-presentation-probe";
+    const body = "Isolated presentation reload fixture body.";
+    const old = "{\"enableSkillCommands\":false,\"autocompleteMaxVisible\":3,\"treeFilterMode\":\"no-tools\"}";
+    const changed = "{\"enableSkillCommands\":true,\"autocompleteMaxVisible\":5,\"treeFilterMode\":\"labeled-only\"}";
+    const valid_bindings = "{\"pi.help\":\"f8\"}";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", old);
+    try ctx.write("keys.json", valid_bindings);
+    try ctx.write("agent/skills/" ++ skill ++ "/SKILL.md", "---\ndescription: local presentation fixture\n---\n" ++ body);
+    const invalid_partial = try std.json.Stringify.valueAlloc(ctx.a, .{ .tool_calls = .{
+        .{ .id = "p1", .name = "write", .arguments = .{ .path = "agent/settings.json", .content = changed } },
+        .{ .id = "p2", .name = "write", .arguments = .{ .path = "keys.json", .content = "{\"pi.help\":\"ctrl+c\"}" } },
+    } }, .{});
+    const valid_repair = try std.json.Stringify.valueAlloc(ctx.a, .{ .tool_calls = .{
+        .{ .id = "p3", .name = "write", .arguments = .{ .path = "keys.json", .content = valid_bindings } },
+    } }, .{});
+    try ctx.answersValue([_]Case.Json{
+        try ctx.parse(invalid_partial),
+        try ctx.parse("{\"content\":\"changed on disk\"}"),
+        try ctx.parse(valid_repair),
+        try ctx.parse("{\"content\":\"bindings repaired\"}"),
+        try ctx.parse("{\"content\":\"actual completed skill reply\"}"),
+    });
+    const incomplete = "/skill:reload-presentation\t\r";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .keys = incomplete ++ "update profile\r/reload\r/settings\r\r" ++ incomplete ++
+            "repair keymap\r/reload\r/settings\r\r" ++ incomplete ++ "/quit\r",
+        .flags = &.{ "--keybindings", "keys.json", "--tools", "read,write" },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "UnknownSkill"));
+    try Case.contains(output, "UnknownEditorKey");
+    try Case.contains(output, "Reloaded:");
+    try Case.contains(output, "autocomplete_rows=3 skill_completion=false tree_filter=no-tools");
+    try Case.contains(output, "autocomplete_rows=5 skill_completion=true tree_filter=labeled-only");
+    try Case.contains(output, "actual completed skill reply");
+    try Case.contains(try ctx.read("windows.jsonl"), body);
+    try std.testing.expectEqualStrings(changed, try ctx.read("agent/settings.json"));
 }
 
 fn reloadAtomic(ctx: *Case) !void {
