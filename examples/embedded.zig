@@ -38,6 +38,9 @@ pub fn main(init: std.process.Init) !void {
         .model = inventory[selected[0].index].id,
     });
     defer session.deinit();
+    const grants = try session.grantedToolSchemasJson(a);
+    defer a.free(grants);
+    if (!std.mem.eql(u8, grants, "[]")) return error.UnexpectedReadToolGrant;
     var pending = try session.takePendingQueue(a);
     defer pending.deinit();
     if (pending.steering.len != 0 or pending.follow_up.len != 0) return error.UnexpectedQueuedDraft;
