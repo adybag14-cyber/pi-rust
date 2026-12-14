@@ -1,0 +1,246 @@
+//! Model alias/scope observations and inert theme snapshot regression.
+const std = @import("std");
+const Case = @import("case.zig");
+const Endpoint = @import("loopback.zig");
+const Json = Case.Json;
+const expect = std.testing.expect;
+const eql = std.testing.expectEqualStrings;
+const text = Case.text;
+const field = Case.field;
+const truth = Case.truth;
+const has = Case.contains;
+const not = Case.absent;
+
+pub const cases = .{
+    .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
+    .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
+    .{ "test_rpc_exact_scopes_are_atomic_preserve_startup_and_cycle_both_ways", atomicScopes },
+    .{ "test_interactive_scope_edits_reset_and_bad_patterns_preserve_state", interactive },
+    .{ "test_reload_replaces_theme_snapshot_only_after_success", themes },
+    .{ "test_custom_base_rejects_ambient_credentials_and_logout_is_scoped", credentials },
+};
+
+fn serialize(ctx: *Case, value: anytype) ![]const u8 {
+    return std.json.Stringify.valueAlloc(ctx.a, value, .{});
+}
+
+fn args(ctx: *Case, endpoint: []const u8, options: []const []const u8) ![]const []const u8 {
+    return std.mem.concat(ctx.a, []const u8, &.{ &.{ "--provider", "openai", "--base-url", endpoint, "--api-key", "dummy" }, options });
+}
+
+fn modelId(data: Json) ![]const u8 {
+    return text(try field(data, "model"), "id");
+}
+
+fn lookup(ctx: *Case, endpoint: []const u8, name: []const u8, provider: ?[]const u8, want: []const u8) !void {
+    const base = &.{ "--models-file", "reference.json", "--mode", "json", "--explain-model", name };
+    const argv: []const []const u8 = if (provider) |id| try std.mem.concat(ctx.a, []const u8, &.{ base, &.{ "--provider", id } }) else base;
+    const output = try ctx.pi(argv, .{ .mock = false });
+    try not(output.stdout, endpoint);
+    try not(output.stderr, endpoint);
+    try ctx.expectJson(want, try ctx.parse(output.stdout));
+}
+
+fn explanation(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const Item = struct { id: []const u8 };
+    const Provider = struct { api: []const u8 = "openai-completions", baseUrl: []const u8, models: []const Item };
+    const A = [_][]const u8{ "shared", "vendor/exact", "vendor/new", "family-trial" };
+    const B = [_][]const u8{ "shared", "vendor/new", "gw-b/free", "zz:free" };
+    const V = [_][]const u8{ "exact", "family-model-20260701", "family-model", "foo:high", "foo", "model[1m]", "qwen/qwen3-coder:exacto" };
+    const ids = [_][]const u8{ "gw-a", "gw-b", "vendor" };
+    const lists = [_][]const []const u8{ &A, &B, &V };
+    for ([_]bool{ false, true }) |backwards| {
+        var providers: std.StringArrayHashMapUnmanaged(Json) = .empty;
+        for (0..ids.len) |n| {
+            const index = if (backwards) ids.len - n - 1 else n;
+            const items = try ctx.a.alloc(Item, lists[index].len);
+            for (items, 0..) |*row, j| row.* = .{ .id = lists[index][if (backwards) items.len - j - 1 else j] };
+            const desc: Provider = .{ .baseUrl = endpoint, .models = items };
+            try providers.put(ctx.a, ids[index], try ctx.parse(try serialize(ctx, desc)));
+        }
+        const config = try serialize(ctx, .{ .providers = Json{ .object = providers } });
+        try ctx.write("reference.json", config);
+        const checks = [_]struct { term: []const u8, provider: ?[]const u8 = null, data: []const u8 }{
+            .{ .term = "shared", .data = "{\"status\":\"ambiguous\",\"candidates\":[{\"provider\":\"gw-a\",\"id\":\"shared\"},{\"provider\":\"gw-b\",\"id\":\"shared\"}]}" },
+            .{ .term = "vendor/new:low", .data = "{\"status\":\"ambiguous\",\"thinkingLevel\":\"low\",\"candidates\":[{\"provider\":\"gw-a\",\"id\":\"vendor/new\"},{\"provider\":\"gw-b\",\"id\":\"vendor/new\"}]}" },
+            .{ .term = "ShAreD:high", .provider = "GW-A", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"gw-a\",\"id\":\"shared\"},\"thinkingLevel\":\"high\"}" },
+            .{ .term = "vendor/exact", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"vendor\",\"id\":\"exact\"}}" },
+            .{ .term = "vendor/exact", .provider = "gw-a", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"gw-a\",\"id\":\"vendor/exact\"}}" },
+            .{ .term = "vendor/family", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"vendor\",\"id\":\"family-model\"}}" },
+            .{ .term = "vendor/foo:high", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"vendor\",\"id\":\"foo:high\"}}" },
+            .{ .term = "vendor/qwen/qwen3-coder:exacto:xhigh", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"vendor\",\"id\":\"qwen/qwen3-coder:exacto\"},\"thinkingLevel\":\"xhigh\"}" },
+            .{ .term = "model[1m]:max", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"vendor\",\"id\":\"model[1m]\"},\"thinkingLevel\":\"max\"}" },
+            .{ .term = "gw-b/free", .data = "{\"status\":\"resolved\",\"model\":{\"provider\":\"gw-b\",\"id\":\"gw-b/free\"}}" },
+            .{ .term = "vendor/unknown-private-model:high", .data = "{\"status\":\"not-found\",\"targetProvider\":\"vendor\"}" },
+            .{ .term = "vendor/foo:invalid", .data = "{\"status\":\"not-found\",\"targetProvider\":\"vendor\"}" },
+            .{ .term = "shared", .provider = "missing", .data = "{\"status\":\"not-found\"}" },
+        };
+        for (checks) |entry| try lookup(ctx, endpoint, entry.term, entry.provider, entry.data);
+        try eql(config, try ctx.read("reference.json"));
+    }
+    const output = try ctx.pi(&.{ "--models-file", "reference.json", "--explain-model", "shared" }, .{ .mock = false });
+    var lines = std.mem.tokenizeAny(u8, output.stdout, "\r\n");
+    for ([_][]const u8{ "Ambiguous model. Choose a provider:", "  gw-a/shared", "  gw-b/shared" }) |item|
+        try eql(item, lines.next() orelse return error.MissingLine);
+    try expect(lines.next() == null);
+    try expect((try fixture.finish()).len == 0);
+    try expect(!(try ctx.exists("sessions")));
+    try expect(!(try ctx.exists("agent")));
+}
+
+fn patterns(ctx: *Case) !void {
+    const list = try ctx.pi(&.{ "--list-models", "--models", "gpt-4o:low,OPENAI/gpt-4o*:high" }, .{ .mock = false });
+    var lines = std.mem.tokenizeAny(u8, list.stdout, "\r\n");
+    for ([_][]const u8{ "openai/gpt-4o", "openai/gpt-4o-mini", "openai/gpt-4o-2024-08-06", "openai/gpt-4o-2024-11-20" }) |expected| {
+        var columns = std.mem.splitScalar(u8, lines.next() orelse return error.MissingListing, '\t');
+        try eql(expected, columns.next() orelse return error.MissingId);
+    }
+    try expect(lines.next() == null);
+    try has((try ctx.pi(&.{ "--list-models", "SONNET" }, .{ .mock = false })).stdout, "claude");
+    _ = try ctx.pi(&.{ "--list-models", "--models", "bad-*" }, .{ .mock = false, .success = false });
+    try ctx.write("agent/settings.json", "{\"enabledModels\":[\"openai/gpt-4o:high\",\"gpt-4o-mini:low\"]}");
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const output = try ctx.pi(try args(ctx, endpoint, &.{ "--mode", "rpc", "--no-session" }), .{ .mock = false, .input =
+        \\{"type":"get_state"}
+        \\{"type":"cycle_model"}
+        \\{"type":"cycle_model"}
+        \\{"type":"set_model","provider":"openai","modelId":"google/test"}
+        \\{"type":"get_state"}
+        \\
+    });
+    const rows = try ctx.jsonLines(output.stdout);
+    try expect(rows.len == 5);
+    for (rows[0..3], [_][]const u8{ "gpt-4o", "gpt-4o-mini", "gpt-4o" }, [_][]const u8{ "high", "low", "high" }) |row, id, think| {
+        const data = try Case.data(row);
+        try eql(id, try modelId(data));
+        try eql(think, try text(data, "thinkingLevel"));
+    }
+    try expect(try truth(try Case.data(rows[1]), "isScoped"));
+    try expect(!try truth(rows[3], "success"));
+    try eql("gpt-4o", try modelId(try Case.data(rows[4])));
+    try expect((try fixture.finish()).len == 0);
+}
+
+fn atomicScopes(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const first = "{\"modelId\":\"gpt-4.1-mini\",\"thinkingLevel\":\"medium\"}";
+    const second = "{\"modelId\":\"gpt-4o-mini\",\"thinkingLevel\":\"low\"}";
+    const third = "{\"modelId\":\"gpt-4o\",\"thinkingLevel\":\"high\"}";
+    const choices = "[" ++ first ++ "," ++ second ++ "," ++ third ++ "]";
+    const setter = "\"type\":\"set_scoped_models\",\"provider\":\"openai\",\"models\":";
+    const scope = setter ++ choices;
+    const get = "\"type\":\"get_scoped_models\"";
+    const reset = "\"type\":\"reset_scoped_models\"";
+    const invalid = [_][]const u8{
+        setter ++ "[]",
+        setter ++ "[" ++ first ++ "," ++ first ++ "]",
+        setter ++ "[" ++ first ++ ",{\"modelId\":\"*\"}]",
+        setter ++ "[" ++ second ++ ",{\"modelId\":\"unknown\"}]",
+        setter ++ "[{\"modelId\":\"gpt-4.1-mini\",\"thinkingLevel\":\"very-high\"}]",
+        setter ++ "[{\"modelId\":\"gpt-4.1-mini\",\"thinkingLevel\":\"medium\",\"url\":\"ignored\"}]",
+        setter ++ "[" ++ first ++ ",{\"modelId\":\"gpt-4o:high\"}]",
+        setter ++ "null",
+        "\"type\":\"set_scoped_models\",\"provider\":\"google\",\"models\":" ++ choices,
+    };
+    const cmds = [_][]const u8{ get, scope, "\"type\":\"get_state\"" } ++ invalid ++ [_][]const u8{
+        get,                        "\"type\":\"cycle_model\",\"direction\":\"bad\"", "\"type\":\"cycle_model\",\"direction\":\"previous\"",
+        "\"type\":\"cycle_model\"", "\"type\":\"follow_up\",\"message\":\"held\"",    reset,
+        scope,                      get,                                              "\"type\":\"clear_queue\"",
+        reset,                      get,
+    };
+    var script: std.ArrayList(u8) = .empty;
+    for (cmds, 0..) |body, n| try script.appendSlice(ctx.a, try std.fmt.allocPrint(ctx.a, "{{{s},\"id\":\"{d}\"}}\n", .{ body, n }));
+    const p = try ctx.pi(try args(ctx, endpoint, &.{ "--models", "gpt-4o:high,gpt-4o-mini:low", "--no-tools", "--no-session", "--mode", "rpc" }), .{ .mock = false, .input = script.items });
+    const rows = try ctx.jsonLines(p.stdout);
+    try expect(rows.len == cmds.len);
+    for (rows, 0..) |row, n| try eql(try std.fmt.allocPrint(ctx.a, "{d}", .{n}), try text(row, "id"));
+    const original = try Case.data(rows[0]);
+    const changed = try Case.data(rows[1]);
+    try ctx.expectJson("{\"provider\":\"openai\",\"models\":[" ++ third ++ "," ++ second ++ "],\"isScoped\":true}", original);
+    try ctx.expectJson("{\"provider\":\"openai\",\"models\":" ++ choices ++ ",\"isScoped\":true}", changed);
+    try eql("gpt-4o", try modelId(try Case.data(rows[2])));
+    for (rows[3 .. 3 + invalid.len]) |row| try expect(!try truth(row, "success"));
+    const out = rows[3 + invalid.len ..];
+    try expect(Case.jsonEqual(changed, try Case.data(out[0])));
+    try expect(!try truth(out[1], "success"));
+    const reverse = try Case.data(out[2]);
+    try eql("gpt-4o-mini", try modelId(reverse));
+    try eql("low", try text(reverse, "thinkingLevel"));
+    try eql("gpt-4o", try modelId(try Case.data(out[3])));
+    try expect(try truth(out[4], "success"));
+    try expect(!try truth(out[5], "success"));
+    try expect(!try truth(out[6], "success"));
+    try expect(Case.jsonEqual(changed, try Case.data(out[7])));
+    try expect(try truth(out[8], "success"));
+    try expect(Case.jsonEqual(original, try Case.data(out[9])));
+    try expect(Case.jsonEqual(original, try Case.data(out[10])));
+    try expect((try fixture.finish()).len == 0);
+    try not(p.stdout, "dummy");
+    try not(p.stderr, "dummy");
+}
+
+fn interactive(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const p = try ctx.pi(try args(ctx, endpoint, &.{ "-i", "--no-session", "--models", "gpt-4o,gpt-4o-mini" }), .{
+        .mock = false,
+        .input = "/scoped-models gpt-4.1-mini:high\n/model\n/scoped-models definitely-none*\n/cycle-model\n/model\n/scoped-models *\n/scoped-models reset\n/cycle-model\n/model\n/quit\n",
+    });
+    try has(p.stdout, "openai/gpt-4.1-mini:high");
+    try has(p.stdout, "NoModelsMatched");
+    var lines = std.mem.tokenizeAny(u8, p.stdout, "\r\n");
+    var names: std.ArrayList([]const u8) = .empty;
+    while (lines.next()) |line| {
+        const start = std.mem.indexOf(u8, line, "model=") orelse continue;
+        try names.append(ctx.a, line[start + "model=".len ..]);
+    }
+    try Case.expectStringList(&.{ "gpt-4o", "gpt-4.1-mini", "gpt-4o" }, names.items);
+    try expect((try fixture.finish()).len == 0);
+}
+
+fn themes(ctx: *Case) !void {
+    const src = "theme.json";
+    try ctx.write(src, "{\"name\":\"original\",\"colors\":{\"accent\":\"#123\"}}");
+    const one = .{ .tool_calls = .{.{ .id = "t", .name = "write", .arguments = .{ .path = src, .content = "{\"name\":\"replacement\",\"colors\":{\"accent\":\"#abc\"}}" } }} };
+    const two = .{ .tool_calls = .{.{ .id = "t", .name = "write", .arguments = .{ .path = src, .content = "{\"name\":\"broken\",\"colors\":{\"accent\":\"nope\"}}" } }} };
+    try ctx.answersValue(.{ one, .{ .content = "written" }, two, .{ .content = "invalid" } });
+    const output = try ctx.pi(&.{ "-i", "--theme", try ctx.path(src), "--use-theme", "original", "--tools", "write", "--no-session" }, .{
+        .input = "/theme\nwrite\n/reload\n/theme replacement\nbreak\n/reload\n/theme\n/quit\n",
+    });
+    try has(output.stdout, "* original");
+    try expect(std.mem.count(u8, output.stdout, "* replacement") == 2);
+    try has(output.stdout, "InvalidColor");
+    try not(output.stdout, "* broken");
+}
+
+fn credentials(ctx: *Case) !void {
+    const synthetic = "fake-ambient-token";
+    try ctx.env.put("OPENAI_API_KEY", synthetic);
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const p = try ctx.pi(&.{ "--provider", "openai", "--base-url", endpoint, "-p", "hello" }, .{ .mock = false, .success = false });
+    try has(p.stderr, "CustomBaseRequiresExplicitKey");
+    try expect((try fixture.finish()).len == 0);
+    try not(p.stdout, synthetic);
+    try not(p.stderr, synthetic);
+    const result = try ctx.pi(&.{ "-i", "--no-session" }, .{
+        .input = "/login openai dummy-a\n/login google dummy-b\n/logout openai\n/quit\n",
+    });
+    try not(result.stdout, "dummy-");
+    try not(result.stderr, "dummy-");
+    const pth = "agent/credentials";
+    try eql("GOOGLE_API_KEY=dummy-b\n", try ctx.read(pth));
+    if (@import("builtin").os.tag != .windows) {
+        const mode = (try ctx.dir.statFile(ctx.io, pth, .{})).permissions.toMode();
+        try expect(mode & 0o077 == 0);
+    }
+}

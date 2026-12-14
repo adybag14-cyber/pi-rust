@@ -32,7 +32,7 @@ At 08:51 UTC the [then-current Pi commit](https://github.com/earendil-works/pi/t
 had the same Git trees for `packages/{agent,ai,coding-agent,tui}`.
 No changes from the separate Chord package were imported.
 
-[The projection script](../tools/project_model_references.py) verifies
+[The projection script](../tools/native/projections.zig) verifies
 eight LF-normalized source hashes and extracts **22 descriptors and 38
 cases** from [the upstream test](https://github.com/earendil-works/pi/blob/b008d46c1c1fd04c06ba26689613cc7a0b1c58ca/packages/coding-agent/test/model-resolver.test.ts).
 Each case ran in both catalog orders. That is 76 checks of 38 expectations,
@@ -83,14 +83,14 @@ of those cross-built binaries. No release was published.
 
 ## Reproduction
 
-Use Zig 0.16.0, Python 3.11+ and Node with Unicode 17.0. Paths below
+Use Zig 0.16.0 and, for the optional independent JS oracle, Node with Unicode 17.0. Paths below
 refer to the pinned Pi checkout and Unicode 17 UCD inputs, not credentials.
 See the [prior verification](pi-zig-integration-20261214.md) for the
 normalization fixtures. All provider fixtures here are local.
 
 ```sh
-python -I -B tools/project_model_references.py --check ../pi
-python -I -B tools/project_model_words.py --check ../unicode17
+zig build tools -- model-cases ../pi
+zig build tools -- model-words ../unicode17
 zig build check test-normalization test-path-parity test-edit-parity \
   -Dnormalization-cases=../unicode17/NormalizationTest.txt \
   test-grapheme-parity test-projection-parity test-model-parity -j1 --summary all

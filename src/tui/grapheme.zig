@@ -5,7 +5,7 @@
 const std = @import("std");
 const transitions = @import("grapheme_data.zig").transitions;
 
-// Encoding shared with tools/project_graphemes.py.
+// Encoding shared with tools/native/ucd.zig.
 const Break = enum(u4) { other, cr, lf, control, extend, zwj, ri, prepend, spacing_mark, l, v, t, lv, lvt };
 const Indic = enum(u2) { none, consonant, linker, extend };
 const Props = struct {

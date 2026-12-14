@@ -1,0 +1,308 @@
+//! Executable archive compatibility and no-clobber regression cases.
+const std = @import("std");
+const Case = @import("case.zig");
+const Io = std.Io;
+const Json = Case.Json;
+const expect = std.testing.expect;
+const eql = std.testing.expectEqualStrings;
+const num = Case.number;
+const text = Case.text;
+const field = Case.field;
+const at = Case.at;
+const ok = Case.truth;
+const has = Case.contains;
+const not = Case.absent;
+
+pub const cases = .{
+    .{ "test_pi_projection_missing_content_null_edits_and_compaction_positions", projection },
+    .{ "test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append", cursors },
+    .{ "test_read_only_legacy_pi_session_migrations", legacy },
+    .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
+    .{ "test_importing_context_edits_and_compaction_keeps_accounting_but_resets_measurements", barrierUsage },
+    .{ "test_native_model_usage_matches_repl_and_rpc_after_compaction", compactedUsage },
+    .{ "test_session_limit_is_inclusive_on_read_and_rejects_one_extra_byte", inclusiveLimit },
+};
+
+fn projection(ctx: *Case) !void {
+    const prefix =
+        \\{"type":"session","version":3,"id":"pi","cwd":"/archive"}
+        \\{"type":"message","id":"a","parentId":null,"message":{"role":"user"}}
+        \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":null}}
+        \\{"type":"branch_summary","id":"c","parentId":"b","summary":"hidden branch"}
+        \\{"type":"compaction","id":"d","parentId":"c","summary":"hidden checkpoint","firstKeptEntryId":"a"}
+        \\{"type":"message","id":"e","parentId":"d","message":{"role":"bashExecution","output":"hidden shell"}}
+        \\{"type":"context_edit","id":"f","parentId":"e","targetId":"c","replacement":null}
+        \\{"type":"context_edit","id":"g","parentId":"f","targetId":"d","replacement":null}
+        \\{"type":"context_edit","id":"h","parentId":"g","targetId":"e","replacement":null}
+        \\{"type":"branch_summary","id":"i","parentId":"h","summary":""}
+        \\
+    ;
+    const end = "{\"type\":\"context_edit\",\"id\":\"j\",\"parentId\":\"i\",\"targetId\":\"a\",\"replacement\":";
+    const source = prefix ++ end ++ "{\"content\":\"restored\"}}";
+    try ctx.write("projection.jsonl", source);
+    _ = try ctx.pi(&.{ "--export-jsonl", "projection.jsonl", "out.jsonl" }, .{ .mock = false });
+    const archive = try ctx.read("out.jsonl");
+    const rows = try ctx.jsonLines(archive);
+    try expect(rows.len == 3);
+    try eql("a", try text(rows[1], "id"));
+    try eql("b", try text(rows[2], "id"));
+    try has(archive, "restored");
+    try not(archive, "hidden");
+    try eql(source, try ctx.read("projection.jsonl"));
+    inline for (.{ "{}", "{\"content\":null}", "{\"content\":false}" }) |replacement| {
+        try ctx.write("projection.jsonl", prefix ++ end ++ replacement ++ "}");
+        const failed = try ctx.pi(&.{ "--export-jsonl", "projection.jsonl", "bad.jsonl" }, .{ .mock = false, .success = false });
+        try has(failed.stderr, "InvalidSession");
+        try expect(!(try ctx.exists("bad.jsonl")));
+    }
+}
+
+fn isoMilliseconds(stamp: []const u8) bool {
+    if (stamp.len != 24) return false;
+    for (stamp, 0..) |c, i| {
+        const valid = switch (i) {
+            4, 7 => c == '-',
+            10 => c == 'T',
+            13, 16 => c == ':',
+            19 => c == '.',
+            23 => c == 'Z',
+            else => std.ascii.isDigit(c),
+        };
+        if (!valid) return false;
+    }
+    return true;
+}
+
+fn numeric(value: Json) !f64 {
+    return switch (value) {
+        .float => value.float,
+        .integer => @floatFromInt(value.integer),
+        else => error.ExpectedFiniteNumber,
+    };
+}
+
+fn cursors(ctx: *Case) !void {
+    const prefix =
+        \\{"type":"session","version":3,"id":"external","cwd":"."}
+        \\{"type":"message","id":"m57","parentId":null,"timestamp":"2024-02-29T20:07:13.129Z","message":{"role":"user","content":"old","timestamp":2000}}
+        \\{"type":"context_edit","id":"metadata","parentId":"m57","targetId":"m57","replacement":{"content":"adjusted"}}
+        \\
+    ;
+    const old = "{\"type\":\"message\",\"id\":\"sparse-uuid\",\"parentId\":\"metadata\",\"timestamp\":\"not-a-date\",\"message\":{\"role\":\"assistant\",\"timestamp\":23000,\"durationMs\":";
+    const suffix =
+        \\,"content":"existing"}}
+        \\{"type":"label","id":"marker","parentId":"sparse-uuid","targetId":"m57","label":"pin"}
+    ;
+    const source = prefix ++ old ++ "123.75" ++ suffix;
+    try ctx.write("rows.jsonl", source);
+    _ = try ctx.pi(&.{ "--session", "rows.jsonl", "-p", "next" }, .{});
+    const files = try ctx.sessionFiles();
+    try expect(files.len == 1);
+    const reply = try ctx.rpc(
+        \\{"type":"get_tree"}
+        \\{"type":"get_entries","since":"m57"}
+        \\{"type":"export_jsonl","outputPath":"active.jsonl"}
+        \\
+    , &.{ "--session", files[0] });
+    try expect(reply.len == 3);
+    const tree = try Case.data(reply[0]);
+    try expect(try Case.count(tree, "tree") == 1);
+    const node = try at(try field(tree, "tree"), 0);
+    const entry = try field(node, "entry");
+    const message = try field(entry, "message");
+    try eql("m57", try text(entry, "id"));
+    try eql("2024-02-29T20:07:13.129Z", try text(entry, "timestamp"));
+    try eql("pin", try text(node, "label"));
+    try expect(try num(message, "timestamp") == 2000);
+    try eql("adjusted", try text(try at(try field(message, "content"), 0), "text"));
+    const data = try Case.data(reply[1]);
+    try expect(try Case.count(data, "entries") == 3);
+    const tail = try field(data, "entries");
+    for ([_][]const u8{ "sparse-uuid", "m58", "m59" }, 0..) |id, i| try eql(id, try text(try at(tail, i), "id"));
+    const head = try at(tail, 0);
+    const next = try at(tail, 1);
+    const last = try at(tail, 2);
+    try eql("m57", try text(head, "parentId"));
+    const new_message = try field(next, "message");
+    try expect(new_message == .object and new_message.object.get("durationMs") == null);
+    try expect(try numeric(try field(try field(head, "message"), "durationMs")) == 123.75);
+    const next_duration = try field(try field(last, "message"), "durationMs");
+    try expect(try numeric(next_duration) >= 0);
+    try eql("1970-01-01T00:00:23.000Z", try text(head, "timestamp"));
+    try expect(isoMilliseconds(try text(next, "timestamp")));
+    try expect(try ok(reply[2], "success"));
+    const archive = try ctx.jsonLines(try ctx.read("active.jsonl"));
+    try expect(archive.len >= 6);
+    try eql("m57", try text(archive[1], "id"));
+    try eql("2024-02-29T20:07:13.129Z", try text(archive[1], "timestamp"));
+    try eql("m57", try text(archive[archive.len - 1], "targetId"));
+    try expect(try numeric(try field(try field(archive[2], "message"), "durationMs")) == 123.75);
+    try expect(try numeric(try field(try field(archive[4], "message"), "durationMs")) == try numeric(next_duration));
+    _ = try ctx.pi(&.{ "--session", files[0], "--export", "times.html" }, .{ .mock = false });
+    try has(try ctx.read("times.html"), "123.8 ms");
+    inline for (.{ "-4", "\"123\"", "true" }) |invalid| {
+        try ctx.write("invalid.jsonl", prefix ++ old ++ invalid ++ suffix);
+        const failed = try ctx.pi(&.{ "--session", "invalid.jsonl", "--export", "bad.html" }, .{ .mock = false, .success = false });
+        try has(failed.stderr, "InvalidDuration");
+        try expect(!(try ctx.exists("bad.html")));
+    }
+    try eql(source, try ctx.read("rows.jsonl"));
+}
+
+fn legacy(ctx: *Case) !void {
+    const first =
+        \\{"type":"session","id":"legacy","version":1,"cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"old discard"}}
+        \\{"type":"message","message":{"role":"hookMessage","content":"retained"}}
+        \\{"type":"compaction","firstKeptEntryIndex":2,"summary":"short"}
+        \\{"type":"message","message":{"role":"user","content":"last"}}
+        \\
+    ;
+    const second =
+        \\{"type":"session","id":"legacy","version":2,"cwd":"."}
+        \\{"type":"message","id":"v1","parentId":null,"message":{"role":"user","content":"old discard"}}
+        \\{"type":"message","id":"v2","parentId":"v1","message":{"role":"hookMessage","content":"retained"}}
+        \\{"type":"compaction","id":"v3","parentId":"v2","firstKeptEntryIndex":2,"firstKeptEntryId":"v2","summary":"short"}
+        \\{"type":"message","id":"v4","parentId":"v3","message":{"role":"user","content":"last"}}
+        \\
+    ;
+    for ([_][]const u8{ first, second }, 1..) |input, version| {
+        const name = try std.fmt.allocPrint(ctx.a, "legacy-{d}.jsonl", .{version});
+        const target = try std.fmt.allocPrint(ctx.a, "migrated-{d}.jsonl", .{version});
+        try ctx.write(name, input);
+        _ = try ctx.pi(&.{ "--export-jsonl", name, target }, .{ .mock = false });
+        const migrated = try ctx.read(target);
+        const rows = try ctx.jsonLines(migrated);
+        try expect(rows.len > 1 and try num(rows[0], "version") == 3);
+        try not(migrated, "old discard");
+        try has(migrated, "retained");
+        _ = try ctx.pi(&.{ "--session", name, "-p", "follow up" }, .{});
+        try eql(input, try ctx.read(name));
+    }
+}
+
+fn roundtrip(ctx: *Case) !void {
+    try ctx.answersValue(.{
+        .{ .content = "", .tool_calls = .{.{ .name = "read", .id = "f1", .arguments = "{\"path\":\"absent.txt\"}" }}, .usage = .{ .input = 13, .output = 4, .reasoning = 1 } },
+        .{ .content = "complete" },
+    });
+    _ = try ctx.pi(&.{ "--session", "native.jsonl", "--name", "sample", "--model", "mock/test", "-p", "read missing file" }, .{});
+    const source = try ctx.read("native.jsonl");
+    _ = try ctx.pi(&.{ "--export-jsonl", "native.jsonl", "archive.jsonl" }, .{ .mock = false });
+    try eql(source, try ctx.read("native.jsonl"));
+    const archived = try ctx.read("archive.jsonl");
+    const rows = try ctx.jsonLines(archived);
+    try expect(rows.len == 6);
+    try eql("session", try text(rows[0], "type"));
+    try expect(try num(rows[0], "version") == 3);
+    try expect(try field(rows[1], "parentId") == .null);
+    try eql(try text(rows[1], "id"), try text(rows[2], "parentId"));
+    const call = try field(rows[2], "message");
+    try ctx.expectJson("{\"path\":\"absent.txt\"}", try field(try at(try field(call, "content"), 0), "arguments"));
+    try eql("toolUse", try text(call, "stopReason"));
+    try expect(try num(try field(call, "usage"), "reasoning") == 1);
+    const result = try field(rows[3], "message");
+    try eql("f1", try text(result, "toolCallId"));
+    try expect(try ok(result, "isError"));
+    const answer = try field(rows[4], "message");
+    try eql("test", try text(answer, "model"));
+    try eql("mock", try text(answer, "api"));
+    try expect(!try ok(answer, "piZigUsageKnown"));
+    try expect(!try ok(answer, "piZigCostKnown"));
+    try eql("sample", try text(rows[5], "name"));
+    for ([_][]const u8{ "archive.jsonl", "native.jsonl" }) |dest| _ = try ctx.pi(&.{ "--export-jsonl", "native.jsonl", dest }, .{ .mock = false, .success = false });
+    try eql(archived, try ctx.read("archive.jsonl"));
+    try eql(source, try ctx.read("native.jsonl"));
+    const messages = try ctx.rpc("{\"type\":\"get_messages\"}\n{\"type\":\"get_session_stats\"}\n", &.{ "--session", "archive.jsonl", "--no-session" });
+    try expect(messages.len == 2);
+    const list = try field(try Case.data(messages[0]), "messages");
+    try expect(list == .array and list.array.items.len > 0);
+    try eql("mock", try text(list.array.items[list.array.items.len - 1], "provider"));
+    const stats = try Case.data(messages[1]);
+    try expect(try num(stats, "usageRecords") == 1);
+    try expect(try num(try field(stats, "tokens"), "total") == 17);
+    try expect(!try ok(stats, "usageComplete"));
+    try expect(try field(stats, "cost") == .null);
+}
+
+fn barrierUsage(ctx: *Case) !void {
+    const start =
+        \\{"type":"session","version":3,"id":"test","cwd":"."}
+        \\{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"before"}}
+        \\{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","api":"mock","model":"test","provider":"mock","content":"reply","usage":{"input":901,"output":10}}}
+        \\
+    ;
+    const ask =
+        \\{"type":"get_context_usage","id":"approx"}
+        \\{"type":"get_session_stats","id":"before"}
+        \\{"type":"prompt","message":"next"}
+        \\{"type":"get_session_stats","id":"after"}
+        \\
+    ;
+    for ([_][]const u8{
+        "{\"type\":\"context_edit\",\"targetId\":\"u\",\"replacement\":{\"content\":\"after\"},\"id\":\"r\",\"parentId\":\"a\"}\n",
+        "{\"type\":\"compaction\",\"firstKeptEntryId\":\"u\",\"summary\":\"summary\",\"id\":\"r\",\"parentId\":\"a\"}\n",
+    }, 0..) |ending, i| {
+        const name = try std.fmt.allocPrint(ctx.a, "barrier-{d}.jsonl", .{i});
+        const output = try std.fmt.allocPrint(ctx.a, "barrier-{d}.out.jsonl", .{i});
+        try ctx.write(name, try std.mem.concat(ctx.a, u8, &.{ start, ending }));
+        _ = try ctx.pi(&.{ "--export-jsonl", name, output }, .{ .mock = false });
+        for ([_][]const u8{ name, output }) |source| {
+            try ctx.answersValue(.{.{ .content = "fresh", .usage = .{ .input = 110, .output = 5 } }});
+            const rows = try ctx.rpc(ask, &.{ "--no-session", "--session", source, "--model", "mock/test", "--context-window", "2000" });
+            const before = try uniqueData(ctx, rows, "before");
+            const after = try uniqueData(ctx, rows, "after");
+            const approx = try uniqueData(ctx, rows, "approx");
+            try expect(try num(try field(before, "tokens"), "total") == 911);
+            try ctx.expectJson("{\"tokens\":null,\"percent\":null,\"contextWindow\":2000}", try field(before, "contextUsage"));
+            try eql("text_estimate", try text(approx, "method"));
+            try ctx.expectJson("{\"tokens\":115,\"percent\":5.75,\"contextWindow\":2000}", try field(after, "contextUsage"));
+            try expect(try num(try field(after, "tokens"), "total") == 1026);
+        }
+    }
+}
+
+fn uniqueData(ctx: *Case, rows: []const Json, id: []const u8) !Json {
+    const hits = try ctx.pick(rows, "id", id);
+    try expect(hits.len == 1);
+    return Case.data(hits[0]);
+}
+
+fn compactedUsage(ctx: *Case) !void {
+    const item = .{ .content = "answer", .usage = .{ .input = 7, .output = 3 } };
+    try ctx.answersValue([_]@TypeOf(item){item} ** 5);
+    const repl = try ctx.pi(&.{ "--session", "counts.jsonl", "-i" }, .{ .input = "/session models\n" ++ ("hi\n" ** 5) ++ "/compact\n/session models\n/quit\n" });
+    try has(repl.stdout, "No recorded model usage.");
+    try has(repl.stdout, "tokens=50 (complete=true)");
+    const summary = try ctx.parse((try ctx.pi(&.{ "--session-stats", "counts.jsonl", "--by-model", "--mode", "json" }, .{ .mock = false })).stdout);
+    try expect(try Case.count(summary, "byModel") == 1);
+    const groups = try field(summary, "byModel");
+    const item_stats = try at(groups, 0);
+    try expect(try num(try field(try field(item_stats, "totals"), "tokens"), "total") == 50);
+    try expect(try num(try field(item_stats, "byKind"), "assistant") == 5);
+    const response = try ctx.rpc("{\"type\":\"get_model_stats\"}\n", &.{ "--no-session", "--session", "counts.jsonl" });
+    try expect(response.len == 1);
+    const data = try Case.data(response[0]);
+    try expect(data == .object and data.object.count() == 2);
+    try eql("stored_messages", try text(data, "scope"));
+    try expect(Case.jsonEqual(groups, try field(data, "byModel")));
+}
+
+fn inclusiveLimit(ctx: *Case) !void {
+    const header = "{\"type\":\"header\",\"id\":\"limit\",\"cwd\":\".\"}\n";
+    const limit = 32 * 1024 * 1024;
+    const block = [_]u8{' '} ** (64 * 1024);
+    const file = try ctx.dir.createFile(ctx.io, "boundary.jsonl", .{ .read = true });
+    defer file.close(ctx.io);
+    try file.writeStreamingAll(ctx.io, header);
+    try file.writeStreamingAll(ctx.io, block[header.len..]);
+    for (1..(limit / block.len)) |_| try file.writeStreamingAll(ctx.io, &block);
+    try expect((try file.stat(ctx.io)).size == limit);
+    const result = try ctx.pi(&.{ "--session-stats", "boundary.jsonl", "--mode", "json" }, .{ .mock = false });
+    try expect(try num(try ctx.parse(result.stdout), "entries") == 0);
+    try file.writeStreamingAll(ctx.io, " ");
+    const rejected = try ctx.pi(&.{ "--session-stats", "boundary.jsonl", "--mode", "json" }, .{ .mock = false, .success = false });
+    try has(rejected.stderr, "SessionTooLarge");
+    try expect((try file.stat(ctx.io)).size == limit + 1);
+    try expect(!(try ctx.exists("sessions")));
+}

@@ -33,7 +33,7 @@ Reference paths below are relative to `packages/coding-agent/src/` unless noted.
 
 ## Reproduce
 
-Use a native Zig 0.16.0 toolchain. `zig build test` does not require Python. `zig build test-cli` builds and runs the installed binary under Python 3.10+ stdlib tests. `zig build check` runs both plus the offline embedding example with exact output verification. The CLI harness creates temporary homes and session stores, removes ambient provider credentials, uses scripted replies and binds fake HTTP/SSE providers only on loopback. It checks request bodies and callback timing, not actual external service compatibility. A loopback-capable test environment is required.
+Use a native Zig 0.16.0 toolchain. `zig build test` runs the unit suite; `zig build test-cli` runs native executable regressions, including terminal integration. `zig build check` also checks the offline SDK example and maintainer-tool tests. Neither Python nor Node is needed. The CLI harness creates temporary homes and session stores, removes ambient provider credentials, uses scripted replies and binds fake HTTP/SSE providers only on loopback. It checks request bodies and callback timing, not actual external service compatibility. A loopback-capable test environment is required.
 
 ```sh
 zig build check -j3 --summary all
@@ -41,14 +41,14 @@ zig build check -j3 -Doptimize=ReleaseSafe --summary all
 zig build -j2 -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix out/linux
 ```
 
-Run the last artifact on Linux, for example `PI_TEST_BIN="$PWD/out/linux/bin/pi" python3 -I -B tests/cli.py`. Build success alone is not runtime verification.
+Run the black-box runner against the last artifact on a matching Linux host: `zig build test-cli -Dtest-cli-bin=out/linux/bin/pi -j1 --summary all`. Build success alone is not runtime verification.
 
 With separate copies of the reference data, run these optional checks:
 
 ```sh
-python3 -I -B tools/check_rpc_commands.py /path/to/earendil-works/pi
-python3 -I -B tools/check_cli_options.py /path/to/earendil-works/pi
-python3 -I -B tools/project_pi_models.py --check /path/to/pi-ai-1.10.0.tgz
+zig build tools -- rpc-contracts /path/to/earendil-works/pi
+zig build tools -- cli-contracts /path/to/earendil-works/pi
+zig build tools -- model-catalog /path/to/pi-ai-1.10.0.tgz
 ```
 
 The CLI checker audits 58 literal named switches (aliases included) in the pinned `parseArgs` function against `tests/cli-options.json`. The CLI fixture passes each one separately alongside `--help`. It checks parser acceptance and help text for 56, and explicit refusal of `--extension` and `-e` without loading a module. This does not test every combination or imply identical behavior. For safety, the native CLI rejects unknown options and duplicate tool allowlists, accumulates exclusions, and treats everything following `--` as literal text, including `@files`.
@@ -101,7 +101,7 @@ zig fmt --check build.zig build.zig.zon src examples
 zig build check -j3 -Doptimize=ReleaseFast --summary all  # Windows
 zig build check -j3 -Doptimize=ReleaseSmall --summary all # Windows
 zig build test-grapheme-parity -j2
-python -I -B tools/project_graphemes.py --check /path/to/unicode17
+zig build tools -- graphemes /path/to/unicode17
 (cd examples/consumer && zig build -j2)
 ```
 
@@ -140,7 +140,7 @@ To reproduce a target, change `target` below. Use the installed file as `PI_TEST
 ```sh
 target=x86_64-linux-gnu
 zig build -j2 -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "out/$target"
-PI_TEST_BIN="$PWD/out/$target/bin/pi" python3 -I -B tests/cli.py
+zig build test-cli -Dtest-cli-bin="out/$target/bin/pi" -j1 --summary all  # run on a compatible host
 ```
 
 For the Linux musl Zig tests and example, compile from the checkout, then run the three files inside Linux with an isolated home and writable test directory. The first command set uses Debug; repeat with `opt=ReleaseSafe`. Unlike `zig build check`, this path does not ask the compiler host to run a foreign binary.
