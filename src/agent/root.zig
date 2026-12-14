@@ -11,6 +11,7 @@ pub const session = @import("session.zig");
 pub const budget = @import("budget.zig");
 pub const compaction = @import("compaction.zig");
 
+pub const MutationQueue = @import("mutations.zig").Queue;
 pub const ToolResult = tools.ToolResult;
 pub const ToolContext = tools.ToolContext;
 pub const ToolFilter = tools.ToolFilter;

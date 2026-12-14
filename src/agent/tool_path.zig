@@ -198,7 +198,12 @@ pub fn candidates(a: Allocator, cwd: []const u8, home: ?[]const u8, raw: []const
 /// Final links, directories, denied entries and non-directory parents stop
 /// the search. The operation itself still checks the selected entry.
 pub fn existing(a: Allocator, io: Io, cwd: []const u8, home: ?[]const u8, raw: []const u8) !Located {
-    const options = try candidates(a, cwd, home, raw);
+    return select(io, try candidates(a, cwd, home, raw));
+}
+
+/// An edit reserves the whole list before selecting the existing file.
+pub fn select(io: Io, options: []const Located) !Located {
+    std.debug.assert(options.len > 0);
     if (options.len > 1) {
         for (options) |option| if (try probe(io, option.full)) return option;
     }

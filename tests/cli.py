@@ -4576,7 +4576,7 @@ class Cli(unittest.TestCase):
         details = tool["result"]["details"]
         self.assertEqual(details, {"diff": "-3 old\n+3 new\n+4 line\n-5 last\n+6 done\n",
                                   "firstChangedLine": 3, "truncated": False})
-        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfuntouched\r\nkeep\nnew\r\nline\nprivate\r\ndone\n")
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfuntouched\r\nkeep\nnew\nline\nprivate\r\ndone\n")
         self.assertNotIn("private", json.dumps(rows))
         result, = [m for m in rows[-1]["data"]["messages"] if m["role"] == "toolResult"]
         self.assertNotIn("details", result)
@@ -4591,6 +4591,20 @@ class Cli(unittest.TestCase):
         self.assertTrue(rejected["isError"])
         self.assertNotIn("diff", rejected)
         self.assertEqual(path.read_bytes(), old)
+
+    def test_edit_uses_local_line_endings_and_preserves_standalone_breaks(self):
+        path = self.root / "mixed.md"
+        for before, old, new, expected in (
+            (b"a\rb\nc", "b", "", b"a\r\n\nc"),
+            (b"a\rb\nc", "b", "\nB", b"a\r\n\nB\nc"),
+            (b"a\rb\rc", "a\nb", "x\ny", b"x\ry\rc"),
+            (b"a\nb\r\nc", "b\n", "B\nC\n", b"a\nB\r\nC\r\nc"),
+            (b"a\r\nb\nc", "b\n", "B\nC\n", b"a\r\nB\nC\nc"),
+        ):
+            path.write_bytes(before)
+            result, = self.tool_batch(("edit", {"path": path.name, "oldText": old, "newText": new}))
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(path.read_bytes(), expected)
 
     def test_edit_batch_is_atomic_and_read_window_is_one_indexed(self):
         path = self.root / "f.txt"

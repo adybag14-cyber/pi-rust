@@ -4,6 +4,7 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const files = @import("files.zig");
 const paths = @import("tool_path.zig");
+const Lease = @import("mutations.zig").Lease;
 const search = @import("search.zig");
 const config = @import("../config.zig");
 
@@ -29,6 +30,8 @@ pub const ToolContext = struct {
     shell_env: ?*const std.process.Environ.Map = null,
     /// Optional tilde expansion for file tools. The SDK never consults the process environment.
     tool_home: ?[]const u8 = null,
+    /// Share one queue across cooperating concurrent file-tool callers.
+    mutation_queue: ?*@import("mutations.zig").Queue = null,
 };
 
 /// Defense in depth only: a shell running as the current user is not a sandbox.
@@ -206,8 +209,15 @@ fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     defer temp.deinit();
     const located = paths.destination(temp.allocator(), ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
     const full = located.full;
-    files.write(ctx.io, full, req.value.content) catch |err| return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
-    return okMsg(ctx.gpa, "Wrote {d} bytes to {s}", .{ req.value.content.len, req.value.path });
+    var lease = Lease{};
+    try lease.acquire(ctx.mutation_queue, temp.allocator(), &.{located});
+    defer lease.release();
+    var result = try okMsg(ctx.gpa, "Wrote {d} bytes to {s}", .{ req.value.content.len, req.value.path });
+    files.write(ctx.io, full, req.value.content) catch |err| {
+        result.deinit(ctx.gpa);
+        return errMsg(ctx.gpa, "write failed: {s}", .{@errorName(err)});
+    };
+    return result;
 }
 
 fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
@@ -216,10 +226,14 @@ fn executeEdit(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     if (req.value.path.len == 0 or std.mem.indexOfScalar(u8, req.value.path, 0) != null) return errMsg(ctx.gpa, "edit: missing path", .{});
     var temp = std.heap.ArenaAllocator.init(ctx.gpa);
     defer temp.deinit();
-    const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
-    const full = located.full;
     var single: [1]files.Edit = undefined;
     const edits = req.value.changes(&single) catch |err| return errMsg(ctx.gpa, "edit: {s}", .{@errorName(err)});
+    const options = paths.candidates(temp.allocator(), ctx.cwd, ctx.tool_home, req.value.path) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
+    var lease = Lease{};
+    try lease.acquire(ctx.mutation_queue, temp.allocator(), options);
+    defer lease.release();
+    const located = paths.select(ctx.io, options) catch |err| return errMsg(ctx.gpa, "edit failed: {s}", .{@errorName(err)});
+    const full = located.full;
     // Allocate both the receipt and the preview before committing the file.
     var result = try okMsg(ctx.gpa, "Edited {s} ({d} replacements)", .{ located.spelling, edits.len });
     result.details = files.editDetailed(ctx.gpa, ctx.io, full, edits) catch |err| {
@@ -619,4 +633,38 @@ test "wildcard allow, deny and read-only guards agree with published schemas" {
     const names = try filter.enabledNames(gpa);
     defer gpa.free(names);
     try std.testing.expectEqual(@as(usize, 2), names.len);
+}
+
+test "explicit queue releases after a failed edit, a successful variant and a literal write" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var queue = @import("mutations.zig").Queue{ .io = t.io };
+    const ctx = ToolContext{ .gpa = t.allocator, .io = t.io, .cwd = cwd, .mutation_queue = &queue };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "10\u{202f}AM.txt", .data = "start" });
+    var bad = try execute(ctx, "edit",
+        \\{"path":"10 AM.txt","oldText":"not present","newText":"wrong"}
+    );
+    defer bad.deinit(t.allocator);
+    try t.expect(bad.is_error);
+    try t.expectEqual(0, queue.count);
+    var edit = try execute(ctx, "edit",
+        \\{"path":"10 AM.txt","oldText":"start","newText":"edited"}
+    );
+    defer edit.deinit(t.allocator);
+    try t.expect(!edit.is_error);
+    try t.expectEqual(0, queue.count);
+    var written = try execute(ctx, "write",
+        \\{"path":"10 AM.txt","content":"created"}
+    );
+    defer written.deinit(t.allocator);
+    try t.expect(!written.is_error);
+    try t.expectEqual(0, queue.count);
+    for ([_][2][]const u8{ .{ "10\u{202f}AM.txt", "edited" }, .{ "10 AM.txt", "created" } }) |pair| {
+        const bytes = try tmp.dir.readFileAlloc(t.io, pair[0], t.allocator, .limited(32));
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(pair[1], bytes);
+    }
 }

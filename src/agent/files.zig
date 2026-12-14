@@ -125,8 +125,39 @@ const Region = struct {
 };
 
 fn lf(arena: Allocator, value: []const u8) ![]const u8 {
-    if (std.mem.indexOf(u8, value, "\r\n") == null) return value;
-    return std.mem.replaceOwned(u8, arena, value, "\r\n", "\n");
+    if (std.mem.indexOfScalar(u8, value, '\r') == null) return value;
+    const buf = try arena.alloc(u8, value.len);
+    var used: usize = 0;
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        if (value[i] == '\r') {
+            buf[used] = '\n';
+            if (i + 1 < value.len and value[i + 1] == '\n') i += 1;
+        } else buf[used] = value[i];
+        used += 1;
+    }
+    return buf[0..used];
+}
+
+// For inserted lines, follow the *starting line* of this replacement,
+// not the first or predominant terminator of the entire file. The final
+// unterminated line inherits the previous ending. Only CR-only files
+// prefer a lone CR (elsewhere it may be a control inside another line).
+fn lineEnding(raw: []const u8, start: usize) []const u8 {
+    const at = std.mem.indexOfScalarPos(u8, raw, start, '\n') orelse
+        std.mem.lastIndexOfScalar(u8, raw[0..start], '\n') orelse
+        return if (std.mem.indexOfScalar(u8, raw, '\r') != null) "\r" else "\n";
+    return if (at != 0 and raw[at - 1] == '\r') "\r\n" else "\n";
+}
+
+fn appendPart(a: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    // A retained CR and a newly adjacent LF represent *two* breaks. A
+    // literal join would merge them and silently disagree with the diff.
+    const seam = out.items.len != 0 and out.items[out.items.len - 1] == '\r' and bytes[0] == '\n';
+    if (bytes.len + @as(usize, @intFromBool(seam)) > max_edit_bytes -| out.items.len) return error.EditTooLarge;
+    if (seam) try out.append(a, '\n');
+    try out.appendSlice(a, bytes);
 }
 
 pub const EditDetails = struct {
@@ -202,7 +233,6 @@ fn plan(arena: Allocator, original: []const u8, edits: []const Edit, preview: ?*
     if (!std.unicode.utf8ValidateSlice(original) or std.mem.indexOfScalar(u8, original, 0) != null) return error.ExpectedUtf8Text;
     const has_bom = std.mem.startsWith(u8, original, bom);
     const raw = if (has_bom) original[bom.len..] else original;
-    const crlf = if (std.mem.indexOfScalar(u8, raw, '\n')) |i| i > 0 and raw[i - 1] == '\r' else false;
     const normalized = try lf(arena, raw);
     const regions = try arena.alloc(Region, edits.len);
     for (edits, regions) |change, *region| {
@@ -226,16 +256,17 @@ fn plan(arena: Allocator, original: []const u8, edits: []const Edit, preview: ?*
         if (region.start < pos) return error.OverlappingEdits;
         const raw_start = advance(raw, raw_pos, region.start - pos);
         const raw_end = advance(raw, raw_start, region.end - region.start);
-        const next = if (crlf) try std.mem.replaceOwned(u8, arena, region.replacement, "\n", "\r\n") else region.replacement;
-        if (next.len + (raw_start - raw_pos) > max_edit_bytes -| out.items.len) return error.EditTooLarge;
-        if (preview) |diff| diff.change(normalized[pos..region.start], normalized[region.start..region.end], region.replacement);
-        try out.appendSlice(arena, raw[raw_pos..raw_start]);
-        try out.appendSlice(arena, next);
+        try appendPart(arena, &out, raw[raw_pos..raw_start]);
+        const next = region.replacement;
+        if (next.len > max_edit_bytes -| out.items.len) return error.EditTooLarge;
+        const ending = if (std.mem.indexOfScalar(u8, next, '\n') == null) "\n" else lineEnding(raw, raw_start);
+        const converted = if (std.mem.eql(u8, ending, "\n")) next else try std.mem.replaceOwned(u8, arena, next, "\n", ending);
+        try appendPart(arena, &out, converted);
+        if (preview) |diff| diff.change(normalized[pos..region.start], normalized[region.start..region.end], next);
         pos = region.end;
         raw_pos = raw_end;
     }
-    if (raw.len - raw_pos > max_edit_bytes -| out.items.len) return error.EditTooLarge;
-    try out.appendSlice(arena, raw[raw_pos..]);
+    try appendPart(arena, &out, raw[raw_pos..]);
     const result = out.items;
     if (std.mem.eql(u8, original, result)) return error.NoChanges;
     return result;
@@ -344,7 +375,7 @@ test "edit preserves mixed newlines and exposes only submitted replacements" {
         .{ .oldText = "old", .newText = "replaced" },
         .{ .oldText = "first\r\nsecond", .newText = "first\nchanged\ninserted" },
     }, &preview);
-    try std.testing.expectEqualStrings(bom ++ "intro\r\nfirst\r\nchanged\r\ninserted\nhidden\r\nreplaced\nend\r\n", data);
+    try std.testing.expectEqualStrings(bom ++ "intro\r\nfirst\nchanged\ninserted\nhidden\r\nreplaced\nend\r\n", data);
     try std.testing.expectEqualStrings("-2 first\n-3 second\n+2 first\n+3 changed\n+4 inserted\n-5 old\n+6 replaced\n", preview.buf[0..preview.len]);
     try std.testing.expectEqual(3, preview.first);
     try std.testing.expect(!preview.truncated);
@@ -357,4 +388,58 @@ test "large or Unicode replacement previews are safely bounded" {
     try std.testing.expect(preview.truncated);
     try std.testing.expect(preview.len <= 8192);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview.buf[0..preview.len]));
+}
+
+test "mixed line endings, classic CR, last-line inheritance and splice seams" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const mixed = try replaced(a, "lf1\nlf2\ncr1\r\ncr2\r\n", &.{
+        .{ .oldText = "lf1\n", .newText = "A\nB\n" },
+        .{ .oldText = "cr1\n", .newText = "C\nD\n" },
+    });
+    try std.testing.expectEqualStrings("A\nB\nlf2\nC\r\nD\r\ncr2\r\n", mixed);
+    const cases = [_][4][]const u8{
+        .{ "a\rb\nc", "b", "\nB", "a\r\n\nB\nc" },
+        .{ "a\rb\nc", "b", "", "a\r\n\nc" },
+        .{ "a\rb\rc", "b\n", "B\nC\n", "a\rB\rC\rc" },
+        .{ "a\nb\r\nc", "c", "c\nd", "a\nb\r\nc\r\nd" },
+        .{ "a\r\nb\nc", "c", "c\rd", "a\r\nb\nc\nd" },
+        .{ "a\nb\r\nc", "b\r\n", "x\ry\n", "a\nx\r\ny\r\nc" },
+    };
+    for (cases) |row| {
+        const changed = try replaced(a, row[0], &.{.{ .oldText = row[1], .newText = row[2] }});
+        try std.testing.expectEqualStrings(row[3], changed);
+    }
+    try std.testing.expectError(error.OldTextNotUnique, replaced(a, "x\rx\r\n", &.{.{ .oldText = "x\n", .newText = "b" }}));
+}
+
+test "mixed terminator splices normalize to their projected diff over 4096 placements" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const endings = [_][]const u8{ "\n", "\r", "\r\n", "" };
+    const inserts = [_][]const u8{ "", "Y", "\n", "\nZ", "X\n", "\n\n", "A\r\nB", "A\rB\n" };
+    // Exhaustively cover five independent boundaries, with and without
+    // surrounding text and a choice of generated replacement for each row.
+    for (0..4096) |i| {
+        defer _ = scratch.reset(.retain_capacity);
+        const left = try std.mem.concat(a, u8, &.{
+            if (i & 1024 == 0) "before" else "",
+            endings[i & 3],
+            "a",
+            endings[(i >> 2) & 3],
+            endings[(i >> 4) & 3],
+        });
+        const right = try std.mem.concat(a, u8, &.{
+            endings[(i >> 6) & 3],
+            if (i & 2048 == 0) "after" else "",
+            endings[(i >> 8) & 3],
+        });
+        const source = try std.mem.concat(a, u8, &.{ left, "target", right });
+        const replacement = inserts[(i * 37 + i / 7) % inserts.len];
+        const expected = try std.mem.concat(a, u8, &.{ try lf(a, left), try lf(a, replacement), try lf(a, right) });
+        const actual = try replaced(a, source, &.{.{ .oldText = "target", .newText = replacement }});
+        try std.testing.expectEqualStrings(expected, try lf(a, actual));
+    }
 }
