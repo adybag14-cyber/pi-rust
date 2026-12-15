@@ -17,4 +17,17 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.expectStdOutEqual("Hello Zig\nTwo turns\n");
     b.default_step.dependOn(&run.step);
+
+    // A second, independently written user app must compile from this
+    // standalone package and link only the dependency's public module.
+    const external = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    external.addImport("pi_zig", pi.module("pi_zig"));
+    const inspect = b.addExecutable(.{ .name = "archive-consumer", .root_module = external });
+    const verify = b.addRunArtifact(inspect);
+    verify.expectStdOutEqual("Independent archive SDK contract passed\n");
+    b.default_step.dependOn(&verify.step);
 }
