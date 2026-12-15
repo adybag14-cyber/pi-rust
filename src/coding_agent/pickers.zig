@@ -31,7 +31,7 @@ fn preview(text: []const u8) []const u8 {
 
 /// Both startup and slash commands select by position in the original
 /// snapshot. An imported ID or display name need not be unique.
-pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo) !?usize {
+pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints) !?usize {
     if (rows.len > 20000) return error.TooManyEntriesForPicker;
     var memory = std.heap.ArenaAllocator.init(gpa);
     defer memory.deinit();
@@ -39,13 +39,17 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
     const labels = try a.alloc([]const u8, rows.len);
     const saved = try a.alloc(picker.Saved, rows.len);
     for (rows, 0..) |row, i| {
-        saved[i] = .{ .named = std.mem.trim(u8, row.name, " \t\r\n").len != 0, .path = row.path };
+        saved[i] = .{
+            .named = std.mem.trim(u8, row.name, " \t\r\n").len != 0,
+            .path = row.path,
+            .parent_hint = parent_hints.get(row.path),
+        };
         labels[i] = try std.fmt.allocPrint(a, "{s}  {s}{s}{s}  {s}", .{
             preview(row.name),           preview(row.id),                         if (row.first_message != null) "  " else "",
             row.first_message orelse "", preview(std.fs.path.basename(row.path)),
         });
     }
-    return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = saved });
+    return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{ .rows = saved, .can_thread = parent_hints.available() } });
 }
 
 const browse_record_cap = 1024;
@@ -311,9 +315,11 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     if (resuming) {
         // Header IDs need not be unique. Use the exact selected file rather
         // than an ID prefix resolved again against the live directory.
-        const rows = try session.listSessionsForCwd(ctx.gpa, ctx.io, store.dir, ctx.cwd);
+        var hints: session.PickerParentHints = .{};
+        const rows = try session.listPickerSessions(ctx.gpa, ctx.io, store.dir, ctx.cwd, &hints);
         defer session.freeSessions(ctx.gpa, rows);
-        const choice = try savedSession(ctx.gpa, ctx.io, reader, rows) orelse return .handled;
+        defer hints.deinit(ctx.gpa);
+        const choice = try savedSession(ctx.gpa, ctx.io, reader, rows, &hints) orelse return .handled;
         try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };

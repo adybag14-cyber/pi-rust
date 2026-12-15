@@ -207,6 +207,7 @@ fn start(init: std.process.Init) !void {
     var wide_console = tui.input.consoleReader(&console_buffer);
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
     if (cli.list_sessions or cli.resume_session) {
+        var parent_hints: agent.session.PickerParentHints = .{};
         const sessions = if (cli.search_sessions != null or cli.session_previews) blk: {
             var results = try agent.discovery.search(gpa, io, session_dir, cwd, .{
                 .query = cli.search_sessions,
@@ -222,8 +223,12 @@ fn start(init: std.process.Init) !void {
                 });
             }
             break :blk results.entries;
-        } else try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
+        } else if (fullscreen and cli.resume_session and !cli.list_sessions and cli.mode != .json)
+            try agent.session.listPickerSessions(gpa, io, session_dir, cwd, &parent_hints)
+        else
+            try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
         defer agent.session.freeSessions(gpa, sessions);
+        defer parent_hints.deinit(gpa);
         const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or
             (!cli.interactive and !try Io.File.stdin().isTty(io));
         if (list_only) {
@@ -231,7 +236,7 @@ fn start(init: std.process.Init) !void {
             if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
             return;
         }
-        cli.session = try selectSession(gpa, io, prompt_reader, sessions, arena, fullscreen) orelse return;
+        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen) orelse return;
     } else if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
         cli.print = true;
         // Zig 0.16 reports StreamTooLong when the limit is reached.
@@ -904,13 +909,14 @@ fn selectSession(
     io: Io,
     reader: *Io.Reader,
     sessions: []const agent.session.SessionInfo,
+    parent_hints: *const agent.session.PickerParentHints,
     arena: std.mem.Allocator,
     fullscreen: bool,
 ) !?[]const u8 {
     if (fullscreen and sessions.len <= 20000) select: {
         try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
         defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
-        const choice = coding.pickers.savedSession(gpa, io, reader, sessions) catch |err| switch (err) {
+        const choice = coding.pickers.savedSession(gpa, io, reader, sessions, parent_hints) catch |err| switch (err) {
             error.PickerUnavailable => break :select,
             else => return err,
         };

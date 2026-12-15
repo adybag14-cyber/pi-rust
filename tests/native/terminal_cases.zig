@@ -43,6 +43,7 @@ pub const cases = .{
     .{ "test_fullscreen_undo_observes_unicode_whitespace_and_noop_deletes", unicodeUndo },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
+    .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
 };
 
@@ -429,6 +430,59 @@ fn resumeOrder(ctx: *Case) !void {
     try Case.contains(output, "Ctrl+N named");
     try ctx.expectUsers(target, &.{ "target", "added" });
     try before.verify(ctx, target, false);
+}
+
+fn resumeThreads(ctx: *Case) !void {
+    const parent = try std.fs.path.join(ctx.a, &.{ ctx.root, "sessions", "parent.jsonl" });
+    const foreign = try std.fs.path.join(ctx.a, &.{ ctx.root, "sessions", "foreign.jsonl" });
+    const outside = try ctx.path("outside.jsonl");
+    const wrong_cwd = try ctx.path("other-project");
+    const Header = struct {
+        type: []const u8 = "header",
+        id: []const u8,
+        name: []const u8,
+        cwd: []const u8,
+        parentSession: ?[]const u8 = null,
+        next_seq: usize = 1,
+    };
+    const inputs = [_]struct { file: []const u8, when: i64, header: Header }{
+        .{ .file = "sessions/parent.jsonl", .when = 100, .header = .{ .id = "resume-parent", .name = "parked-parent", .cwd = ctx.root } },
+        .{ .file = "sessions/other.jsonl", .when = 200, .header = .{ .id = "resume-other", .name = "other-ordinary", .cwd = ctx.root, .parentSession = outside } },
+        .{ .file = "sessions/child.jsonl", .when = 300, .header = .{ .id = "resume-child", .name = "recent-child", .cwd = ctx.root, .parentSession = parent } },
+        .{ .file = "sessions/foreign.jsonl", .when = 400, .header = .{ .id = "resume-foreign", .name = "EXCLUDED-PROJECT-HEADER", .cwd = wrong_cwd } },
+        .{ .file = "sessions/orphan.jsonl", .when = 250, .header = .{ .id = "resume-orphan", .name = "ordinary-orphan", .cwd = ctx.root, .parentSession = foreign } },
+        .{ .file = "outside.jsonl", .when = 500, .header = .{ .id = "resume-outside", .name = "NEVER-READ-PARENT-HINT", .cwd = ctx.root } },
+    };
+    for (inputs) |item| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, item.header, .{});
+        try ctx.write(item.file, try std.fmt.allocPrint(ctx.a, "{s}\n", .{header}));
+        try ctx.setSeconds(item.file, 1_700_000_000 + item.when);
+    }
+    const outside_before = try ctx.read("outside.jsonl");
+    const before = try Snapshot.save(ctx);
+
+    const ordinary = try run(ctx, "\r/session\r/quit\r", true);
+    try Case.contains(ordinary, "session id=resume-child");
+    try Case.absent(ordinary, "threaded Filter:");
+    const grouped = try run(ctx, "\x14\x1b[A\r/session\r/quit\r", true);
+    try Case.contains(grouped, "threaded Filter:");
+    try Case.contains(grouped, "| recent-child");
+    try Case.contains(grouped, "session id=resume-parent");
+    const in_process = try run(ctx, "/resume\r\x14\x1b[A\r/session\r/quit\r", false);
+    try Case.contains(in_process, "threaded Filter:");
+    try Case.contains(in_process, "Session resumed.");
+    try Case.contains(in_process, "session id=resume-parent");
+    const cancelled = try run(ctx, "\x14\x03", true);
+    try Case.contains(cancelled, "threaded Filter:");
+    try Case.absent(cancelled, "session id=");
+    for ([_][]const u8{ ordinary, grouped, in_process, cancelled }) |result| {
+        try Case.absent(result, "EXCLUDED-PROJECT-HEADER");
+        try Case.absent(result, "NEVER-READ-PARENT-HINT");
+        try Case.absent(result, foreign);
+        try Case.absent(result, outside);
+    }
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(outside_before, try ctx.read("outside.jsonl"));
 }
 
 fn allPickers(ctx: *Case) !void {
