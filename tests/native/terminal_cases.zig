@@ -17,6 +17,7 @@ pub const cases = .{
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
+    .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
@@ -32,6 +33,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
     .{ "test_fullscreen_encoded_editor_keys_keep_literal_and_grapheme_semantics", encodedEditing },
+    .{ "test_fullscreen_keymap_edits_unicode_drafts_history_and_literal_input", mappedGestures },
     .{ "test_fullscreen_soft_wrapped_rows_are_navigable_without_changing_the_draft", visualLineMovement },
     .{ "test_fullscreen_page_up_preserves_soft_wrapped_draft_prefix", pageBacktracking },
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
@@ -182,6 +184,11 @@ fn pageBacktracking(ctx: *Case) !void {
     });
     try Case.contains(output, "page backtracking receipt");
     try Case.contains(output, "page clamp receipt");
+}
+
+fn redirectedTerminal(ctx: *Case) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try terminal.testRedirectedOutput(ctx);
 }
 
 fn posixExitedTail(ctx: *Case) !void {
@@ -366,6 +373,26 @@ fn multiline(ctx: *Case) !void {
         try Case.contains(output, "\x1b[2B");
     }
     try Case.contains(output, "\x1b[?1049l");
+}
+
+fn mappedGestures(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("keys.json",
+        \\{"tui.editor.cursorLeft":"ctrl+p","tui.editor.deleteCharBackward":"ctrl+r",
+        \\"tui.editor.historyPrevious":"ctrl+l","tui.input.newLine":"ctrl+o"}
+    );
+    try ctx.answers(&.{ "moved", "recalled", "literal" });
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .flags = &.{ "--keybindings", "keys.json" },
+        .keys = "\x10a👩‍💻b\x10\x12!\r\x0c?\r/quit\x0f/new\r/quit\r",
+    }));
+    try ctx.expectUsers("windows.jsonl", &.{ "a!b", "a!b?", "/quit\n/new" });
+    try Case.contains(output, "moved");
+    try Case.contains(output, "recalled");
+    try Case.contains(output, "literal");
+    try Case.absent(output, "/cycle-model");
+    try Case.absent(output, "Reloaded:");
 }
 
 fn encodedEditing(ctx: *Case) !void {

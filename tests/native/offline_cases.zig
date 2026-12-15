@@ -281,7 +281,7 @@ fn settingsGuards(ctx: *Case) !void {
 }
 
 fn keymap(ctx: *Case) !void {
-    try ctx.write("keys.json", "{\"app.model.select\":[\"f2\",\"ctrl+p\"],\"app.model.cycleForward\":\"f9\",\"pi.reload\":[]}");
+    try ctx.write("keys.json", "{\"app.model.select\":[\"f2\",\"ctrl+p\"],\"app.model.cycleForward\":\"f9\",\"pi.reload\":[],\"tui.editor.cursorLeft\":\"ctrl+l\",\"tui.input.newLine\":[\"f5\",\"f3\"]}");
     const out = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "keys.json" }, .{
         .input = "/hotkeys\n/thinking next\n/tool-output\n/tool-output off\n/quit\n",
     });
@@ -290,6 +290,9 @@ fn keymap(ctx: *Case) !void {
         "Tool output: expanded", "Tool output: collapsed",
     }) |expected| try Case.contains(out.stdout, expected);
     try Case.absent(out.stdout, "ctrl+r -> /reload");
+    try Case.contains(out.stdout, "ctrl+l -> tui.editor.cursorLeft");
+    try Case.contains(out.stdout, "f3 -> tui.input.newLine");
+    try Case.contains(out.stdout, "f5 -> tui.input.newLine");
     for ([_][]const u8{
         "{\"app.tools.expand\":\"ctrl+c\"}",                          "{\"unknown\":\"ctrl+o\"}",
         "{\"app.model.select\":\"ctrl+r\",\"pi.reload\":\"ctrl+r\"}",

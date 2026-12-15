@@ -96,6 +96,35 @@ const Action = enum {
     }
 };
 
+/// Editor actions remain distinct from commands: no command dispatch, macros,
+/// implicit submit, clipboard, or rebinding of cancel and end-of-input.
+pub const Edit = enum {
+    @"tui.editor.cursorUp",
+    @"tui.editor.cursorDown",
+    @"tui.editor.historyPrevious",
+    @"tui.editor.historyNext",
+    @"tui.editor.cursorLeft",
+    @"tui.editor.cursorRight",
+    @"tui.editor.cursorWordLeft",
+    @"tui.editor.cursorWordRight",
+    @"tui.editor.cursorLineStart",
+    @"tui.editor.cursorLineEnd",
+    @"tui.editor.jumpForward",
+    @"tui.editor.jumpBackward",
+    @"tui.editor.pageUp",
+    @"tui.editor.pageDown",
+    @"tui.editor.deleteCharBackward",
+    @"tui.editor.deleteCharForward",
+    @"tui.editor.deleteWordBackward",
+    @"tui.editor.deleteWordForward",
+    @"tui.editor.deleteToLineStart",
+    @"tui.editor.deleteToLineEnd",
+    @"tui.editor.yank",
+    @"tui.editor.yankPop",
+    @"tui.editor.undo",
+    @"tui.input.newLine",
+};
+
 const keys = std.meta.tags(Key);
 const Map = [keys.len]?Action;
 const defaults: Map = blk: {
@@ -113,6 +142,11 @@ const defaults: Map = blk: {
 
 pub const Bindings = struct {
     bindings: Map = defaults,
+    editing: [keys.len]?Edit = @splat(null),
+
+    pub fn gesture(self: *const Bindings, key: Key) ?Edit {
+        return self.editing[@intFromEnum(key)];
+    }
 
     pub fn lookup(self: *const Bindings, key: Key) ?[]const u8 {
         const action = self.bindings[@intFromEnum(key)] orelse return null;
@@ -126,6 +160,13 @@ pub const Bindings = struct {
         for (keys) |key| {
             const command = self.lookup(key) orelse continue;
             try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), command });
+        }
+        var first = true;
+        for (keys) |key| {
+            const action = self.gesture(key) orelse continue;
+            if (first) try result.writer.writeAll("\n  Editor shortcuts:");
+            first = false;
+            try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
         }
         return result.toOwnedSlice();
     }
@@ -148,11 +189,15 @@ pub const Bindings = struct {
         var result: Bindings = .{};
         var it = root.object.iterator();
         while (it.next()) |field| {
-            const action = std.meta.stringToEnum(Action, field.key_ptr.*) orelse return error.UnknownEditorAction;
+            const action = std.meta.stringToEnum(Action, field.key_ptr.*);
+            const edit = std.meta.stringToEnum(Edit, field.key_ptr.*);
+            if (action == null and edit == null) return error.UnknownEditorAction;
             // Custom assignments override defaults independently of JSON
             // field order. An empty array unbinds the action.
-            for (&result.bindings) |*entry| {
-                if (entry.* == action) entry.* = null;
+            if (action) |command| {
+                for (&result.bindings) |*entry| {
+                    if (entry.* == command) entry.* = null;
+                }
             }
             const value = field.value_ptr;
             const list: []const std.json.Value = switch (value.*) {
@@ -164,13 +209,15 @@ pub const Bindings = struct {
             for (list) |item| {
                 if (item != .string) return error.InvalidKeybindings;
                 const index = @intFromEnum(try Key.parse(item.string));
-                if (selections[index] != null) return error.DuplicateEditorKey;
+                if (selections[index] != null or result.editing[index] != null) return error.DuplicateEditorKey;
                 selections[index] = action;
+                result.editing[index] = edit;
             }
         }
-        for (selections, &result.bindings) |override, *dest| if (override) |action| {
-            dest.* = action;
-        };
+        for (selections, result.editing, &result.bindings) |override, edit, *dest| {
+            if (edit != null) dest.* = null;
+            if (override) |action| dest.* = action;
+        }
         return result;
     }
 };
@@ -194,6 +241,38 @@ test "keymap editing changes only named non-executable actions and cannot mask c
     ));
     try std.testing.expectError(error.DuplicateEditorKey, Bindings.parse(a,
         \\{"pi.reload":"f2","app.model.select":["f2"]}
+    ));
+}
+
+test "editor keys are unambiguous and do not inherit empty-input commands" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (std.meta.tags(Edit)) |action| {
+        const json = try std.fmt.allocPrint(a, "{{\"{s}\":[\"ctrl+p\",\"f2\"]}}", .{@tagName(action)});
+        const map = try Bindings.parse(a, json);
+        try t.expect(map.lookup(.@"ctrl+p") == null and map.lookup(.f2) == null);
+        try t.expectEqual(action, map.gesture(.@"ctrl+p").?);
+        try t.expectEqual(action, map.gesture(.f2).?);
+        try t.expectEqualStrings("/help", map.lookup(.f1).?);
+    }
+    for ([_][]const u8{
+        \\{"pi.help":"f2","tui.editor.undo":"f2"}
+        ,
+        \\{"tui.editor.undo":"f2","pi.help":"f2"}
+        ,
+        \\{"tui.editor.undo":"shift+ctrl+p","tui.editor.cursorLeft":["ctrl+shift+p"]}
+        ,
+    }) |bad| try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, bad));
+    try t.expectError(error.UnknownEditorAction, Bindings.parse(a,
+        \\{"tui.input.submit":"f2"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"tui.editor.cursorRight":"ctrl+c"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"tui.editor.cursorLeft":"ctrl+d"}
     ));
 }
 
