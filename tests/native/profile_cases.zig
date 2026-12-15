@@ -17,6 +17,8 @@ pub const cases = .{
     .{ "test_piped_stdin_strict_flags_and_literal_separator", literal },
     .{ "test_text_filters_terminal_controls_and_preserves_json", controls },
     .{ "test_agent_dir_precedence_and_profile_isolation", profiles },
+    .{ "test_auth_check_is_local_redacted_and_has_exact_status_codes", authStatus },
+    .{ "test_auth_commands_never_become_prompts_or_emit_secrets", authBoundary },
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
@@ -24,6 +26,82 @@ pub const cases = .{
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
 };
+
+fn localAuth(ctx: *Case, argv: []const []const u8, code: u8) ![]const u8 {
+    const run = try ctx.pi(argv, .{ .mock = false, .success = code == 0 });
+    try expect(run.term == .exited and run.term.exited == code);
+    try not(run.stdout, "private-fixture");
+    try not(run.stderr, "private-fixture");
+    try eql("", run.stderr);
+    return std.mem.trimEnd(u8, run.stdout, "\r\n");
+}
+
+fn authStatus(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write(".pi/settings.json", "not JSON");
+    try ctx.write("agent/settings.json", "not JSON");
+    try eql("not_ready", try localAuth(ctx, &.{ "auth", "check", "--provider", "openai" }, 1));
+    const unknown = try localAuth(ctx, &.{ "auth", "check", "--provider", "private-fixture", "--json" }, 1);
+    try ctx.expectJson(
+        \\{"provider":"unknown","status":"not_ready","reason":"provider_not_found"}
+    , try ctx.parse(unknown));
+    const empty = try localAuth(ctx, &.{ "auth", "check", "--model", "gpt-4o", "--json", "--no-refresh" }, 1);
+    try ctx.expectJson(
+        \\{"provider":"openai","status":"not_ready","reason":"credentials_not_configured"}
+    , try ctx.parse(empty));
+
+    try ctx.env.put("OPENAI_API_KEY", "private-fixture");
+    const ready = try localAuth(ctx, &.{ "auth", "check", "--model", "openai/gpt-4o", "--json", "--offline" }, 0);
+    try ctx.expectJson(
+        \\{"provider":"openai","status":"ready","authType":"api_key"}
+    , try ctx.parse(ready));
+    try eql("invalid", try localAuth(ctx, &.{ "auth", "check", "--provider", "google", "--model", "openai/gpt-4o" }, 2));
+    try eql("invalid", try localAuth(ctx, &.{ "auth", "check", "--model", "openai/unknown-private-fixture" }, 2));
+    try ctx.env.put("OPENAI_BASE_URL", "http://127.0.0.1:1");
+    try eql("invalid", try localAuth(ctx, &.{ "auth", "check", "--provider", "openai" }, 2));
+    try expect(ctx.env.orderedRemove("OPENAI_BASE_URL"));
+    try expect(ctx.env.orderedRemove("OPENAI_API_KEY"));
+
+    const profile = "ANTHROPIC_API_KEY=private-fixture\n";
+    try ctx.write("alt/credentials", profile);
+    try eql("ready", try localAuth(ctx, &.{ "--agent-dir", "alt", "auth", "check", "--provider", "anthropic" }, 0));
+    try eql("not_ready", try localAuth(ctx, &.{ "auth", "check", "--provider", "anthropic" }, 1));
+    try eql(profile, try ctx.read("alt/credentials"));
+    try ctx.write("alt/credentials", "ANTHROPIC_API_KEY=private-fixture invalid\n");
+    const invalid = try localAuth(ctx, &.{ "auth", "check", "--agent-dir", "alt", "--provider", "anthropic", "--json" }, 2);
+    try ctx.expectJson(
+        \\{"provider":"anthropic","status":"invalid","reason":"invalid_state"}
+    , try ctx.parse(invalid));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn authBoundary(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("PI_MOCK_SCRIPT", try ctx.path("answers.json"));
+    const fixture = "OPENAI_API_KEY=private-fixture\n";
+    try ctx.write("agent/credentials", fixture);
+    for ([_][]const []const u8{
+        &.{ "auth", "login", "private-fixture" },
+        &.{ "auth", "logout", "openai" },
+        &.{ "auth", "print-api-key", "--provider", "openai" },
+        &.{ "auth", "print-bearer-token", "--provider", "openai" },
+        &.{ "auth", "check", "--provider", "openai", "--credentials" },
+        &.{ "auth", "check", "--provider", "openai", "private-fixture" },
+        &.{ "auth", "check", "--provider", "openai", "--api-key", "dummy" },
+        &.{ "--offline", "auth", "login", "private-fixture" },
+        &.{ "-p", "auth", "login", "private-fixture" },
+    }) |argv| {
+        const rejected = try ctx.pi(argv, .{ .mock = false, .success = false });
+        try expect(rejected.term == .exited and rejected.term.exited != 0);
+        try eql("", rejected.stdout);
+        try not(rejected.stderr, "private-fixture");
+    }
+    try eql(fixture, try ctx.read("agent/credentials"));
+    try expect((try ctx.sessionFiles()).len == 0);
+    try expect(ctx.env.orderedRemove("PI_MOCK_SCRIPT"));
+    const literal_prompt = try ctx.pi(&.{ "-p", "--no-tools", "--no-session", "--", "auth", "check" }, .{});
+    try Case.expectLine(literal_prompt.stdout, "hello");
+}
 
 fn literal(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--session", "pipe.jsonl" }, .{ .input = "inspect this\nsecond line" });

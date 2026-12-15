@@ -2,6 +2,8 @@
 
 A native **Zig 0.16.0** coding assistant based on [earendil-works/pi](https://github.com/earendil-works/pi). The repository name is historical: the executable and library use Zig, not Rust. A single `pi` executable runs without Node, Python or an external search program. This is a **partial, independent port**, not an official Pi release or a source-compatible TypeScript SDK. See the [compatibility and verification notes](docs/zig-port-verification.md) before using it with existing Pi data.
 
+For the dated compatibility baseline, see the [feature audit](docs/pi-zig-feature-audit-20261215.md) and [771-row feature checklist](docs/pi-zig-feature-checklist-20261215.csv). These distinguish tested behavior from partial, missing and out-of-scope features. They do not claim full compatibility.
+
 See the [14 December integration report](docs/pi-zig-integration-20261214.md), [model discovery follow-up](docs/pi-zig-catalog-20261214.md), and [Zig-only migration](docs/pi-zig-native-migration-20261214.md) for test evidence, source pins, package checks and remaining differences.
 
 ## Build and try it offline
@@ -44,6 +46,10 @@ pi --mock-script examples/offline-sequence.json --no-session --prompt-sequence "
 The [fixture](examples/offline-sequence.json) checks the conversation layout and prints `Cobalt.`; the response is scripted, not inferred. With `--prompt-sequence`, each of 1–64 positional arguments is a prompt in one session. Only the first gets stdin, labelled attachments and template prefixes (joined with newlines). Each input is expanded and validated before the first request. Plain text prints the last reply; `--stream`, `--verbose` or `--mode json` shows earlier output too. Pi events use one session header. Errors stop the sequence and completed turns remain saved unless `--no-session` is set. All prompts and retries share `--max-turns`. This switch requires an explicit `--mock-script`, disables tools and rejects `--tools`. Normal invocations still join positional arguments as one prompt; they do not incur multiple provider calls just because words were unquoted.
 
 ## Models and input
+
+`pi auth check --provider openai --json` checks **local key configuration**, not service availability, account entitlement or key validity at a provider. It never starts a session, reads project settings, opens a browser, refreshes OAuth or contacts a server. Use a supported built-in provider or an exact unambiguous bundled model, e.g. `pi auth check --model openai/gpt-4o`. `--agent-dir` selects the native profile; `--no-refresh` and `--offline` are accepted but local-only checking is unconditional.
+
+The text statuses and exit codes are `ready` (0), `not_ready` (1) and `invalid` (2). JSON adds a normalized provider and either `authType` or `reason`; unknown provider arguments are not echoed. A custom OpenAI base is not eligible for ambient key readiness. The native store is not upstream's OAuth store. Secret output, `--credentials`, login/logout and other unsupported `pi auth` subcommands fail locally. Put `--` before literal chat text beginning with `auth`.
 
 - Choose `--provider openai|anthropic|google` and `--model ID`, or a combined `--model provider/ID`. The bundled catalog is a short list, not a live query. Switching models within a session stays on the same provider.
 - Use the matching `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`. The generic override `PI_API_KEY` applies across providers; prefer provider-specific keys. `PI_PROVIDER` and `PI_MODEL` supply defaults. `PI_MOCK_SCRIPT` overrides provider selection.

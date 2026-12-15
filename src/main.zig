@@ -93,8 +93,13 @@ fn start(init: std.process.Init) !void {
         else => return err,
     };
 
-    // Package manager subcommands
+    // Standalone commands do not open a session or read project settings.
     if (cli.command) |cmd| {
+        if (std.mem.eql(u8, cmd, "auth")) {
+            const code = try coding.auth_check.run(arena, io, environ, agent_dir, cli.command_args.items);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
         if (std.mem.eql(u8, cmd, "mcp")) return coding.mcp.run(gpa, io, agent_dir, cli.command_args.items, cli.offline);
         try runPackageCommand(gpa, io, environ, arena, cmd, cli.command_args.items);
         return;

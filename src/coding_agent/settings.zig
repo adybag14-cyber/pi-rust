@@ -427,7 +427,7 @@ fn checkedKey(key: []const u8) !void {
     if (key.len == 0) return error.InvalidCredential;
     for (key) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidCredential;
 }
-fn checkedValue(value: []const u8) !void {
+pub fn checkedValue(value: []const u8) !void {
     if (value.len == 0) return error.InvalidCredential;
     for (value) |c| if (c < 0x21 or c > 0x7e) return error.InvalidCredential;
 }
