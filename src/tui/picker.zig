@@ -8,6 +8,8 @@ const render = @import("render.zig");
 const model_search = @import("model_search.zig");
 const editor = @import("editor.zig");
 const Key = @import("keys.zig").Key;
+const lower_words = @import("model_words.zig");
+const command_space = @import("../agent/command_space.zig");
 
 /// Preorder row numbers, with an exclusive end. Folding affects only this
 /// menu instance, not the saved conversation or current session.
@@ -71,6 +73,75 @@ pub const Saved = struct {
     }
 };
 
+/// Upstream tree queries are lowercase whitespace-separated terms, all of
+/// which must match. Search the existing row label, never extra payloads.
+const TreeTerms = struct {
+    const query_cap = 128;
+    const label_cap = 2048; // Native outline clips each of four fields to 256.
+    const Span = struct { from: usize, to: usize };
+    text: [query_cap]u21 = undefined,
+    ascii: [query_cap]u8 = undefined,
+    spans: [query_cap / 2]Span = undefined,
+    count: usize = 0,
+    ascii_only: bool = true,
+
+    fn init(query: []const u8) !TreeTerms {
+        if (query.len > query_cap) return error.QueryTooLong;
+        var out: TreeTerms = .{};
+        const text = try lower_words.lower(&out.text, query);
+        var i: usize = 0;
+        while (i < text.len) {
+            if (command_space.isSpace(text[i])) {
+                i += 1;
+                continue;
+            }
+            const from = i;
+            while (i < text.len and !command_space.isSpace(text[i])) : (i += 1) {}
+            if (out.count == out.spans.len) return error.TooManyQueryTerms;
+            out.spans[out.count] = .{ .from = from, .to = i };
+            out.count += 1;
+            for (text[from..i], from..) |cp, j| {
+                if (cp < 128) out.ascii[j] = @intCast(cp) else out.ascii_only = false;
+            }
+        }
+        return out;
+    }
+
+    fn matches(self: *const TreeTerms, label: []const u8) bool {
+        if (self.count == 0) return true;
+        if (label.len > label_cap) return false;
+        const ascii = for (label) |byte| {
+            if (byte >= 128) break false;
+        } else true;
+        if (ascii) {
+            if (!self.ascii_only) return false;
+            for (self.spans[0..self.count]) |s| {
+                if (std.ascii.indexOfIgnoreCase(label, self.ascii[s.from..s.to]) == null) return false;
+            }
+            return true;
+        }
+        var buf: [label_cap]u21 = undefined;
+        const text = lower_words.lower(&buf, label) catch return false;
+        for (self.spans[0..self.count]) |s| {
+            if (std.mem.indexOf(u21, text, self.text[s.from..s.to]) == null) return false;
+        }
+        return true;
+    }
+};
+
+test "tree case-folding matches all terms only in the visible label" {
+    const t = std.testing;
+    const q = try TreeTerms.init("CAfÉ\u{a0}ΛΉΨΗ");
+    try t.expect(q.matches("team: Λήψη artifact, café"));
+    try t.expect(!q.matches("team: lambda café"));
+    try t.expect(!q.matches("team: Λήψη cafe"));
+    try t.expect((try TreeTerms.init("ΟΔΟΣ")).matches("όχι, οδος"));
+    try t.expect((try TreeTerms.init("i")).matches("İ"));
+    try t.expect((try TreeTerms.init("\u{3000}\t")).matches("visible"));
+    try t.expect((try TreeTerms.init("Old Work")).matches("Work, an OLD branch"));
+    try t.expect(!(try TreeTerms.init("irrelevant")).matches("visible"));
+}
+
 const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
@@ -109,6 +180,10 @@ const Menu = struct {
             return;
         }
         var hidden_until: usize = 0;
+        const tree_terms: ?TreeTerms = if (self.tree != null and self.len > 0)
+            TreeTerms.init(self.query[0..self.len]) catch return
+        else
+            null;
         for (0..self.labels.len) |slot| {
             const i = if (self.order) |order| order[slot] else slot;
             const label = self.labels[i];
@@ -119,7 +194,9 @@ const Menu = struct {
                 if (self.len == 0 and self.canFold() and nodes[i].folded) hidden_until = nodes[i].end;
             }
             if (self.saved) |rows| if (self.named_only and !rows[i].named) continue;
-            if (self.len > 0) {
+            if (tree_terms) |*terms| {
+                if (!terms.matches(label)) continue;
+            } else if (self.len > 0) {
                 const offset = std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) orelse continue;
                 if (self.saved) |rows| rows[i].offset = offset;
             }
