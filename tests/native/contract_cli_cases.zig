@@ -7,6 +7,7 @@ pub const cases = .{
     .{ "test_option_arguments_never_swallow_short_restrictions", guardedArgs },
     .{ "test_queue_cannot_cross_session_or_run_past_turn_limit", queueLimit },
     .{ "test_idle_queues_modes_and_clear_are_not_noops", queues },
+    .{ "test_rpc_startup_modes_control_real_batches_and_keep_project_and_live_overrides_scoped", configuredQueues },
     .{ "test_rpc_discovery_and_thinking_state", discovery },
     .{ "test_prompt_template_unicode_boundaries_and_empty_values_from_pi", templates },
     .{ "test_markdown_commands_trust_precedence_and_arguments", markdown },
@@ -123,6 +124,54 @@ fn queues(ctx: *Case) !void {
     try ctx.expectJson("{\"steering\":[\"s1\",\"s2\"],\"followUp\":[\"f1\"]}", try Case.data(messages[7]));
     try ctx.expectJson("{\"steering\":[],\"followUp\":[]}", try Case.data(messages[8]));
     try std.testing.expectEqual(@as(i64, 0), try Case.number(try Case.data(messages[9]), "pendingMessageCount"));
+}
+
+fn configuredQueues(ctx: *Case) !void {
+    const t = std.testing;
+    const profile =
+        \\{"steeringMode":"one-at-a-time","followUpMode":"all","queueMode":"all"}
+    ;
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write(".pi/settings.json",
+        \\{"steeringMode":"all","followUpMode":"one-at-a-time"}
+    );
+    const rows = try ctx.rpc(
+        \\{"type":"get_state"}
+        \\{"type":"follow_up","message":"first"}
+        \\{"type":"follow_up","message":"second"}
+        \\{"type":"prompt","message":"start"}
+        \\{"type":"get_queue"}
+        \\{"type":"get_messages"}
+        \\{"type":"set_follow_up_mode","mode":"one-at-a-time"}
+        \\{"type":"get_state"}
+        \\
+    , &.{ "--approve", "--no-session", "--max-turns", "2" });
+    try t.expect(rows.len >= 8);
+    const initial = try Case.data(rows[0]);
+    try t.expectEqualStrings("one-at-a-time", try Case.text(initial, "steeringMode"));
+    try t.expectEqualStrings("all", try Case.text(initial, "followUpMode"));
+    // Two turns suffice only if both follow-ups are delivered together.
+    try ctx.expectJson("{\"steering\":[],\"followUp\":[]}", try Case.data(rows[rows.len - 4]));
+    const history = try Case.data(rows[rows.len - 3]);
+    try t.expectEqual(@as(usize, 5), try Case.count(history, "messages"));
+    try t.expect(try Case.truth(rows[rows.len - 2], "success"));
+    try t.expectEqualStrings("one-at-a-time", try Case.text(try Case.data(rows[rows.len - 1]), "followUpMode"));
+    try t.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+
+    const fresh = try ctx.rpc("{\"type\":\"get_state\"}\n", &.{ "--no-session", "--no-approve" });
+    try t.expectEqual(@as(usize, 1), fresh.len);
+    try t.expectEqualStrings("all", try Case.text(try Case.data(fresh[0]), "followUpMode"));
+    try ctx.write("agent/settings.json", "{\"queueMode\":\"all\"}");
+    const migrated = try ctx.rpc("{\"type\":\"get_state\"}\n", &.{"--no-session"});
+    try t.expectEqual(@as(usize, 1), migrated.len);
+    try t.expectEqualStrings("all", try Case.text(try Case.data(migrated[0]), "steeringMode"));
+    try t.expectEqualStrings("one-at-a-time", try Case.text(try Case.data(migrated[0]), "followUpMode"));
+
+    try ctx.write("agent/settings.json", "{\"steeringMode\":\"bad\"}");
+    const rejected = try ctx.pi(&.{ "--mode", "rpc", "--no-session" }, .{ .success = false, .input = "{\"type\":\"get_state\"}\n" });
+    try t.expectEqualStrings("", rejected.stdout);
+    try Case.contains(rejected.stderr, "InvalidQueueMode");
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn discovery(ctx: *Case) !void {

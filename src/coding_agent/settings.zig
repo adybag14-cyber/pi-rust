@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const tools_mod = @import("../agent/tools.zig");
 const resources = @import("resources.zig");
 const Value = std.json.Value;
+const QueueMode = @import("../agent/inbox.zig").Mode;
 
 /// Earendil Pi's startup list; --tools '*' opts into all native tools.
 pub const default_tools = [_][]const u8{ "read", "bash", "edit", "write" };
@@ -27,6 +28,8 @@ pub const Settings = struct {
     editor_padding_x: usize = 0,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
+    steering_mode: QueueMode = .@"one-at-a-time",
+    follow_up_mode: QueueMode = .@"one-at-a-time",
     provider: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     model_preferences: std.StringArrayHashMapUnmanaged(ModelPreference) = .empty,
@@ -157,6 +160,14 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.theme = name;
     }
     if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
+    // Migrate queueMode only when the modern field is absent. The two
+    // channels have independent defaults; neither controls the other.
+    if (obj.get("steeringMode") orelse obj.get("queueMode")) |v| {
+        s.steering_mode = std.meta.stringToEnum(QueueMode, try string(v)) orelse return error.InvalidQueueMode;
+    }
+    if (obj.get("followUpMode")) |v| {
+        s.follow_up_mode = std.meta.stringToEnum(QueueMode, try string(v)) orelse return error.InvalidQueueMode;
+    }
     if (obj.get("autocompleteMaxVisible")) |v| {
         s.autocomplete_max_visible = switch (v) {
             .integer => |n| @intCast(@min(@max(n, 3), 20)),
@@ -345,9 +356,15 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         // Project trust does not grant permission for extra provider calls.
         const global_retry = settings.retry;
         const global_output = settings.max_output_tokens;
+        // Changing delivery can split a batch into many provider requests.
+        // Only the global profile and explicit RPC controls may choose it.
+        const steering = settings.steering_mode;
+        const follow_up = settings.follow_up_mode;
         try fileLayer(gpa, io, &settings, path);
         settings.retry = global_retry;
         settings.max_output_tokens = global_output;
+        settings.steering_mode = steering;
+        settings.follow_up_mode = follow_up;
     }
     return settings;
 }
@@ -666,6 +683,28 @@ test "modern skill completion setting takes precedence over the old profile alia
     defer modern.deinit(t.allocator);
     try t.expect(modern.enable_skill_commands);
     try t.expectError(error.InvalidSkillCommandSetting, parse(t.allocator, "{\"enableSkillCommands\":\"sometimes\"}"));
+}
+
+test "RPC delivery modes are independent and migrate only the missing steering key" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(QueueMode.@"one-at-a-time", s.steering_mode);
+    try t.expectEqual(QueueMode.@"one-at-a-time", s.follow_up_mode);
+    try layer(t.allocator, &s,
+        \\{"queueMode":"all"}
+    );
+    try t.expectEqual(QueueMode.all, s.steering_mode);
+    try t.expectEqual(QueueMode.@"one-at-a-time", s.follow_up_mode);
+    try layer(t.allocator, &s,
+        \\{"queueMode":"invalid","steeringMode":"one-at-a-time","followUpMode":"all"}
+    );
+    try t.expectEqual(QueueMode.@"one-at-a-time", s.steering_mode);
+    try t.expectEqual(QueueMode.all, s.follow_up_mode);
+    try t.expectError(error.InvalidQueueMode, parse(t.allocator, "{\"steeringMode\":\"invalid\",\"queueMode\":\"all\"}"));
+    try t.expectError(error.InvalidQueueMode, parse(t.allocator, "{\"followUpMode\":\"ALL\"}"));
+    try t.expectError(error.InvalidSetting, parse(t.allocator, "{\"queueMode\":false}"));
+    try t.expectError(error.InvalidSetting, parse(t.allocator, "{\"followUpMode\":null}"));
 }
 
 test "autocomplete preference only accepts a bounded numeric display size" {
