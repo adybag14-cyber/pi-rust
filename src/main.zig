@@ -205,7 +205,13 @@ fn start(init: std.process.Init) !void {
     if (cli.prompt_sequence) cli.messages = .empty;
     var stdin_buf: [8192]u8 = undefined;
     var stdin_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
-    const interactive_terminal = (Io.File.stdin().isTty(io) catch false) and (Io.File.stdout().isTty(io) catch false) and
+    const input_terminal = Io.File.stdin().isTty(io) catch |err| blk: {
+        if (cli.mode != .rpc and !cli.interactive) return err;
+        break :blk false;
+    };
+    const output_terminal = Io.File.stdout().isTty(io) catch false;
+    const redirected = redirectMode(input_terminal, output_terminal, cli.interactive or cli.mode == .rpc);
+    const interactive_terminal = input_terminal and output_terminal and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
     const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
     var console_buffer: [4096]u8 = undefined;
@@ -234,15 +240,18 @@ fn start(init: std.process.Init) !void {
             try agent.session.listSessionsForCwd(gpa, io, session_dir, cwd);
         defer agent.session.freeSessions(gpa, sessions);
         defer parent_hints.deinit(gpa);
-        const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or
-            (!cli.interactive and !try Io.File.stdin().isTty(io));
+        const list_only = cli.list_sessions or sessions.len == 0 or cli.mode == .json or redirected != .none;
         if (list_only) {
             try printSessions(gpa, io, sessions, cli.mode == .json);
             if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
             return;
         }
         cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen) orelse return;
-    } else if (cli.mode != .rpc and !cli.interactive and !try Io.File.stdin().isTty(io)) {
+    } else if (redirected == .output_only) {
+        // A pipeline such as pi "question" > answer.txt is one-shot. Never
+        // read or consume a user's terminal just because stdout is redirected.
+        cli.print = true;
+    } else if (redirected == .pipe_input) {
         cli.print = true;
         // Zig 0.16 reports StreamTooLong when the limit is reached.
         const text = try stdin_reader.interface.allocRemaining(arena, .limited(PromptBudget.max_bytes + 1));
@@ -981,6 +990,25 @@ fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
 
 // Limit raw and expanded text separately. Do not accumulate an unbounded
 // number of individually valid 2 MiB files in the startup arena.
+const Redirect = enum { none, output_only, pipe_input };
+
+fn redirectMode(input_terminal: bool, output_terminal: bool, explicit_reader: bool) Redirect {
+    if (explicit_reader) return .none;
+    if (!input_terminal) return .pipe_input;
+    return if (output_terminal) .none else .output_only;
+}
+
+test "print mode respects either redirected stream without reading a terminal" {
+    const t = std.testing;
+    try t.expectEqual(Redirect.none, redirectMode(true, true, false));
+    try t.expectEqual(Redirect.output_only, redirectMode(true, false, false));
+    for ([_]bool{ true, false }) |output| {
+        try t.expectEqual(Redirect.pipe_input, redirectMode(false, output, false));
+        try t.expectEqual(Redirect.none, redirectMode(false, output, true));
+        try t.expectEqual(Redirect.none, redirectMode(true, output, true));
+    }
+}
+
 const PromptBudget = struct {
     const max_bytes = 8 * 1024 * 1024;
     remaining: usize = max_bytes,

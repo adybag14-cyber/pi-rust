@@ -129,6 +129,44 @@ pub fn testAlreadyExited(ctx: *Case) !void {
     try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, data.items, "\r\n"));
 }
 
+/// Real terminal stdin, real pipes for both output streams. Supplying no
+/// keystrokes makes any accidental attempt to read from the terminal fail
+/// against the driver's fixed timeout instead of silently passing on EOF.
+pub fn testRedirectedOutput(ctx: *Case) !void {
+    const t = std.testing;
+    const pty = try Pty.open();
+    defer pty.close(ctx.io);
+    const initial = try settings(pty.slave.handle);
+    try t.expect(try pty.slave.isTty(ctx.io));
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.answers(&.{"only the answer"});
+    const common = &[_][]const u8{ ctx.binary, "--offline", "--mock-script", try ctx.path("answers.json"), "--no-session" };
+    for ([_]struct { []const []const u8, bool }{
+        .{ &.{"prompt"}, true },
+        .{ &.{ "--mode", "text", "prompt" }, true },
+        .{ &.{}, false },
+    }) |case| {
+        const result = try proc.collect(ctx.a, ctx.io, .{
+            .argv = try std.mem.concat(ctx.a, []const u8, &.{ common, case[0] }),
+            .cwd = ctx.root,
+            .environ = &ctx.env,
+            .stdin = .{ .file = pty.slave },
+            .each_limit = 16 * 1024,
+            .timeout_ms = 6000,
+        });
+        try t.expect(result.term == .exited);
+        if (case[1]) {
+            try t.expectEqual(@as(u8, 0), result.term.exited);
+            try t.expectEqualStrings("only the answer\n", result.stdout);
+        } else {
+            try t.expect(result.term.exited != 0);
+            try t.expectEqualStrings("", result.stdout);
+            try Case.contains(result.stderr, "ExpectedPrompt");
+        }
+        try t.expect(std.meta.eql(initial, try settings(pty.slave.handle)));
+    }
+}
+
 pub const Options = driving.Options;
 
 pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: Term } {

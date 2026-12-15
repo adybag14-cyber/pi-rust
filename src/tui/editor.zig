@@ -673,7 +673,36 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, ctrl_page_up, ctrl_page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, ctrl_page_up, ctrl_page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, delete_to_start, delete_to_end, history_previous, history_next, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
+
+fn fromBinding(gesture: keys.Edit) Action {
+    return switch (gesture) {
+        .@"tui.editor.cursorUp" => .older,
+        .@"tui.editor.cursorDown" => .newer,
+        .@"tui.editor.historyPrevious" => .history_previous,
+        .@"tui.editor.historyNext" => .history_next,
+        .@"tui.editor.cursorLeft" => .left,
+        .@"tui.editor.cursorRight" => .right,
+        .@"tui.editor.cursorWordLeft" => .previous_word,
+        .@"tui.editor.cursorWordRight" => .next_word,
+        .@"tui.editor.cursorLineStart" => .home,
+        .@"tui.editor.cursorLineEnd" => .end,
+        .@"tui.editor.jumpForward" => .jump_forward,
+        .@"tui.editor.jumpBackward" => .jump_backward,
+        .@"tui.editor.pageUp" => .page_up,
+        .@"tui.editor.pageDown" => .page_down,
+        .@"tui.editor.deleteCharBackward" => .backspace,
+        .@"tui.editor.deleteCharForward" => .delete,
+        .@"tui.editor.deleteWordBackward" => .delete_word_backward,
+        .@"tui.editor.deleteWordForward" => .delete_word_forward,
+        .@"tui.editor.deleteToLineStart" => .delete_to_start,
+        .@"tui.editor.deleteToLineEnd" => .delete_to_end,
+        .@"tui.editor.yank" => .yank,
+        .@"tui.editor.yankPop" => .yank_pop,
+        .@"tui.editor.undo" => .undo,
+        .@"tui.input.newLine" => .literal_newline,
+    };
+}
 
 fn csiEditorKey(key: []const u8, comptime prefix: []const u8) bool {
     return eq(key, prefix ++ "u") or eq(key, prefix ++ ":1u") or eq(key, prefix ++ ":2u");
@@ -807,7 +836,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             continue;
         }
         var shortcut = keys.Key.control(b);
-        const action: Action = switch (b) {
+        const physical: Action = switch (b) {
             0x1b => blk: {
                 const escaped = try escape(reader, &shortcut);
                 break :blk switch (escaped) {
@@ -833,16 +862,8 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             0x1f => .undo,
             0x19 => .yank,
             0x1d => .jump_forward,
-            0x0b => blk: { // Ctrl+K
-                const end = contentEnd(buf.bytes.items, buf.cursor);
-                try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end, false, prior_kill);
-                break :blk .ignore;
-            },
-            0x15 => blk: { // Ctrl+U
-                const start = lineStart(buf.bytes.items, buf.cursor);
-                try edits.kill(a, &buf, if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor, true, prior_kill);
-                break :blk .ignore;
-            },
+            0x0b => .delete_to_end, // Ctrl+K
+            0x15 => .delete_to_start, // Ctrl+U
             0x17 => blk: { // Ctrl+W
                 try edits.killWord(a, &buf, false, prior_kill);
                 break :blk .ignore;
@@ -875,6 +896,17 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 try buf.insert(a, bytes[0..n], budget);
                 break :blk .ignore;
             },
+        };
+        // Only extra gestures on the command key allowlist are configurable.
+        // Never reinterpret masked prompts, block input or control sequences
+        // consumed inside bracketed paste.
+        const action = resolve: {
+            if (!block and !buf.masked) {
+                if (shortcut) |key| {
+                    if (opts.bindings.gesture(key)) |gesture| break :resolve fromBinding(gesture);
+                }
+            }
+            break :resolve physical;
         };
         if (had_suggestions) {
             if (buf.moveSuggestion(action, opts.suggestionCapacity())) {
@@ -914,6 +946,18 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
             .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
             .backspace => buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor),
             .delete_word_backward, .delete_word_forward => try edits.killWord(a, &buf, action == .delete_word_forward, prior_kill),
+            .delete_to_end => {
+                const end = contentEnd(buf.bytes.items, buf.cursor);
+                try edits.kill(a, &buf, buf.cursor, if (end == buf.cursor) next(buf.bytes.items, end) else end, false, prior_kill);
+            },
+            .delete_to_start => {
+                const start = lineStart(buf.bytes.items, buf.cursor);
+                try edits.kill(a, &buf, if (start == buf.cursor) previous(buf.bytes.items, start) else start, buf.cursor, true, prior_kill);
+            },
+            .history_previous, .history_next => if (!block and !buf.literal and !buf.masked) {
+                edits.clear(a);
+                try buf.recall(a, opts.history, action == .history_previous, budget);
+            },
             .previous_word => buf.cursor = previousWord(buf.bytes.items, buf.cursor),
             .next_word => buf.cursor = nextWord(buf.bytes.items, buf.cursor),
             .older, .newer => if (buf.literal) {
@@ -945,6 +989,88 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
     }
+}
+
+test "mapped editing gestures match native draft, history and literal operations" {
+    const t = std.testing;
+    const a = t.allocator;
+    var history: History = .{};
+    defer history.clear(a);
+    var prompt = "historic draft".*;
+    try history.remember(a, .{ .text = &prompt, .literal = false });
+    const opts = Options{ .history = &history, .commands = &.{} };
+    const translations = [_]struct { keys.Edit, []const u8 }{
+        .{ .@"tui.editor.cursorUp", "\x1b[A" },
+        .{ .@"tui.editor.cursorDown", "\x1b[B" },
+        .{ .@"tui.editor.historyPrevious", "\x1b[A" },
+        .{ .@"tui.editor.historyNext", "\x1b[B" },
+        .{ .@"tui.editor.cursorLeft", "\x02" },
+        .{ .@"tui.editor.cursorRight", "\x06" },
+        .{ .@"tui.editor.cursorWordLeft", "\x1bb" },
+        .{ .@"tui.editor.cursorWordRight", "\x1bf" },
+        .{ .@"tui.editor.cursorLineStart", "\x01" },
+        .{ .@"tui.editor.cursorLineEnd", "\x05" },
+        .{ .@"tui.editor.jumpForward", "\x1d" },
+        .{ .@"tui.editor.jumpBackward", "\x1b\x1d" },
+        .{ .@"tui.editor.pageUp", "\x1b[5~" },
+        .{ .@"tui.editor.pageDown", "\x1b[6~" },
+        .{ .@"tui.editor.deleteCharBackward", "\x7f" },
+        .{ .@"tui.editor.deleteCharForward", "\x1b[3~" },
+        .{ .@"tui.editor.deleteWordBackward", "\x17" },
+        .{ .@"tui.editor.deleteWordForward", "\x1bd" },
+        .{ .@"tui.editor.deleteToLineStart", "\x15" },
+        .{ .@"tui.editor.deleteToLineEnd", "\x0b" },
+        .{ .@"tui.editor.yank", "\x19" },
+        .{ .@"tui.editor.yankPop", "\x1by" },
+        .{ .@"tui.editor.undo", "\x1f" },
+        .{ .@"tui.input.newLine", "\x1b\r" },
+    };
+    try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
+    for (translations) |entry| {
+        const binding, const original = entry;
+        var modified = opts;
+        modified.bindings.editing[@intFromEnum(keys.Key.f2)] = binding;
+        const start: []const u8 = switch (binding) {
+            .@"tui.editor.historyNext", .@"tui.editor.cursorDown" => "draft\x02\x1b[A",
+            .@"tui.editor.yank" => "left right\x17",
+            .@"tui.editor.yankPop" => "one two\x17\x02\x15\x19",
+            .@"tui.editor.pageUp" => "one\x1b\rtwo\x1b\rthree",
+            .@"tui.editor.pageDown" => "one\x1b\rtwo\x1b\rthree\x1b[1;5H",
+            else => "e\u{301}X 👩‍💻 X!\x1b[D\x1b[D\x1b[D",
+        };
+        const finish = "X+\r";
+        const script = try std.mem.concat(a, u8, &.{ start, original, finish });
+        defer a.free(script);
+        const remapped = try std.mem.concat(a, u8, &.{ start, "\x1bOQ", finish });
+        defer a.free(remapped);
+        var default_reader = Io.Reader.fixed(script);
+        var key_reader = Io.Reader.fixed(remapped);
+        const want = try edit(&default_reader, a, null, opts, 512, false);
+        defer a.free(want);
+        const got = try edit(&key_reader, a, null, modified, 512, false);
+        defer a.free(got);
+        try t.expectEqualStrings(want, got);
+    }
+}
+
+test "editor bindings cannot submit, edit masked input or reinterpret pasted text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var opts = Options{ .history = &.{}, .commands = &.{} };
+    opts.bindings.editing[@intFromEnum(keys.Key.f2)] = .@"tui.input.newLine";
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "/login mock DUMMY\x1bOQ\r", "/login mock DUMMY", false },
+        .{ "a\x1bOQb\r", "ab", true },
+        .{ "/quit\x1bOQ/new\r", input.start ++ "/quit\n/new" ++ input.end, false },
+        .{ "a\x1bOQb\x03", "", false },
+    }) |entry| {
+        var reader = Io.Reader.fixed(entry[0]);
+        const got = try edit(&reader, a, null, opts, 1024, entry[2]);
+        defer a.free(got);
+        try t.expectEqualStrings(entry[1], got);
+    }
+    var pasted_key = Io.Reader.fixed(input.start ++ "a\x1bOQ" ++ input.end ++ "\r");
+    try t.expectError(error.InvalidPaste, edit(&pasted_key, a, null, opts, 1024, false));
 }
 
 test "character jumps consume one key, stay on grapheme boundaries and cancel safely" {
