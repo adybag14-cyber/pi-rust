@@ -126,3 +126,76 @@ test "catalog names separate single-character tokens and retain meaningful notes
     try t.expectEqualStrings("Nano Banana 2 Lite", (try distinctName("gemini-3.1-flash-lite-image", "Nano Banana 2 Lite")).?);
     try t.expectError(error.ModelTextTooLong, distinctName("a", "x" ** 257));
 }
+
+/// A streaming form of the same lowercase table. Expansion atoms return the
+/// source scalar's original byte offset, not an offset into folded text.
+pub const LowerAtom = struct { codepoint: u21, byte_offset: usize };
+
+pub const LowerIterator = struct {
+    text: []const u8,
+    cursor: usize = 0,
+    prior_cased: bool = false,
+    dot_offset: ?usize = null,
+
+    pub fn init(text: []const u8) !LowerIterator {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        return .{ .text = text };
+    }
+
+    fn scalar(text: []const u8, cursor: *usize) u21 {
+        const start = cursor.*;
+        const n: usize = std.unicode.utf8ByteSequenceLength(text[start]) catch unreachable;
+        cursor.* += n; // init validated the whole input.
+        return std.unicode.utf8Decode(text[start..cursor.*]) catch unreachable;
+    }
+
+    pub fn next(self: *LowerIterator) ?LowerAtom {
+        if (self.dot_offset) |at| {
+            self.dot_offset = null;
+            return .{ .codepoint = 0x0307, .byte_offset = at };
+        }
+        if (self.cursor == self.text.len) return null;
+        const at = self.cursor;
+        const cp = scalar(self.text, &self.cursor);
+        const bits = flags(cp);
+        var lowered = lowerSimple(cp);
+        if (bits & 4 == 0) {
+            if (cp == 0x03a3 and self.prior_cased) {
+                lowered = 0x03c2;
+                var look = self.cursor;
+                // An ignorable run can follow at most one significant
+                // sigma. Lookahead over these runs is amortized linear.
+                while (look < self.text.len) {
+                    const next_bits = flags(scalar(self.text, &look));
+                    if (next_bits & 4 != 0) continue;
+                    if (next_bits & 2 != 0) lowered = 0x03c3;
+                    break;
+                }
+            }
+            self.prior_cased = bits & 2 != 0;
+        }
+        if (cp == 0x0130) self.dot_offset = at;
+        return .{ .codepoint = lowered, .byte_offset = at };
+    }
+};
+
+test "streaming lowercase agrees with the picker tables and maps source scalars" {
+    const t = std.testing;
+    for ([_][]const u8{ "ΑΣ\u{301}Β ΑΣ\u{301}!", "ΆΣİΣ 🙃K \u{301}Σ", "ordinary text\na" }) |sample| {
+        var buf: [128]u21 = undefined;
+        const lowered = try lower(&buf, sample);
+        var rest = try LowerIterator.init(sample);
+        for (lowered) |want| {
+            const atom = rest.next() orelse return error.MissingLowerAtom;
+            try t.expectEqual(want, atom.codepoint);
+            try t.expect(atom.byte_offset < sample.len);
+            try t.expect(sample[atom.byte_offset] & 0xc0 != 0x80);
+        }
+        try t.expect(rest.next() == null);
+    }
+    var expanded = try LowerIterator.init("éİ");
+    try t.expectEqual(@as(usize, 0), expanded.next().?.byte_offset);
+    try t.expectEqual(@as(usize, 2), expanded.next().?.byte_offset);
+    try t.expectEqual(@as(usize, 2), expanded.next().?.byte_offset);
+    try t.expectError(error.InvalidUtf8, LowerIterator.init("\xff"));
+}
