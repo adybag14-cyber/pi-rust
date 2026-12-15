@@ -1432,6 +1432,54 @@ pub fn listSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Ses
 }
 
 pub fn listSessionsForCwd(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: ?[]const u8) ![]SessionInfo {
+    return listSessionHeaders(gpa, io, dir_path, cwd, null);
+}
+
+/// UI-only relationships recorded in already-visible session headers. Keys
+/// borrow from the corresponding result rows; neither key nor value is opened.
+pub const PickerParentHints = struct {
+    hints: std.StringHashMapUnmanaged([]const u8) = .empty,
+    bytes: usize = 0,
+    complete: bool = true,
+
+    pub fn deinit(self: *PickerParentHints, gpa: std.mem.Allocator) void {
+        var values = self.hints.valueIterator();
+        while (values.next()) |value| gpa.free(value.*);
+        self.hints.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn available(self: *const PickerParentHints) bool {
+        return self.complete and self.hints.count() != 0;
+    }
+
+    pub fn get(self: *const PickerParentHints, path: []const u8) ?[]const u8 {
+        return if (self.complete) self.hints.get(path) else null;
+    }
+
+    fn remember(self: *PickerParentHints, gpa: std.mem.Allocator, path: []const u8, hint: []const u8) !void {
+        if (!self.complete or hint.len == 0 or hint.len > 4096 or
+            !std.fs.path.isAbsolute(hint) or std.mem.indexOfAny(u8, hint, "\x00\r\n") != null or
+            !std.unicode.utf8ValidateSlice(hint)) return;
+        if (self.bytes > 2 * 1024 * 1024 - hint.len or self.hints.count() == 20_000) {
+            self.deinit(gpa);
+            self.complete = false; // Never show a partly collected thread graph.
+            return;
+        }
+        if (self.hints.contains(path)) return;
+        const copy = try gpa.dupe(u8, hint);
+        errdefer gpa.free(copy);
+        try self.hints.put(gpa, path, copy);
+        self.bytes += copy.len;
+    }
+};
+
+pub fn listPickerSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: []const u8, hints: *PickerParentHints) ![]SessionInfo {
+    errdefer hints.deinit(gpa);
+    return listSessionHeaders(gpa, io, dir_path, cwd, hints);
+}
+
+fn listSessionHeaders(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: ?[]const u8, hints: ?*PickerParentHints) ![]SessionInfo {
     var list: std.ArrayList(SessionInfo) = .empty;
     errdefer {
         for (list.items) |*s| s.deinit(gpa);
@@ -1478,6 +1526,10 @@ pub fn listSessionsForCwd(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, 
         errdefer gpa.free(id_copy);
         const name_copy = try gpa.dupe(u8, name);
         errdefer gpa.free(name_copy);
+        if (hints) |out| {
+            // Bad optional metadata must not make a valid header ineligible.
+            if (optionalString(obj, "parentSession") catch null) |hint| try out.remember(gpa, full, hint);
+        }
         try list.append(gpa, .{ .path = full, .id = id_copy, .name = name_copy, .mtime_ns = stat.mtime.nanoseconds });
     }
     std.mem.sort(SessionInfo, list.items, {}, newer);

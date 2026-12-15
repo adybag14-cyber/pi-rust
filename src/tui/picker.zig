@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const session_threads = @import("session_threads.zig");
 const Keyboard = @import("terminal.zig").Keyboard;
 const render = @import("render.zig");
 const model_search = @import("model_search.zig");
@@ -64,6 +65,7 @@ pub const Filter = enum {
 pub const Saved = struct {
     named: bool,
     path: []const u8,
+    parent_hint: ?[]const u8 = null,
     offset: usize = 0,
 
     fn earlier(rows: []const Saved, x: usize, y: usize) bool {
@@ -147,6 +149,9 @@ const Menu = struct {
     matches: []usize,
     tree: ?[]Node = null,
     saved: ?[]Saved = null,
+    can_thread: bool = false,
+    threaded: bool = false,
+    threads: ?[]session_threads.Row = null,
     named_only: bool = false,
     show_paths: bool = false,
     by_match: bool = false,
@@ -167,6 +172,26 @@ const Menu = struct {
         return self.mode == .all or self.mode == .default;
     }
 
+    fn threadView(self: Menu) ?[]const session_threads.Row {
+        if (!self.threaded or self.len != 0 or self.named_only) return null;
+        return self.threads;
+    }
+
+    fn toggleThreads(self: *Menu, a: Allocator) !void {
+        if (!self.can_thread or self.len != 0 or self.named_only) return;
+        const rows = self.saved orelse return;
+        if (self.threads == null) {
+            const headers = try a.alloc(session_threads.Header, rows.len);
+            defer a.free(headers);
+            for (headers, rows) |*header, row| header.* = .{ .path = row.path, .parent_hint = row.parent_hint };
+            self.threads = try session_threads.order(a, headers);
+        }
+        const choice = if (self.count > 0) self.matches[self.pos] else null;
+        self.threaded = !self.threaded;
+        self.filter();
+        if (choice) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse 0;
+    }
+
     fn filter(self: *Menu) void {
         self.pos = 0;
         self.count = 0;
@@ -184,8 +209,9 @@ const Menu = struct {
             TreeTerms.init(self.query[0..self.len]) catch return
         else
             null;
+        const threads = self.threadView();
         for (0..self.labels.len) |slot| {
-            const i = if (self.order) |order| order[slot] else slot;
+            const i = if (threads) |rows| rows[slot].index else if (self.order) |order| order[slot] else slot;
             const label = self.labels[i];
             if (i < hidden_until) continue;
             // Search the entire transcript, including collapsed branches.
@@ -282,7 +308,7 @@ const Menu = struct {
             @tagName(self.mode)
         else if (self.saved != null)
             try std.fmt.bufPrint(&display, "{s}{s}{s}", .{
-                if (self.by_match) "match" else "recent",
+                if (self.threadView() != null) "threaded" else if (self.by_match) "match" else "recent",
                 if (self.named_only) " named" else "",
                 if (self.show_paths) " paths" else "",
             })
@@ -298,6 +324,10 @@ const Menu = struct {
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
                 gutter = if (node.end <= row + 1 or !self.canFold() or self.len != 0) "  " else if (node.folded) "+ " else "- ";
+            };
+            if (index != null) if (self.threadView()) |threads| {
+                const depth: usize = @min(threads[i].depth, 6);
+                if (depth != 0) gutter = "          | "[(6 - depth) * 2 ..];
             };
             if (index) |row| if (self.checked) |checked| {
                 gutter = if (checked[row]) "[x] " else "[ ] ";
@@ -338,6 +368,7 @@ const Menu = struct {
         self.named_only = false;
         self.show_paths = false;
         self.by_match = false;
+        self.threaded = false;
         self.filter();
         if (self.configured_tree) {
             // Initial is an original preorder row, not a filtered position.
@@ -379,8 +410,13 @@ const Menu = struct {
                     continue;
                 },
                 0x13 => {
+                    self.threaded = false;
                     self.by_match = !self.by_match;
                     self.filter();
+                    continue;
+                },
+                0x14 => {
+                    try self.toggleThreads(a);
                     continue;
                 },
                 else => {},
@@ -467,7 +503,7 @@ pub const Layout = union(enum) {
     flat,
     tree: []Node,
     tree_with_filter: struct { nodes: []Node, initial: Filter },
-    saved: []Saved,
+    saved: struct { rows: []Saved, can_thread: bool = false },
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
     model_select: []const model_search.Item,
@@ -481,7 +517,7 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         else => null,
     };
     const configured_tree = layout == .tree_with_filter;
-    const saved = if (layout == .saved) layout.saved else null;
+    const saved = if (layout == .saved) layout.saved.rows else null;
     if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
     const checked = switch (layout) {
         .checklist => layout.checklist,
@@ -532,10 +568,12 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .configured_tree = configured_tree,
         .checked = checked,
         .saved = saved,
+        .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
         .model_items = model_items,
         .model_scratch = scratch,
     };
+    defer if (menu.threads) |rows| a.free(rows);
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
@@ -546,7 +584,10 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (saved != null) {
-        try render.printLine(io, "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
+        try render.printLine(io, if (menu.can_thread)
+            "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
+        else
+            "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (tree != null) {
@@ -686,6 +727,47 @@ test "saved session toggles preserve identity, rank literal matches and never se
     try t.expect(std.mem.indexOf(u8, w.buffered(), "match paths") != null);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "three") != null);
     try t.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2J") == null);
+}
+
+test "threading is opt-in, shows only the unfiltered snapshot and preserves original selection" {
+    const t = std.testing;
+    const root = if (@import("builtin").os.tag == .windows) "C:\\synthetic\\" else "/synthetic/";
+    const labels: []const []const u8 = &.{ "child recent", "unrelated recent", "parent older" };
+    var rows = [_]Saved{
+        .{ .named = true, .path = root ++ "c", .parent_hint = root ++ "p" },
+        .{ .named = false, .path = root ++ "u" },
+        .{ .named = true, .path = root ++ "p" },
+    };
+    var indices: [3]usize = undefined;
+    var menu = Menu{ .labels = labels, .matches = &indices, .saved = &rows, .can_thread = true };
+    defer if (menu.threads) |views| t.allocator.free(views);
+    var default = Io.Reader.fixed("\r");
+    try t.expectEqual(@as(?usize, 0), try menu.choose(t.allocator, &default, null, 80, 0));
+    try t.expect(menu.threads == null);
+    var threaded = Io.Reader.fixed("\x14\x1b[A\r");
+    try t.expectEqual(@as(?usize, 2), try menu.choose(t.allocator, &threaded, null, 80, 0));
+    try t.expectEqualSlices(usize, &.{ 2, 0, 1 }, indices[0..menu.count]);
+    // Exercise real frame drawing as well as key selection. The indent's
+    // byte offset can exceed the type of a narrowly inferred depth.
+    var frame: [1024]u8 = undefined;
+    var writer = Io.Writer.fixed(&frame);
+    try menu.draw(&writer, 80);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), "| child recent") != null);
+    const rows_by_thread = menu.threads.?;
+    rows_by_thread[1].depth = 80;
+    writer = Io.Writer.fixed(&frame);
+    try menu.draw(&writer, 80);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), "          | child recent") != null);
+    rows_by_thread[1].depth = 1;
+    var named_only = Io.Reader.fixed("\x14\x0e\r");
+    try t.expectEqual(@as(?usize, 0), try menu.choose(t.allocator, &named_only, null, 80, 0));
+    try t.expect(menu.threadView() == null);
+    var search = Io.Reader.fixed("\x14unrelated\r");
+    try t.expectEqual(@as(?usize, 1), try menu.choose(t.allocator, &search, null, 80, 0));
+    try t.expect(menu.threadView() == null);
+    var flat = Io.Reader.fixed("\x14\x13\r");
+    try t.expectEqual(@as(?usize, 0), try menu.choose(t.allocator, &flat, null, 80, 0));
+    try t.expect(menu.threadView() == null);
 }
 
 test "model order skips disabled choices, cannot reorder hidden rows and rejects pasted controls" {
