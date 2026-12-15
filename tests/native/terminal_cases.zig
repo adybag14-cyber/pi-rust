@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
+    .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
@@ -334,6 +335,16 @@ fn branches(ctx: *Case) !void {
     _ = try run(ctx, "root\rleft\r/label m4 branch-one\r/tree m2\rright\r" ++ "/tree\r\x0c\r" ++ "last\r/quit\r", false);
     try std.testing.expectEqualStrings(try property(ctx, "first", "id"), try property(ctx, "last", "parentId"));
     try std.testing.expectEqualStrings(try property(ctx, "right", "parentId"), try property(ctx, "left", "parentId"));
+}
+
+fn treeUnicodeSearch(ctx: *Case) !void {
+    try ctx.answers(&.{ "root-reply", "older-branch-answer", "different-branch-answer", "retained-branch-answer" });
+    const keys = "root\rone\r/label m4 Café Λήψη\r/tree m2\rtwo\r/tree\rΛΉΨΗ\u{a0}CAFÉ\r" ++ "after search\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try Case.contains(output, "Select branch tip");
+    try Case.contains(output, "Branch selected.");
+    try std.testing.expectEqualStrings(try property(ctx, "older-branch-answer", "id"), try property(ctx, "after search", "parentId"));
+    try ctx.expectUsers("windows.jsonl", &.{ "root", "one", "two", "after search" });
 }
 
 fn folding(ctx: *Case) !void {
