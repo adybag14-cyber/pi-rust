@@ -44,6 +44,12 @@ pub const ToolContext = struct {
 pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
     var map = try source.clone(gpa);
     errdefer map.deinit();
+    // These are process markers, not permissions. The caller's originals stay
+    // intact; the SDK never creates a child environment implicitly.
+    try map.put("AI_AGENT", "pi");
+    try map.put("PI_CODING_AGENT", "true");
+    // The terminal's resume token belongs to the parent, never its tools.
+    _ = map.swapRemove("OSC7577_TOKEN");
     // The native tool uses cmd.exe on Windows. If a command invokes pwsh,
     // mirror Pi's child-only default without changing the parent environment.
     const telemetry = "POWERSHELL_TELEMETRY_OPTOUT";
@@ -495,6 +501,23 @@ test "do not inherit Pi credential variables in CLI shell tools" {
     try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
     try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
     try std.testing.expect(env.get("PI_API_KEY") != null);
+}
+
+test "child process markers replace stale values without propagating the terminal resume token" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("AI_AGENT", "parent");
+    try env.put("PI_CODING_AGENT", "false");
+    try env.put("OSC7577_TOKEN", "fixture-only");
+    var child = try shellEnvironment(t.allocator, &env);
+    defer child.deinit();
+    try t.expectEqualStrings("pi", child.get("AI_AGENT").?);
+    try t.expectEqualStrings("true", child.get("PI_CODING_AGENT").?);
+    try t.expect(child.get("OSC7577_TOKEN") == null);
+    try t.expectEqualStrings("parent", env.get("AI_AGENT").?);
+    try t.expectEqualStrings("false", env.get("PI_CODING_AGENT").?);
+    try t.expectEqualStrings("fixture-only", env.get("OSC7577_TOKEN").?);
 }
 
 test "PowerShell telemetry stays a Windows child default, preserving explicit choices" {

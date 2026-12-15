@@ -588,6 +588,8 @@ fn start(init: std.process.Init) !void {
         };
         defer server.deinit();
         if (cli.event_format == .pi) return server.printSequence(arena, prompts);
+        server.queue.setMode(.steer, settings.steering_mode);
+        server.queue.setMode(.followUp, settings.follow_up_mode);
         try runRpcMode(gpa, io, &server);
         try server.join();
         return;
