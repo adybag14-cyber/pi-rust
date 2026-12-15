@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
+    .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
@@ -264,6 +265,37 @@ fn historyDraft(ctx: *Case) !void {
     try ctx.expectUsers("windows.jsonl", &.{ "first", "second", "first", "a👩‍💻!b", "second" });
     try Case.contains(output, "restored receipt");
     try Case.contains(output, "deduped receipt");
+}
+
+fn browseTranscript(ctx: *Case) !void {
+    const archive =
+        \\{"type":"header","id":"browse-test","cwd":".","tipId":"m4","next_seq":5}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"find-me first line\nselected-detail"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"INACTIVE-SIBLING-MARKER"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"user","content":"visible prefix\n /login dummy-HIDDEN-ARCHIVE-MARKER"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"active answer"}
+    ;
+    try ctx.write("browse.jsonl", archive ++ "\n");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = "browse.jsonl",
+        .keys = "/session browse\rfind-me\r/session browse\rnot-a-result\x03/session\r/quit\r",
+    }));
+    try Case.contains(output, "Search active transcript excerpts");
+    try Case.contains(output, "[m1] user excerpt:");
+    try Case.contains(output, "selected-detail");
+    try Case.contains(output, "session id=browse-test");
+    try Case.absent(output, "INACTIVE-SIBLING-MARKER");
+    try Case.absent(output, "HIDDEN-ARCHIVE-MARKER");
+    try std.testing.expectEqualStrings(archive ++ "\n", try ctx.read("browse.jsonl"));
+
+    const redirected = try ctx.pi(&.{ "-i", "--tui-mode", "fullscreen", "--session", "browse.jsonl" }, .{
+        .input = "/session browse\n/quit\n",
+    });
+    try Case.contains(redirected.stdout, "Transcript browser needs a fullscreen terminal. Use /session history here.");
+    try Case.absent(redirected.stdout, "Search active transcript excerpts");
+    try std.testing.expectEqualStrings(archive ++ "\n", try ctx.read("browse.jsonl"));
 }
 
 fn unicodeClusters(ctx: *Case) !void {

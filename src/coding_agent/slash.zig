@@ -51,7 +51,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
-            \\  /help /quit /exit /session [models|history] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
+            \\  /help /quit /exit /session [models|history|browse] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone
             \\  /backup <new.jsonl> /import <path> /import-copy <path>
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
@@ -83,6 +83,10 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "session")) {
+        if (std.mem.eql(u8, arg, "browse")) {
+            try tui_render.printLine(ctx.io, "Transcript browser needs a fullscreen terminal. Use /session history here.");
+            return .handled;
+        }
         if (std.mem.eql(u8, arg, "history")) {
             try tui_render.transcript(ctx.io, ctx.gpa, ctx.sess, false);
             return .handled;

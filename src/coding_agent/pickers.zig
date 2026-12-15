@@ -48,7 +48,151 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
     return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = saved });
 }
 
+const browse_record_cap = 1024;
+const browse_row_cap = 512;
+const browse_entry_bytes = 64 * 1024;
+const browse_scan_bytes = 4 * 1024 * 1024;
+const browse_preview_bytes = 256;
+const browse_detail_bytes = 4096;
+const TranscriptRow = @import("../agent/transcript.zig").Row;
+
+const Browse = struct {
+    rows: []const TranscriptRow,
+    labels: []const []const u8,
+    partial: bool,
+};
+
+/// Arena-owned labels and an active-ancestry snapshot with borrowed text.
+/// Reuse the ordinary transcript visibility rules; never inspect siblings.
+fn browseSnapshot(a: std.mem.Allocator, sess: *const session.Session) !Browse {
+    var rows: std.ArrayList(TranscriptRow) = .empty;
+    var labels: std.ArrayList([]const u8) = .empty;
+    var current = sess.lastEntryId();
+    var visited: usize = 0;
+    var scanned: usize = 0;
+    var partial = false;
+    while (current) |id| {
+        if (visited >= sess.entries.items.len) return error.InvalidSession;
+        if (visited == browse_record_cap or rows.items.len == browse_row_cap) {
+            partial = true;
+            break;
+        }
+        const entry = sess.entry(id) orelse return error.InvalidSession;
+        current = entry.parent_id;
+        visited += 1;
+        // Do not preview only a prefix before checking the whole bounded
+        // entry: a suppressed login line could be after its first 256 bytes.
+        if (entry.content.len > browse_entry_bytes or entry.content.len > browse_scan_bytes - scanned) {
+            partial = true;
+            continue;
+        }
+        scanned += entry.content.len;
+        const row = TranscriptRow.from(entry);
+        const body = row.text orelse continue;
+        if (body.len == 0) continue;
+        const clean = try browsePreview(a, body);
+        try labels.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ @tagName(row.role), clean }));
+        try rows.append(a, row);
+    }
+    return .{ .rows = rows.items, .labels = labels.items, .partial = partial };
+}
+
+fn textPrefix(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var i = max;
+    while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
+    return text[0..i];
+}
+
+fn browsePreview(a: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const prefix = textPrefix(body, browse_preview_bytes);
+    var flat: [browse_preview_bytes]u8 = undefined;
+    for (prefix, 0..) |byte, i| flat[i] = if (byte == '\n' or byte == '\r' or byte == '\t') ' ' else byte;
+    var out: Io.Writer.Allocating = .init(a);
+    try render.safeText(&out.writer, flat[0..prefix.len]);
+    return out.written();
+}
+
+fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader) !Result {
+    var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer scratch.deinit();
+    const view = try browseSnapshot(scratch.allocator(), ctx.sess);
+    if (view.rows.len == 0) {
+        try render.printLine(ctx.io, if (view.partial)
+            "No displayable transcript excerpts within the browse limits."
+        else
+            "No visible transcript entries.");
+        return .handled;
+    }
+    const title = if (view.partial) "Search active transcript excerpts (bounded)" else "Search active transcript excerpts";
+    const index = try picker.select(ctx.gpa, ctx.io, reader, title, view.labels, 0) orelse return .handled;
+    const row = view.rows[index];
+    const body = row.text.?;
+    const detail = textPrefix(body, browse_detail_bytes);
+    try render.writeAll(ctx.io, "[");
+    try render.writeText(ctx.io, if (session.validLabel(row.entryId)) row.entryId else "?");
+    try render.writeAll(ctx.io, "] ");
+    try render.writeAll(ctx.io, @tagName(row.role));
+    try render.writeAll(ctx.io, " excerpt:\n");
+    try render.printLine(ctx.io, detail);
+    if (detail.len != body.len) try render.printLine(ctx.io, "[excerpt truncated]");
+    return .handled;
+}
+
+test "terminal browse walks only active visible transcript entries" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var sess = try session.Session.init(gpa, "fixture", ".");
+    defer sess.deinit();
+    const start = try sess.appendMessage(null, "user", "visible\nsecond\tline", null, null);
+    _ = try sess.appendMessage(start, "assistant", "INACTIVE-MARK", null, null);
+    const hidden = try sess.appendMessage(start, "user", ("ordinary " ** 40) ++ "\r\n/Login dummy-only-hidden-marker", null, null);
+    const reply = try sess.appendMessage(hidden, "assistant", "visible \x1b[35m reply", null, null);
+    _ = try sess.appendMessage(reply, "tool", "TOOL-MARK", "call", null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const view = try browseSnapshot(arena.allocator(), &sess);
+    try t.expect(!view.partial);
+    try t.expectEqual(@as(usize, 2), view.rows.len);
+    try t.expectEqualStrings(reply, view.rows[0].entryId);
+    try t.expectEqualStrings(start, view.rows[1].entryId);
+    try t.expectEqualStrings("user: visible second line", view.labels[1]);
+    try t.expect(std.mem.indexOfScalar(u8, view.labels[0], 0x1b) == null);
+}
+
+test "terminal browse bounds entries before exposing any excerpt" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var sess = try session.Session.init(gpa, "fixture", ".");
+    defer sess.deinit();
+    const large = try gpa.alloc(u8, browse_entry_bytes + 1);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    _ = try sess.appendMessage(null, "user", large, null, null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const view = try browseSnapshot(arena.allocator(), &sess);
+    try t.expect(view.partial and view.rows.len == 0);
+    try t.expectEqualStrings("A", textPrefix("A🙂Z", 2));
+    try t.expectEqualStrings("A🙂", textPrefix("A🙂Z", 5));
+}
+
+test "terminal browse cannot reach beyond its active record budget" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var sess = try session.Session.init(gpa, "fixture", ".");
+    defer sess.deinit();
+    var tip = try sess.appendMessage(null, "user", "older than the browse window", null, null);
+    for (0..browse_record_cap) |_| tip = try sess.appendMessage(tip, "assistant", "", null, null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const view = try browseSnapshot(arena.allocator(), &sess);
+    try t.expect(view.partial and view.rows.len == 0 and view.labels.len == 0);
+}
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
+    if (std.mem.startsWith(u8, command, "/session ") and
+        eq(std.mem.trim(u8, command["/session ".len..], " \t"), "browse")) return browseTranscript(ctx, reader);
     const fork = eq(command, "/fork");
     const tree = eq(command, "/tree");
     const resuming = eq(command, "/resume");
