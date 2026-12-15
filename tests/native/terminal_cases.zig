@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
+    .{ "test_fullscreen_encoded_editor_keys_keep_literal_and_grapheme_semantics", encodedEditing },
     .{ "test_fullscreen_soft_wrapped_rows_are_navigable_without_changing_the_draft", visualLineMovement },
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
@@ -35,6 +36,7 @@ pub const cases = .{
     .{ "test_fullscreen_consecutive_kills_yank_in_document_order", consecutiveKills },
     .{ "test_fullscreen_ascii_word_punctuation_matches_the_native_oracle", asciiWordNavigation },
     .{ "test_fullscreen_unicode_word_boundaries_keep_draft_bytes", unicodePunctuation },
+    .{ "test_fullscreen_undo_observes_unicode_whitespace_and_noop_deletes", unicodeUndo },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -144,6 +146,18 @@ fn visualLineMovement(ctx: *Case) !void {
     });
     try Case.contains(output, "visual row receipt");
     try Case.contains(output, "visual page receipt");
+}
+
+fn unicodeUndo(ctx: *Case) !void {
+    try ctx.answers(&.{ "Unicode undo receipt", "end-of-draft receipt", "start-of-draft receipt" });
+    const keys = "alpha\u{a0}\u{3000}bravo\x1b[45;5u!\r" ++
+        "alpha bravo\x1b[3~\x1f@\r" ++
+        "alpha bravo\x1b[H\x7f\x1f#\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{ "alpha\u{a0}!", "alpha@", "alpha#" });
+    try Case.contains(output, "Unicode undo receipt");
+    try Case.contains(output, "end-of-draft receipt");
+    try Case.contains(output, "start-of-draft receipt");
 }
 
 fn posixExitedTail(ctx: *Case) !void {
@@ -278,6 +292,18 @@ fn multiline(ctx: *Case) !void {
         try Case.contains(output, "\x1b[2B");
     }
     try Case.contains(output, "\x1b[?1049l");
+}
+
+fn encodedEditing(ctx: *Case) !void {
+    try ctx.answers(&.{ "encoded newline receipt", "encoded backspace receipt", "ignored release receipt" });
+    const keys = "left\x1b[106;5:1uβeta\x1b[119;5:2u!\x19\r" ++
+        "red👩‍💻\x1b[127;2u#\r" ++
+        "blue\x1b[106;5:3u\x1b[119;5:3u?\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{ "left\n!βeta", "red#", "blue?" });
+    try Case.contains(output, "encoded newline receipt");
+    try Case.contains(output, "encoded backspace receipt");
+    try Case.contains(output, "ignored release receipt");
 }
 
 fn onlySession(ctx: *Case) ![]const u8 {

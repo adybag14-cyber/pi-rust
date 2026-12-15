@@ -661,6 +661,10 @@ const Frame = struct {
 
 pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, ctrl_page_up, ctrl_page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
 
+fn csiEditorKey(key: []const u8, comptime prefix: []const u8) bool {
+    return eq(key, prefix ++ "u") or eq(key, prefix ++ ":1u") or eq(key, prefix ++ ":2u");
+}
+
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
@@ -709,6 +713,13 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (initial == '[' and eq(key, "93;5u")) return .jump_forward;
         if (initial == '[' and eq(key, "93;7u")) return .jump_backward;
         if (eq(key, "13;2u")) return .literal_newline;
+        // Match only these encoded actions on press or repeat. Do not reinterpret release,
+        // mouse or arbitrary extended keyboard packets as editing commands.
+        if (initial == '[') {
+            if (csiEditorKey(key, "106;5")) return .literal_newline; // Ctrl+J, distinct from Enter
+            if (csiEditorKey(key, "119;5")) return .delete_word_backward; // Ctrl+W
+            if (csiEditorKey(key, "127;2")) return .backspace; // Shift+Backspace
+        }
         if (eq(key, "200~") and initial == '[') return .paste;
         if (eq(key, "201~")) return error.InvalidPaste;
         return .ignore;
@@ -843,7 +854,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
                 }
                 // Coalesce consecutive typing, with a new checkpoint per
                 // word or every 64 scalars for a long unbroken sequence.
-                if (prior_typed == 0 or prior_typed == 64 or b == ' ') {
+                if (prior_typed == 0 or prior_typed == 64 or word_space.width(bytes[0..n]) != 0) {
                     try edits.save(a, &buf);
                     edits.typed = 1;
                 } else edits.typed = prior_typed + 1;
@@ -868,7 +879,10 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
         }
         if (action != .older and action != .newer and action != .page_up and action != .page_down) buf.preferred_column = null;
         if (action != .yank_pop) edits.yanked = null;
-        if (action == .delete or action == .backspace or action == .literal_newline or action == .paste) try edits.save(a, &buf);
+        // Boundary-only delete keys do not add a fake undo step.
+        const text_changes = (action == .delete and buf.cursor < buf.bytes.items.len) or
+            (action == .backspace and buf.cursor > 0) or action == .literal_newline or action == .paste;
+        if (text_changes) try edits.save(a, &buf);
         switch (action) {
             .ignore, .ctrl_page_up, .ctrl_page_down, .reorder_up, .reorder_down => {},
             .page_up, .page_down => buf.stepPage(action == .page_up, opts),
@@ -946,6 +960,23 @@ test "character jumps consume one key, stay on grapheme boundaries and cancel sa
     }
     var masked_prefix = Io.Reader.fixed("/login placeholder\x01\x1dp!\r");
     try std.testing.expectError(error.CredentialsInPaste, edit(&masked_prefix, a, null, opts, 512, false));
+}
+
+test "exact encoded editor key presses preserve existing literal and cut semantics" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "left\x1b[106;5uright\x1b[119;5u!\x19\r", input.start ++ "left\n!right" ++ input.end },
+        .{ "red👩‍💻\x1b[127;2:2u!\r", "red!" },
+        .{ "red blue\x1b[119;5:3u!\r", "red blue!" },
+        .{ "red\x1b[106;5:3u!\r", "red!" },
+        .{ "red\x1bO106;5u!\r", "red!" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
 }
 
 test "multiline page keys keep the grapheme column across a short line" {
@@ -1078,6 +1109,25 @@ test "draft-local cut ring, undo, and literal protection after editing" {
     }
     var secret = Io.Reader.fixed("/login mock DUMMY-SECRET\x15\x19\x1f\r");
     try std.testing.expectError(error.CredentialsInPaste, edit(&secret, a, null, opts, 1024, false));
+}
+
+test "typing undo recognizes ECMAScript separators and skips no-op deletions" {
+    const a = std.testing.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "alpha\u{a0}bravo\x1f!\r", "alpha!" },
+        .{ "alpha\u{a0}\u{3000}bravo\x1b[45;5u!\r", "alpha\u{a0}!" },
+        .{ "alpha\u{feff}bravo\x1f!\r", "alpha!" },
+        .{ "alpha\u{85}bravo\x1f!\r", "!" },
+        .{ "alpha bravo\x1b[3~\x1f!\r", "alpha!" },
+        .{ "alpha bravo\x1b[H\x7f\x1f!\r", "alpha!" },
+        .{ "alpha bravo\x7f\x1f!\r", "alpha bravo!" },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
 }
 
 test "word deletion honors line and grapheme boundaries with local undo" {
