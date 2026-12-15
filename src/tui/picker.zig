@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const session_threads = @import("session_threads.zig");
+const session_literal = @import("../agent/session_literal.zig");
 const Keyboard = @import("terminal.zig").Keyboard;
 const render = @import("render.zig");
 const model_search = @import("model_search.zig");
@@ -209,6 +210,10 @@ const Menu = struct {
             TreeTerms.init(self.query[0..self.len]) catch return
         else
             null;
+        const saved_query: ?session_literal.Query = if (self.saved != null and self.len != 0)
+            session_literal.Query.init(self.query[0..self.len]) catch return
+        else
+            null;
         const threads = self.threadView();
         for (0..self.labels.len) |slot| {
             const i = if (threads) |rows| rows[slot].index else if (self.order) |order| order[slot] else slot;
@@ -222,10 +227,9 @@ const Menu = struct {
             if (self.saved) |rows| if (self.named_only and !rows[i].named) continue;
             if (tree_terms) |*terms| {
                 if (!terms.matches(label)) continue;
-            } else if (self.len > 0) {
-                const offset = std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) orelse continue;
-                if (self.saved) |rows| rows[i].offset = offset;
-            }
+            } else if (saved_query) |*query| {
+                self.saved.?[i].offset = (query.first(label) catch continue) orelse continue;
+            } else if (self.len > 0 and std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) == null) continue;
             self.matches[self.count] = i;
             self.count += 1;
         }
@@ -856,4 +860,24 @@ test "configured tree modes filter metadata without replacing the underlying ent
     menu.initial_mode = .labeled;
     var input = Io.Reader.fixed("\r");
     try std.testing.expectEqual(@as(?usize, 4), try menu.choose(std.testing.allocator, &input, null, 80, 4));
+}
+
+test "saved picker uses original Unicode title offsets without searching paths" {
+    const t = std.testing;
+    const titles: []const []const u8 = &.{ "🧪 KÉLVIN current", "KÉLVIN older", "ordinary unrelated" };
+    var saved = [_]Saved{
+        .{ .named = true, .path = "work/new" },
+        .{ .named = true, .path = "work/old" },
+        .{ .named = true, .path = "work/café-unsearchable-token" },
+    };
+    var indices: [3]usize = undefined;
+    var menu = Menu{ .labels = titles, .matches = &indices, .saved = &saved };
+    var natural = Io.Reader.fixed("kélvin\r");
+    try t.expectEqual(@as(?usize, 0), try menu.choose(t.allocator, &natural, null, 80, 0));
+    try t.expectEqual(@as(usize, "🧪 ".len), saved[0].offset);
+    try t.expectEqual(@as(usize, 0), saved[1].offset);
+    var ranked = Io.Reader.fixed("kélvin\x13\r");
+    try t.expectEqual(@as(?usize, 1), try menu.choose(t.allocator, &ranked, null, 80, 0));
+    var path_only = Io.Reader.fixed("\x10CAFÉ-unsearchable-token\r\x03");
+    try t.expectEqual(@as(?usize, null), try menu.choose(t.allocator, &path_only, null, 80, 0));
 }
