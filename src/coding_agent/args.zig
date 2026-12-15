@@ -88,7 +88,7 @@ pub const Args = struct {
     mock_script: ?[]const u8 = null,
     file_args: std.ArrayList([]const u8) = .empty,
     messages: std.ArrayList([]const u8) = .empty,
-    /// Subcommand: install | list | remove | null
+    /// Non-prompt command, dispatched before loading project resources.
     command: ?[]const u8 = null,
     command_args: std.ArrayList([]const u8) = .empty,
 };
@@ -124,6 +124,13 @@ fn printMessage(word: []const u8) bool {
     return std.mem.eql(u8, word, "---") or std.mem.startsWith(u8, word, "---\n") or std.mem.startsWith(u8, word, "---\r\n");
 }
 
+fn appendPromptWord(arena: std.mem.Allocator, result: *Args, word: []const u8) !void {
+    // Reserve auth even after a misplaced option. The literal -- delimiter
+    // bypasses word parsing, preserving the explicit way to prompt with it.
+    if (result.messages.items.len == 0 and std.mem.eql(u8, word, "auth")) return error.AuthCommandMustComeFirst;
+    try result.messages.append(arena, word);
+}
+
 pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     var result: Args = .{};
     var denials: std.ArrayList([]const u8) = .empty;
@@ -131,10 +138,12 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     var i: usize = if (raw_args.len > 0) 1 else 0;
 
     while (i < raw_args.len and try takeAgentDir(&result, raw_args, &i)) i += 1;
-    // Detect package subcommands early
+    // Reserve local commands early. In particular, never pass an auth
+    // request or an unsupported credential operation to the model.
     if (i < raw_args.len) {
         const c = raw_args[i];
-        if (std.mem.eql(u8, c, "mcp") or std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or
+        if (std.mem.eql(u8, c, "auth") or std.mem.eql(u8, c, "mcp") or
+            std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or
             std.mem.eql(u8, c, "remove") or std.mem.eql(u8, c, "uninstall"))
         {
             result.command = c;
@@ -357,7 +366,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             if (i + 1 < raw_args.len) {
                 const next = raw_args[i + 1];
                 if (printMessage(next)) {
-                    try result.messages.append(arena, next);
+                    try appendPromptWord(arena, &result, next);
                     i += 1;
                 }
             }
@@ -450,7 +459,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
-            try result.messages.append(arena, arg);
+            try appendPromptWord(arena, &result, arg);
         }
     }
     // Deliberately opt-in and script-only. A misplaced space in a normal
@@ -528,6 +537,8 @@ pub fn printHelp(writer: anytype) !void {
         \\
         \\Usage:
         \\  pi [options] [@files...] [messages...]
+        \\  pi auth check --provider NAME [--model ID] [--json] [--no-refresh]
+        \\  pi auth check --model [provider/]ID [--json]  (local status only; no secrets)
         \\  pi install path:./local-pkg [--local]
         \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N]
         \\  pi list [--local]

@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const mcp = @import("mcp.zig");
 pub const args = @import("args.zig");
+pub const auth_check = @import("auth_check.zig");
 pub const context = @import("context.zig");
 pub const skills = @import("skills.zig");
 pub const resources = @import("resources.zig");
