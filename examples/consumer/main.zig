@@ -24,6 +24,16 @@ fn validate(a: std.mem.Allocator) !void {
     var alternative = try sdk.inspectPiProjection(a, bytes, "left");
     defer alternative.deinit();
 
+    var visible = try sdk.inspectJsonlTranscript(a, bytes, "left");
+    defer visible.deinit();
+    if (sdk.inspectJsonlTranscript(a, bytes, "unknown-entry")) |value| {
+        var unexpected = value;
+        unexpected.deinit();
+        return error.UnexpectedArchiveBranch;
+    } else |err| {
+        if (err != error.UnknownEntry) return err;
+    }
+
     // The independent results must not borrow even the header strings from
     // the caller's archived input, and selecting one branch must not leak
     // a sibling into the other branch.
@@ -38,6 +48,11 @@ fn validate(a: std.mem.Allocator) !void {
     if (history.entries.len != 2 or history.leaf == null or
         !eq(u8, history.leaf.?, "left") or !eq(u8, history.entries[0].content, "Question") or
         !eq(u8, history.entries[1].content, "Alternate fixture")) return error.AlternateScopeMismatch;
+
+    if (visible.rows.len != 2 or !eq(u8, visible.rows[0].entryId, "begin") or
+        !eq(u8, visible.rows[1].entryId, "left") or
+        !eq(u8, visible.rows[1].text orelse return error.MissingVisibleSnapshot, "Alternate fixture"))
+        return error.VisibleSnapshotMismatch;
 
     // The header-only reader deliberately does not certify the body.
     const broken = first_line ++ "\n" ++ "{broken document";

@@ -538,6 +538,52 @@ pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !Histo
     return History.snapshot(gpa, &loaded, .{ .after = null });
 }
 
+/// Inspect one branch of caller-supplied archive bytes using the same
+/// presentation rules as the live transcript. This opens no paths and
+/// does not borrow the bytes; call deinit on the returned snapshot.
+/// Visible ordinary text can still be sensitive.
+pub fn inspectJsonlTranscript(gpa: Allocator, bytes: []const u8, leaf_id: ?[]const u8) !Transcript {
+    const view: ArchiveView = if (leaf_id) |leaf| .{ .leaf = leaf } else .active;
+    var loaded = try agent.Session.parseArchive(gpa, bytes, view);
+    defer loaded.deinit();
+    return Transcript.init(gpa, &loaded);
+}
+
+test "SDK archive transcript owns only the visible requested ancestry" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fixture =
+        \\{"type":"header","id":"test-visibility","cwd":"."}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"visible original"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"alternate sibling"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"user","content":"first\n /login fixture-only"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"custom","display":false,"content":"retained but not visible custom"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"assistant","content":"visible answer"}
+    ;
+    const editable = try a.dupe(u8, fixture);
+    defer a.free(editable);
+    try t.expectError(error.UnknownEntry, inspectJsonlTranscript(a, editable, "missing"));
+    var active = try inspectJsonlTranscript(a, editable, null);
+    defer active.deinit();
+    var chosen = try inspectJsonlTranscript(a, editable, "m2");
+    defer chosen.deinit();
+    @memset(editable, 0);
+
+    try t.expectEqual(@as(usize, 4), active.rows.len);
+    try t.expectEqualStrings("m1", active.rows[0].entryId);
+    try t.expectEqualStrings("visible original", active.rows[0].text.?);
+    try t.expectEqualStrings("m3", active.rows[1].entryId);
+    try t.expectEqualStrings("m4", active.rows[2].entryId);
+    try t.expect(active.rows[1].omitted == .command and active.rows[1].text == null);
+    try t.expect(active.rows[2].omitted == .custom and active.rows[2].text == null);
+    try t.expectEqualStrings("m5", active.rows[3].entryId);
+    try t.expectEqualStrings("visible answer", active.rows[3].text.?);
+    try t.expectEqual(@as(usize, 2), chosen.rows.len);
+    try t.expectEqualStrings("m1", chosen.rows[0].entryId);
+    try t.expectEqualStrings("m2", chosen.rows[1].entryId);
+    try t.expectEqualStrings("alternate sibling", chosen.rows[1].text.?);
+}
+
 /// Single-branch projection of a Pi JSONL archive. Entries map retained
 /// source IDs to the history produced in this same parse. The selected
 /// source leaf can differ from the last projected message. Both snapshots
