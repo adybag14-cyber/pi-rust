@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
+    .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
@@ -30,6 +31,7 @@ pub const cases = .{
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
     .{ "test_fullscreen_encoded_editor_keys_keep_literal_and_grapheme_semantics", encodedEditing },
     .{ "test_fullscreen_soft_wrapped_rows_are_navigable_without_changing_the_draft", visualLineMovement },
+    .{ "test_fullscreen_page_up_preserves_soft_wrapped_draft_prefix", pageBacktracking },
     .{ "test_fullscreen_multiline_page_keys_preserve_a_literal_prompt", pageNavigation },
     .{ "test_fullscreen_character_jump_preserves_multiline_prompt", characterJump },
     .{ "test_fullscreen_word_deletion_preserves_literal_input_and_yank", wordDeletion },
@@ -160,6 +162,24 @@ fn unicodeUndo(ctx: *Case) !void {
     try Case.contains(output, "start-of-draft receipt");
 }
 
+fn pageBacktracking(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"editorPaddingX\":0}");
+    try ctx.answers(&.{ "page backtracking receipt", "page clamp receipt" });
+    const width = if (builtin.os.tag == .windows) 95 else 75;
+    const page = if (builtin.os.tag == .windows) 9 else 7;
+    const body = "c" ** 1800 ++ "\ntail";
+    const from_top = "\x1b[200~" ++ body ++ "\x1b[201~\x1b[1;5H";
+    const down = "\x1b[6;5~";
+    const up = "\x1b[5;5~";
+    const output = try run(ctx, from_top ++ down ++ down ++ up ++ "?\r" ++ from_top ++ down ++ up ++ up ++ "#\r/quit\r", false);
+    try ctx.expectUsers("windows.jsonl", &.{
+        "c" ** (width * page) ++ "?" ++ "c" ** (1800 - width * page) ++ "\ntail",
+        "#" ++ body,
+    });
+    try Case.contains(output, "page backtracking receipt");
+    try Case.contains(output, "page clamp receipt");
+}
+
 fn posixExitedTail(ctx: *Case) !void {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try terminal.testAlreadyExited(ctx);
@@ -235,6 +255,15 @@ fn settings(ctx: *Case) !void {
         try Case.contains(output, expected);
     try std.testing.expect(!(try ctx.exists("agent/settings.json")));
     try ctx.expectUsers("windows.jsonl", &.{"actual prompt"});
+}
+
+fn historyDraft(ctx: *Case) !void {
+    try ctx.answers(&.{ "first receipt", "second receipt", "repeated receipt", "restored receipt", "deduped receipt" });
+    const keys = "first\rsecond\rfirst\r" ++ "a👩‍💻b\x1b[D\x1b[A\x1b[B!\r" ++ ("\x1b[A" ** 3) ++ "\r/quit\r";
+    const output = try run(ctx, keys, false);
+    try ctx.expectUsers("windows.jsonl", &.{ "first", "second", "first", "a👩‍💻!b", "second" });
+    try Case.contains(output, "restored receipt");
+    try Case.contains(output, "deduped receipt");
 }
 
 fn unicodeClusters(ctx: *Case) !void {

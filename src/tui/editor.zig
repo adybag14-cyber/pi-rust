@@ -21,7 +21,13 @@ pub const History = struct {
         // Never recall local commands (notably /login), clipboard contents
         // or multiline text. History is memory-only and session-scoped.
         if (message.literal or text.len == 0 or text.len > 4096 or text[0] == '/' or std.mem.indexOfAny(u8, text, "\r\n\x1b") != null) return;
-        if (self.len != 0 and eq(self.entries[self.len - 1], text)) return;
+        for (self.entries[0..self.len], 0..) |entry, i| {
+            if (!eq(entry, text)) continue;
+            // Reusing a prompt moves its original allocation to the end.
+            std.mem.copyForwards([]u8, self.entries[i .. self.len - 1], self.entries[i + 1 .. self.len]);
+            self.entries[self.len - 1] = entry;
+            return;
+        }
         const copy = try a.dupe(u8, text);
         if (self.len == self.entries.len) {
             a.free(self.entries[0]);
@@ -151,6 +157,7 @@ const Buffer = struct {
     literal: bool = false,
     masked: bool = false,
     draft: ?[]u8 = null,
+    draft_cursor: usize = 0,
     recalled: usize = 0,
     // Borrow only the already validated command tokens from Options.
     suggestions: std.ArrayList([]const u8) = .empty,
@@ -285,6 +292,7 @@ const Buffer = struct {
                 const draft = try a.dupe(u8, self.bytes.items);
                 if (self.draft) |last| a.free(last);
                 self.draft = draft;
+                self.draft_cursor = self.cursor;
             }
             self.recalled += 1;
         } else {
@@ -294,6 +302,12 @@ const Buffer = struct {
         const line = if (self.recalled == 0) self.draft.? else history.entries[history.len - self.recalled];
         self.cut(0, self.bytes.items.len);
         try self.insert(a, line, budget);
+        if (self.recalled == 0) {
+            self.cursor = self.draft_cursor;
+            a.free(line);
+            self.draft = null;
+            self.draft_cursor = 0;
+        }
     }
 
     fn commandWordEnd(self: *const Buffer) usize {
@@ -1014,6 +1028,31 @@ test "editor word movement recognizes Pi's Unicode whitespace without splitting 
         defer a.free(got);
         try std.testing.expectEqualStrings(case.want, got);
     }
+}
+
+test "history keeps one entry per typed prompt and restores the draft cursor" {
+    const a = std.testing.allocator;
+    var history: History = .{};
+    defer history.clear(a);
+    for ([_]struct { []const u8, bool }{
+        .{ " first ", false },
+        .{ "second", false },
+        .{ "first", false },
+        .{ "not kept", true },
+        .{ "/not-kept", false },
+    }) |fixture| {
+        var scratch: [16]u8 = undefined;
+        const text = scratch[0..fixture[0].len];
+        @memcpy(text, fixture[0]);
+        try history.remember(a, .{ .text = text, .literal = fixture[1] });
+    }
+    try std.testing.expectEqual(@as(usize, 2), history.len);
+    try std.testing.expectEqualStrings("second", history.entries[0]);
+    try std.testing.expectEqualStrings("first", history.entries[1]);
+    var reader = Io.Reader.fixed("a👩‍💻b\x1b[D\x1b[A\x1b[B!\r");
+    const typed = try edit(&reader, a, null, .{ .history = &history, .commands = &.{} }, 1024, false);
+    defer a.free(typed);
+    try std.testing.expectEqualStrings("a👩‍💻!b", typed);
 }
 
 test "editor preserves scalar boundaries, draft history, editing keys and slash completions" {

@@ -119,25 +119,58 @@ pub fn viewport(text: []const u8, width: usize, cursor: usize) ?View {
 
 pub const Move = struct { origin: Row, target: Row };
 
-/// Move between complete visual rows without allocating or repeating a
-/// full scan once per page line. A missing caret yields null for fallback.
+/// Move between rows with constant memory. Stop once the origin
+/// and target are known, rather than scanning the untouched tail.
 pub fn vertical(text: []const u8, width: usize, cursor: usize, up: bool, distance: usize) ?Move {
-    var it = Rows.init(text, width);
-    var seen: usize = 0;
-    var origin: ?Row = null;
-    var origin_index: usize = 0;
-    while (it.next()) |row| : (seen += 1) {
-        if (row.owns(cursor)) {
-            origin = row;
-            origin_index = seen;
+    if (cursor > text.len) return null;
+    var rows = Rows.init(text, width);
+    var lag = rows;
+    var target: ?Row = null;
+    var index: usize = 0;
+    while (rows.next()) |row| : (index += 1) {
+        if (up and distance != 0) {
+            if (index >= distance) {
+                target = lag.next() orelse return null;
+            } else if (index == 0) {
+                target = row; // Clamp moves beyond the first row.
+            }
         }
+        if (!row.owns(cursor)) continue;
+        if (distance == 0) return .{ .origin = row, .target = row };
+        if (up) return .{ .origin = row, .target = target orelse return null };
+        var at = row;
+        var remaining = distance;
+        while (remaining != 0) : (remaining -= 1) at = rows.next() orelse break;
+        return .{ .origin = row, .target = at };
     }
-    const from = origin orelse return null;
-    const index = if (up) origin_index -| distance else @min(seen - 1, origin_index +| distance);
-    if (index == origin_index) return .{ .origin = from, .target = from };
-    it = Rows.init(text, width);
-    for (0..index) |_| _ = it.next();
-    return .{ .origin = from, .target = it.next() orelse return null };
+    return null;
+}
+
+test "bounded traversal visual movement agrees with a materialized row oracle" {
+    const t = std.testing;
+    const corpus = [_][]const u8{ "", "a b c d e longword", "red\u{a0}blue\r\n\nlast\n", "👩‍💻a e\u{301} 가🇬🇧\none two three", "one\nonly-end\r\n" };
+    for (corpus) |text| for ([_]usize{ 0, 1, 2, 4, 11, 320 }) |width| {
+        var all: [64]Row = undefined;
+        var it = Rows.init(text, width);
+        var len: usize = 0;
+        while (it.next()) |row| : (len += 1) {
+            try t.expect(len < all.len);
+            all[len] = row;
+        }
+        for (0..text.len + 2) |cursor| {
+            var origin: ?usize = null;
+            for (all[0..len], 0..) |row, i| if (row.owns(cursor)) {
+                origin = i;
+            };
+            for ([_]bool{ false, true }) |up| for ([_]usize{ 0, 1, 2, 3, 9, std.math.maxInt(usize) }) |distance| {
+                const found = vertical(text, width, cursor, up, distance);
+                if (origin) |i| {
+                    const target = if (up) i -| distance else @min(len - 1, i +| distance);
+                    try t.expectEqualDeep(Move{ .origin = all[i], .target = all[target] }, found orelse return error.MissingVisualMove);
+                } else try t.expect(found == null);
+            };
+        }
+    };
 }
 
 test "visual rows wrap at a fitting separator without losing source bytes" {
