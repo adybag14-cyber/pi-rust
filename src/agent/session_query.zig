@@ -4,13 +4,15 @@
 const std = @import("std");
 const Matcher = @import("pattern.zig").Matcher;
 const width = @import("command_space.zig").width;
+const isSpace = @import("command_space.zig").isSpace;
+const words = @import("../tui/model_words.zig");
 
 const max_bytes = 256;
 const max_terms = 16;
 const field_tier: i64 = 10_000_000; // Fixed point, in tenths.
 const scattered_tier = 2 * field_tier;
 const missing = std.math.maxInt(i64);
-const Term = struct { begin: usize, end: usize, phrase: bool };
+const Term = struct { begin: usize, end: usize, phrase: bool, ascii: bool };
 
 const trim = @import("command_space.zig").trim;
 
@@ -18,24 +20,27 @@ pub fn named(name: []const u8) bool {
     return trim(name).len != 0;
 }
 
-/// Fold ASCII and collapse ECMAScript whitespace in phrases, without
-/// allocating or retaining message text or an array of character offsets.
+/// Collapse ECMAScript whitespace across Unicode default-lowercase
+/// scalars, without caching any names, paths or message bodies.
 const Normalized = struct {
-    rest: []const u8,
+    lower: words.LowerIterator,
+    in_space: bool = false,
 
-    fn next(it: *Normalized) ?u8 {
-        if (it.rest.len == 0) return null;
-        var n = width(it.rest);
-        if (n == 0) {
-            const c = it.rest[0];
-            it.rest = it.rest[1..];
-            return std.ascii.toLower(c);
+    fn init(text: []const u8) !Normalized {
+        return .{ .lower = try words.LowerIterator.init(text) };
+    }
+
+    fn next(it: *Normalized) ?u21 {
+        while (it.lower.next()) |atom| {
+            if (isSpace(atom.codepoint)) {
+                if (it.in_space) continue;
+                it.in_space = true;
+                return ' ';
+            }
+            it.in_space = false;
+            return atom.codepoint;
         }
-        while (n != 0) {
-            it.rest = it.rest[n..];
-            n = width(it.rest);
-        }
-        return ' ';
+        return null;
     }
 };
 
@@ -45,7 +50,8 @@ const Normalized = struct {
 pub const Query = struct {
     terms: [max_terms]Term = undefined,
     len: usize = 0,
-    bytes: [max_bytes]u8 = undefined,
+    scalars: [max_bytes]u21 = undefined,
+    ascii: [max_bytes]u8 = undefined,
     back: [max_bytes]u8 = undefined,
     used: usize = 0,
     regex: ?Matcher = null,
@@ -89,27 +95,30 @@ pub const Query = struct {
         if (value.len == 0) return;
         if (q.len == max_terms) return error.TooManySearchTerms;
         const start = q.used;
-        var it = Normalized{ .rest = value };
+        var it = try Normalized.init(value);
         var k: usize = 0;
+        var all_ascii = true;
         while (it.next()) |c| {
             if (q.used != start) {
-                while (k != 0 and q.bytes[start + k] != c) k = q.back[start + k - 1];
-                if (q.bytes[start + k] == c) k += 1;
+                while (k != 0 and q.scalars[start + k] != c) k = q.back[start + k - 1];
+                if (q.scalars[start + k] == c) k += 1;
             }
+            if (q.used == q.scalars.len) return error.InvalidSearchQuery;
             q.back[q.used] = @intCast(k);
-            q.bytes[q.used] = c;
+            q.scalars[q.used] = c;
+            if (c < 128) q.ascii[q.used] = @intCast(c) else all_ascii = false;
             q.used += 1;
         }
-        q.terms[q.len] = .{ .begin = start, .end = q.used, .phrase = quoted };
+        q.terms[q.len] = .{ .begin = start, .end = q.used, .phrase = quoted, .ascii = all_ascii };
         q.len += 1;
     }
 
     fn contains(q: *const Query, term: Term, text: []const u8, remaining: *usize) !bool {
         if (text.len > remaining.*) return error.PatternWorkLimit;
         remaining.* -= text.len;
-        const target = q.bytes[term.begin..term.end];
+        const target = q.scalars[term.begin..term.end];
         var k: usize = 0;
-        var it = Normalized{ .rest = text };
+        var it = try Normalized.init(text);
         while (it.next()) |c| {
             while (k != 0 and target[k] != c) k = q.back[term.begin + k - 1];
             if (target[k] == c) k += 1;
@@ -127,14 +136,16 @@ pub const Query = struct {
             return m;
         }
         for (q.terms[0..q.len], 0..) |term, i| {
-            const word = q.bytes[term.begin..term.end];
+            const ascii_word = if (term.ascii) q.ascii[term.begin..term.end] else null;
             if (try q.contains(term, name, remaining)) {
-                m.best[i] = alignment(word, name) orelse 0;
+                m.best[i] = if (ascii_word) |word| alignment(word, name) orelse 0 else 0;
             } else if (try q.contains(term, id, remaining) or try q.contains(term, cwd, remaining)) {
                 m.best[i] = field_tier;
             } else if (!term.phrase) {
-                const score = @min(fuzzy(word, name) orelse missing, fuzzy(word, cwd) orelse missing);
-                if (score != missing) m.best[i] = scattered_tier + score;
+                if (ascii_word) |word| {
+                    const score = @min(fuzzy(word, name) orelse missing, fuzzy(word, cwd) orelse missing);
+                    if (score != missing) m.best[i] = scattered_tier + score;
+                }
             }
         }
         return m;
@@ -282,4 +293,16 @@ test "selector bounds, regex subset, UTF-8 and unmatched quote fallback" {
         var m = try q.beginSession("", "a", "", &remaining);
         try t.expectError(error.PatternWorkLimit, m.message("b" ** 1024, &remaining));
     }
+}
+
+test "selector whole Unicode terms and phrases preserve field and message boundaries" {
+    const t = std.testing;
+    const name = (try example("\"étoile οδος\" KELVIN", "ÉTOILE\u{202f}ΟΔΟΣ note", "a", "/tmp", &.{"kelvin"})).?;
+    const message = (try example("\"étoile οδος\" kelvin", "Note", "b", "/tmp", &.{"ÉTOILE\u{3000}\t ΟΔΟΣ — KELVIN"})).?;
+    try t.expect(name < message);
+    try t.expect(try example("\"étoile οδος\"", "Note", "a", "/tmp", &.{ "ÉTOILE", "ΟΔΟΣ" }) == null);
+    try t.expect(try example("öß", "ö-ß", "b", "/tmp", &.{}) == null);
+    try t.expect(try example("re:kelvin", "", "b", "/tmp", &.{"KELVIN"}) == null);
+    try t.expect(try example("re:kelvin", "", "b", "/tmp", &.{"Kelvin"}) != null);
+    try t.expect(try example("café", "", "b", "/tmp", &.{"cafe\u{0301}"}) == null);
 }

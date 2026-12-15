@@ -13,7 +13,10 @@ const num = Case.number;
 const not = Case.absent;
 const truth = Case.truth;
 
-pub const cases = .{.{ "test_selector_search_ranking_phrase_regex_and_private_boundaries", selector }};
+pub const cases = .{
+    .{ "test_selector_search_ranking_phrase_regex_and_private_boundaries", selector },
+    .{ "test_selector_unicode_terms_keep_phrase_rank_and_scope", unicodeSelector },
+};
 const scope = "t-a-s-k";
 
 fn rows(ctx: *Case, options: []const []const u8) ![]const Json {
@@ -126,4 +129,50 @@ fn selector(ctx: *Case) !void {
     try expect(try num(try Case.data(reply[5]), "messageCount") == 0);
     try not(try enc(ctx, reply[0..2]), "private-");
     for (files, bytes) |name, initial| try eql(initial, try ctx.read(name));
+}
+
+fn unicodeSelector(ctx: *Case) !void {
+    try ctx.makeDir(scope);
+    const cwd = try ctx.path(scope);
+    const records = [_]struct { id: []const u8, title: []const u8, dir: []const u8, primary: []const u8, hidden: bool, last_parent: []const u8, last: []const u8 }{
+        .{ .id = "by-name-u", .title = "ÉTOILE\u{202f}ΟΔΟΣ note", .dir = cwd, .primary = "normal question", .hidden = false, .last_parent = "p", .last = "KELVIN plus extra" },
+        .{ .id = "body-u", .title = "Other account", .dir = cwd, .primary = "ÉTOILE\u{3000}\t  ΟΔΟΣ — KELVIN", .hidden = false, .last_parent = "p", .last = "body filler" },
+        .{ .id = "split-u", .title = "Split only", .dir = cwd, .primary = "ÉTOILE", .hidden = false, .last_parent = "p", .last = "ΟΔΟΣ KELVIN" },
+        .{ .id = "hidden-u", .title = "Hidden only", .dir = cwd, .primary = "ÉTOILE ΟΔΟΣ", .hidden = true, .last_parent = "p", .last = "KELVIN" },
+        .{ .id = "inactive-u", .title = "Old branch only", .dir = cwd, .primary = "ÉTOILE ΟΔΟΣ", .hidden = false, .last_parent = "root", .last = "KELVIN" },
+        .{ .id = "foreign-u", .title = "Other project", .dir = ctx.root, .primary = "ÉTOILE ΟΔΟΣ", .hidden = false, .last_parent = "p", .last = "KELVIN" },
+    };
+    var files: [records.len][]const u8 = undefined;
+    var bytes: [records.len][]const u8 = undefined;
+    for (records, &files, &bytes, 0..) |record, *file, *before, i| {
+        file.* = try std.fmt.allocPrint(ctx.a, "sessions/{s}.jsonl", .{record.id});
+        before.* = try joined(ctx, file.*, &.{
+            try enc(ctx, .{ .type = "header", .id = record.id, .name = record.title, .cwd = record.dir }),
+            "{\"type\":\"message\",\"id\":\"root\",\"role\":\"user\",\"parentId\":null,\"content\":\"ordinary opening\"}",
+            try enc(ctx, .{ .type = "message", .id = "p", .role = if (record.hidden) "custom" else "user", .display = false, .parentId = "root", .content = record.primary }),
+            try enc(ctx, .{ .type = "message", .id = "q", .role = "assistant", .parentId = record.last_parent, .content = record.last }),
+        });
+        try ctx.setSeconds(file.*, 1_710_000_000 + @as(i64, @intCast(i)));
+    }
+    const query = "\"étoile οδος\" kelvin";
+    try check(ctx, query, &.{}, &.{ "body-u", "by-name-u" });
+    const ranked = try rows(ctx, &.{ "--selector-query", query, "--session-relevance" });
+    try wantIds(ranked, &.{ "by-name-u", "body-u" });
+    try expect((try score(ranked[0])) < (try score(ranked[1])));
+    for (ranked) |row| try expect(row == .object and row.object.get("match") == null and row.object.get("firstMessage") == null);
+    try check(ctx, "re:kelvin", &.{}, &.{});
+    const requests = try std.mem.join(ctx.a, "\n", &.{
+        try enc(ctx, .{ .type = "search_sessions", .mode = "selector", .order = "relevance", .query = query }),
+        "{\"type\":\"get_state\"}",
+        "",
+    });
+    const out = try ctx.pi(&.{ "--mode", "rpc", "--session-id", "unicode-selector-control", "--no-tools" }, .{ .input = requests, .cwd = scope });
+    const reply = try ctx.jsonLines(out.stdout);
+    try expect(reply.len == 2);
+    const direct = try field(try Case.data(reply[0]), "sessions");
+    try expect(direct == .array and direct.array.items.len == ranked.len);
+    for (ranked, direct.array.items) |old, new| try expect(Case.jsonEqual(old, new));
+    try expect(try num(try Case.data(reply[1]), "messageCount") == 0);
+    try not(out.stdout, "body filler");
+    for (files, bytes) |path, original| try eql(original, try ctx.read(path));
 }
