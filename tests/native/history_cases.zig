@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_transcript_history_and_search_suppress_local_command_lines_and_shell_records", transcript },
     .{ "test_session_discovery_is_opt_in_searchable_and_never_sends_the_query", discovery },
     .{ "test_search_coordinates_are_utf8_branch_relative_and_do_not_echo_matching_text", coordinates },
+    .{ "test_unicode_literal_session_search_keeps_original_offsets_and_visible_scope", unicodeCoordinates },
     .{ "test_pi_session_search_applies_project_names_and_omits_nonconversation_data", imported },
     .{ "test_session_search_reports_invalid_bodies_and_caps_scan_without_silent_omissions", boundedScan },
     .{ "test_session_search_handles_compacted_replay_without_scanning_opaque_data", compacted },
@@ -206,6 +207,44 @@ fn coordinates(ctx: *Case) !void {
     const previews = try output(ctx, &.{"--session-previews"}, null);
     try expect(previews.len == 1);
     try absentField(previews[0], "match");
+}
+
+fn unicodeCoordinates(ctx: *Case) !void {
+    const file = "sessions/unicode.jsonl";
+    const before = try joined(ctx, file, &.{
+        try nativeHeader(ctx, "unicode-literal", "Plan ΟΔΟΣ"),
+        \\{"type":"message","id":"m1","role":"user","parentId":null,"content":"ordinary visible message"}
+        \\{"type":"message","id":"m2","role":"user","parentId":"m1","content":"ΑΝΕΝΕΡΓΟ regardless of case"}
+        \\{"type":"message","id":"m3","role":"assistant","parentId":"m1","content":"🌎 KELVIN stored reply"}
+        \\{"type":"message","id":"m4","role":"custom","display":false,"parentId":"m3","content":"ΑΠΟΡΡΗΤΟ"}
+        \\{"type":"message","id":"m5","role":"assistant","parentId":"m4","content":"é İ and no echo"}
+        \\{"type":"message","id":"m6","role":"custom","display":true,"parentId":"m5","content":"🌱 ＮＯＴＥ only visible"}
+    });
+    _ = try joined(ctx, "sessions/unicode-foreign.jsonl", &.{
+        try enc(ctx, .{ .type = "header", .id = "foreign-unicode", .name = "KELVIN from the other directory", .cwd = "unrelated-project" }),
+    });
+    const queries = [_][2][]const u8{
+        .{ "οδος", "{\"source\":\"name\",\"offsetBytes\":5}" },
+        .{ "kelvin", "{\"source\":\"assistant\",\"row\":2,\"entryId\":\"m3\",\"offsetBytes\":5}" },
+        .{ "\u{0307}", "{\"source\":\"assistant\",\"row\":4,\"entryId\":\"m5\",\"offsetBytes\":3}" },
+        .{ "ｎｏｔｅ", "{\"source\":\"custom\",\"row\":5,\"entryId\":\"m6\",\"offsetBytes\":5}" },
+    };
+    for (queries) |case| {
+        const found = try ctx.pi(&.{ "--search-sessions", case[0], "--mode", "json" }, .{ .mock = false });
+        try ctx.expectJson(case[1], try field(try ctx.parse(found.stdout), "match"));
+        try not(found.stdout, "stored reply");
+        try not(found.stdout, "no echo");
+        try not(found.stdout, "only visible");
+        try not(found.stdout, "foreign-unicode");
+    }
+    for ([_][]const u8{ "ανενεργο", "απορρητο" }) |query| {
+        const found = try output(ctx, &.{ "--search-sessions", query }, null);
+        try expect(found.len == 0);
+    }
+    const reply = try ctx.rpc("{\"type\":\"search_sessions\",\"query\":\"kelvin\"}\n", &.{});
+    try expect(reply.len == 1);
+    try ctx.expectJson(queries[1][1], try field(try at(try field(try Case.data(reply[0]), "sessions"), 0), "match"));
+    try std.testing.expectEqualStrings(before, try ctx.read(file));
 }
 
 fn imported(ctx: *Case) !void {

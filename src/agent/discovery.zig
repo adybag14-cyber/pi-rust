@@ -5,6 +5,7 @@ const session = @import("session.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const selector = @import("session_query.zig");
+const literal_search = @import("session_literal.zig");
 
 pub const Mode = enum { literal, selector };
 pub const Order = enum { recent, relevance };
@@ -86,6 +87,7 @@ fn inspect(
     cwd: []const u8,
     opts: Options,
     parsed: ?*const selector.Query,
+    literal: ?*const literal_search.Query,
     budget: *Budget,
 ) !?session.SessionInfo {
     // No index is cached on disk. Read one bounded ordinary file and then
@@ -114,13 +116,12 @@ fn inspect(
     if (opts.named_only and !selector.named(loaded.name)) return null;
     const active = try loaded.branchEntries(a);
     defer a.free(active);
-    const query = if (parsed == null) opts.query orelse "" else "";
     var selected = if (parsed) |q| try q.beginSession(loaded.name, loaded.id, loaded.cwd, &budget.work) else null;
     var match: ?session.SessionInfo.Match = null;
-    if (query.len != 0) {
-        if (std.ascii.findIgnoreCase(loaded.name, query)) |at| {
+    if (literal) |q| {
+        if (try q.first(loaded.name)) |at| {
             match = .{ .source = .name, .offsetBytes = at };
-        } else if (std.ascii.findIgnoreCase(loaded.id, query)) |at| {
+        } else if (try q.first(loaded.id)) |at| {
             match = .{ .source = .id, .offsetBytes = at };
         }
     }
@@ -136,8 +137,8 @@ fn inspect(
         count += 1;
         if (@import("transcript.zig").hidden(e) != null) continue;
         if (selected) |*m| try m.message(e.content, &budget.work);
-        if (query.len != 0 and match == null) {
-            if (std.ascii.findIgnoreCase(e.content, query)) |at| {
+        if (literal != null and match == null) {
+            if (try literal.?.first(e.content)) |at| {
                 match = .{
                     .source = if (user) .user else if (std.mem.eql(u8, e.role, "assistant")) .assistant else .custom,
                     .row = row,
@@ -148,7 +149,7 @@ fn inspect(
         }
         if (first == null and user and std.mem.trim(u8, e.content, " \t\r\n").len != 0) first = e.content;
     }
-    if (query.len != 0 and match == null) return null;
+    if (literal != null and match == null) return null;
     const score = if (selected) |*m| m.score() orelse return null else null;
     const id = try a.dupe(u8, loaded.id);
     errdefer a.free(id);
@@ -198,6 +199,10 @@ pub fn search(gpa: Allocator, io: Io, dir: []const u8, cwd: []const u8, options:
     else
         null;
     defer if (parsed) |*q| q.deinit();
+    const literal = if (opts.mode == .literal and opts.query != null)
+        try literal_search.Query.init(opts.query.?)
+    else
+        null;
 
     const headers = try session.listSessionsForCwd(gpa, io, dir, cwd);
     defer session.freeSessions(gpa, headers);
@@ -214,7 +219,7 @@ pub fn search(gpa: Allocator, io: Io, dir: []const u8, cwd: []const u8, options:
             budget.truncated = true;
             break;
         }
-        const hit = inspect(gpa, io, header, cwd, opts, if (parsed) |*q| q else null, &budget) catch |err| switch (err) {
+        const hit = inspect(gpa, io, header, cwd, opts, if (parsed) |*q| q else null, if (literal) |*q| q else null, &budget) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             error.PatternWorkLimit => {
                 budget.truncated = true;
