@@ -68,7 +68,13 @@ Shell commands run via `cmd.exe /D /C` on Windows or `sh -c` on POSIX. On Window
 
 For HTTP model responses, tool calls require an unambiguous completion marker: Chat `finish_reason: tool_calls`, Responses `status: completed`, Anthropic `stop_reason: tool_use` or Google `finishReason: STOP`. A text-only compatibility response may omit its marker. Partial, conflicting, refused or failed completions do not release tool calls. This validates protocol framing, not the intent of a well-formed request. Restrict tools before using a model.
 
+## Startup visibility
+
+Use `quietStartup` in your global settings to adjust the interactive banner. The default `false` shows the version, context/skill counts and hints. Set `"header"` to keep the version and hints without the counts, or `true` to hide the banner. This does not hide the prompt, model cancellation notice, errors or responses. A trusted project cannot turn off your notices. Print, JSON and RPC modes keep their own output formats.
+
 ## Retry policy
+
+Set `{"retry":{"provider":{"timeoutMs":30000}}}` in global settings for a default per-attempt deadline. The CLI takes precedence; project settings cannot override it. This setting does not turn on retries. There is no implicit deadline when omitted, and it is not an HTTP idle timer.
 
 `--request-timeout-ms 30000` asks Pi to cancel an individual model attempt after 30 seconds. The optional limit is 1 to 3,600,000 ms; it is not a total turn deadline. Timeouts are not retried. Cancellation joins the current request before the next one can start. OS, client or output operations that cannot be interrupted may delay the return. Cancelling cannot retract transmitted data or guarantee that a provider stops billing.
 
@@ -383,6 +389,8 @@ Run `pi --mode rpc --no-session --no-tools --offline --mock-script answers.json`
 ```
 
 In typed RPC and `--mode json --event-format pi` with `--stream`, text updates use `text_start`, `text_delta`, `text_end` and `stopReason: pending`. Each delta carries both `assistantMessageEvent.delta` and the cumulative `assistantMessageEvent.partial` (also `message`). Use one representation, not both. A first chunk is sent immediately; after 256 bytes, updates may be coalesced until the prefix grows by 25% or the response finishes. Only `message_end` with a successful stop reason is final. Interim numeric usage/cost fields are placeholders marked unknown. Tools are assembled and validated before execution. By default, `toolcall_start` and `toolcall_end` use full, validated arguments. Large parallel tool batches above a nominal 8 MiB snapshot budget are delivered in `message_end` without incremental tool updates.
+
+For a final per-prompt completion signal, add `--agent-settled` to typed RPC or `--mode json --event-format pi`. The native loop drains automatic retries and queued turns internally, so only its **final** `agent_end` includes `willRetry:false`, immediately followed by `{"type":"agent_settled","aborted":false}`. Aborting the run or cancelling its retry sets `aborted:true`; an ordinary error does not. A rejected command that started no run has no settlement. A turn limit can leave items for a future explicit prompt. Clients that require one low-level end event per retry should not assume that behavior. Without the flag, the existing event order and shape are unchanged.
 
 For clients that assemble JSON arguments, add `--tool-call-deltas` to `--mode rpc --stream` or `--mode json --event-format pi --stream`. Each eligible tool starts with `arguments: {}`, emits **one** `toolcall_delta` with the validated arguments serialized as a JSON string, then emits `toolcall_end`. Indexes count any preceding text block. This is a compatibility adapter, not the provider's original byte stream. It neither exposes unvalidated fragments nor grants tool permissions. The extra frame counts against the snapshot budget. Always accept a final message without intermediate tool events for large batches.
 

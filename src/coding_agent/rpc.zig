@@ -161,6 +161,7 @@ pub const Server = struct {
     concurrent: bool = false,
     allow_shell: bool = false,
     tool_call_deltas: bool = false,
+    agent_settled: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
     ready: Io.Event = .unset,
@@ -193,9 +194,12 @@ pub const Server = struct {
             defer scratch.deinit();
             self.queue.begin(if (i == 0) active.len else (try sess.branchEntries(scratch.allocator())).len);
             defer self.queue.finish();
-            const used = self.runPrompt(scratch.allocator(), prompt, if (i == 0) self.live.agent_cfg.input_images else &.{}) catch |err| {
+            var finishing = false;
+            const used = self.runPrompt(scratch.allocator(), prompt, if (i == 0) self.live.agent_cfg.input_images else &.{}, &finishing) catch |err| {
+                if (finishing) return err;
+                self.queue.finish();
                 try send(io, .{ .type = "error", .@"error" = @errorName(err) });
-                try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+                try self.finishPrompt(&.{}, err);
                 return err;
             };
             self.live.agent_cfg.max_turns -|= used;
@@ -232,10 +236,12 @@ pub const Server = struct {
     }
     fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
-        _ = self.runPrompt(arena, prompt, images) catch |err| {
+        var finishing = false;
+        _ = self.runPrompt(arena, prompt, images, &finishing) catch |err| {
+            if (finishing) return err;
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
-            try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+            try self.finishPrompt(&.{}, err);
         };
     }
 
@@ -694,7 +700,32 @@ pub const Server = struct {
         return error.UnsupportedCommand;
     }
 
-    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !usize {
+    /// The native loop absorbs automatic retries and queued turns before
+    /// returning. One final end/settled pair therefore represents the whole
+    /// invocation, not one pair per model request. Serialize them under one
+    /// lock to prevent async control replies from splitting the pair.
+    fn finishPrompt(self: *Server, messages: []const Message, failure: ?anyerror) !void {
+        const io = self.live.io;
+        const why: ?[]const u8 = if (failure) |err| @errorName(err) else null;
+        if (!self.agent_settled) return send(io, .{ .type = "agent_end", .messages = messages, .@"error" = why });
+        var out: Io.Writer.Allocating = .init(std.heap.page_allocator);
+        defer out.deinit();
+        try std.json.Stringify.value(.{
+            .type = "agent_end",
+            .messages = messages,
+            .willRetry = false,
+            .@"error" = why,
+        }, options, &out.writer);
+        try out.writer.writeByte('\n');
+        const aborted = if (failure) |cause| cause == error.Aborted or cause == error.RetryCancelled else false;
+        try std.json.Stringify.value(.{ .type = "agent_settled", .aborted = aborted }, options, &out.writer);
+        try out.writer.writeByte('\n');
+        output_lock.lockUncancelable(io);
+        defer output_lock.unlock(io);
+        try Io.File.stdout().writeStreamingAll(io, out.written());
+    }
+
+    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, finishing: *bool) !usize {
         const io = self.live.io;
         var events = Events{
             .stream_enabled = self.live.agent_cfg.stream,
@@ -723,7 +754,9 @@ pub const Server = struct {
         try events.endTurn();
         if (result.hit_turn_limit) return error.TurnLimit;
         self.queue.finish();
-        try send(io, .{ .type = "agent_end", .messages = events.messages.items });
+        // Never retry a partially written terminal event as a second end.
+        finishing.* = true;
+        try self.finishPrompt(events.messages.items, null);
         return result.turns;
     }
 };

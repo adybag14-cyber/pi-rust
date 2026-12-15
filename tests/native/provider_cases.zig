@@ -9,6 +9,7 @@ pub const cases = .{
     .{ "test_fullscreen_model_query_selects_original_id_and_never_contacts_provider", terminalSelect },
     .{ "test_fullscreen_model_order_is_applied_without_prompting", terminalOrder },
     .{ "test_login_lines_are_local_only_and_never_provider_or_queue_input", loginLines },
+    .{ "test_provider_profile_timeout_cancels_loopback_without_retry_or_session", profileTimeout },
     .{ "test_request_deadline_does_not_retry_or_save_an_incomplete_turn", deadline },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -75,6 +76,26 @@ fn loginLines(ctx: *Case) !void {
     try Case.absent(try std.json.Stringify.valueAlloc(ctx.a, data, .{}), "fake-private-value");
     try std.testing.expectEqual(@as(usize, 0), (try server.finish()).len);
     try std.testing.expect(!(try ctx.exists("agent/credentials")));
+}
+
+fn profileTimeout(ctx: *Case) !void {
+    try ctx.write("agent/settings.json",
+        \\{"retry":{"enabled":true,"maxRetries":2,"baseDelayMs":10,"provider":{"timeoutMs":650}}}
+    );
+    var gate = Endpoint.Gate{};
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{.{ .body = "", .silent_until_gate = true, .wait_gate = &gate }});
+    defer server.destroy();
+    const out = ctx.pi(&.{
+        "--provider", "openai",           "--api-key",  "dummy", "--base-url", url,
+        "--session",  "incomplete.jsonl", "--no-tools", "-p",    "bounded",
+    }, .{ .mock = false, .success = false });
+    gate.release();
+    const result = try out;
+    try std.testing.expectEqual(@as(usize, 1), (try server.finish()).len);
+    try std.testing.expect(!gate.expired.load(.acquire));
+    try Case.contains(result.stderr, "ProviderTimeout");
+    try std.testing.expect(!(try ctx.exists("incomplete.jsonl")));
 }
 
 fn deadline(ctx: *Case) !void {

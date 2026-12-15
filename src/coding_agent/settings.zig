@@ -19,6 +19,8 @@ pub const ModelPreference = struct {
 
 const max_model_preferences = 512;
 
+pub const StartupMode = enum { full, header, quiet };
+
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
@@ -28,6 +30,8 @@ pub const Settings = struct {
     editor_padding_x: usize = 0,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
+    startup: StartupMode = .full,
+    request_timeout_ms: ?usize = null,
     steering_mode: QueueMode = .@"one-at-a-time",
     follow_up_mode: QueueMode = .@"one-at-a-time",
     provider: ?[]const u8 = null,
@@ -160,6 +164,13 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.theme = name;
     }
     if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
+    if (obj.get("quietStartup")) |v| {
+        s.startup = switch (v) {
+            .bool => if (v.bool) .quiet else .full,
+            .string => if (std.mem.eql(u8, v.string, "header")) .header else return error.InvalidStartupMode,
+            else => return error.InvalidStartupMode,
+        };
+    }
     // Migrate queueMode only when the modern field is absent. The two
     // channels have independent defaults; neither controls the other.
     if (obj.get("steeringMode") orelse obj.get("queueMode")) |v| {
@@ -240,6 +251,13 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             if (delay != .integer or delay.integer < 10 or delay.integer > 60000) return error.InvalidRetryPolicy;
             policy.base_delay_ms = @intCast(delay.integer);
         }
+        if (v.object.get("provider")) |provider| {
+            if (provider != .object) return error.InvalidRetryPolicy;
+            if (provider.object.get("timeoutMs")) |ms| {
+                if (ms != .integer or ms.integer <= 0 or ms.integer > 3_600_000) return error.InvalidRequestTimeout;
+                s.request_timeout_ms = @intCast(ms.integer);
+            }
+        }
         if (v.object.get("maxAgentDelayMs")) |limit| {
             if (limit != .integer or limit.integer < 10 or limit.integer > 60_000) return error.InvalidRetryPolicy;
             policy.max_agent_delay_ms = @intCast(limit.integer);
@@ -302,6 +320,32 @@ fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
     defer gpa.free(raw);
     try layer(gpa, s, raw);
 }
+test "startup visibility and request deadline are distinct and opt in" {
+    const t = std.testing;
+    var s = try parse(t.allocator, "{}");
+    defer s.deinit(t.allocator);
+    try t.expect(s.startup == .full and s.request_timeout_ms == null and !s.retry.enabled);
+    try layer(t.allocator, &s,
+        \\{"quietStartup":"header","retry":{"provider":{"timeoutMs":1}}}
+    );
+    try t.expect(s.startup == .header and s.request_timeout_ms == 1 and !s.retry.enabled);
+    try layer(t.allocator, &s,
+        \\{"quietStartup":true,"retry":{"provider":{"timeoutMs":3600000}}}
+    );
+    try t.expect(s.startup == .quiet and s.request_timeout_ms == 3_600_000);
+    try layer(t.allocator, &s,
+        \\{"quietStartup":false,"retry":{"enabled":false}}
+    );
+    try t.expect(s.startup == .full and s.request_timeout_ms == 3_600_000 and !s.retry.enabled);
+    try t.expectError(error.InvalidStartupMode, parse(t.allocator, "{\"quietStartup\":\"false\"}"));
+    try t.expectError(error.InvalidRetryPolicy, parse(t.allocator, "{\"retry\":{\"provider\":true}}"));
+    for ([_][]const u8{ "0", "-1", "1.5", "null", "3600001", "\"500\"" }) |value| {
+        var buf: [100]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&buf, "{{\"retry\":{{\"provider\":{{\"timeoutMs\":{s}}}}}}}", .{value});
+        try t.expectError(error.InvalidRequestTimeout, parse(t.allocator, raw));
+    }
+}
+
 test "editor padding is normalized to the native zero through three cells" {
     const t = std.testing;
     const Pair = struct { raw: []const u8, expected: usize };
@@ -354,6 +398,10 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         const path = try std.fs.path.join(gpa, &.{ cwd, ".pi", "settings.json" });
         defer gpa.free(path);
         // Project trust does not grant permission for extra provider calls.
+        // A project must not silently suppress resource hints or change
+        // the user's deadline, even if it can supply other local resources.
+        const startup = settings.startup;
+        const deadline = settings.request_timeout_ms;
         const global_retry = settings.retry;
         const global_output = settings.max_output_tokens;
         // Changing delivery can split a batch into many provider requests.
@@ -361,6 +409,8 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         const steering = settings.steering_mode;
         const follow_up = settings.follow_up_mode;
         try fileLayer(gpa, io, &settings, path);
+        settings.startup = startup;
+        settings.request_timeout_ms = deadline;
         settings.retry = global_retry;
         settings.max_output_tokens = global_output;
         settings.steering_mode = steering;

@@ -15,7 +15,61 @@ const msg = "{\"type\":\"prompt\",\"message\":\"read a file\"}\n{\"type\":\"get_
 pub const cases = .{
     .{ "test_rpc_following_tool_turn_opens_before_retry_or_rejection", following },
     .{ "test_typed_rpc_turns_and_tree", typed },
+    .{ "test_opt_in_settlement_covers_offline_retry_queue_sequence_failure_and_legacy", settled },
 };
+
+fn checkSettled(ctx: *Case, rows: []const Json, expected: usize) !void {
+    try expect((try ctx.pick(rows, "type", "agent_start")).len == expected);
+    try expect((try ctx.pick(rows, "type", "agent_end")).len == expected);
+    try expect((try ctx.pick(rows, "type", "agent_settled")).len == expected);
+    for (rows, 0..) |row, i| {
+        if (!Case.eql(try text(row, "type"), "agent_end")) continue;
+        try expect(!(try truth(row, "willRetry")) and i + 1 < rows.len);
+        try ctx.expectJson("{\"type\":\"agent_settled\",\"aborted\":false}", rows[i + 1]);
+    }
+}
+
+fn settled(ctx: *Case) !void {
+    const ask = "{\"type\":\"prompt\",\"message\":\"hello\"}\n";
+    const queue = "{\"type\":\"follow_up\",\"message\":\"next\"}\n";
+    const flags = [_][]const u8{ "--agent-settled", "--no-tools", "--no-session" };
+    const legacy = try ctx.rpc(ask, &.{"--no-session"});
+    const end = legacy[legacy.len - 1];
+    try eql("agent_end", try text(end, "type"));
+    try expect(!end.object.contains("willRetry"));
+    try expect((try ctx.pick(legacy, "type", "agent_settled")).len == 0);
+
+    const queued = try ctx.rpc(queue ++ ask, &flags);
+    try checkSettled(ctx, queued, 1);
+    try expect((try ctx.pick(queued, "type", "turn_end")).len == 2);
+    const declined = try ctx.rpc("{\"type\":\"prompt\",\"message\":\"\"}\n", &flags);
+    try checkSettled(ctx, declined, 0);
+    try expect(!(try truth(declined[0], "success")));
+
+    const multi = flags ++ [_][]const u8{ "--mode", "json", "--event-format", "pi", "--prompt-sequence", "one", "two" };
+    const sequence = try ctx.jsonLines((try ctx.pi(&multi, .{})).stdout);
+    try checkSettled(ctx, sequence, 2);
+    try eql("session", try text(sequence[0], "type"));
+    try eql("agent_settled", try text(sequence[sequence.len - 1], "type"));
+    const compact = try ctx.pi(&.{ "--mode", "json", "--agent-settled", "hello" }, .{ .success = false });
+    try eql("", compact.stdout);
+    try Case.contains(compact.stderr, "ExpectedPiEventMode");
+
+    try ctx.write("answers.json", "[{\"failure\":\"rate_limit\"},{\"content\":\"recovered\"}]");
+    const retried = try ctx.rpc(ask, &(flags ++ [_][]const u8{ "--retries", "1", "--retry-delay-ms", "10" }));
+    try checkSettled(ctx, retried, 1);
+    try expect((try ctx.pick(retried, "type", "auto_retry_end")).len == 1);
+    try expect((try ctx.pick(retried, "type", "error")).len == 0);
+
+    try ctx.write("answers.json", "[{\"failure\":\"unavailable\"}]");
+    const failed = try ctx.rpc(ask, &flags);
+    try checkSettled(ctx, failed, 1);
+    try eql("ProviderUnavailable", try text(failed[failed.len - 2], "error"));
+    const printed = try ctx.pi(&multi, .{ .success = false });
+    const failed_print = try ctx.jsonLines(printed.stdout);
+    try checkSettled(ctx, failed_print, 1);
+    try eql("ProviderUnavailable", try text(failed_print[failed_print.len - 2], "error"));
+}
 
 fn following(ctx: *Case) !void {
     const first = "{\"content\":\"checking\",\"tool_calls\":[{\"id\":\"check\",\"name\":\"read\",\"arguments\":{\"path\":\"never-opened\"}}]}";

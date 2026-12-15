@@ -14,6 +14,8 @@ const state = "{\"type\":\"get_state\"}\n";
 const commands = "{\"type\":\"get_commands\"}\n";
 
 pub const cases = .{
+    .{ "test_startup_visibility_controls_only_the_interactive_banner", startupVisibility },
+    .{ "test_request_deadline_precedence_and_invalid_settings", requestTimeout },
     .{ "test_piped_stdin_strict_flags_and_literal_separator", literal },
     .{ "test_text_filters_terminal_controls_and_preserves_json", controls },
     .{ "test_agent_dir_precedence_and_profile_isolation", profiles },
@@ -101,6 +103,41 @@ fn authBoundary(ctx: *Case) !void {
     try expect(ctx.env.orderedRemove("PI_MOCK_SCRIPT"));
     const literal_prompt = try ctx.pi(&.{ "-p", "--no-tools", "--no-session", "--", "auth", "check" }, .{});
     try Case.expectLine(literal_prompt.stdout, "hello");
+}
+
+fn startupVisibility(ctx: *Case) !void {
+    try ctx.write(".pi/settings.json", "{\"quietStartup\":true}");
+    for ([_][]const u8{ "false", "\"header\"", "true" }, 0..) |mode, i| {
+        const raw = try std.fmt.allocPrint(ctx.a, "{{\"quietStartup\":{s}}}", .{mode});
+        try ctx.write("agent/settings.json", raw);
+        const result = try ctx.pi(&.{ "-a", "-i", "--no-tools", "--no-session" }, .{ .input = "once\n/quit\n" });
+        try has(result.stdout, "hello");
+        for ([_][]const u8{ "pi (pi-zig)", "Type a prompt" }) |banner| {
+            if (i == 2) try not(result.stdout, banner) else try has(result.stdout, banner);
+        }
+        for ([_][]const u8{ "context=", "skills=" }) |resources| {
+            if (i == 0) try has(result.stdout, resources) else try not(result.stdout, resources);
+        }
+        const print = try ctx.pi(&.{ "-p", "--no-tools", "--no-session", "once" }, .{});
+        try Case.expectLine(print.stdout, "hello");
+    }
+    try ctx.write("agent/settings.json", "{\"quietStartup\":\"hide-all\"}");
+    const bad = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "/quit\n", .success = false });
+    try has(bad.stderr, "InvalidStartupMode");
+    try eql("", bad.stdout);
+}
+
+fn requestTimeout(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"retry\":{\"provider\":{\"timeoutMs\":3287}}}");
+    try ctx.write(".pi/settings.json", "{\"retry\":{\"provider\":{\"timeoutMs\":8000}}}");
+    const global = try ctx.rpc(state, &.{ "--no-session", "--approve" });
+    try expect(try Case.number(try Case.data(global[0]), "requestTimeoutMs") == 3287);
+    const explicit = try ctx.rpc(state, &.{ "--no-session", "--approve", "--request-timeout-ms", "5000" });
+    try expect(try Case.number(try Case.data(explicit[0]), "requestTimeoutMs") == 5000);
+    try ctx.write("agent/settings.json", "{\"retry\":{\"provider\":{\"timeoutMs\":0}}}");
+    const invalid = try ctx.pi(&.{ "-p", "--no-session", "not sent" }, .{ .success = false });
+    try has(invalid.stderr, "InvalidRequestTimeout");
+    try eql("", invalid.stdout);
 }
 
 fn literal(ctx: *Case) !void {
