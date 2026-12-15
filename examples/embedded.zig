@@ -80,6 +80,10 @@ pub fn main(init: std.process.Init) !void {
     if (choices.messages.len != 2) return error.ForkChoicesMismatch;
     const archive = try session.exportJsonl(a);
     defer a.free(archive);
+    var header = try pi.sdk.inspectJsonlHeader(a, archive);
+    defer header.deinit();
+    if (header.format != .pi or (header.version orelse 0) != 3 or header.timestamp == null or
+        !std.mem.eql(u8, header.id, session.state().session_id)) return error.HeaderMismatch;
     const draft = try session.forkBefore(a, choices.messages[1].entryId);
     defer a.free(draft);
     if (!std.mem.eql(u8, draft, "How many turns?") or (try session.stats()).totalMessages != 2) return error.ForkMismatch;

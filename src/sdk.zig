@@ -18,6 +18,8 @@ pub const fileUsageByModelAt = agent.session.fileUsageByModelAt;
 /// Null selects the whole archive; a non-null ID selects its ancestry.
 pub const jsonlUsage = agent.session.jsonlUsage;
 pub const jsonlUsageByModel = agent.session.jsonlUsageByModel;
+pub const HeaderSnapshot = agent.session.HeaderSnapshot;
+pub const inspectJsonlHeader = agent.session.inspectJsonlHeader;
 pub const jsonlBranches = agent.session.jsonlBranches;
 pub const BranchList = agent.session.BranchList;
 pub const SessionTree = agent.session.SessionTree;

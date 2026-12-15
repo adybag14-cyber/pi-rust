@@ -279,6 +279,126 @@ pub const SessionInfo = struct {
     }
 };
 
+pub const max_session_header_bytes = 64 * 1024;
+
+pub const HeaderSnapshot = struct {
+    pub const Format = enum { native, pi };
+
+    format: Format,
+    id: []const u8,
+    cwd: []const u8,
+    name: ?[]const u8,
+    parent_session: ?[]const u8,
+    /// The stored text, if present; not a synthesized time.
+    timestamp: ?[]const u8,
+    version: ?u32,
+    memory: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *HeaderSnapshot) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+fn firstArchiveHeader(bytes: []const u8) ![]const u8 {
+    const clipped = bytes.len > max_session_header_bytes;
+    var prefix = bytes[0..@min(bytes.len, max_session_header_bytes)];
+    while (prefix.len != 0) {
+        const lf = std.mem.indexOfScalar(u8, prefix, '\n');
+        if (lf == null and clipped) return error.SessionHeaderTooLarge;
+        const line = std.mem.trim(u8, prefix[0..(lf orelse prefix.len)], " \t\r");
+        if (line.len != 0) return line;
+        if (lf) |i| {
+            prefix = prefix[i + 1 ..];
+        } else break;
+    }
+    return if (clipped) error.SessionHeaderTooLarge else error.InvalidSession;
+}
+
+/// Read the first nonblank record only. Paths are returned as inert text;
+/// the rest of the archive is neither opened, parsed nor trusted.
+pub fn inspectJsonlHeader(gpa: std.mem.Allocator, bytes: []const u8) !HeaderSnapshot {
+    const line = try firstArchiveHeader(bytes);
+    @import("../ai/wire.zig").checkJson(gpa, line) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidSession,
+    };
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidSession,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSession;
+    const obj = parsed.value.object;
+    const kind = try string(obj, "type");
+    const format: HeaderSnapshot.Format = if (std.mem.eql(u8, kind, "header")) .native else if (std.mem.eql(u8, kind, "session")) .pi else return error.InvalidSession;
+    const id = try string(obj, "id");
+    if (id.len == 0) return error.InvalidSession;
+    const cwd = try string(obj, "cwd");
+    const name = try optionalString(obj, "name");
+    const parent = try optionalString(obj, "parentSession");
+    const timestamp = try optionalString(obj, "timestamp");
+    const version: ?u32 = if (obj.get("version")) |value| switch (value) {
+        .null => null,
+        .integer => std.math.cast(u32, value.integer) orelse return error.InvalidSession,
+        else => return error.InvalidSession,
+    } else null;
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    errdefer memory.deinit();
+    const a = memory.allocator();
+    return .{
+        .format = format,
+        .id = try a.dupe(u8, id),
+        .cwd = try a.dupe(u8, cwd),
+        .name = if (name) |v| try a.dupe(u8, v) else null,
+        .parent_session = if (parent) |v| try a.dupe(u8, v) else null,
+        .timestamp = if (timestamp) |v| try a.dupe(u8, v) else null,
+        .version = version,
+        .memory = memory,
+    };
+}
+
+test "archive header inspection owns metadata and ignores the later transcript" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var native = header: {
+        const bytes = try gpa.dupe(u8, "\t\r\n{\"type\":\"header\",\"id\":\"native-id\",\"name\":\"Local session\",\"cwd\":\"../inert\",\"parentSession\":\"../inert-parent.jsonl\"}\r\nnot a recognized transcript body");
+        defer gpa.free(bytes);
+        break :header try inspectJsonlHeader(gpa, bytes);
+    };
+    defer native.deinit();
+    try t.expectEqual(HeaderSnapshot.Format.native, native.format);
+    try t.expectEqualStrings("native-id", native.id);
+    try t.expectEqualStrings("../inert", native.cwd);
+    try t.expectEqualStrings("Local session", native.name.?);
+    try t.expectEqualStrings("../inert-parent.jsonl", native.parent_session.?);
+    try t.expect(native.timestamp == null and native.version == null);
+
+    var original = try inspectJsonlHeader(gpa, "{\"type\":\"session\",\"id\":\"pi-id\",\"cwd\":\"/fictional\",\"version\":3,\"timestamp\":\"2026-12-15T00:00:00.000Z\"}");
+    defer original.deinit();
+    try t.expectEqual(HeaderSnapshot.Format.pi, original.format);
+    try t.expectEqual(@as(?u32, 3), original.version);
+    try t.expectEqualStrings("2026-12-15T00:00:00.000Z", original.timestamp.?);
+    try t.expect(original.name == null);
+}
+
+test "archive header inspection bounds the first complete record" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    try t.expectError(error.InvalidSession, inspectJsonlHeader(gpa, "\r\n{\"type\":\"message\",\"id\":\"x\",\"cwd\":\".\"}"));
+    try t.expectError(error.InvalidSession, inspectJsonlHeader(gpa, "{\"type\":\"header\",\"id\":\"\",\"cwd\":\".\"}"));
+    try t.expectError(error.InvalidSession, inspectJsonlHeader(gpa, "{\"type\":\"header\",\"id\":\"one\",\"id\":\"two\",\"cwd\":\".\"}"));
+    const wide = try gpa.alloc(u8, max_session_header_bytes + 1);
+    defer gpa.free(wide);
+    @memset(wide, ' ');
+    try t.expectError(error.SessionHeaderTooLarge, inspectJsonlHeader(gpa, wide));
+    const small = "{\"type\":\"header\",\"id\":\"first\",\"cwd\":\".\"}\n";
+    @memcpy(wide[0..small.len], small);
+    var h = try inspectJsonlHeader(gpa, wide);
+    defer h.deinit();
+    try t.expectEqualStrings("first", h.id);
+}
+
 pub const Session = struct {
     gpa: std.mem.Allocator,
     id: []const u8,
