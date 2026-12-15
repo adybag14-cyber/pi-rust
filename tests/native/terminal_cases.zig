@@ -44,6 +44,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
+    .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
 };
 
@@ -483,6 +484,41 @@ fn resumeThreads(ctx: *Case) !void {
     }
     try before.verify(ctx, null, true);
     try std.testing.expectEqualStrings(outside_before, try ctx.read("outside.jsonl"));
+}
+
+fn resumeUnicodeTitles(ctx: *Case) !void {
+    const nonvisible = try ctx.path("CAFÉ-parent-only.jsonl");
+    const Header = struct {
+        type: []const u8 = "header",
+        id: []const u8,
+        name: []const u8,
+        cwd: []const u8,
+        parentSession: ?[]const u8 = null,
+        next_seq: usize = 1,
+    };
+    const choices = [_]struct { path: []const u8, stamp: i64, header: Header }{
+        .{ .path = "sessions/older.jsonl", .stamp = 10, .header = .{ .id = "unicode-older", .name = "KÉLVIN older", .cwd = ctx.root } },
+        .{ .path = "sessions/newer.jsonl", .stamp = 20, .header = .{ .id = "unicode-newer", .name = "🧪 KÉLVIN current", .cwd = ctx.root } },
+        .{ .path = "sessions/ordinary.jsonl", .stamp = 30, .header = .{ .id = "unicode-path-only", .name = "Ordinary unnamed label", .cwd = ctx.root, .parentSession = nonvisible } },
+    };
+    for (choices) |item| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, item.header, .{});
+        try ctx.write(item.path, try std.fmt.allocPrint(ctx.a, "{s}\n", .{header}));
+        try ctx.setSeconds(item.path, 1_700_000_000 + item.stamp);
+    }
+    const before = try Snapshot.save(ctx);
+    const recent = try run(ctx, "kélvin\r/session\r/quit\r", true);
+    try Case.contains(recent, "session id=unicode-newer");
+    const ranked = try run(ctx, "kélvin\x13\r/session\r/quit\r", true);
+    try Case.contains(ranked, "match Filter:");
+    try Case.contains(ranked, "session id=unicode-older");
+    const interactive = try run(ctx, "/resume\rkélvin\x13\r/session\r/quit\r", false);
+    try Case.contains(interactive, "Session resumed.");
+    try Case.contains(interactive, "session id=unicode-older");
+    const ignored = try run(ctx, "\x10café-parent-only\r\x03", true);
+    try Case.absent(ignored, "session id=");
+    try Case.absent(ignored, "Session resumed.");
+    try before.verify(ctx, null, true);
 }
 
 fn allPickers(ctx: *Case) !void {
