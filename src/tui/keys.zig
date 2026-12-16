@@ -36,6 +36,12 @@ pub const Key = enum {
     @"ctrl+right",
     @"alt+left",
     @"alt+right",
+    @"alt+up",
+    @"alt+down",
+
+    pub fn isScopeMovement(self: Key) bool {
+        return self == .@"alt+up" or self == .@"alt+down";
+    }
 
     pub fn isTreeBranchChord(self: Key) bool {
         return switch (self) {
@@ -63,6 +69,8 @@ pub const Key = enum {
             .{ "1;5C", .@"ctrl+right" },
             .{ "1;3D", .@"alt+left" },
             .{ "1;3C", .@"alt+right" },
+            .{ "1;3A", .@"alt+up" },
+            .{ "1;3B", .@"alt+down" },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -262,11 +270,60 @@ pub const TreeBindings = struct {
     }
 };
 
+/// View-local operations: these do not send a prompt, write settings or
+/// broaden the registry. Ctrl+S and Enter retain explicit apply semantics.
+pub const ModelScopeAction = enum {
+    @"app.models.enableAll",
+    @"app.models.clearAll",
+    @"app.models.toggleProvider",
+    @"app.models.reorderUp",
+    @"app.models.reorderDown",
+
+    pub fn label(self: ModelScopeAction) []const u8 {
+        return switch (self) {
+            .@"app.models.enableAll" => "enable matches",
+            .@"app.models.clearAll" => "clear matches",
+            .@"app.models.toggleProvider" => "provider",
+            .@"app.models.reorderUp" => "reorder up",
+            .@"app.models.reorderDown" => "reorder down",
+        };
+    }
+};
+
+const ModelScopeMap = [keys.len]?ModelScopeAction;
+const scope_defaults: ModelScopeMap = blk: {
+    var values = [_]?ModelScopeAction{null} ** keys.len;
+    values[@intFromEnum(Key.@"ctrl+a")] = .@"app.models.enableAll";
+    values[@intFromEnum(Key.@"ctrl+x")] = .@"app.models.clearAll";
+    values[@intFromEnum(Key.@"ctrl+p")] = .@"app.models.toggleProvider";
+    values[@intFromEnum(Key.@"alt+up")] = .@"app.models.reorderUp";
+    values[@intFromEnum(Key.@"alt+down")] = .@"app.models.reorderDown";
+    break :blk values;
+};
+
+pub const ModelScopeBindings = struct {
+    values: ModelScopeMap = scope_defaults,
+
+    pub fn get(self: ModelScopeBindings, key: Key) ?ModelScopeAction {
+        return self.values[@intFromEnum(key)];
+    }
+
+    pub fn isDefault(self: ModelScopeBindings) bool {
+        return std.meta.eql(self.values, scope_defaults);
+    }
+
+    /// An explicitly removed default is still consumed in the menu.
+    pub fn ownsDefault(key: Key) bool {
+        return scope_defaults[@intFromEnum(key)] != null;
+    }
+};
+
 pub const Bindings = struct {
     bindings: Map = defaults,
     editing: [keys.len]?Edit = @splat(null),
     resume_keys: ResumeBindings = .{},
     tree_keys: TreeBindings = .{},
+    scope_keys: ModelScopeBindings = .{},
 
     pub fn gesture(self: *const Bindings, key: Key) ?Edit {
         return self.editing[@intFromEnum(key)];
@@ -312,6 +369,7 @@ pub const Bindings = struct {
         var selections = [_]?Action{null} ** keys.len;
         var resume_selections = [_]?ResumeAction{null} ** keys.len;
         var tree_selections = [_]?TreeAction{null} ** keys.len;
+        var scope_selections = [_]?ModelScopeAction{null} ** keys.len;
         var result: Bindings = .{};
         var it = root.object.iterator();
         while (it.next()) |field| {
@@ -319,7 +377,13 @@ pub const Bindings = struct {
             const edit = std.meta.stringToEnum(Edit, field.key_ptr.*);
             const resume_action = std.meta.stringToEnum(ResumeAction, field.key_ptr.*);
             const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
-            if (action == null and edit == null and resume_action == null and tree_action == null) return error.UnknownEditorAction;
+            const scope_action = std.meta.stringToEnum(ModelScopeAction, field.key_ptr.*);
+            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null) return error.UnknownEditorAction;
+            if (scope_action) |scope_mapping| {
+                for (&result.scope_keys.values) |*entry| {
+                    if (entry.* == scope_mapping) entry.* = null;
+                }
+            }
             if (tree_action) |filter| {
                 for (&result.tree_keys.values) |*entry| {
                     if (entry.* == filter) entry.* = null;
@@ -390,7 +454,16 @@ pub const Bindings = struct {
                     tree_selections[index] = filter;
                     continue;
                 }
-                if (key.isTreeBranchChord()) return error.UnknownEditorKey;
+                if (scope_action) |scope_mapping| {
+                    switch (key) {
+                        .@"ctrl+a", .@"ctrl+x", .@"ctrl+p", .@"alt+up", .@"alt+down", .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                        else => return error.UnknownModelScopeKey,
+                    }
+                    if (scope_selections[index] != null) return error.DuplicateModelScopeKey;
+                    scope_selections[index] = scope_mapping;
+                    continue;
+                }
+                if (key.isTreeBranchChord() or key.isScopeMovement()) return error.UnknownEditorKey;
                 switch (key) {
                     .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t" => return error.UnknownEditorKey,
                     else => {},
@@ -410,9 +483,40 @@ pub const Bindings = struct {
         for (tree_selections, &result.tree_keys.values) |filter, *dest| {
             if (filter) |item| dest.* = item;
         }
+        for (scope_selections, &result.scope_keys.values) |action, *dest| {
+            if (action) |item| dest.* = item;
+        }
         return result;
     }
 };
+
+test "scoped model bindings are local, replace defaults and cannot steal apply or cancel" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a,
+        \\{"app.models.enableAll":"f6","app.models.clearAll":[],"app.models.reorderDown":"f8",
+        \\"app.session.togglePath":"f6","pi.help":"f6"}
+    );
+    try t.expect(!map.scope_keys.isDefault());
+    try t.expectEqual(ModelScopeAction.@"app.models.enableAll", map.scope_keys.get(.f6).?);
+    try t.expectEqual(ModelScopeAction.@"app.models.reorderDown", map.scope_keys.get(.f8).?);
+    try t.expect(map.scope_keys.get(.@"ctrl+a") == null and map.scope_keys.get(.@"ctrl+x") == null);
+    try t.expect(ModelScopeBindings.ownsDefault(.@"ctrl+a"));
+    try t.expectEqual(ModelScopeAction.@"app.models.reorderUp", map.scope_keys.get(Key.sequence("1;3A").?).?);
+    try t.expectEqual(ResumeAction.@"app.session.togglePath", map.resume_keys.get(.f6).?);
+    try t.expectEqualStrings("/help", map.lookup(.f6).?);
+    try t.expectError(error.UnknownModelScopeKey, Bindings.parse(a,
+        \\{"app.models.enableAll":"ctrl+s"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"app.models.clearAll":"ctrl+c"}
+    ));
+    try t.expectError(error.DuplicateModelScopeKey, Bindings.parse(a,
+        \\{"app.models.clearAll":"f6","app.models.enableAll":"f6"}
+    ));
+}
 
 test "tree branch chords can be replaced without adding editor or filter aliases" {
     const t = std.testing;

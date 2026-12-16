@@ -175,6 +175,7 @@ const Menu = struct {
     saved: ?[]Saved = null,
     resume_keys: keymap.ResumeBindings = .{},
     tree_keys: keymap.TreeBindings = .{},
+    model_scope_keys: keymap.ModelScopeBindings = .{},
     can_thread: bool = false,
     threaded: bool = false,
     threads: ?[]session_threads.Row = null,
@@ -284,6 +285,26 @@ const Menu = struct {
         std.mem.swap(usize, &order[self.pos], &order[target]);
         self.filter();
         self.pos = target;
+    }
+
+    fn modelScopeShortcut(self: *Menu, key: Key) bool {
+        if (self.order == null) return false;
+        const action = self.model_scope_keys.get(key) orelse
+            return keymap.ModelScopeBindings.ownsDefault(key);
+        const flags = self.checked orelse return false;
+        switch (action) {
+            .@"app.models.enableAll", .@"app.models.clearAll" => {
+                const enabled = action == .@"app.models.enableAll";
+                for (self.matches[0..self.count]) |item| flags[item] = enabled;
+            },
+            .@"app.models.toggleProvider" => {
+                // The current native list contains only this active
+                // provider. Toggle its scratch scope, never the registry.
+                @memset(flags, std.mem.indexOfScalar(bool, flags, false) != null);
+            },
+            .@"app.models.reorderUp", .@"app.models.reorderDown" => self.reorder(action == .@"app.models.reorderUp"),
+        }
+        return true;
     }
 
     fn toggleNamed(self: *Menu) void {
@@ -529,6 +550,20 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree shortcuts are bound.");
     }
 
+    fn printModelScopeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
+        if (self.model_scope_keys.isDefault())
+            return hintLine(io, width, "Ctrl+A enable matches | Ctrl+X clear | Alt+Up/Down reorder | Ctrl+P provider | Ctrl+S apply");
+        var text: Io.Writer.Allocating = .init(a);
+        defer text.deinit();
+        try text.writer.writeAll("Scope keys:");
+        for (std.meta.tags(Key)) |key| {
+            const action = self.model_scope_keys.get(key) orelse continue;
+            try text.writer.print(" {s} {s} |", .{ @tagName(key), action.label() });
+        }
+        try text.writer.writeAll(" Ctrl+S apply");
+        return hintLine(io, width, text.written());
+    }
+
     fn printResumeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
         if (self.resume_keys.isDefault()) return hintLine(io, width, if (self.can_thread)
             "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
@@ -573,18 +608,14 @@ const Menu = struct {
                 first = false;
             }
             const b = try reader.takeByte();
-            if (self.order != null) switch (b) {
-                0x10 => { // This menu contains only the active provider.
-                    const checked = self.checked.?;
-                    @memset(checked, std.mem.indexOfScalar(bool, checked, false) != null);
-                    continue;
-                },
-                0x13 => {
+            if (self.order != null) {
+                if (b == 0x13) {
                     if (self.count > 0) return self.matches[self.pos];
                     continue;
-                },
-                else => {},
-            };
+                }
+                const key = if (b == 0x01) @as(?Key, .@"ctrl+a") else Key.control(b);
+                if (key) |gesture| if (self.modelScopeShortcut(gesture)) continue;
+            }
             if (self.saved != null) {
                 const direct: ?Key = if (b == 0x13) .@"ctrl+s" else Key.control(b);
                 if (direct) |key| if (self.resumeShortcut(key)) continue;
@@ -623,7 +654,7 @@ const Menu = struct {
                         else => .newer,
                     };
                     if (shortcut) |key| {
-                        if (self.resumeShortcut(key) or self.treeShortcut(key)) continue;
+                        if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
                         if (self.tree != null and key.isTreeBranchChord()) continue;
@@ -684,7 +715,7 @@ pub const Layout = union(enum) {
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
     model_select: []const model_search.Item,
-    models: struct { enabled: []bool, order: []usize, items: ?[]const model_search.Item = null },
+    models: struct { enabled: []bool, order: []usize, items: ?[]const model_search.Item = null, keys: keymap.ModelScopeBindings = .{} },
 };
 
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
@@ -754,6 +785,7 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
         .saved = saved,
         .resume_keys = if (layout == .saved) layout.saved.keys else .{},
         .tree_keys = tree_keys,
+        .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
         .model_items = model_items,
@@ -766,7 +798,7 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
     menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
     try render.printLine(io, title);
     if (order != null) {
-        try render.printLine(io, "Alt+Up/Down reorder (clear filter) | Ctrl+P toggle provider | Ctrl+S apply");
+        try menu.printModelScopeKeys(a, io, keyboard.columns);
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (saved != null) {
@@ -796,6 +828,43 @@ test "label timestamps use validated display-only UTC text and fit narrow views"
     var invalid = stamp.*;
     invalid[0] = 0x1b;
     try t.expectEqualStrings("- ", try Menu.labelTimeGutter(&scratch, "- ", &invalid, 80));
+}
+
+test "scoped model keys act only on scratch matching rows and the explicit provider" {
+    const t = std.testing;
+    var flags = [_]bool{ true, true, false, true };
+    var order = [_]usize{ 0, 1, 2, 3 };
+    var matches: [flags.len]usize = undefined;
+    var menu: Menu = .{
+        .labels = &.{ "alpha discover", "keep other", "alpha beta", "keep last" },
+        .matches = &matches,
+        .checked = &flags,
+        .order = &order,
+    };
+    @memcpy(menu.query[0..5], "alpha");
+    menu.len = 5;
+    menu.filter();
+    try t.expectEqualSlices(usize, &.{ 0, 2 }, menu.matches[0..menu.count]);
+    try t.expect(menu.modelScopeShortcut(.@"ctrl+x"));
+    try t.expectEqualSlices(bool, &.{ false, true, false, true }, &flags);
+    try t.expect(menu.modelScopeShortcut(.@"ctrl+a"));
+    try t.expectEqualSlices(bool, &.{ true, true, true, true }, &flags);
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, &order);
+    menu.len = 0;
+    menu.filter();
+    menu.pos = 2;
+    try t.expect(menu.modelScopeShortcut(.@"alt+up"));
+    try t.expectEqualSlices(usize, &.{ 0, 2, 1, 3 }, &order);
+    try t.expect(menu.modelScopeShortcut(.@"ctrl+p"));
+    try t.expectEqualSlices(bool, &.{ false, false, false, false }, &flags);
+    try t.expect(menu.modelScopeShortcut(.@"ctrl+p"));
+    try t.expectEqualSlices(bool, &.{ true, true, true, true }, &flags);
+    menu.model_scope_keys.values[@intFromEnum(Key.@"ctrl+x")] = null;
+    try t.expect(menu.modelScopeShortcut(.@"ctrl+x"));
+    try t.expectEqualSlices(bool, &.{ true, true, true, true }, &flags);
+    menu.order = null;
+    try t.expect(!menu.modelScopeShortcut(.@"ctrl+p"));
 }
 
 test "tree segment projection skips hidden parents without folding search hits" {

@@ -286,7 +286,12 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         }
         const before = try a.dupe(bool, enabled);
         _ = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{
-            .models = .{ .enabled = enabled, .order = order, .items = items },
+            .models = .{
+                .enabled = enabled,
+                .order = order,
+                .items = items,
+                .keys = if (ctx.bindings) |bindings| bindings.scope_keys else .{},
+            },
         }) orelse return .handled;
         if (std.mem.indexOfScalar(bool, enabled, true) == null) {
             try render.printLine(ctx.io, "Keep at least one model. Scope unchanged.");
