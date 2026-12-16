@@ -297,6 +297,7 @@ const Menu = struct {
             .@"tui.select.down" => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
             .@"tui.select.pageUp" => self.pos -|= self.page,
             .@"tui.select.pageDown" => self.pos = @min(self.pos + self.page, self.count -| 1),
+            .@"tui.select.confirm", .@"tui.select.cancel" => unreachable,
         }
         return true;
     }
@@ -710,7 +711,16 @@ const Menu = struct {
                             }
                             continue;
                         }
-                        if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key) or self.pickerMoveShortcut(key)) continue;
+                        if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key)) continue;
+                        if (self.picker_moves.get(key)) |move| switch (move) {
+                            .@"tui.select.confirm" => {
+                                if (self.count > 0) return self.matches[self.pos];
+                                continue;
+                            },
+                            .@"tui.select.cancel" => return null,
+                            else => {},
+                        };
+                        if (self.pickerMoveShortcut(key)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
                         if (self.tree != null and key.isTreeBranchChord()) continue;
@@ -898,7 +908,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     else if (menu.picker_moves.isDefault())
         "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
     else
-        "Type to filter | Configured move keys | Enter select | Ctrl+C cancel";
+        "Type to filter | Configured picker keys | Enter select | Ctrl+C cancel";
     try Menu.hintLine(io, keyboard.columns, footer);
     const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
     keyboard.restore() catch return error.TerminalRestoreFailed;

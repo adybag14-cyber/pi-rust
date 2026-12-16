@@ -34,6 +34,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
+    .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -652,6 +653,67 @@ fn editableTreeLabels(ctx: *Case) !void {
     try treeLabelArchive(ctx, archive, null);
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
     try std.testing.expectEqualStrings(bindings, try ctx.read("label-edit-keys.json"));
+}
+
+fn pickerCommitKeys(ctx: *Case) !void {
+    const fixture =
+        \\{"type":"header","id":"picker-commit-fixture","cwd":".","tipId":"last","next_seq":3}
+        \\{"type":"message","id":"first","parentId":null,"role":"user","content":"first retained row"}
+        \\{"type":"message","id":"last","parentId":"first","role":"assistant","content":"last retained row"}
+        \\
+    ;
+    const archive = "picker-commit.jsonl";
+    try ctx.write(archive, fixture);
+    const bindings = "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\",\"pi.help\":\"f6\"}";
+    try ctx.write("picker-commit-keys.json", bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+    const flags: []const []const u8 = &.{ "--keybindings", "picker-commit-keys.json" };
+
+    const no_match = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .flags = flags,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "no matching row" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[18~/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(no_match, "session id=picker-commit-fixture");
+    try Case.absent(no_match, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+
+    const selected = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .flags = flags,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "Branch selected." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, selected, "Branch selected."));
+    const file = try ctx.read(archive);
+    var lines = std.mem.tokenizeScalar(u8, file, '\n');
+    const header = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.InvalidFixture, .{});
+    try std.testing.expectEqualStrings("first", header.value.object.get("tipId").?.string);
+    const first = lines.next() orelse return error.InvalidFixture;
+    const last = lines.next() orelse return error.InvalidFixture;
+    try Case.contains(first, "first retained row");
+    try Case.contains(last, "last retained row");
+    try Case.contains(last, "\"parentId\":\"first\"");
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try std.testing.expectEqualStrings(bindings, try ctx.read("picker-commit-keys.json"));
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {
