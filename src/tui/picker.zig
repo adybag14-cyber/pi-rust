@@ -157,10 +157,21 @@ test "tree case-folding matches all terms only in the visible label" {
     try t.expect(!(try TreeTerms.init("irrelevant")).matches("visible"));
 }
 
+const hidden_branch_index = std.math.maxInt(usize);
+
+const VisibleBranch = struct {
+    nearest: usize,
+    parent: usize,
+    first: usize = hidden_branch_index,
+    children: usize = 0,
+    position: usize,
+};
+
 const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
     tree: ?[]Node = null,
+    branch_view: []VisibleBranch = &.{},
     saved: ?[]Saved = null,
     resume_keys: keymap.ResumeBindings = .{},
     tree_keys: keymap.TreeBindings = .{},
@@ -320,6 +331,57 @@ const Menu = struct {
         }
     }
 
+    /// Follow the projected branch structure, not neighboring preorder rows.
+    /// Hidden nodes inherit their nearest visible parent. One forward pass
+    /// suffices because every validated parent precedes its children.
+    fn branchSegment(self: *Menu, forward: bool) void {
+        const nodes = self.tree orelse return;
+        if (self.count == 0 or self.branch_view.len < nodes.len) return;
+        const visible = self.branch_view[0..nodes.len];
+        const rows = self.matches[0..self.count];
+        const hidden = hidden_branch_index;
+        var position: usize = 0;
+        for (nodes, 0..) |node, row| {
+            const parent = if (node.parent) |p| visible[p].nearest else hidden;
+            const shown = position < rows.len and rows[position] == row;
+            visible[row] = .{ .nearest = if (shown) row else parent, .parent = parent, .position = if (shown) position else hidden };
+            if (!shown) continue;
+            position += 1;
+            if (parent != hidden) {
+                if (visible[parent].first == hidden) visible[parent].first = row;
+                visible[parent].children += 1;
+            }
+        }
+        if (position != rows.len) return;
+        const start = self.pos;
+        const row = rows[start];
+        const item = &nodes[row];
+        const can_fold = self.len == 0 and self.canFold();
+        const parent = visible[row].parent;
+        const is_segment = parent == hidden or visible[parent].children > 1;
+        if (can_fold and ((forward and item.folded) or (!forward and !item.folded and is_segment and visible[row].children != 0))) {
+            item.folded = !forward;
+            self.filter();
+            self.pos = @min(start, self.count -| 1);
+            return;
+        }
+        var current = row;
+        if (forward) {
+            while (visible[current].first != hidden) {
+                const splits = visible[current].children > 1;
+                current = visible[current].first;
+                if (splits) break;
+            }
+        } else {
+            while (visible[current].parent != hidden) {
+                const above = visible[current].parent;
+                if (visible[current].position < start and visible[above].children > 1) break;
+                current = above;
+            }
+        }
+        self.pos = visible[current].position;
+    }
+
     fn draw(self: Menu, writer: *Io.Writer, width: usize) !void {
         var head: [200]u8 = undefined;
         var display: [40]u8 = undefined;
@@ -417,6 +479,19 @@ const Menu = struct {
         // Ctrl+U still clears an edited query rather than capturing it.
         if (key == .@"ctrl+u" and self.len != 0) return false;
         if (self.tree_keys.get(key)) |action| {
+            // Branch navigation is a view-only gesture and never commits the
+            // selected row or changes what query text can match.
+            switch (action) {
+                .@"app.tree.foldOrUp" => {
+                    self.branchSegment(false);
+                    return true;
+                },
+                .@"app.tree.unfoldOrDown" => {
+                    self.branchSegment(true);
+                    return true;
+                },
+                else => {},
+            }
             const mode: ?Filter = switch (action) {
                 .@"app.tree.filter.default" => .default,
                 .@"app.tree.filter.noTools" => .no_tools,
@@ -426,6 +501,7 @@ const Menu = struct {
                 .@"app.tree.filter.cycleForward" => self.mode.next(self.configured_tree),
                 .@"app.tree.filter.cycleBackward" => self.mode.previous(self.configured_tree),
                 .@"app.tree.toggleLabelTimestamp" => null,
+                .@"app.tree.foldOrUp", .@"app.tree.unfoldOrDown" => unreachable,
             };
             if (mode) |selected_mode| self.filterTree(selected_mode) else self.show_label_times = !self.show_label_times;
             return true;
@@ -444,13 +520,13 @@ const Menu = struct {
             return hintLine(io, width, "Ctrl+A all | T no tools | U users | L labels | O cycle | Ctrl+Shift+O previous");
         var text: Io.Writer.Allocating = .init(a);
         defer text.deinit();
-        try text.writer.writeAll("Tree keys:");
+        try text.writer.writeAll("Tree shortcuts:");
         for (std.meta.tags(Key)) |key| {
             const action = self.tree_keys.get(key) orelse continue;
             try text.writer.print(" {s} {s} |", .{ @tagName(key), action.label() });
         }
         const hint = text.written();
-        return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree filter shortcuts are bound.");
+        return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree shortcuts are bound.");
     }
 
     fn printResumeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
@@ -546,7 +622,12 @@ const Menu = struct {
                         0x10 => .older,
                         else => .newer,
                     };
-                    if (shortcut) |key| if (self.resumeShortcut(key) or self.treeShortcut(key)) continue;
+                    if (shortcut) |key| {
+                        if (self.resumeShortcut(key) or self.treeShortcut(key)) continue;
+                        // A removed modified chord does not fall back to the
+                        // ordinary arrow behavior. Other surfaces stay unchanged.
+                        if (self.tree != null and key.isTreeBranchChord()) continue;
+                    }
                     switch (action) {
                         .older => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
                         .newer => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
@@ -650,6 +731,8 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
     }
     const matches = try a.alloc(usize, labels.len);
     defer a.free(matches);
+    const branch_view = try a.alloc(VisibleBranch, if (tree != null) labels.len else 0);
+    defer a.free(branch_view);
     const model_items = switch (layout) {
         .model_select => layout.model_select,
         .models => layout.models.items,
@@ -664,6 +747,7 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
         .labels = labels,
         .matches = matches,
         .tree = tree,
+        .branch_view = branch_view,
         .initial_mode = if (configured_tree) layout.tree_with_filter.initial else .all,
         .configured_tree = configured_tree,
         .checked = checked,
@@ -712,6 +796,48 @@ test "label timestamps use validated display-only UTC text and fit narrow views"
     var invalid = stamp.*;
     invalid[0] = 0x1b;
     try t.expectEqualStrings("- ", try Menu.labelTimeGutter(&scratch, "- ", &invalid, 80));
+}
+
+test "tree segment projection skips hidden parents without folding search hits" {
+    const t = std.testing;
+    var nodes = [_]Node{
+        .{ .parent = null, .end = 5 },
+        .{ .parent = 0, .end = 2 },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = 2, .end = 5 },
+        .{ .parent = 3, .end = 5 },
+    };
+    var matches: [nodes.len]usize = undefined;
+    var scratch: [nodes.len]VisibleBranch = undefined;
+    var menu = Menu{
+        .labels = &.{ "root", "sibling", "needle segment", "interior", "needle active" },
+        .tree = &nodes,
+        .matches = &matches,
+        .branch_view = &scratch,
+    };
+    menu.filter();
+    menu.pos = 4;
+    menu.branchSegment(false);
+    try t.expectEqual(@as(usize, 2), menu.pos);
+    menu.branchSegment(false);
+    try t.expect(nodes[2].folded);
+    try t.expectEqual(@as(usize, 3), menu.count);
+    menu.branchSegment(true);
+    try t.expect(!nodes[2].folded);
+    try t.expectEqual(@as(usize, 5), menu.count);
+    menu.branchSegment(true);
+    try t.expectEqual(@as(usize, 4), menu.pos);
+
+    @memcpy(menu.query[0..6], "needle");
+    menu.len = 6;
+    menu.filter();
+    try t.expectEqualSlices(usize, &.{ 2, 4 }, menu.matches[0..menu.count]);
+    menu.pos = 1;
+    menu.branchSegment(false);
+    try t.expectEqual(@as(usize, 0), menu.pos);
+    menu.branchSegment(false);
+    try t.expect(!nodes[2].folded);
+    try t.expectEqual(@as(usize, 2), menu.count);
 }
 
 test "picker searches by original index, handles Unicode edits and ignores pasted keys" {

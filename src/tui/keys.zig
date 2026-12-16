@@ -32,6 +32,17 @@ pub const Key = enum {
     @"ctrl+u",
     @"ctrl+shift+o",
     @"shift+t",
+    @"ctrl+left",
+    @"ctrl+right",
+    @"alt+left",
+    @"alt+right",
+
+    pub fn isTreeBranchChord(self: Key) bool {
+        return switch (self) {
+            .@"ctrl+left", .@"ctrl+right", .@"alt+left", .@"alt+right" => true,
+            else => false,
+        };
+    }
 
     pub fn control(b: u8) ?Key {
         return switch (b) {
@@ -47,6 +58,14 @@ pub const Key = enum {
     }
 
     pub fn sequence(code: []const u8) ?Key {
+        for ([_]struct { []const u8, Key }{
+            .{ "1;5D", .@"ctrl+left" },
+            .{ "1;5C", .@"ctrl+right" },
+            .{ "1;3D", .@"alt+left" },
+            .{ "1;3C", .@"alt+right" },
+        }) |pair| {
+            if (std.mem.eql(u8, code, pair[0])) return pair[1];
+        }
         for ([_]struct { []const u8, Key }{
             .{ "Z", .@"shift+tab" },         .{ "112;6u", .@"ctrl+shift+p" }, .{ "80;6u", .@"ctrl+shift+p" },
             .{ "111;6u", .@"ctrl+shift+o" }, .{ "79;6u", .@"ctrl+shift+o" },  .{ "P", .f1 },
@@ -194,6 +213,8 @@ pub const TreeAction = enum {
     @"app.tree.filter.cycleForward",
     @"app.tree.filter.cycleBackward",
     @"app.tree.toggleLabelTimestamp",
+    @"app.tree.foldOrUp",
+    @"app.tree.unfoldOrDown",
 
     pub fn label(self: TreeAction) []const u8 {
         return switch (self) {
@@ -205,6 +226,8 @@ pub const TreeAction = enum {
             .@"app.tree.filter.cycleForward" => "next",
             .@"app.tree.filter.cycleBackward" => "previous",
             .@"app.tree.toggleLabelTimestamp" => "label time",
+            .@"app.tree.foldOrUp" => "fold/up",
+            .@"app.tree.unfoldOrDown" => "unfold/down",
         };
     }
 };
@@ -219,6 +242,10 @@ const tree_defaults: TreeMap = blk: {
     values[@intFromEnum(Key.@"ctrl+o")] = .@"app.tree.filter.cycleForward";
     values[@intFromEnum(Key.@"ctrl+shift+o")] = .@"app.tree.filter.cycleBackward";
     values[@intFromEnum(Key.@"shift+t")] = .@"app.tree.toggleLabelTimestamp";
+    values[@intFromEnum(Key.@"ctrl+left")] = .@"app.tree.foldOrUp";
+    values[@intFromEnum(Key.@"alt+left")] = .@"app.tree.foldOrUp";
+    values[@intFromEnum(Key.@"ctrl+right")] = .@"app.tree.unfoldOrDown";
+    values[@intFromEnum(Key.@"alt+right")] = .@"app.tree.unfoldOrDown";
     // Ctrl+D remains EOF/cancel, not upstream's default-mode binding.
     break :blk values;
 };
@@ -336,6 +363,9 @@ pub const Bindings = struct {
                     switch (key) {
                         .@"ctrl+u" => if (filter != .@"app.tree.filter.userOnly") return error.UnknownTreeFilterKey,
                         .@"shift+t" => if (filter != .@"app.tree.toggleLabelTimestamp") return error.UnknownTreeFilterKey,
+                        .@"ctrl+left", .@"ctrl+right", .@"alt+left", .@"alt+right" => {
+                            if (filter != .@"app.tree.foldOrUp" and filter != .@"app.tree.unfoldOrDown") return error.UnknownTreeFilterKey;
+                        },
                         .@"ctrl+a",
                         .@"ctrl+l",
                         .@"ctrl+o",
@@ -360,6 +390,7 @@ pub const Bindings = struct {
                     tree_selections[index] = filter;
                     continue;
                 }
+                if (key.isTreeBranchChord()) return error.UnknownEditorKey;
                 switch (key) {
                     .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t" => return error.UnknownEditorKey,
                     else => {},
@@ -382,6 +413,35 @@ pub const Bindings = struct {
         return result;
     }
 };
+
+test "tree branch chords can be replaced without adding editor or filter aliases" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const standard_map: TreeBindings = .{};
+    try t.expectEqual(TreeAction.@"app.tree.foldOrUp", standard_map.get(Key.sequence("1;5D").?).?);
+    try t.expectEqual(TreeAction.@"app.tree.foldOrUp", standard_map.get(Key.sequence("1;3D").?).?);
+    try t.expectEqual(TreeAction.@"app.tree.unfoldOrDown", standard_map.get(Key.sequence("1;5C").?).?);
+    try t.expectEqual(TreeAction.@"app.tree.unfoldOrDown", standard_map.get(Key.sequence("1;3C").?).?);
+    const changed = try Bindings.parse(a,
+        \\{"app.tree.foldOrUp":["f7","alt+right"],"app.tree.unfoldOrDown":[],"pi.help":"f7"}
+    );
+    try t.expectEqual(TreeAction.@"app.tree.foldOrUp", changed.tree_keys.get(.f7).?);
+    try t.expectEqual(TreeAction.@"app.tree.foldOrUp", changed.tree_keys.get(.@"alt+right").?);
+    try t.expect(changed.tree_keys.get(.@"alt+left") == null and changed.tree_keys.get(.@"ctrl+left") == null);
+    try t.expect(changed.tree_keys.get(.@"ctrl+right") == null);
+    try t.expectEqualStrings("/help", changed.lookup(.f7).?);
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"app.session.tree":"alt+left"}
+    ));
+    try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a,
+        \\{"app.tree.filter.labeledOnly":"alt+left"}
+    ));
+    try t.expectError(error.DuplicateTreeFilterKey, Bindings.parse(a,
+        \\{"app.tree.foldOrUp":"f7","app.tree.unfoldOrDown":"f7"}
+    ));
+}
 
 test "tree filter keys replace only the bounded actions of the tree menu" {
     const t = std.testing;
