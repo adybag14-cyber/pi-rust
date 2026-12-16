@@ -642,6 +642,7 @@ fn start(init: std.process.Init) !void {
         .project_dir = if (trust_project) cwd else null,
         .paths = cli.themes.items,
         .disabled = cli.no_themes,
+        .rgb_enabled = tui.theme.trueColor(environ, settings.true_color),
     });
     defer themes.deinit();
     if (cli.use_theme) |name| {

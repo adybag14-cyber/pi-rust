@@ -238,6 +238,7 @@ fn skipReason(name: []const u8) []const u8 {
         .{ "test_fullscreen_and_truecolor_are_interactive_only", "PTY-backed terminal color test" },
         .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", "PTY-backed native key editor" },
         .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", "POSIX PTY; Windows uses ConPTY" },
+        .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", "POSIX terminal stdin and redirected stdout" },
         .{ "test_direct_rpc_shell_async_abort_does_not_store_cancelled_output", "POSIX shell replaces itself with fixture sleep" },
         .{ "test_optional_output_deadline", "exec replaces sh with the test process on POSIX" },
         .{ "test_dangling_parent_link_never_redirects_reads_or_edits", "unprivileged Windows symlink creation is not portable" },
