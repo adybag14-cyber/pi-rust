@@ -10,7 +10,87 @@ pub const cases = .{
     .{ "test_native_empty_root_never_reactivates_an_inactive_sibling", emptyRoot },
     .{ "test_branch_topology_all_nodes_multiple_roots_internal_tip_and_private_payloads", topology },
     .{ "test_branch_topology_legacy_archive_and_structural_validation", structure },
+    .{ "test_migrate_session_private_validation_and_copy_preserve_source_and_v3", migrationCopy },
+    .{ "test_migrate_session_declines_invalid_existing_and_mixed_requests", migrationRefusals },
 };
+
+const legacy_archive =
+    \\{"type":"session","version":2,"id":"source-private-id","cwd":"/not-opened","future":9007199254740993}
+    \\{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"private-fixture-root"}}
+    \\{"type":"message","id":"old","parentId":"a","message":{"role":"assistant","content":"old-sibling"}}
+    \\{"type":"message","id":"current","parentId":"a","message":{"role":"assistant","content":"new-sibling"}}
+    \\
+;
+
+fn migrationCopy(ctx: *Case) !void {
+    const v1 = "{\"type\":\"session\",\"id\":\"legacy\",\"cwd\":\"/untouched\"}\n" ++
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"old text\"}}\n";
+    try ctx.write("v1.jsonl", v1);
+    const old = try ctx.pi(&.{ "--migrate-session", "v1.jsonl", "--write", "from-v1.jsonl" }, .{ .mock = false });
+    try Case.contains(old.stdout, "Pi session v1 -> v3: 1 entry; wrote new copy");
+    try std.testing.expectEqual(@as(i64, 3), try Case.number((try rows(ctx, "from-v1.jsonl"))[0], "version"));
+    try std.testing.expectEqualStrings(v1, try ctx.read("v1.jsonl"));
+
+    try ctx.write("legacy-private.jsonl", legacy_archive);
+    const summary = try ctx.pi(&.{ "--migrate-session", "legacy-private.jsonl" }, .{ .mock = false, .input = "private-stdin-fixture\n" });
+    try Case.contains(summary.stdout, "Pi session v2 -> v3: 3 entries; validated");
+    for ([_][]const u8{ "source-private-id", "private-fixture-root", "private-stdin-fixture", "legacy-private.jsonl" }) |piece| {
+        try Case.absent(summary.stdout, piece);
+        try Case.absent(summary.stderr, piece);
+    }
+    try std.testing.expect(!(try ctx.exists("migrated.jsonl")));
+    try std.testing.expectEqualStrings(legacy_archive, try ctx.read("legacy-private.jsonl"));
+
+    const copy = try ctx.pi(&.{ "--migrate-session", "legacy-private.jsonl", "--write", "migrated.jsonl" }, .{ .mock = false });
+    try Case.contains(copy.stdout, "wrote new copy");
+    try Case.absent(copy.stdout, "migrated.jsonl");
+    const bytes = try ctx.read("migrated.jsonl");
+    try Case.contains(bytes, "9007199254740993");
+    const migrated = try rows(ctx, "migrated.jsonl");
+    try std.testing.expectEqual(@as(usize, 4), migrated.len);
+    try std.testing.expectEqual(@as(i64, 3), try Case.number(migrated[0], "version"));
+    try std.testing.expectEqualStrings("old", try Case.text(migrated[2], "id"));
+    try std.testing.expectEqualStrings("current", try Case.text(migrated[3], "id"));
+    for (migrated[2..]) |branch| try std.testing.expectEqualStrings("a", try Case.text(branch, "parentId"));
+    _ = try ctx.pi(&.{ "--migrate-session", "migrated.jsonl", "--write", "v3-copy.jsonl" }, .{ .mock = false });
+    try std.testing.expectEqualStrings(bytes, try ctx.read("v3-copy.jsonl"));
+    try std.testing.expectEqualStrings(legacy_archive, try ctx.read("legacy-private.jsonl"));
+}
+
+fn migrationRefusals(ctx: *Case) !void {
+    try ctx.write("source.jsonl", legacy_archive);
+    try ctx.write("broken.jsonl", "{broken\n");
+    try ctx.write("existing.jsonl", "preserve me");
+    const rejects = [_][]const []const u8{
+        &.{"--migrate-session"},
+        &.{ "--mode", "rpc", "--migrate-session", "source.jsonl" },
+        &.{ "--migrate-session", "source.jsonl", "--mode", "rpc" },
+        &.{ "--migrate-session", ".", "--write", "directory-copy.jsonl" },
+        &.{ "--migrate-session", "source.jsonl", "--write", "not-jsonl.txt" },
+        &.{ "--migrate-session", "source.jsonl", "--write", "source.jsonl" },
+        &.{ "--migrate-session", "source.jsonl", "--write", "existing.jsonl" },
+        &.{ "--migrate-session", "broken.jsonl", "--write", "never.jsonl" },
+    };
+    for (rejects) |args| {
+        const bad = try ctx.pi(args, .{ .mock = false, .success = false });
+        try std.testing.expect(bad.term == .exited and bad.term.exited == 1);
+        try Case.contains(bad.stderr, "pi: ");
+        try std.testing.expectEqualStrings("", bad.stdout);
+        try Case.absent(bad.stderr, "private-fixture-root");
+    }
+    if (comptime @import("builtin").os.tag != .windows) {
+        try ctx.dir.symLink(ctx.io, "source.jsonl", "source-link.jsonl", .{});
+        const link = try ctx.pi(&.{ "--migrate-session", "source-link.jsonl", "--write", "link-copy.jsonl" }, .{ .mock = false, .success = false });
+        try std.testing.expect(link.term == .exited and link.term.exited == 1);
+        try Case.contains(link.stderr, "ExpectedMigrationFile");
+        try std.testing.expect(!(try ctx.exists("link-copy.jsonl")));
+    }
+    try std.testing.expectEqualStrings(legacy_archive, try ctx.read("source.jsonl"));
+    try std.testing.expectEqualStrings("preserve me", try ctx.read("existing.jsonl"));
+    for ([_][]const u8{ "never.jsonl", "directory-copy.jsonl", "not-jsonl.txt" }) |path| {
+        try std.testing.expect(!(try ctx.exists(path)));
+    }
+}
 
 fn rows(ctx: *Case, file: []const u8) ![]const Case.Json {
     return ctx.jsonLines(try ctx.read(file));

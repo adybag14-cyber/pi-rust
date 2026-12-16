@@ -212,6 +212,45 @@ pub fn convertTree(gpa: Allocator, io: Io, input: []const u8, output: []const u8
     return .pi_v3;
 }
 
+pub const MigrationInfo = struct {
+    original_version: u8,
+    entries: usize,
+};
+
+/// Validate only the caller's explicitly named local file. If a destination
+/// is specified, publish a new file atomically without replacing anything.
+pub fn migrateCopy(gpa: Allocator, io: Io, input: []const u8, output: ?[]const u8) !MigrationInfo {
+    if (output) |path| {
+        if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".jsonl")) return error.ExpectedJsonlPath;
+    }
+    const dir = Io.Dir.cwd();
+    const entry = try dir.statFile(io, input, .{ .follow_symlinks = false });
+    if (entry.kind != .file) return error.ExpectedMigrationFile;
+    if (entry.size > session.Session.max_session_bytes) return error.SessionTooLarge;
+    var file = try dir.openFile(io, input, .{ .allow_directory = false, .follow_symlinks = false });
+    defer file.close(io);
+    // Zig 0.16 Threaded Windows opens a no-follow handle asynchronously
+    // but reports nonblocking=false. Match the actual handle mode so the
+    // positional reader waits for pending I/O instead of panicking.
+    if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
+    if ((try file.stat(io)).kind != .file) return error.ExpectedMigrationFile;
+
+    var buffer: [4096]u8 = undefined;
+    var rdr = file.reader(io, &buffer);
+    const raw = rdr.interface.allocRemaining(gpa, .limited(session.Session.max_session_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.SessionTooLarge,
+        else => return err,
+    };
+    defer {
+        std.crypto.secureZero(u8, raw);
+        gpa.free(raw);
+    }
+    var copy = try @import("../agent/session_migration.zig").migrate(gpa, raw);
+    defer copy.deinit();
+    if (output) |path| try publish(io, path, copy.bytes);
+    return .{ .original_version = copy.original_version, .entries = copy.entries };
+}
+
 fn publish(io: Io, path: []const u8, bytes: []const u8) !void {
     var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer file.deinit(io);

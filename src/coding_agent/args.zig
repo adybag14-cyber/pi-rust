@@ -62,6 +62,8 @@ pub const Args = struct {
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
     archive_path: ?[]const u8 = null,
+    migrate_source: ?[]const u8 = null,
+    migrate_output: ?[]const u8 = null,
     convert_tree: bool = false,
     no_skills: bool = false,
     skills: std.ArrayList([]const u8) = .empty,
@@ -136,6 +138,20 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     var denials: std.ArrayList([]const u8) = .empty;
     // skip argv[0]
     var i: usize = if (raw_args.len > 0) 1 else 0;
+
+    // Format migration is a standalone local command. Mixed or incomplete
+    // forms never fall through to a provider, RPC, or interactive prompt.
+    if (i < raw_args.len and std.mem.eql(u8, raw_args[i], "--migrate-session")) {
+        const args = raw_args[i + 1 ..];
+        if (args.len != 1 and args.len != 3) return error.ExpectedMigrationArguments;
+        if (args[0].len == 0 or std.mem.startsWith(u8, args[0], "-")) return error.ExpectedMigrationArguments;
+        result.migrate_source = args[0];
+        if (args.len == 3) {
+            if (!std.mem.eql(u8, args[1], "--write") or args[2].len == 0 or std.mem.startsWith(u8, args[2], "-")) return error.ExpectedMigrationArguments;
+            result.migrate_output = args[2];
+        }
+        return result;
+    }
 
     while (i < raw_args.len and try takeAgentDir(&result, raw_args, &i)) i += 1;
     // Reserve local commands early. In particular, never pass an auth
@@ -601,6 +617,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
+        \\  --migrate-session IN [--write NEW]
+        \\                            Validate Pi JSONL; optionally create a new v3 file
         \\  --export IN [OUT]          Local HTML (default) or Pi v3 (.jsonl)
         \\  -p MSG --export OUT.html   Run a prompt, then export the result
         \\  --session IN --export OUT  Also supports the native spelling
