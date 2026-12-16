@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const editor = @import("../tui/editor.zig");
 const picker = @import("../tui/picker.zig");
+const tree_project = @import("tree.zig");
 const keymap = @import("../tui/keys.zig");
 const ResumeBindings = keymap.ResumeBindings;
 const PickerMoveBindings = keymap.PickerMoveBindings;
@@ -213,6 +214,54 @@ test "terminal browse cannot reach beyond its active record budget" {
     try t.expect(view.partial and view.rows.len == 0 and view.labels.len == 0);
 }
 
+fn treeRowText(a: std.mem.Allocator, row: tree_project.Row, e: session.SessionEntry, row_index: usize, selected: usize, label: ?[]const u8) ![]u8 {
+    const gutter = "| " ** 6;
+    const indent = gutter[0 .. @min(row.indent, 6) * 2];
+    const text = if (e.hiddenCustom()) "[hidden custom message]" else if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}  {s}", .{
+        if (row_index == selected) "* " else if (row.on_path) ". " else "  ",
+        indent,
+        if (row.indent > 6) "+ " else "",
+        preview(e.id),
+        preview(e.role),
+        preview(label orelse ""),
+        text,
+    });
+}
+
+const TreeLabelState = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    store: *session.Store,
+    visible: []const tree_project.Row,
+    active_row: usize,
+    replacements: []?[]u8,
+
+    fn deinit(self: *TreeLabelState) void {
+        for (self.replacements) |entry| if (entry) |text| self.gpa.free(text);
+    }
+
+    fn current(context: *anyopaque, row: usize) ?[]const u8 {
+        const self: *TreeLabelState = @ptrCast(@alignCast(context));
+        return self.store.session.entries.items[self.visible[row].index].label;
+    }
+
+    fn apply(context: *anyopaque, row: usize, replacement: ?[]const u8) anyerror!picker.TreeLabelEditor.Result {
+        const self: *TreeLabelState = @ptrCast(@alignCast(context));
+        if (row >= self.visible.len) return error.InvalidPickerTree;
+        const outline_row = self.visible[row];
+        const entry = &self.store.session.entries.items[outline_row.index];
+        const text = try treeRowText(self.gpa, outline_row, entry.*, row, self.active_row, replacement);
+        errdefer self.gpa.free(text);
+        // Build the replacement row before the one atomic metadata write.
+        // A memory failure or stale archive must not leave a misleading row.
+        try self.store.bookmark(self.io, entry.id, replacement);
+        if (self.replacements[row]) |previous| self.gpa.free(previous);
+        self.replacements[row] = text;
+        return .{ .row_text = text, .stamp = entry.label_stamp };
+    }
+};
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
     if (std.mem.startsWith(u8, command, "/session ") and
         eq(std.mem.trim(u8, command["/session ".len..], " \t"), "browse")) return browseTranscript(ctx, reader);
@@ -353,7 +402,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     const entries = ctx.sess.entries.items;
     if (entries.len > 20000) return error.TooManyEntriesForPicker;
     if (tree) {
-        const view = try @import("tree.zig").outline(a, ctx.sess);
+        const view = try tree_project.outline(a, ctx.sess);
         const nodes = try a.alloc(picker.Node, entries.len);
         const labels = try a.alloc([]const u8, entries.len);
         for (view.rows, nodes, labels, 0..) |row, *node, *label, i| {
@@ -370,23 +419,33 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .bookkeeping = e.hiddenCustom() or (e.kind == .message and e.context_reset),
                 .empty_assistant = !active_tip and eq(e.role, "assistant") and !assistant_failed and std.mem.trim(u8, e.content, " \t\r\n").len == 0,
             };
-            const gutter = "| " ** 6;
-            const indent = gutter[0 .. @min(row.indent, 6) * 2];
-            const text = if (e.hiddenCustom()) "[hidden custom message]" else if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
-            label.* = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}  {s}", .{
-                if (i == view.selected) "* " else if (row.on_path) ". " else "  ",
-                indent,
-                if (row.indent > 6) "+ " else "",
-                preview(e.id),
-                preview(e.role),
-                preview(e.label orelse ""),
-                text,
-            });
+            label.* = try treeRowText(a, row, e, i, view.selected, e.label);
         }
         const configured = if (ctx.live) |live| if (live.settings) |settings| settings.tree_filter else null else null;
         const layout: picker.Layout = if (configured) |mode| .{ .tree_with_filter = .{ .nodes = nodes, .initial = mode } } else .{ .tree = nodes };
         const tree_keys: keymap.TreeBindings = if (ctx.bindings) |bindings| bindings.tree_keys else .{};
-        const chosen = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, .{ .tree = tree_keys, .moves = profileMoves(ctx) }) orelse return .handled;
+        const edit_enabled = store.path != null and ctx.sess == &store.session;
+        const replacements = try a.alloc(?[]u8, if (edit_enabled) labels.len else 0);
+        @memset(replacements, null);
+        var label_state: TreeLabelState = .{
+            .gpa = ctx.gpa,
+            .io = ctx.io,
+            .store = store,
+            .visible = view.rows,
+            .active_row = view.selected,
+            .replacements = replacements,
+        };
+        defer label_state.deinit();
+        const chosen = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, .{
+            .tree = tree_keys,
+            .moves = profileMoves(ctx),
+            .editable_tree = if (edit_enabled) .{
+                .context = &label_state,
+                .rows = labels,
+                .current = TreeLabelState.current,
+                .apply = TreeLabelState.apply,
+            } else null,
+        }) orelse return .handled;
         try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
         try render.printLine(ctx.io, "Branch selected.");
         return .{ .switched = null };

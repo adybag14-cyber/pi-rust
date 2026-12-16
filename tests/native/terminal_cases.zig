@@ -33,6 +33,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
+    .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -554,6 +555,103 @@ fn pickerMotionBindings(ctx: *Case) !void {
     try Case.contains(out, "session id=picker-motion-fixture");
     try Case.absent(out, "Branch selected.");
     try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+}
+
+fn treeLabelArchive(ctx: *Case, path: []const u8, expected: ?[]const u8) !void {
+    const t = std.testing;
+    var lines = std.mem.tokenizeScalar(u8, try ctx.read(path), '\n');
+    const header = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.InvalidFixture, .{});
+    const first = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.InvalidFixture, .{});
+    const last = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.InvalidFixture, .{});
+    try t.expect(lines.next() == null);
+    try t.expectEqualStrings("last", header.value.object.get("tipId").?.string);
+    try t.expectEqualStrings("first", first.value.object.get("id").?.string);
+    try t.expectEqualStrings("original beginning", first.value.object.get("content").?.string);
+    try t.expectEqualStrings("first", last.value.object.get("parentId").?.string);
+    try t.expectEqualStrings("original continuation", last.value.object.get("content").?.string);
+    try t.expectEqualStrings("unchanged", last.value.object.get("piZigLabel").?.string);
+    const label = first.value.object.get("piZigLabel");
+    const stamp = first.value.object.get("piZigLabelTimestamp");
+    if (expected) |text| {
+        try t.expectEqualStrings(text, label.?.string);
+        const time = stamp.?.string;
+        try t.expectEqual(@as(usize, 24), time.len);
+        try t.expect(time[10] == 'T' and time[23] == 'Z');
+    } else {
+        try t.expect(label == null);
+        try t.expect(stamp == null);
+    }
+}
+
+fn editableTreeLabels(ctx: *Case) !void {
+    const fixture =
+        \\{"type":"header","id":"tree-edit-fixture","cwd":".","tipId":"last","next_seq":3}
+        \\{"type":"message","id":"first","parentId":null,"role":"user","content":"original beginning","piZigLabel":"initial"}
+        \\{"type":"message","id":"last","parentId":"first","role":"assistant","content":"original continuation","piZigLabel":"unchanged"}
+        \\
+    ;
+    const archive = "label-edit.jsonl";
+    try ctx.write(archive, fixture);
+    const bindings = "{\"app.tree.editLabel\":\"f2\"}";
+    try ctx.write("label-edit-keys.json", bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+
+    const cancel = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .flags = &.{ "--keybindings", "label-edit-keys.json" },
+        .timeout_ms = 24000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "L" },
+            .{ .wait_for = .{ .saw = "Filter: L" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15local draft\x03" },
+            .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x1b[200~local text\r\x03another line\x1b[201~\r" },
+            .{ .wait_for = .{ .saw = "Label not changed: invalid" }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(cancel, "session id=tree-edit-fixture");
+    try Case.absent(cancel, "Branch selected.");
+    try Case.absent(cancel, "Label saved.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+
+    const apply = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "\x1b[A\x1b[108;2u" },
+            .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15fresh label\r" },
+            .{ .wait_for = .{ .saw = "first user fresh label" }, .keys = "\x03/quit\r" },
+        },
+    }));
+    try Case.contains(apply, "Label saved.");
+    try Case.absent(apply, "Branch selected.");
+    try treeLabelArchive(ctx, archive, "fresh label");
+
+    const clear = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .flags = &.{ "--keybindings", "label-edit-keys.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "\x1b[A\x1b[12~" },
+            .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15\r" },
+            .{ .wait_for = .{ .saw = "Label cleared." }, .keys = "\x03/quit\r" },
+        },
+    }));
+    try Case.absent(clear, "Branch selected.");
+    try treeLabelArchive(ctx, archive, null);
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try std.testing.expectEqualStrings(bindings, try ctx.read("label-edit-keys.json"));
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {

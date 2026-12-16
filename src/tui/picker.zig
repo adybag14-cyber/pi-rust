@@ -9,6 +9,7 @@ const Keyboard = @import("terminal.zig").Keyboard;
 const render = @import("render.zig");
 const model_search = @import("model_search.zig");
 const editor = @import("editor.zig");
+const label_field = @import("label_field.zig");
 const keymap = @import("keys.zig");
 const Key = keymap.Key;
 const lower_words = @import("model_words.zig");
@@ -175,6 +176,7 @@ const Menu = struct {
     saved: ?[]Saved = null,
     resume_keys: keymap.ResumeBindings = .{},
     tree_keys: keymap.TreeBindings = .{},
+    editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
     picker_moves: keymap.PickerMoveBindings = .{},
     can_thread: bool = false,
@@ -512,6 +514,9 @@ const Menu = struct {
         // Ctrl+U still clears an edited query rather than capturing it.
         if (key == .@"ctrl+u" and self.len != 0) return false;
         if (self.tree_keys.get(key)) |action| {
+            // Label editing needs the separate field; a direct control byte
+            // never takes that path, even with a custom profile.
+            if (action == .@"app.tree.editLabel") return false;
             // Branch navigation is a view-only gesture and never commits the
             // selected row or changes what query text can match.
             switch (action) {
@@ -534,12 +539,38 @@ const Menu = struct {
                 .@"app.tree.filter.cycleForward" => self.mode.next(self.configured_tree),
                 .@"app.tree.filter.cycleBackward" => self.mode.previous(self.configured_tree),
                 .@"app.tree.toggleLabelTimestamp" => null,
-                .@"app.tree.foldOrUp", .@"app.tree.unfoldOrDown" => unreachable,
+                .@"app.tree.foldOrUp", .@"app.tree.unfoldOrDown", .@"app.tree.editLabel" => unreachable,
             };
             if (mode) |selected_mode| self.filterTree(selected_mode) else self.show_label_times = !self.show_label_times;
             return true;
         }
         return false;
+    }
+
+    fn editLabel(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize) !void {
+        const edit = self.editable_tree orelse return;
+        const nodes = self.tree orelse return;
+        if (self.count == 0) return;
+        const row = self.matches[self.pos];
+        const existing = edit.current(edit.context, row) orelse "";
+        if (io) |channel| try hintLine(channel, width, "Edit row label | Enter save | Ctrl+U clear | Ctrl+C cancel");
+        switch (try label_field.read(a, reader, io, width, existing)) {
+            .cancelled, .unchanged => {},
+            .rejected => if (io) |channel| try hintLine(channel, width, "Label not changed: invalid or unsupported input."),
+            .value => |value| {
+                defer a.free(value);
+                const updated = edit.apply(edit.context, row, if (value.len == 0) null else value) catch {
+                    if (io) |channel| try hintLine(channel, width, "Label not changed: the local session could not be saved.");
+                    return;
+                };
+                edit.rows[row] = updated.row_text;
+                nodes[row].labeled = value.len != 0;
+                nodes[row].label_stamp = updated.stamp;
+                self.filter();
+                if (std.mem.indexOfScalar(usize, self.matches[0..self.count], row)) |position| self.pos = position;
+                if (io) |channel| try hintLine(channel, width, if (value.len == 0) "Label cleared." else "Label saved.");
+            },
+        }
     }
 
     fn hintLine(io: Io, width: usize, hint: []const u8) !void {
@@ -554,8 +585,14 @@ const Menu = struct {
         var text: Io.Writer.Allocating = .init(a);
         defer text.deinit();
         try text.writer.writeAll("Tree shortcuts:");
+        if (self.editable_tree != null) {
+            for (std.meta.tags(Key)) |key| {
+                if (self.tree_keys.get(key) == .@"app.tree.editLabel") try text.writer.print(" {s} edit label |", .{@tagName(key)});
+            }
+        }
         for (std.meta.tags(Key)) |key| {
             const action = self.tree_keys.get(key) orelse continue;
+            if (action == .@"app.tree.editLabel") continue;
             try text.writer.print(" {s} {s} |", .{ @tagName(key), action.label() });
         }
         const hint = text.written();
@@ -666,6 +703,13 @@ const Menu = struct {
                         else => .newer,
                     };
                     if (shortcut) |key| {
+                        if (self.editable_tree != null and self.tree_keys.get(key) == .@"app.tree.editLabel") {
+                            if (self.count > 0) {
+                                try self.editLabel(a, reader, io, width);
+                                first = true;
+                            }
+                            continue;
+                        }
                         if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key) or self.pickerMoveShortcut(key)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
@@ -738,9 +782,18 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
     return selectMenuWithKeys(a, io, reader, title, labels, initial, layout, .{ .tree = tree_keys });
 }
 
+pub const TreeLabelEditor = struct {
+    pub const Result = struct { row_text: []const u8, stamp: ?[24]u8 };
+    context: *anyopaque,
+    rows: [][]const u8,
+    current: *const fn (*anyopaque, usize) ?[]const u8,
+    apply: *const fn (*anyopaque, usize, ?[]const u8) anyerror!Result,
+};
+
 pub const PickerKeys = struct {
     tree: keymap.TreeBindings = .{},
     moves: keymap.PickerMoveBindings = .{},
+    editable_tree: ?TreeLabelEditor = null,
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
@@ -749,6 +802,9 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .tree_with_filter => |selection| selection.nodes,
         else => null,
     };
+    if (bindings.editable_tree) |edit| {
+        if (tree == null or edit.rows.len != labels.len or @intFromPtr(edit.rows.ptr) != @intFromPtr(labels.ptr)) return error.InvalidPickerTree;
+    }
     const configured_tree = layout == .tree_with_filter;
     const saved = if (layout == .saved) layout.saved.rows else null;
     if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
@@ -806,6 +862,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .saved = saved,
         .resume_keys = if (layout == .saved) layout.saved.keys else .{},
         .tree_keys = bindings.tree,
+        .editable_tree = bindings.editable_tree,
         .picker_moves = bindings.moves,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .can_thread = layout == .saved and layout.saved.can_thread,
@@ -836,6 +893,8 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel"
     else if (checked != null)
         "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
+    else if (menu.editable_tree != null and menu.tree_keys.isDefault())
+        "Filter | Shift+L (encoded) edit label | Enter select | Ctrl+C cancel"
     else if (menu.picker_moves.isDefault())
         "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
     else
