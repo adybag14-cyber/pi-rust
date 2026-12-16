@@ -343,6 +343,8 @@ pub const PickerMove = enum {
     @"tui.select.down",
     @"tui.select.pageUp",
     @"tui.select.pageDown",
+    @"tui.select.confirm",
+    @"tui.select.cancel",
 };
 
 const PickerMoveMap = [keys.len]?PickerMove;
@@ -529,6 +531,14 @@ pub const Bindings = struct {
                     continue;
                 }
                 if (picker_move) |movement| {
+                    if (movement == .@"tui.select.confirm" or movement == .@"tui.select.cancel") {
+                        // Add only explicit function-key choices. The reserved
+                        // raw Enter and Ctrl+C/EOF paths are not rebound.
+                        switch (key) {
+                            .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownPickerMovementKey,
+                        }
+                    }
                     switch (key) {
                         .up, .down, .pageUp, .pageDown, .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                         else => return error.UnknownPickerMovementKey,
@@ -585,6 +595,23 @@ test "tree label shortcut is isolated to encoded Shift+L or function keys" {
     try t.expect(removed.tree_keys.get(.@"shift+l") == null);
     try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"ctrl+a\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"pi.help\":\"shift+l\"}"));
+}
+
+test "picker confirmation and cancellation accept explicit alternate function keys" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a, "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":[\"f7\",\"f8\"],\"pi.help\":\"f6\"}");
+    try t.expectEqual(PickerMove.@"tui.select.confirm", map.picker_moves.get(.f6).?);
+    try t.expectEqual(PickerMove.@"tui.select.cancel", map.picker_moves.get(.f7).?);
+    try t.expectEqual(PickerMove.@"tui.select.cancel", map.picker_moves.get(.f8).?);
+    try t.expectEqualStrings("/help", map.lookup(.f6).?);
+    const unbound = try Bindings.parse(a, "{\"tui.select.confirm\":[],\"tui.select.cancel\":[]}");
+    try t.expect(unbound.picker_moves.isDefault());
+    try t.expectError(error.UnknownPickerMovementKey, Bindings.parse(a, "{\"tui.select.confirm\":\"up\"}"));
+    try t.expectError(error.UnknownPickerMovementKey, Bindings.parse(a, "{\"tui.select.cancel\":\"pageDown\"}"));
+    try t.expectError(error.DuplicatePickerMovementKey, Bindings.parse(a, "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f6\"}"));
 }
 
 test "generic picker movement keys stay local and preserve explicit commit controls" {
