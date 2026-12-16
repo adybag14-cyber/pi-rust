@@ -38,6 +38,17 @@ pub const Key = enum {
     @"alt+right",
     @"alt+up",
     @"alt+down",
+    up,
+    down,
+    pageUp,
+    pageDown,
+
+    pub fn isPickerMovement(self: Key) bool {
+        return switch (self) {
+            .up, .down, .pageUp, .pageDown => true,
+            else => false,
+        };
+    }
 
     pub fn isScopeMovement(self: Key) bool {
         return self == .@"alt+up" or self == .@"alt+down";
@@ -71,6 +82,10 @@ pub const Key = enum {
             .{ "1;3C", .@"alt+right" },
             .{ "1;3A", .@"alt+up" },
             .{ "1;3B", .@"alt+down" },
+            .{ "A", .up },
+            .{ "B", .down },
+            .{ "5~", .pageUp },
+            .{ "6~", .pageDown },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -318,12 +333,42 @@ pub const ModelScopeBindings = struct {
     }
 };
 
+pub const PickerMove = enum {
+    @"tui.select.up",
+    @"tui.select.down",
+    @"tui.select.pageUp",
+    @"tui.select.pageDown",
+};
+
+const PickerMoveMap = [keys.len]?PickerMove;
+const picker_move_defaults: PickerMoveMap = blk: {
+    var values = [_]?PickerMove{null} ** keys.len;
+    values[@intFromEnum(Key.up)] = .@"tui.select.up";
+    values[@intFromEnum(Key.down)] = .@"tui.select.down";
+    values[@intFromEnum(Key.pageUp)] = .@"tui.select.pageUp";
+    values[@intFromEnum(Key.pageDown)] = .@"tui.select.pageDown";
+    break :blk values;
+};
+
+pub const PickerMoveBindings = struct {
+    values: PickerMoveMap = picker_move_defaults,
+
+    pub fn get(self: PickerMoveBindings, key: Key) ?PickerMove {
+        return self.values[@intFromEnum(key)];
+    }
+
+    pub fn isDefault(self: PickerMoveBindings) bool {
+        return std.meta.eql(self.values, picker_move_defaults);
+    }
+};
+
 pub const Bindings = struct {
     bindings: Map = defaults,
     editing: [keys.len]?Edit = @splat(null),
     resume_keys: ResumeBindings = .{},
     tree_keys: TreeBindings = .{},
     scope_keys: ModelScopeBindings = .{},
+    picker_moves: PickerMoveBindings = .{},
 
     pub fn gesture(self: *const Bindings, key: Key) ?Edit {
         return self.editing[@intFromEnum(key)];
@@ -370,6 +415,7 @@ pub const Bindings = struct {
         var resume_selections = [_]?ResumeAction{null} ** keys.len;
         var tree_selections = [_]?TreeAction{null} ** keys.len;
         var scope_selections = [_]?ModelScopeAction{null} ** keys.len;
+        var picker_assignments = [_]?PickerMove{null} ** keys.len;
         var result: Bindings = .{};
         var it = root.object.iterator();
         while (it.next()) |field| {
@@ -378,7 +424,13 @@ pub const Bindings = struct {
             const resume_action = std.meta.stringToEnum(ResumeAction, field.key_ptr.*);
             const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
             const scope_action = std.meta.stringToEnum(ModelScopeAction, field.key_ptr.*);
-            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null) return error.UnknownEditorAction;
+            const picker_move = std.meta.stringToEnum(PickerMove, field.key_ptr.*);
+            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and picker_move == null) return error.UnknownEditorAction;
+            if (picker_move) |movement| {
+                for (&result.picker_moves.values) |*entry| {
+                    if (entry.* == movement) entry.* = null;
+                }
+            }
             if (scope_action) |scope_mapping| {
                 for (&result.scope_keys.values) |*entry| {
                     if (entry.* == scope_mapping) entry.* = null;
@@ -463,7 +515,16 @@ pub const Bindings = struct {
                     scope_selections[index] = scope_mapping;
                     continue;
                 }
-                if (key.isTreeBranchChord() or key.isScopeMovement()) return error.UnknownEditorKey;
+                if (picker_move) |movement| {
+                    switch (key) {
+                        .up, .down, .pageUp, .pageDown, .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                        else => return error.UnknownPickerMovementKey,
+                    }
+                    if (picker_assignments[index] != null) return error.DuplicatePickerMovementKey;
+                    picker_assignments[index] = movement;
+                    continue;
+                }
+                if (key.isTreeBranchChord() or key.isScopeMovement() or key.isPickerMovement()) return error.UnknownEditorKey;
                 switch (key) {
                     .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t" => return error.UnknownEditorKey,
                     else => {},
@@ -486,9 +547,40 @@ pub const Bindings = struct {
         for (scope_selections, &result.scope_keys.values) |action, *dest| {
             if (action) |item| dest.* = item;
         }
+        for (picker_assignments, &result.picker_moves.values) |movement, *dest| {
+            if (movement) |item| dest.* = item;
+        }
         return result;
     }
 };
+
+test "generic picker movement keys stay local and preserve explicit commit controls" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a,
+        \\{"tui.select.up":"f3","tui.select.down":[],"tui.select.pageUp":["f4","pageUp"],
+        \\"app.tree.filter.userOnly":"f3","app.models.reorderUp":"f3","pi.help":"f3"}
+    );
+    try t.expectEqual(PickerMove.@"tui.select.up", map.picker_moves.get(.f3).?);
+    try t.expectEqual(PickerMove.@"tui.select.pageUp", map.picker_moves.get(.f4).?);
+    try t.expect(map.picker_moves.get(Key.sequence("A").?) == null);
+    try t.expect(map.picker_moves.get(Key.sequence("B").?) == null);
+    try t.expectEqual(PickerMove.@"tui.select.pageDown", map.picker_moves.get(Key.sequence("6~").?).?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.userOnly", map.tree_keys.get(.f3).?);
+    try t.expectEqual(ModelScopeAction.@"app.models.reorderUp", map.scope_keys.get(.f3).?);
+    try t.expectEqualStrings("/help", map.lookup(.f3).?);
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"tui.select.pageDown":"ctrl+c"}
+    ));
+    try t.expectError(error.UnknownPickerMovementKey, Bindings.parse(a,
+        \\{"tui.select.down":"ctrl+s"}
+    ));
+    try t.expectError(error.DuplicatePickerMovementKey, Bindings.parse(a,
+        \\{"tui.select.up":"f3","tui.select.pageDown":"f3"}
+    ));
+}
 
 test "scoped model bindings are local, replace defaults and cannot steal apply or cancel" {
     const t = std.testing;

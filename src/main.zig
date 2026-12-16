@@ -948,7 +948,7 @@ fn selectSession(
         const keys = try tui.keys.Bindings.load(gpa, io, keybindings_path);
         try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
         defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
-        const choice = coding.pickers.savedSession(gpa, io, reader, sessions, parent_hints, keys.resume_keys) catch |err| switch (err) {
+        const choice = coding.pickers.savedSessionWithMoves(gpa, io, reader, sessions, parent_hints, keys.resume_keys, keys.picker_moves) catch |err| switch (err) {
             error.PickerUnavailable => break :select,
             else => return err,
         };
