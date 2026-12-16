@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
+    .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -465,6 +466,56 @@ fn treeLabelTimes(ctx: *Case) !void {
     try Case.contains(view, "[0/0] all +label time Filter: 2026-01-02");
     try Case.absent(view, "2026-02-30");
     try Case.absent(view, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(name));
+}
+
+fn treeBranchChords(ctx: *Case) !void {
+    // Native preorder puts the active subtree first, before its older sibling.
+    const fixture =
+        \\{"type":"header","id":"tree-branch-keys","cwd":".","tipId":"turn-four","next_seq":6}
+        \\{"type":"message","id":"turn-one","parentId":null,"role":"user","content":"navigation root"}
+        \\{"type":"message","id":"sibling","parentId":"turn-one","role":"assistant","content":"different branch"}
+        \\{"type":"message","id":"turn-two","parentId":"turn-one","role":"user","content":"navigation segment start"}
+        \\{"type":"message","id":"turn-three","parentId":"turn-two","role":"assistant","content":"navigation interior"}
+        \\{"type":"message","id":"turn-four","parentId":"turn-three","role":"assistant","content":"navigation child"}
+        \\
+    ;
+    const name = "tree-branch-keys.jsonl";
+    try ctx.write(name, fixture);
+    try ctx.write("tree-branch-keymap.json",
+        \\{"app.tree.foldOrUp":"f7","app.tree.unfoldOrDown":"f8","pi.help":"f7"}
+    );
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const default = try checkTerm(try terminal.run(ctx, .{
+        .session = name,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter:" }, .keys = "\x1b[1;5D" },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter:" }, .keys = "\x1b[1;3D" },
+            .{ .wait_for = .{ .saw = "[2/3] all Filter:" }, .keys = "\x1b[1;5C" },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter:" }, .keys = "\x1b[1;3C" },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter:" }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(default, "session id=tree-branch-keys");
+    try Case.absent(default, "Branch selected.");
+    const rebound = try checkTerm(try terminal.run(ctx, .{
+        .session = name,
+        .flags = &.{ "--keybindings", "tree-branch-keymap.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter:" }, .keys = "\x1b[18~" },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter:" }, .keys = "\x1b[18~" },
+            .{ .wait_for = .{ .saw = "[2/3] all Filter:" }, .keys = "\x1b[1;3C\x1b[19~" },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter:" }, .keys = "no-such-branch" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: no-such-branch" }, .keys = "\x1b[18~\x1b[19~\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(rebound, "session id=tree-branch-keys");
+    try Case.absent(rebound, "Branch selected.");
     try std.testing.expectEqualStrings(fixture, try ctx.read(name));
 }
 
