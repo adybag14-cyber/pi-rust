@@ -15,6 +15,7 @@ pub const cases = .{
     .{ "test_live_rpc_steering_and_follow_up", steering },
     .{ "test_live_rpc_cooperative_abort", abort },
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
+    .{ "test_live_cancelled_retry_emits_single_aborted_settlement", settleRetry },
 };
 
 fn steering(ctx: *Case) !void {
@@ -130,6 +131,14 @@ fn run(ctx: *Case, cancel: bool) !void {
 }
 
 fn stopRetry(ctx: *Case) !void {
+    try retryCancellation(ctx, false);
+}
+
+fn settleRetry(ctx: *Case) !void {
+    try retryCancellation(ctx, true);
+}
+
+fn retryCancellation(ctx: *Case, settlement: bool) !void {
     var fixture: Endpoint = undefined;
     const url = try fixture.create(ctx, &.{
         .{ .status = 429, .body = "{}" },
@@ -137,7 +146,8 @@ fn stopRetry(ctx: *Case) !void {
     });
     defer fixture.destroy();
     var live: Live = undefined;
-    try start(&live, ctx, url, &.{ "--retry-delay-ms", "10000", "--no-session" });
+    const base = [_][]const u8{ "--retry-delay-ms", "10000", "--no-session" };
+    try start(&live, ctx, url, if (settlement) &(base ++ [_][]const u8{"--agent-settled"}) else &base);
     defer live.release();
     try live.send("{\"type\":\"set_auto_retry\",\"enabled\":true}\n{\"type\":\"prompt\",\"message\":\"test\"}\n");
     _ = try live.through("type", "auto_retry_start");
@@ -153,5 +163,17 @@ fn stopRetry(ctx: *Case) !void {
     const ends = try ctx.pick(try ctx.jsonLines(result.stdout), "type", "agent_end");
     try expect(ends.len == 1);
     try eql("RetryCancelled", try text(ends[0], "error"));
+    const rows = try ctx.jsonLines(result.stdout);
+    const terminal = try ctx.pick(rows, "type", "agent_settled");
+    if (settlement) {
+        try expect(terminal.len == 1);
+        try expect(!(try truth(ends[0], "willRetry")));
+        try ctx.expectJson("{\"type\":\"agent_settled\",\"aborted\":true}", terminal[0]);
+        for (rows, 0..) |row, i| {
+            if (!Case.eql(try text(row, "type"), "agent_end")) continue;
+            try expect(i + 1 < rows.len);
+            try eql("agent_settled", try text(rows[i + 1], "type"));
+        }
+    } else try expect(terminal.len == 0);
     try expect((try fixture.finish()).len == 1);
 }

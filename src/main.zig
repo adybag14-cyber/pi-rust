@@ -517,7 +517,7 @@ fn start(init: std.process.Init) !void {
         .provider = vendor,
         .max_turns = max_turns,
         .retry = settings.retry,
-        .request_timeout_ms = cli.request_timeout_ms,
+        .request_timeout_ms = cli.request_timeout_ms orelse settings.request_timeout_ms,
         .interruptible_requests = cli.rpc_async,
         .auto_compact = cli.auto_compact orelse settings.auto_compaction,
         .compaction = settings.compaction,
@@ -599,6 +599,7 @@ fn start(init: std.process.Init) !void {
             .concurrent = cli.rpc_async,
             .allow_shell = cli.rpc_shell,
             .tool_call_deltas = cli.tool_call_deltas,
+            .agent_settled = cli.agent_settled,
         };
         defer server.deinit();
         if (cli.event_format == .pi) return server.printSequence(arena, prompts);
@@ -648,8 +649,12 @@ fn start(init: std.process.Init) !void {
     defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
     if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
     defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
-    try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
-    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
+    switch (settings.startup) {
+        .full => try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len),
+        .header => try tui.render.renderVersion(io, config.version),
+        .quiet => {},
+    }
+    if (settings.startup != .quiet) try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
     var foreground = tui.input.Foreground{ .reader = prompt_reader };
     if (fullscreen and provider != .mock) {

@@ -191,6 +191,13 @@ fn preview(bytes: []const u8, limit: usize) []const u8 {
     return bytes[0..end];
 }
 
+pub fn renderVersion(io: Io, version: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, " coding agent {s}", .{version});
+    try styled(io, palette.accent, "pi (pi-zig)");
+    try printLine(io, line);
+}
+
 pub fn renderHeader(io: Io, version: []const u8, context_count: usize, skills_count: usize) !void {
     var buf: [512]u8 = undefined;
     const line = try std.fmt.bufPrint(&buf, " coding agent {s}  context={d} skills={d}", .{

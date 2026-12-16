@@ -82,6 +82,7 @@ pub const Args = struct {
     verbose: bool = false,
     stream: bool = false,
     tool_call_deltas: bool = false,
+    agent_settled: bool = false,
     rpc_async: bool = false,
     rpc_shell: bool = false,
     approve: ?bool = null,
@@ -436,6 +437,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.rpc_shell = true;
         } else if (std.mem.eql(u8, arg, "--rpc-async")) {
             result.rpc_async = true;
+        } else if (std.mem.eql(u8, arg, "--agent-settled")) {
+            result.agent_settled = true;
         } else if (std.mem.eql(u8, arg, "--tool-call-deltas")) {
             result.tool_call_deltas = true;
         } else if (std.mem.eql(u8, arg, "--stream")) {
@@ -484,6 +487,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         result.export_path != null or result.archive_path != null)) return error.ExpectedModelList;
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
+    if (result.agent_settled and result.mode != .rpc and result.event_format != .pi) return error.ExpectedPiEventMode;
     if (result.tool_call_deltas and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
         return error.ExpectedPiStream;
     if ((result.rpc_async or result.rpc_shell) and result.mode != .rpc) return error.ExpectedRpcMode;
@@ -620,6 +624,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --model-search STYLE       With --list-models: list (table), selector or scope (ranked)
         \\  --explain-model REFERENCE  Inspect a local ID/provider match without selecting a client
         \\  --stream                   Incremental provider text (SSE)
+        \\  --agent-settled            Emit final agent_settled after agent_end (typed RPC/Pi events)
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --rpc-shell                Allow direct local RPC shell requests (off by default)
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
