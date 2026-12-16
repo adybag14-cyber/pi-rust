@@ -51,6 +51,36 @@ extern "kernel32" fn ReadFile(file: H, bytes: [*]u8, len: u32, read: *u32, overl
 extern "kernel32" fn WriteFile(file: H, bytes: [*]const u8, len: u32, sent: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
+const MixedKey = extern struct {
+    down: i32,
+    repeat: u16,
+    vk: u16,
+    scan: u16,
+    scalar: u16,
+    controls: u32,
+};
+const MixedRecord = extern struct { kind: u16, key: MixedKey };
+comptime {
+    if (@sizeOf(MixedRecord) != 20 or @offsetOf(MixedRecord, "key") != 4) @compileError("Unexpected Windows INPUT_RECORD ABI");
+}
+extern "kernel32" fn GetConsoleMode(handle: H, mode: *u32) callconv(.winapi) i32;
+extern "kernel32" fn GetFileType(handle: H) callconv(.winapi) u32;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) H;
+extern "kernel32" fn DuplicateHandle(src: H, handle: H, dst: H, copy: *H, access: u32, inherit: i32, flags: u32) callconv(.winapi) i32;
+extern "kernel32" fn WriteConsoleInputW(handle: H, records: [*]const MixedRecord, n: u32, done: *u32) callconv(.winapi) i32;
+extern "kernel32" fn PeekConsoleInputW(handle: H, records: [*]MixedRecord, n: u32, done: *u32) callconv(.winapi) i32;
+
+const mixed_fixture_marker = "owned-mixed-stdio-fixture";
+const mixed_fixture_witness = "Pi native tests: private ConPTY only\n";
+const mixed_driver_flag = "--fixture-windows-mixed-stdio";
+const mixed_attest_flag = "--fixture-windows-attest-handles";
+const mixed_attest_line = "verified tty-input pipe-output\n";
+const mixed_complete_line = "verified mixed console output and unchanged input";
+const mixed_poison: MixedRecord = .{
+    .kind = 1,
+    .key = .{ .down = 1, .repeat = 1, .vk = 0x5a, .scan = 0, .scalar = 'z', .controls = 0 },
+};
+
 const wait_object = 0;
 const wait_timeout = 258;
 const broken_pipe = 109;
@@ -158,8 +188,12 @@ fn launch(ctx: *const Case, console: H, options: Options) !ProcInfo {
     try args.appendSlice(ctx.a, &.{ "--tui-mode", "fullscreen" });
     try args.appendSlice(ctx.a, options.flags);
 
-    const command = try commandLine(ctx, args.items);
-    const executable = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.binary);
+    return launchConsoleArgs(ctx, console, ctx.binary, args.items);
+}
+
+fn launchConsoleArgs(ctx: *const Case, console: H, binary: []const u8, args: []const []const u8) !ProcInfo {
+    const command = try commandLine(ctx, args);
+    const executable = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, binary);
     const cwd = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.root);
     const environment = try environmentBlock(ctx);
 
@@ -187,7 +221,7 @@ fn launch(ctx: *const Case, console: H, options: Options) !ProcInfo {
     return info;
 }
 
-fn drain(ctx: *Case, pipe: H, output: *std.ArrayList(u8), discard: bool) !bool {
+fn drain(ctx: *const Case, pipe: H, output: *std.ArrayList(u8), discard: bool) !bool {
     var ready: u32 = 0;
     if (PeekNamedPipe(pipe, null, 0, null, &ready, null) == 0) {
         return switch (GetLastError()) {
@@ -234,8 +268,14 @@ fn closeAndDrain(ctx: *Case, console: H, output_pipe: *?H, output: *std.ArrayLis
     return error.PseudoConsoleTailTimeout;
 }
 
-pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std.process.Child.Term } {
-    var drive = try driving.Drive.init(ctx.io, options);
+const ConsoleResult = struct { output: []const u8, term: std.process.Child.Term };
+
+pub fn run(ctx: *Case, options: Options) !ConsoleResult {
+    return runConsole(ctx, options, false);
+}
+
+fn runConsole(ctx: *Case, options: Options, mixed: bool) !ConsoleResult {
+    var drive: ?driving.Drive = if (mixed) null else try driving.Drive.init(ctx.io, options);
     var input = try Pipe.create();
     defer input.close();
     var output = try Pipe.create();
@@ -252,7 +292,10 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
         closeAndDrain(ctx, console, &output.read, &capture, false) catch {};
     };
 
-    const child = try launch(ctx, console, options);
+    const child = if (mixed)
+        try launchConsoleArgs(ctx, console, ctx.runner, &.{ ctx.runner, mixed_driver_flag, ctx.binary })
+    else
+        try launch(ctx, console, options);
     defer _ = CloseHandle(child.thread);
     defer _ = CloseHandle(child.process);
     var exited = false;
@@ -263,20 +306,22 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
     const deadline = proc.now(ctx.io, options.timeout_ms);
     while (!proc.expired(ctx.io, deadline)) {
         const chunk = try drain(ctx, output.read.?, &capture, false);
-        if (try drive.next(ctx.io, capture.items, true, true)) |keys| {
-            if (drive.takeResize()) |next| {
-                const result = ResizePseudoConsole(console, .{ .x = @intCast(next.columns), .y = @intCast(next.rows) });
-                if (result != 0) return error.PseudoConsoleResizeFailed;
+        if (drive) |*driver| {
+            if (try driver.next(ctx.io, capture.items, true, true)) |keys| {
+                if (driver.takeResize()) |next| {
+                    const result = ResizePseudoConsole(console, .{ .x = @intCast(next.columns), .y = @intCast(next.rows) });
+                    if (result != 0) return error.PseudoConsoleResizeFailed;
+                }
+                var count: u32 = 0;
+                if (WriteFile(input.write.?, keys.ptr, @intCast(keys.len), &count, null) == 0 or count != keys.len)
+                    return error.PseudoConsoleWriteFailed;
+                try driver.written(ctx.io, count, capture.items.len);
             }
-            var count: u32 = 0;
-            if (WriteFile(input.write.?, keys.ptr, @intCast(keys.len), &count, null) == 0 or count != keys.len)
-                return error.PseudoConsoleWriteFailed;
-            try drive.written(ctx.io, count, capture.items.len);
         }
         switch (WaitForSingleObject(child.process, 0)) {
             wait_object => {
                 exited = true;
-                if (!drive.complete()) return error.PseudoConsoleExitedBeforeInput;
+                if (drive) |driver| if (!driver.complete()) return error.PseudoConsoleExitedBeforeInput;
                 var code: u32 = 0;
                 if (GetExitCodeProcess(child.process, &code) == 0) return error.PseudoConsoleStatusFailed;
                 drop(&input.write);
@@ -291,6 +336,168 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
         if (!chunk) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
     }
     return error.PseudoConsoleFixtureTimedOut;
+}
+
+/// Used by the private integration binary only; never linked into Pi.
+pub fn attestMixedFixture(io: Io) !void {
+    const input = GetStdHandle(stdin_id) orelse return error.ExpectedFixtureInput;
+    const output = GetStdHandle(out_id) orelse return error.ExpectedFixtureOutput;
+    const err = GetStdHandle(err_id) orelse return error.ExpectedFixtureOutput;
+    var mode: u32 = 0;
+    if (GetConsoleMode(input, &mode) == 0 or GetConsoleMode(output, &mode) != 0 or GetConsoleMode(err, &mode) != 0 or
+        GetFileType(output) != 3 or GetFileType(err) != 3) return error.UnprovenMixedFixture;
+    try Io.File.stdout().writeStreamingAll(io, mixed_attest_line);
+}
+
+fn fixtureConsoleMode(h: H) !u32 {
+    var mode: u32 = 0;
+    if (GetConsoleMode(h, &mode) == 0) return error.ExpectedFixtureConsole;
+    return mode;
+}
+
+fn checkFixtureInput(h: H, initial: u32) !void {
+    if (try fixtureConsoleMode(h) != initial) return error.FixtureConsoleModeChanged;
+    var records: [32]MixedRecord = undefined;
+    var count: u32 = 0;
+    if (PeekConsoleInputW(h, &records, records.len, &count) == 0 or count > records.len)
+        return error.FixtureConsolePeekFailed;
+    for (records[0..count]) |r| {
+        if (r.kind == mixed_poison.kind and r.key.down == 1 and r.key.scalar == mixed_poison.key.scalar and r.key.vk == mixed_poison.key.vk) return;
+    }
+    return error.FixtureInputWasConsumed;
+}
+
+const MixedCapture = struct { status: u32, stdout: []const u8, stderr: []const u8 };
+
+fn collectMixed(ctx: *const Case, input: H, args: []const []const u8) !MixedCapture {
+    if (args.len == 0 or !(Case.eql(args[0], ctx.runner) or Case.eql(args[0], ctx.binary))) return error.UnexpectedFixtureBinary;
+    var output = try Pipe.create();
+    defer output.close();
+    var errors = try Pipe.create();
+    defer errors.close();
+
+    const current = GetCurrentProcess();
+    var stdin_copy: H = undefined;
+    // Duplicate only the private pseudoconsole input into this same process.
+    if (DuplicateHandle(current, input, current, &stdin_copy, 0, 1, 2) == 0) return error.FixtureConsoleDuplicateFailed;
+    defer _ = CloseHandle(stdin_copy);
+    _ = try fixtureConsoleMode(stdin_copy);
+    var inherit = [_]H{ stdin_copy, output.write.?, errors.write.? };
+    for (inherit[1..]) |h| if (SetHandleInformation(h, 1, 1) == 0) return error.FixtureHandleSetup;
+
+    var size: usize = 0;
+    _ = InitializeProcThreadAttributeList(null, 1, 0, &size);
+    if (size == 0 or size > 4096) return error.FixtureAttributeSize;
+    const mem = try ctx.a.alignedAlloc(u8, .of(usize), size);
+    if (InitializeProcThreadAttributeList(mem.ptr, 1, 0, &size) == 0) return error.FixtureAttributeInit;
+    defer DeleteProcThreadAttributeList(mem.ptr);
+    if (UpdateProcThreadAttribute(mem.ptr, 0, 0x00020002, &inherit, @sizeOf(@TypeOf(inherit)), null, null) == 0)
+        return error.FixtureAttributeSet;
+    const startup: StartupEx = .{
+        .startup = .{ .cb = @sizeOf(StartupEx), .flags = 0x100, .stdin = inherit[0], .stdout = inherit[1], .stderr = inherit[2] },
+        .attrs = mem.ptr,
+    };
+    const exe = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, args[0]);
+    const line = try commandLine(ctx, args);
+    const cwd = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.root);
+    const env = try environmentBlock(ctx);
+    var child: ProcInfo = undefined;
+    // Do not detach or create another terminal. The child shares only this
+    // previously-created fixture console while stdout and stderr are pipes.
+    if (CreateProcessW(exe, line, null, null, 1, startup_extended | environment_unicode, env.ptr, cwd, &startup.startup, &child) == 0)
+        return error.FixtureMixedCreateFailed;
+    defer _ = CloseHandle(child.thread);
+    defer _ = CloseHandle(child.process);
+    var exited = false;
+    defer if (!exited) {
+        _ = TerminateProcess(child.process, 125);
+        _ = WaitForSingleObject(child.process, 2000);
+    };
+    drop(&output.write);
+    drop(&errors.write);
+    var stdout: std.ArrayList(u8) = .empty;
+    var stderr: std.ArrayList(u8) = .empty;
+    const deadline = proc.now(ctx.io, 2300);
+    while (!proc.expired(ctx.io, deadline)) {
+        const a = drain(ctx, output.read.?, &stdout, false) catch return error.FixtureMixedCaptureFailed;
+        const b = drain(ctx, errors.read.?, &stderr, false) catch return error.FixtureMixedCaptureFailed;
+        if (stdout.items.len > 16 * 1024 or stderr.items.len > 16 * 1024) return error.FixtureMixedOutputLimit;
+        switch (WaitForSingleObject(child.process, 0)) {
+            wait_object => {
+                exited = true;
+                var status: u32 = 0;
+                if (GetExitCodeProcess(child.process, &status) == 0) return error.FixtureMixedStatus;
+                while (true) {
+                    const x = try drain(ctx, output.read.?, &stdout, false);
+                    const y = try drain(ctx, errors.read.?, &stderr, false);
+                    if (proc.expired(ctx.io, deadline) or stdout.items.len > 16 * 1024 or stderr.items.len > 16 * 1024)
+                        return error.FixtureMixedOutputLimit;
+                    if (!x and !y) break;
+                }
+                return .{ .status = status, .stdout = stdout.items, .stderr = stderr.items };
+            },
+            wait_timeout => {},
+            else => return error.FixtureMixedWait,
+        }
+        if (!a and !b) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+    }
+    return error.FixtureMixedTimeout;
+}
+
+pub fn runMixedFixture(init: std.process.Init, raw: []const []const u8) !void {
+    if (raw.len != 3 or !Case.eql(raw[1], mixed_driver_flag)) return error.MixedFixtureOnly;
+    const a = init.arena.allocator();
+    const io = init.io;
+    const dir = Io.Dir.cwd();
+    const root = try dir.realPathFileAlloc(io, ".", a);
+    const home = try dir.realPathFileAlloc(io, init.environ_map.get("HOME") orelse return error.MixedFixtureOnly, a);
+    const binary = try dir.realPathFileAlloc(io, raw[2], a);
+    const runner = try dir.realPathFileAlloc(io, raw[0], a);
+    if (!std.ascii.eqlIgnoreCase(root, home) or !std.ascii.eqlIgnoreCase(std.fs.path.basename(binary), "pi.exe") or
+        !std.ascii.eqlIgnoreCase(std.fs.path.basename(runner), "pi-native-cli-tests.exe")) return error.MixedFixtureOnly;
+    const ctx: Case = .{ .a = a, .io = io, .root = root, .dir = dir, .binary = binary, .runner = runner, .env = init.environ_map.* };
+    if (!Case.eql(try ctx.read(mixed_fixture_marker), mixed_fixture_witness)) return error.MixedFixtureOnly;
+    const input = GetStdHandle(stdin_id) orelse return error.ExpectedFixtureInput;
+    const initial = try fixtureConsoleMode(input);
+    var count: u32 = 0;
+    const records = [_]MixedRecord{mixed_poison};
+    if (WriteConsoleInputW(input, &records, 1, &count) == 0 or count != 1)
+        return error.FixtureConsoleInputFailed;
+    try checkFixtureInput(input, initial);
+    const attest = try collectMixed(&ctx, input, &.{ runner, mixed_attest_flag });
+    if (attest.status != 0 or !Case.eql(attest.stdout, mixed_attest_line) or attest.stderr.len != 0)
+        return error.UnprovenMixedFixture;
+    try checkFixtureInput(input, initial);
+
+    const common = &[_][]const u8{ binary, "--offline", "--mock-script", try ctx.path("answers.json"), "--no-session" };
+    for ([_]struct { []const []const u8, bool }{
+        .{ &.{"prompt"}, true },
+        .{ &.{ "--mode", "text", "prompt" }, true },
+        .{ &.{}, false },
+    }) |row| {
+        const args = try std.mem.concat(a, []const u8, &.{ common, row[0] });
+        const result = try collectMixed(&ctx, input, args);
+        if (row[1]) {
+            if (result.status != 0 or !Case.eql(result.stdout, "only the answer\n") or result.stderr.len != 0)
+                return error.MismatchedFixtureAnswer;
+        } else {
+            if (result.status == 0 or result.stdout.len != 0) return error.UnexpectedFixturePromptFallback;
+            try Case.contains(result.stderr, "ExpectedPrompt");
+        }
+        try checkFixtureInput(input, initial);
+    }
+    try Io.File.stdout().writeStreamingAll(io, mixed_complete_line ++ "\n");
+}
+
+pub fn testRedirectedOutput(ctx: *Case) !void {
+    try ctx.write(mixed_fixture_marker, mixed_fixture_witness);
+    try ctx.answers(&.{"only the answer"});
+    const report = try runConsole(ctx, .{ .timeout_ms = 14_000 }, true);
+    if (report.term != .exited or report.term.exited != 0) {
+        std.debug.print("mixed stdio fixture result: {s}\n", .{report.output});
+        return error.MixedFixtureExited;
+    }
+    try Case.contains(report.output, mixed_complete_line);
 }
 
 /// Exercise the same already-broken stdout relation as the legacy fixture.
