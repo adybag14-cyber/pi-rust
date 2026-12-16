@@ -121,6 +121,30 @@ pub fn writeAll(io: Io, bytes: []const u8) !void {
     try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
+/// Optional fullscreen display only. The two protocol messages are
+/// fixed, with no model/tool/label text or terminal reply parsing.
+pub const TurnProgress = struct {
+    const active = "\x1b]9;4;3\x07";
+    const clear = "\x1b]9;4;0\x07";
+    channel: ?Io = null,
+
+    pub fn begin(io: Io, enabled: bool) TurnProgress {
+        if (!enabled) return .{};
+        writeAll(io, active) catch {
+            writeAll(io, clear) catch {};
+            return .{};
+        };
+        return .{ .channel = io };
+    }
+
+    pub fn finish(self: *TurnProgress) void {
+        const io = self.channel orelse return;
+        self.channel = null;
+        // Status decoration cannot prevent the real error or reply.
+        writeAll(io, clear) catch {};
+    }
+};
+
 pub fn safeText(writer: *Io.Writer, bytes: []const u8) !void {
     var start: usize = 0;
     var i: usize = 0;

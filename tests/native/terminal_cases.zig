@@ -9,6 +9,7 @@ const Endpoint = @import("loopback.zig");
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
+    .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
@@ -1052,6 +1053,42 @@ fn stripSgr(ctx: *Case, transcript: []const u8) ![]const u8 {
     return text.items;
 }
 
+const progress_active = "\x1b]9;4;3\x07";
+const progress_clear = "\x1b]9;4;0\x07";
+
+fn terminalProgress(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const path = "agent/settings.json";
+    const opt_out = "{\"terminal\":{\"showTerminalProgress\":false}}";
+    const opt_in = "{\"terminal\":{\"showTerminalProgress\":true}}";
+    const text = "local progress fixture answer";
+    try ctx.answers(&.{text});
+
+    try ctx.write(path, opt_out);
+    const inactive = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true }));
+    try Case.contains(inactive, text);
+    try Case.absent(inactive, "\x1b]9;4;");
+
+    try ctx.write(path, opt_in);
+    const active = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true }));
+    try Case.contains(active, text);
+    // Windows ConPTY may consume the host display OSC itself; exact
+    // relay bytes and their ordering are verified on POSIX terminals.
+    if (comptime builtin.os.tag != .windows) {
+        const begin = std.mem.indexOf(u8, active, progress_active) orelse return error.MissingFixture;
+        const end = std.mem.indexOf(u8, active, progress_clear) orelse return error.MissingFixture;
+        try std.testing.expect(begin < end);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, progress_active));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, progress_clear));
+    }
+
+    const plain = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = "one\n/quit\n" });
+    try Case.contains(plain.stdout, text);
+    try Case.absent(plain.stdout, "\x1b]9;4;");
+    try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
+}
+
 fn themeDepth(ctx: *Case) !void {
     try ctx.write("depth.json", "{\"name\":\"demo\",\"colors\":{\"accent\":\"#123456\",\"mdHeading\":\"#abc\",\"mdCode\":233}}");
     const flags = &[_][]const u8{ "--theme", "depth.json", "--use-theme", "demo" };
@@ -1164,7 +1201,8 @@ fn cancelStream(ctx: *Case) !void {
     defer gate.release();
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
-    _ = try checkTerm(try terminal.run(ctx, .{
+    try ctx.write("agent/settings.json", "{\"terminal\":{\"showTerminalProgress\":true}}");
+    const output = try checkTerm(try terminal.run(ctx, .{
         .fixture_url = url,
         .force_stream = true,
         .timeout_ms = 22000,
@@ -1176,6 +1214,14 @@ fn cancelStream(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = "recovered" }, .keys = "/quit\r" },
         },
     }));
+    if (comptime builtin.os.tag != .windows) {
+        const before = std.mem.indexOf(u8, output, progress_active) orelse return error.MissingFixture;
+        const clear = std.mem.indexOf(u8, output, progress_clear) orelse return error.MissingFixture;
+        const cancelled = std.mem.indexOf(u8, output, "Model request cancelled.") orelse return error.MissingFixture;
+        try std.testing.expect(before < clear and clear < cancelled);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, progress_active));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, progress_clear));
+    }
     const rows = try ctx.jsonLines(try ctx.read("windows.jsonl"));
     var contents: std.ArrayList([]const u8) = .empty;
     for (rows) |row| {

@@ -24,6 +24,7 @@ pub const Settings = struct {
     session_dir: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     true_color: ?bool = null,
+    terminal_progress: bool = false,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
@@ -157,6 +158,10 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     const obj = parsed.value.object;
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
+            if (terminal.object.get("showTerminalProgress")) |value| {
+                if (value != .bool) return error.InvalidTerminalProgress;
+                s.terminal_progress = value.bool;
+            }
             if (terminal.object.get("trueColor")) |value| {
                 // "auto" removes a lower-layer preference; an invalid
                 // optional hint is inert, not permission for RGB escapes.
@@ -316,6 +321,21 @@ fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
     defer gpa.free(raw);
     try layer(gpa, s, raw);
 }
+test "terminal progress is an explicit boolean display preference" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expect(!s.terminal_progress);
+    try layer(t.allocator, &s, "{\"terminal\":{\"showTerminalProgress\":true}}");
+    try t.expect(s.terminal_progress);
+    try layer(t.allocator, &s, "{\"terminal\":{\"trueColor\":false}}");
+    try t.expect(s.terminal_progress);
+    try layer(t.allocator, &s, "{\"terminal\":{\"showTerminalProgress\":false}}");
+    try t.expect(!s.terminal_progress);
+    try t.expectError(error.InvalidTerminalProgress, layer(t.allocator, &s, "{\"terminal\":{\"showTerminalProgress\":\"true\"}}"));
+    try t.expect(!s.terminal_progress);
+}
+
 test "editor padding is normalized to the native zero through three cells" {
     const t = std.testing;
     const Pair = struct { raw: []const u8, expected: usize };

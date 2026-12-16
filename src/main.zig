@@ -675,7 +675,7 @@ fn start(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -779,7 +779,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress);
         try store.save(io);
     }
 
@@ -795,13 +795,18 @@ fn runOne(
     prompt: []const u8,
     agent_cfg: agent.AgentConfig,
     verbose: bool,
+    progress_enabled: bool,
 ) !void {
     if (tui.input.containsLogin(prompt)) {
         try tui.render.printLine(io, "Local login command discarded from prompt.");
         return;
     }
     var emitter = coding.modes.PrintEmitter{ .io = io, .verbose = verbose, .stream = agent_cfg.stream };
-    var result = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter) catch |err| switch (err) {
+    var progress = tui.render.TurnProgress.begin(io, progress_enabled);
+    defer progress.finish();
+    const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
+    progress.finish();
+    var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             if (emitter.has_text) try tui.render.writeAll(io, "\n");
             try tui.render.printLine(io, "Model request cancelled.");
