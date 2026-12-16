@@ -13,9 +13,87 @@ const at = Case.at;
 const msg = "{\"type\":\"prompt\",\"message\":\"read a file\"}\n{\"type\":\"get_messages\"}\n";
 
 pub const cases = .{
+    .{ "test_rpc_compacts_a_complete_tool_batch_without_extra_requests", compactCompletedBatch },
     .{ "test_rpc_following_tool_turn_opens_before_retry_or_rejection", following },
     .{ "test_typed_rpc_turns_and_tree", typed },
 };
+
+fn compactCompletedBatch(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"compaction\":{\"reserveTokens\":128,\"keepRecentTokens\":32}}");
+    try ctx.write("alpha.txt", "first-receipt\n" ++ ("a" ** 1850));
+    try ctx.write("beta.txt", "second-receipt\n" ++ ("b" ** 1850));
+    const header = try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "header", .id = "midrun", .cwd = ctx.root }, .{});
+    const prior = "\n{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"historical " ++ ("x" ** 1400) ++
+        "\"}\n{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"past answer\"}\n";
+    const history = try std.mem.concat(ctx.a, u8, &.{ header, prior });
+    const first =
+        \\{"content":"reading both","usage":{"input":1200,"output":16},"tool_calls":[{"name":"read","id":"read-a","arguments":{"path":"alpha.txt"}},{"name":"read","id":"read-b","arguments":{"path":"beta.txt"}}]}
+    ;
+    const common: []const []const u8 = &.{ "--tools", "read", "--context-window", "1500", "--system-prompt", "fixture system", "--session", "midrun.jsonl" };
+    for ([_]enum { compact, disabled, final_tool_batch }{ .compact, .disabled, .final_tool_batch }) |scenario| {
+        try ctx.write("midrun.jsonl", history);
+        const tail = switch (scenario) {
+            .compact =>
+            \\,{"content":"next response","usage":{"input":51,"output":7},"expect":{"message_count":6,"roles":["user","assistant","tool","tool"],"last_contains":"second-receipt","last_tool_call_id":"read-b"}}
+            ,
+            .disabled =>
+            \\,{"content":"next response","usage":{"input":51,"output":7},"expect":{"message_count":7,"roles":["user","assistant","tool","tool"],"last_contains":"second-receipt","last_tool_call_id":"read-b"}}
+            ,
+            .final_tool_batch => "",
+        };
+        try ctx.write("answers.json", try std.mem.concat(ctx.a, u8, &.{ "[", first, tail, "]" }));
+        const flags = try std.mem.concat(ctx.a, []const u8, &.{ common, switch (scenario) {
+            .compact => &.{"--auto-compact"},
+            .disabled => &.{"--no-auto-compact"},
+            .final_tool_batch => &.{ "--auto-compact", "--max-turns", "1" },
+        } });
+        const frames = try ctx.rpc(
+            \\{"type":"prompt","message":"read both"}
+            \\{"type":"get_messages"}
+            \\
+        , flags);
+        const results = try ctx.pick(frames, "type", "tool_execution_end");
+        try expect(results.len == 2);
+        try eql("read-a", try text(results[0], "toolCallId"));
+        try eql("read-b", try text(results[1], "toolCallId"));
+        try expect(!(try truth(results[0], "isError")) and !(try truth(results[1], "isError")));
+        const compact_starts = try ctx.pick(frames, "type", "compaction_start");
+        const compact_ends = try ctx.pick(frames, "type", "compaction_end");
+        const starts = try ctx.pick(frames, "type", "turn_start");
+        const turns = try ctx.pick(frames, "type", "turn_end");
+        try expect(starts.len == turns.len and turns.len == @as(usize, if (scenario == .final_tool_batch) 1 else 2));
+        try expect(compact_starts.len == compact_ends.len and compact_starts.len == @as(usize, if (scenario == .compact) 1 else 0));
+        const complete = try ctx.pick(frames, "type", "agent_end");
+        try expect(complete.len == 1);
+        if (scenario == .final_tool_batch) {
+            try eql("TurnLimit", try text(complete[0], "error"));
+            continue;
+        }
+        try expect(complete[0].object.get("error") == null);
+        const observed = (try field(complete[0], "messages")).array.items;
+        try expect(observed.len == 5);
+        try eql("read both", try text(try at(try field(observed[0], "content"), 0), "text"));
+        try eql("read-a", try text(observed[2], "toolCallId"));
+        try eql("read-b", try text(observed[3], "toolCallId"));
+        try eql("next response", try text(try at(try field(observed[4], "content"), 0), "text"));
+        if (scenario != .compact) continue;
+        const boundary = try find(frames, 0, "turn_end");
+        const start = try find(frames, boundary + 1, "compaction_start");
+        const end = try find(frames, start + 1, "compaction_end");
+        const next = try find(frames, end + 1, "turn_start");
+        try expect(start == boundary + 1 and end == start + 1 and next == end + 1);
+        try eql("threshold", try text(compact_starts[0], "reason"));
+        try expect(!(try truth(compact_ends[0], "willRetry")));
+        try expect(try num(try field(compact_ends[0], "result"), "activeMessages") == 5);
+        const messages = try field(try Case.data(frames[frames.len - 1]), "messages");
+        try expect(messages.array.items.len == 6);
+        try Case.contains(try text(try at(try field(messages.array.items[0], "content"), 0), "text"), "Compacted conversation summary");
+        // An independent process sees the same committed projection after
+        // both original tool results and the final answer have settled.
+        const reopened = try ctx.rpc("{\"type\":\"get_messages\"}\n", &.{ "--session", "midrun.jsonl" });
+        try expect(reopened.len == 1 and Case.jsonEqual(messages, try field(try Case.data(reopened[0]), "messages")));
+    }
+}
 
 fn following(ctx: *Case) !void {
     const first = "{\"content\":\"checking\",\"tool_calls\":[{\"id\":\"check\",\"name\":\"read\",\"arguments\":{\"path\":\"never-opened\"}}]}";

@@ -39,35 +39,85 @@ pub const Message = struct {
     isError: ?bool = null,
 
     pub fn from(arena: Allocator, e: *const session.SessionEntry) !Message {
+        return build(arena, e, false);
+    }
+
+    /// Used when an event client keeps a message across a native projection.
+    /// Copy only the public fields. In particular never retain a provider
+    /// continuation or an original opaque archive envelope.
+    pub fn fromOwned(arena: Allocator, e: *const session.SessionEntry) !Message {
+        return build(arena, e, true);
+    }
+
+    fn copyOptional(arena: Allocator, bytes: ?[]const u8, own: bool) !?[]const u8 {
+        const value = bytes orelse return null;
+        return if (own) try arena.dupe(u8, value) else value;
+    }
+
+    fn build(arena: Allocator, e: *const session.SessionEntry, own: bool) !Message {
         var blocks: std.ArrayList(Block) = .empty;
         if (e.content.len != 0 or e.tool_calls_json == null) {
-            try blocks.append(arena, .{ .type = "text", .text = e.content });
+            try blocks.append(arena, .{ .type = "text", .text = try copyOptional(arena, e.content, own) });
         }
         if (e.tool_calls_json) |raw| {
-            for (try ai.wire.uses(arena, raw)) |call| {
+            // Nested JSON strings may borrow bytes from the tool bundle.
+            const source = if (own) try arena.dupe(u8, raw) else raw;
+            for (try ai.wire.uses(arena, source)) |call| {
                 try blocks.append(arena, .{ .type = "toolCall", .id = call.id, .name = call.function.name, .arguments = try ai.wire.arguments(arena, call.function.arguments) });
             }
         }
         const tool = eq(e.role, "tool");
         return .{
-            .role = if (tool) "toolResult" else e.role,
-            .customType = if (eq(e.role, "custom")) e.custom_type orelse "pi-zig:legacy" else null,
+            .role = if (tool) "toolResult" else (try copyOptional(arena, e.role, own)).?,
+            .customType = if (eq(e.role, "custom")) try copyOptional(arena, e.custom_type orelse "pi-zig:legacy", own) else null,
             .display = if (eq(e.role, "custom")) e.display else null,
             .content = blocks.items,
-            .toolCallId = e.tool_call_id,
-            .toolName = e.tool_name,
+            .toolCallId = try copyOptional(arena, e.tool_call_id, own),
+            .toolName = try copyOptional(arena, e.tool_name, own),
             .isError = if (tool) e.is_error else null,
             .timestamp = e.timestamp_ms,
             .durationMs = e.duration_ms,
-            .api = e.api,
-            .model = e.model,
-            .provider = e.provider,
+            .api = try copyOptional(arena, e.api, own),
+            .model = try copyOptional(arena, e.model, own),
+            .provider = try copyOptional(arena, e.provider, own),
             .usage = e.usage,
             .piZigContextReset = if (e.context_reset or e.kind == .summary) true else null,
             .stopReason = if (e.stopReason()) |reason| @tagName(reason) else null,
         };
     }
 };
+
+test "owned RPC message survives replacement and never copies a continuation" {
+    const a = std.testing.allocator;
+    var events = std.heap.ArenaAllocator.init(a);
+    defer events.deinit();
+    const message = blk: {
+        var source = try session.Session.init(a, "message-copy", ".");
+        defer source.deinit();
+        const id = try source.append(.{
+            .id = "",
+            .parent_id = null,
+            .role = "assistant",
+            .content = "Original text",
+            .tool_calls_json = "[{\"id\":\"read-a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"example.txt\\\"}\"}}]",
+            .api = "fixture-api",
+            .provider = "fixture-provider",
+            .model = "fixture-model",
+            .continuation = "DO NOT EXPOSE",
+        });
+        const original = source.entry(id).?;
+        const snapshot = try Message.fromOwned(events.allocator(), original);
+        try std.testing.expect(snapshot.content[0].text.?.ptr != original.content.ptr);
+        try std.testing.expect(snapshot.model.?.ptr != original.model.?.ptr);
+        break :blk snapshot;
+    };
+    try std.testing.expectEqualStrings("Original text", message.content[0].text.?);
+    try std.testing.expectEqualStrings("read-a", message.content[1].id.?);
+    try std.testing.expectEqualStrings("example.txt", message.content[1].arguments.?.object.get("path").?.string);
+    try std.testing.expectEqualStrings("fixture-model", message.model.?);
+    const serialized = try std.json.Stringify.valueAlloc(events.allocator(), message, .{});
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "DO NOT EXPOSE") == null);
+}
 
 pub const iso = session.iso;
 

@@ -147,6 +147,9 @@ pub const AgentEvent = struct {
     request_timestamp_ms: ?i64 = null,
     kind: EventKind,
     compacted: ?@import("compaction.zig").Result = null,
+    /// Internal event boundary: the preceding assistant and all its tools
+    /// already completed. Wire observers may close that turn before compaction.
+    after_tool_batch: bool = false,
     attempt: usize = 0,
     max_attempts: usize = 0,
     delay_ms: usize = 0,
@@ -448,23 +451,7 @@ pub fn run(
         defer gpa.free(active);
         const usage = config.usage(active, schemas);
         if (context_budget.plan(active, usage, context_budget.pendingTokens(user_message, config.input_images.len))) |plan| {
-            if (config.inbox) |queue| queue.compacting.store(true, .release);
-            defer if (config.inbox) |queue| queue.compacting.store(false, .release);
-            emit(on_event, event_ctx, .{ .kind = .compaction_start });
-            const compaction = @import("compaction.zig");
-            const options = compaction.CompactOptions{
-                .keep_recent = plan.keep,
-                .max_summary_bytes = plan.summary_bytes,
-                .only_if_smaller = usage.threshold != null,
-            };
-            const compacted = (if (config.checkpoint) |store| compaction.compactStored(store, io, options, usage.tokens) else compaction.compactWithResult(sess, options, usage.tokens)) catch |err| {
-                emit(on_event, event_ctx, .{ .kind = .compaction_end, .is_error = true, .text = @errorName(err) });
-                return err;
-            };
-            if (compacted) |result| {
-                if (config.inbox) |queue| queue.message_count.store(result.activeMessages, .release);
-            }
-            emit(on_event, event_ctx, .{ .kind = .compaction_end, .compacted = compacted });
+            try automaticProjection(io, sess, config, plan, usage, false, on_event, event_ctx);
         }
     }
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -473,6 +460,13 @@ pub fn run(
     var pending = sess.beforeInput();
     errdefer sess.discardRejectedInput(pending);
     try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
+    // The current tip's ID is borrowed until the next mutation. Keep an
+    // owned fence so a projection can preserve this entire in-flight run.
+    const first_input: ?[]const u8 = if (config.auto_compact and config.compaction.window() != null)
+        try scratch.allocator().dupe(u8, sess.lastEntryId().?)
+    else
+        null;
+    var projected_midrun = false;
 
     var turns: usize = 0;
     var last_text: []u8 = try gpa.dupe(u8, "");
@@ -576,6 +570,25 @@ pub fn run(
         // issue another request until its effects have a durable transcript.
         if (config.checkpoint) |store| try store.save(io);
         pending = sess.beforeInput();
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        if (first_input) |fence| {
+            // Image payloads are keyed to their original entry IDs and
+            // cannot be carried through a replay projection.
+            if (!projected_midrun and turns + 1 < config.max_turns and media.by_id.count() == 0) {
+                const active = try sess.branchEntries(gpa);
+                defer gpa.free(active);
+                for (active, 0..) |entry, index| {
+                    if (!std.mem.eql(u8, entry.id, fence)) continue;
+                    const usage = config.usage(active, schemas);
+                    if (context_budget.planKeepingSuffix(active, usage, 0, active.len - index)) |plan| {
+                        projected_midrun = true; // at most one attempt per run
+                        try automaticProjection(io, sess, config, plan, usage, true, on_event, event_ctx);
+                        pending = sess.beforeInput();
+                    }
+                    break;
+                }
+            }
+        }
         if (config.inbox) |q| {
             if (q.aborted()) return error.Aborted;
             if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx);
@@ -588,6 +601,30 @@ pub fn run(
         .turns = turns,
         .hit_turn_limit = true,
     };
+}
+
+fn automaticProjection(io: Io, sess: *session_mod.Session, config: AgentConfig, plan: context_budget.Plan, usage: context_budget.Usage, after_tools: bool, on_event: ?EventHandler, ctx: ?*anyopaque) !void {
+    if (config.inbox) |queue| queue.compacting.store(true, .release);
+    defer if (config.inbox) |queue| queue.compacting.store(false, .release);
+    emit(on_event, ctx, .{ .kind = .compaction_start, .after_tool_batch = after_tools });
+    if (config.inbox) |queue| if (queue.aborted()) {
+        emit(on_event, ctx, .{ .kind = .compaction_end, .is_error = true, .text = "Aborted" });
+        return error.Aborted;
+    };
+    const compaction = @import("compaction.zig");
+    const options = compaction.CompactOptions{
+        .keep_recent = plan.keep,
+        .max_summary_bytes = plan.summary_bytes,
+        .only_if_smaller = usage.threshold != null,
+    };
+    const compacted = (if (config.checkpoint) |store| compaction.compactStored(store, io, options, usage.tokens) else compaction.compactWithResult(sess, options, usage.tokens)) catch |err| {
+        emit(on_event, ctx, .{ .kind = .compaction_end, .is_error = true, .text = @errorName(err) });
+        return err;
+    };
+    if (compacted) |result| {
+        if (config.inbox) |queue| queue.message_count.store(result.activeMessages, .release);
+    }
+    emit(on_event, ctx, .{ .kind = .compaction_end, .compacted = compacted });
 }
 
 fn emit(handler: ?EventHandler, ctx: ?*anyopaque, event: AgentEvent) void {
