@@ -4,6 +4,7 @@ const Case = @import("case.zig");
 const proc = @import("process.zig");
 
 pub const cases = .{
+    .{ "test_package_help_is_scoped_and_never_opens_a_registry", packageHelp },
     .{ "test_exact_session_id_rejects_unsafe_names_and_conflicting_selection", unsafeIds },
     .{ "test_offline_env_requires_script_even_when_provider_configured", offlineEnv },
     .{ "test_multiline_input_is_one_literal_prompt_not_local_commands", literalMultiline },
@@ -18,6 +19,34 @@ pub const cases = .{
     .{ "test_settings_show_live_permissions_and_reserved_actions_cannot_be_shadowed", settingsGuards },
     .{ "test_keymaps_allow_only_fixed_nonexecuting_actions", keymap },
 };
+
+fn packageHelp(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const corrupt = "{broken package registry";
+    try ctx.write("agent/packages.json", corrupt);
+    try ctx.write(".pi/packages.json", corrupt);
+    const examples = [_]struct { cli: []const []const u8, usage: []const u8, detail: []const u8 }{
+        .{ .cli = &.{ "install", "--local", "missing-directory", "--help" }, .usage = "pi install <local-directory>", .detail = "Nothing is downloaded or run." },
+        .{ .cli = &.{ "list", "-h" }, .usage = "pi list [-l | --local]", .detail = "without loading their resources." },
+        .{ .cli = &.{ "remove", "--help" }, .usage = "pi remove <name-or-path>", .detail = "are not deleted." },
+        .{ .cli = &.{ "uninstall", "-h" }, .usage = "pi uninstall <name-or-path>", .detail = "never deletes the package directory." },
+        .{ .cli = &.{ "update", "--local", "--help" }, .usage = "pi update [name-or-path]", .detail = "does not download" },
+    };
+    for (examples) |item| {
+        const result = try ctx.pi(item.cli, .{ .mock = false });
+        try Case.contains(result.stdout, "Usage:");
+        try Case.contains(result.stdout, item.usage);
+        try Case.contains(result.stdout, item.detail);
+        try Case.absent(result.stdout, "missing-directory");
+        try std.testing.expectEqualStrings("", result.stderr);
+    }
+    const quoted = try ctx.pi(&.{ "list", "--", "--help" }, .{ .success = false, .mock = false });
+    try Case.absent(quoted.stdout, "Usage:");
+    try Case.contains(quoted.stderr, "InvalidPackageArguments");
+    try std.testing.expectEqualStrings(corrupt, try ctx.read("agent/packages.json"));
+    try std.testing.expectEqualStrings(corrupt, try ctx.read(".pi/packages.json"));
+    try std.testing.expect(!(try ctx.exists("missing-directory")));
+}
 
 fn append(ctx: *Case, a: []const []const u8, b: []const []const u8) ![]const []const u8 {
     return std.mem.concat(ctx.a, []const u8, &.{ a, b });

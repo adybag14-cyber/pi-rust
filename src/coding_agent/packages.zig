@@ -7,6 +7,43 @@ const Value = std.json.Value;
 const max_bytes = 1024 * 1024;
 const max_packages = 128;
 
+pub const CommandHelp = struct { usage: []const u8, detail: []const u8 };
+
+/// Special help is data only. It must neither open a package registry nor
+/// run a command, even when a source or a project option is also present.
+pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
+    var requested = false;
+    for (args) |arg| {
+        if (eq(arg, "--")) break;
+        if (eq(arg, "--help") or eq(arg, "-h")) {
+            requested = true;
+            break;
+        }
+    }
+    if (!requested) return null;
+    if (eq(name, "install")) return .{
+        .usage = "pi install <local-directory> [-l | --local]",
+        .detail = "Register an existing local directory with native Markdown skills or prompts. Nothing is downloaded or run.",
+    };
+    if (eq(name, "list")) return .{
+        .usage = "pi list [-l | --local]",
+        .detail = "List registered local package paths without loading their resources.",
+    };
+    if (eq(name, "remove")) return .{
+        .usage = "pi remove <name-or-path> [-l | --local]",
+        .detail = "Remove only a registry entry. The registered directory and its files are not deleted.",
+    };
+    if (eq(name, "uninstall")) return .{
+        .usage = "pi uninstall <name-or-path> [-l | --local]",
+        .detail = "Alias for remove. It unregisters but never deletes the package directory.",
+    };
+    if (eq(name, "update")) return .{
+        .usage = "pi update [name-or-path] [-l | --local]",
+        .detail = "Revalidate registered local packages. This does not download, install, run scripts, or upgrade Pi.",
+    };
+    return null;
+}
+
 pub const Package = struct {
     name: []const u8,
     path: []const u8,
