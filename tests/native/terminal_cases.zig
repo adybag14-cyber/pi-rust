@@ -37,6 +37,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
     .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
+    .{ "test_fullscreen_literal_draft_reflows_at_real_viewport_changes", draftResizes },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -752,6 +753,30 @@ fn pickerResizes(ctx: *Case) !void {
     try Case.absent(output, "Branch selected.");
     try std.testing.expectEqualStrings(fixture.written(), try ctx.read(archive));
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+}
+
+fn draftResizes(ctx: *Case) !void {
+    const literal = "0123456789" ** 5 ++ "tail!";
+    const expected = literal[0..37] ++ "zz!" ++ literal[37..];
+    const archive = "draft-resize.jsonl";
+    try ctx.answers(&.{"draft viewport checked"});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "\x1b[200~" ++ literal ++ "\x1b[201~" },
+            .{ .wait_for = .{ .saw = "tail!" }, .resize = .{ .columns = 23, .rows = 12 }, .keys = "\x1b[Azz" },
+            .{ .wait_for = .{ .saw = "zz" }, .resize = .{ .columns = 100, .rows = 24 }, .keys = "\x1b[A!\r" },
+            .{ .wait_for = .{ .saw = "draft viewport checked" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "draft viewport checked");
+    // At 23 columns the composer uses 18 cells: one visual move from
+    // byte 55 keeps the last-row's first column and lands at byte 37.
+    // The following move after growing to one row cannot change that row.
+    try ctx.expectUsers(archive, &.{expected});
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {
