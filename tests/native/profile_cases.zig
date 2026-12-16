@@ -24,6 +24,7 @@ pub const cases = .{
     .{ "test_settings_layers_and_tool_modifiers", settings },
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
+    .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
 };
 
@@ -333,6 +334,60 @@ fn localPackage(ctx: *Case) !void {
             if (entry.kind == .directory) try dirs.append(ctx.a, try std.fs.path.join(ctx.a, &.{ base, entry.name }));
         }
     }
+}
+
+fn packageCommandNames(ctx: *Case, trusted: bool, expected: []const []const u8) !void {
+    const opts: []const []const u8 = if (trusted) &.{ "--approve", "--no-session" } else &.{"--no-session"};
+    const response = try ctx.rpc(commands, opts);
+    try expect(response.len == 1);
+    const items = try field(try Case.data(response[0]), "commands");
+    try expect(items == .array and items.array.items.len == expected.len);
+    for (expected) |name| {
+        var count: usize = 0;
+        for (items.array.items) |item| if (Case.eql(name, try text(item, "name"))) {
+            count += 1;
+        };
+        try expect(count == 1);
+    }
+}
+
+fn configurePackage(ctx: *Case) !void {
+    const pkg = "@local/choice";
+    const manifest = "{\"name\":\"" ++ pkg ++ "\",\"pi\":{\"skills\":[\"./skills/check/SKILL.md\"],\"prompts\":[\"./prompts/fixture.md\"]}}";
+    const bad_prompts = "{\"name\":\"" ++ pkg ++ "\",\"pi\":{\"skills\":[\"./skills/check/SKILL.md\"],\"prompts\":[\"../not-a-resource.md\"]}}";
+    const registry = ".pi/packages.json";
+    try ctx.write("choice/skills/check/SKILL.md", "---\nname: check\n---\nSynthetic checks.");
+    try ctx.write("choice/prompts/fixture.md", "Offline synthetic fixture.");
+    try ctx.write("choice/package.json", manifest);
+    try has((try ctx.pi(&.{ "config", "--help" }, .{ .mock = false })).stdout, "pi config");
+    try expect(!(try ctx.exists(registry)));
+    _ = try ctx.pi(&.{ "install", "./choice", "--local" }, .{ .mock = false });
+    const start = try ctx.read(registry);
+    try Case.absent(start, "prompts_enabled");
+    try packageCommandNames(ctx, true, &.{ "skill:check", "fixture" });
+    try packageCommandNames(ctx, false, &.{});
+
+    const disabled = try ctx.pi(&.{ "config", "--local", pkg, "--disable", "prompts" }, .{ .mock = false });
+    try has(disabled.stdout, "prompts disabled");
+    const configured = try ctx.read(registry);
+    try has(configured, "\"prompts_enabled\": false");
+    const noop = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts" }, .{ .mock = false });
+    try has(noop.stdout, "prompts already disabled");
+    try eql(configured, try ctx.read(registry));
+    _ = try ctx.pi(&.{ "install", "./choice", "--local" }, .{ .mock = false });
+    try eql(configured, try ctx.read(registry));
+    try has((try ctx.pi(&.{ "config", "-l" }, .{ .mock = false })).stdout, "skills=enabled\tprompts=disabled");
+    try has((try ctx.pi(&.{"config"}, .{ .mock = false })).stdout, "no packages");
+
+    try ctx.write("choice/package.json", bad_prompts);
+    try packageCommandNames(ctx, true, &.{"skill:check"});
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts" }, .{ .success = false, .mock = false });
+    try eql(configured, try ctx.read(registry));
+    try ctx.write("choice/package.json", manifest);
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts" }, .{ .mock = false });
+    try packageCommandNames(ctx, true, &.{ "skill:check", "fixture" });
+    try eql(start, try ctx.read(registry));
+    try expect(!(try ctx.exists("agent/packages.json")));
 }
 
 fn badPackage(ctx: *Case) !void {

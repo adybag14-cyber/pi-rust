@@ -37,6 +37,10 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
         .usage = "pi uninstall <name-or-path> [-l | --local]",
         .detail = "Alias for remove. It unregisters but never deletes the package directory.",
     };
+    if (eq(name, "config")) return .{
+        .usage = "pi config [-l | --local] [<registered-name> (--enable | --disable) (skills | prompts)]",
+        .detail = "List or change one local package's resource category. No scripts, downloads, provider access or changes to settings.json.",
+    };
     if (eq(name, "update")) return .{
         .usage = "pi update [name-or-path] [-l | --local]",
         .detail = "Revalidate registered local packages. This does not download, install, run scripts, or upgrade Pi.",
@@ -44,9 +48,52 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
     return null;
 }
 
+pub const Category = enum { skills, prompts };
+pub const ConfigChange = struct { name: []const u8, category: Category, enabled: bool };
+pub const ConfigOptions = struct { local: bool = false, change: ?ConfigChange = null };
+
+pub fn configOptions(args: []const []const u8) !ConfigOptions {
+    var out: ConfigOptions = .{};
+    var name: ?[]const u8 = null;
+    var change: ?struct { category: Category, enabled: bool } = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--local") or eq(arg, "-l")) {
+            if (out.local) return error.InvalidPackageArguments;
+            out.local = true;
+        } else if (eq(arg, "--enable") or eq(arg, "--disable")) {
+            i += 1;
+            if (i >= args.len or change != null) return error.InvalidPackageArguments;
+            change = .{
+                .category = std.meta.stringToEnum(Category, args[i]) orelse return error.InvalidPackageCategory,
+                .enabled = eq(arg, "--enable"),
+            };
+        } else {
+            if (name != null or std.mem.startsWith(u8, arg, "-")) return error.InvalidPackageArguments;
+            try validate(arg);
+            name = arg;
+        }
+    }
+    if (change) |c| {
+        out.change = .{ .name = name orelse return error.MissingPackageName, .category = c.category, .enabled = c.enabled };
+    } else if (name != null) return error.InvalidPackageArguments;
+    return out;
+}
+
 pub const Package = struct {
     name: []const u8,
     path: []const u8,
+    skills_enabled: ?bool = null,
+    prompts_enabled: ?bool = null,
+
+    pub fn loads(self: Package, category: Category) bool {
+        return switch (category) {
+            .skills => self.skills_enabled orelse true,
+            .prompts => self.prompts_enabled orelse true,
+        };
+    }
+
     pub fn deinit(self: *Package, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.path);
@@ -55,7 +102,7 @@ pub const Package = struct {
     fn clone(self: Package, gpa: Allocator) !Package {
         const name = try gpa.dupe(u8, self.name);
         errdefer gpa.free(name);
-        return .{ .name = name, .path = try gpa.dupe(u8, self.path) };
+        return .{ .name = name, .path = try gpa.dupe(u8, self.path), .skills_enabled = self.skills_enabled, .prompts_enabled = self.prompts_enabled };
     }
 };
 
@@ -102,7 +149,7 @@ const Registry = struct {
     }
 
     fn save(self: Registry, a: Allocator, io: Io) !void {
-        const bytes = try std.json.Stringify.valueAlloc(a, self.items.items, .{ .whitespace = .indent_2 });
+        const bytes = try std.json.Stringify.valueAlloc(a, self.items.items, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
         if (bytes.len > max_bytes or self.items.items.len > max_packages) return error.TooManyPackages;
         var tmp = try Io.Dir.cwd().createFileAtomic(io, self.path, .{ .make_path = true, .replace = self.original != null, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
         defer tmp.deinit(io);
@@ -182,6 +229,10 @@ fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool) ![
 
 /// All returned strings are owned by the caller's scratch arena.
 pub fn manifest(a: Allocator, io: Io, base: []const u8) !Manifest {
+    return manifestFor(a, io, base, true, true);
+}
+
+pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, load_prompts: bool) !Manifest {
     if ((try Io.Dir.cwd().statFile(io, base, .{ .follow_symlinks = false })).kind != .directory) return error.PackageNotDirectory;
     var name = std.fs.path.basename(base);
     var pi: ?Value = null;
@@ -198,7 +249,11 @@ pub fn manifest(a: Allocator, io: Io, base: []const u8) !Manifest {
         }
     }
     try validate(name);
-    return .{ .name = name, .prompts = try resources(a, io, base, pi, false), .skills = try resources(a, io, base, pi, true) };
+    return .{
+        .name = name,
+        .prompts = if (load_prompts) try resources(a, io, base, pi, false) else &.{},
+        .skills = if (load_skills) try resources(a, io, base, pi, true) else &.{},
+    };
 }
 
 fn resolve(a: Allocator, io: Io, cwd: []const u8, source: []const u8) ![]const u8 {
@@ -224,7 +279,7 @@ pub fn install(gpa: Allocator, io: Io, agent_dir: []const u8, source: []const u8
     const pkg = Package{ .name = info.name, .path = path };
     var registry = try Registry.load(a, io, agent_dir);
     for (registry.items.items) |p| {
-        if (eq(p.path, path) and eq(p.name, pkg.name)) return pkg.clone(gpa);
+        if (eq(p.path, path) and eq(p.name, pkg.name)) return p.clone(gpa);
         if (eq(p.name, pkg.name) or eq(p.path, path)) return error.DuplicatePackage;
     }
     var result = try pkg.clone(gpa);
@@ -246,6 +301,33 @@ pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !
         return true;
     }
     return false;
+}
+
+/// Change only an exact registered name and category. A disable needs
+/// no package reads. Re-enable verifies only the opted-in local manifest
+/// category; neither operation imports code or changes trust.
+pub fn setCategory(gpa: Allocator, io: Io, agent_dir: []const u8, change: ConfigChange) !bool {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try validate(change.name);
+    var registry = try Registry.load(a, io, agent_dir);
+    for (registry.items.items) |*pkg| {
+        if (!eq(pkg.name, change.name)) continue;
+        if (pkg.loads(change.category) == change.enabled) return false;
+        if (change.enabled) {
+            const info = try manifestFor(a, io, pkg.path, change.category == .skills, change.category == .prompts);
+            if (!eq(info.name, pkg.name)) return error.PackageNameChanged;
+            if ((if (change.category == .skills) info.skills else info.prompts).len == 0) return error.NoNativePackageResources;
+        }
+        switch (change.category) {
+            .skills => pkg.skills_enabled = if (change.enabled) null else false,
+            .prompts => pkg.prompts_enabled = if (change.enabled) null else false,
+        }
+        try registry.save(a, io);
+        return true;
+    }
+    return error.PackageNotFound;
 }
 
 /// Local packages are referenced by path, so update only revalidates them.
@@ -274,8 +356,21 @@ pub fn packageSkillDirs(gpa: Allocator, packages: []const Package) ![]const []co
         out.deinit(gpa);
     }
     try out.ensureTotalCapacity(gpa, packages.len);
-    for (packages) |pkg| out.appendAssumeCapacity(try std.fs.path.join(gpa, &.{ pkg.path, "skills" }));
+    for (packages) |pkg| if (pkg.loads(.skills)) out.appendAssumeCapacity(try std.fs.path.join(gpa, &.{ pkg.path, "skills" }));
     return out.toOwnedSlice(gpa);
+}
+
+test "package config parses only named category operations" {
+    const t = std.testing;
+    const list_scope = try configOptions(&.{"--local"});
+    try t.expect(list_scope.local and list_scope.change == null);
+    const change = try configOptions(&.{ "exact", "--disable", "prompts" });
+    try t.expectEqualStrings("exact", change.change.?.name);
+    try t.expect(change.change.?.category == .prompts and !change.change.?.enabled);
+    try t.expectError(error.InvalidPackageCategory, configOptions(&.{ "exact", "--enable", "scripts" }));
+    try t.expectError(error.MissingPackageName, configOptions(&.{ "--enable", "skills" }));
+    try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "--enable", "skills", "--disable", "skills" }));
+    try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "prefix" }));
 }
 
 test "install list remove package" {

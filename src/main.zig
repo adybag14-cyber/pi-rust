@@ -856,6 +856,30 @@ fn runPackageCommand(
     cmd_args: []const []const u8,
 ) !void {
     const cwd = try std.process.currentPathAlloc(io, arena);
+    if (std.mem.eql(u8, cmd, "config")) {
+        const choice = try coding.packages.configOptions(cmd_args);
+        const registry = if (choice.local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
+        if (choice.change) |change| {
+            const changed = try coding.packages.setCategory(gpa, io, registry, change);
+            const state = if (change.enabled) "enabled" else "disabled";
+            const result = if (changed) state else if (change.enabled) "already enabled" else "already disabled";
+            return tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s}: {s} {s}", .{ change.name, @tagName(change.category), result }));
+        }
+        const registered = try coding.packages.list(gpa, io, registry);
+        defer {
+            for (registered) |*entry| entry.deinit(gpa);
+            gpa.free(registered);
+        }
+        if (registered.len == 0) return tui.render.printLine(io, "(no packages)");
+        for (registered) |entry| {
+            try tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s}\tskills={s}\tprompts={s}", .{
+                entry.name,
+                if (entry.loads(.skills)) "enabled" else "disabled",
+                if (entry.loads(.prompts)) "enabled" else "disabled",
+            }));
+        }
+        return;
+    }
     var local = false;
     var source: ?[]const u8 = null;
     for (cmd_args) |arg| {
