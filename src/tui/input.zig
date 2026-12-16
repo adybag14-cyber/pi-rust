@@ -77,6 +77,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .commands = commands,
         .columns = keyboard.columns,
         .rows = keyboard.rows,
+        .live_viewport = true,
         .initial_literal = initial_literal,
         .autocomplete_max_visible = prefs.autocomplete_max_visible,
         .editor_padding_x = prefs.editor_padding_x,

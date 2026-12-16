@@ -65,6 +65,7 @@ pub const Options = struct {
     initial_literal: ?[]const u8 = null,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
+    live_viewport: bool = false,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -805,7 +806,8 @@ pub fn validDraft(text: []const u8) bool {
 
 /// Work against a reader, not individual OS events. File-reader buffering
 /// allows adjacent commands and split escape/UTF-8 sequences on one tty.
-pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: usize, block: bool) ![]u8 {
+pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options, budget: usize, block: bool) ![]u8 {
+    var opts = initial_options;
     var buf: Buffer = .{};
     defer buf.deinit(a);
     if (!block) if (opts.initial_literal) |initial| {
@@ -819,7 +821,22 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, opts: Options, budget: us
     var pending_jump: ?Jump = null;
     if (block or buf.literal) try frame.paint(io, &buf, opts, block, false);
     while (true) {
+        const was_buffered = reader.bufferedLen() != 0;
         const b = try reader.takeByte();
+        if (opts.live_viewport and !was_buffered) if (io) |channel| {
+            if (@import("terminal.zig").viewport(channel)) |size| {
+                if (size.columns != opts.columns or size.rows != opts.rows) {
+                    // Native terminals can reflow the old physical rows;
+                    // anchor the next draft draw instead of clearing using
+                    // stale coordinates. Logical text and caret stay intact.
+                    try render.writeAll(channel, "\r\n");
+                    frame = .{};
+                    opts.columns = size.columns;
+                    opts.rows = size.rows;
+                    buf.preferred_column = null;
+                }
+            }
+        };
         const jump = pending_jump;
         pending_jump = null;
         const prior_typed = edits.typed;
