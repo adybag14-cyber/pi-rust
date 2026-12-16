@@ -195,13 +195,23 @@ pub const Plan = struct { keep: usize, summary_bytes: usize };
 /// never splits an assistant request from its tool results. When even the
 /// latest group cannot fit, keep the original rather than discarding it.
 pub fn plan(path: []const *const Entry, usage: Usage, pending: usize) ?Plan {
-    const threshold = usage.threshold orelse return if (path.len >= 80) .{ .keep = 20, .summary_bytes = 8192 } else null;
+    if (usage.threshold == null) return if (path.len >= 80) .{ .keep = 20, .summary_bytes = 8192 } else null;
+    return planKeepingSuffix(path, usage, pending, 0);
+}
+
+/// A between-turn projection must keep the complete in-flight user and tool
+/// suffix even when the recent-token goal is smaller. Unknown windows and
+/// projections with no safely removable prefix are not eligible here.
+pub fn planKeepingSuffix(path: []const *const Entry, usage: Usage, pending: usize, minimum_keep: usize) ?Plan {
+    const threshold = usage.threshold orelse return null;
+    if (minimum_keep > path.len) return null;
+    const boundary = path.len - minimum_keep;
     if (usage.tokens +| pending <= threshold or path.len < 3) return null;
     const remaining = threshold -| usage.staticPromptEstimate -| pending;
     const goal = @min(usage.keepRecentTokens, remaining -| 32);
     var start = path.len;
     var kept: usize = 0;
-    while (start != 0 and (start == path.len or kept < goal)) {
+    while (start != 0 and (start == path.len or start > boundary or kept < goal)) {
         start -= 1;
         kept +|= entryTokens(path[start]);
     }
@@ -229,6 +239,32 @@ test "usage anchor skips other models, errors and replayed messages, never doubl
     try std.testing.expectEqual(3750, usage.keepRecentTokens);
     try std.testing.expectEqual(4, estimate(&.{ &second, &third, &fourth }, info).tokens);
     try std.testing.expectEqual(1202, pendingTokens("🙂🙂a", 1));
+}
+
+test "planning keeps the complete in-flight suffix or declines the projection" {
+    const past = Entry{ .id = "a", .parent_id = null, .role = "user", .content = "x" ** 4096 };
+    const answered = Entry{ .id = "b", .parent_id = "a", .role = "assistant", .content = "answered" };
+    const active = Entry{ .id = "c", .parent_id = "b", .role = "user", .content = "active question" };
+    const calls = Entry{ .id = "d", .parent_id = "c", .role = "assistant", .content = "", .tool_calls_json = "[]" };
+    const one = Entry{ .id = "e", .parent_id = "d", .role = "tool", .content = "output a" };
+    const two = Entry{ .id = "f", .parent_id = "e", .role = "tool", .content = "output b" };
+    const path = &[_]*const Entry{ &past, &answered, &active, &calls, &one, &two };
+    const usage = estimate(path, .{
+        .policy = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 1 },
+        .system = "",
+        .context = "",
+        .schemas = "",
+        .provider = null,
+        .api = null,
+        .model = null,
+    });
+    try std.testing.expectEqual(3, plan(path, usage, 0).?.keep);
+    try std.testing.expectEqual(4, planKeepingSuffix(path, usage, 0, 4).?.keep);
+    try std.testing.expect(planKeepingSuffix(path, usage, 0, 5) == null);
+    try std.testing.expect(planKeepingSuffix(path, usage, 954, 4) == null);
+    var unknown = usage;
+    unknown.threshold = null;
+    try std.testing.expect(planKeepingSuffix(path, unknown, 0, 4) == null);
 }
 
 test "planning uses requested reserve, model cap, UTF-16 units and tool-safe boundary" {

@@ -698,6 +698,7 @@ pub const Server = struct {
         const io = self.live.io;
         var events = Events{
             .stream_enabled = self.live.agent_cfg.stream,
+            .own_messages = self.live.agent_cfg.auto_compact and self.live.agent_cfg.compaction.window() != null,
             .tool_call_deltas = self.tool_call_deltas,
             .arena = arena,
             .io = io,
@@ -735,6 +736,8 @@ const Events = struct {
     err: ?anyerror = null,
     messages: std.ArrayList(Message) = .empty,
     previous: ?usize = null,
+    next_turn_pending: bool = false,
+    own_messages: bool = false,
     stream_enabled: bool = false,
     tool_call_deltas: bool = false,
     streaming: bool = false,
@@ -861,8 +864,9 @@ const Events = struct {
     // Close the earlier tool turn even when the next provider call fails
     // before the first delta. Queued input opens its turn a little earlier.
     fn nextTurn(self: *Events) !void {
-        if (self.previous == null) return;
+        if (self.previous == null and !self.next_turn_pending) return;
         try self.endTurn();
+        self.next_turn_pending = false;
         try send(self.io, .{ .type = "turn_start" });
     }
 
@@ -878,6 +882,12 @@ const Events = struct {
         // with an ephemeral error, never replay the rejected input or deltas.
         // Discarded user messages may already have been freed by the loop.
         if (self.previous != null) return self.endTurn();
+        if (self.next_turn_pending) {
+            // The prior turn was closed before compaction; no following
+            // request or queued input got far enough to open another one.
+            self.next_turn_pending = false;
+            return;
+        }
         const interrupted = cause == error.Aborted or cause == error.RetryCancelled;
         const msg = .{
             .role = "assistant",
@@ -896,7 +906,13 @@ const Events = struct {
     }
 
     fn receive(self: *Events, event: agent.AgentEvent) !void {
-        if (event.kind == .compaction_start) return send(self.io, .{ .type = "compaction_start", .reason = "threshold" });
+        if (event.kind == .compaction_start) {
+            if (event.after_tool_batch and self.previous != null) {
+                try self.endTurn();
+                self.next_turn_pending = true;
+            }
+            return send(self.io, .{ .type = "compaction_start", .reason = "threshold" });
+        }
         if (event.kind == .compaction_end) return send(self.io, .{
             .type = "compaction_end",
             .reason = "threshold",
@@ -948,7 +964,7 @@ const Events = struct {
         _ = self.queue.message_count.fetchAdd(1, .release);
         if (event.kind == .user) try self.nextTurn();
         if (event.kind == .assistant) self.previous = self.messages.items.len;
-        const message = try Message.from(self.arena, e);
+        const message = if (self.own_messages) try Message.fromOwned(self.arena, e) else try Message.from(self.arena, e);
         try self.messages.append(self.arena, message);
         if (event.kind == .tool_result) {
             // A successful text read exposes the same bytes (notice included)

@@ -1448,6 +1448,91 @@ test "embedded session streams, drains steering before follow-ups and rejects un
     try session.clearQueue();
 }
 
+test "embedded compaction delivers catch-up steering only after the complete tool batch" {
+    const a = std.testing.allocator;
+    const Counter = struct {
+        current: *AgentSession,
+        abort_projection: bool,
+        phase: enum { first_user, tool, start, end, steering, done } = .first_user,
+        failed: bool = false,
+
+        fn observe(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .user => if (std.mem.eql(u8, event.text, "catch-up")) {
+                    if (self.phase != .end or self.current.state().compacting) self.failed = true;
+                    self.phase = .steering;
+                } else {
+                    if (self.phase != .first_user or !std.mem.eql(u8, event.text, "current request")) self.failed = true;
+                    self.phase = .tool;
+                },
+                .tool_result => {
+                    if (self.phase != .tool or !event.is_error or !std.mem.eql(u8, event.tool_call_id, "denied")) self.failed = true;
+                    self.phase = .start;
+                },
+                .compaction_start => {
+                    if (self.phase != .start or !self.current.state().compacting) self.failed = true;
+                    self.current.steer("catch-up") catch {
+                        self.failed = true;
+                    };
+                    if (self.current.pending() != 1) self.failed = true;
+                    if (self.abort_projection and !self.current.abort()) self.failed = true;
+                },
+                .compaction_end => {
+                    if (self.phase != .start or !self.current.state().compacting) self.failed = true;
+                    if (self.abort_projection) {
+                        if (!event.is_error or event.compaction != null or !std.mem.eql(u8, event.text, "Aborted")) self.failed = true;
+                    } else {
+                        if (event.is_error or event.compaction == null or event.compaction.?.activeMessages != 4) self.failed = true;
+                    }
+                    self.phase = .end;
+                },
+                .done => {
+                    if (self.phase != .steering or self.current.pending() != 0 or self.current.state().compacting) self.failed = true;
+                    self.phase = .done;
+                },
+                else => {},
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |should_abort| {
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"content":"historical answer"},
+            \\ {"content":"tool round","usage":{"input":1100,"output":5},"expect":{"tools":[]},
+            \\  "tool_calls":[{"id":"denied","name":"write","arguments":{"path":"must-not-be-created"}}]},
+            \\ {"content":"done","usage":{"input":58,"output":4},
+            \\  "expect":{"tools":[],"message_count":6,"roles":["user","assistant","tool","user"],"last_contains":"catch-up"}}]
+        );
+        defer mock.deinit(a);
+        var session = try createAgentSession(a, std.testing.io, .{
+            .client = mock.client(),
+            .system = "fixture",
+            .auto_compact = true,
+            .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        });
+        defer session.deinit();
+        var seeded = try session.prompt("historical " ++ "x" ** 1400, null);
+        defer seeded.deinit(a);
+        var probe = Counter{ .current = &session, .abort_projection = should_abort };
+        const listener = Listener{ .context = &probe, .receive = Counter.observe };
+        if (should_abort) {
+            try std.testing.expectError(error.Aborted, session.prompt("current request", listener));
+            try std.testing.expect(probe.phase == .end);
+            try std.testing.expectEqual(5, (try session.contextUsage()).activeMessages);
+        } else {
+            var result = try session.prompt("current request", listener);
+            defer result.deinit(a);
+            try std.testing.expectEqual(2, result.turns);
+            try std.testing.expectEqualStrings("done", result.final_text);
+            try std.testing.expect(probe.phase == .done);
+            try std.testing.expectEqual(6, (try session.contextUsage()).activeMessages);
+            try std.testing.expectEqual(7, (try session.stats()).totalMessages);
+        }
+        try std.testing.expect(!probe.failed and !session.state().running and !session.state().compacting);
+        try std.testing.expectEqual(0, session.pending());
+    }
+}
+
 test "embedded session can abort a delta, recover and reopen a named directory" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
