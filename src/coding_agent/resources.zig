@@ -112,12 +112,15 @@ const Inventory = struct {
     fn loadPackages(self: *Inventory, dir: []const u8, scope: []const u8) !void {
         if (self.opts.no_skills and self.opts.no_prompt_templates) return;
         for (try packages.list(self.a, self.io, dir)) |pkg| {
-            const info = try packages.manifest(self.a, self.io, pkg.path);
+            const load_skills = !self.opts.no_skills and pkg.loads(.skills);
+            const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts);
+            if (!load_skills and !load_prompts) continue;
+            const info = try packages.manifestFor(self.a, self.io, pkg.path, load_skills, load_prompts);
             if (!eq(pkg.name, info.name)) return error.PackageNameChanged;
-            if (!self.opts.no_skills) for (info.skills) |skill| {
+            if (load_skills) for (info.skills) |skill| {
                 if (skill.file) try self.add(try skills.loadFile(self.a, self.io, skill.path), scope, pkg.name) else try self.scan(skill.path, scope, pkg.name, true);
             };
-            if (!self.opts.no_prompt_templates) for (info.prompts) |template| {
+            if (load_prompts) for (info.prompts) |template| {
                 if (template.file) try self.add(try prompts.loadFile(self.a, self.io, template.path), scope, pkg.name) else try self.scan(template.path, scope, pkg.name, false);
             };
         }

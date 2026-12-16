@@ -159,7 +159,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (i < raw_args.len) {
         const c = raw_args[i];
         if (std.mem.eql(u8, c, "auth") or std.mem.eql(u8, c, "mcp") or
-            std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or
+            std.mem.eql(u8, c, "install") or std.mem.eql(u8, c, "list") or std.mem.eql(u8, c, "update") or std.mem.eql(u8, c, "config") or
             std.mem.eql(u8, c, "remove") or std.mem.eql(u8, c, "uninstall"))
         {
             result.command = c;
@@ -559,6 +559,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N]
         \\  pi list [--local]
         \\  pi update [name] [--local] (local path validation only)
+        \\  pi config [--local] [<name> (--enable|--disable) (skills|prompts)]
         \\  pi remove <name>
         \\
         \\Options:
