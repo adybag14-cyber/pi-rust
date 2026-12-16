@@ -1490,7 +1490,9 @@ fn listSessionHeaders(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd:
         else => return err,
     };
     defer dir.close(io);
-    const buf = try gpa.alloc(u8, 64 * 1024);
+    // Honour the same first-record bound as explicit header inspection.
+    // One extra byte distinguishes EOF at the boundary from a clipped line.
+    const buf = try gpa.alloc(u8, max_session_header_bytes + 1);
     defer gpa.free(buf);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -1499,7 +1501,7 @@ fn listSessionHeaders(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd:
         defer file.close(io);
         const stat = file.stat(io) catch continue;
         const n = file.readPositionalAll(io, buf, 0) catch continue;
-        const first = std.mem.sliceTo(buf[0..n], '\n');
+        const first = firstArchiveHeader(buf[0..n]) catch continue;
         @import("../ai/wire.zig").checkJson(gpa, first) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,

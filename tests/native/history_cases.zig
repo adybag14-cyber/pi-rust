@@ -24,6 +24,7 @@ pub const cases = .{
     .{ "test_session_search_handles_compacted_replay_without_scanning_opaque_data", compacted },
     .{ "test_rpc_session_search_does_not_switch_session_or_submit_a_prompt", rpcSearch },
     .{ "test_resume_picker_uses_same_buffer_and_never_sends_selection", resumePicker },
+    .{ "test_session_listing_reads_blank_prefixes_within_the_header_bound", blankPrefixHeaders },
 };
 
 pub fn enc(ctx: *Case, row: anytype) ![]const u8 {
@@ -324,6 +325,74 @@ fn rpcSearch(ctx: *Case) !void {
     const rejected = try ctx.rpc("{\"type\":\"search_sessions\",\"query\":\"WORDS\"}\n", &.{"--no-session"});
     try expect(rejected.len == 1);
     try eql("PersistenceDisabled", try text(rejected[0], "error"));
+}
+
+fn blankPrefixHeaders(ctx: *Case) !void {
+    const header_cap = 64 * 1024;
+    const pi = try enc(ctx, .{ .type = "session", .version = 3, .id = "blank-prefix", .cwd = ctx.root });
+    const row =
+        \\{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"visible synthetic row"}}
+    ;
+    const one = "sessions/blank-prefix.jsonl";
+    const original = try joined(ctx, one, &.{ "\r\n \t\r", pi, row, "" });
+    try ctx.setSeconds(one, 1_700_000_004);
+
+    const exact = try nativeHeader(ctx, "within-boundary", null);
+    const exact_padding = try ctx.a.alloc(u8, header_cap - exact.len - 1);
+    @memset(exact_padding, '\n');
+    const two = "sessions/within-boundary.jsonl";
+    const exact_file = try joined(ctx, two, &.{ exact_padding[0 .. exact_padding.len - 1], exact, "\n" });
+    try ctx.setSeconds(two, 1_700_000_001);
+
+    const clipped = try nativeHeader(ctx, "clipped-header", null);
+    const excess_padding = try ctx.a.alloc(u8, header_cap - clipped.len);
+    @memset(excess_padding, '\n');
+    _ = try joined(ctx, "sessions/clipped.jsonl", &.{ excess_padding[0 .. excess_padding.len - 1], clipped, "\n" });
+    _ = try joined(ctx, "sessions/bad-first.jsonl", &.{ "", "not a record", try nativeHeader(ctx, "bad-first", null), "" });
+    const foreign = try enc(ctx, .{ .type = "session", .version = 3, .id = "foreign-prefix", .cwd = try ctx.path("elsewhere") });
+    _ = try joined(ctx, "sessions/foreign-prefix.jsonl", &.{ "", foreign, row, "" });
+
+    const files = try ctx.sessionFiles();
+    const original_files = try ctx.a.alloc([]const u8, files.len);
+    for (files, original_files) |file, *data| data.* = try ctx.read(file);
+    const headers = try output(ctx, &.{"--list-sessions"}, null);
+    try quotedNames(ctx, headers, "id", &.{ "blank-prefix", "within-boundary" });
+    for (headers) |h| {
+        try absentField(h, "firstMessage");
+        try absentField(h, "messageCount");
+    }
+    const previews = try output(ctx, &.{ "--session-previews", "--search-sessions", "visible synthetic" }, null);
+    try quotedNames(ctx, previews, "id", &.{"blank-prefix"});
+    try eql("visible synthetic row", try text(previews[0], "firstMessage"));
+    try Case.expectStringList(files, try ctx.sessionFiles());
+    for (files, original_files) |file, data| try eql(data, try ctx.read(file));
+    const chosen = try ctx.pi(&.{ "--resume", "-i" }, .{ .input = "blank-prefix\n/session\n/session history\n/quit\n" });
+    // A foreign Pi archive can be resumed into a derived native ID. Check
+    // the actual loaded turn rather than assuming the source ID is reused.
+    try has(chosen.stdout, "messages=1 tip=u1");
+    try has(chosen.stdout, "visible synthetic row");
+    // Looking up the header and preview makes no files. The explicit
+    // resume is allowed to write exactly one derived native session.
+    const after = try ctx.sessionFiles();
+    try std.testing.expectEqual(files.len + 1, after.len);
+    var count_derived: usize = 0;
+    for (after) |path| {
+        for (files) |file| {
+            if (Case.eql(path, file)) break;
+        } else {
+            count_derived += 1;
+            const rows = try ctx.jsonLines(try ctx.read(path));
+            try expect(rows.len == 2);
+            try eql("header", try text(rows[0], "type"));
+            try expect(!Case.eql("blank-prefix", try text(rows[0], "id")));
+            try eql("u1", try text(rows[0], "tipId"));
+            try eql("visible synthetic row", try text(rows[1], "content"));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), count_derived);
+    for (files, original_files) |file, data| try eql(data, try ctx.read(file));
+    try eql(original, try ctx.read(one));
+    try eql(exact_file, try ctx.read(two));
 }
 
 fn resumePicker(ctx: *Case) !void {
