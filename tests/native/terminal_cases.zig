@@ -29,6 +29,7 @@ pub const cases = .{
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
+    .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -46,6 +47,7 @@ pub const cases = .{
     .{ "test_fullscreen_undo_observes_unicode_whitespace_and_noop_deletes", unicodeUndo },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
+    .{ "test_fullscreen_resume_uses_context_scoped_picker_keybindings", resumeBindings },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -347,6 +349,64 @@ fn branches(ctx: *Case) !void {
     try std.testing.expectEqualStrings(try property(ctx, "right", "parentId"), try property(ctx, "left", "parentId"));
 }
 
+fn treeFilterKeys(ctx: *Case) !void {
+    const fixture =
+        \\{"type":"header","id":"tree-filter-bindings","cwd":".","tipId":"current","next_seq":6}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fixture root"}
+        \\{"type":"message","id":"labeled","parentId":"root","role":"assistant","content":"branch one","label":"saved label"}
+        \\{"type":"message","id":"second","parentId":"root","role":"user","content":"other branch"}
+        \\{"type":"message","id":"current","parentId":"second","role":"assistant","content":"active fixture"}
+        \\
+    ;
+    try ctx.write("tree-keys.jsonl", fixture);
+    try ctx.write("tree-keymap.json",
+        \\{"app.tree.filter.default":"f5","app.tree.filter.noTools":[],
+        \\"app.tree.filter.userOnly":"f2","app.tree.filter.labeledOnly":"f3","app.tree.filter.all":"f7",
+        \\"app.tree.filter.cycleForward":"f6","app.tree.filter.cycleBackward":"f4","pi.help":"f4"}
+    );
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const flags: []const []const u8 = &.{ "--keybindings", "tree-keymap.json" };
+    const protected = try checkTerm(try terminal.run(ctx, .{
+        .session = "tree-keys.jsonl",
+        .flags = flags,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x0c\x0f\x14\x1b[200~f2 f3 \r\x1b[201~retired" },
+            .{ .wait_for = .{ .saw = "all Filter: retired" }, .keys = "\x15\x03/session\r/quit\r" },
+        },
+    }));
+    for ([_][]const u8{ "users Filter:", "labeled Filter:", "no_tools Filter:", "Branch selected." }) |e|
+        try Case.absent(protected, e);
+    const filtered = try checkTerm(try terminal.run(ctx, .{
+        .session = "tree-keys.jsonl",
+        .flags = flags,
+        .timeout_ms = 16000,
+        // ConPTY may coalesce redraw frames when keys arrive together. Wait
+        // for each real, visible transition before sending the next gesture.
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "users Filter:" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "labeled Filter:" }, .keys = "\x1b[14~" },
+            .{ .wait_for = .{ .saw = "users Filter:" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "default Filter:" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "no_tools Filter:" }, .keys = "\x1b[18~" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "nothing" },
+            .{ .wait_for = .{ .saw = "all Filter: nothing" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    for ([_][]const u8{ "f2 users | f3 labels | f4 previous", "users Filter:", "labeled Filter:", "default Filter:", "no_tools Filter:", "all Filter:", "session id=tree-filter-bindings" }) |e|
+        try Case.contains(filtered, e);
+    // At least two separate user-filter frames prove the configured reverse
+    // moved back from labeled into users, rather than being ignored.
+    try std.testing.expect(std.mem.count(u8, filtered, "users Filter:") >= 2);
+    try Case.absent(filtered, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read("tree-keys.jsonl"));
+}
+
 fn treeUnicodeSearch(ctx: *Case) !void {
     try ctx.answers(&.{ "root-reply", "older-branch-answer", "different-branch-answer", "retained-branch-answer" });
     const keys = "root\rone\r/label m4 Café Λήψη\r/tree m2\rtwo\r/tree\rΛΉΨΗ\u{a0}CAFÉ\r" ++ "after search\r/quit\r";
@@ -459,6 +519,53 @@ fn resumeOrder(ctx: *Case) !void {
     try Case.contains(output, "Ctrl+N named");
     try ctx.expectUsers(target, &.{ "target", "added" });
     try before.verify(ctx, target, false);
+}
+
+fn resumeBindings(ctx: *Case) !void {
+    const Header = struct {
+        type: []const u8 = "header",
+        id: []const u8,
+        name: []const u8,
+        cwd: []const u8,
+        next_seq: usize = 1,
+    };
+    const choices = [_]Header{
+        .{ .id = "resume-exact", .name = "match older", .cwd = ctx.root },
+        .{ .id = "resume-recent", .name = "another-match", .cwd = ctx.root },
+        .{ .id = "resume-unnamed", .name = "", .cwd = ctx.root },
+    };
+    for (choices, 0..) |item, i| {
+        const path = try std.fmt.allocPrint(ctx.a, "sessions/{d}.jsonl", .{i});
+        const line = try std.json.Stringify.valueAlloc(ctx.a, item, .{});
+        try ctx.write(path, try std.fmt.allocPrint(ctx.a, "{s}\n", .{line}));
+        try ctx.setSeconds(path, 1_700_000_000 + @as(i64, @intCast(i)));
+    }
+    try ctx.write("resume-keys.json",
+        \\{"app.session.toggleNamedFilter":"f2","app.session.togglePath":"f3",
+        \\"app.session.toggleSort":"f4","pi.help":"f4"}
+    );
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try Snapshot.save(ctx);
+    const flags: []const []const u8 = &.{ "--keybindings", "resume-keys.json" };
+    const retired = try checkTerm(try terminal.run(ctx, .{
+        .flags = flags,
+        .resume_mode = true,
+        .keys = "\x10\x13\x0e\x1b[200~f2 f3 f4\r/quit\r\x1b[201~\r/session\r/quit\r",
+    }));
+    try Case.contains(retired, "f2 named | f3 paths | f4 sort");
+    try Case.absent(retired, "paths Filter:");
+    try Case.absent(retired, "match Filter:");
+    try Case.contains(retired, "session id=resume-unnamed");
+
+    const select = "\x1b[12~\x1b[13~match\x1b[14~\r/session\r/quit\r";
+    const startup = try checkTerm(try terminal.run(ctx, .{ .flags = flags, .resume_mode = true, .keys = select }));
+    try Case.contains(startup, "match named paths Filter: match");
+    try Case.contains(startup, "session id=resume-exact");
+    const live = try checkTerm(try terminal.run(ctx, .{ .flags = flags, .keys = "/resume\r" ++ select }));
+    try Case.contains(live, "match named paths Filter: match");
+    try Case.contains(live, "session id=resume-exact");
+    try before.verify(ctx, null, true);
 }
 
 fn resumeThreads(ctx: *Case) !void {

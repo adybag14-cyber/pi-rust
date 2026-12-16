@@ -4,6 +4,8 @@ const std = @import("std");
 const Io = std.Io;
 const editor = @import("../tui/editor.zig");
 const picker = @import("../tui/picker.zig");
+const keymap = @import("../tui/keys.zig");
+const ResumeBindings = keymap.ResumeBindings;
 const ModelItem = @import("../tui/model_search.zig").Item;
 const selectorLabel = @import("model_listing.zig").selectorLabel;
 const render = @import("../tui/render.zig");
@@ -31,7 +33,7 @@ fn preview(text: []const u8) []const u8 {
 
 /// Both startup and slash commands select by position in the original
 /// snapshot. An imported ID or display name need not be unique.
-pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints) !?usize {
+pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints, keys: ResumeBindings) !?usize {
     if (rows.len > 20000) return error.TooManyEntriesForPicker;
     var memory = std.heap.ArenaAllocator.init(gpa);
     defer memory.deinit();
@@ -49,7 +51,11 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
             row.first_message orelse "", preview(std.fs.path.basename(row.path)),
         });
     }
-    return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{ .rows = saved, .can_thread = parent_hints.available() } });
+    return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{
+        .rows = saved,
+        .can_thread = parent_hints.available(),
+        .keys = keys,
+    } });
 }
 
 const browse_record_cap = 1024;
@@ -319,7 +325,8 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const rows = try session.listPickerSessions(ctx.gpa, ctx.io, store.dir, ctx.cwd, &hints);
         defer session.freeSessions(ctx.gpa, rows);
         defer hints.deinit(ctx.gpa);
-        const choice = try savedSession(ctx.gpa, ctx.io, reader, rows, &hints) orelse return .handled;
+        const keys: ResumeBindings = if (ctx.bindings) |map| map.resume_keys else .{};
+        const choice = try savedSession(ctx.gpa, ctx.io, reader, rows, &hints, keys) orelse return .handled;
         try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };
@@ -359,7 +366,8 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         }
         const configured = if (ctx.live) |live| if (live.settings) |settings| settings.tree_filter else null else null;
         const layout: picker.Layout = if (configured) |mode| .{ .tree_with_filter = .{ .nodes = nodes, .initial = mode } } else .{ .tree = nodes };
-        const chosen = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout) orelse return .handled;
+        const tree_keys: keymap.TreeBindings = if (ctx.bindings) |bindings| bindings.tree_keys else .{};
+        const chosen = try picker.selectMenuWithTreeKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, tree_keys) orelse return .handled;
         try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
         try render.printLine(ctx.io, "Branch selected.");
         return .{ .switched = null };
