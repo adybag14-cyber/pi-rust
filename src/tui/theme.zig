@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const colors = @import("colors.zig");
 const ansi = @import("ansi.zig");
+const depth = @import("color_depth.zig");
+pub const trueColor = depth.enabled;
 
 pub const Mode = enum { regular, fullscreen };
 pub const Palette = struct {
@@ -38,7 +40,7 @@ fn validName(s: []const u8) bool {
     return true;
 }
 
-fn code(a: Allocator, value: Value, vars: ?Value) ![]const u8 {
+fn code(a: Allocator, value: Value, vars: ?Value, rgb_enabled: bool) ![]const u8 {
     var current = value;
     for (0..24) |_| {
         switch (current) {
@@ -55,6 +57,7 @@ fn code(a: Allocator, value: Value, vars: ?Value) ![]const u8 {
                     }
                 }
                 const rgb = try colors.parse(s);
+                if (!rgb_enabled) return std.fmt.allocPrint(a, "\x1b[38;5;{d}m", .{depth.paletteIndex(rgb)});
                 return std.fmt.allocPrint(a, "\x1b[38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
             },
             else => return error.InvalidColor,
@@ -64,6 +67,10 @@ fn code(a: Allocator, value: Value, vars: ?Value) ![]const u8 {
 }
 
 fn parse(a: Allocator, json: []const u8) !Palette {
+    return parseDepth(a, json, true);
+}
+
+fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
     const obj = try std.json.parseFromSliceLeaky(Value, a, json, .{});
     if (obj != .object) return error.InvalidTheme;
     const name = obj.object.get("name") orelse return error.MissingThemeName;
@@ -75,7 +82,7 @@ fn parse(a: Allocator, json: []const u8) !Palette {
     var out: Palette = .{ .name = name.string };
     inline for (std.meta.fields(Palette)) |f| {
         if (comptime !std.mem.eql(u8, f.name, "name")) {
-            if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars);
+            if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars, rgb_enabled);
         }
     }
     if (!palette.object.contains("toolTitle")) out.toolTitle = out.accent;
@@ -91,6 +98,7 @@ pub const Registry = struct {
     items: std.ArrayList(Palette) = .empty,
     active: usize = 0,
     attempts: usize = 0,
+    rgb_enabled: bool = true,
 
     pub fn get(self: Registry) Palette {
         return self.items.items[self.active];
@@ -111,7 +119,7 @@ pub const Registry = struct {
         const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.ExpectedThemeFile;
         const json = try dir.readFileAlloc(io, path, self.arena, .limited(max_file_size));
-        const parsed = try parse(self.arena, json);
+        const parsed = try parseDepth(self.arena, json, self.rgb_enabled);
         if (self.index(parsed.name)) |i| {
             self.items.items[i] = parsed;
         } else try self.items.append(self.arena, parsed);
@@ -148,7 +156,11 @@ pub const Registry = struct {
     /// All storage belongs to the interactive session's arena. No theme
     /// resources are consulted for providers, print mode or RPC commands.
     pub fn init(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool) !Registry {
-        var self = Registry{ .arena = a };
+        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true);
+    }
+
+    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool) !Registry {
+        var self = Registry{ .arena = a, .rgb_enabled = rgb_enabled };
         try self.items.append(a, .{});
         try self.items.append(a, .{ .name = "light", .accent = ansi.blue, .muted = "\x1b[90m", .toolTitle = ansi.blue });
         if (disabled) return self;
@@ -175,6 +187,7 @@ pub const Snapshot = struct {
         project_dir: ?[]const u8,
         paths: []const []const u8,
         disabled: bool,
+        rgb_enabled: bool = true,
     };
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) !Snapshot {
@@ -182,7 +195,7 @@ pub const Snapshot = struct {
         errdefer gpa.destroy(storage);
         storage.* = std.heap.ArenaAllocator.init(gpa);
         errdefer storage.deinit();
-        const entries = try Registry.init(storage.allocator(), io, opts.agent_dir, opts.project_dir, opts.paths, opts.disabled);
+        const entries = try Registry.initDepth(storage.allocator(), io, opts.agent_dir, opts.project_dir, opts.paths, opts.disabled, opts.rgb_enabled);
         return .{ .gpa = gpa, .arena = storage, .options = opts, .registry = entries };
     }
 
@@ -211,6 +224,20 @@ test "theme registry resolves RGB, palette indices and OKHSL aliases without raw
     try std.testing.expectEqualStrings("\x1b[38;5;89m", p.success);
     try std.testing.expectEqualStrings("\x1b[38;2;255;0;0m", p.@"error");
     try std.testing.expectEqualStrings("", p.muted);
+}
+
+test "theme fallback quantizes RGB only, keeping explicit indices and aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const palette = try parseDepth(arena.allocator(),
+        \\{"name":"data","vars":{"night":"#123456"},"colors":{"accent":"night","mdCode":9,"muted":"","success":"#121212","error":"okhsl(29.23 100% 56.8%)"}}
+    , false);
+    try std.testing.expectEqualStrings("\x1b[38;5;23m", palette.accent);
+    try std.testing.expectEqualStrings(palette.accent, palette.toolTitle);
+    try std.testing.expectEqualStrings("\x1b[38;5;9m", palette.mdCodeBlock);
+    try std.testing.expectEqualStrings("\x1b[38;5;233m", palette.success);
+    try std.testing.expectEqualStrings("\x1b[38;5;196m", palette.@"error");
+    try std.testing.expectEqualStrings("", palette.muted);
 }
 
 test "theme values cannot supply ANSI, escape the palette range or loop" {

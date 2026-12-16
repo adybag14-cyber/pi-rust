@@ -8,6 +8,7 @@ const Endpoint = @import("loopback.zig");
 
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
+    .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
@@ -594,6 +595,38 @@ fn stripSgr(ctx: *Case, transcript: []const u8) ![]const u8 {
     return text.items;
 }
 
+fn themeDepth(ctx: *Case) !void {
+    try ctx.write("depth.json", "{\"name\":\"demo\",\"colors\":{\"accent\":\"#123456\",\"mdHeading\":\"#abc\",\"mdCode\":233}}");
+    const flags = &[_][]const u8{ "--theme", "depth.json", "--use-theme", "demo" };
+    try ctx.answers(&.{"# Title"});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("PI_TRUE_COLOR", "1");
+    // Redirection stays plain even if the environment explicitly asks for RGB.
+    const plain = try ctx.pi(&.{ "-i", "--theme", "depth.json", "--use-theme", "demo", "--no-session" }, .{ .input = "title\n/quit\n" });
+    try Case.contains(plain.stdout, "# Title");
+    try Case.absent(plain.stdout, "\x1b[38;");
+    // ConPTY rewrites SGR; exact color bytes are checked on POSIX terminals.
+    if (comptime builtin.os.tag != .windows) {
+        const setting_values = [_][]const u8{ "false", "true", "\"auto\"", "\"auto\"" };
+        const env = [_][]const u8{ "1", "0", "0", "1" };
+        for (setting_values, env, [_]bool{ false, true, false, true }) |raw, forced, rgb| {
+            const json = try std.fmt.allocPrint(ctx.a, "{{\"terminal\":{{\"trueColor\":{s}}}}}", .{raw});
+            try ctx.write("agent/settings.json", json);
+            try ctx.env.put("PI_TRUE_COLOR", forced);
+            const out = try checkTerm(try terminal.run(ctx, .{
+                .keys = "/reload\rtitle\r/quit\r",
+                .no_session = true,
+                .flags = flags,
+            }));
+            try Case.contains(out, if (rgb) "\x1b[38;2;18;52;86m" else "\x1b[38;5;23m");
+            try Case.contains(out, if (rgb) "\x1b[38;2;170;187;204m" else "\x1b[38;5;146m");
+            try Case.absent(out, if (rgb) "\x1b[38;5;23m" else "\x1b[38;2;");
+            try Case.contains(try stripSgr(ctx, out), "# Title");
+            try std.testing.expectEqualStrings(json, try ctx.read("agent/settings.json"));
+        }
+    }
+}
+
 fn truecolor(ctx: *Case) !void {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try ctx.write("demo.json", "{\"name\":\"demo\",\"colors\":{" ++
@@ -603,6 +636,7 @@ fn truecolor(ctx: *Case) !void {
     // never emitted to the outside console even if the fixture fails.
     try ctx.answers(&.{"# Example\r\n" ++ "\x60\x60\x60zig\nconst ok = 42;\n\x60\x60\x60\n[label](file:never)\x1b]52;bad\x07"});
     try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("COLORTERM", "truecolor");
     for ([_]bool{ false, true }) |no_color| {
         if (no_color) try ctx.env.put("NO_COLOR", "1") else _ = ctx.env.orderedRemove("NO_COLOR");
         const out = try checkTerm(try terminal.run(ctx, .{

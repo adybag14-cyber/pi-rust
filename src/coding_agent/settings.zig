@@ -23,6 +23,7 @@ pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
     theme: ?[]const u8 = null,
+    true_color: ?bool = null,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
@@ -154,6 +155,19 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettings;
     const obj = parsed.value.object;
+    if (obj.get("terminal")) |terminal| {
+        if (terminal == .object) {
+            if (terminal.object.get("trueColor")) |value| {
+                // "auto" removes a lower-layer preference; an invalid
+                // optional hint is inert, not permission for RGB escapes.
+                if (value == .bool) {
+                    s.true_color = value.bool;
+                } else if (value == .string and std.mem.eql(u8, value.string, "auto")) {
+                    s.true_color = null;
+                }
+            }
+        }
+    }
     if (obj.get("theme")) |v| {
         const name = try gpa.dupe(u8, try string(v));
         if (s.theme) |old| gpa.free(old);
@@ -553,6 +567,20 @@ test "settings layers distinguish omitted tools, empty lists, and explicit defau
     try std.testing.expectError(error.InvalidToolSelection, parse(gpa, "{\"tools\":true}"));
     try std.testing.expectError(error.MixedToolSelection, resolveTools(gpa, &default_tools, &.{ "read", "+grep" }));
     try std.testing.expectError(error.InvalidToolModifier, resolveTools(gpa, &default_tools, &.{"-r*"}));
+}
+
+test "nested terminal color preferences honor explicit booleans and auto" {
+    const a = std.testing.allocator;
+    var s: Settings = .{};
+    defer s.deinit(a);
+    try layer(a, &s, "{\"terminal\":{\"trueColor\":false}}");
+    try layer(a, &s, "{\"terminal\":{\"other\":true}}");
+    try layer(a, &s, "{\"terminal\":{\"trueColor\":\"1\"}}");
+    try std.testing.expectEqual(@as(?bool, false), s.true_color);
+    try layer(a, &s, "{\"terminal\":{\"trueColor\":true}}");
+    try std.testing.expectEqual(@as(?bool, true), s.true_color);
+    try layer(a, &s, "{\"terminal\":{\"trueColor\":\"auto\"}}");
+    try std.testing.expect(s.true_color == null);
 }
 
 test "loadMergeTrusted skips project when untrusted" {
