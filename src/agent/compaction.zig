@@ -137,12 +137,22 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
     var used: usize = 0;
     while (begin > 0) {
         const e = branch[begin - 1];
+        // Hidden context contributes to the model budget, but must not
+        // change which readable excerpts are shown in a visible summary.
+        if (e.hiddenCustom()) {
+            begin -= 1;
+            continue;
+        }
         used += @min(e.content.len, 200) + e.role.len + 11;
         if (used > budget) break;
         begin -= 1;
     }
     const extra = try focus.writeEarlier(writer, branch[0..begin]);
-    if (begin > extra) try writer.print("({d} older messages omitted)\n", .{begin - extra});
+    var older_visible: usize = 0;
+    for (branch[0..begin]) |entry| {
+        if (!entry.hiddenCustom()) older_visible += 1;
+    }
+    if (older_visible > extra) try writer.print("({d} older messages omitted)\n", .{older_visible - extra});
     for (branch[begin..cut]) |e| try excerpt(writer, e, focus.match(e.content, 0).offset);
 }
 
@@ -191,6 +201,35 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
     if (sink) |writer| return writer.store.commitProjection(writer.io, staged);
     sess.deinit();
     sess.* = staged;
+}
+
+test "hidden context cannot change visible compaction excerpts or omission counts" {
+    const a = std.testing.allocator;
+    const ordinary: Entry = .{ .id = "ordinary", .parent_id = null, .role = "user", .content = "Visible history " ++ "x" ** 178 };
+    const highlight: Entry = .{ .id = "highlight", .parent_id = null, .role = "assistant", .content = "visible-plan selected earlier" };
+    const hidden: Entry = .{ .id = "hidden", .parent_id = null, .role = "custom", .display = false, .content = "visible-plan concealed-fixture " ++ "s" ** 923 };
+    var plain_path = [_]*const Entry{&ordinary} ** 64;
+    plain_path[1] = &highlight;
+    var mixed_path: [67]*const Entry = undefined;
+    mixed_path[0] = &hidden;
+    @memcpy(mixed_path[1..57], plain_path[0..56]);
+    mixed_path[57] = &hidden;
+    @memcpy(mixed_path[58..66], plain_path[56..64]);
+    mixed_path[66] = &hidden;
+    for ([_][]const u8{ "", "visible-plan" }) |keyword| {
+        var clean: std.Io.Writer.Allocating = .init(a);
+        defer clean.deinit();
+        var mixed: std.Io.Writer.Allocating = .init(a);
+        defer mixed.deinit();
+        const opts: CompactOptions = .{ .focus = keyword };
+        const focus = try Focus.parse(keyword);
+        try writeSummary(&clean.writer, &plain_path, plain_path.len, opts, focus);
+        try writeSummary(&mixed.writer, &mixed_path, mixed_path.len, opts, focus);
+        try std.testing.expectEqualStrings(clean.written(), mixed.written());
+        try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "older messages omitted") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "concealed-fixture") == null);
+        if (keyword.len != 0) try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "visible-plan selected earlier") != null);
+    }
 }
 
 test "compact keeps recent messages" {
