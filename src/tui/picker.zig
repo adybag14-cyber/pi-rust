@@ -176,6 +176,7 @@ const Menu = struct {
     resume_keys: keymap.ResumeBindings = .{},
     tree_keys: keymap.TreeBindings = .{},
     model_scope_keys: keymap.ModelScopeBindings = .{},
+    picker_moves: keymap.PickerMoveBindings = .{},
     can_thread: bool = false,
     threaded: bool = false,
     threads: ?[]session_threads.Row = null,
@@ -285,6 +286,17 @@ const Menu = struct {
         std.mem.swap(usize, &order[self.pos], &order[target]);
         self.filter();
         self.pos = target;
+    }
+
+    fn pickerMoveShortcut(self: *Menu, key: Key) bool {
+        const move = self.picker_moves.get(key) orelse return key.isPickerMovement();
+        switch (move) {
+            .@"tui.select.up" => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
+            .@"tui.select.down" => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
+            .@"tui.select.pageUp" => self.pos -|= self.page,
+            .@"tui.select.pageDown" => self.pos = @min(self.pos + self.page, self.count -| 1),
+        }
+        return true;
     }
 
     fn modelScopeShortcut(self: *Menu, key: Key) bool {
@@ -654,7 +666,7 @@ const Menu = struct {
                         else => .newer,
                     };
                     if (shortcut) |key| {
-                        if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key)) continue;
+                        if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key) or self.pickerMoveShortcut(key)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
                         if (self.tree != null and key.isTreeBranchChord()) continue;
@@ -723,6 +735,15 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
 }
 
 pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, tree_keys: keymap.TreeBindings) !?usize {
+    return selectMenuWithKeys(a, io, reader, title, labels, initial, layout, .{ .tree = tree_keys });
+}
+
+pub const PickerKeys = struct {
+    tree: keymap.TreeBindings = .{},
+    moves: keymap.PickerMoveBindings = .{},
+};
+
+pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
     const tree = switch (layout) {
         .tree => |nodes| nodes,
         .tree_with_filter => |selection| selection.nodes,
@@ -784,7 +805,8 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
         .checked = checked,
         .saved = saved,
         .resume_keys = if (layout == .saved) layout.saved.keys else .{},
-        .tree_keys = tree_keys,
+        .tree_keys = bindings.tree,
+        .picker_moves = bindings.moves,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
@@ -810,7 +832,15 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
         try menu.printTreeKeys(a, io, keyboard.columns);
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
-    try render.printLine(io, if (checked != null) "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel" else "Type to filter | Up/Down | Enter select | Ctrl+C cancel");
+    const footer = if (order != null)
+        "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel"
+    else if (checked != null)
+        "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
+    else if (menu.picker_moves.isDefault())
+        "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
+    else
+        "Type to filter | Configured move keys | Enter select | Ctrl+C cancel";
+    try Menu.hintLine(io, keyboard.columns, footer);
     const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
     keyboard.restore() catch return error.TerminalRestoreFailed;
     restore = false;
@@ -828,6 +858,26 @@ test "label timestamps use validated display-only UTC text and fit narrow views"
     var invalid = stamp.*;
     invalid[0] = 0x1b;
     try t.expectEqualStrings("- ", try Menu.labelTimeGutter(&scratch, "- ", &invalid, 80));
+}
+
+test "picker movement remapping consumes removed physical arrows and leaves cancel unchanged" {
+    const t = std.testing;
+    var indices: [5]usize = undefined;
+    var map: keymap.PickerMoveBindings = .{};
+    map.values[@intFromEnum(Key.up)] = null;
+    map.values[@intFromEnum(Key.f3)] = .@"tui.select.up";
+    map.values[@intFromEnum(Key.f4)] = .@"tui.select.pageUp";
+    var menu: Menu = .{
+        .labels = &.{ "first", "second", "third", "fourth", "last" },
+        .matches = &indices,
+        .picker_moves = map,
+    };
+    var pick = Io.Reader.fixed("\x1b[A\x1b[13~\r");
+    try t.expectEqual(@as(?usize, 3), try menu.choose(t.allocator, &pick, null, 80, 4));
+    var page = Io.Reader.fixed("\x1b[14~\r");
+    try t.expectEqual(@as(?usize, 1), try menu.choose(t.allocator, &page, null, 80, 4));
+    var cancel = Io.Reader.fixed("\x1b[13~\x03");
+    try t.expectEqual(@as(?usize, null), try menu.choose(t.allocator, &cancel, null, 80, 4));
 }
 
 test "scoped model keys act only on scratch matching rows and the explicit provider" {

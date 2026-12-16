@@ -32,6 +32,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
+    .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -518,6 +519,41 @@ fn treeBranchChords(ctx: *Case) !void {
     try Case.contains(rebound, "session id=tree-branch-keys");
     try Case.absent(rebound, "Branch selected.");
     try std.testing.expectEqualStrings(fixture, try ctx.read(name));
+}
+
+fn pickerMotionBindings(ctx: *Case) !void {
+    const fixture =
+        \\{"type":"header","id":"picker-motion-fixture","cwd":".","tipId":"four","next_seq":5}
+        \\{"type":"message","id":"one","parentId":null,"role":"user","content":"one navigation row"}
+        \\{"type":"message","id":"two","parentId":"one","role":"assistant","content":"two navigation row"}
+        \\{"type":"message","id":"three","parentId":"two","role":"user","content":"three navigation row"}
+        \\{"type":"message","id":"four","parentId":"three","role":"assistant","content":"four navigation row"}
+        \\
+    ;
+    const archive = "picker-motion.jsonl";
+    try ctx.write(archive, fixture);
+    try ctx.write("picker-motion-keys.json",
+        \\{"tui.select.up":"f3","tui.select.down":"f4","tui.select.pageUp":"f5","tui.select.pageDown":"f6",
+        \\"pi.help":"f3"}
+    );
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "picker-motion-keys.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/4] all Filter:" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "[3/4] all Filter:" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[1/4] all Filter:" }, .keys = "\x1b[14~" },
+            .{ .wait_for = .{ .saw = "[2/4] all Filter:" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "[4/4] all Filter:" }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(out, "session id=picker-motion-fixture");
+    try Case.absent(out, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {

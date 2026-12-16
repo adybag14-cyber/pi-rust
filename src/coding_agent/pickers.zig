@@ -6,6 +6,7 @@ const editor = @import("../tui/editor.zig");
 const picker = @import("../tui/picker.zig");
 const keymap = @import("../tui/keys.zig");
 const ResumeBindings = keymap.ResumeBindings;
+const PickerMoveBindings = keymap.PickerMoveBindings;
 const ModelItem = @import("../tui/model_search.zig").Item;
 const selectorLabel = @import("model_listing.zig").selectorLabel;
 const render = @import("../tui/render.zig");
@@ -31,9 +32,21 @@ fn preview(text: []const u8) []const u8 {
     return text[0..i];
 }
 
+fn profileMoves(ctx: slash.SlashContext) PickerMoveBindings {
+    return if (ctx.bindings) |bindings| bindings.picker_moves else .{};
+}
+
+fn selectFlat(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize) !?usize {
+    return picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) });
+}
+
 /// Both startup and slash commands select by position in the original
 /// snapshot. An imported ID or display name need not be unique.
 pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints, keys: ResumeBindings) !?usize {
+    return savedSessionWithMoves(gpa, io, reader, rows, parent_hints, keys, .{});
+}
+
+pub fn savedSessionWithMoves(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints, keys: ResumeBindings, moves: PickerMoveBindings) !?usize {
     if (rows.len > 20000) return error.TooManyEntriesForPicker;
     var memory = std.heap.ArenaAllocator.init(gpa);
     defer memory.deinit();
@@ -51,11 +64,11 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
             row.first_message orelse "", preview(std.fs.path.basename(row.path)),
         });
     }
-    return picker.selectMenu(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{
+    return picker.selectMenuWithKeys(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{
         .rows = saved,
         .can_thread = parent_hints.available(),
         .keys = keys,
-    } });
+    } }, .{ .moves = moves });
 }
 
 const browse_record_cap = 1024;
@@ -135,7 +148,7 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader) !Result {
         return .handled;
     }
     const title = if (view.partial) "Search active transcript excerpts (bounded)" else "Search active transcript excerpts";
-    const index = try picker.select(ctx.gpa, ctx.io, reader, title, view.labels, 0) orelse return .handled;
+    const index = try selectFlat(ctx, reader, title, view.labels, 0) orelse return .handled;
     const row = view.rows[index];
     const body = row.text.?;
     const detail = textPrefix(body, browse_detail_bytes);
@@ -224,7 +237,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (cfg.stream) "Streaming: on" else "Streaming: off",
             if (cfg.verbose) "Tool output: expanded" else "Tool output: collapsed",
         };
-        const which = try picker.select(ctx.gpa, ctx.io, reader, "Runtime settings (this process only)", &labels, 0) orelse return .handled;
+        const which = try selectFlat(ctx, reader, "Runtime settings (this process only)", &labels, 0) orelse return .handled;
         switch (which) {
             0 => return .skip, // Print the normal /settings report.
             1 => menu = "/model",
@@ -232,13 +245,13 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             3 => menu = "/thinking",
             4 => menu = "/theme",
             5 => {
-                const selected = try picker.select(ctx.gpa, ctx.io, reader, "Stream future responses", &.{ "Off", "On" }, @intFromBool(cfg.stream)) orelse return .handled;
+                const selected = try selectFlat(ctx, reader, "Stream future responses", &.{ "Off", "On" }, @intFromBool(cfg.stream)) orelse return .handled;
                 cfg.stream = selected == 1;
                 try render.printLine(ctx.io, if (cfg.stream) "Streaming: on" else "Streaming: off");
                 return .handled;
             },
             6 => {
-                const selected = try picker.select(ctx.gpa, ctx.io, reader, "Tool output for future turns", &.{ "Collapsed", "Expanded" }, @intFromBool(cfg.verbose)) orelse return .handled;
+                const selected = try selectFlat(ctx, reader, "Tool output for future turns", &.{ "Collapsed", "Expanded" }, @intFromBool(cfg.verbose)) orelse return .handled;
                 _ = try slash.handle(ctx, if (selected == 1) "/tool-output on" else "/tool-output off");
                 return .handled;
             },
@@ -254,7 +267,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             current = i;
             break;
         };
-        const selected = try picker.select(ctx.gpa, ctx.io, reader, "Thinking level (prompt guidance)", levels, current) orelse return .handled;
+        const selected = try selectFlat(ctx, reader, "Thinking level (prompt guidance)", levels, current) orelse return .handled;
         try live_state.applyThinking(live, levels[selected]);
         _ = try slash.handle(ctx, "/thinking");
         return .handled;
@@ -264,7 +277,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const themes = &(ctx.themes orelse return .skip).registry;
         const labels = try a.alloc([]const u8, themes.items.items.len);
         for (themes.items.items, labels) |item, *label| label.* = item.name;
-        const selected = try picker.select(ctx.gpa, ctx.io, reader, "Select theme", labels, themes.active) orelse return .handled;
+        const selected = try selectFlat(ctx, reader, "Select theme", labels, themes.active) orelse return .handled;
         try themes.select(labels[selected]);
         render.setPalette(themes.get());
         try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Theme: {s}", .{themes.get().name}));
@@ -285,14 +298,14 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             label.* = try selectorLabel(a, item.*, false);
         }
         const before = try a.dupe(bool, enabled);
-        _ = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{
+        _ = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{
             .models = .{
                 .enabled = enabled,
                 .order = order,
                 .items = items,
                 .keys = if (ctx.bindings) |bindings| bindings.scope_keys else .{},
             },
-        }) orelse return .handled;
+        }, .{ .moves = profileMoves(ctx) }) orelse return .handled;
         if (std.mem.indexOfScalar(bool, enabled, true) == null) {
             try render.printLine(ctx.io, "Keep at least one model. Scope unchanged.");
         } else {
@@ -315,7 +328,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             items[i] = m.searchItem();
             labels[i] = try selectorLabel(a, items[i], current);
         }
-        const choice = try picker.selectMenu(ctx.gpa, ctx.io, reader, "Select model", labels, selected, .{ .model_select = items }) orelse return .handled;
+        const choice = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select model", labels, selected, .{ .model_select = items }, .{ .moves = profileMoves(ctx) }) orelse return .handled;
         const id = live.available[choice].id;
         try live_state.applyModel(live, id);
         try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Model: {s}", .{id}));
@@ -331,7 +344,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         defer session.freeSessions(ctx.gpa, rows);
         defer hints.deinit(ctx.gpa);
         const keys: ResumeBindings = if (ctx.bindings) |map| map.resume_keys else .{};
-        const choice = try savedSession(ctx.gpa, ctx.io, reader, rows, &hints, keys) orelse return .handled;
+        const choice = try savedSessionWithMoves(ctx.gpa, ctx.io, reader, rows, &hints, keys, profileMoves(ctx)) orelse return .handled;
         try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };
@@ -373,7 +386,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const configured = if (ctx.live) |live| if (live.settings) |settings| settings.tree_filter else null else null;
         const layout: picker.Layout = if (configured) |mode| .{ .tree_with_filter = .{ .nodes = nodes, .initial = mode } } else .{ .tree = nodes };
         const tree_keys: keymap.TreeBindings = if (ctx.bindings) |bindings| bindings.tree_keys else .{};
-        const chosen = try picker.selectMenuWithTreeKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, tree_keys) orelse return .handled;
+        const chosen = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, .{ .tree = tree_keys, .moves = profileMoves(ctx) }) orelse return .handled;
         try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
         try render.printLine(ctx.io, "Branch selected.");
         return .{ .switched = null };
@@ -393,7 +406,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         }));
         try indices.append(a, remaining);
     }
-    const chosen = try picker.select(ctx.gpa, ctx.io, reader, "Fork before a user turn and edit its text", labels.items, 0) orelse return .handled;
+    const chosen = try selectFlat(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0) orelse return .handled;
     const entry = entries[indices.items[chosen]];
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
     const text = try ctx.gpa.dupe(u8, entry.content);
