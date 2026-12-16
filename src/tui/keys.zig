@@ -32,6 +32,7 @@ pub const Key = enum {
     @"ctrl+u",
     @"ctrl+shift+o",
     @"shift+t",
+    @"shift+l",
     @"ctrl+left",
     @"ctrl+right",
     @"alt+left",
@@ -92,12 +93,13 @@ pub const Key = enum {
         for ([_]struct { []const u8, Key }{
             .{ "Z", .@"shift+tab" },         .{ "112;6u", .@"ctrl+shift+p" }, .{ "80;6u", .@"ctrl+shift+p" },
             .{ "111;6u", .@"ctrl+shift+o" }, .{ "79;6u", .@"ctrl+shift+o" },  .{ "P", .f1 },
-            .{ "116;2u", .@"shift+t" },      .{ "84;2u", .@"shift+t" },       .{ "Q", .f2 },
-            .{ "R", .f3 },                   .{ "S", .f4 },                   .{ "11~", .f1 },
-            .{ "12~", .f2 },                 .{ "13~", .f3 },                 .{ "14~", .f4 },
-            .{ "15~", .f5 },                 .{ "17~", .f6 },                 .{ "18~", .f7 },
-            .{ "19~", .f8 },                 .{ "20~", .f9 },                 .{ "21~", .f10 },
-            .{ "23~", .f11 },                .{ "24~", .f12 },
+            .{ "108;2u", .@"shift+l" },      .{ "76;2u", .@"shift+l" },       .{ "116;2u", .@"shift+t" },
+            .{ "84;2u", .@"shift+t" },       .{ "Q", .f2 },                   .{ "R", .f3 },
+            .{ "S", .f4 },                   .{ "11~", .f1 },                 .{ "12~", .f2 },
+            .{ "13~", .f3 },                 .{ "14~", .f4 },                 .{ "15~", .f5 },
+            .{ "17~", .f6 },                 .{ "18~", .f7 },                 .{ "19~", .f8 },
+            .{ "20~", .f9 },                 .{ "21~", .f10 },                .{ "23~", .f11 },
+            .{ "24~", .f12 },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -225,8 +227,8 @@ pub const ResumeBindings = struct {
     }
 };
 
-/// Tree view actions change the visible local rows or their display only.
-/// They never select or persist a branch.
+/// Tree-local actions never select a branch or submit a message.
+/// Edit Label alone opens a separate literal metadata field.
 pub const TreeAction = enum {
     @"app.tree.filter.default",
     @"app.tree.filter.noTools",
@@ -236,6 +238,7 @@ pub const TreeAction = enum {
     @"app.tree.filter.cycleForward",
     @"app.tree.filter.cycleBackward",
     @"app.tree.toggleLabelTimestamp",
+    @"app.tree.editLabel",
     @"app.tree.foldOrUp",
     @"app.tree.unfoldOrDown",
 
@@ -249,6 +252,7 @@ pub const TreeAction = enum {
             .@"app.tree.filter.cycleForward" => "next",
             .@"app.tree.filter.cycleBackward" => "previous",
             .@"app.tree.toggleLabelTimestamp" => "label time",
+            .@"app.tree.editLabel" => "edit label",
             .@"app.tree.foldOrUp" => "fold/up",
             .@"app.tree.unfoldOrDown" => "unfold/down",
         };
@@ -265,6 +269,7 @@ const tree_defaults: TreeMap = blk: {
     values[@intFromEnum(Key.@"ctrl+o")] = .@"app.tree.filter.cycleForward";
     values[@intFromEnum(Key.@"ctrl+shift+o")] = .@"app.tree.filter.cycleBackward";
     values[@intFromEnum(Key.@"shift+t")] = .@"app.tree.toggleLabelTimestamp";
+    values[@intFromEnum(Key.@"shift+l")] = .@"app.tree.editLabel";
     values[@intFromEnum(Key.@"ctrl+left")] = .@"app.tree.foldOrUp";
     values[@intFromEnum(Key.@"alt+left")] = .@"app.tree.foldOrUp";
     values[@intFromEnum(Key.@"ctrl+right")] = .@"app.tree.unfoldOrDown";
@@ -476,31 +481,39 @@ pub const Bindings = struct {
                     continue;
                 }
                 if (tree_action) |filter| {
-                    switch (key) {
-                        .@"ctrl+u" => if (filter != .@"app.tree.filter.userOnly") return error.UnknownTreeFilterKey,
-                        .@"shift+t" => if (filter != .@"app.tree.toggleLabelTimestamp") return error.UnknownTreeFilterKey,
-                        .@"ctrl+left", .@"ctrl+right", .@"alt+left", .@"alt+right" => {
-                            if (filter != .@"app.tree.foldOrUp" and filter != .@"app.tree.unfoldOrDown") return error.UnknownTreeFilterKey;
-                        },
-                        .@"ctrl+a",
-                        .@"ctrl+l",
-                        .@"ctrl+o",
-                        .@"ctrl+t",
-                        .@"ctrl+shift+o",
-                        .f1,
-                        .f2,
-                        .f3,
-                        .f4,
-                        .f5,
-                        .f6,
-                        .f7,
-                        .f8,
-                        .f9,
-                        .f10,
-                        .f11,
-                        .f12,
-                        => {},
-                        else => return error.UnknownTreeFilterKey,
+                    if (filter == .@"app.tree.editLabel") {
+                        // Plain text and base Ctrl input retain their existing uses.
+                        switch (key) {
+                            .@"shift+l", .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownTreeFilterKey,
+                        }
+                    } else {
+                        switch (key) {
+                            .@"ctrl+u" => if (filter != .@"app.tree.filter.userOnly") return error.UnknownTreeFilterKey,
+                            .@"shift+t" => if (filter != .@"app.tree.toggleLabelTimestamp") return error.UnknownTreeFilterKey,
+                            .@"ctrl+left", .@"ctrl+right", .@"alt+left", .@"alt+right" => {
+                                if (filter != .@"app.tree.foldOrUp" and filter != .@"app.tree.unfoldOrDown") return error.UnknownTreeFilterKey;
+                            },
+                            .@"ctrl+a",
+                            .@"ctrl+l",
+                            .@"ctrl+o",
+                            .@"ctrl+t",
+                            .@"ctrl+shift+o",
+                            .f1,
+                            .f2,
+                            .f3,
+                            .f4,
+                            .f5,
+                            .f6,
+                            .f7,
+                            .f8,
+                            .f9,
+                            .f10,
+                            .f11,
+                            .f12,
+                            => {},
+                            else => return error.UnknownTreeFilterKey,
+                        }
                     }
                     if (tree_selections[index] != null) return error.DuplicateTreeFilterKey;
                     tree_selections[index] = filter;
@@ -526,7 +539,7 @@ pub const Bindings = struct {
                 }
                 if (key.isTreeBranchChord() or key.isScopeMovement() or key.isPickerMovement()) return error.UnknownEditorKey;
                 switch (key) {
-                    .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t" => return error.UnknownEditorKey,
+                    .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t", .@"shift+l" => return error.UnknownEditorKey,
                     else => {},
                 }
                 if (selections[index] != null or result.editing[index] != null) return error.DuplicateEditorKey;
@@ -553,6 +566,26 @@ pub const Bindings = struct {
         return result;
     }
 };
+
+test "tree label shortcut is isolated to encoded Shift+L or function keys" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const default: TreeBindings = .{};
+    try t.expectEqual(TreeAction.@"app.tree.editLabel", default.get(Key.sequence("108;2u").?).?);
+    try t.expectEqual(TreeAction.@"app.tree.editLabel", default.get(Key.sequence("76;2u").?).?);
+    try t.expect(Key.sequence("108;2:3u") == null);
+    const custom = try Bindings.parse(a, "{\"app.tree.editLabel\":\"f2\",\"tui.select.up\":\"f2\",\"pi.help\":\"f2\"}");
+    try t.expect(custom.tree_keys.get(.@"shift+l") == null);
+    try t.expectEqual(TreeAction.@"app.tree.editLabel", custom.tree_keys.get(.f2).?);
+    try t.expectEqual(PickerMove.@"tui.select.up", custom.picker_moves.get(.f2).?);
+    try t.expectEqualStrings("/help", custom.lookup(.f2).?);
+    const removed = try Bindings.parse(a, "{\"app.tree.editLabel\":[]}");
+    try t.expect(removed.tree_keys.get(.@"shift+l") == null);
+    try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"ctrl+a\"}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"pi.help\":\"shift+l\"}"));
+}
 
 test "generic picker movement keys stay local and preserve explicit commit controls" {
     const t = std.testing;
