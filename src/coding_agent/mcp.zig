@@ -43,6 +43,10 @@ fn loopback(s: []const u8) ?u16 {
 /// Config contents are untrusted until classified. Display the names only;
 /// do not print URLs, environment values, server errors or descriptions.
 fn inspect(a: Allocator, bytes: []const u8) ![]const Server {
+    return inspectFor(a, bytes, false);
+}
+
+fn inspectFor(a: Allocator, bytes: []const u8, project: bool) ![]const Server {
     try wire.checkJson(a, bytes);
     const root = try std.json.parseFromSliceLeaky(Value, a, bytes, .{});
     if (root != .object) return error.InvalidMcpConfig;
@@ -55,6 +59,9 @@ fn inspect(a: Allocator, bytes: []const u8) ![]const Server {
         const name = item.key_ptr.*;
         const v = item.value_ptr.*;
         if (!valid(name, false) or v != .object) return error.InvalidMcpConfig;
+        if (project and v.object.contains("auth")) return error.ProjectMcpAuthNotPermitted;
+        if (project and !v.object.contains("command") and !v.object.contains("url") and
+            (v.object.count() != 1 or !v.object.contains("enabled"))) return error.InvalidMcpConfig;
         const normal = try a.dupe(u8, name);
         std.mem.replaceScalar(u8, normal, '-', '_');
         if ((try names.getOrPut(a, normal)).found_existing) return error.DuplicateMcpServer;
@@ -83,6 +90,131 @@ fn inspect(a: Allocator, bytes: []const u8) ![]const Server {
         try servers.append(a, info);
     }
     return servers.items;
+}
+
+const PreviewScope = enum { user, project, project_override };
+const Preview = struct { name: []const u8, kind: Kind, enabled: bool, scope: PreviewScope };
+
+/// A display record cannot be used to connect to any server.
+fn preview(a: Allocator, base: []const Server, overlay: []const Server) ![]const Preview {
+    var lookup: std.StringHashMapUnmanaged(usize) = .empty;
+    var rows: std.ArrayList(Preview) = .empty;
+    for (base) |v| {
+        if (v.kind == .override) return error.InvalidMcpConfig;
+        const slot = try lookup.getOrPut(a, try std.mem.replaceOwned(u8, a, v.name, "-", "_"));
+        if (slot.found_existing) return error.DuplicateMcpServer;
+        slot.value_ptr.* = rows.items.len;
+        try rows.append(a, .{ .name = v.name, .kind = v.kind, .enabled = v.enabled, .scope = .user });
+    }
+    for (overlay) |v| {
+        const key = try std.mem.replaceOwned(u8, a, v.name, "-", "_");
+        if (lookup.get(key)) |index| {
+            if (!eq(rows.items[index].name, v.name)) return error.DuplicateMcpServer;
+            if (v.kind == .override) {
+                rows.items[index].enabled = v.enabled;
+                rows.items[index].scope = .project_override;
+            } else {
+                rows.items[index] = .{ .name = v.name, .kind = v.kind, .enabled = v.enabled, .scope = .project };
+            }
+        } else {
+            if (v.kind == .override) return error.UnknownMcpServer;
+            const slot = try lookup.getOrPut(a, key);
+            if (slot.found_existing) return error.DuplicateMcpServer;
+            slot.value_ptr.* = rows.items.len;
+            try rows.append(a, .{ .name = v.name, .kind = v.kind, .enabled = v.enabled, .scope = .project });
+        }
+    }
+    return rows.items;
+}
+
+const preview_separators = if (@import("builtin").os.tag == .windows) "/\\" else "/";
+
+fn previewRoot(path: []const u8) !usize {
+    if (path.len == 0 or path.len > 4096) return error.InvalidMcpPreviewPath;
+    if (comptime @import("builtin").os.tag == .windows) {
+        if (std.mem.indexOfScalar(u8, preview_separators, path[0]) != null) return error.InvalidMcpPreviewPath;
+        if (path.len > 1 and path[1] == ':') {
+            if (path.len < 4 or !std.ascii.isAlphabetic(path[0]) or std.mem.indexOfScalar(u8, preview_separators, path[2]) == null) return error.InvalidMcpPreviewPath;
+            return 3;
+        }
+        return 0;
+    }
+    return if (path[0] == '/') 1 else 0;
+}
+
+fn checkPreviewPath(path: []const u8) !usize {
+    const start = try previewRoot(path);
+    var parts = std.mem.splitAny(u8, path[start..], preview_separators);
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        count += 1;
+        if (count > 64 or part.len == 0 or eq(part, ".") or eq(part, "..")) return error.InvalidMcpPreviewPath;
+        for (part) |b| if (b < 0x20 or b == 0x7f or b == ':' or b == '\\') return error.InvalidMcpPreviewPath;
+        if (comptime @import("builtin").os.tag == .windows) {
+            if (std.mem.indexOfAny(u8, part, "<>|?*\"") != null) return error.InvalidMcpPreviewPath;
+            if (part[part.len - 1] == '.' or part[part.len - 1] == ' ') return error.InvalidMcpPreviewPath;
+            const name = part[0 .. std.mem.indexOfScalar(u8, part, '.') orelse part.len];
+            for ([_][]const u8{ "CON", "AUX", "PRN", "NUL", "CONIN$", "CONOUT$" }) |reserved| {
+                if (std.ascii.eqlIgnoreCase(name, reserved)) return error.InvalidMcpPreviewPath;
+            }
+            if (name.len == 4 and std.ascii.isDigit(name[3]) and
+                (std.ascii.eqlIgnoreCase(name[0..3], "COM") or std.ascii.eqlIgnoreCase(name[0..3], "LPT"))) return error.InvalidMcpPreviewPath;
+        }
+    }
+    if (count == 0 or !std.mem.endsWith(u8, path, ".json")) return error.InvalidMcpPreviewPath;
+    return start;
+}
+
+fn readPreviewInput(a: Allocator, io: Io, path: []const u8, start: usize) ![]const u8 {
+    var dir = Io.Dir.cwd();
+    var own_dir = false;
+    defer if (own_dir) dir.close(io);
+    if (start != 0) {
+        dir = try Io.Dir.openDirAbsolute(io, path[0..start], .{ .follow_symlinks = false });
+        own_dir = true;
+    }
+    var remaining = path[start..];
+    while (std.mem.indexOfAny(u8, remaining, preview_separators)) |cut| {
+        const component = remaining[0..cut];
+        const named = try dir.statFile(io, component, .{ .follow_symlinks = false });
+        if (named.kind != .directory) return error.InvalidMcpPreviewPath;
+        const next = try dir.openDir(io, component, .{ .follow_symlinks = false });
+        errdefer next.close(io);
+        const opened = try next.stat(io);
+        if (opened.kind != .directory or opened.inode != named.inode) return error.InvalidMcpPreviewPath;
+        if (own_dir) dir.close(io);
+        dir = next;
+        own_dir = true;
+        remaining = remaining[cut + 1 ..];
+    }
+    const named = try dir.statFile(io, remaining, .{ .follow_symlinks = false });
+    if (named.kind != .file or named.size > max_bytes) return error.InvalidMcpConfig;
+    const handle = try dir.openFile(io, remaining, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false });
+    // Zig 0.16.0 opens no-follow Windows handles asynchronously but leaves
+    // the File flag clear. Reflect the real handle mode without reopening it.
+    const target = @import("builtin");
+    const version = target.zig_version;
+    const file = if (comptime target.os.tag == .windows and version.major == 0 and version.minor == 16 and version.patch == 0) file: {
+        var adjusted = handle;
+        adjusted.flags.nonblocking = true;
+        break :file adjusted;
+    } else handle;
+    defer file.close(io);
+    const opened = try file.stat(io);
+    if (opened.kind != .file or opened.inode != named.inode or opened.size > max_bytes) return error.InvalidMcpConfig;
+    var data: std.ArrayList(u8) = .empty;
+    var buffer: [4096]u8 = undefined;
+    var reader: Io.File.Reader = .init(file, io, &buffer);
+    while (true) {
+        const byte = reader.interface.takeByte() catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (data.items.len == max_bytes) return error.InvalidMcpConfig;
+        try data.append(a, byte);
+    }
+    if (opened.size != data.items.len) return error.InvalidMcpConfig;
+    return data.items;
 }
 
 fn field(obj: Value, key: []const u8) !Value {
@@ -272,6 +404,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     const a = scratch.allocator();
     if (args.len == 0 or !eq(args[0], "list")) return error.ExpectedMcpList;
     var explicit: ?[]const u8 = null;
+    var project: ?[]const u8 = null;
     var name: ?[]const u8 = null;
     var port: ?u16 = null;
     var json = false;
@@ -291,11 +424,31 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.InvalidMcpArguments;
         if (eq(flag, "--config") and explicit == null) {
             explicit = args[i];
+        } else if (eq(flag, "--project-config") and project == null) {
+            project = args[i];
         } else if (eq(flag, "--probe") and name == null and valid(args[i], false)) {
             name = args[i];
         } else if (eq(flag, "--port") and port == null) {
             port = try portNumber(args[i]);
         } else return error.InvalidMcpArguments;
+    }
+    if (project) |project_path| {
+        // An overlay never activates a project configuration.
+        if (port != null or name != null) return error.McpProbeDisabled;
+        const base_path = explicit orelse return error.InvalidMcpArguments;
+        const base_start = try checkPreviewPath(base_path);
+        const project_start = try checkPreviewPath(project_path);
+        const base = try inspect(a, try readPreviewInput(a, io, base_path, base_start));
+        const overlay = try inspectFor(a, try readPreviewInput(a, io, project_path, project_start), true);
+        const rows = try preview(a, base, overlay);
+        for (rows) |row| {
+            const line = try std.fmt.allocPrint(a, "{s}\t{s}\t{s}\t{s}\t(not connected)", .{
+                row.name, @tagName(row.kind), if (row.enabled) "enabled" else "disabled", @tagName(row.scope),
+            });
+            try print(a, io, json, row, line);
+        }
+        if (rows.len == 0 and !json) try render.printLine(io, "No configured MCP servers in the specified files.");
+        return;
     }
     if ((port == null) != (name == null) or (port != null and explicit == null)) return error.InvalidMcpArguments;
     if (port != null and local_only) return error.McpProbeDisabled;
@@ -323,6 +476,24 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     }
     if (name != null) return error.UnknownMcpServer;
     if (servers.len == 0 and !json) try render.printLine(io, "No configured MCP servers.");
+}
+
+test "MCP preview ignores connection material and rejects normalized cross-source collisions" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const base = try inspect(a, "{\"mcpServers\":{\"local-demo\":{\"url\":\"http://127.0.0.1:8080/mcp\"}}}");
+    const both = try preview(a, base, try inspectFor(a, "{\"mcpServers\":{\"local-demo\":{\"enabled\":false}}}", true));
+    try t.expectEqual(@as(usize, 1), both.len);
+    try t.expect(both[0].kind == .loopback and !both[0].enabled and both[0].scope == .project_override);
+    try t.expectError(error.DuplicateMcpServer, preview(a, base, try inspectFor(a, "{\"mcpServers\":{\"local_demo\":{\"enabled\":false}}}", true)));
+    try t.expectError(error.UnknownMcpServer, preview(a, base, try inspectFor(a, "{\"mcpServers\":{\"unknown\":{\"enabled\":false}}}", true)));
+    try t.expectError(error.InvalidMcpPreviewPath, checkPreviewPath("config/../overlay.json"));
+    try t.expectError(error.InvalidMcpPreviewPath, checkPreviewPath("config//overlay.json"));
+    try t.expectError(error.InvalidMcpPreviewPath, checkPreviewPath("config/overlay.jsonl"));
+    try t.expectEqual(@as(usize, 0), try checkPreviewPath("config/overlay.json"));
+    try t.expectError(error.ProjectMcpAuthNotPermitted, inspectFor(a, "{\"mcpServers\":{\"local-demo\":{\"url\":\"http://127.0.0.1:8080/mcp\",\"auth\":\"synthetic\"}}}", true));
 }
 
 test "MCP diagnostics accept only explicit numeric loopback targets without extras" {

@@ -11,6 +11,7 @@ const not = Case.absent;
 
 pub const cases = .{
     .{ "test_mcp_inventory_is_redacted_and_never_auto_connects_or_executes", inventory },
+    .{ "test_mcp_project_preview_is_redacted_explicit_and_never_probes", projectPreview },
     .{ "test_mcp_explicit_loopback_handshake_and_paginated_read_only_inventory", handshake },
     .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
 };
@@ -75,6 +76,56 @@ fn inventory(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "mcp", "list", "--probe", "local", "--port", port }, .{ .mock = false, .success = false });
     try ctx.env.put("PI_OFFLINE", "1");
     _ = try ctx.pi(&.{ "mcp", "list", "--config", try ctx.path(path), "--probe", "local", "--port", port }, .{ .mock = false, .success = false });
+    try expect((try fixture.finish()).len == 0);
+}
+
+fn projectPreview(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const loop = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const secret = "PREVIEW_PRIVATE_FIXTURE";
+    const base = "base-preview.json";
+    const project = "project-preview.json";
+    const local = try addMcp(ctx, loop);
+    const base_bytes = try std.json.Stringify.valueAlloc(ctx.a, .{ .mcpServers = .{
+        .local = .{ .url = local },
+        .script = .{ .command = "never-run-preview-fixture", .env = .{ .TEXT = secret } },
+    } }, .{});
+    const project_bytes = "{\"mcpServers\":{\"local\":{\"enabled\":false},\"script\":{\"url\":\"https://example.invalid/mcp?token=" ++ secret ++ "\"}}}";
+    try ctx.write(base, base_bytes);
+    try ctx.write(project, project_bytes);
+    const args: []const []const u8 = &.{ "mcp", "list", "--config", try ctx.path(base), "--project-config", try ctx.path(project), "--json" };
+    const out = try ctx.pi(args, .{ .mock = false });
+    const rows = try ctx.jsonLines(out.stdout);
+    try expect(rows.len == 2);
+    try ctx.expectJson("{\"name\":\"local\",\"kind\":\"loopback\",\"enabled\":false,\"scope\":\"project_override\"}", rows[0]);
+    try ctx.expectJson("{\"name\":\"script\",\"kind\":\"http\",\"enabled\":true,\"scope\":\"project\"}", rows[1]);
+    try hide(out, secret);
+    try hide(out, "never-run-preview-fixture");
+    try hide(out, local);
+    // Relative and absolute forms name the same two fixture files.
+    const relative = try ctx.pi(&.{ "mcp", "list", "--config", base, "--project-config", project, "--json" }, .{ .mock = false });
+    try eql(out.stdout, relative.stdout);
+    const implicit = try ctx.pi(&.{ "mcp", "list", "--project-config", project, "--json" }, .{ .mock = false, .success = false });
+    try has(implicit.stderr, "InvalidMcpArguments");
+    try eql("", implicit.stdout);
+    const unsafe = try ctx.pi(&.{ "mcp", "list", "--config", base, "--project-config", "../project-preview.json", "--json" }, .{ .mock = false, .success = false });
+    try has(unsafe.stderr, "InvalidMcpPreviewPath");
+    try eql("", unsafe.stdout);
+    try ctx.makeDir("not-a-file.json");
+    const directory = try ctx.pi(&.{ "mcp", "list", "--config", base, "--project-config", "not-a-file.json", "--json" }, .{ .mock = false, .success = false });
+    try has(directory.stderr, "InvalidMcpConfig");
+    try eql("", directory.stdout);
+    const probe_args = try std.mem.concat(ctx.a, []const u8, &.{ args, &.{ "--probe", "local", "--port", try number(loop) } });
+    const refused_probe = try ctx.pi(probe_args, .{ .mock = false, .success = false });
+    try has(refused_probe.stderr, "McpProbeDisabled");
+    try eql(base_bytes, try ctx.read(base));
+    try eql(project_bytes, try ctx.read(project));
+    try ctx.write(project, "{\"mcpServers\":{\"local\":{\"url\":\"https://example.invalid/mcp\",\"auth\":\"" ++ secret ++ "\"}}}");
+    const refused_auth = try ctx.pi(args, .{ .mock = false, .success = false });
+    try has(refused_auth.stderr, "ProjectMcpAuthNotPermitted");
+    try eql("", refused_auth.stdout);
+    try hide(refused_auth, secret);
     try expect((try fixture.finish()).len == 0);
 }
 
