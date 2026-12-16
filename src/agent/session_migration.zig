@@ -1,0 +1,259 @@
+//! Explicit, in-memory Pi archive schema upgrade. This is NOT a transcript
+//! projection, a native session loader, a safe export or a provider context.
+//! Every branch and opaque record can contain sensitive data. Never feed
+//! the returned bytes directly to a provider. No filesystem or model I/O.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Session = @import("session.zig").Session;
+const wire = @import("../ai/wire.zig");
+const record_limit = 131072;
+const none = std.math.maxInt(u32);
+
+pub const Archive = struct {
+    allocator: Allocator,
+    bytes: []u8,
+    original_version: u8,
+    entries: usize,
+
+    pub fn deinit(self: *Archive) void {
+        std.crypto.secureZero(u8, self.bytes);
+        self.allocator.free(self.bytes);
+        self.* = undefined;
+    }
+};
+
+fn eq(left: []const u8, right: []const u8) bool {
+    return std.mem.eql(u8, left, right);
+}
+
+fn string(v: Value, key: []const u8) ![]const u8 {
+    if (v != .object) return error.InvalidSession;
+    const item = v.object.get(key) orelse return error.InvalidSession;
+    if (item != .string or item.string.len == 0) return error.InvalidSession;
+    return item.string;
+}
+
+fn index(v: Value) !usize {
+    if (v != .number_string) return error.InvalidSession;
+    const text = v.number_string;
+    if (text.len == 0 or text.len > 10) return error.InvalidSession;
+    for (text) |b| if (!std.ascii.isDigit(b)) return error.InvalidSession;
+    return std.fmt.parseInt(usize, text, 10) catch return error.InvalidSession;
+}
+
+// Bounded ancestry queries even for a long chain of compactions. A sibling
+// can precede a checkpoint in file order without being on its branch.
+const Tree = struct {
+    const Node = struct {
+        id: []const u8,
+        depth: u32,
+        up: [18]u32,
+    };
+    a: Allocator,
+    by_id: std.StringHashMapUnmanaged(u32) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+
+    fn push(self: *Tree, id: []const u8, parent: u32) !void {
+        const at: u32 = @intCast(self.nodes.items.len);
+        if (self.by_id.contains(id)) return error.InvalidSession;
+        var node = Node{ .id = try self.a.dupe(u8, id), .depth = 0, .up = @splat(none) };
+        if (parent != none) {
+            node.depth = self.nodes.items[parent].depth + 1;
+            node.up[0] = parent;
+            for (1..node.up.len) |bit| {
+                const prev = node.up[bit - 1];
+                if (prev == none) break;
+                node.up[bit] = self.nodes.items[prev].up[bit - 1];
+            }
+        }
+        try self.by_id.put(self.a, node.id, at);
+        try self.nodes.append(self.a, node);
+    }
+
+    fn ancestor(self: *const Tree, parent: u32, target: u32) bool {
+        if (parent == none) return false;
+        const depth = self.nodes.items[parent].depth;
+        const wanted = self.nodes.items[target].depth;
+        if (wanted > depth) return false;
+        var diff = depth - wanted;
+        var cursor = parent;
+        var bit: usize = 0;
+        while (diff > 0) : (bit += 1) {
+            if ((diff & 1) == 1) cursor = self.nodes.items[cursor].up[bit];
+            diff >>= 1;
+        }
+        return cursor == target;
+    }
+
+    fn accept(self: *Tree, scratch: Allocator, row: *Value, kind: []const u8, version: u8) !void {
+        const count = self.nodes.items.len;
+        if (count >= record_limit) return error.SessionTooLarge;
+        const obj = &row.object;
+        const id = if (version == 1) blk: {
+            // Keep the existing read-only projector's IDs so previously
+            // selected leaves still resolve. Do not overwrite a mixed tree.
+            if (obj.contains("id") or obj.contains("parentId")) return error.AmbiguousLegacyTree;
+            const next = try std.fmt.allocPrint(scratch, "legacy-{d}", .{count + 1});
+            try obj.put(scratch, "id", .{ .string = next });
+            try obj.put(scratch, "parentId", if (count == 0) .null else .{ .string = self.nodes.items[count - 1].id });
+            break :blk next;
+        } else try string(row.*, "id");
+        const parent = switch (obj.get("parentId") orelse return error.InvalidSession) {
+            .null => none,
+            .string => |v| self.by_id.get(v) orelse return error.InvalidSession,
+            else => return error.InvalidSession,
+        };
+        if (eq(kind, "compaction")) {
+            if (version == 1) {
+                if (obj.contains("firstKeptEntryId")) return error.AmbiguousLegacyTree;
+                const at = try index(obj.get("firstKeptEntryIndex") orelse return error.InvalidSession);
+                if (at == 0 or at > count) return error.InvalidSession;
+                _ = obj.orderedRemove("firstKeptEntryIndex");
+                try obj.put(scratch, "firstKeptEntryId", .{ .string = self.nodes.items[at - 1].id });
+            }
+            const target = self.by_id.get(try string(row.*, "firstKeptEntryId")) orelse return error.InvalidSession;
+            if (!self.ancestor(parent, target)) return error.InvalidSession;
+        }
+        if (eq(kind, "message")) {
+            const message = obj.getPtr("message") orelse return error.InvalidSession;
+            const role = try string(message.*, "role");
+            if (version < 3 and eq(role, "hookMessage")) {
+                message.object.getPtr("role").?.* = .{ .string = "custom" };
+            }
+        }
+        try self.push(id, parent);
+    }
+};
+
+/// Explicit copy, never an implicit migration during load. For already-v3
+/// input, the same framing and bytes are returned in a new allocation.
+pub fn migrate(gpa: Allocator, input: []const u8) !Archive {
+    if (input.len > Session.max_session_bytes) return error.SessionTooLarge;
+    var retained = std.heap.ArenaAllocator.init(gpa);
+    defer retained.deinit();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var tree = Tree{ .a = retained.allocator() };
+    var output: std.ArrayList(u8) = .empty;
+    defer {
+        std.crypto.secureZero(u8, output.items);
+        output.deinit(gpa);
+    }
+    var version: u8 = 0;
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |line| {
+        defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const a = scratch.allocator();
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        try wire.checkJson(a, line);
+        // Do not round opaque numbers (e.g. an extension's signed ID).
+        var row = try std.json.parseFromSliceLeaky(Value, a, line, .{ .parse_numbers = false });
+        const kind = try string(row, "type");
+        if (version == 0) {
+            if (!eq(kind, "session")) return error.InvalidSession;
+            _ = try string(row, "id");
+            _ = try string(row, "cwd");
+            const raw = if (row.object.get("version")) |v| try index(v) else 1;
+            if (raw < 1 or raw > 3) return error.UnsupportedSessionVersion;
+            version = @intCast(raw);
+            try row.object.put(a, "version", .{ .integer = 3 });
+        } else {
+            if (eq(kind, "session")) return error.InvalidSession;
+            try tree.accept(a, &row, kind, version);
+        }
+        if (version == 3) continue;
+        const encoded = try std.json.Stringify.valueAlloc(a, row, .{});
+        if (encoded.len >= Session.max_session_bytes - output.items.len) return error.SessionTooLarge;
+        try output.appendSlice(gpa, encoded);
+        try output.append(gpa, '\n');
+    }
+    if (version == 0) return error.InvalidSession;
+    return .{
+        .allocator = gpa,
+        .bytes = if (version == 3) try gpa.dupe(u8, input) else try output.toOwnedSlice(gpa),
+        .entries = tree.nodes.items.len,
+        .original_version = version,
+    };
+}
+
+test "schema upgrade retains opaque fields and compaction indices without editing source" {
+    const t = std.testing;
+    const fixture =
+        \\{"type":"session","id":"s","cwd":"opaque/path"}
+        \\{"type":"message","message":{"role":"user","content":"before"}}
+        \\{"type":"custom","customType":"inert","data":{"signature":"unchanged","numeral":99999999999999999919.0000021234,"amount":1.0700e-3}}
+        \\{"type":"message","message":{"role":"assistant","content":"kept"}}
+        \\{"type":"compaction","summary":"earlier","firstKeptEntryIndex":3}
+        \\{"type":"message","message":{"role":"hookMessage","content":"later","other":{"role":"hookMessage"}}}
+    ;
+    var copy = fixture.*;
+    var upgraded = try migrate(t.allocator, &copy);
+    defer upgraded.deinit();
+    try t.expectEqualStrings(fixture, &copy);
+    @memset(&copy, 'x');
+    try t.expectEqual(@as(u8, 1), upgraded.original_version);
+    try t.expectEqual(@as(usize, 5), upgraded.entries);
+    for ([_][]const u8{
+        "\"version\":3",
+        "\"id\":\"legacy-5\",\"parentId\":\"legacy-4\"",
+        "\"firstKeptEntryId\":\"legacy-3\"",
+        "\"role\":\"custom\"",
+        "\"other\":{\"role\":\"hookMessage\"}",
+        "\"numeral\":99999999999999999919.0000021234",
+        "\"amount\":1.0700e-3",
+        "\"signature\":\"unchanged\"",
+    }) |part| try t.expect(std.mem.indexOf(u8, upgraded.bytes, part) != null);
+    try t.expect(std.mem.indexOf(u8, upgraded.bytes, "firstKeptEntryIndex") == null);
+    var again = try migrate(t.allocator, upgraded.bytes);
+    defer again.deinit();
+    try t.expectEqualStrings(upgraded.bytes, again.bytes);
+    try t.expect(upgraded.bytes.ptr != again.bytes.ptr);
+    var visible = try Session.parseJsonl(t.allocator, upgraded.bytes);
+    defer visible.deinit();
+    try t.expectEqual(@as(usize, 3), visible.entries.items.len);
+    try t.expectEqualStrings("kept", visible.entries.items[1].content);
+    try t.expect(visible.entries.items[2].hiddenCustom());
+}
+
+test "v2 migration keeps sibling branches and v3 framing is idempotent" {
+    const t = std.testing;
+    const original =
+        \\{"type":"session","version":2,"id":"s","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"input"}}
+        \\{"type":"message","id":"left","parentId":"root","message":{"role":"hookMessage","content":"alternate"}}
+        \\{"type":"message","id":"right","parentId":"root","message":{"role":"assistant","content":"active"}}
+    ;
+    var upgraded = try migrate(t.allocator, original);
+    defer upgraded.deinit();
+    try t.expectEqual(@as(u8, 2), upgraded.original_version);
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, upgraded.bytes, "\"parentId\":\"root\""));
+    try t.expect(std.mem.indexOf(u8, upgraded.bytes, "\"role\":\"custom\"") != null);
+    var branch = try Session.parseArchive(t.allocator, upgraded.bytes, .{ .leaf = "left" });
+    defer branch.deinit();
+    try t.expectEqualStrings("alternate", branch.entries.items[1].content);
+    var current = try Session.parseJsonl(t.allocator, upgraded.bytes);
+    defer current.deinit();
+    try t.expectEqualStrings("active", current.entries.items[1].content);
+    const framed = "\r\n { \"type\":\"session\", \"version\":3,\"id\":\"s\",\"cwd\":\".\" }\r\n\r\n";
+    var same = try migrate(t.allocator, framed);
+    defer same.deinit();
+    try t.expectEqualStrings(framed, same.bytes);
+}
+
+test "migration refuses ambiguous trees, future schema and unrelated compaction targets" {
+    const t = std.testing;
+    const a = t.allocator;
+    const legacy = "{\"type\":\"session\",\"id\":\"s\",\"cwd\":\".\"}\n";
+    const v2 = "{\"type\":\"session\",\"version\":2,\"id\":\"s\",\"cwd\":\".\"}\n";
+    const row = "{\"type\":\"custom\",\"id\":\"a\",\"parentId\":null}\n";
+    try t.expectError(error.AmbiguousLegacyTree, migrate(a, legacy ++ row));
+    try t.expectError(error.UnsupportedSessionVersion, migrate(a, "{\"type\":\"session\",\"version\":4,\"id\":\"s\",\"cwd\":\".\"}"));
+    try t.expectError(error.InvalidSession, migrate(a, v2 ++ row ++ row));
+    try t.expectError(error.InvalidSession, migrate(a, v2 ++ "{\"type\":\"custom\",\"id\":\"a\",\"parentId\":\"future\"}"));
+    try t.expectError(error.InvalidSession, migrate(a, legacy ++ "{\"type\":\"compaction\",\"firstKeptEntryIndex\":0}"));
+    try t.expectError(error.InvalidSession, migrate(a, v2 ++ row ++
+        \\{"type":"custom","id":"b","parentId":null}
+        \\{"type":"compaction","id":"c","parentId":"b","firstKeptEntryId":"a"}
+    ));
+}

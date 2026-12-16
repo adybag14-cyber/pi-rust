@@ -14,4 +14,5 @@ pub const identity = config.identity;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = sdk.migrateSessionEntries;
 }
