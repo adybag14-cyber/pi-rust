@@ -9,7 +9,8 @@ const Keyboard = @import("terminal.zig").Keyboard;
 const render = @import("render.zig");
 const model_search = @import("model_search.zig");
 const editor = @import("editor.zig");
-const Key = @import("keys.zig").Key;
+const keymap = @import("keys.zig");
+const Key = keymap.Key;
 const lower_words = @import("model_words.zig");
 const command_space = @import("../agent/command_space.zig");
 
@@ -57,6 +58,16 @@ pub const Filter = enum {
             .no_tools => .users,
             .users => .labeled,
             .labeled => .all,
+        };
+    }
+
+    fn previous(self: Filter, configured: bool) Filter {
+        return switch (self) {
+            .all => .labeled,
+            .default => .all,
+            .no_tools => if (configured) .default else .all,
+            .users => .no_tools,
+            .labeled => .users,
         };
     }
 };
@@ -150,6 +161,8 @@ const Menu = struct {
     matches: []usize,
     tree: ?[]Node = null,
     saved: ?[]Saved = null,
+    resume_keys: keymap.ResumeBindings = .{},
+    tree_keys: keymap.TreeBindings = .{},
     can_thread: bool = false,
     threaded: bool = false,
     threads: ?[]session_threads.Row = null,
@@ -366,6 +379,81 @@ const Menu = struct {
         }
     }
 
+    fn resumeShortcut(self: *Menu, key: Key) bool {
+        if (self.saved == null) return false;
+        if (self.resume_keys.get(key)) |action| {
+            switch (action) {
+                .@"app.session.toggleNamedFilter" => self.toggleNamed(),
+                .@"app.session.togglePath" => self.show_paths = !self.show_paths,
+                .@"app.session.toggleSort" => {
+                    self.threaded = false;
+                    self.by_match = !self.by_match;
+                    self.filter();
+                },
+            }
+            return true;
+        }
+        // Unbound defaults do not fall through to ordinary menu motion.
+        return key == .@"ctrl+n" or key == .@"ctrl+p" or key == .@"ctrl+s";
+    }
+
+    fn treeShortcut(self: *Menu, key: Key) bool {
+        if (self.tree == null) return false;
+        // Ctrl+U still clears an edited query rather than capturing it.
+        if (key == .@"ctrl+u" and self.len != 0) return false;
+        if (self.tree_keys.get(key)) |action| {
+            const mode: Filter = switch (action) {
+                .@"app.tree.filter.default" => .default,
+                .@"app.tree.filter.noTools" => .no_tools,
+                .@"app.tree.filter.userOnly" => .users,
+                .@"app.tree.filter.labeledOnly" => .labeled,
+                .@"app.tree.filter.all" => .all,
+                .@"app.tree.filter.cycleForward" => self.mode.next(self.configured_tree),
+                .@"app.tree.filter.cycleBackward" => self.mode.previous(self.configured_tree),
+            };
+            self.filterTree(mode);
+            return true;
+        }
+        return false;
+    }
+
+    fn hintLine(io: Io, width: usize, hint: []const u8) !void {
+        // These are fixed ASCII action/key names. Keep a packed map to one
+        // terminal row even when most actions have multiple assignments.
+        return render.printLine(io, hint[0..@min(hint.len, width -| 1)]);
+    }
+
+    fn printTreeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
+        if (self.tree_keys.isDefault())
+            return hintLine(io, width, "Ctrl+A all | T no tools | U users | L labels | O cycle | Ctrl+Shift+O previous");
+        var text: Io.Writer.Allocating = .init(a);
+        defer text.deinit();
+        try text.writer.writeAll("Tree filters:");
+        for (std.meta.tags(Key)) |key| {
+            const action = self.tree_keys.get(key) orelse continue;
+            try text.writer.print(" {s} {s} |", .{ @tagName(key), action.label() });
+        }
+        const hint = text.written();
+        return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree filter shortcuts are bound.");
+    }
+
+    fn printResumeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
+        if (self.resume_keys.isDefault()) return hintLine(io, width, if (self.can_thread)
+            "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
+        else
+            "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
+        var text: Io.Writer.Allocating = .init(a);
+        defer text.deinit();
+        try text.writer.writeAll("Resume keys:");
+        for (std.meta.tags(Key)) |key| {
+            const toggle = self.resume_keys.get(key) orelse continue;
+            try text.writer.print(" {s} {s} |", .{ @tagName(key), toggle.label() });
+        }
+        if (self.can_thread) try text.writer.writeAll(" Ctrl+T thread |");
+        const hint = text.written();
+        return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No resume toggles are bound.");
+    }
+
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
         self.mode = self.initial_mode;
@@ -404,43 +492,29 @@ const Menu = struct {
                 },
                 else => {},
             };
-            if (self.saved != null) switch (b) {
-                0x0e => {
-                    self.toggleNamed();
-                    continue;
-                },
-                0x10 => {
-                    self.show_paths = !self.show_paths;
-                    continue;
-                },
-                0x13 => {
-                    self.threaded = false;
-                    self.by_match = !self.by_match;
-                    self.filter();
-                    continue;
-                },
-                0x14 => {
+            if (self.saved != null) {
+                const direct: ?Key = if (b == 0x13) .@"ctrl+s" else Key.control(b);
+                if (direct) |key| if (self.resumeShortcut(key)) continue;
+                if (b == 0x14) {
                     try self.toggleThreads(a);
                     continue;
-                },
-                else => {},
-            };
+                }
+            }
+            if (self.tree != null) {
+                const direct: ?Key = switch (b) {
+                    0x01 => .@"ctrl+a",
+                    0x15 => .@"ctrl+u",
+                    else => Key.control(b),
+                };
+                if (direct) |key| if (self.treeShortcut(key)) continue;
+            }
             switch (b) {
                 3, 4 => return null,
                 '\r', '\n' => if (self.count > 0) return self.matches[self.pos],
                 0x01, 0x18 => {
-                    if (self.checked) |checked| {
-                        @memset(checked, b == 0x01);
-                    } else if (b == 0x01) self.filterTree(.all);
+                    if (self.checked) |checked| @memset(checked, b == 0x01);
                 },
-                0x14 => self.filterTree(.no_tools),
-                0x0c => self.filterTree(.labeled),
-                0x0f => self.filterTree(self.mode.next(self.configured_tree)),
                 0x15 => {
-                    if (self.tree != null and self.len == 0) {
-                        self.filterTree(.users);
-                        continue;
-                    }
                     self.len = 0;
                     self.filter();
                 },
@@ -455,6 +529,7 @@ const Menu = struct {
                         0x10 => .older,
                         else => .newer,
                     };
+                    if (shortcut) |key| if (self.resumeShortcut(key) or self.treeShortcut(key)) continue;
                     switch (action) {
                         .older => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
                         .newer => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
@@ -507,7 +582,7 @@ pub const Layout = union(enum) {
     flat,
     tree: []Node,
     tree_with_filter: struct { nodes: []Node, initial: Filter },
-    saved: struct { rows: []Saved, can_thread: bool = false },
+    saved: struct { rows: []Saved, can_thread: bool = false, keys: keymap.ResumeBindings = .{} },
     // Scratch flags. The caller commits only after a non-null result.
     checklist: []bool,
     model_select: []const model_search.Item,
@@ -515,6 +590,10 @@ pub const Layout = union(enum) {
 };
 
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
+    return selectMenuWithTreeKeys(a, io, reader, title, labels, initial, layout, .{});
+}
+
+pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, tree_keys: keymap.TreeBindings) !?usize {
     const tree = switch (layout) {
         .tree => |nodes| nodes,
         .tree_with_filter => |selection| selection.nodes,
@@ -572,6 +651,8 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .configured_tree = configured_tree,
         .checked = checked,
         .saved = saved,
+        .resume_keys = if (layout == .saved) layout.saved.keys else .{},
+        .tree_keys = tree_keys,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
         .model_items = model_items,
@@ -588,15 +669,12 @@ pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (saved != null) {
-        try render.printLine(io, if (menu.can_thread)
-            "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
-        else
-            "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
+        try menu.printResumeKeys(a, io, keyboard.columns);
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (tree != null) {
         try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
-        try render.printLine(io, "Ctrl+A all | T no tools | U users | L labels | O cycle");
+        try menu.printTreeKeys(a, io, keyboard.columns);
         if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     try render.printLine(io, if (checked != null) "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel" else "Type to filter | Up/Down | Enter select | Ctrl+C cancel");

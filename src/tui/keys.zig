@@ -27,6 +27,10 @@ pub const Key = enum {
     f10,
     f11,
     f12,
+    @"ctrl+s",
+    @"ctrl+a",
+    @"ctrl+u",
+    @"ctrl+shift+o",
 
     pub fn control(b: u8) ?Key {
         return switch (b) {
@@ -43,13 +47,13 @@ pub const Key = enum {
 
     pub fn sequence(code: []const u8) ?Key {
         for ([_]struct { []const u8, Key }{
-            .{ "Z", .@"shift+tab" }, .{ "112;6u", .@"ctrl+shift+p" }, .{ "80;6u", .@"ctrl+shift+p" },
-            .{ "P", .f1 },           .{ "Q", .f2 },                   .{ "R", .f3 },
-            .{ "S", .f4 },           .{ "11~", .f1 },                 .{ "12~", .f2 },
-            .{ "13~", .f3 },         .{ "14~", .f4 },                 .{ "15~", .f5 },
-            .{ "17~", .f6 },         .{ "18~", .f7 },                 .{ "19~", .f8 },
-            .{ "20~", .f9 },         .{ "21~", .f10 },                .{ "23~", .f11 },
-            .{ "24~", .f12 },
+            .{ "Z", .@"shift+tab" },         .{ "112;6u", .@"ctrl+shift+p" }, .{ "80;6u", .@"ctrl+shift+p" },
+            .{ "111;6u", .@"ctrl+shift+o" }, .{ "79;6u", .@"ctrl+shift+o" },  .{ "P", .f1 },
+            .{ "Q", .f2 },                   .{ "R", .f3 },                   .{ "S", .f4 },
+            .{ "11~", .f1 },                 .{ "12~", .f2 },                 .{ "13~", .f3 },
+            .{ "14~", .f4 },                 .{ "15~", .f5 },                 .{ "17~", .f6 },
+            .{ "18~", .f7 },                 .{ "19~", .f8 },                 .{ "20~", .f9 },
+            .{ "21~", .f10 },                .{ "23~", .f11 },                .{ "24~", .f12 },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -58,6 +62,7 @@ pub const Key = enum {
 
     fn parse(name: []const u8) !Key {
         if (std.mem.eql(u8, name, "shift+ctrl+p")) return .@"ctrl+shift+p";
+        if (std.mem.eql(u8, name, "shift+ctrl+o")) return .@"ctrl+shift+o";
         return std.meta.stringToEnum(Key, name) orelse error.UnknownEditorKey;
     }
 };
@@ -140,9 +145,96 @@ const defaults: Map = blk: {
     break :blk values;
 };
 
+/// These mutate only the saved-session picker's local view.
+pub const ResumeAction = enum {
+    @"app.session.toggleNamedFilter",
+    @"app.session.togglePath",
+    @"app.session.toggleSort",
+
+    pub fn label(self: ResumeAction) []const u8 {
+        return switch (self) {
+            .@"app.session.toggleNamedFilter" => "named",
+            .@"app.session.togglePath" => "paths",
+            .@"app.session.toggleSort" => "sort",
+        };
+    }
+};
+
+const ResumeMap = [keys.len]?ResumeAction;
+const resume_defaults: ResumeMap = blk: {
+    var values = [_]?ResumeAction{null} ** keys.len;
+    values[@intFromEnum(Key.@"ctrl+n")] = .@"app.session.toggleNamedFilter";
+    values[@intFromEnum(Key.@"ctrl+p")] = .@"app.session.togglePath";
+    values[@intFromEnum(Key.@"ctrl+s")] = .@"app.session.toggleSort";
+    break :blk values;
+};
+
+pub const ResumeBindings = struct {
+    values: ResumeMap = resume_defaults,
+
+    pub fn get(self: ResumeBindings, key: Key) ?ResumeAction {
+        return self.values[@intFromEnum(key)];
+    }
+
+    pub fn isDefault(self: ResumeBindings) bool {
+        return std.meta.eql(self.values, resume_defaults);
+    }
+};
+
+/// Tree view actions change only which local rows are visible; never select
+/// or persist a branch. The default and reverse modes can be bound explicitly.
+pub const TreeAction = enum {
+    @"app.tree.filter.default",
+    @"app.tree.filter.noTools",
+    @"app.tree.filter.userOnly",
+    @"app.tree.filter.labeledOnly",
+    @"app.tree.filter.all",
+    @"app.tree.filter.cycleForward",
+    @"app.tree.filter.cycleBackward",
+
+    pub fn label(self: TreeAction) []const u8 {
+        return switch (self) {
+            .@"app.tree.filter.default" => "default",
+            .@"app.tree.filter.noTools" => "no-tools",
+            .@"app.tree.filter.userOnly" => "users",
+            .@"app.tree.filter.labeledOnly" => "labels",
+            .@"app.tree.filter.all" => "all",
+            .@"app.tree.filter.cycleForward" => "next",
+            .@"app.tree.filter.cycleBackward" => "previous",
+        };
+    }
+};
+
+const TreeMap = [keys.len]?TreeAction;
+const tree_defaults: TreeMap = blk: {
+    var values = [_]?TreeAction{null} ** keys.len;
+    values[@intFromEnum(Key.@"ctrl+a")] = .@"app.tree.filter.all";
+    values[@intFromEnum(Key.@"ctrl+t")] = .@"app.tree.filter.noTools";
+    values[@intFromEnum(Key.@"ctrl+u")] = .@"app.tree.filter.userOnly";
+    values[@intFromEnum(Key.@"ctrl+l")] = .@"app.tree.filter.labeledOnly";
+    values[@intFromEnum(Key.@"ctrl+o")] = .@"app.tree.filter.cycleForward";
+    values[@intFromEnum(Key.@"ctrl+shift+o")] = .@"app.tree.filter.cycleBackward";
+    // Ctrl+D remains EOF/cancel, not upstream's default-mode binding.
+    break :blk values;
+};
+
+pub const TreeBindings = struct {
+    values: TreeMap = tree_defaults,
+
+    pub fn get(self: TreeBindings, key: Key) ?TreeAction {
+        return self.values[@intFromEnum(key)];
+    }
+
+    pub fn isDefault(self: TreeBindings) bool {
+        return std.meta.eql(self.values, tree_defaults);
+    }
+};
+
 pub const Bindings = struct {
     bindings: Map = defaults,
     editing: [keys.len]?Edit = @splat(null),
+    resume_keys: ResumeBindings = .{},
+    tree_keys: TreeBindings = .{},
 
     pub fn gesture(self: *const Bindings, key: Key) ?Edit {
         return self.editing[@intFromEnum(key)];
@@ -186,12 +278,26 @@ pub const Bindings = struct {
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
         if (root != .object) return error.InvalidKeybindings;
         var selections = [_]?Action{null} ** keys.len;
+        var resume_selections = [_]?ResumeAction{null} ** keys.len;
+        var tree_selections = [_]?TreeAction{null} ** keys.len;
         var result: Bindings = .{};
         var it = root.object.iterator();
         while (it.next()) |field| {
             const action = std.meta.stringToEnum(Action, field.key_ptr.*);
             const edit = std.meta.stringToEnum(Edit, field.key_ptr.*);
-            if (action == null and edit == null) return error.UnknownEditorAction;
+            const resume_action = std.meta.stringToEnum(ResumeAction, field.key_ptr.*);
+            const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
+            if (action == null and edit == null and resume_action == null and tree_action == null) return error.UnknownEditorAction;
+            if (tree_action) |filter| {
+                for (&result.tree_keys.values) |*entry| {
+                    if (entry.* == filter) entry.* = null;
+                }
+            }
+            if (resume_action) |toggle| {
+                for (&result.resume_keys.values) |*entry| {
+                    if (entry.* == toggle) entry.* = null;
+                }
+            }
             // Custom assignments override defaults independently of JSON
             // field order. An empty array unbinds the action.
             if (action) |command| {
@@ -208,7 +314,50 @@ pub const Bindings = struct {
             if (list.len > keys.len) return error.InvalidKeybindings;
             for (list) |item| {
                 if (item != .string) return error.InvalidKeybindings;
-                const index = @intFromEnum(try Key.parse(item.string));
+                const key = try Key.parse(item.string);
+                const index = @intFromEnum(key);
+                if (resume_action) |toggle| {
+                    // Retain confirmation, cancel/EOF, navigation and the
+                    // native Ctrl+T thread view outside configurable bindings.
+                    switch (key) {
+                        .@"ctrl+n", .@"ctrl+p", .@"ctrl+s", .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                        else => return error.UnknownResumeKey,
+                    }
+                    if (resume_selections[index] != null) return error.DuplicateResumeKey;
+                    resume_selections[index] = toggle;
+                    continue;
+                }
+                if (tree_action) |filter| {
+                    switch (key) {
+                        .@"ctrl+u" => if (filter != .@"app.tree.filter.userOnly") return error.UnknownTreeFilterKey,
+                        .@"ctrl+a",
+                        .@"ctrl+l",
+                        .@"ctrl+o",
+                        .@"ctrl+t",
+                        .@"ctrl+shift+o",
+                        .f1,
+                        .f2,
+                        .f3,
+                        .f4,
+                        .f5,
+                        .f6,
+                        .f7,
+                        .f8,
+                        .f9,
+                        .f10,
+                        .f11,
+                        .f12,
+                        => {},
+                        else => return error.UnknownTreeFilterKey,
+                    }
+                    if (tree_selections[index] != null) return error.DuplicateTreeFilterKey;
+                    tree_selections[index] = filter;
+                    continue;
+                }
+                switch (key) {
+                    .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o" => return error.UnknownEditorKey,
+                    else => {},
+                }
                 if (selections[index] != null or result.editing[index] != null) return error.DuplicateEditorKey;
                 selections[index] = action;
                 result.editing[index] = edit;
@@ -218,9 +367,76 @@ pub const Bindings = struct {
             if (edit != null) dest.* = null;
             if (override) |action| dest.* = action;
         }
+        for (resume_selections, &result.resume_keys.values) |toggle, *dest| {
+            if (toggle) |item| dest.* = item;
+        }
+        for (tree_selections, &result.tree_keys.values) |filter, *dest| {
+            if (filter) |item| dest.* = item;
+        }
         return result;
     }
 };
+
+test "tree filter keys replace only the bounded actions of the tree menu" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a,
+        \\{"app.tree.filter.default":"f4","app.tree.filter.noTools":[],
+        \\"app.tree.filter.cycleBackward":"shift+ctrl+o","app.session.togglePath":"f4","pi.help":"f4"}
+    );
+    try t.expect(!map.tree_keys.isDefault());
+    try t.expectEqual(TreeAction.@"app.tree.filter.default", map.tree_keys.get(.f4).?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.cycleBackward", map.tree_keys.get(.@"ctrl+shift+o").?);
+    try t.expect(map.tree_keys.get(.@"ctrl+t") == null);
+    try t.expectEqual(ResumeAction.@"app.session.togglePath", map.resume_keys.get(.f4).?);
+    try t.expectEqualStrings("/help", map.lookup(.f4).?);
+    try t.expectEqual(Key.@"ctrl+shift+o", Key.sequence("111;6u").?);
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"app.tree.filter.default":"ctrl+d"}
+    ));
+    try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a,
+        \\{"app.tree.filter.default":"ctrl+u"}
+    ));
+    try t.expectError(error.DuplicateTreeFilterKey, Bindings.parse(a,
+        \\{"app.tree.filter.default":"f4","app.tree.filter.all":"f4"}
+    ));
+}
+
+test "resume shortcuts override defaults only in their own menu and preserve protected controls" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a,
+        \\{"app.session.togglePath":["ctrl+n","f5"],"app.session.toggleNamedFilter":[],
+        \\"app.session.toggleSort":"ctrl+p","tui.editor.undo":"f5","app.model.cycleForward":"ctrl+p"}
+    );
+    try t.expect(!map.resume_keys.isDefault());
+    try t.expectEqual(ResumeAction.@"app.session.togglePath", map.resume_keys.get(.@"ctrl+n").?);
+    try t.expectEqual(ResumeAction.@"app.session.togglePath", map.resume_keys.get(.f5).?);
+    try t.expectEqual(ResumeAction.@"app.session.toggleSort", map.resume_keys.get(.@"ctrl+p").?);
+    try t.expect(map.resume_keys.get(.@"ctrl+s") == null);
+    try t.expectEqual(Edit.@"tui.editor.undo", map.gesture(.f5).?);
+    try t.expectEqualStrings("/cycle-model", map.lookup(.@"ctrl+p").?);
+    try t.expect((try Bindings.parse(a, "{}")).resume_keys.isDefault());
+    try t.expectError(error.DuplicateResumeKey, Bindings.parse(a,
+        \\{"app.session.togglePath":"f4","app.session.toggleSort":["f4"]}
+    ));
+    try t.expectError(error.UnknownResumeKey, Bindings.parse(a,
+        \\{"app.session.toggleSort":"ctrl+t"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"app.session.togglePath":"enter"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"app.session.toggleNamedFilter":"ctrl+c"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"pi.help":"ctrl+s"}
+    ));
+}
 
 test "keymap editing changes only named non-executable actions and cannot mask cancel" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
