@@ -1,0 +1,658 @@
+entry_point,export,declaration_form,reexported_from,source,related_checklist_ids
+coding-agent,Args,type-only,./cli/args.ts,packages/coding-agent/src/index.ts#L3,CLI-001 CLI-002
+coding-agent,parseArgs,ordinary,./cli/args.ts,packages/coding-agent/src/index.ts#L3,CLI-001 CLI-002
+coding-agent,CONFIG_DIR_NAME,ordinary,./config.ts,packages/coding-agent/src/index.ts#L7,MOD-001
+coding-agent,getAgentDir,ordinary,./config.ts,packages/coding-agent/src/index.ts#L8,MOD-001
+coding-agent,getDocsPath,ordinary,./config.ts,packages/coding-agent/src/index.ts#L9,MOD-001
+coding-agent,getExamplesPath,ordinary,./config.ts,packages/coding-agent/src/index.ts#L10,MOD-001
+coding-agent,getPackageDir,ordinary,./config.ts,packages/coding-agent/src/index.ts#L11,MOD-001
+coding-agent,getReadmePath,ordinary,./config.ts,packages/coding-agent/src/index.ts#L12,MOD-001
+coding-agent,VERSION,ordinary,./config.ts,packages/coding-agent/src/index.ts#L13,MOD-001
+coding-agent,AgentSession,ordinary,./core/agent-session.ts,packages/coding-agent/src/index.ts#L16,SDK-001 SDK-002
+coding-agent,AgentSessionConfig,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L17,SDK-001 SDK-002
+coding-agent,AgentSessionEvent,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L18,SDK-001 SDK-002
+coding-agent,AgentSessionEventListener,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L19,SDK-001 SDK-002
+coding-agent,ModelCycleResult,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L20,SDK-001 SDK-002
+coding-agent,ParsedSkillBlock,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L21,SDK-001 SDK-002
+coding-agent,PromptOptions,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L22,SDK-001 SDK-002
+coding-agent,parseSkillBlock,ordinary,./core/agent-session.ts,packages/coding-agent/src/index.ts#L23,RES-009 CLI-029
+coding-agent,SessionStats,type-only,./core/agent-session.ts,packages/coding-agent/src/index.ts#L24,SDK-001 SDK-002
+coding-agent,readStoredCredential,ordinary,./core/auth-storage.ts,packages/coding-agent/src/index.ts#L26,AUT-003 AUT-008
+coding-agent,CacheWarmingDecision,type-only,./core/cache-warmer.ts,packages/coding-agent/src/index.ts#L27,CFG-012
+coding-agent,CacheWarmingStatus,type-only,./core/cache-warmer.ts,packages/coding-agent/src/index.ts#L27,CFG-012
+coding-agent,BranchPreparation,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L30,SDK-013 SES-034
+coding-agent,BranchSummaryResult,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L31,SDK-013 SES-034
+coding-agent,CollectEntriesResult,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L32,SDK-013 SES-034
+coding-agent,CompactionResult,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L33,SDK-013 SES-034
+coding-agent,CutPointResult,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L34,SDK-013 SES-034
+coding-agent,calculateContextTokens,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L35,SDK-013 SES-034
+coding-agent,collectEntriesForBranchSummary,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L36,SDK-013 SES-034
+coding-agent,compact,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L37,SDK-013 SES-034
+coding-agent,DEFAULT_COMPACTION_SETTINGS,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L38,SDK-013 SES-034
+coding-agent,estimateTokens,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L39,SDK-013 SES-034
+coding-agent,FileOperations,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L40,SDK-013 SES-034
+coding-agent,findCutPoint,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L41,SDK-013 SES-034
+coding-agent,findTurnStartIndex,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L42,SDK-013 SES-034
+coding-agent,GenerateBranchSummaryOptions,type-only,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L43,SDK-013 SES-034
+coding-agent,generateBranchSummary,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L44,SDK-013 SES-034
+coding-agent,generateSummary,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L45,SDK-013 SES-034
+coding-agent,generateSummaryWithUsage,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L46,SDK-013 SES-034
+coding-agent,getLastAssistantUsage,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L47,SDK-013 SES-034
+coding-agent,prepareBranchEntries,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L48,SDK-013 SES-034
+coding-agent,serializeConversation,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L49,SDK-013 SES-034
+coding-agent,shouldCompact,ordinary,./core/compaction/index.ts,packages/coding-agent/src/index.ts#L50,SDK-013 SES-034
+coding-agent,createEventBus,ordinary,./core/event-bus.ts,packages/coding-agent/src/index.ts#L52,SDK-008
+coding-agent,EventBus,type-only,./core/event-bus.ts,packages/coding-agent/src/index.ts#L52,SDK-008
+coding-agent,EventBusController,type-only,./core/event-bus.ts,packages/coding-agent/src/index.ts#L52,SDK-008
+coding-agent,AfterProviderResponseEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L55,EXT-001 SDK-022
+coding-agent,AgentActivityOutcome,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L56,EXT-001 SDK-022
+coding-agent,AgentBeforeSettleEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L57,EXT-001 SDK-022
+coding-agent,AgentBeforeSettleEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L58,EXT-001 SDK-022
+coding-agent,AgentEndEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L59,EXT-001 SDK-022
+coding-agent,AgentSettledEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L60,EXT-001 SDK-022
+coding-agent,AgentStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L61,EXT-001 SDK-022
+coding-agent,AgentToolResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L62,EXT-001 SDK-022
+coding-agent,AgentToolUpdateCallback,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L63,EXT-001 SDK-022
+coding-agent,AppKeybinding,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L64,EXT-001 SDK-022
+coding-agent,AutocompleteProviderFactory,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L65,EXT-001 SDK-022
+coding-agent,BashToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L66,EXT-001 SDK-022
+coding-agent,BeforeAgentStartCustomEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L67,EXT-001 SDK-022
+coding-agent,BeforeAgentStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L68,EXT-001 SDK-022
+coding-agent,BeforeAgentStartEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L69,EXT-001 SDK-022
+coding-agent,BeforeAgentStartUserEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L70,EXT-001 SDK-022
+coding-agent,BeforeProviderHeadersEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L71,EXT-001 SDK-022
+coding-agent,BeforeProviderRequestEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L72,EXT-001 SDK-022
+coding-agent,BeforeProviderRequestEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L73,EXT-001 SDK-022
+coding-agent,BoundaryContextPreview,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L74,EXT-001 SDK-022
+coding-agent,BoundaryResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L75,EXT-001 SDK-022
+coding-agent,BoundaryState,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L76,EXT-001 SDK-022
+coding-agent,BuildSystemPromptOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L77,EXT-001 SDK-022
+coding-agent,CacheWarmingDecisionEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L78,EXT-001 SDK-022
+coding-agent,CacheWarmingDecisionEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L79,EXT-001 SDK-022
+coding-agent,CompactionEntryDraft,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L80,EXT-001 SDK-022
+coding-agent,CompactOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L81,EXT-001 SDK-022
+coding-agent,ContextEditEntryDraft,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L82,EXT-001 SDK-022
+coding-agent,ContextEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L83,EXT-001 SDK-022
+coding-agent,ContextEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L84,EXT-001 SDK-022
+coding-agent,ContextUsage,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L85,EXT-001 SDK-022
+coding-agent,ContextWithSystemEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L86,EXT-001 SDK-022
+coding-agent,CustomEntryDraft,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L87,EXT-001 SDK-022
+coding-agent,CustomMessageEntryDraft,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L88,EXT-001 SDK-022
+coding-agent,CustomToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L89,EXT-001 SDK-022
+coding-agent,EditToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L90,EXT-001 SDK-022
+coding-agent,EntryRenderer,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L91,EXT-001 SDK-022
+coding-agent,EntryRenderOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L92,EXT-001 SDK-022
+coding-agent,ExecOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L93,EXT-001 SDK-022
+coding-agent,ExecResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L94,EXT-001 SDK-022
+coding-agent,ExecuteToolOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L95,EXT-001 SDK-022
+coding-agent,Extension,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L96,EXT-001 SDK-022
+coding-agent,ExtensionActions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L97,EXT-001 SDK-022
+coding-agent,ExtensionAPI,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L98,EXT-001 SDK-022
+coding-agent,ExtensionCommandContext,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L99,EXT-001 SDK-022
+coding-agent,ExtensionCommandContextActions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L100,EXT-001 SDK-022
+coding-agent,ExtensionContext,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L101,EXT-001 SDK-022
+coding-agent,ExtensionContextActions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L102,EXT-001 SDK-022
+coding-agent,ExtensionError,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L103,EXT-001 SDK-022
+coding-agent,ExtensionEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L104,EXT-001 SDK-022
+coding-agent,ExtensionFactory,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L105,EXT-001 SDK-022
+coding-agent,ExtensionFlag,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L106,EXT-001 SDK-022
+coding-agent,ExtensionHandler,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L107,EXT-001 SDK-022
+coding-agent,ExtensionRuntime,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L108,EXT-001 SDK-022
+coding-agent,ExtensionShortcut,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L109,EXT-001 SDK-022
+coding-agent,ExtensionToolContext,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L110,EXT-001 SDK-022
+coding-agent,ExtensionUIContext,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L111,EXT-001 SDK-022
+coding-agent,ExtensionUIDialogOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L112,EXT-001 SDK-022
+coding-agent,ExtensionVirtualModel,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L113,EXT-001 SDK-022
+coding-agent,ExtensionWidgetOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L114,EXT-001 SDK-022
+coding-agent,FindToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L115,EXT-001 SDK-022
+coding-agent,GrepToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L116,EXT-001 SDK-022
+coding-agent,InlineExtension,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L117,EXT-001 SDK-022
+coding-agent,InputEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L118,EXT-001 SDK-022
+coding-agent,InputEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L119,EXT-001 SDK-022
+coding-agent,InputSource,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L120,EXT-001 SDK-022
+coding-agent,KeybindingHints,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L121,EXT-001 SDK-022
+coding-agent,KeybindingsManager,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L122,EXT-001 SDK-022
+coding-agent,LoadExtensionsResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L123,EXT-001 SDK-022
+coding-agent,LsToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L124,EXT-001 SDK-022
+coding-agent,MarkdownMessageType,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L125,EXT-001 SDK-022
+coding-agent,MarkdownTransformContext,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L126,EXT-001 SDK-022
+coding-agent,MarkdownTransformer,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L127,EXT-001 SDK-022
+coding-agent,MarkdownTransformerOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L128,EXT-001 SDK-022
+coding-agent,MarkdownTransformerRegistration,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L129,EXT-001 SDK-022
+coding-agent,McpServersChangeEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L130,EXT-001 SDK-022
+coding-agent,MessageEndEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L131,EXT-001 SDK-022
+coding-agent,MessageEndEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L132,EXT-001 SDK-022
+coding-agent,MessageRenderer,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L133,EXT-001 SDK-022
+coding-agent,MessageRenderOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L134,EXT-001 SDK-022
+coding-agent,MessageStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L135,EXT-001 SDK-022
+coding-agent,MessageUpdateEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L136,EXT-001 SDK-022
+coding-agent,ModelSelectEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L137,EXT-001 SDK-022
+coding-agent,ModelSelectSource,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L138,EXT-001 SDK-022
+coding-agent,NormalizedBuildSystemPromptOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L139,EXT-001 SDK-022
+coding-agent,PendingNamespace,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L140,EXT-001 SDK-022
+coding-agent,PowerShellToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L141,EXT-001 SDK-022
+coding-agent,ProjectTrustContext,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L142,EXT-001 SDK-022
+coding-agent,ProjectTrustEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L143,EXT-001 SDK-022
+coding-agent,ProjectTrustEventDecision,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L144,EXT-001 SDK-022
+coding-agent,ProjectTrustEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L145,EXT-001 SDK-022
+coding-agent,ProjectTrustHandler,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L146,EXT-001 SDK-022
+coding-agent,ProviderConfig,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L147,EXT-001 SDK-022
+coding-agent,ProviderModelConfig,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L148,EXT-001 SDK-022
+coding-agent,ProviderStreamEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L149,EXT-001 SDK-022
+coding-agent,ReadToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L150,EXT-001 SDK-022
+coding-agent,RegisteredCommand,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L151,EXT-001 SDK-022
+coding-agent,RegisteredTool,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L152,EXT-001 SDK-022
+coding-agent,ResolvedCommand,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L153,EXT-001 SDK-022
+coding-agent,ResourcesDiscoverEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L154,EXT-001 SDK-022
+coding-agent,ResourcesDiscoverResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L155,EXT-001 SDK-022
+coding-agent,SessionBeforeCompactEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L156,EXT-001 SDK-022
+coding-agent,SessionBeforeCompactResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L157,EXT-001 SDK-022
+coding-agent,SessionBeforeForkEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L158,EXT-001 SDK-022
+coding-agent,SessionBeforeForkResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L159,EXT-001 SDK-022
+coding-agent,SessionBeforeSwitchEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L160,EXT-001 SDK-022
+coding-agent,SessionBeforeSwitchResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L161,EXT-001 SDK-022
+coding-agent,SessionBeforeTreeEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L162,EXT-001 SDK-022
+coding-agent,SessionBeforeTreeResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L163,EXT-001 SDK-022
+coding-agent,SessionBoundaryDraft,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L164,EXT-001 SDK-022
+coding-agent,SessionCompactEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L165,EXT-001 SDK-022
+coding-agent,SessionCompactFailedEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L166,EXT-001 SDK-022
+coding-agent,SessionInfoChangedEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L167,EXT-001 SDK-022
+coding-agent,SessionShutdownEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L168,EXT-001 SDK-022
+coding-agent,SessionStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L169,EXT-001 SDK-022
+coding-agent,SessionTreeEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L170,EXT-001 SDK-022
+coding-agent,SlashCommandInfo,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L171,EXT-001 SDK-022
+coding-agent,SlashCommandSource,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L172,EXT-001 SDK-022
+coding-agent,SourceInfo,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L173,EXT-001 SDK-022
+coding-agent,SystemPromptModel,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L174,EXT-001 SDK-022
+coding-agent,TerminalInputHandler,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L175,EXT-001 SDK-022
+coding-agent,ThinkingLevelSelectEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L176,EXT-001 SDK-022
+coding-agent,ToolAnnotations,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L177,EXT-001 SDK-022
+coding-agent,ToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L178,EXT-001 SDK-022
+coding-agent,ToolCallEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L179,EXT-001 SDK-022
+coding-agent,ToolDefinition,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L180,EXT-001 SDK-022
+coding-agent,ToolExecutionEndEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L181,EXT-001 SDK-022
+coding-agent,ToolExecutionMode,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L182,EXT-001 SDK-022
+coding-agent,ToolExecutionStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L183,EXT-001 SDK-022
+coding-agent,ToolExecutionUpdateEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L184,EXT-001 SDK-022
+coding-agent,ToolExposure,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L185,EXT-001 SDK-022
+coding-agent,ToolInfo,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L186,EXT-001 SDK-022
+coding-agent,ToolLoadout,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L187,EXT-001 SDK-022
+coding-agent,ToolLoadoutChanges,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L188,EXT-001 SDK-022
+coding-agent,ToolNamespace,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L189,EXT-001 SDK-022
+coding-agent,ToolRendererResolver,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L190,EXT-001 SDK-022
+coding-agent,ToolRenderers,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L191,EXT-001 SDK-022
+coding-agent,ToolRenderResultOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L192,EXT-001 SDK-022
+coding-agent,ToolResultEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L193,EXT-001 SDK-022
+coding-agent,ToolResultEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L194,EXT-001 SDK-022
+coding-agent,TurnEndEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L195,EXT-001 SDK-022
+coding-agent,TurnEndEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L196,EXT-001 SDK-022
+coding-agent,TurnStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L197,EXT-001 SDK-022
+coding-agent,UIPromptEndEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L198,EXT-001 SDK-022
+coding-agent,UIPromptKind,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L199,EXT-001 SDK-022
+coding-agent,UIPromptStartEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L200,EXT-001 SDK-022
+coding-agent,UsageRecord,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L201,EXT-001 SDK-022
+coding-agent,UserBashEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L202,EXT-001 SDK-022
+coding-agent,UserBashEventResult,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L203,EXT-001 SDK-022
+coding-agent,WidgetPlacement,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L204,EXT-001 SDK-022
+coding-agent,WorkingIndicatorOptions,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L205,EXT-001 SDK-022
+coding-agent,WriteToolCallEvent,type-only,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L206,EXT-001 SDK-022
+coding-agent,createExtensionRuntime,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L209,EXT-001 SDK-022
+coding-agent,defineTool,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L210,EXT-001 SDK-022
+coding-agent,discoverAndLoadExtensions,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L211,EXT-001 SDK-022
+coding-agent,ExtensionRunner,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L212,EXT-001 SDK-022
+coding-agent,isBashToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L213,EXT-001 SDK-022
+coding-agent,isEditToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L214,EXT-001 SDK-022
+coding-agent,isFindToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L215,EXT-001 SDK-022
+coding-agent,isGrepToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L216,EXT-001 SDK-022
+coding-agent,isLsToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L217,EXT-001 SDK-022
+coding-agent,isPowerShellToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L218,EXT-001 SDK-022
+coding-agent,isReadToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L219,EXT-001 SDK-022
+coding-agent,isToolCallEventType,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L220,EXT-001 SDK-022
+coding-agent,isWriteToolResult,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L221,EXT-001 SDK-022
+coding-agent,wrapRegisteredTool,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L222,EXT-001 SDK-022
+coding-agent,wrapRegisteredTools,ordinary,./core/extensions/index.ts,packages/coding-agent/src/index.ts#L223,EXT-001 SDK-022
+coding-agent,ReadonlyFooterDataProvider,type-only,./core/footer-data-provider.ts,packages/coding-agent/src/index.ts#L226,EXT-115
+coding-agent,RegisteredMcpServer,type-only,./core/mcp-servers.ts,packages/coding-agent/src/index.ts#L227,MCP-017
+coding-agent,convertToLlm,ordinary,./core/messages.ts,packages/coding-agent/src/index.ts#L228,SDK-009
+coding-agent,ModelRegistry,ordinary,./core/model-registry.ts,packages/coding-agent/src/index.ts#L229,MOD-003 MOD-013
+coding-agent,ModelScopeDiagnostic,type-only,./core/model-resolver.ts,packages/coding-agent/src/index.ts#L231,MOD-006 MOD-008
+coding-agent,ResolveCliModelResult,type-only,./core/model-resolver.ts,packages/coding-agent/src/index.ts#L232,MOD-006 MOD-008
+coding-agent,ResolveModelScopeResult,type-only,./core/model-resolver.ts,packages/coding-agent/src/index.ts#L233,MOD-006 MOD-008
+coding-agent,resolveCliModel,ordinary,./core/model-resolver.ts,packages/coding-agent/src/index.ts#L234,MOD-006 MOD-008
+coding-agent,resolveModelScopeWithDiagnostics,ordinary,./core/model-resolver.ts,packages/coding-agent/src/index.ts#L235,MOD-006 MOD-008
+coding-agent,ScopedModel,type-only,./core/model-resolver.ts,packages/coding-agent/src/index.ts#L236,MOD-006 MOD-008
+coding-agent,CreateModelRuntimeOptions,type-only,./core/model-runtime.ts,packages/coding-agent/src/index.ts#L239,SDK-014 MOD-009
+coding-agent,CredentialSynchronizationError,ordinary,./core/model-runtime.ts,packages/coding-agent/src/index.ts#L240,SDK-014 MOD-009
+coding-agent,CredentialSynchronizationOperation,type-only,./core/model-runtime.ts,packages/coding-agent/src/index.ts#L241,SDK-014 MOD-009
+coding-agent,ModelRuntime,ordinary,./core/model-runtime.ts,packages/coding-agent/src/index.ts#L242,SDK-014 MOD-009
+coding-agent,ModelRuntimeAuthOverrides,type-only,./core/model-runtime.ts,packages/coding-agent/src/index.ts#L243,SDK-014 MOD-009
+coding-agent,PackageInstallFailure,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L246,PKG-001 PKG-005
+coding-agent,PackageManager,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L247,PKG-001 PKG-005
+coding-agent,PathMetadata,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L248,PKG-001 PKG-005
+coding-agent,ProgressCallback,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L249,PKG-001 PKG-005
+coding-agent,ProgressEvent,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L250,PKG-001 PKG-005
+coding-agent,ResolvedPaths,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L251,PKG-001 PKG-005
+coding-agent,ResolvedResource,type-only,./core/package-manager.ts,packages/coding-agent/src/index.ts#L252,PKG-001 PKG-005
+coding-agent,DefaultPackageManager,ordinary,./core/package-manager.ts,packages/coding-agent/src/index.ts#L254,PKG-001 PKG-005
+coding-agent,ResourceCollision,type-only,./core/resource-loader.ts,packages/coding-agent/src/index.ts#L255,RES-001 RES-004
+coding-agent,ResourceDiagnostic,type-only,./core/resource-loader.ts,packages/coding-agent/src/index.ts#L255,RES-001 RES-004
+coding-agent,ResourceLoader,type-only,./core/resource-loader.ts,packages/coding-agent/src/index.ts#L255,RES-001 RES-004
+coding-agent,DefaultResourceLoader,ordinary,./core/resource-loader.ts,packages/coding-agent/src/index.ts#L256,RES-001 RES-004
+coding-agent,loadProjectContextFiles,ordinary,./core/resource-loader.ts,packages/coding-agent/src/index.ts#L256,RES-001 RES-004
+coding-agent,AgentSessionRuntime,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L259,SDK-001 SDK-017
+coding-agent,AgentSessionRuntimeDiagnostic,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L260,SDK-001 SDK-017
+coding-agent,AgentSessionServices,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L261,SDK-001 SDK-017
+coding-agent,CreateAgentSessionFromServicesOptions,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L262,SDK-001 SDK-017
+coding-agent,CreateAgentSessionOptions,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L263,SDK-001 SDK-017
+coding-agent,CreateAgentSessionResult,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L264,SDK-001 SDK-017
+coding-agent,CreateAgentSessionRuntimeFactory,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L265,SDK-001 SDK-017
+coding-agent,CreateAgentSessionRuntimeResult,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L266,SDK-001 SDK-017
+coding-agent,CreateAgentSessionServicesOptions,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L267,SDK-001 SDK-017
+coding-agent,createAgentSession,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L269,SDK-001 SDK-017
+coding-agent,createAgentSessionFromServices,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L270,SDK-001 SDK-017
+coding-agent,createAgentSessionRuntime,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L271,SDK-001 SDK-017
+coding-agent,createAgentSessionServices,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L272,SDK-001 SDK-017
+coding-agent,createBashTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L273,SDK-001 SDK-017
+coding-agent,createCodingTools,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L275,SDK-001 SDK-017
+coding-agent,createEditTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L276,SDK-001 SDK-017
+coding-agent,createFindTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L277,SDK-001 SDK-017
+coding-agent,createGrepTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L278,SDK-001 SDK-017
+coding-agent,createLsTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L279,SDK-001 SDK-017
+coding-agent,createPowerShellTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L280,SDK-001 SDK-017
+coding-agent,createReadOnlyTools,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L281,SDK-001 SDK-017
+coding-agent,createReadTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L282,SDK-001 SDK-017
+coding-agent,createWriteTool,ordinary,./core/sdk.ts,packages/coding-agent/src/index.ts#L283,SDK-001 SDK-017
+coding-agent,PromptTemplate,type-only,./core/sdk.ts,packages/coding-agent/src/index.ts#L284,SDK-001 SDK-017
+coding-agent,BranchSummaryEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L287,SDK-011 SDK-018
+coding-agent,buildContextEntries,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L288,SDK-011 SDK-018
+coding-agent,buildSessionContext,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L289,SDK-011 SDK-018
+coding-agent,buildSessionProjection,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L290,SDK-011 SDK-018
+coding-agent,CompactionEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L291,SDK-011 SDK-018
+coding-agent,ContextEditableContent,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L292,SDK-011 SDK-018
+coding-agent,ContextEditEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L293,SDK-011 SDK-018
+coding-agent,CURRENT_SESSION_VERSION,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L294,SDK-011 SDK-018
+coding-agent,CustomEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L295,SDK-011 SDK-018
+coding-agent,CustomMessageEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L296,SDK-011 SDK-018
+coding-agent,FileEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L297,SDK-011 SDK-018
+coding-agent,getLatestCompactionEntry,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L298,SDK-011 SDK-018
+coding-agent,ModelChangeEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L299,SDK-011 SDK-018
+coding-agent,migrateSessionEntries,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L300,SES-007 SES-008
+coding-agent,NewSessionOptions,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L301,SDK-011 SDK-018
+coding-agent,ProjectedSessionEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L302,SDK-011 SDK-018
+coding-agent,parseSessionEntries,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L303,SDK-011 SDK-018
+coding-agent,SessionContext,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L304,SDK-011 SDK-018
+coding-agent,SessionEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L305,SDK-011 SDK-018
+coding-agent,SessionEntryBase,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L306,SDK-011 SDK-018
+coding-agent,SessionHeader,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L307,SDK-011 SDK-018
+coding-agent,SessionInfo,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L308,SDK-011 SDK-018
+coding-agent,SessionInfoEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L309,SDK-011 SDK-018
+coding-agent,SessionManager,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L310,SDK-011 SDK-018
+coding-agent,SessionMessageEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L311,SDK-011 SDK-018
+coding-agent,SessionProjection,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L312,SDK-011 SDK-018
+coding-agent,SessionTreeNode,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L313,SDK-011 SDK-018
+coding-agent,sessionEntryToContextMessages,ordinary,./core/session-manager.ts,packages/coding-agent/src/index.ts#L314,SDK-011 SDK-018
+coding-agent,ThinkingLevelChangeEntry,type-only,./core/session-manager.ts,packages/coding-agent/src/index.ts#L315,SDK-011 SDK-018
+coding-agent,CacheWarmingMode,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L318,MOD-001 MOD-002
+coding-agent,CompactionModelOverride,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L319,MOD-001 MOD-002
+coding-agent,CompactionSettings,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L320,MOD-001 MOD-002
+coding-agent,DefaultProjectTrust,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L321,MOD-001 MOD-002
+coding-agent,FullscreenExitOutput,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L322,MOD-001 MOD-002
+coding-agent,ImageSettings,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L323,MOD-001 MOD-002
+coding-agent,PackageSource,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L324,MOD-001 MOD-002
+coding-agent,QuietStartup,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L325,MOD-001 MOD-002
+coding-agent,RetrySettings,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L326,MOD-001 MOD-002
+coding-agent,SettingsManager,ordinary,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L327,MOD-001 MOD-002
+coding-agent,SettingsManagerCreateOptions,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L328,MOD-001 MOD-002
+coding-agent,TuiMode,type-only,./core/settings-manager.ts,packages/coding-agent/src/index.ts#L329,MOD-001 MOD-002
+coding-agent,formatSkillsForPrompt,ordinary,./core/skills.ts,packages/coding-agent/src/index.ts#L333,RES-006 RES-009
+coding-agent,LoadSkillsFromDirOptions,type-only,./core/skills.ts,packages/coding-agent/src/index.ts#L334,RES-006 RES-009
+coding-agent,LoadSkillsResult,type-only,./core/skills.ts,packages/coding-agent/src/index.ts#L335,RES-006 RES-009
+coding-agent,loadSkills,ordinary,./core/skills.ts,packages/coding-agent/src/index.ts#L336,RES-006 RES-009
+coding-agent,loadSkillsFromDir,ordinary,./core/skills.ts,packages/coding-agent/src/index.ts#L337,RES-006 RES-009
+coding-agent,Skill,type-only,./core/skills.ts,packages/coding-agent/src/index.ts#L338,RES-006 RES-009
+coding-agent,SkillFrontmatter,type-only,./core/skills.ts,packages/coding-agent/src/index.ts#L339,RES-006 RES-009
+coding-agent,createSyntheticSourceInfo,ordinary,./core/source-info.ts,packages/coding-agent/src/index.ts#L341,EXT-005
+coding-agent,EditDiffResult,type-only,./core/tools/edit-diff.ts,packages/coding-agent/src/index.ts#L342,TLS-009 TLS-013
+coding-agent,generateDiffString,ordinary,./core/tools/edit-diff.ts,packages/coding-agent/src/index.ts#L342,TLS-009 TLS-013
+coding-agent,generateUnifiedPatch,ordinary,./core/tools/edit-diff.ts,packages/coding-agent/src/index.ts#L342,TLS-009 TLS-013
+coding-agent,BashOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L345,TLS-001 SDK-017
+coding-agent,BashSpawnContext,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L346,TLS-001 SDK-017
+coding-agent,BashSpawnHook,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L347,TLS-001 SDK-017
+coding-agent,BashToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L348,TLS-001 SDK-017
+coding-agent,BashToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L349,TLS-001 SDK-017
+coding-agent,BashToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L350,TLS-001 SDK-017
+coding-agent,createBashToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L351,TLS-001 SDK-017
+coding-agent,createEditToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L352,TLS-001 SDK-017
+coding-agent,createFindToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L353,TLS-001 SDK-017
+coding-agent,createGrepToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L354,TLS-001 SDK-017
+coding-agent,createLocalBashOperations,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L355,TLS-001 SDK-017
+coding-agent,createLocalPowerShellOperations,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L356,TLS-001 SDK-017
+coding-agent,createLsToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L357,TLS-001 SDK-017
+coding-agent,createPowerShellToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L358,TLS-001 SDK-017
+coding-agent,createReadToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L359,TLS-001 SDK-017
+coding-agent,createWriteToolDefinition,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L360,TLS-001 SDK-017
+coding-agent,DEFAULT_MAX_BYTES,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L361,TLS-004 TLS-019
+coding-agent,DEFAULT_MAX_LINES,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L362,TLS-004 TLS-019
+coding-agent,EditOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L363,TLS-001 SDK-017
+coding-agent,EditToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L364,TLS-001 SDK-017
+coding-agent,EditToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L365,TLS-001 SDK-017
+coding-agent,EditToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L366,TLS-001 SDK-017
+coding-agent,FindOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L367,TLS-001 SDK-017
+coding-agent,FindToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L368,TLS-001 SDK-017
+coding-agent,FindToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L369,TLS-001 SDK-017
+coding-agent,FindToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L370,TLS-001 SDK-017
+coding-agent,formatSize,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L371,TLS-004 TLS-019
+coding-agent,GrepOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L372,TLS-001 SDK-017
+coding-agent,GrepToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L373,TLS-001 SDK-017
+coding-agent,GrepToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L374,TLS-001 SDK-017
+coding-agent,GrepToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L375,TLS-001 SDK-017
+coding-agent,LsOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L376,TLS-001 SDK-017
+coding-agent,LsToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L377,TLS-001 SDK-017
+coding-agent,LsToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L378,TLS-001 SDK-017
+coding-agent,LsToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L379,TLS-001 SDK-017
+coding-agent,PowerShellOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L380,TLS-001 SDK-017
+coding-agent,PowerShellSpawnContext,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L381,TLS-001 SDK-017
+coding-agent,PowerShellSpawnHook,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L382,TLS-001 SDK-017
+coding-agent,PowerShellToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L383,TLS-001 SDK-017
+coding-agent,PowerShellToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L384,TLS-001 SDK-017
+coding-agent,PowerShellToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L385,TLS-001 SDK-017
+coding-agent,ReadOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L386,TLS-001 SDK-017
+coding-agent,ReadToolDetails,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L387,TLS-001 SDK-017
+coding-agent,ReadToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L388,TLS-001 SDK-017
+coding-agent,ReadToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L389,TLS-001 SDK-017
+coding-agent,ToolsOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L390,TLS-001 SDK-017
+coding-agent,TruncationOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L391,TLS-001 SDK-017
+coding-agent,TruncationResult,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L392,TLS-001 SDK-017
+coding-agent,truncateHead,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L393,TLS-004 TLS-019
+coding-agent,truncateLine,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L394,TLS-004 TLS-019
+coding-agent,truncateTail,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L395,TLS-004 TLS-019
+coding-agent,WriteOperations,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L396,TLS-001 SDK-017
+coding-agent,WriteToolInput,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L397,TLS-001 SDK-017
+coding-agent,WriteToolOptions,type-only,./core/tools/index.ts,packages/coding-agent/src/index.ts#L398,TLS-001 SDK-017
+coding-agent,withFileMutationQueue,ordinary,./core/tools/index.ts,packages/coding-agent/src/index.ts#L399,TLS-001 SDK-017
+coding-agent,formatReadLineRange,ordinary,./core/tools/render-utils.ts,packages/coding-agent/src/index.ts#L401,TLS-004
+coding-agent,hasTrustRequiringProjectResources,ordinary,./core/trust-manager.ts,packages/coding-agent/src/index.ts#L403,MOD-002 CMD-017
+coding-agent,ProjectTrustDecision,type-only,./core/trust-manager.ts,packages/coding-agent/src/index.ts#L404,MOD-002 CMD-017
+coding-agent,ProjectTrustStore,ordinary,./core/trust-manager.ts,packages/coding-agent/src/index.ts#L405,MOD-002 CMD-017
+coding-agent,ProjectTrustStoreEntry,type-only,./core/trust-manager.ts,packages/coding-agent/src/index.ts#L406,MOD-002 CMD-017
+coding-agent,ProjectTrustUpdate,type-only,./core/trust-manager.ts,packages/coding-agent/src/index.ts#L407,MOD-002 CMD-017
+coding-agent,ModelRoute,type-only,./core/virtual-models.ts,packages/coding-agent/src/index.ts#L410,MOD-014
+coding-agent,ModelRouteReason,type-only,./core/virtual-models.ts,packages/coding-agent/src/index.ts#L411,MOD-014
+coding-agent,ModelRouteRequest,type-only,./core/virtual-models.ts,packages/coding-agent/src/index.ts#L412,MOD-014
+coding-agent,VIRTUAL_MODEL_STATE_ENTRY,ordinary,./core/virtual-models.ts,packages/coding-agent/src/index.ts#L413,MOD-014
+coding-agent,VirtualModelDefinition,type-only,./core/virtual-models.ts,packages/coding-agent/src/index.ts#L414,MOD-014
+coding-agent,VirtualModelStateData,type-only,./core/virtual-models.ts,packages/coding-agent/src/index.ts#L415,MOD-014
+coding-agent,CodemodeExtensionOptions,type-only,./extensions/codemode/index.ts,packages/coding-agent/src/index.ts#L418,TLS-027
+coding-agent,createCodemodeExtension,ordinary,./extensions/codemode/index.ts,packages/coding-agent/src/index.ts#L418,TLS-027
+coding-agent,CodemodeStoreEntryData,type-only,./extensions/codemode/tool.ts,packages/coding-agent/src/index.ts#L419,TLS-028
+coding-agent,CodemodeToolDetails,type-only,./extensions/codemode/tool.ts,packages/coding-agent/src/index.ts#L419,TLS-028
+coding-agent,LoadedMcpConfig,type-only,./extensions/mcp/config.ts,packages/coding-agent/src/index.ts#L420,MCP-012 MCP-015
+coding-agent,McpExposure,type-only,./extensions/mcp/config.ts,packages/coding-agent/src/index.ts#L420,MCP-012 MCP-015
+coding-agent,McpServerConfig,type-only,./extensions/mcp/config.ts,packages/coding-agent/src/index.ts#L420,MCP-012 MCP-015
+coding-agent,McpServerEntry,type-only,./extensions/mcp/config.ts,packages/coding-agent/src/index.ts#L420,MCP-012 MCP-015
+coding-agent,createMcpExtension,ordinary,./extensions/mcp/index.ts,packages/coding-agent/src/index.ts#L421,MCP-016 MCP-017
+coding-agent,McpExtensionOptions,type-only,./extensions/mcp/index.ts,packages/coding-agent/src/index.ts#L421,MCP-016 MCP-017
+coding-agent,McpTransportFactory,type-only,./extensions/mcp/index.ts,packages/coding-agent/src/index.ts#L421,MCP-016 MCP-017
+coding-agent,createToolSearchExtension,ordinary,./extensions/tool-search/index.ts,packages/coding-agent/src/index.ts#L422,TLS-029
+coding-agent,MainOptions,type-only,./main.ts,packages/coding-agent/src/index.ts#L424,CLI-002 IO-001
+coding-agent,main,ordinary,./main.ts,packages/coding-agent/src/index.ts#L424,CLI-002 IO-001
+coding-agent,InteractiveMode,ordinary,./modes/index.ts,packages/coding-agent/src/index.ts#L427,IO-003 IO-013
+coding-agent,InteractiveModeOptions,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L428,IO-003 IO-013
+coding-agent,JsonAgentSessionEvent,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L429,IO-003 IO-013
+coding-agent,ModelInfo,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L430,IO-003 IO-013
+coding-agent,PrintModeOptions,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L431,IO-003 IO-013
+coding-agent,RpcClient,ordinary,./modes/index.ts,packages/coding-agent/src/index.ts#L432,IO-003 IO-013
+coding-agent,RpcClientOptions,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L433,IO-003 IO-013
+coding-agent,RpcCommand,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L434,IO-003 IO-013
+coding-agent,RpcEventListener,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L435,IO-003 IO-013
+coding-agent,RpcExtensionUIRequest,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L436,IO-003 IO-013
+coding-agent,RpcExtensionUIResponse,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L437,IO-003 IO-013
+coding-agent,RpcResponse,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L438,IO-003 IO-013
+coding-agent,RpcSessionState,type-only,./modes/index.ts,packages/coding-agent/src/index.ts#L439,IO-003 IO-013
+coding-agent,runPrintMode,ordinary,./modes/index.ts,packages/coding-agent/src/index.ts#L440,IO-003 IO-013
+coding-agent,runRpcMode,ordinary,./modes/index.ts,packages/coding-agent/src/index.ts#L441,IO-003 IO-013
+coding-agent,ArminComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L445,EXT-117 TUI-017
+coding-agent,AssistantMessageComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L446,EXT-117 TUI-017
+coding-agent,BashExecutionComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L447,EXT-117 TUI-017
+coding-agent,BorderedLoader,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L448,EXT-117 TUI-017
+coding-agent,BranchSummaryMessageComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L449,EXT-117 TUI-017
+coding-agent,CompactionSummaryMessageComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L450,EXT-117 TUI-017
+coding-agent,CustomEditor,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L451,EXT-117 TUI-017
+coding-agent,CustomEditorOptions,type-only,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L452,EXT-117 TUI-017
+coding-agent,CustomMessageComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L453,EXT-117 TUI-017
+coding-agent,DynamicBorder,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L454,EXT-117 TUI-017
+coding-agent,ExtensionEditorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L455,EXT-117 TUI-017
+coding-agent,ExtensionInputComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L456,EXT-117 TUI-017
+coding-agent,ExtensionSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L457,EXT-117 TUI-017
+coding-agent,FooterComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L458,EXT-117 TUI-017
+coding-agent,keyHint,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L459,EXT-117 TUI-017
+coding-agent,keyText,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L460,EXT-117 TUI-017
+coding-agent,LoginDialogComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L461,EXT-117 TUI-017
+coding-agent,ModelSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L462,EXT-117 TUI-017
+coding-agent,OAuthSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L463,EXT-117 TUI-017
+coding-agent,RenderDiffOptions,type-only,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L464,EXT-117 TUI-017
+coding-agent,rawKeyHint,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L465,EXT-117 TUI-017
+coding-agent,renderDiff,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L466,EXT-117 TUI-017
+coding-agent,SessionSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L467,EXT-117 TUI-017
+coding-agent,SettingsCallbacks,type-only,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L468,EXT-117 TUI-017
+coding-agent,SettingsConfig,type-only,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L469,EXT-117 TUI-017
+coding-agent,SettingsSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L470,EXT-117 TUI-017
+coding-agent,ShowImagesSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L471,EXT-117 TUI-017
+coding-agent,SkillInvocationMessageComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L472,EXT-117 TUI-017
+coding-agent,ThemeSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L473,EXT-117 TUI-017
+coding-agent,ThinkingSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L474,EXT-117 TUI-017
+coding-agent,ToolExecutionComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L475,EXT-117 TUI-017
+coding-agent,ToolExecutionOptions,type-only,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L476,EXT-117 TUI-017
+coding-agent,TreeSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L477,EXT-117 TUI-017
+coding-agent,truncateToVisualLines,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L478,EXT-117 TUI-017
+coding-agent,UserMessageComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L479,EXT-117 TUI-017
+coding-agent,UserMessageSelectorComponent,ordinary,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L480,EXT-117 TUI-017
+coding-agent,VisualTruncateResult,type-only,./modes/interactive/components/index.ts,packages/coding-agent/src/index.ts#L481,EXT-117 TUI-017
+coding-agent,getLanguageFromPath,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L485,CFG-030 EXT-120
+coding-agent,getMarkdownTheme,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L486,CFG-030 EXT-120
+coding-agent,getSelectListTheme,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L487,CFG-030 EXT-120
+coding-agent,getSettingsListTheme,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L488,CFG-030 EXT-120
+coding-agent,highlightCode,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L489,CFG-030 EXT-120
+coding-agent,initTheme,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L490,CFG-030 EXT-120
+coding-agent,Theme,ordinary,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L491,CFG-030 EXT-120
+coding-agent,ThemeAppearance,type-only,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L492,CFG-030 EXT-120
+coding-agent,ThemeBg,type-only,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L493,CFG-030 EXT-120
+coding-agent,ThemeColor,type-only,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L494,CFG-030 EXT-120
+coding-agent,ThemeStyle,type-only,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L495,CFG-030 EXT-120
+coding-agent,ThemeToken,type-only,./modes/interactive/theme/theme.ts,packages/coding-agent/src/index.ts#L496,CFG-030 EXT-120
+coding-agent,copyToClipboard,ordinary,./utils/clipboard.ts,packages/coding-agent/src/index.ts#L499,ENV-020 CMD-010
+coding-agent,parseFrontmatter,ordinary,./utils/frontmatter.ts,packages/coding-agent/src/index.ts#L500,RES-004 RES-007
+coding-agent,stripFrontmatter,ordinary,./utils/frontmatter.ts,packages/coding-agent/src/index.ts#L500,RES-004 RES-007
+coding-agent,convertToPng,ordinary,./utils/image-convert.ts,packages/coding-agent/src/index.ts#L501,RUN-032
+coding-agent,formatDimensionNote,ordinary,./utils/image-resize.ts,packages/coding-agent/src/index.ts#L502,RUN-032
+coding-agent,ResizedImage,type-only,./utils/image-resize.ts,packages/coding-agent/src/index.ts#L502,RUN-032
+coding-agent,resizeImage,ordinary,./utils/image-resize.ts,packages/coding-agent/src/index.ts#L502,RUN-032
+coding-agent,detectSupportedImageMimeTypeFromFile,ordinary,./utils/mime.ts,packages/coding-agent/src/index.ts#L503,RUN-029
+coding-agent,getPowerShellConfig,ordinary,./utils/shell.ts,packages/coding-agent/src/index.ts#L505,IO-016 IO-017
+coding-agent,getShellConfig,ordinary,./utils/shell.ts,packages/coding-agent/src/index.ts#L505,IO-016 IO-017
+coding-agent,SHELL_COMMAND_ENV_VAR,ordinary,./utils/shell.ts,packages/coding-agent/src/index.ts#L505,IO-016 IO-017
+coding-agent,ShellConfig,type-only,./utils/shell.ts,packages/coding-agent/src/index.ts#L505,IO-016 IO-017
+tui,Marked,ordinary,marked,packages/tui/src/index.ts#L3,EXT-082
+tui,Token,type-only,marked,packages/tui/src/index.ts#L3,EXT-082
+tui,Tokens,type-only,marked,packages/tui/src/index.ts#L3,EXT-082
+tui,AutocompleteItem,type-only,./autocomplete.ts,packages/tui/src/index.ts#L6,TUI-016 EXT-116
+tui,AutocompleteProvider,type-only,./autocomplete.ts,packages/tui/src/index.ts#L7,TUI-016 EXT-116
+tui,AutocompleteSuggestions,type-only,./autocomplete.ts,packages/tui/src/index.ts#L8,TUI-016 EXT-116
+tui,CombinedAutocompleteProvider,ordinary,./autocomplete.ts,packages/tui/src/index.ts#L9,TUI-016 EXT-116
+tui,SlashCommand,type-only,./autocomplete.ts,packages/tui/src/index.ts#L10,TUI-016 EXT-116
+tui,backgroundAnsi,ordinary,./colors.ts,packages/tui/src/index.ts#L14,TUI-029 EXT-120
+tui,Color,type-only,./colors.ts,packages/tui/src/index.ts#L15,TUI-029 EXT-120
+tui,ColorMixSpace,type-only,./colors.ts,packages/tui/src/index.ts#L16,TUI-029 EXT-120
+tui,colorToHex,ordinary,./colors.ts,packages/tui/src/index.ts#L17,TUI-029 EXT-120
+tui,colorToOkhsl,ordinary,./colors.ts,packages/tui/src/index.ts#L18,TUI-029 EXT-120
+tui,colorToOklch,ordinary,./colors.ts,packages/tui/src/index.ts#L19,TUI-029 EXT-120
+tui,colorToRgb,ordinary,./colors.ts,packages/tui/src/index.ts#L20,TUI-029 EXT-120
+tui,foregroundAnsi,ordinary,./colors.ts,packages/tui/src/index.ts#L21,TUI-029 EXT-120
+tui,IndexedColor,type-only,./colors.ts,packages/tui/src/index.ts#L22,TUI-029 EXT-120
+tui,indexedColor,ordinary,./colors.ts,packages/tui/src/index.ts#L23,TUI-029 EXT-120
+tui,mixColors,ordinary,./colors.ts,packages/tui/src/index.ts#L24,TUI-029 EXT-120
+tui,OkhslChannels,type-only,./colors.ts,packages/tui/src/index.ts#L25,TUI-029 EXT-120
+tui,OklchChannels,type-only,./colors.ts,packages/tui/src/index.ts#L26,TUI-029 EXT-120
+tui,OklchColorValue,type-only,./colors.ts,packages/tui/src/index.ts#L27,TUI-029 EXT-120
+tui,okhslColor,ordinary,./colors.ts,packages/tui/src/index.ts#L28,TUI-029 EXT-120
+tui,oklchColor,ordinary,./colors.ts,packages/tui/src/index.ts#L29,TUI-029 EXT-120
+tui,parseColor,ordinary,./colors.ts,packages/tui/src/index.ts#L30,TUI-029 EXT-120
+tui,RgbColorValue,type-only,./colors.ts,packages/tui/src/index.ts#L31,TUI-029 EXT-120
+tui,rgbColor,ordinary,./colors.ts,packages/tui/src/index.ts#L32,TUI-029 EXT-120
+tui,styleText,ordinary,./colors.ts,packages/tui/src/index.ts#L33,TUI-029 EXT-120
+tui,styleTextWithAnsi,ordinary,./colors.ts,packages/tui/src/index.ts#L34,TUI-029 EXT-120
+tui,TerminalColorMode,type-only,./colors.ts,packages/tui/src/index.ts#L35,TUI-029 EXT-120
+tui,TextAttributes,type-only,./colors.ts,packages/tui/src/index.ts#L36,TUI-029 EXT-120
+tui,TextStyle,type-only,./colors.ts,packages/tui/src/index.ts#L37,TUI-029 EXT-120
+tui,Box,ordinary,./components/box.ts,packages/tui/src/index.ts#L40,EXT-117
+tui,CancellableLoader,ordinary,./components/cancellable-loader.ts,packages/tui/src/index.ts#L41,EXT-117
+tui,Editor,ordinary,./components/editor.ts,packages/tui/src/index.ts#L42,KEY-001 EXT-118
+tui,EditorOptions,type-only,./components/editor.ts,packages/tui/src/index.ts#L42,KEY-001 EXT-118
+tui,EditorTheme,type-only,./components/editor.ts,packages/tui/src/index.ts#L42,KEY-001 EXT-118
+tui,HStack,ordinary,./components/h-stack.ts,packages/tui/src/index.ts#L43,EXT-117
+tui,Image,ordinary,./components/image.ts,packages/tui/src/index.ts#L45,CFG-041 CFG-046
+tui,ImageOptions,type-only,./components/image.ts,packages/tui/src/index.ts#L46,CFG-041 CFG-046
+tui,ImageTheme,type-only,./components/image.ts,packages/tui/src/index.ts#L47,CFG-041 CFG-046
+tui,ImageTranscoder,type-only,./components/image.ts,packages/tui/src/index.ts#L48,CFG-041 CFG-046
+tui,setImageTranscoder,ordinary,./components/image.ts,packages/tui/src/index.ts#L49,CFG-041 CFG-046
+tui,Input,ordinary,./components/input.ts,packages/tui/src/index.ts#L51,KEY-025 TUI-005
+tui,Loader,ordinary,./components/loader.ts,packages/tui/src/index.ts#L52,EXT-117
+tui,LoaderIndicatorOptions,type-only,./components/loader.ts,packages/tui/src/index.ts#L52,EXT-117
+tui,DefaultTextStyle,type-only,./components/markdown.ts,packages/tui/src/index.ts#L53,CFG-050 CFG-051
+tui,Markdown,ordinary,./components/markdown.ts,packages/tui/src/index.ts#L53,CFG-050 CFG-051
+tui,MarkdownOptions,type-only,./components/markdown.ts,packages/tui/src/index.ts#L53,CFG-050 CFG-051
+tui,MarkdownTheme,type-only,./components/markdown.ts,packages/tui/src/index.ts#L53,CFG-050 CFG-051
+tui,MouseRegion,ordinary,./components/mouse-region.ts,packages/tui/src/index.ts#L54,TUI-032
+tui,MouseRegionHandler,type-only,./components/mouse-region.ts,packages/tui/src/index.ts#L54,TUI-032
+tui,ScrollView,ordinary,./components/scroll-view.ts,packages/tui/src/index.ts#L56,TUI-013
+tui,ScrollViewOptions,type-only,./components/scroll-view.ts,packages/tui/src/index.ts#L57,TUI-013
+tui,ScrollViewScrollbar,type-only,./components/scroll-view.ts,packages/tui/src/index.ts#L58,TUI-013
+tui,ScrollViewScrollToOptions,type-only,./components/scroll-view.ts,packages/tui/src/index.ts#L59,TUI-013
+tui,SelectItem,type-only,./components/select-list.ts,packages/tui/src/index.ts#L62,KEY-028 KEY-032
+tui,SelectList,ordinary,./components/select-list.ts,packages/tui/src/index.ts#L63,KEY-028 KEY-032
+tui,SelectListLayoutOptions,type-only,./components/select-list.ts,packages/tui/src/index.ts#L64,KEY-028 KEY-032
+tui,SelectListTheme,type-only,./components/select-list.ts,packages/tui/src/index.ts#L65,KEY-028 KEY-032
+tui,SelectListTruncatePrimaryContext,type-only,./components/select-list.ts,packages/tui/src/index.ts#L66,KEY-028 KEY-032
+tui,SettingItem,type-only,./components/settings-list.ts,packages/tui/src/index.ts#L68,CMD-001 TUI-028
+tui,SettingsList,ordinary,./components/settings-list.ts,packages/tui/src/index.ts#L68,CMD-001 TUI-028
+tui,SettingsListTheme,type-only,./components/settings-list.ts,packages/tui/src/index.ts#L68,CMD-001 TUI-028
+tui,Spacer,ordinary,./components/spacer.ts,packages/tui/src/index.ts#L69,EXT-117
+tui,Text,ordinary,./components/text.ts,packages/tui/src/index.ts#L70,EXT-117
+tui,TruncatedText,ordinary,./components/truncated-text.ts,packages/tui/src/index.ts#L71,TUI-024
+tui,StackChild,type-only,./components/v-stack.ts,packages/tui/src/index.ts#L73,EXT-117
+tui,StackEntry,type-only,./components/v-stack.ts,packages/tui/src/index.ts#L74,EXT-117
+tui,StackEntryOptions,type-only,./components/v-stack.ts,packages/tui/src/index.ts#L75,EXT-117
+tui,StackOptions,type-only,./components/v-stack.ts,packages/tui/src/index.ts#L76,EXT-117
+tui,VStack,ordinary,./components/v-stack.ts,packages/tui/src/index.ts#L77,EXT-117
+tui,EditorComponent,type-only,./editor-component.ts,packages/tui/src/index.ts#L80,EXT-118
+tui,FuzzyMatch,type-only,./fuzzy.ts,packages/tui/src/index.ts#L82,TUI-019 MOD-005
+tui,fuzzyFilter,ordinary,./fuzzy.ts,packages/tui/src/index.ts#L82,TUI-019 MOD-005
+tui,fuzzyMatch,ordinary,./fuzzy.ts,packages/tui/src/index.ts#L82,TUI-019 MOD-005
+tui,getKeybindings,ordinary,./keybindings.ts,packages/tui/src/index.ts#L85,KEY-001 KEY-025
+tui,getSelectPageIndex,ordinary,./keybindings.ts,packages/tui/src/index.ts#L86,KEY-001 KEY-025
+tui,Keybinding,type-only,./keybindings.ts,packages/tui/src/index.ts#L87,KEY-001 KEY-025
+tui,KeybindingConflict,type-only,./keybindings.ts,packages/tui/src/index.ts#L88,KEY-001 KEY-025
+tui,KeybindingDefinition,type-only,./keybindings.ts,packages/tui/src/index.ts#L89,KEY-001 KEY-025
+tui,KeybindingDefinitions,type-only,./keybindings.ts,packages/tui/src/index.ts#L90,KEY-001 KEY-025
+tui,Keybindings,type-only,./keybindings.ts,packages/tui/src/index.ts#L91,KEY-001 KEY-025
+tui,KeybindingsConfig,type-only,./keybindings.ts,packages/tui/src/index.ts#L92,KEY-001 KEY-025
+tui,KeybindingsManager,ordinary,./keybindings.ts,packages/tui/src/index.ts#L93,KEY-001 KEY-025
+tui,setKeybindings,ordinary,./keybindings.ts,packages/tui/src/index.ts#L94,KEY-001 KEY-025
+tui,TUI_KEYBINDINGS,ordinary,./keybindings.ts,packages/tui/src/index.ts#L95,KEY-001 KEY-025
+tui,decodeKittyPrintable,ordinary,./keys.ts,packages/tui/src/index.ts#L99,TUI-008
+tui,decodePrintableKey,ordinary,./keys.ts,packages/tui/src/index.ts#L100,TUI-008
+tui,isKeyRelease,ordinary,./keys.ts,packages/tui/src/index.ts#L101,TUI-008
+tui,isKeyRepeat,ordinary,./keys.ts,packages/tui/src/index.ts#L102,TUI-008
+tui,isKittyProtocolActive,ordinary,./keys.ts,packages/tui/src/index.ts#L103,TUI-008
+tui,Key,ordinary,./keys.ts,packages/tui/src/index.ts#L104,TUI-008
+tui,KeyEventType,type-only,./keys.ts,packages/tui/src/index.ts#L105,TUI-008
+tui,KeyId,type-only,./keys.ts,packages/tui/src/index.ts#L106,TUI-008
+tui,matchesKey,ordinary,./keys.ts,packages/tui/src/index.ts#L107,TUI-008
+tui,parseKey,ordinary,./keys.ts,packages/tui/src/index.ts#L108,TUI-008
+tui,setKittyProtocolActive,ordinary,./keys.ts,packages/tui/src/index.ts#L109,TUI-008
+tui,RenderLatexOptions,type-only,./latex.ts,packages/tui/src/index.ts#L112,EXT-082
+tui,renderLatex,ordinary,./latex.ts,packages/tui/src/index.ts#L112,EXT-082
+tui,getNativeClipboard,ordinary,./native-platform.ts,packages/tui/src/index.ts#L114,ENV-020
+tui,NativeClipboard,type-only,./native-platform.ts,packages/tui/src/index.ts#L114,ENV-020
+tui,oklabToOkhslLightness,ordinary,./oklab.ts,packages/tui/src/index.ts#L115,TUI-029 EXT-120
+tui,formatProgramResume,ordinary,./program-resume.ts,packages/tui/src/index.ts#L118,TUI-035 ENV-023
+tui,formatProgramResumeClear,ordinary,./program-resume.ts,packages/tui/src/index.ts#L119,TUI-035 ENV-023
+tui,ProgramResumeCommand,type-only,./program-resume.ts,packages/tui/src/index.ts#L120,TUI-035 ENV-023
+tui,ProgramResumeSender,type-only,./program-resume.ts,packages/tui/src/index.ts#L121,TUI-035 ENV-023
+tui,takeProgramResumeToken,ordinary,./program-resume.ts,packages/tui/src/index.ts#L122,TUI-035 ENV-023
+tui,formatProgramStatus,ordinary,./program-status.ts,packages/tui/src/index.ts#L125,TUI-034 CFG-044
+tui,ProgramStatus,type-only,./program-status.ts,packages/tui/src/index.ts#L125,TUI-034 CFG-044
+tui,StdinBuffer,ordinary,./stdin-buffer.ts,packages/tui/src/index.ts#L127,TUI-006
+tui,StdinBufferEventMap,type-only,./stdin-buffer.ts,packages/tui/src/index.ts#L127,TUI-006
+tui,StdinBufferOptions,type-only,./stdin-buffer.ts,packages/tui/src/index.ts#L127,TUI-006
+tui,isAppleTerminalSession,ordinary,./terminal.ts,packages/tui/src/index.ts#L129,TUI-001 TUI-002
+tui,ProcessTerminal,ordinary,./terminal.ts,packages/tui/src/index.ts#L129,TUI-001 TUI-002
+tui,Terminal,type-only,./terminal.ts,packages/tui/src/index.ts#L129,TUI-001 TUI-002
+tui,parseTerminalColorSchemeReport,ordinary,./terminal-colors.ts,packages/tui/src/index.ts#L132,TUI-029
+tui,RgbColor,type-only,./terminal-colors.ts,packages/tui/src/index.ts#L133,TUI-029
+tui,TerminalColorScheme,type-only,./terminal-colors.ts,packages/tui/src/index.ts#L134,TUI-029
+tui,TerminalColors,type-only,./terminal-colors.ts,packages/tui/src/index.ts#L135,TUI-029
+tui,allocateImageId,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L139,CFG-041 CFG-046
+tui,CellDimensions,type-only,./terminal-image.ts,packages/tui/src/index.ts#L140,CFG-041 CFG-046
+tui,calculateImageRows,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L141,CFG-041 CFG-046
+tui,deleteAllKittyImages,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L142,CFG-041 CFG-046
+tui,deleteKittyImage,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L143,CFG-041 CFG-046
+tui,detectCapabilities,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L144,CFG-041 CFG-046
+tui,encodeITerm2,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L145,CFG-041 CFG-046
+tui,encodeKitty,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L146,CFG-041 CFG-046
+tui,getCapabilities,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L147,CFG-041 CFG-046
+tui,getCellDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L148,CFG-041 CFG-046
+tui,getGifDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L149,SDK-005 RUN-029
+tui,getImageDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L150,SDK-005 RUN-029
+tui,getJpegDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L151,SDK-005 RUN-029
+tui,getPngDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L152,SDK-005 RUN-029
+tui,getTerminalColorMode,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L153,CFG-041 CFG-046
+tui,getWebpDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L154,SDK-005 RUN-029
+tui,hyperlink,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L155,CFG-041 CFG-046
+tui,ImageDimensions,type-only,./terminal-image.ts,packages/tui/src/index.ts#L156,CFG-041 CFG-046
+tui,ImageProtocol,type-only,./terminal-image.ts,packages/tui/src/index.ts#L157,CFG-041 CFG-046
+tui,ImageRenderOptions,type-only,./terminal-image.ts,packages/tui/src/index.ts#L158,CFG-041 CFG-046
+tui,imageFallback,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L159,CFG-041 CFG-046
+tui,renderImage,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L160,CFG-041 CFG-046
+tui,resetCapabilitiesCache,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L161,CFG-041 CFG-046
+tui,setCapabilities,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L162,CFG-041 CFG-046
+tui,setCapabilityOverrides,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L163,CFG-041 CFG-046
+tui,setCellDimensions,ordinary,./terminal-image.ts,packages/tui/src/index.ts#L164,CFG-041 CFG-046
+tui,TerminalCapabilities,type-only,./terminal-image.ts,packages/tui/src/index.ts#L165,CFG-041 CFG-046
+tui,Component,type-only,./tui.ts,packages/tui/src/index.ts#L168,TUI-030 EXT-117
+tui,Container,ordinary,./tui.ts,packages/tui/src/index.ts#L169,TUI-030 EXT-117
+tui,CURSOR_MARKER,ordinary,./tui.ts,packages/tui/src/index.ts#L170,TUI-030 EXT-117
+tui,compositeTuiLine,ordinary,./tui.ts,packages/tui/src/index.ts#L171,TUI-030 EXT-117
+tui,Focusable,type-only,./tui.ts,packages/tui/src/index.ts#L172,TUI-030 EXT-117
+tui,isFocusable,ordinary,./tui.ts,packages/tui/src/index.ts#L173,TUI-030 EXT-117
+tui,isViewportTUI,ordinary,./tui.ts,packages/tui/src/index.ts#L174,TUI-030 EXT-117
+tui,OverlayAnchor,type-only,./tui.ts,packages/tui/src/index.ts#L175,TUI-030 EXT-117
+tui,OverlayBounds,type-only,./tui.ts,packages/tui/src/index.ts#L176,TUI-030 EXT-117
+tui,OverlayHandle,type-only,./tui.ts,packages/tui/src/index.ts#L177,TUI-030 EXT-117
+tui,OverlayMargin,type-only,./tui.ts,packages/tui/src/index.ts#L178,TUI-030 EXT-117
+tui,OverlayOptions,type-only,./tui.ts,packages/tui/src/index.ts#L179,TUI-030 EXT-117
+tui,OverlayUnfocusOptions,type-only,./tui.ts,packages/tui/src/index.ts#L180,TUI-030 EXT-117
+tui,renderFakeCursor,ordinary,./tui.ts,packages/tui/src/index.ts#L181,TUI-030 EXT-117
+tui,SizeValue,type-only,./tui.ts,packages/tui/src/index.ts#L182,TUI-030 EXT-117
+tui,TUI,type-only,./tui.ts,packages/tui/src/index.ts#L183,TUI-030 EXT-117
+tui,TuiInputListener,type-only,./tui.ts,packages/tui/src/index.ts#L184,TUI-030 EXT-117
+tui,TuiInputListenerResult,type-only,./tui.ts,packages/tui/src/index.ts#L185,TUI-030 EXT-117
+tui,TuiMode,type-only,./tui.ts,packages/tui/src/index.ts#L186,TUI-030 EXT-117
+tui,TuiMouseButton,type-only,./tui.ts,packages/tui/src/index.ts#L187,TUI-030 EXT-117
+tui,TuiMouseEvent,type-only,./tui.ts,packages/tui/src/index.ts#L188,TUI-030 EXT-117
+tui,TuiMouseEventResult,type-only,./tui.ts,packages/tui/src/index.ts#L189,TUI-030 EXT-117
+tui,TuiMouseEventType,type-only,./tui.ts,packages/tui/src/index.ts#L190,TUI-030 EXT-117
+tui,TuiStopOptions,type-only,./tui.ts,packages/tui/src/index.ts#L191,TUI-030 EXT-117
+tui,ViewportTUI,type-only,./tui.ts,packages/tui/src/index.ts#L192,TUI-030 EXT-117
+tui,TuiAltScreen,ordinary,./tui-alt-screen.ts,packages/tui/src/index.ts#L194,KEY-034 CFG-032
+tui,TuiAltScreenOptions,type-only,./tui-alt-screen.ts,packages/tui/src/index.ts#L194,KEY-034 CFG-032
+tui,TuiMainScreen,ordinary,./tui-main-screen.ts,packages/tui/src/index.ts#L195,CFG-032 TUI-030
+tui,TuiMainScreenRenderState,type-only,./tui-main-screen.ts,packages/tui/src/index.ts#L195,CFG-032 TUI-030
+tui,getOsc8LinkAtColumn,ordinary,./utils.ts,packages/tui/src/index.ts#L198,TUI-027 CFG-045
+tui,replaceControlCharacters,ordinary,./utils.ts,packages/tui/src/index.ts#L199,TUI-027 CFG-045
+tui,sliceByColumn,ordinary,./utils.ts,packages/tui/src/index.ts#L200,TUI-027 CFG-045
+tui,stripTerminalSequences,ordinary,./utils.ts,packages/tui/src/index.ts#L201,TUI-027 CFG-045
+tui,truncateToWidth,ordinary,./utils.ts,packages/tui/src/index.ts#L202,TUI-027 CFG-045
+tui,visibleWidth,ordinary,./utils.ts,packages/tui/src/index.ts#L203,TUI-027 CFG-045
+tui,wrapTextWithAnsi,ordinary,./utils.ts,packages/tui/src/index.ts#L204,TUI-027 CFG-045
+tui,WheelScrollLines,type-only,./wheel-scroll.ts,packages/tui/src/index.ts#L206,CFG-036

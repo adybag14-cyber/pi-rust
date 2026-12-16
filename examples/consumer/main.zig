@@ -68,7 +68,27 @@ fn validate(a: std.mem.Allocator) !void {
     }
 }
 
+fn validateMigration(a: std.mem.Allocator) !void {
+    const legacy =
+        \\{"type":"session","id":"archive","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"input"}}
+        \\{"type":"message","message":{"role":"hookMessage","content":"inert"}}
+    ;
+    var input = legacy.*;
+    var upgraded: sdk.MigratedArchive = try sdk.migrateSessionEntries(a, &input);
+    defer upgraded.deinit();
+    if (!eq(u8, &input, legacy)) return error.SourceMutated;
+    @memset(&input, 0);
+    if (upgraded.entries != 2 or upgraded.original_version != 1) return error.WrongMigration;
+    var view = try sdk.inspectJsonl(a, upgraded.bytes, .active);
+    defer view.deinit();
+    if (view.entries.len != 2 or !eq(u8, view.entries[1].role, "custom") or
+        !eq(u8, view.entries[0].content, "input") or !eq(u8, view.leaf orelse return error.MissingLeaf, "legacy-2"))
+        return error.InvalidUpgradedView;
+}
+
 pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
+    try validateMigration(init.gpa);
     try std.Io.File.stdout().writeStreamingAll(init.io, "Independent archive SDK contract passed\n");
 }

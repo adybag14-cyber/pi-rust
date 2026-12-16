@@ -530,6 +530,14 @@ pub const EntrySnapshot = struct {
 /// and refuses Pi archives that require context edits or compaction.
 pub const ArchiveView = agent.Session.ArchiveView;
 
+/// Owned, unfiltered Pi v3 bytes. Contains all branches and opaque payloads.
+pub const MigratedArchive = @import("agent/session_migration.zig").Archive;
+
+/// In-memory, read-only schema upgrade of a caller-supplied Pi JSONL archive.
+/// Neither a transcript nor a native session: do not send the result to a
+/// provider. No filesystem access. Call MigratedArchive.deinit when done.
+pub const migrateSessionEntries = @import("agent/session_migration.zig").migrate;
+
 /// Parse caller-supplied bytes without opening any path or model. The
 /// resulting transcript is independent of the input. Call History.deinit.
 pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !History {
