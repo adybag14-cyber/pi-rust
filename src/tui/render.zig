@@ -241,8 +241,13 @@ pub fn renderToolResult(io: Io, name: []const u8, content: []const u8, is_error:
 }
 
 pub fn renderAssistant(io: Io, text: []const u8) !void {
+    return renderAssistantIndented(io, text, .{});
+}
+
+pub fn renderAssistantIndented(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent) !void {
     if (text.len == 0) return;
-    if (!color) return printLine(io, text);
+    const indent = code_indent.text();
+    if (!color and indent.len == 0) return printLine(io, text);
     const md = @import("markdown.zig");
     var fmt: md.Formatter = .{};
     var parsed: md.Line = .{};
@@ -251,7 +256,10 @@ pub fn renderAssistant(io: Io, text: []const u8) !void {
     while (lines.next()) |raw| {
         const line = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
         fmt.classify(&parsed, palette, line);
-        if (parsed.used == 0) {
+        if (parsed.code_body and indent.len != 0) try writeText(io, indent);
+        if (!color) {
+            try writeText(io, line);
+        } else if (parsed.used == 0) {
             try styled(io, parsed.base, line);
         } else {
             var rendered = Io.Writer.fixed(&buf);

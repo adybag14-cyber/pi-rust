@@ -10,12 +10,34 @@ const Fence = struct { marker: u8, width: usize, syntax: Syntax };
 const Span = struct { start: usize, end: usize, style: []const u8 };
 const max_line = 8192;
 
+pub const CodeIndent = struct {
+    bytes: [24]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub const standard: CodeIndent = parse("  ").?;
+
+    /// Fixed printable ASCII only: invalid decoration must be inert.
+    pub fn parse(value: []const u8) ?CodeIndent {
+        if (value.len > 24) return null;
+        for (value) |b| if (b < 0x20 or b > 0x7e) return null;
+        var out: CodeIndent = .{};
+        @memcpy(out.bytes[0..value.len], value);
+        out.len = @intCast(value.len);
+        return out;
+    }
+
+    pub fn text(self: *const CodeIndent) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// At most 128 spans and 8192 bytes of source on the styled path. A longer
 /// line still renders in full using the underlying line colour.
 pub const Line = struct {
     base: []const u8 = "",
     spans: [128]Span = undefined,
     used: usize = 0,
+    code_body: bool = false,
 
     fn add(self: *Line, start: usize, end: usize, style: []const u8) void {
         if (end <= start or self.used >= self.spans.len) return;
@@ -144,6 +166,7 @@ pub const Formatter = struct {
     pub fn classify(self: *Formatter, line: *Line, p: Palette, text: []const u8) void {
         line.used = 0;
         line.base = "";
+        line.code_body = false;
         const body = std.mem.trimStart(u8, text, " \t");
         const marker: u8 = if (body.len == 0) 0 else body[0];
         var n: usize = 0;
@@ -154,13 +177,28 @@ pub const Formatter = struct {
             if (marker == f.marker and n >= f.width and std.mem.trim(u8, body[n..], " \t\r").len == 0) {
                 line.base = p.mdCodeBlockBorder;
                 self.fence = null;
-            } else source(line, p, f.syntax, text);
+            } else {
+                line.code_body = true;
+                source(line, p, f.syntax, text);
+            }
         } else if (n >= 3) {
             self.fence = .{ .marker = marker, .width = n, .syntax = language(body[n..]) };
             line.base = p.mdCodeBlockBorder;
         } else prose(line, p, text);
     }
 };
+
+test "only fenced code bodies are marked for terminal indentation" {
+    var formatter: Formatter = .{};
+    var line: Line = .{};
+    const palette: Palette = .{};
+    const input = [_][]const u8{ "plain text", "~~~~zig", "const n = 1;", "", "~~~", "~~~ trailing", "~~~~", "after", "\x60\x60\x60", "body", "\x60\x60\x60" };
+    const expected = [_]bool{ false, false, true, true, true, true, false, false, false, true, false };
+    for (input, expected) |text, active| {
+        formatter.classify(&line, palette, text);
+        try std.testing.expectEqual(active, line.code_body);
+    }
+}
 
 test "Markdown keeps mixed fences, original text, escapes and capped spans" {
     const t = std.testing;

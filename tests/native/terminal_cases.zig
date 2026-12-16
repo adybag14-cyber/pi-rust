@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
+    .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
@@ -1149,6 +1150,36 @@ fn terminalProgress(ctx: *Case) !void {
     try Case.contains(plain.stdout, text);
     try Case.absent(plain.stdout, "\x1b]9;4;");
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
+}
+
+fn markdownIndent(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const path = "agent/settings.json";
+    const configured = "{\"markdown\":{\"codeBlockIndent\":\"|> \"}}";
+    const response = "before fixture\n~~~~\nsource body alpha\n\n~~~\n~~~~\nafter fixture";
+    try ctx.write(path, configured);
+    try ctx.answers(&.{response});
+
+    const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true })));
+    try Case.contains(output, "|> source body alpha");
+    try Case.contains(output, "before fixture");
+    try Case.contains(output, "after fixture");
+    try Case.absent(output, "|> before fixture");
+    try Case.absent(output, "|> after fixture");
+    try Case.absent(output, "|> ~~~~");
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, "|>"));
+
+    const empty = "{\"markdown\":{\"codeBlockIndent\":\"\"}}";
+    try ctx.write(path, empty);
+    const disabled = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true }));
+    try Case.contains(disabled, "source body alpha");
+    try Case.absent(disabled, "|>");
+    try ctx.write(path, configured);
+    const plain = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = "one\n/quit\n" });
+    try Case.contains(plain.stdout, response);
+    try Case.absent(plain.stdout, "|>");
+    try std.testing.expectEqualStrings(configured, try ctx.read(path));
 }
 
 fn themeDepth(ctx: *Case) !void {

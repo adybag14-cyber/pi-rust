@@ -131,6 +131,7 @@ pub const PrintEmitter = struct {
     verbose: bool = false,
     stream: bool = false,
     has_text: bool = false,
+    markdown_code_indent: @import("../tui/markdown.zig").CodeIndent = .{},
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
@@ -150,7 +151,7 @@ pub const PrintEmitter = struct {
                 if (self.stream) {
                     if (self.has_text) try tui_render.writeAll(self.io, "\n");
                     self.has_text = false;
-                } else if (self.verbose) try tui_render.renderAssistant(self.io, event.text);
+                } else if (self.verbose) try tui_render.renderAssistantIndented(self.io, event.text, self.markdown_code_indent);
             },
             .tool_call => {
                 if (self.verbose) try tui_render.renderToolCall(self.io, event.name, event.text);

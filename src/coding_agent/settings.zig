@@ -7,6 +7,7 @@ const tools_mod = @import("../agent/tools.zig");
 const resources = @import("resources.zig");
 const Value = std.json.Value;
 const QueueMode = @import("../agent/inbox.zig").Mode;
+const CodeIndent = @import("../tui/markdown.zig").CodeIndent;
 
 /// Earendil Pi's startup list; --tools '*' opts into all native tools.
 pub const default_tools = [_][]const u8{ "read", "bash", "edit", "write" };
@@ -25,6 +26,7 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     true_color: ?bool = null,
     terminal_progress: bool = false,
+    markdown_code_indent: CodeIndent = CodeIndent.standard,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
@@ -169,6 +171,16 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
                     s.true_color = value.bool;
                 } else if (value == .string and std.mem.eql(u8, value.string, "auto")) {
                     s.true_color = null;
+                }
+            }
+        }
+    }
+    if (obj.get("markdown")) |markdown| {
+        if (markdown == .object) {
+            if (markdown.object.get("codeBlockIndent")) |value| {
+                if (value == .string) {
+                    // A malformed display hint must not affect a working profile.
+                    if (CodeIndent.parse(value.string)) |indent| s.markdown_code_indent = indent;
                 }
             }
         }
@@ -321,6 +333,29 @@ fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
     defer gpa.free(raw);
     try layer(gpa, s, raw);
 }
+test "code block indent starts at two spaces and layers only validated data" {
+    const a = std.testing.allocator;
+    var settings = try parse(a, "{}");
+    defer settings.deinit(a);
+    try std.testing.expectEqualStrings("  ", settings.markdown_code_indent.text());
+    try layer(a, &settings, "{\"markdown\":{\"codeBlockIndent\":\"|> \"}}");
+    try std.testing.expectEqualStrings("|> ", settings.markdown_code_indent.text());
+    for ([_][]const u8{
+        "{\"markdown\":{\"codeBlockIndent\":false}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"A\\u001b[2J\"}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"A\\u202eB\"}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"a\\tb\"}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"a\\nb\"}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"1234567890123456789012345\"}}",
+        "{\"markdown\":{\"differentProperty\":true}}",
+    }) |value| {
+        try layer(a, &settings, value);
+        try std.testing.expectEqualStrings("|> ", settings.markdown_code_indent.text());
+    }
+    try layer(a, &settings, "{\"markdown\":{\"codeBlockIndent\":\"\"}}");
+    try std.testing.expectEqualStrings("", settings.markdown_code_indent.text());
+}
+
 test "terminal progress is an explicit boolean display preference" {
     const t = std.testing;
     var s: Settings = .{};
