@@ -5,7 +5,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const session_threads = @import("session_threads.zig");
 const session_literal = @import("../agent/session_literal.zig");
-const Keyboard = @import("terminal.zig").Keyboard;
+const tty = @import("terminal.zig");
+const Keyboard = tty.Keyboard;
 const render = @import("render.zig");
 const model_search = @import("model_search.zig");
 const editor = @import("editor.zig");
@@ -179,6 +180,7 @@ const Menu = struct {
     editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
     picker_moves: keymap.PickerMoveBindings = .{},
+    terminal_rows: ?usize = null,
     can_thread: bool = false,
     threaded: bool = false,
     threads: ?[]session_threads.Row = null,
@@ -631,6 +633,12 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No resume toggles are bound.");
     }
 
+    fn pageFor(self: *const Menu, rows: usize) usize {
+        if (rows < 2) return 3;
+        const overhead: usize = if (self.tree != null or self.saved != null or self.order != null) 5 else 4;
+        return std.math.clamp(rows -| overhead, 1, 9);
+    }
+
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
         self.mode = self.initial_mode;
@@ -648,16 +656,32 @@ const Menu = struct {
             self.pos = @min(initial, self.count -| 1);
         }
         var first = true;
+        var columns = width;
         while (true) {
             if (io) |channel| {
                 var buf: [8192]u8 = undefined;
                 var writer = Io.Writer.fixed(&buf);
                 if (!first) try writer.print("\x1b[{d}A", .{self.page});
-                try self.draw(&writer, width);
+                try self.draw(&writer, columns);
                 try render.writeAll(channel, writer.buffered());
                 first = false;
             }
+            // Sample once at a key boundary, not per UTF-8/paste byte.
+            // An actual resize leaves unknown scrollback reflow; start a
+            // fresh relative block rather than erasing earlier output.
+            const was_buffered = reader.bufferedLen() != 0;
             const b = try reader.takeByte();
+            if (!was_buffered) if (io) |channel| if (self.terminal_rows) |rows| {
+                if (tty.viewport(channel)) |viewport| {
+                    if (viewport.columns != columns or viewport.rows != rows) {
+                        try render.writeAll(channel, "\r\n");
+                        self.terminal_rows = viewport.rows;
+                        self.page = self.pageFor(viewport.rows);
+                        columns = viewport.columns;
+                        first = true;
+                    }
+                }
+            };
             if (self.order != null) {
                 if (b == 0x13) {
                     if (self.count > 0) return self.matches[self.pos];
@@ -706,7 +730,7 @@ const Menu = struct {
                     if (shortcut) |key| {
                         if (self.editable_tree != null and self.tree_keys.get(key) == .@"app.tree.editLabel") {
                             if (self.count > 0) {
-                                try self.editLabel(a, reader, io, width);
+                                try self.editLabel(a, reader, io, columns);
                                 first = true;
                             }
                             continue;
@@ -884,20 +908,18 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
-    menu.page = if (keyboard.rows < 2) 3 else std.math.clamp(keyboard.rows -| 4, 1, 9);
+    menu.terminal_rows = keyboard.rows;
+    menu.page = menu.pageFor(keyboard.rows);
     try render.printLine(io, title);
     if (order != null) {
         try menu.printModelScopeKeys(a, io, keyboard.columns);
-        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (saved != null) {
         try menu.printResumeKeys(a, io, keyboard.columns);
-        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     if (tree != null) {
         try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
         try menu.printTreeKeys(a, io, keyboard.columns);
-        if (keyboard.rows >= 2) menu.page = std.math.clamp(keyboard.rows -| 5, 1, 9);
     }
     const footer = if (order != null)
         "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel"

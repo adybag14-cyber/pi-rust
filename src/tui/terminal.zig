@@ -11,6 +11,13 @@ const supported_posix = switch (os) {
 };
 
 pub const Keyboard = if (os == .windows) Windows else if (supported_posix) Posix else Unsupported;
+pub const Viewport = struct { columns: usize, rows: usize };
+
+/// Read the editor's own terminal dimensions; never switch mode, install
+/// a resize handler, send a query escape, or read another input event.
+pub fn viewport(io: Io) ?Viewport {
+    return Keyboard.viewport(io);
+}
 
 /// Standard file I/O on Windows console handles uses the system code page.
 /// Use UTF-16 only for real console handles, never for a redirected pipe and
@@ -100,6 +107,22 @@ const Posix = struct {
         return .{ .saved = saved, .columns = if (size.col > 0) size.col else 80, .rows = @max(1, size.row) };
     }
 
+    fn viewport(io: Io) ?Viewport {
+        var size = std.mem.zeroes(std.posix.winsize);
+        if (os == .macos) {
+            if (!Darwin.dimensions(Io.File.stdin().handle, &size)) return null;
+        } else {
+            const query = io.operate(.{ .device_io_control = .{
+                .file = .stdin(),
+                .code = std.posix.T.IOCGWINSZ,
+                .arg = &size,
+            } }) catch return null;
+            if (query.device_io_control < 0) return null;
+        }
+        if (size.col == 0 or size.row == 0) return null;
+        return .{ .columns = size.col, .rows = size.row };
+    }
+
     fn interrupt(reader: *Io.Reader) !bool {
         var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&descriptors, 0) == 0) return false;
@@ -170,6 +193,15 @@ const Windows = struct {
         return .{ .saved = input, .columns = @intCast(width), .rows = @intCast(height) };
     }
 
+    fn viewport(_: Io) ?Viewport {
+        var info: Info = undefined;
+        if (GetConsoleScreenBufferInfo(Io.File.stdout().handle, &info) == 0) return null;
+        const width = @as(i32, info.window.right) - info.window.left + 1;
+        const height = @as(i32, info.window.bottom) - info.window.top + 1;
+        if (width <= 0 or height <= 0) return null;
+        return .{ .columns = @intCast(width), .rows = @intCast(height) };
+    }
+
     const ConsoleEvent = extern struct {
         kind: u16,
         key: extern struct { down: i32, repeat: u16, vkey: u16, scan: u16, unit: u16, flags: u32 },
@@ -209,6 +241,9 @@ const Unsupported = struct {
     }
     fn interrupt(_: *Io.Reader) !bool {
         return false;
+    }
+    fn viewport(_: Io) ?Viewport {
+        return null;
     }
     pub fn restore(_: Unsupported) !void {}
 };

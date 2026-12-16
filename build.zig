@@ -198,8 +198,23 @@ pub fn build(b: *std.Build) void {
     b.step("test-cli-native", "Alias for the native Zig CLI regressions").dependOn(cli_step);
 
     const check_step = b.step("check", "Run unit, native CLI, SDK and maintainer tests");
-    check_step.dependOn(&test_example.step);
-    check_step.dependOn(test_step);
-    check_step.dependOn(cli_step);
-    check_step.dependOn(&run_tool_tests.step);
+    if (b.graph.host.result.os.tag == .windows) {
+        // Keep parallel compilation. After the other full-check work has
+        // finished, execute one Zig test-runner protocol at a time.
+        const check_mod_tests = b.addRunArtifact(mod_tests);
+        const check_exe_tests = b.addRunArtifact(exe_tests);
+        const check_tool_tests = b.addRunArtifact(test_tool);
+        check_mod_tests.step.dependOn(&test_example.step);
+        check_mod_tests.step.dependOn(cli_step);
+        check_mod_tests.step.dependOn(&exe_tests.step);
+        check_mod_tests.step.dependOn(&test_tool.step);
+        check_exe_tests.step.dependOn(&check_mod_tests.step);
+        check_tool_tests.step.dependOn(&check_exe_tests.step);
+        check_step.dependOn(&check_tool_tests.step);
+    } else {
+        check_step.dependOn(&test_example.step);
+        check_step.dependOn(test_step);
+        check_step.dependOn(cli_step);
+        check_step.dependOn(&run_tool_tests.step);
+    }
 }
