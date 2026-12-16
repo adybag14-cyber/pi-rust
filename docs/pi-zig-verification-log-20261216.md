@@ -55,3 +55,27 @@ Related baseline rows: SES-033 and SES-035. Hidden custom messages can no longer
 Related baseline rows: SES-034, RUN-020 and SDK-019. The local planner keeps complete in-flight tool exchanges and the current input, projects only before a later request, and limits itself to one in-turn compaction attempt with a known threshold. The native RPC and SDK fixtures prove offline event order, no extra request or tool replay, and cooperative cancellation; this is not provider-generated summary parity.
 
 The upstream latest stable tag was still [Pi v1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) when rechecked on December 16. The checklist denominator is unchanged and makes no claim about current upstream HEAD.
+
+## Subsequent evidence and remaining boundaries
+
+The table below is an overlay on the frozen 771-row audit, not a new denominator or an overall completion percentage. Only affected leaves move, and `Partial` deliberately preserves the limits in the right column.
+
+| Change | Affected rows | Evidence status | Native behavior and limit |
+| --- | --- | --- | --- |
+| [#44](https://github.com/adybag14-cyber/pi-rust/pull/44) | PKG-016 | Missing → Partial | Native install/list/remove/uninstall/update help runs before opening even deliberately invalid registries. No download, package scripts, self-updater or extension runtime. |
+| [#45](https://github.com/adybag14-cyber/pi-rust/pull/45) | SES-007 | Partial, further exercised | Recognizes documented retain-none self/index and rejects unknown, future and unrelated references. Independent v3 and no-replace copies preserve source. In-place migration unavailable. |
+| [#46](https://github.com/adybag14-cyber/pi-rust/pull/46) | KEY-058–060 and KEY-079–085 | 10 Missing → Partial | Local saved-session and tree filters use specific bounded key names in real menus; default/old press behavior and cancel/query are protected. Not the full upstream modifier/picker ecosystem. |
+| [#47](https://github.com/adybag14-cyber/pi-rust/pull/47) | SES-004, SES-021, SES-023 | Verified boundaries strengthened | Early blank lines accepted only within the unchanged 64 KiB raw header read, first invalid distinct row and wrong directories excluded. Listing/preview don't write; explicit external resume keeps original and creates one native copy. |
+
+### Exact CI source versus direct-main execution
+
+A pre-merge job tested the exact respective merge source and both ordered parents. A separate direct-main runner is recorded separately. No cancelled or missing execution is counted as a pass.
+
+| Change | Owner merge | Exact PR CI | Direct-main CI | Direct results |
+| --- | --- | --- | --- | --- |
+| #44 | [5b6ca7aa](https://github.com/adybag14-cyber/pi-rust/commit/5b6ca7aa3bce8281f4ab4ae6eec3ac8a39a8d983) | [49872730245](https://github.com/adybag14-cyber/pi-rust/actions/runs/49872730245): 27/27 | [49873702530](https://github.com/adybag14-cyber/pi-rust/actions/runs/49873702530) | Windows and Ubuntu: 18/18; macOS job `153690451866` cancelled without assignment or test steps |
+| #45 | [af4a0de1](https://github.com/adybag14-cyber/pi-rust/commit/af4a0de18ae2ba9b565a6d4d46f14e08efb6b6c3) | [49873849833](https://github.com/adybag14-cyber/pi-rust/actions/runs/49873849833): 27/27 | [49874788866](https://github.com/adybag14-cyber/pi-rust/actions/runs/49874788866) | Windows, macOS, Ubuntu: 27/27 |
+| #46 | [19d92e62](https://github.com/adybag14-cyber/pi-rust/commit/19d92e62c3132303c01876f958428f8c5751d773) | [49876760173](https://github.com/adybag14-cyber/pi-rust/actions/runs/49876760173): 27/27 | [49878464589](https://github.com/adybag14-cyber/pi-rust/actions/runs/49878464589) | Windows and Ubuntu: 18/18; macOS job `153707324784` cancelled without assignment or test steps |
+| #47 | [5fee2101](https://github.com/adybag14-cyber/pi-rust/commit/5fee210197d4658c2442a9f1841e00fe03165b3e) | [49880704814](https://github.com/adybag14-cyber/pi-rust/actions/runs/49880704814): 27/27 | [49881801978](https://github.com/adybag14-cyber/pi-rust/actions/runs/49881801978) | Windows, macOS, Ubuntu: 27/27 |
+
+#44's zero-step Mac cancellation coincided with the next direct-main run in the workflow's existing cancel-in-progress group. #46's Mac job was cancelled before the next merge; the job produced no runner setup or test result, so no code fault is inferred. Both corresponding exact PR Mac executors ran and passed. No workflow setting, retry behavior, branch protection, or held PR #38 was changed to obtain this record.

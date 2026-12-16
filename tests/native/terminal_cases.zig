@@ -52,6 +52,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_uses_context_scoped_picker_keybindings", resumeBindings },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
+    .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
 };
 
@@ -766,6 +767,47 @@ fn resumeUnicodeTitles(ctx: *Case) !void {
     try Case.absent(ignored, "session id=");
     try Case.absent(ignored, "Session resumed.");
     try before.verify(ctx, null, true);
+}
+
+fn modelScopeBindings(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const map = "{\"app.models.clearAll\":\"f6\",\"app.models.enableAll\":\"f7\",\"app.models.reorderUp\":\"f8\",\"app.models.reorderDown\":\"f9\",\"app.models.toggleProvider\":\"f10\"}";
+    try ctx.write("scoped-model-keymap.json", map);
+    const Loopback = @import("loopback.zig");
+    var fixture: Loopback = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const model = "gpt-4.1-mini";
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .fixture_url = endpoint,
+        .no_session = true,
+        .flags = &.{ "--keybindings", "scoped-model-keymap.json", "--model", "gpt-4o", "--models", "gpt-4o,gpt-4.1-mini" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/scoped-models\r" },
+            .{ .wait_for = .{ .saw = "Scope keys:" }, .keys = model },
+            .{ .wait_for = .{ .saw = "Filter: " ++ model }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "[ ] openai/" ++ model }, .keys = "\x13" },
+            .{ .wait_for = .{ .saw = "Cycling scope: 1 models" }, .keys = "/scoped-models\r" },
+            .{ .wait_for = .{ .saw = "Scope keys:" }, .keys = model },
+            .{ .wait_for = .{ .saw = "Filter: " ++ model }, .keys = "\x1b[18~" },
+            .{ .wait_for = .{ .saw = "[x] openai/" ++ model }, .keys = "\x03/scoped-models\r" },
+            .{ .wait_for = .{ .saw = "Scope keys:" }, .keys = model },
+            .{ .wait_for = .{ .saw = "[ ] openai/" ++ model }, .keys = "\x03/quit\r" },
+        },
+    }));
+    try Case.contains(out, "Cycling scope: 1 models");
+    try Case.absent(out, "Cycling scope: 2 models");
+    try Case.absent(out, "Keep at least one model");
+    // Three rendered menus, and both checked appearances. The middle
+    // temporary checked row was not applied by cancellation.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out, "Scope keys:"));
+    try std.testing.expect(std.mem.count(u8, out, "[ ] openai/" ++ model) >= 2);
+    try Case.contains(out, "[x] openai/" ++ model);
+    try std.testing.expectEqual(@as(usize, 0), (try fixture.finish()).len);
+    try std.testing.expect(!(try ctx.exists("agent/settings.json")));
+    try std.testing.expectEqualStrings(map, try ctx.read("scoped-model-keymap.json"));
 }
 
 fn allPickers(ctx: *Case) !void {
