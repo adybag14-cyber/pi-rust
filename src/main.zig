@@ -59,6 +59,11 @@ fn start(init: std.process.Init) !void {
 
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
+    if (cli.command) |cmd| if (coding.packages.commandHelp(cmd, cli.command_args.items)) |help| {
+        try tui.render.printLine(io, "Usage:");
+        try tui.render.printLine(io, help.usage);
+        return tui.render.printLine(io, help.detail);
+    };
     if (cli.agent_dir) |d| try config.applyAgentDir(arena, io, init.environ_map, d);
     if (environ.get("PI_OFFLINE")) |offline| {
         const flag = std.mem.trim(u8, offline, " \t\r\n");
