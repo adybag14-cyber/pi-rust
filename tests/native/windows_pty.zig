@@ -34,6 +34,7 @@ const Options = driving.Options;
 extern "kernel32" fn CreatePipe(reader: *H, writer: *H, attributes: ?*const anyopaque, size: u32) callconv(.winapi) i32;
 extern "kernel32" fn CreatePseudoConsole(size: Coord, input: H, output: H, flags: u32, console: *H) callconv(.winapi) i32;
 extern "kernel32" fn ClosePseudoConsole(console: H) callconv(.winapi) void;
+extern "kernel32" fn ResizePseudoConsole(console: H, size: Coord) callconv(.winapi) i32;
 extern "kernel32" fn InitializeProcThreadAttributeList(list: ?*anyopaque, count: u32, flags: u32, size: *usize) callconv(.winapi) i32;
 extern "kernel32" fn DeleteProcThreadAttributeList(list: *anyopaque) callconv(.winapi) void;
 extern "kernel32" fn UpdateProcThreadAttribute(list: *anyopaque, flags: u32, attribute: usize, value: ?*anyopaque, size: usize, previous: ?*anyopaque, returned: ?*usize) callconv(.winapi) i32;
@@ -263,6 +264,10 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
     while (!proc.expired(ctx.io, deadline)) {
         const chunk = try drain(ctx, output.read.?, &capture, false);
         if (try drive.next(ctx.io, capture.items, true, true)) |keys| {
+            if (drive.takeResize()) |next| {
+                const result = ResizePseudoConsole(console, .{ .x = @intCast(next.columns), .y = @intCast(next.rows) });
+                if (result != 0) return error.PseudoConsoleResizeFailed;
+            }
             var count: u32 = 0;
             if (WriteFile(input.write.?, keys.ptr, @intCast(keys.len), &count, null) == 0 or count != keys.len)
                 return error.PseudoConsoleWriteFailed;

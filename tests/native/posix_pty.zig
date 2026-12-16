@@ -20,6 +20,15 @@ const get_flags = 3;
 const set_flags = 4;
 const nonblocking = if (linux) 0x800 else 0x4;
 const fionread = if (linux) 0x541b else 0x4004667f;
+// Some toolchain libc facades omit the setter even though the getter is
+// present. The fallback is used only by the owned PTY fixture: Linux UAPI
+// TIOCSWINSZ or Darwin _IOW('t', 103, struct winsize) with an eight-byte ABI.
+const set_winsize: c_ulong = if (@hasDecl(std.posix.T, "IOCSWINSZ"))
+    std.posix.T.IOCSWINSZ
+else if (linux)
+    0x5414
+else
+    0x80087467;
 const output_cap = 1024 * 1024;
 
 const Pty = struct {
@@ -204,6 +213,10 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: Ter
             try output.appendSlice(ctx.a, buf[0..n]);
         }
         if (try drive.next(ctx.io, output.items, try isRaw(pty.slave.handle), false)) |keys| {
+            if (drive.takeResize()) |next| {
+                const dimensions: std.posix.winsize = .{ .row = next.rows, .col = next.columns, .xpixel = 0, .ypixel = 0 };
+                if (ioctl(pty.slave.handle, set_winsize, &dimensions) != 0) return error.PtyResizeFailed;
+            }
             const n = write(pty.master.handle, keys.ptr, keys.len);
             if (n > 0) {
                 try drive.written(ctx.io, @intCast(n), output.items.len);

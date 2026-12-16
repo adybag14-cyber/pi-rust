@@ -4,10 +4,12 @@ const proc = @import("process.zig");
 const Io = std.Io;
 
 pub const Condition = union(enum) { initial, prompt, saw: []const u8 };
+pub const Size = struct { columns: u16, rows: u16 };
 pub const Stage = struct {
     wait_for: Condition = .initial,
     keys: []const u8,
     release: ?*std.atomic.Value(bool) = null,
+    resize: ?Size = null,
 };
 
 pub const Options = struct {
@@ -29,6 +31,7 @@ pub const Drive = struct {
     offset: usize = 0,
     cursor: usize = 0,
     started: bool = false,
+    resized: bool = false,
     deadline: Io.Clock.Timestamp,
 
     pub fn init(io: Io, options: Options) !Drive {
@@ -38,6 +41,7 @@ pub const Drive = struct {
         if (options.stages.len > 32) return error.UnboundedConsoleInput;
         for (options.stages) |stage| {
             if (stage.keys.len == 0 or stage.keys.len > 4096) return error.UnboundedConsoleInput;
+            if (stage.resize) |s| if (s.columns == 0 or s.columns > 200 or s.rows == 0 or s.rows > 80) return error.UnboundedConsoleSize;
         }
         return .{ .options = options, .deadline = proc.now(io, options.timeout_ms) };
     }
@@ -78,6 +82,14 @@ pub const Drive = struct {
         return stage.keys;
     }
 
+    /// The per-OS driver applies a size at most once just before writing
+    /// the first keyboard bytes for that stage, even after a partial write.
+    pub fn takeResize(self: *Drive) ?Size {
+        if (!self.started or self.resized or self.complete()) return null;
+        self.resized = true;
+        return self.current().resize;
+    }
+
     pub fn written(self: *Drive, io: Io, sent: usize, cursor: usize) !void {
         if (self.complete() or !self.started) return error.TerminalUnexpectedWrite;
         self.offset += sent;
@@ -87,6 +99,7 @@ pub const Drive = struct {
         self.index += 1;
         self.cursor = cursor;
         self.started = false;
+        self.resized = false;
         self.deadline = proc.now(io, self.options.stage_timeout_ms);
     }
 };

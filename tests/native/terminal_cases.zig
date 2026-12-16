@@ -36,6 +36,7 @@ pub const cases = .{
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
+    .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -715,6 +716,42 @@ fn pickerCommitKeys(ctx: *Case) !void {
     try std.testing.expect(lines.next() == null);
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
     try std.testing.expectEqualStrings(bindings, try ctx.read("picker-commit-keys.json"));
+}
+
+fn pickerResizes(ctx: *Case) !void {
+    var fixture: std.Io.Writer.Allocating = .init(ctx.a);
+    defer fixture.deinit();
+    try fixture.writer.writeAll("{\"type\":\"header\",\"id\":\"tree-resize-fixture\",\"cwd\":\".\",\"tipId\":\"row16\",\"next_seq\":17}\n");
+    for (1..17) |i| {
+        try fixture.writer.print("{{\"type\":\"message\",\"id\":\"row{d}\",\"parentId\":", .{i});
+        if (i == 1) try fixture.writer.writeAll("null") else try fixture.writer.print("\"row{d}\"", .{i - 1});
+        try fixture.writer.print(",\"role\":\"user\",\"content\":\"retained row {d}\"}}\n", .{i});
+    }
+    const archive = "tree-resize.jsonl";
+    try ctx.write(archive, fixture.written());
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[16/16] all Filter:" }, .keys = "\x1b[H" },
+            .{ .wait_for = .{ .saw = "[1/16] all Filter:" }, .resize = .{ .columns = 64, .rows = 8 }, .keys = "\x1b[6~" },
+            .{ .wait_for = .{ .saw = "[4/16] all Filter:" }, .resize = .{ .columns = 100, .rows = 14 }, .keys = "\x1b[6~" },
+            .{ .wait_for = .{ .saw = "[13/16] all Filter:" }, .keys = "\x03/quit\r" },
+        },
+    }));
+    try Case.contains(output, "[4/16] all Filter:");
+    try Case.contains(output, "[13/16] all Filter:");
+    try Case.absent(output, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture.written(), try ctx.read(archive));
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {
