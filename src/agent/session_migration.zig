@@ -108,12 +108,20 @@ const Tree = struct {
             if (version == 1) {
                 if (obj.contains("firstKeptEntryId")) return error.AmbiguousLegacyTree;
                 const at = try index(obj.get("firstKeptEntryIndex") orelse return error.InvalidSession);
-                if (at == 0 or at > count) return error.InvalidSession;
+                // The v1 index includes the header; the current entry
+                // can be its own retain-none checkpoint, never a later row.
+                if (at == 0 or at > count + 1) return error.InvalidSession;
                 _ = obj.orderedRemove("firstKeptEntryIndex");
-                try obj.put(scratch, "firstKeptEntryId", .{ .string = self.nodes.items[at - 1].id });
+                const first = if (at == count + 1) id else self.nodes.items[at - 1].id;
+                try obj.put(scratch, "firstKeptEntryId", .{ .string = first });
             }
-            const target = self.by_id.get(try string(row.*, "firstKeptEntryId")) orelse return error.InvalidSession;
-            if (!self.ancestor(parent, target)) return error.InvalidSession;
+            const first = try string(row.*, "firstKeptEntryId");
+            // Pi represents a retain-none checkpoint with its own ID. All
+            // other IDs must be genuine earlier ancestors of this entry.
+            if (!eq(first, id)) {
+                const target = self.by_id.get(first) orelse return error.InvalidSession;
+                if (!self.ancestor(parent, target)) return error.InvalidSession;
+            }
         }
         if (eq(kind, "message")) {
             const message = obj.getPtr("message") orelse return error.InvalidSession;
@@ -239,6 +247,52 @@ test "v2 migration keeps sibling branches and v3 framing is idempotent" {
     var same = try migrate(t.allocator, framed);
     defer same.deinit();
     try t.expectEqualStrings(framed, same.bytes);
+}
+
+test "retain-none compaction preserves the exact boundary in Pi v1 v2 and v3" {
+    const t = std.testing;
+    const a = t.allocator;
+    const legacy =
+        \\{"type":"session","id":"empty-cut-v1","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"not retained"}}
+        \\{"type":"compaction","summary":"checkpoint witness","firstKeptEntryIndex":2}
+        \\{"type":"message","message":{"role":"assistant","content":"after checkpoint"}}
+    ;
+    const structured =
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"not retained"}}
+        \\{"type":"message","id":"side","parentId":"root","message":{"role":"assistant","content":"alternate branch"}}
+        \\{"type":"compaction","id":"cut","parentId":"root","firstKeptEntryId":"cut","firstKeptEntryIndex":null,"summary":"checkpoint witness"}
+        \\{"type":"message","id":"after","parentId":"cut","message":{"role":"assistant","content":"after checkpoint"}}
+    ;
+    const archives = [_][]const u8{
+        legacy,
+        "{\"type\":\"session\",\"version\":2,\"id\":\"empty-cut-v2\",\"cwd\":\".\"}\n" ++ structured,
+        "\r\n{\"type\":\"session\",\"version\":3,\"id\":\"empty-cut-v3\",\"cwd\":\".\"}\r\n" ++ structured ++ "\r\n",
+    };
+    for (archives, 1..) |raw, version| {
+        var result = try migrate(a, raw);
+        defer result.deinit();
+        try t.expectEqual(@as(u8, @intCast(version)), result.original_version);
+        const id = if (version == 1) "legacy-2" else "cut";
+        const exact = try std.fmt.allocPrint(a, "\"firstKeptEntryId\":\"{s}\"", .{id});
+        defer a.free(exact);
+        try t.expect(std.mem.indexOf(u8, result.bytes, exact) != null);
+        try t.expect(std.mem.indexOf(u8, result.bytes, "not retained") != null);
+        if (version != 1) try t.expect(std.mem.indexOf(u8, result.bytes, "\"firstKeptEntryIndex\":null") != null);
+        if (version == 3) try t.expectEqualStrings(raw, result.bytes);
+        var active = try Session.parseJsonl(a, result.bytes);
+        defer active.deinit();
+        try t.expectEqual(@as(usize, 2), active.entries.items.len);
+        try t.expect(active.entries.items[0].kind == .summary);
+        try t.expect(std.mem.indexOf(u8, active.entries.items[0].content, "checkpoint witness") != null);
+        try t.expectEqualStrings("after checkpoint", active.entries.items[1].content);
+        if (version != 1) {
+            var side = try Session.parseArchive(a, result.bytes, .{ .leaf = "side" });
+            defer side.deinit();
+            try t.expectEqualStrings("alternate branch", side.entries.items[1].content);
+        }
+    }
+    try t.expectError(error.InvalidSession, migrate(a, "{\"type\":\"session\",\"id\":\"s\",\"cwd\":\".\"}\n{\"type\":\"compaction\",\"firstKeptEntryIndex\":2}"));
 }
 
 test "migration refuses ambiguous trees, future schema and unrelated compaction targets" {

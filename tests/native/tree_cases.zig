@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_branch_topology_legacy_archive_and_structural_validation", structure },
     .{ "test_migrate_session_private_validation_and_copy_preserve_source_and_v3", migrationCopy },
     .{ "test_migrate_session_declines_invalid_existing_and_mixed_requests", migrationRefusals },
+    .{ "test_migrate_session_accepts_documented_retain_none_boundary", migrationRetainNone },
 };
 
 const legacy_archive =
@@ -55,6 +56,32 @@ fn migrationCopy(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--migrate-session", "migrated.jsonl", "--write", "v3-copy.jsonl" }, .{ .mock = false });
     try std.testing.expectEqualStrings(bytes, try ctx.read("v3-copy.jsonl"));
     try std.testing.expectEqualStrings(legacy_archive, try ctx.read("legacy-private.jsonl"));
+}
+
+fn migrationRetainNone(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const input =
+        \\{"type":"session","version":2,"id":"retain-none","cwd":"."}
+        \\{"type":"message","id":"prior","parentId":null,"message":{"role":"user","content":"private-prior-fixture"}}
+        \\{"type":"compaction","id":"cut","parentId":"prior","firstKeptEntryId":"cut","summary":"local checkpoint"}
+        \\{"type":"message","id":"after","parentId":"cut","message":{"role":"assistant","content":"next answer"}}
+    ;
+    try ctx.write("retained-none.jsonl", input);
+    const copied = try ctx.pi(&.{ "--migrate-session", "retained-none.jsonl", "--write", "copy.jsonl" }, .{ .mock = false });
+    try Case.expectLine(copied.stdout, "Pi session v2 -> v3: 3 entries; wrote new copy");
+    try Case.absent(copied.stdout, "private-prior-fixture");
+    try Case.absent(copied.stderr, "private-prior-fixture");
+    try std.testing.expectEqualStrings(input, try ctx.read("retained-none.jsonl"));
+    const migrated = try rows(ctx, "copy.jsonl");
+    try std.testing.expectEqual(@as(usize, 4), migrated.len);
+    try std.testing.expectEqualStrings("cut", try Case.text(migrated[2], "firstKeptEntryId"));
+    try Case.contains(try ctx.read("copy.jsonl"), "private-prior-fixture");
+    const visible = try ctx.pi(&.{ "--view-session", "copy.jsonl" }, .{ .mock = false });
+    try Case.contains(try ctx.read("copy.jsonl"), "local checkpoint");
+    try Case.contains(visible.stdout, "[summary omitted]");
+    try Case.absent(visible.stdout, "local checkpoint");
+    try Case.contains(visible.stdout, "next answer");
+    try Case.absent(visible.stdout, "private-prior-fixture");
 }
 
 fn migrationRefusals(ctx: *Case) !void {
