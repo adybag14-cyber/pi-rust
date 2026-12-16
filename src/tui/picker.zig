@@ -23,6 +23,7 @@ pub const Node = struct {
     user_turn: bool = false,
     tool_result: bool = false,
     labeled: bool = false,
+    label_stamp: ?[24]u8 = null,
     bookkeeping: bool = false,
     empty_assistant: bool = false,
 };
@@ -172,6 +173,7 @@ const Menu = struct {
     mode: Filter = .all,
     initial_mode: Filter = .all,
     configured_tree: bool = false,
+    show_label_times: bool = false,
     checked: ?[]bool = null,
     order: ?[]usize = null,
     model_items: ?[]const model_search.Item = null,
@@ -322,7 +324,7 @@ const Menu = struct {
         var head: [200]u8 = undefined;
         var display: [40]u8 = undefined;
         const label: []const u8 = if (self.tree != null)
-            @tagName(self.mode)
+            try std.fmt.bufPrint(&display, "{s}{s}", .{ @tagName(self.mode), if (self.show_label_times) " +label time" else "" })
         else if (self.saved != null)
             try std.fmt.bufPrint(&display, "{s}{s}{s}", .{
                 if (self.threadView() != null) "threaded" else if (self.by_match) "match" else "recent",
@@ -338,9 +340,13 @@ const Menu = struct {
             try writer.writeByte('\n');
             const index = if (i < self.count) self.matches[i] else null;
             var gutter: []const u8 = "";
+            var stamp_buf: [32]u8 = undefined;
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
                 gutter = if (node.end <= row + 1 or !self.canFold() or self.len != 0) "  " else if (node.folded) "+ " else "- ";
+                if (self.show_label_times and node.labeled) {
+                    if (node.label_stamp) |stamp| gutter = try labelTimeGutter(&stamp_buf, gutter, &stamp, width);
+                }
             };
             if (index != null) if (self.threadView()) |threads| {
                 const depth: usize = @min(threads[i].depth, 6);
@@ -355,6 +361,15 @@ const Menu = struct {
             } else "";
             try line(writer, text, width, i == self.pos and self.count > 0, gutter);
         }
+    }
+
+    fn labelTimeGutter(buffer: *[32]u8, gutter: []const u8, stamp: *const [24]u8, width: usize) ![]const u8 {
+        // Session parsing already validates the stored stamp. Keep raw
+        // controls out of the low-level terminal gutter even for embedders.
+        for (stamp) |byte| if (!std.ascii.isPrint(byte)) return gutter;
+        if (width >= 64) return std.fmt.bufPrint(buffer, "{s}{s} ", .{ gutter, stamp });
+        if (width >= 30) return std.fmt.bufPrint(buffer, "{s}{s}Z ", .{ gutter, stamp[11..16] });
+        return gutter;
     }
 
     // Labels may come from untrusted imported sessions. Strip controls even
@@ -402,7 +417,7 @@ const Menu = struct {
         // Ctrl+U still clears an edited query rather than capturing it.
         if (key == .@"ctrl+u" and self.len != 0) return false;
         if (self.tree_keys.get(key)) |action| {
-            const mode: Filter = switch (action) {
+            const mode: ?Filter = switch (action) {
                 .@"app.tree.filter.default" => .default,
                 .@"app.tree.filter.noTools" => .no_tools,
                 .@"app.tree.filter.userOnly" => .users,
@@ -410,8 +425,9 @@ const Menu = struct {
                 .@"app.tree.filter.all" => .all,
                 .@"app.tree.filter.cycleForward" => self.mode.next(self.configured_tree),
                 .@"app.tree.filter.cycleBackward" => self.mode.previous(self.configured_tree),
+                .@"app.tree.toggleLabelTimestamp" => null,
             };
-            self.filterTree(mode);
+            if (mode) |selected_mode| self.filterTree(selected_mode) else self.show_label_times = !self.show_label_times;
             return true;
         }
         return false;
@@ -428,7 +444,7 @@ const Menu = struct {
             return hintLine(io, width, "Ctrl+A all | T no tools | U users | L labels | O cycle | Ctrl+Shift+O previous");
         var text: Io.Writer.Allocating = .init(a);
         defer text.deinit();
-        try text.writer.writeAll("Tree filters:");
+        try text.writer.writeAll("Tree keys:");
         for (std.meta.tags(Key)) |key| {
             const action = self.tree_keys.get(key) orelse continue;
             try text.writer.print(" {s} {s} |", .{ @tagName(key), action.label() });
@@ -459,6 +475,7 @@ const Menu = struct {
         self.mode = self.initial_mode;
         self.named_only = false;
         self.show_paths = false;
+        self.show_label_times = false;
         self.by_match = false;
         self.threaded = false;
         self.filter();
@@ -683,6 +700,18 @@ pub fn selectMenuWithTreeKeys(a: Allocator, io: Io, reader: *Io.Reader, title: [
     restore = false;
     try render.writeAll(io, "\n");
     return choice;
+}
+
+test "label timestamps use validated display-only UTC text and fit narrow views" {
+    const t = std.testing;
+    var scratch: [32]u8 = undefined;
+    const stamp = "2026-01-02T13:00:10.123Z";
+    try t.expectEqualStrings("- 2026-01-02T13:00:10.123Z ", try Menu.labelTimeGutter(&scratch, "- ", stamp, 80));
+    try t.expectEqualStrings("- 13:00Z ", try Menu.labelTimeGutter(&scratch, "- ", stamp, 44));
+    try t.expectEqualStrings("- ", try Menu.labelTimeGutter(&scratch, "- ", stamp, 24));
+    var invalid = stamp.*;
+    invalid[0] = 0x1b;
+    try t.expectEqualStrings("- ", try Menu.labelTimeGutter(&scratch, "- ", &invalid, 80));
 }
 
 test "picker searches by original index, handles Unicode edits and ignores pasted keys" {

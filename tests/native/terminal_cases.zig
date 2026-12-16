@@ -30,6 +30,7 @@ pub const cases = .{
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
+    .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -405,6 +406,66 @@ fn treeFilterKeys(ctx: *Case) !void {
     try std.testing.expect(std.mem.count(u8, filtered, "users Filter:") >= 2);
     try Case.absent(filtered, "Branch selected.");
     try std.testing.expectEqualStrings(fixture, try ctx.read("tree-keys.jsonl"));
+}
+
+fn treeLabelTimes(ctx: *Case) !void {
+    const fixture =
+        \\{"type":"header","id":"tree-time-fixture","cwd":".","tipId":"latest","next_seq":3}
+        \\{"type":"message","id":"first","parentId":null,"role":"user","content":"archive row one","piZigLabel":"dated","piZigLabelTimestamp":"2026-01-02T13:00:10.123Z"}
+        \\{"type":"message","id":"latest","parentId":"first","role":"assistant","content":"archive row two","piZigLabel":"undated","piZigLabelTimestamp":"2026-02-30T13:00:10.123Z"}
+        \\
+    ;
+    const name = "tree-time.jsonl";
+    const stamp = "2026-01-02T13:00:10.123Z";
+    try ctx.write(name, fixture);
+    try ctx.write("tree-time-keys.json", "{\"app.tree.toggleLabelTimestamp\":\"f8\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const flags: []const []const u8 = &.{ "--keybindings", "tree-time-keys.json" };
+    const normal = try checkTerm(try terminal.run(ctx, .{
+        .session = name,
+        .flags = flags,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "T" },
+            .{ .wait_for = .{ .saw = "all Filter: T" }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.absent(normal, stamp);
+    try Case.absent(normal, "2026-02-30");
+    try Case.contains(normal, "first user dated");
+    try Case.contains(normal, "latest assistant undated");
+    try Case.contains(normal, "all Filter: T");
+
+    const encoded = try checkTerm(try terminal.run(ctx, .{
+        .session = name,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x1b[116;2u" },
+            .{ .wait_for = .{ .saw = stamp }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(encoded, stamp);
+    try Case.absent(encoded, "Branch selected.");
+    const view = try checkTerm(try terminal.run(ctx, .{
+        .session = name,
+        .flags = flags,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = stamp }, .keys = "2026-01-02" },
+            .{ .wait_for = .{ .saw = "[0/0] all +label time Filter: 2026-01-02" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = stamp }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x03/session\r/quit\r" },
+        },
+    }));
+    try Case.contains(view, stamp);
+    try Case.contains(view, "session id=tree-time-fixture");
+    try Case.contains(view, "[0/0] all +label time Filter: 2026-01-02");
+    try Case.absent(view, "2026-02-30");
+    try Case.absent(view, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(name));
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {

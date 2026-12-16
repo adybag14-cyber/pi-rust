@@ -31,6 +31,7 @@ pub const Key = enum {
     @"ctrl+a",
     @"ctrl+u",
     @"ctrl+shift+o",
+    @"shift+t",
 
     pub fn control(b: u8) ?Key {
         return switch (b) {
@@ -49,11 +50,12 @@ pub const Key = enum {
         for ([_]struct { []const u8, Key }{
             .{ "Z", .@"shift+tab" },         .{ "112;6u", .@"ctrl+shift+p" }, .{ "80;6u", .@"ctrl+shift+p" },
             .{ "111;6u", .@"ctrl+shift+o" }, .{ "79;6u", .@"ctrl+shift+o" },  .{ "P", .f1 },
-            .{ "Q", .f2 },                   .{ "R", .f3 },                   .{ "S", .f4 },
-            .{ "11~", .f1 },                 .{ "12~", .f2 },                 .{ "13~", .f3 },
-            .{ "14~", .f4 },                 .{ "15~", .f5 },                 .{ "17~", .f6 },
-            .{ "18~", .f7 },                 .{ "19~", .f8 },                 .{ "20~", .f9 },
-            .{ "21~", .f10 },                .{ "23~", .f11 },                .{ "24~", .f12 },
+            .{ "116;2u", .@"shift+t" },      .{ "84;2u", .@"shift+t" },       .{ "Q", .f2 },
+            .{ "R", .f3 },                   .{ "S", .f4 },                   .{ "11~", .f1 },
+            .{ "12~", .f2 },                 .{ "13~", .f3 },                 .{ "14~", .f4 },
+            .{ "15~", .f5 },                 .{ "17~", .f6 },                 .{ "18~", .f7 },
+            .{ "19~", .f8 },                 .{ "20~", .f9 },                 .{ "21~", .f10 },
+            .{ "23~", .f11 },                .{ "24~", .f12 },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -181,8 +183,8 @@ pub const ResumeBindings = struct {
     }
 };
 
-/// Tree view actions change only which local rows are visible; never select
-/// or persist a branch. The default and reverse modes can be bound explicitly.
+/// Tree view actions change the visible local rows or their display only.
+/// They never select or persist a branch.
 pub const TreeAction = enum {
     @"app.tree.filter.default",
     @"app.tree.filter.noTools",
@@ -191,6 +193,7 @@ pub const TreeAction = enum {
     @"app.tree.filter.all",
     @"app.tree.filter.cycleForward",
     @"app.tree.filter.cycleBackward",
+    @"app.tree.toggleLabelTimestamp",
 
     pub fn label(self: TreeAction) []const u8 {
         return switch (self) {
@@ -201,6 +204,7 @@ pub const TreeAction = enum {
             .@"app.tree.filter.all" => "all",
             .@"app.tree.filter.cycleForward" => "next",
             .@"app.tree.filter.cycleBackward" => "previous",
+            .@"app.tree.toggleLabelTimestamp" => "label time",
         };
     }
 };
@@ -214,6 +218,7 @@ const tree_defaults: TreeMap = blk: {
     values[@intFromEnum(Key.@"ctrl+l")] = .@"app.tree.filter.labeledOnly";
     values[@intFromEnum(Key.@"ctrl+o")] = .@"app.tree.filter.cycleForward";
     values[@intFromEnum(Key.@"ctrl+shift+o")] = .@"app.tree.filter.cycleBackward";
+    values[@intFromEnum(Key.@"shift+t")] = .@"app.tree.toggleLabelTimestamp";
     // Ctrl+D remains EOF/cancel, not upstream's default-mode binding.
     break :blk values;
 };
@@ -330,6 +335,7 @@ pub const Bindings = struct {
                 if (tree_action) |filter| {
                     switch (key) {
                         .@"ctrl+u" => if (filter != .@"app.tree.filter.userOnly") return error.UnknownTreeFilterKey,
+                        .@"shift+t" => if (filter != .@"app.tree.toggleLabelTimestamp") return error.UnknownTreeFilterKey,
                         .@"ctrl+a",
                         .@"ctrl+l",
                         .@"ctrl+o",
@@ -355,7 +361,7 @@ pub const Bindings = struct {
                     continue;
                 }
                 switch (key) {
-                    .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o" => return error.UnknownEditorKey,
+                    .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t" => return error.UnknownEditorKey,
                     else => {},
                 }
                 if (selections[index] != null or result.editing[index] != null) return error.DuplicateEditorKey;

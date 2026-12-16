@@ -348,6 +348,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .user_turn = e.kind != .summary and eq(e.role, "user"),
                 .tool_result = eq(e.role, "tool"),
                 .labeled = e.label != null,
+                .label_stamp = e.label_stamp,
                 .bookkeeping = e.hiddenCustom() or (e.kind == .message and e.context_reset),
                 .empty_assistant = !active_tip and eq(e.role, "assistant") and !assistant_failed and std.mem.trim(u8, e.content, " \t\r\n").len == 0,
             };
