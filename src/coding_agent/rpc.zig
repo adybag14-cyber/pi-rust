@@ -163,6 +163,7 @@ pub const Server = struct {
     state_events: bool = false,
     settled_events: bool = false,
     tool_call_deltas: bool = false,
+    wire_deltas: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
     ready: Io.Event = .unset,
@@ -735,6 +736,7 @@ pub const Server = struct {
             .stream_enabled = self.live.agent_cfg.stream,
             .own_messages = self.live.agent_cfg.auto_compact and self.live.agent_cfg.compaction.window() != null,
             .tool_call_deltas = self.tool_call_deltas,
+            .wire_deltas = self.wire_deltas,
             .arena = arena,
             .io = io,
             .queue = &self.queue,
@@ -775,6 +777,7 @@ const Events = struct {
     own_messages: bool = false,
     stream_enabled: bool = false,
     tool_call_deltas: bool = false,
+    wire_deltas: bool = false,
     streaming: bool = false,
     api: []const u8,
     provider: []const u8,
@@ -799,8 +802,31 @@ const Events = struct {
         };
     }
 
-    fn publish(self: *Events, msg: Message, event: anytype) !void {
-        try send(self.io, .{ .type = "message_update", .message = msg, .assistantMessageEvent = event });
+    fn publish(self: *Events, msg: Message, event: anytype, starting_call: ?Block) !void {
+        if (!self.wire_deltas)
+            return send(self.io, .{ .type = "message_update", .message = msg, .assistantMessageEvent = event });
+        const Delta = struct {
+            type: []const u8,
+            contentIndex: usize,
+            delta: ?[]const u8 = null,
+            content: ?[]const u8 = null,
+            id: ?[]const u8 = null,
+            toolName: ?[]const u8 = null,
+            toolCall: ?Block = null,
+        };
+        // The compact wire view is an explicit allowlist, never a generic
+        // copy of a provisional message or an in-flight provider argument.
+        const payload: Delta = .{
+            .type = event.type,
+            .contentIndex = event.contentIndex,
+            .delta = if (@hasField(@TypeOf(event), "delta")) event.delta else null,
+            .content = if (@hasField(@TypeOf(event), "content")) event.content else null,
+            .id = if (starting_call) |call| call.id else null,
+            .toolName = if (starting_call) |call| call.name else null,
+            .toolCall = if (@hasField(@TypeOf(event), "toolCall")) event.toolCall else null,
+        };
+        // A provisional zero is not a proven account charge or usage report.
+        try send(self.io, .{ .type = "message_update", .usage = msg.usage orelse ai.Usage{ .cost = .{} }, .assistantMessageEvent = payload });
     }
 
     fn textEnd(self: *Events) !void {
@@ -812,7 +838,7 @@ const Events = struct {
             .contentIndex = @as(usize, 0),
             .content = self.partial.items,
             .partial = msg,
-        });
+        }, null);
         self.streaming = false;
         self.started_ms = null;
         self.partial.clearRetainingCapacity();
@@ -846,15 +872,15 @@ const Events = struct {
             } else {
                 partial.content = final.content[0 .. i + 1];
             }
-            try self.publish(partial, .{ .type = "toolcall_start", .contentIndex = i, .partial = partial });
+            try self.publish(partial, .{ .type = "toolcall_start", .contentIndex = i, .partial = partial }, call);
             if (staged) |blocks| {
                 blocks[i] = call;
                 const args = call.arguments orelse return error.InvalidToolCall;
                 const delta = try std.json.Stringify.valueAlloc(self.queue.gpa, args, .{});
                 defer self.queue.gpa.free(delta);
-                try self.publish(partial, .{ .type = "toolcall_delta", .contentIndex = i, .partial = partial, .delta = delta });
+                try self.publish(partial, .{ .type = "toolcall_delta", .contentIndex = i, .partial = partial, .delta = delta }, null);
             }
-            try self.publish(partial, .{ .type = "toolcall_end", .contentIndex = i, .partial = partial, .toolCall = call });
+            try self.publish(partial, .{ .type = "toolcall_end", .contentIndex = i, .partial = partial, .toolCall = call }, null);
         }
     }
 
@@ -873,7 +899,7 @@ const Events = struct {
             .contentIndex = @as(usize, 0),
             .delta = delta,
             .partial = msg,
-        });
+        }, null);
         self.sent = text.len;
     }
 
@@ -983,7 +1009,7 @@ const Events = struct {
                 var block: [1]Block = undefined;
                 const msg = self.provisional("", &block);
                 try send(self.io, .{ .type = "message_start", .message = msg });
-                try self.publish(msg, .{ .type = "text_start", .contentIndex = @as(usize, 0), .partial = msg });
+                try self.publish(msg, .{ .type = "text_start", .contentIndex = @as(usize, 0), .partial = msg }, null);
                 self.streaming = true;
             }
             if (event.text.len > ai.transport.max_response_bytes - self.partial.items.len) return error.ResponseTooLarge;
