@@ -52,6 +52,7 @@ pub const Settings = struct {
     max_turns: usize = 16,
     max_output_tokens: ?usize = null,
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
+    provider_timeout_ms: ?usize = null,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
     block_images: bool = false,
@@ -161,6 +162,12 @@ fn copyPatterns(gpa: Allocator, v: Value) ![]const []const u8 {
 }
 
 fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
+    return layerScoped(gpa, s, raw, true);
+}
+
+/// Project display and content preferences cannot impose or relax the
+/// user's provider request deadline, even when that project is trusted.
+fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: bool) !void {
     const bom = "\xef\xbb\xbf";
     const document = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
     var parsed = try std.json.parseFromSlice(Value, gpa, document, .{});
@@ -307,6 +314,14 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             if (limit != .integer or limit.integer < 10 or limit.integer > 60_000) return error.InvalidRetryPolicy;
             policy.max_agent_delay_ms = @intCast(limit.integer);
         }
+        if (profile_deadline) if (v.object.get("provider")) |provider| {
+            if (provider != .object) return error.InvalidRetryProviderTimeout;
+            if (provider.object.get("timeoutMs")) |deadline| {
+                if (deadline != .integer or deadline.integer < 1 or deadline.integer > 3_600_000)
+                    return error.InvalidRetryProviderTimeout;
+                s.provider_timeout_ms = @intCast(deadline.integer);
+            }
+        };
         if (policy.max_retries == 0) policy.enabled = false;
         s.retry = policy;
     }
@@ -357,13 +372,13 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
     }
 }
 
-fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
+fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8, profile_deadline: bool) !void {
     const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer gpa.free(raw);
-    try layer(gpa, s, raw);
+    try layerScoped(gpa, s, raw, profile_deadline);
 }
 test "quiet startup preserves the default unless a valid display override is present" {
     const a = std.testing.allocator;
@@ -421,6 +436,30 @@ test "terminal hyperlinks require a deliberate boolean profile value" {
     }
 }
 
+test "bounded provider timeout comes only from the profile deadline layer" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(@as(?usize, null), s.provider_timeout_ms);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"timeoutMs\":1250}}}");
+    try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+    try layerScoped(t.allocator, &s, "{\"retry\":{\"provider\":{\"timeoutMs\":9000}}}", false);
+    try layerScoped(t.allocator, &s, "{\"retry\":{\"provider\":{\"timeoutMs\":\"malformed project-only hint\"}}}", false);
+    try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+    for ([_][]const u8{ "-1", "0", "3600001", "\"10\"", "null", "4.5", "true" }) |raw| {
+        const fixture = try std.fmt.allocPrint(t.allocator, "{{\"retry\":{{\"provider\":{{\"timeoutMs\":{s}}}}}}}", .{raw});
+        defer t.allocator.free(fixture);
+        try t.expectError(error.InvalidRetryProviderTimeout, layer(t.allocator, &s, fixture));
+        try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+    }
+    for ([_][]const u8{ "1", "3600000" }, [_]usize{ 1, 3_600_000 }) |raw, expected| {
+        const fixture = try std.fmt.allocPrint(t.allocator, "{{\"retry\":{{\"provider\":{{\"timeoutMs\":{s}}}}}}}", .{raw});
+        defer t.allocator.free(fixture);
+        try layer(t.allocator, &s, fixture);
+        try t.expectEqual(@as(?usize, expected), s.provider_timeout_ms);
+    }
+}
+
 test "terminal progress is an explicit boolean display preference" {
     const t = std.testing;
     var s: Settings = .{};
@@ -464,7 +503,7 @@ test "settings allow exactly one initial UTF-8 byte order mark" {
 pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Settings {
     var s: Settings = .{};
     errdefer s.deinit(gpa);
-    try fileLayer(gpa, io, &s, path);
+    try fileLayer(gpa, io, &s, path, true);
     return s;
 }
 pub fn parse(gpa: Allocator, raw: []const u8) !Settings {
@@ -482,7 +521,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
     if (agent_dir) |dir| {
         const path = try std.fs.path.join(gpa, &.{ dir, "settings.json" });
         defer gpa.free(path);
-        try fileLayer(gpa, io, &settings, path);
+        try fileLayer(gpa, io, &settings, path, true);
     }
     if (trust_project) {
         const path = try std.fs.path.join(gpa, &.{ cwd, ".pi", "settings.json" });
@@ -499,7 +538,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         const links = settings.terminal_links;
         const steering = settings.steering_mode;
         const follow_up = settings.follow_up_mode;
-        try fileLayer(gpa, io, &settings, path);
+        try fileLayer(gpa, io, &settings, path, false);
         settings.retry = global_retry;
         settings.max_output_tokens = global_output;
         settings.fullscreen_exit_output = exit_output;
