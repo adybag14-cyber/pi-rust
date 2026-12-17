@@ -611,6 +611,7 @@ fn start(init: std.process.Init) !void {
             .queue = .{ .gpa = gpa, .io = io },
             .concurrent = cli.rpc_async,
             .allow_shell = cli.rpc_shell,
+            .state_events = cli.rpc_state_events,
             .tool_call_deltas = cli.tool_call_deltas,
         };
         defer server.deinit();
