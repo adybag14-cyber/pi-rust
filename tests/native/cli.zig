@@ -77,6 +77,8 @@ fn start(init: std.process.Init) !void {
     if (comptime builtin.os.tag == .windows) {
         if (raw.len == 4 and Case.eql(raw[1], "--fixture-observe-conpty-viewport"))
             return @import("windows_pty.zig").observeViewport(io, raw[2], raw[3]);
+        if (raw.len == 5 and Case.eql(raw[1], "--fixture-conpty-output-only"))
+            return @import("windows_pty.zig").observeRedirectedOutput(init, raw[2], raw[3], raw[4]);
     }
 
     if (raw.len < 3) return error.ExpectedBinaryAndScratch;
