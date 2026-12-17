@@ -377,6 +377,8 @@ The optional `terminal.showTerminalProgress: true` setting marks an active turn 
 
 `markdown.codeBlockIndent` changes the visible prefix on fenced code body lines (including blank ones) in the local terminal's collected replies. The default is two spaces; use `{"markdown":{"codeBlockIndent":""}}` to disable it. Prefixes are at most 24 printable ASCII characters. Invalid values leave the inherited prefix unchanged. The setting does not change fence markers, streamed replies, stored text, or redirected, JSON and RPC output.
 
+Set `outputPad` to `1` for one blank cell on either side of collected assistant reply lines in an interactive terminal. The native default and `0` add neither margin. Streaming, redirected output, session records, tool output, JSON and RPC are unchanged.
+
 Set `quietStartup` to `true` to omit the interactive welcome header and normal startup summary, or to `"header"` to keep the version and command hints without the resource counts. `--verbose` restores the full welcome. This setting does not stop resources from loading or suppress errors, cancellation notices, or replies.
 
 Set global `fullscreenExitOutput` to `"transcript"` to place a bounded active-conversation excerpt in normal terminal scrollback on a clean fullscreen exit. It considers the last 32 active entries, at most 1,024 bytes per displayed user or assistant message, omitting tools, replay, hidden rows, login commands and inactive branches. `"resume-hint"` shows only the saved session ID and points to `/resume` in the same profile. Without either explicit choice, Pi restores the screen without new output. Projects cannot opt in; plain mode, redirected output, JSON and RPC are unchanged. Conversation text may still be private.

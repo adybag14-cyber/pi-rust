@@ -689,10 +689,11 @@ fn start(init: std.process.Init) !void {
     const settings_text = try coding.settings.formatSettings(arena, settings);
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
+    const output_pad = interactive_terminal and settings.output_pad;
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -796,7 +797,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad);
         try store.save(io);
     }
 
@@ -827,6 +828,7 @@ fn runOne(
     verbose: bool,
     progress_enabled: bool,
     code_indent: tui.markdown.CodeIndent,
+    output_pad: bool,
 ) !void {
     if (tui.input.containsLogin(prompt)) {
         try tui.render.printLine(io, "Local login command discarded from prompt.");
@@ -837,6 +839,7 @@ fn runOne(
         .verbose = verbose,
         .stream = agent_cfg.stream,
         .markdown_code_indent = code_indent,
+        .output_pad = output_pad,
     };
     var progress = tui.render.TurnProgress.begin(io, progress_enabled);
     defer progress.finish();
@@ -863,7 +866,7 @@ fn runOne(
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
     }
-    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantIndented(io, result.final_text, code_indent);
+    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantPresented(io, result.final_text, code_indent, output_pad);
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
