@@ -79,3 +79,66 @@ A pre-merge job tested the exact respective merge source and both ordered parent
 | #47 | [5fee2101](https://github.com/adybag14-cyber/pi-rust/commit/5fee210197d4658c2442a9f1841e00fe03165b3e) | [49880704814](https://github.com/adybag14-cyber/pi-rust/actions/runs/49880704814): 27/27 | [49881801978](https://github.com/adybag14-cyber/pi-rust/actions/runs/49881801978) | Windows, macOS, Ubuntu: 27/27 |
 
 #44's zero-step Mac cancellation coincided with the next direct-main run in the workflow's existing cancel-in-progress group. #46's Mac job was cancelled before the next merge; the job produced no runner setup or test result, so no code fault is inferred. Both corresponding exact PR Mac executors ran and passed. No workflow setting, retry behavior, branch protection, or held PR #38 was changed to obtain this record.
+
+## Additional confirmed parity after #47
+
+This overlay changes 17 previously Missing stable leaves to bounded Partial and strengthens TUI-030 and SES-026 without changing their prior classifications. It does not change the baseline CSV, release pin, 771-row denominator, or unsupported boundaries.
+
+| Change | Baseline rows | Evidence status | Native proof and limits |
+| --- | --- | --- | --- |
+| [#48](https://github.com/adybag14-cyber/pi-rust/pull/48) | KEY-078 | Missing → Partial | Optional UTC label timestamps in the real tree; exact configured action and encoded Shift+T. No local-time or relative-year rendering, timestamp search, or archive writes. |
+| [#49](https://github.com/adybag14-cyber/pi-rust/pull/49) | KEY-075–076 | 2 Missing → Partial | Configured up/down segment navigation on visible branches; no branch switch on folding/movement. No full modifier or mouse equivalence. |
+| [#50](https://github.com/adybag14-cyber/pi-rust/pull/50) | KEY-086–090 | 5 Missing → Partial | Fixed native scoped-model scratch controls preserve apply/cancel and work only on the matched rows or active provider. No all-provider changes or settings writes. |
+| [#51](https://github.com/adybag14-cyber/pi-rust/pull/51) | KEY-028–031 | 4 Missing → Partial | Fixed real-picker motion/page alternatives. No prompt action, branch write, or unrestricted rebinding. |
+| [#52](https://github.com/adybag14-cyber/pi-rust/pull/52) | KEY-077; SES-026 reinforced | 1 Missing → Partial | Tree-only bounded label editing, clear/cancel, atomic single-row write, unchanged branch ancestry. Does not establish an extension API or every terminal chord. |
+| [#53](https://github.com/adybag14-cyber/pi-rust/pull/53) | KEY-032–033 | 2 Missing → Partial | Explicit function-key confirmation/cancellation cannot steal Enter/Ctrl+C/EOF or choose a hidden match. No bare Escape integration. |
+| [#54](https://github.com/adybag14-cyber/pi-rust/pull/54) | CFG-044 | Missing → Partial | Explicit optional fixed OSC 9;4 active/clear in fullscreen; no timers, detection, plain modes, or canonical raw output on ConPTY (POSIX raw proof). |
+| [#55](https://github.com/adybag14-cyber/pi-rust/pull/55) | TUI-030 | Partial, stronger evidence | Next-input native picker viewport resampling with query/selection intact, not asynchronous terminal-wide resize. Windows unit execution order changes only in the aggregate `check`; definitions, timeouts and compiler parallelism unchanged. |
+| [#56](https://github.com/adybag14-cyber/pi-rust/pull/56) | PKG-007 | Missing → Partial | Local `pi config` lists and toggles registered Markdown prompt/skill categories, rejects invalid re-enable before mutation. Not the upstream interactive resource chooser, scripts, remote packages, or an extension runtime. |
+
+Each linked pre-merge run completed all 27 real runner steps, including both independent Zig consumers. Each accepted pre-merge archive's native tree and ordered parents match its owner's main merge. Direct-main execution is recorded independently below; an unassigned macOS job never counts as a pass or a test failure.
+
+| Change | Owner merge | Exact PR CI | Direct-main CI | Direct results |
+| --- | --- | --- | --- | --- |
+| #48 | [6bd00327](https://github.com/adybag14-cyber/pi-rust/commit/6bd00327b534a1e2bddfd5e74585c22e10b3e3e1) | [49885475450: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49885475450) | [49890005886](https://github.com/adybag14-cyber/pi-rust/actions/runs/49890005886) | 18/18 Windows + Ubuntu; [macOS 153748142847](https://github.com/adybag14-cyber/pi-rust/actions/runs/49890005886/job/153748142847) cancelled unassigned with zero steps |
+| #49 | [95c18d05](https://github.com/adybag14-cyber/pi-rust/commit/95c18d05d2a79683752d837ebfb4d60b5bf01b63) | [49890168468: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49890168468) | [49892020954](https://github.com/adybag14-cyber/pi-rust/actions/runs/49892020954) | 27/27 actual |
+| #50 | [d8131e18](https://github.com/adybag14-cyber/pi-rust/commit/d8131e188dd84f028d275b303e854db7f057fc0b) | [49892745639: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49892745639) | [49897102253](https://github.com/adybag14-cyber/pi-rust/actions/runs/49897102253) | 27/27 actual |
+| #51 | [5856d09b](https://github.com/adybag14-cyber/pi-rust/commit/5856d09bff75ee7e837d1743a5a0d38c3cb0df75) | [49897476035: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49897476035) | [49898518712](https://github.com/adybag14-cyber/pi-rust/actions/runs/49898518712) | 18/18 Windows + Ubuntu; [macOS 153778570673](https://github.com/adybag14-cyber/pi-rust/actions/runs/49898518712/job/153778570673) cancelled unassigned with zero steps (workflow summary: failure) |
+| #52 | [140315ef](https://github.com/adybag14-cyber/pi-rust/commit/140315ef8ba93dd6f4bb3849b40747f901c73091) | [49899192449: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49899192449) | [49901920909](https://github.com/adybag14-cyber/pi-rust/actions/runs/49901920909) | 27/27 actual |
+| #53 | [dfa4a513](https://github.com/adybag14-cyber/pi-rust/commit/dfa4a513fe208e24fd0d4b52fa81748d559a31ef) | [49902775291: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49902775291) | [49907811164](https://github.com/adybag14-cyber/pi-rust/actions/runs/49907811164) | 18/18 Windows + Ubuntu; [macOS 153812364119](https://github.com/adybag14-cyber/pi-rust/actions/runs/49907811164/job/153812364119) cancelled unassigned with zero steps |
+| #54 | [7a1f1cb6](https://github.com/adybag14-cyber/pi-rust/commit/7a1f1cb6be11688d8df72e7336560eeeec5179b4) | [49908465958: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49908465958) | [49909442931](https://github.com/adybag14-cyber/pi-rust/actions/runs/49909442931) | 27/27 actual |
+| #55 | [06eb206e](https://github.com/adybag14-cyber/pi-rust/commit/06eb206e15be3016a65e3598954147250a7e4dad) | [49919483927: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49919483927) | [49923606115](https://github.com/adybag14-cyber/pi-rust/actions/runs/49923606115) | 27/27 actual |
+| #56 | [f232e80f](https://github.com/adybag14-cyber/pi-rust/commit/f232e80fab04881ac377ca73f81d8d84eb49481f) | [49923796391: 27/27](https://github.com/adybag14-cyber/pi-rust/actions/runs/49923796391) | [49925350769](https://github.com/adybag14-cyber/pi-rust/actions/runs/49925350769) | 27/27 actual |
+
+#55's original [Windows workflow attempt](https://github.com/adybag14-cyber/pi-rust/actions/runs/49909911933) reached the build and timed out before its six maintainer tests replied. This is a genuine runner/test-execution failure, unlike the zero-step macOS cancellations. Exact cold Windows controls reproduced the concurrent timeout, then a Windows-only full-check dependency order ran the same three groups sequentially after CLI/SDK while retaining normal parallel compilation. Two fresh corrected parallel checks and the isolated archive qualified the accepted source; the ordinary CI then executed it across all three platforms. No timeout changed and the failed run remains in the record.
+
+On #48, #50, #53 and corrected #55, accepted exact pre-merge macOS evidence came from one normal targeted retry after a pre-assignment cancellation. The earlier attempts remain explicitly unverified. No change was made to held #38.
+
+## Updated view of the frozen feature checklist
+
+The [frozen checklist](pi-zig-feature-checklist-20261215.csv) still describes native `a144c03d` against [Pi v1.10.0](https://github.com/earendil-works/pi/tree/23b38e60d3506a7fefc2b31db65e680f4d7a8350). The [machine-readable overlay](pi-zig-feature-overlay-20261216.csv) marks 60 of its formerly Missing leaves as Partial through the normally merged `f232e80f`. Apply only those 60 rows to the original 771 IDs. Do not treat 267 Partial leaves as working in every configuration, or this count as a percentage of implementation work. The other leaves were not regraded.
+
+| Snapshot | Verified | Partial | Missing | Not applicable |
+| --- | ---: | ---: | ---: | ---: |
+| Frozen native baseline | 155 | 207 | 395 | 14 |
+| Overlay through #56 | 155 | 267 | 335 | 14 |
+
+`W`, `M`, and `L` mean the Windows, macOS, and Ubuntu hosted jobs, not every host system. Each linked exact PR job executed the ordinary native check and both independent archived Zig consumers. Raw named outcomes in the CSV name only actually reported passes; the #35 shell-marker case is a unit-source reference plus the aggregate runner gate, not an individually printed named CLI result. The original POSIX terminal-input/piped-output witness did not execute on Windows at this point. The protective removal of a terminal-resume token is not terminal-resume protocol parity. No held or local-only feature is included.
+
+The separate [early verification log](pi-zig-verification-log-20261215.md) and preceding sections preserve narrower regression proofs that do not move a row.
+
+
+## Verified follow-ups through Pi-Zig PR #62
+
+The CSV overlay retains its original 60 audited updates through PR #56; the 771 fixed v1.10.0 leaves are still the denominator. The later receipts below are separate conservative assessments, not extra checklist leaves or an overall parity score.
+
+| Frozen ID | Assessment and limit | Exact native verification |
+|---|---|---|
+| TUI-030 | Partial. A multiline literal fullscreen draft reflows after the next physical key; shrink and grow preserved its intended cursor offsets and submitted bytes. Not an assertion of asynchronous redraw or all terminal modes. | [PR #57](https://github.com/adybag14-cyber/pi-rust/pull/57); `test_fullscreen_literal_draft_reflows_at_real_viewport_changes`. |
+| MCP-004 / MCP-007 | Redacted inventory remains Partial; its narrow non-execution guarantee remains Verified. Explicit project declarations have local provenance and enablement filtering; no implicit discovery, contact, tool execution or credential output. | [PR #58](https://github.com/adybag14-cyber/pi-rust/pull/58); `test_mcp_project_preview_is_redacted_explicit_and_never_probes`. |
+| CFG-050 | Partial. Printable ASCII Markdown code-body indentation is applied only to collected terminal output. It does not rewrite streamed text, language fences, redirected data or provider messages. | [PR #59](https://github.com/adybag14-cyber/pi-rust/pull/59); `test_terminal_markdown_indent_is_limited_to_fenced_bodies`. |
+| CFG-031 | Partial. Settings can suppress the existing interactive line-mode startup header and hint without hiding replies; the explicit verbose flag restores normal startup output. This does not qualify every upstream startup announcement or interactive mode. | [PR #61](https://github.com/adybag14-cyber/pi-rust/pull/61); `test_repl_quiet_startup_keeps_replies_and_honours_verbose_override`. |
+| CFG-033 | Partial. A bounded active-branch recap or a real saved-session ID can be printed after fullscreen exits. Default `unchanged` and redirected output do not gain an exit message; a volatile session cannot print a saved-session hint. | [PR #62](https://github.com/adybag14-cyber/pi-rust/pull/62); `test_fullscreen_exit_output_is_explicit_bounded_and_active_only`. |
+| IO-002 | No new Windows evidence on main. The mixed console/pipe test stays isolated in the unmerged PR: macOS cancelled twice before any steps ran. Existing POSIX proof is unchanged. | [PR #60](https://github.com/adybag14-cyber/pi-rust/pull/60); [original exact run](https://github.com/adybag14-cyber/pi-rust/actions/runs/49935331887). |
+
+The exact [PR #62 merge-tree run](https://github.com/adybag14-cyber/pi-rust/actions/runs/49945340339) genuinely executed the named cases and both freshly archived Zig consumers on Windows, Ubuntu and macOS. Prior historical verification run records are retained, including cancellations; a cancellation is not a passing test.
