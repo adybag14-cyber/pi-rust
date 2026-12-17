@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
+    .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
@@ -1219,6 +1220,32 @@ fn terminalProgress(ctx: *Case) !void {
     try Case.contains(plain.stdout, text);
     try Case.absent(plain.stdout, "\x1b]9;4;");
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
+}
+
+fn assistantOutputPad(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const profile = "agent/settings.json";
+    const answer = "reply marker zero\nreply marker one";
+    try ctx.answers(&.{answer});
+    try ctx.write(profile, "{\"outputPad\":0}");
+    const normal = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true })));
+    try Case.contains(normal, "reply marker one");
+    try Case.absent(normal, " reply marker one");
+    try ctx.write(profile, "{\"outputPad\":1}");
+    const padded = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true })));
+    try Case.contains(padded, " reply marker zero");
+    try Case.contains(padded, " reply marker one");
+    // ConPTY can omit trailing spaces during translation; POSIX sees the
+    // raw line ending and both cells.
+    if (comptime builtin.os.tag != .windows) {
+        try std.testing.expect(std.mem.indexOf(u8, padded, " reply marker one \r\n") != null or
+            std.mem.indexOf(u8, padded, " reply marker one \n") != null);
+    }
+    const plain = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = "one\n/quit\n" });
+    try Case.contains(plain.stdout, answer);
+    try Case.absent(plain.stdout, " reply marker one");
+    try std.testing.expectEqualStrings("{\"outputPad\":1}", try ctx.read(profile));
 }
 
 fn markdownIndent(ctx: *Case) !void {

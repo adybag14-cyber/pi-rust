@@ -282,9 +282,13 @@ pub fn renderAssistant(io: Io, text: []const u8) !void {
 }
 
 pub fn renderAssistantIndented(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent) !void {
+    return renderAssistantPresented(io, text, code_indent, false);
+}
+
+pub fn renderAssistantPresented(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent, output_pad: bool) !void {
     if (text.len == 0) return;
     const indent = code_indent.text();
-    if (!color and indent.len == 0) return printLine(io, text);
+    if (!color and indent.len == 0 and !output_pad) return printLine(io, text);
     const md = @import("markdown.zig");
     var fmt: md.Formatter = .{};
     var parsed: md.Line = .{};
@@ -293,6 +297,7 @@ pub fn renderAssistantIndented(io: Io, text: []const u8, code_indent: @import("m
     while (lines.next()) |raw| {
         const line = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
         fmt.classify(&parsed, palette, line);
+        if (output_pad) try writeAll(io, " ");
         if (parsed.code_body and indent.len != 0) try writeText(io, indent);
         if (!color) {
             try writeText(io, line);
@@ -302,11 +307,14 @@ pub fn renderAssistantIndented(io: Io, text: []const u8, code_indent: @import("m
             var rendered = Io.Writer.fixed(&buf);
             parsed.draw(&rendered, line) catch {
                 // A future palette may exceed the bounded styled-line buffer.
-                try printLine(io, line);
+                try writeText(io, line);
+                if (output_pad) try writeAll(io, " ");
+                try writeAll(io, "\n");
                 continue;
             };
             try writeAll(io, rendered.buffered());
         }
+        if (output_pad) try writeAll(io, " ");
         try writeAll(io, "\n");
     }
 }

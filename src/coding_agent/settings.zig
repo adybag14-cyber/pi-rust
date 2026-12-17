@@ -31,6 +31,7 @@ pub const Settings = struct {
     true_color: ?bool = null,
     terminal_progress: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
+    output_pad: bool = false,
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
@@ -189,6 +190,9 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             },
             else => {},
         }
+    }
+    if (obj.get("outputPad")) |v| {
+        if (v == .integer and (v.integer == 0 or v.integer == 1)) s.output_pad = v.integer == 1;
     }
     if (obj.get("markdown")) |markdown| {
         if (markdown == .object) {
