@@ -191,7 +191,22 @@ fn pageBacktracking(ctx: *Case) !void {
     const from_top = "\x1b[200~" ++ body ++ "\x1b[201~\x1b[1;5H";
     const down = "\x1b[6;5~";
     const up = "\x1b[5;5~";
-    const output = try run(ctx, from_top ++ down ++ down ++ up ++ "?\r" ++ from_top ++ down ++ up ++ up ++ "#\r/quit\r", false);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    // Each large paste belongs to a distinct raw-editor turn.
+    const result = try terminal.run(ctx, .{ .stages = &.{
+        .{ .keys = from_top ++ down ++ down ++ up ++ "?\r" },
+        .{ .wait_for = .prompt, .keys = from_top ++ down ++ up ++ up ++ "#\r" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    } });
+    if (result.term != .exited or result.term.exited != 0) {
+        var log: [4096]u8 = undefined;
+        std.debug.print("terminal exited with {any}: {s}\n", .{
+            result.term, Case.escapeExcerpt(result.output[result.output.len -| 1024..], &log),
+        });
+        return error.TerminalUnexpectedExit;
+    }
+    const output = result.output;
     try ctx.expectUsers("windows.jsonl", &.{
         "c" ** (width * page) ++ "?" ++ "c" ** (1800 - width * page) ++ "\ntail",
         "#" ++ body,
