@@ -38,8 +38,8 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
         .detail = "Alias for remove. It unregisters but never deletes the package directory.",
     };
     if (eq(name, "config")) return .{
-        .usage = "pi config [-l | --local] [<registered-name> (--enable | --disable) (skills | prompts) [--resource <relative.md>]]",
-        .detail = "Change one local package category or an explicitly declared Markdown file. No scripts, downloads, provider access or changes to settings.json.",
+        .usage = "pi config [-l | --local] [<registered-name> (--resources | (--enable | --disable) (skills | prompts) [--resource <relative.md>])]",
+        .detail = "List or change declared local Markdown files or change one package category. No scripts, downloads, provider access or changes to settings.json.",
     };
     if (eq(name, "update")) return .{
         .usage = "pi update [name-or-path] [-l | --local]",
@@ -50,12 +50,13 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
 
 pub const Category = enum { skills, prompts };
 pub const ConfigChange = struct { name: []const u8, category: Category, enabled: bool, resource: ?[]const u8 = null };
-pub const ConfigOptions = struct { local: bool = false, change: ?ConfigChange = null };
+pub const ConfigOptions = struct { local: bool = false, inspect: ?[]const u8 = null, change: ?ConfigChange = null };
 
 pub fn configOptions(args: []const []const u8) !ConfigOptions {
     var out: ConfigOptions = .{};
     var name: ?[]const u8 = null;
     var resource_path: ?[]const u8 = null;
+    var inspect_resources = false;
     var change: ?struct { category: Category, enabled: bool } = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -63,6 +64,9 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
         if (eq(arg, "--local") or eq(arg, "-l")) {
             if (out.local) return error.InvalidPackageArguments;
             out.local = true;
+        } else if (eq(arg, "--resources")) {
+            if (inspect_resources) return error.InvalidPackageArguments;
+            inspect_resources = true;
         } else if (eq(arg, "--resource")) {
             i += 1;
             if (i >= args.len or resource_path != null) return error.InvalidPackageArguments;
@@ -81,7 +85,10 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
             name = arg;
         }
     }
-    if (change) |c| {
+    if (inspect_resources) {
+        if (change != null or resource_path != null) return error.InvalidPackageArguments;
+        out.inspect = name orelse return error.MissingPackageName;
+    } else if (change) |c| {
         out.change = .{ .name = name orelse return error.MissingPackageName, .category = c.category, .enabled = c.enabled, .resource = resource_path };
     } else if (name != null or resource_path != null) return error.InvalidPackageArguments;
     return out;
@@ -405,6 +412,40 @@ pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !
         return true;
     }
     return false;
+}
+
+pub const ListedResource = struct { category: Category, path: []const u8, enabled: bool };
+
+/// Inspect a bounded package manifest only. Do not read the contents of each
+/// selected Markdown resource or reopen an already disabled category.
+pub fn listResourceFiles(a: Allocator, io: Io, agent_dir: []const u8, name: []const u8) ![]const ListedResource {
+    try validate(name);
+    const registry = try Registry.load(a, io, agent_dir);
+    for (registry.items.items) |pkg| {
+        if (!eq(pkg.name, name)) continue;
+        const use_skills = pkg.loads(.skills);
+        const use_prompts = pkg.loads(.prompts);
+        if (!use_skills and !use_prompts) return &.{};
+        const info = try manifestFor(a, io, pkg.path, use_skills, use_prompts);
+        if (!eq(info.name, pkg.name)) return error.PackageNameChanged;
+        var out: std.ArrayList(ListedResource) = .empty;
+        for ([_]Category{ .skills, .prompts }) |category| {
+            for (if (category == .skills) info.skills else info.prompts) |item| {
+                if (!item.file) continue;
+                const relative = resourceRelative(pkg.path, item.path) orelse return error.UnsafeResourcePath;
+                const path = try a.dupe(u8, relative);
+                for (path) |*c| if (resourceSep(c.*)) {
+                    c.* = '/';
+                };
+                validateResourceKey(path) catch continue;
+                for (out.items) |entry| {
+                    if (entry.category == category and sameResourcePath(entry.path, path)) break;
+                } else try out.append(a, .{ .category = category, .path = path, .enabled = pkg.includesFile(category, item.path) });
+            }
+        }
+        return out.items;
+    }
+    return error.PackageNotFound;
 }
 
 /// Only an explicit file from the selected manifest category is eligible.
