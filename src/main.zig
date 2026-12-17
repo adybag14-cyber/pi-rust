@@ -658,10 +658,19 @@ fn start(init: std.process.Init) !void {
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
     var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
-    if (interactive_terminal) try tui.render.writeAll(io, tui.input.enable_paste);
-    defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
-    if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
-    defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
+    const exit_screen = "\x1b[?1049l";
+    var paste_enabled = false;
+    if (interactive_terminal) {
+        try tui.render.writeAll(io, tui.input.enable_paste);
+        paste_enabled = true;
+    }
+    defer if (paste_enabled) tui.render.writeAll(io, tui.input.disable_paste) catch {};
+    var screen_open = false;
+    if (fullscreen) {
+        try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
+        screen_open = true;
+    }
+    defer if (screen_open) tui.render.writeAll(io, exit_screen) catch {};
     const startup: coding.settings.QuietStartup = if (cli.verbose) .full else settings.quiet_startup;
     switch (startup) {
         .full => try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len),
@@ -791,6 +800,19 @@ fn start(init: std.process.Init) !void {
     }
 
     try store.save(io);
+    if (screen_open and settings.fullscreen_exit_output != .unchanged) {
+        try tui.render.writeAll(io, exit_screen);
+        screen_open = false;
+        if (paste_enabled) {
+            try tui.render.writeAll(io, tui.input.disable_paste);
+            paste_enabled = false;
+        }
+        switch (settings.fullscreen_exit_output) {
+            .unchanged => unreachable,
+            .transcript => try tui.render.exitTranscript(io, gpa, sess),
+            .@"resume-hint" => if (store.exists and store.path != null) try tui.render.exitResumeHint(io, sess.id),
+        }
+    }
 }
 
 fn runOne(
