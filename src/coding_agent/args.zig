@@ -84,6 +84,7 @@ pub const Args = struct {
     verbose: bool = false,
     stream: bool = false,
     tool_call_deltas: bool = false,
+    pi_wire_deltas: bool = false,
     rpc_async: bool = false,
     rpc_shell: bool = false,
     rpc_state_events: bool = false,
@@ -460,6 +461,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.rpc_settled_events = true;
         } else if (std.mem.eql(u8, arg, "--tool-call-deltas")) {
             result.tool_call_deltas = true;
+        } else if (std.mem.eql(u8, arg, "--pi-wire-deltas")) {
+            result.pi_wire_deltas = true;
         } else if (std.mem.eql(u8, arg, "--stream")) {
             result.stream = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
@@ -506,7 +509,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         result.export_path != null or result.archive_path != null)) return error.ExpectedModelList;
     if (result.key_env != null and result.api_key != null) return error.ConflictingKeySources;
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
-    if (result.tool_call_deltas and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
+    if ((result.tool_call_deltas or result.pi_wire_deltas) and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
         return error.ExpectedPiStream;
     if ((result.rpc_async or result.rpc_shell or result.rpc_state_events or result.rpc_settled_events) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.convert_tree and (result.session_leaf != null or result.list_models)) return error.ConflictingExport;
@@ -646,6 +649,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --explain-model REFERENCE  Inspect a local ID/provider match without selecting a client
         \\  --stream                   Incremental provider text (SSE)
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
+        \\  --pi-wire-deltas           Omit cumulative message snapshots from RPC/Pi stream updates
         \\  --rpc-shell                Allow direct local RPC shell requests (off by default)
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
         \\  --rpc-state-events         Emit effective thinking-level changes before RPC responses

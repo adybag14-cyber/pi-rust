@@ -17,6 +17,7 @@ const prompt = "{\"type\":\"prompt\",\"message\":\"hello\"}\n";
 
 pub const cases = .{
     .{ "test_stream_chat_fragments_and_no_partial_execution", chat },
+    .{ "test_pi_wire_deltas_preserve_authoritative_messages_and_legacy_updates", compactDeltas },
     .{ "test_stream_responses_uses_authoritative_completion_only", responseCompletion },
     .{ "test_stream_responses_boundaries_suffix_and_conflicting_completion_prevent_tool_effects", boundaries },
     .{ "test_anthropic_stream_reassembles_tool_arguments_and_usage", anthropic },
@@ -96,6 +97,87 @@ fn chat(ctx: *Case) !void {
     try eql("agent_end", try text(events[events.len - 1], "type"));
     const answer = try last(try field(events[events.len - 1], "messages"));
     try eql("done", try text(try at(try field(answer, "content"), 0), "text"));
+}
+
+fn compactDeltas(ctx: *Case) !void {
+    try ctx.write("fixture-delta-input.txt", "owned fixture text");
+    const call =
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fixture-call","type":"function","function":{"name":"read","arguments":"{\"path\":\"fixture-delta-input.txt\"}"}}]},"finish_reason":"tool_calls"}]}
+    ;
+    const first =
+        \\{"choices":[{"index":0,"delta":{"content":"first "},"finish_reason":null}]}
+    ;
+    const last_text =
+        \\{"choices":[{"index":0,"delta":{"content":"answer!"},"finish_reason":"stop"}]}
+    ;
+    const usage =
+        \\{"choices":[],"usage":{"prompt_tokens":13,"completion_tokens":4,"total_tokens":17}}
+    ;
+    const rpc_args: []const []const u8 = &.{ "--mode", "rpc", "--tools", "read", "--no-session", "--tool-call-deltas" };
+    var prior: Endpoint = undefined;
+    const prior_url = try prior.create(ctx, &.{ try stream(ctx, &.{ call, done }), try stream(ctx, &.{ first, last_text, usage, done }) });
+    defer prior.destroy();
+    const legacy = try pi(ctx, "openai", prior_url, rpc_args, prompt, true);
+    try expect((try prior.finish()).len == 2);
+
+    var fixture: Endpoint = undefined;
+    const url = try fixture.create(ctx, &.{ try stream(ctx, &.{ call, done }), try stream(ctx, &.{ first, last_text, usage, done }) });
+    defer fixture.destroy();
+    const compact_args = try std.mem.concat(ctx.a, []const u8, &.{ rpc_args, &.{"--pi-wire-deltas"} });
+    const slim = try pi(ctx, "openai", url, compact_args, prompt, true);
+    try expect((try fixture.finish()).len == 2);
+    const original_events = try ctx.jsonLines(legacy.stdout);
+    const events = try ctx.jsonLines(slim.stdout);
+    const original = try ctx.pick(original_events, "type", "message_update");
+    const updates = try ctx.pick(events, "type", "message_update");
+    const kinds = [_][]const u8{ "toolcall_start", "toolcall_delta", "toolcall_end", "text_start", "text_delta", "text_delta", "text_end" };
+    try expect(original.len == kinds.len and updates.len == kinds.len);
+    for (original, updates, kinds) |legacy_row, row, kind| {
+        const update = try field(row, "assistantMessageEvent");
+        try eql(kind, try text(update, "type"));
+        try expect(row.object.get("message") == null and update.object.get("partial") == null);
+        try expect((try field(row, "usage")) == .object);
+        try expect(legacy_row.object.get("message") != null);
+        try expect((try field(legacy_row, "assistantMessageEvent")).object.get("partial") != null);
+    }
+    const start = try field(updates[0], "assistantMessageEvent");
+    try eql("fixture-call", try text(start, "id"));
+    try eql("read", try text(start, "toolName"));
+    const delta = try field(updates[1], "assistantMessageEvent");
+    try eql("{\"path\":\"fixture-delta-input.txt\"}", try text(delta, "delta"));
+    const final_call = try field(try field(updates[2], "assistantMessageEvent"), "toolCall");
+    try eql("fixture-call", try text(final_call, "id"));
+    const text_end = try field(updates[6], "assistantMessageEvent");
+    try eql("first answer!", try text(text_end, "content"));
+    try eql("first ", try text(try field(updates[4], "assistantMessageEvent"), "delta"));
+    try eql("answer!", try text(try field(updates[5], "assistantMessageEvent"), "delta"));
+    const original_ends = try ctx.pick(original_events, "type", "message_end");
+    const compact_ends = try ctx.pick(events, "type", "message_end");
+    try expect(original_ends.len > 0 and original_ends.len == compact_ends.len);
+    const left = try field(original_ends[original_ends.len - 1], "message");
+    const right = try field(compact_ends[compact_ends.len - 1], "message");
+    try expect(Case.jsonEqual(try field(left, "content"), try field(right, "content")));
+    try expect(Case.jsonEqual(try field(left, "usage"), try field(right, "usage")));
+    try expect(try num(try field(right, "usage"), "totalTokens") == 17);
+    try expect(slim.stdout.len < legacy.stdout.len);
+    try eql("owned fixture text", try ctx.read("fixture-delta-input.txt"));
+
+    var json_fixture: Endpoint = undefined;
+    const json_url = try json_fixture.create(ctx, &.{try stream(ctx, &.{ first, last_text, usage, done })});
+    defer json_fixture.destroy();
+    const output = try pi(ctx, "openai", json_url, &.{ "--mode", "json", "--event-format", "pi", "--pi-wire-deltas", "--no-tools", "--no-session", "synthetic prompt" }, "", true);
+    try expect((try json_fixture.finish()).len == 1);
+    const json_updates = try ctx.pick(try ctx.jsonLines(output.stdout), "type", "message_update");
+    try expect(json_updates.len == 4);
+    for (json_updates) |row| {
+        try expect(row.object.get("message") == null);
+        try expect((try field(row, "assistantMessageEvent")).object.get("partial") == null);
+    }
+
+    try ctx.answers(&.{"unused answer"});
+    const unsupported = try ctx.pi(&.{ "--pi-wire-deltas", "--mode", "rpc", "--no-session" }, .{ .success = false });
+    try Case.contains(unsupported.stderr, "ExpectedPiStream");
+    try eql("", unsupported.stdout);
 }
 
 fn responseCompletion(ctx: *Case) !void {

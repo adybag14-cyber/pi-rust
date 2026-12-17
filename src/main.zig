@@ -614,6 +614,7 @@ fn start(init: std.process.Init) !void {
             .state_events = cli.rpc_state_events,
             .settled_events = cli.rpc_settled_events,
             .tool_call_deltas = cli.tool_call_deltas,
+            .wire_deltas = cli.pi_wire_deltas,
         };
         defer server.deinit();
         if (cli.event_format == .pi) return server.printSequence(arena, prompts);
