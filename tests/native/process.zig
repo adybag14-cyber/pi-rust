@@ -103,6 +103,7 @@ pub const Options = struct {
     stdin: std.process.SpawnOptions.StdIo = .ignore,
     timeout_ms: i64 = 20_000,
     each_limit: usize = 4 * 1024 * 1024,
+    create_no_window: bool = true,
 };
 
 pub fn collect(a: std.mem.Allocator, io: Io, options: Options) !Output {
@@ -114,7 +115,7 @@ pub fn collect(a: std.mem.Allocator, io: Io, options: Options) !Output {
         .stdin = options.stdin,
         .stdout = .pipe,
         .stderr = .pipe,
-        .create_no_window = true,
+        .create_no_window = options.create_no_window,
     });
     defer cleanup(&child, io);
     var buffer: Io.File.MultiReader.Buffer(2) = undefined;

@@ -16,6 +16,22 @@ const ConsoleScreenBufferInfo = extern struct {
     window: WindowRect,
     max_window_size: Coord,
 };
+const KeyEvent = extern struct {
+    down: i32,
+    repeats: u16,
+    virtual_key: u16,
+    scan_code: u16,
+    unicode_char: u16,
+    controls: u32,
+};
+const InputRecord = extern struct {
+    kind: u16,
+    event: extern union { key: KeyEvent, reserved: [16]u8 },
+};
+comptime {
+    if (@sizeOf(KeyEvent) != 16 or @offsetOf(InputRecord, "event") != 4 or @sizeOf(InputRecord) != 20)
+        @compileError("Windows synthetic console input layout");
+}
 const Startup = extern struct {
     cb: u32,
     reserved: ?[*:0]u16 = null,
@@ -51,6 +67,11 @@ extern "kernel32" fn TerminateProcess(process: H, code: u32) callconv(.winapi) i
 extern "kernel32" fn WaitForSingleObject(object: H, millis: u32) callconv(.winapi) u32;
 extern "kernel32" fn GetExitCodeProcess(process: H, status: *u32) callconv(.winapi) i32;
 extern "kernel32" fn GetStdHandle(handle: u32) callconv(.winapi) ?H;
+extern "kernel32" fn GetConsoleProcessList(processes: [*]u32, count: u32) callconv(.winapi) u32;
+extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+extern "kernel32" fn GetConsoleMode(handle: H, mode: *u32) callconv(.winapi) i32;
+extern "kernel32" fn WriteConsoleInputW(handle: H, records: [*]const InputRecord, count: u32, written: *u32) callconv(.winapi) i32;
+extern "kernel32" fn PeekConsoleInputW(handle: H, records: [*]InputRecord, count: u32, read: *u32) callconv(.winapi) i32;
 extern "kernel32" fn GetConsoleScreenBufferInfo(handle: H, info: *ConsoleScreenBufferInfo) callconv(.winapi) i32;
 extern "kernel32" fn SwitchToThread() callconv(.winapi) i32;
 extern "kernel32" fn ExitProcess(exit_code: u32) callconv(.winapi) noreturn;
@@ -387,6 +408,143 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
     }
     if (probe != null) return error.PseudoConsoleResizeNotAcknowledged;
     return error.PseudoConsoleFixtureTimedOut;
+}
+
+const output_only_receipt: u32 = 0x4350_4f03;
+const fixture_keyboard = [_]InputRecord{
+    .{ .kind = 1, .event = .{ .key = .{ .down = 1, .repeats = 1, .virtual_key = 'Q', .scan_code = 0, .unicode_char = 'q', .controls = 0 } } },
+    .{ .kind = 1, .event = .{ .key = .{ .down = 1, .repeats = 1, .virtual_key = 0x0d, .scan_code = 0, .unicode_char = '\r', .controls = 0 } } },
+};
+
+fn actualConsoleMode(handle: H) !u32 {
+    var mode: u32 = 0;
+    if (GetConsoleMode(handle, &mode) == 0) return error.FixtureExpectedConsoleInput;
+    return mode;
+}
+
+fn expectUntouchedConsole(input: H, original_mode: u32) !void {
+    if (try actualConsoleMode(input) != original_mode) return error.FixturePiChangedConsoleInputMode;
+    var pending: [32]InputRecord = undefined;
+    var count: u32 = 0;
+    if (PeekConsoleInputW(input, &pending, pending.len, &count) == 0 or count > pending.len)
+        return error.FixtureCannotInspectOwnedConsoleInput;
+    var found: usize = 0;
+    for (pending[0..count]) |row| {
+        if (row.kind != 1 or row.event.key.down == 0) continue;
+        if (found == fixture_keyboard.len or !std.meta.eql(fixture_keyboard[found].event.key, row.event.key))
+            return error.FixtureConsoleInputWasChanged;
+        found += 1;
+    }
+    if (found != fixture_keyboard.len) return error.FixtureConsoleInputWasConsumed;
+}
+
+/// This entry is launched only by the fixture in a fresh owned ConPTY. It
+/// passes that console's stdin unchanged to Pi, while stdout and stderr are
+/// separately captured pipes. No keyboard input from the host is accessible.
+pub fn observeRedirectedOutput(init: std.process.Init, binary: []const u8, work: []const u8, mock: []const u8) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    if (!std.fs.path.isAbsolute(binary) or !std.mem.eql(u8, std.fs.path.basename(binary), "pi.exe") or
+        !std.fs.path.isAbsolute(work) or !std.fs.path.isAbsolute(mock) or !std.mem.eql(u8, std.fs.path.dirname(mock) orelse "", work) or
+        !std.mem.eql(u8, std.fs.path.basename(mock), "answers.json"))
+        return error.ExpectedPrivateRedirectedFixture;
+    if (!(try Io.File.stdin().isTty(io))) return error.FixtureExpectedConsoleInput;
+    const input = GetStdHandle(stdin_id) orelse return error.FixtureExpectedConsoleInput;
+    var console_clients: [2]u32 = undefined;
+    if (GetConsoleProcessList(&console_clients, console_clients.len) != 1 or console_clients[0] != GetCurrentProcessId())
+        return error.FixtureExpectedAnExclusiveOwnedConsole;
+    const original_mode = try actualConsoleMode(input);
+    _ = try actualConsoleMode(GetStdHandle(out_id) orelse return error.FixtureExpectedConsoleInput);
+    var inserted: u32 = 0;
+    if (WriteConsoleInputW(input, &fixture_keyboard, fixture_keyboard.len, &inserted) == 0 or inserted != fixture_keyboard.len)
+        return error.FixtureCannotQueueOwnedConsoleInput;
+    try expectUntouchedConsole(input, original_mode);
+
+    const common = &[_][]const u8{ binary, "--offline", "--mock-script", mock, "--no-session" };
+    for ([_]struct { []const []const u8, bool }{
+        .{ &.{"prompt"}, true },
+        .{ &.{ "--mode", "text", "prompt" }, true },
+        .{ &.{}, false },
+    }) |scenario| {
+        const result = try proc.collect(a, io, .{
+            .argv = try std.mem.concat(a, []const u8, &.{ common, scenario[0] }),
+            .cwd = work,
+            .environ = init.environ_map,
+            .stdin = .inherit,
+            .create_no_window = false, // Inherit the private ConPTY, not a new or detached console.
+            .each_limit = 16 * 1024,
+            .timeout_ms = 6000,
+        });
+        try std.testing.expect(result.term == .exited);
+        if (scenario[1]) {
+            try std.testing.expectEqual(@as(u8, 0), result.term.exited);
+            try std.testing.expectEqualStrings("only the answer\n", result.stdout);
+            try std.testing.expectEqualStrings("", result.stderr);
+        } else {
+            try std.testing.expect(result.term.exited != 0);
+            try std.testing.expectEqualStrings("", result.stdout);
+            try Case.contains(result.stderr, "ExpectedPrompt");
+        }
+        try expectUntouchedConsole(input, original_mode);
+    }
+    ExitProcess(output_only_receipt);
+}
+
+pub fn testRedirectedOutput(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.answers(&.{"only the answer"});
+    var box_input = try Pipe.create();
+    defer box_input.close();
+    var box_output = try Pipe.create();
+    defer box_output.close();
+    var console: H = undefined;
+    if (CreatePseudoConsole(.{ .x = 100, .y = 30 }, box_input.read.?, box_output.write.?, 0, &console) != 0)
+        return error.CreatePseudoConsoleFailed;
+    drop(&box_input.read);
+    drop(&box_output.write);
+    var needs_close = true;
+    var capture: std.ArrayList(u8) = .empty;
+    defer if (needs_close) {
+        drop(&box_input.write);
+        closeAndDrain(ctx, console, &box_output.read, &capture, false) catch {};
+    };
+    const child = try launchInConsole(ctx, console, &.{
+        ctx.runner, "--fixture-conpty-output-only", ctx.binary, ctx.root, try ctx.path("answers.json"),
+    });
+    defer _ = CloseHandle(child.thread);
+    defer _ = CloseHandle(child.process);
+    var ended = false;
+    defer if (!ended) {
+        _ = TerminateProcess(child.process, 125);
+        _ = WaitForSingleObject(child.process, 5000);
+    };
+    const deadline = proc.now(ctx.io, 20_000);
+    while (!proc.expired(ctx.io, deadline)) {
+        const chunk = try drain(ctx, box_output.read.?, &capture, false);
+        switch (WaitForSingleObject(child.process, 0)) {
+            wait_object => {
+                ended = true;
+                var code: u32 = 0;
+                if (GetExitCodeProcess(child.process, &code) == 0) return error.PseudoConsoleStatusFailed;
+                drop(&box_input.write);
+                needs_close = false;
+                try closeAndDrain(ctx, console, &box_output.read, &capture, true);
+                if (code != output_only_receipt) {
+                    var log: [4096]u8 = undefined;
+                    std.debug.print("Owned redirected ConPTY exited {d}: {s}\n", .{
+                        code, Case.escapeExcerpt(capture.items[capture.items.len -| 1024..], &log),
+                    });
+                    return error.FixtureRedirectedConsoleProofDidNotFinish;
+                }
+                std.debug.print("ConPTY redirected stdout: three scenarios, original input and mode retained\n", .{});
+                return;
+            },
+            wait_timeout => {},
+            else => return error.PseudoConsoleWaitFailed,
+        }
+        if (!chunk) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+    }
+    return error.FixtureRedirectedConsoleTimedOut;
 }
 
 /// Exercise the same already-broken stdout relation as the legacy fixture.

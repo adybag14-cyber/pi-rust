@@ -219,7 +219,6 @@ fn pageBacktracking(ctx: *Case) !void {
 }
 
 fn redirectedTerminal(ctx: *Case) !void {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try terminal.testRedirectedOutput(ctx);
 }
 
