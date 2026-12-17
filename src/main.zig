@@ -662,8 +662,13 @@ fn start(init: std.process.Init) !void {
     defer if (interactive_terminal) tui.render.writeAll(io, tui.input.disable_paste) catch {};
     if (fullscreen) try tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
     defer if (fullscreen) tui.render.writeAll(io, "\x1b[?1049l") catch {};
-    try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len);
-    try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
+    const startup: coding.settings.QuietStartup = if (cli.verbose) .full else settings.quiet_startup;
+    switch (startup) {
+        .full => try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len),
+        .header => try tui.render.renderStartupHeaderOnly(io, config.version),
+        .quiet => {},
+    }
+    if (startup != .quiet) try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
     var foreground = tui.input.Foreground{ .reader = prompt_reader };
     if (fullscreen and provider != .mock) {
