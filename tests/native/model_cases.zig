@@ -15,6 +15,7 @@ pub const cases = .{
     .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
     .{ "test_per_model_local_defaults_are_bounded_and_trust_gated", perModelDefaults },
+    .{ "test_rpc_opt_in_thinking_state_events_follow_actual_changes", thinkingStateEvents },
     .{ "test_rpc_exact_scopes_are_atomic_preserve_startup_and_cycle_both_ways", atomicScopes },
     .{ "test_interactive_scope_edits_reset_and_bad_patterns_preserve_state", interactive },
     .{ "test_reload_replaces_theme_snapshot_only_after_success", themes },
@@ -125,6 +126,66 @@ fn patterns(ctx: *Case) !void {
     try expect(!try truth(rows[3], "success"));
     try eql("gpt-4o", try modelId(try Case.data(rows[4])));
     try expect((try fixture.finish()).len == 0);
+}
+
+fn thinkingStateEvents(ctx: *Case) !void {
+    const config = "{\"enabledModels\":[\"openai/gpt-4o:high\",\"gpt-4o-mini:low\"]}";
+    try ctx.write("agent/settings.json", config);
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const input =
+        \\{"type":"get_state","id":"initial"}
+        \\{"type":"set_thinking_level","id":"set","level":"low"}
+        \\{"type":"set_thinking_level","id":"same","level":"low"}
+        \\{"type":"set_thinking_level","id":"invalid","level":"unknown"}
+        \\{"type":"cycle_thinking_level","id":"cycle"}
+        \\{"type":"cycle_model","id":"next-model"}
+        \\{"type":"set_model","id":"pick-model","provider":"openai","modelId":"gpt-4o:off"}
+        \\{"type":"set_model","id":"cross-provider","provider":"google","modelId":"test"}
+        \\{"type":"get_state","id":"final"}
+        \\
+    ;
+    const off = &.{ "--mode", "rpc", "--no-session", "--no-tools" };
+    const ids = [_][]const u8{ "initial", "set", "same", "invalid", "cycle", "next-model", "pick-model", "cross-provider", "final" };
+    const normal = try ctx.pi(try args(ctx, endpoint, off), .{ .mock = false, .input = input });
+    const baseline = try ctx.jsonLines(normal.stdout);
+    try std.testing.expectEqual(ids.len, baseline.len);
+    const on = &.{ "--mode", "rpc", "--no-session", "--no-tools", "--rpc-state-events" };
+    const output = try ctx.pi(try args(ctx, endpoint, on), .{ .mock = false, .input = input });
+    const rows = try ctx.jsonLines(output.stdout);
+    const events_before = [_]?[]const u8{ null, "low", null, null, "medium", "low", "off", null, null };
+    try std.testing.expectEqual(ids.len + 4, rows.len);
+    var i: usize = 0;
+    for (ids, events_before, baseline) |id, event, default_row| {
+        try eql("response", try text(default_row, "type"));
+        try eql(id, try text(default_row, "id"));
+        if (event) |level| {
+            const item = rows[i];
+            try eql("thinking_level_changed", try text(item, "type"));
+            try eql(level, try text(item, "level"));
+            try std.testing.expectEqual(@as(usize, 2), item.object.count());
+            i += 1;
+        }
+        const response = rows[i];
+        try eql("response", try text(response, "type"));
+        try eql(id, try text(response, "id"));
+        try eql(try text(default_row, "command"), try text(response, "command"));
+        const success = !Case.eql(id, "invalid") and !Case.eql(id, "cross-provider");
+        try std.testing.expectEqual(success, try truth(default_row, "success"));
+        try std.testing.expectEqual(success, try truth(response, "success"));
+        if (Case.eql(id, "initial") or Case.eql(id, "final")) {
+            const level = if (Case.eql(id, "initial")) "high" else "off";
+            try eql(level, try text(try Case.data(response), "thinkingLevel"));
+        }
+        i += 1;
+    }
+    try std.testing.expectEqual(rows.len, i);
+    try expect((try fixture.finish()).len == 0);
+    try eql(config, try ctx.read("agent/settings.json"));
+    try expect(!(try ctx.exists("sessions")));
+    const outside_rpc = try ctx.pi(&.{ "--mode", "json", "--rpc-state-events" }, .{ .mock = false, .success = false });
+    try has(outside_rpc.stderr, "ExpectedRpcMode");
 }
 
 fn atomicScopes(ctx: *Case) !void {

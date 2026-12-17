@@ -160,6 +160,7 @@ pub const Server = struct {
     queue: agent.inbox.Inbox,
     concurrent: bool = false,
     allow_shell: bool = false,
+    state_events: bool = false,
     tool_call_deltas: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
@@ -506,10 +507,17 @@ pub const Server = struct {
             .modelLevels = try self.model().supportedThinkingLevels(arena),
         });
         if (eq(cmd, "set_thinking_level")) {
+            const before = self.live.thinking orelse "off";
             try live_state.applyThinking(self.live, try str(obj, "level"));
+            try self.thinkingChanged(before);
             return req.ok({});
         }
-        if (eq(cmd, "cycle_thinking_level")) return req.ok(.{ .level = try live_state.cycleThinking(self.live) });
+        if (eq(cmd, "cycle_thinking_level")) {
+            const before = self.live.thinking orelse "off";
+            const level = try live_state.cycleThinking(self.live);
+            try self.thinkingChanged(before);
+            return req.ok(.{ .level = level });
+        }
         if (eq(cmd, "get_last_assistant_text")) return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
         if (eq(cmd, "search_sessions")) {
             if (self.store.path == null) return error.PersistenceDisabled;
@@ -606,12 +614,16 @@ pub const Server = struct {
         if (eq(cmd, "cycle_model")) {
             const direction = if (obj.object.contains("direction")) try str(obj, "direction") else "next";
             if (!eq(direction, "next") and !eq(direction, "previous")) return error.InvalidCycleDirection;
+            const before = self.live.thinking orelse "off";
             _ = try live_state.cycleModel(self.live, eq(direction, "previous")) orelse return req.ok(@as(Value, .null));
+            try self.thinkingChanged(before);
             return req.ok(.{ .model = self.model(), .thinkingLevel = self.live.thinking orelse "off", .isScoped = self.live.scoped });
         }
         if (eq(cmd, "set_model")) {
             if (!eq(self.provider, try str(obj, "provider"))) return error.ProviderSwitchRequiresRestart;
+            const before = self.live.thinking orelse "off";
             try live_state.applyModel(self.live, try str(obj, "modelId"));
+            try self.thinkingChanged(before);
             return req.ok(self.model());
         }
         if (eq(cmd, "set_session_name")) {
@@ -692,6 +704,14 @@ pub const Server = struct {
             return req.ok(.{ .path = path });
         }
         return error.UnsupportedCommand;
+    }
+
+    /// Only command-side state is reported; no prompts, model details, provider
+    /// responses, storage changes or reasoning text belong to this event.
+    fn thinkingChanged(self: *Server, before: []const u8) !void {
+        if (!self.state_events) return;
+        const level = self.live.thinking orelse "off";
+        if (!eq(before, level)) try send(self.live.io, .{ .type = "thinking_level_changed", .level = level });
     }
 
     fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !usize {

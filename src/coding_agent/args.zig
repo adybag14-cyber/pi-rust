@@ -86,6 +86,7 @@ pub const Args = struct {
     tool_call_deltas: bool = false,
     rpc_async: bool = false,
     rpc_shell: bool = false,
+    rpc_state_events: bool = false,
     approve: ?bool = null,
     mock_script: ?[]const u8 = null,
     file_args: std.ArrayList([]const u8) = .empty,
@@ -452,6 +453,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.rpc_shell = true;
         } else if (std.mem.eql(u8, arg, "--rpc-async")) {
             result.rpc_async = true;
+        } else if (std.mem.eql(u8, arg, "--rpc-state-events")) {
+            result.rpc_state_events = true;
         } else if (std.mem.eql(u8, arg, "--tool-call-deltas")) {
             result.tool_call_deltas = true;
         } else if (std.mem.eql(u8, arg, "--stream")) {
@@ -502,7 +505,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
     if (result.tool_call_deltas and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
         return error.ExpectedPiStream;
-    if ((result.rpc_async or result.rpc_shell) and result.mode != .rpc) return error.ExpectedRpcMode;
+    if ((result.rpc_async or result.rpc_shell or result.rpc_state_events) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.convert_tree and (result.session_leaf != null or result.list_models)) return error.ConflictingExport;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.continue_session or result.file_args.items.len != 0 or result.print)) return error.ConflictingExport;
     if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
@@ -642,6 +645,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --rpc-shell                Allow direct local RPC shell requests (off by default)
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
+        \\  --rpc-state-events         Emit effective thinking-level changes before RPC responses
         \\  --verbose                  Verbose tool output
         \\  --offline                  Require --mock-script / PI_MOCK_SCRIPT
         \\  -a, --approve              Trust project-local .pi resources
