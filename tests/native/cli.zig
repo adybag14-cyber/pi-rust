@@ -74,6 +74,11 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
+    if (comptime builtin.os.tag == .windows) {
+        if (raw.len == 4 and Case.eql(raw[1], "--fixture-observe-conpty-viewport"))
+            return @import("windows_pty.zig").observeViewport(io, raw[2], raw[3]);
+    }
+
     if (raw.len < 3) return error.ExpectedBinaryAndScratch;
     try registry.validate(a, registry.original_names, registry.original_count, &cases);
     // Zig supplies relative artifact paths when its cache lives in the

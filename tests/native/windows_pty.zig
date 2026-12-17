@@ -8,6 +8,14 @@ const driving = @import("terminal_drive.zig");
 const H = win.HANDLE;
 const ProcInfo = extern struct { process: H, thread: H, pid: u32, tid: u32 };
 const Coord = extern struct { x: i16, y: i16 };
+const WindowRect = extern struct { left: i16, top: i16, right: i16, bottom: i16 };
+const ConsoleScreenBufferInfo = extern struct {
+    size: Coord,
+    cursor: Coord,
+    attributes: u16,
+    window: WindowRect,
+    max_window_size: Coord,
+};
 const Startup = extern struct {
     cb: u32,
     reserved: ?[*:0]u16 = null,
@@ -43,6 +51,9 @@ extern "kernel32" fn TerminateProcess(process: H, code: u32) callconv(.winapi) i
 extern "kernel32" fn WaitForSingleObject(object: H, millis: u32) callconv(.winapi) u32;
 extern "kernel32" fn GetExitCodeProcess(process: H, status: *u32) callconv(.winapi) i32;
 extern "kernel32" fn GetStdHandle(handle: u32) callconv(.winapi) ?H;
+extern "kernel32" fn GetConsoleScreenBufferInfo(handle: H, info: *ConsoleScreenBufferInfo) callconv(.winapi) i32;
+extern "kernel32" fn SwitchToThread() callconv(.winapi) i32;
+extern "kernel32" fn ExitProcess(exit_code: u32) callconv(.winapi) noreturn;
 extern "kernel32" fn SetStdHandle(handle: u32, value: ?H) callconv(.winapi) i32;
 extern "kernel32" fn SetHandleInformation(handle: H, mask: u32, flags: u32) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(handle: H) callconv(.winapi) i32;
@@ -158,8 +169,12 @@ fn launch(ctx: *const Case, console: H, options: Options) !ProcInfo {
     try args.appendSlice(ctx.a, &.{ "--tui-mode", "fullscreen" });
     try args.appendSlice(ctx.a, options.flags);
 
-    const command = try commandLine(ctx, args.items);
-    const executable = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.binary);
+    return launchInConsole(ctx, console, args.items);
+}
+
+fn launchInConsole(ctx: *const Case, console: H, args: []const []const u8) !ProcInfo {
+    const command = try commandLine(ctx, args);
+    const executable = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, args[0]);
     const cwd = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, ctx.root);
     const environment = try environmentBlock(ctx);
 
@@ -185,6 +200,74 @@ fn launch(ctx: *const Case, console: H, options: Options) !ProcInfo {
     if (CreateProcessW(executable, command, null, null, 0, startup_extended | environment_unicode, environment.ptr, cwd, &startup.startup, &info) == 0)
         return error.PseudoConsoleProcessFailed;
     return info;
+}
+
+const ViewportProbe = struct {
+    process: H,
+    requested: driving.Size,
+};
+
+fn viewportReceipt(columns: u16, rows: u16) u32 {
+    return 0x4350_0000 | (@as(u32, columns) << 8) | @as(u32, rows);
+}
+
+/// Private runner entry point, attached to the same owned pseudoconsole.
+/// Observe the window rectangle that the real editor queries. No keyboard
+/// reads, console writes, mode changes or fallback to the requested size.
+pub fn observeViewport(io: Io, columns_arg: []const u8, rows_arg: []const u8) !void {
+    const columns = try std.fmt.parseInt(u16, columns_arg, 10);
+    const rows = try std.fmt.parseInt(u16, rows_arg, 10);
+    if (columns == 0 or columns > 200 or rows == 0 or rows > 80) return error.InvalidObservedViewportTarget;
+    const output = GetStdHandle(out_id) orelse return error.FixtureObserverMissingConsole;
+    const deadline = proc.now(io, 5000);
+    while (!proc.expired(io, deadline)) {
+        var info: ConsoleScreenBufferInfo = undefined;
+        if (GetConsoleScreenBufferInfo(output, &info) == 0) return error.FixtureObserverCannotReadViewport;
+        const observed_columns = @as(i32, info.window.right) - info.window.left + 1;
+        const observed_rows = @as(i32, info.window.bottom) - info.window.top + 1;
+        if (observed_columns == @as(i32, columns) and observed_rows == @as(i32, rows))
+            ExitProcess(viewportReceipt(@intCast(observed_columns), @intCast(observed_rows)));
+        _ = SwitchToThread();
+    }
+    return error.FixtureObserverViewportTimedOut;
+}
+
+fn beginViewportProbe(ctx: *const Case, console: H, size: driving.Size) !ViewportProbe {
+    const dimensions = [_][]const u8{
+        try std.fmt.allocPrint(ctx.a, "{d}", .{size.columns}),
+        try std.fmt.allocPrint(ctx.a, "{d}", .{size.rows}),
+    };
+    const info = try launchInConsole(ctx, console, &.{ ctx.runner, "--fixture-observe-conpty-viewport", dimensions[0], dimensions[1] });
+    _ = CloseHandle(info.thread);
+    return .{ .process = info.process, .requested = size };
+}
+
+fn viewportAcknowledged(probe: *?ViewportProbe) !bool {
+    const pending = probe.* orelse return true;
+    switch (WaitForSingleObject(pending.process, 0)) {
+        wait_object => {
+            var receipt: u32 = 0;
+            const valid = GetExitCodeProcess(pending.process, &receipt) != 0 and
+                receipt == viewportReceipt(pending.requested.columns, pending.requested.rows);
+            _ = CloseHandle(pending.process);
+            probe.* = null;
+            if (!valid) return error.PseudoConsoleResizeNotAcknowledged;
+            std.debug.print("ConPTY fixture viewport acknowledged: {d}x{d}\n", .{ pending.requested.columns, pending.requested.rows });
+            return true;
+        },
+        wait_timeout => return false,
+        else => return error.PseudoConsoleResizeObserverWaitFailed,
+    }
+}
+
+fn closeViewportProbe(probe: ?ViewportProbe) void {
+    if (probe) |pending| {
+        if (WaitForSingleObject(pending.process, 0) != wait_object) {
+            _ = TerminateProcess(pending.process, 125);
+            _ = WaitForSingleObject(pending.process, 5000);
+        }
+        _ = CloseHandle(pending.process);
+    }
 }
 
 fn drain(ctx: *Case, pipe: H, output: *std.ArrayList(u8), discard: bool) !bool {
@@ -260,22 +343,34 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
         _ = TerminateProcess(child.process, 125);
         _ = WaitForSingleObject(child.process, 5000);
     };
+    var probe: ?ViewportProbe = null;
+    defer closeViewportProbe(probe);
     const deadline = proc.now(ctx.io, options.timeout_ms);
     while (!proc.expired(ctx.io, deadline)) {
         const chunk = try drain(ctx, output.read.?, &capture, false);
-        if (try drive.next(ctx.io, capture.items, true, true)) |keys| {
+        const pending_keys = drive.next(ctx.io, capture.items, true, true) catch |err| {
+            if (probe != null and err == error.PtyStepTimeout) return error.PseudoConsoleResizeNotAcknowledged;
+            return err;
+        };
+        if (pending_keys) |keys| {
             if (drive.takeResize()) |next| {
                 const result = ResizePseudoConsole(console, .{ .x = @intCast(next.columns), .y = @intCast(next.rows) });
                 if (result != 0) return error.PseudoConsoleResizeFailed;
+                // Resize and keyboard input use different ConPTY channels.
+                // The signal write is not a receipt that geometry has applied.
+                if (drive.requiresWindowsResizeConfirmation()) probe = try beginViewportProbe(ctx, console, next);
             }
-            var count: u32 = 0;
-            if (WriteFile(input.write.?, keys.ptr, @intCast(keys.len), &count, null) == 0 or count != keys.len)
-                return error.PseudoConsoleWriteFailed;
-            try drive.written(ctx.io, count, capture.items.len);
+            if (try viewportAcknowledged(&probe)) {
+                var count: u32 = 0;
+                if (WriteFile(input.write.?, keys.ptr, @intCast(keys.len), &count, null) == 0 or count != keys.len)
+                    return error.PseudoConsoleWriteFailed;
+                try drive.written(ctx.io, count, capture.items.len);
+            }
         }
         switch (WaitForSingleObject(child.process, 0)) {
             wait_object => {
                 exited = true;
+                if (probe != null) return error.PseudoConsoleResizeNotAcknowledged;
                 if (!drive.complete()) return error.PseudoConsoleExitedBeforeInput;
                 var code: u32 = 0;
                 if (GetExitCodeProcess(child.process, &code) == 0) return error.PseudoConsoleStatusFailed;
@@ -290,6 +385,7 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: std
         }
         if (!chunk) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
     }
+    if (probe != null) return error.PseudoConsoleResizeNotAcknowledged;
     return error.PseudoConsoleFixtureTimedOut;
 }
 

@@ -837,8 +837,8 @@ fn draftResizes(ctx: *Case) !void {
         .timeout_ms = 16000,
         .stages = &.{
             .{ .keys = "\x1b[200~" ++ literal ++ "\x1b[201~" },
-            .{ .wait_for = .{ .saw = "tail!" }, .resize = .{ .columns = 23, .rows = 12 }, .keys = "\x1b[Azz" },
-            .{ .wait_for = .{ .saw = "zz" }, .resize = .{ .columns = 100, .rows = 24 }, .keys = "\x1b[A!\r" },
+            .{ .wait_for = .{ .saw = "tail!" }, .resize = .{ .columns = 23, .rows = 12 }, .confirm_windows_resize = true, .keys = "\x1b[Azz" },
+            .{ .wait_for = .{ .saw = "zz" }, .resize = .{ .columns = 100, .rows = 24 }, .confirm_windows_resize = true, .keys = "\x1b[A!\r" },
             .{ .wait_for = .{ .saw = "draft viewport checked" }, .keys = "/quit\r" },
         },
     }));
