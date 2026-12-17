@@ -30,6 +30,8 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     true_color: ?bool = null,
     terminal_progress: bool = false,
+    // Only a user's profile may explicitly opt into terminal link targets.
+    terminal_links: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
     output_pad: bool = false,
     quiet_startup: QuietStartup = .full,
@@ -170,6 +172,11 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
             if (terminal.object.get("showTerminalProgress")) |value| {
                 if (value != .bool) return error.InvalidTerminalProgress;
                 s.terminal_progress = value.bool;
+            }
+            if (terminal.object.get("hyperlinks")) |value| {
+                // Detection is not implemented. "auto" and malformed hints
+                // remain inert; only the exact boolean opt-in can add OSC 8.
+                s.terminal_links = value == .bool and value.bool;
             }
             if (terminal.object.get("trueColor")) |value| {
                 // "auto" removes a lower-layer preference; an invalid
@@ -396,6 +403,24 @@ test "code block indent starts at two spaces and layers only validated data" {
     try std.testing.expectEqualStrings("", settings.markdown_code_indent.text());
 }
 
+test "terminal hyperlinks require a deliberate boolean profile value" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expect(!s.terminal_links);
+    try layer(t.allocator, &s, "{\"terminal\":{\"hyperlinks\":true}}");
+    try t.expect(s.terminal_links);
+    try layer(t.allocator, &s, "{\"terminal\":{\"trueColor\":false}}");
+    try t.expect(s.terminal_links);
+    for ([_][]const u8{ "false", "\"auto\"", "\"true\"", "null", "1", "{}" }) |value| {
+        try layer(t.allocator, &s, "{\"terminal\":{\"hyperlinks\":true}}");
+        const fixture = try std.fmt.allocPrint(t.allocator, "{{\"terminal\":{{\"hyperlinks\":{s}}}}}", .{value});
+        defer t.allocator.free(fixture);
+        try layer(t.allocator, &s, fixture);
+        try t.expect(!s.terminal_links);
+    }
+}
+
 test "terminal progress is an explicit boolean display preference" {
     const t = std.testing;
     var s: Settings = .{};
@@ -470,6 +495,8 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         const exit_output = settings.fullscreen_exit_output;
         // Changing delivery can split a batch into many provider requests.
         // Only the global profile and explicit RPC controls may choose it.
+        // Even a trusted project cannot opt its user into clickable output.
+        const links = settings.terminal_links;
         const steering = settings.steering_mode;
         const follow_up = settings.follow_up_mode;
         try fileLayer(gpa, io, &settings, path);
@@ -478,6 +505,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         settings.fullscreen_exit_output = exit_output;
         settings.steering_mode = steering;
         settings.follow_up_mode = follow_up;
+        settings.terminal_links = links;
     }
     return settings;
 }

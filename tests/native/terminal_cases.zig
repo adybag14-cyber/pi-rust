@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
+    .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
@@ -1246,6 +1247,56 @@ fn assistantOutputPad(ctx: *Case) !void {
     try Case.contains(plain.stdout, answer);
     try Case.absent(plain.stdout, " reply marker one");
     try std.testing.expectEqualStrings("{\"outputPad\":1}", try ctx.read(profile));
+}
+
+fn assistantVisibleLinks(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const url = "https://docs.example.invalid/probe";
+    const line = "[note](" ++ url ++ ")";
+    const inactive_literal = "[not](file:///tmp/not-used)";
+    const answer = line ++ "\n" ++ inactive_literal ++ "\n~~~\n[fenced](" ++ url ++ ")\n~~~";
+    const open = "\x1b]8;;" ++ url ++ "\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const enabled = "{\"terminal\":{\"hyperlinks\":true},\"outputPad\":1}";
+    try ctx.answers(&.{answer});
+    const path = "agent/settings.json";
+    for ([_][]const u8{ "{}", "{\"terminal\":{\"hyperlinks\":\"auto\"}}", "{\"terminal\":{\"hyperlinks\":false}}" }) |setting| {
+        try ctx.write(path, setting);
+        const plain = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true }));
+        try Case.contains(plain, line);
+        try Case.absent(plain, "\x1b]8;");
+    }
+    try ctx.write("agent/settings.json", enabled);
+    const active = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true }));
+    try Case.contains(active, "[note]");
+    try Case.contains(active, " [note]");
+    try Case.contains(active, url);
+    try Case.contains(active, inactive_literal);
+    try Case.contains(active, "[fenced](" ++ url ++ ")");
+    // The Windows console bridge can consume OSC. The emitter's exact
+    // byte assertion runs in the unit target on every OS.
+    if (comptime builtin.os.tag != .windows) {
+        try Case.contains(active, "[note](" ++ open ++ url ++ close ++ ")");
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, open));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, active, close));
+    }
+    const redirected = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = "one\n/quit\n" });
+    try Case.contains(redirected.stdout, answer);
+    try Case.absent(redirected.stdout, "\x1b]8;");
+    const streamed = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true, .flags = &.{"--stream"} }));
+    try Case.contains(streamed, "[note]");
+    try Case.absent(streamed, " [note]");
+    try Case.contains(streamed, url);
+    try Case.absent(streamed, "\x1b]8;");
+
+    try ctx.write(path, "{}");
+    try ctx.write(".pi/settings.json", enabled);
+    // Even an already trusted project is not profile consent.
+    const project = try checkTerm(try terminal.run(ctx, .{ .keys = "one\r/quit\r", .no_session = true, .flags = &.{"--approve"} }));
+    try Case.contains(project, line);
+    try Case.absent(project, "\x1b]8;");
+    try std.testing.expectEqualStrings(enabled, try ctx.read(".pi/settings.json"));
 }
 
 fn markdownIndent(ctx: *Case) !void {

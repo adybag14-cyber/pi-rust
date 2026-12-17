@@ -693,7 +693,7 @@ fn start(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, interactive_terminal and settings.terminal_links);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -797,7 +797,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, interactive_terminal and settings.terminal_links);
         try store.save(io);
     }
 
@@ -829,6 +829,7 @@ fn runOne(
     progress_enabled: bool,
     code_indent: tui.markdown.CodeIndent,
     output_pad: bool,
+    terminal_links: bool,
 ) !void {
     if (tui.input.containsLogin(prompt)) {
         try tui.render.printLine(io, "Local login command discarded from prompt.");
@@ -866,7 +867,7 @@ fn runOne(
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
     }
-    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantPresented(io, result.final_text, code_indent, output_pad);
+    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantWithLinks(io, result.final_text, code_indent, output_pad, terminal_links);
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
