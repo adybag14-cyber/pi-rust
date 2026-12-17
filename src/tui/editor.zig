@@ -56,6 +56,20 @@ pub fn horizontalPadding(columns: usize, requested: usize) usize {
     return @min(@min(requested, 3), (columns -| 12) / 2);
 }
 
+pub const DoubleEscapeAction = enum {
+    none,
+    tree,
+    fork,
+
+    fn command(self: DoubleEscapeAction) ?[]const u8 {
+        return switch (self) {
+            .none => null,
+            .tree => "/tree",
+            .fork => "/fork",
+        };
+    }
+};
+
 pub const Options = struct {
     history: *const History,
     commands: []const []const u8,
@@ -66,6 +80,7 @@ pub const Options = struct {
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     live_viewport: bool = false,
+    double_escape: DoubleEscapeAction = .none,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -702,7 +717,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.yankPop" => .yank_pop,
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
-        .@"tui.input.tab" => .ignore, // Already translated through the physical Tab path.
+        .@"tui.input.tab", .@"tui.input.submit" => .ignore, // Translated through the corresponding physical key path.
     };
 }
 
@@ -844,15 +859,32 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         const prior_kill = edits.killing;
         edits.typed = 0;
         edits.killing = false;
+        // Only a standalone double Escape in an empty normal composer
+        // opens a picker. Never consume a real CSI/SS3 prefix, or interpret
+        // paste, masked input, a literal draft, or a pending jump as commands.
+        if (raw == 0x1b and !block and !buf.literal and !buf.masked and jump == null and buf.bytes.items.len == 0) {
+            if (opts.double_escape.command()) |command| {
+                if (try reader.peekByte() == 0x1b) {
+                    reader.toss(1);
+                    if (reader.bufferedLen() == 0) {
+                        if (io) |channel| try render.printLine(channel, command);
+                        return a.dupe(u8, command);
+                    }
+                    continue;
+                }
+            }
+        }
         var shortcut = keys.Key.control(raw);
         const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
-        // Additional Tab keys complete the draft exactly like physical Tab.
-        // The requested function key cannot submit and never edits literal,
-        // masked or block input. Escapes within paste are handled separately.
+        // Additional Tab and Enter keys follow the real key paths. Neither
+        // alias acts in a literal, masked or block draft. Escapes inside
+        // bracketed paste do not reach the binding resolver.
         const b: u8 = logical: {
             if (escaped != null and !block and !buf.literal and !buf.masked) {
                 if (shortcut) |key| {
-                    if (opts.bindings.gesture(key) == .@"tui.input.tab") break :logical '\t';
+                    const gesture = opts.bindings.gesture(key);
+                    if (gesture == .@"tui.input.tab") break :logical '\t';
+                    if (gesture == .@"tui.input.submit" and jump == null and buf.bytes.items.len != 0) break :logical '\r';
                 }
             }
             break :logical raw;
@@ -1052,6 +1084,7 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.editor.undo", "\x1f" },
         .{ .@"tui.input.newLine", "\x1b\r" },
         .{ .@"tui.input.tab", "\t" },
+        .{ .@"tui.input.submit", "\r" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
     for (translations) |entry| {
@@ -1082,7 +1115,7 @@ test "mapped editing gestures match native draft, history and literal operations
     }
 }
 
-test "editor bindings cannot submit, edit masked input or reinterpret pasted text" {
+test "editing aliases do not implicitly submit, edit masked input or reinterpret pasted text" {
     const t = std.testing;
     const a = t.allocator;
     var opts = Options{ .history = &.{}, .commands = &.{} };
@@ -1668,4 +1701,45 @@ test "autocomplete viewport respects preference and terminal capacity" {
     try frame.draw(&writer, &tall, wide, false);
     try t.expectEqual(21, frame.height);
     try t.expect(writer.buffered().len < storage.len);
+}
+
+test "double Escape dispatches only a standalone key pair in an empty normal composer" {
+    const a = std.testing.allocator;
+    for ([_]DoubleEscapeAction{ .tree, .fork }, [_][]const u8{ "/tree", "/fork" }) |action, command| {
+        var alone = Io.Reader.fixed("\x1b\x1b");
+        const opts: Options = .{ .history = &.{}, .commands = &.{}, .double_escape = action };
+        const out = try edit(&alone, a, null, opts, 128, false);
+        defer a.free(out);
+        try std.testing.expectEqualStrings(command, out);
+    }
+    const opts: Options = .{ .history = &.{}, .commands = &.{}, .double_escape = .tree };
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "\x1b\x1btyped\r", "typed", false },
+        .{ "typed\x1b\x1b more\r", "typed more", false },
+        .{ "\x1b\x1btyped\r", "typed", true },
+        .{ "\x1b[Ctyped\r", "typed", false },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 128, item[2]);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
+}
+
+test "submit aliases cannot submit masked, block or literal drafts" {
+    const a = std.testing.allocator;
+    var opts: Options = .{ .history = &.{}, .commands = &.{} };
+    opts.bindings.editing[@intFromEnum(keys.Key.f2)] = .@"tui.input.submit";
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "\x1bOQtyped\x1bOQremaining\r", "typed", false },
+        .{ "/login mock DUMMY\x1bOQ-more\r", "/login mock DUMMY-more", false },
+        .{ "a\x1bOQb\r", "ab", true },
+        .{ input.start ++ "literal" ++ input.end ++ "\x1bOQ!\r", input.start ++ "literal!" ++ input.end, false },
+        .{ "\x1bOQ\x03", "", false },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const line = try edit(&reader, a, null, opts, 256, item[2]);
+        defer a.free(line);
+        try std.testing.expectEqualStrings(item[1], line);
+    }
 }

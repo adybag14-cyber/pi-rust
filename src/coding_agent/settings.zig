@@ -39,6 +39,7 @@ pub const Settings = struct {
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
+    double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
     steering_mode: QueueMode = .@"one-at-a-time",
@@ -175,6 +176,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettings;
     const obj = parsed.value.object;
+    if (profile_deadline) if (obj.get("doubleEscapeAction")) |value| {
+        if (value != .string) return error.InvalidDoubleEscapeAction;
+        s.double_escape = std.meta.stringToEnum(@TypeOf(s.double_escape), value.string) orelse return error.InvalidDoubleEscapeAction;
+    };
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
             if (terminal.object.get("showTerminalProgress")) |value| {
@@ -952,4 +957,19 @@ test "HTTP idle time limit is bounded, independent and user-profile only" {
     try layer(t.allocator, &s, "{\"httpIdleTimeoutMs\":\"disabled\"}");
     try t.expectEqual(@as(?usize, null), s.http_idle_timeout_ms);
     try t.expectEqual(@as(?usize, 8125), s.provider_timeout_ms);
+}
+
+test "standalone double Escape is explicitly controlled by the user profile" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(@as(@TypeOf(s.double_escape), .none), s.double_escape);
+    try layer(t.allocator, &s, "{\"doubleEscapeAction\":\"fork\"}");
+    try layerScoped(t.allocator, &s, "{\"doubleEscapeAction\":\"tree\"}", false);
+    try t.expectEqual(@as(@TypeOf(s.double_escape), .fork), s.double_escape);
+    try t.expectError(error.InvalidDoubleEscapeAction, layer(t.allocator, &s, "{\"doubleEscapeAction\":true}"));
+    try t.expectError(error.InvalidDoubleEscapeAction, layer(t.allocator, &s, "{\"doubleEscapeAction\":\"submit\"}"));
+    try t.expectEqual(@as(@TypeOf(s.double_escape), .fork), s.double_escape);
+    try layer(t.allocator, &s, "{\"doubleEscapeAction\":\"none\"}");
+    try t.expectEqual(@as(@TypeOf(s.double_escape), .none), s.double_escape);
 }

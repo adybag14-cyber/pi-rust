@@ -147,8 +147,8 @@ const Action = enum {
     }
 };
 
-/// Editor actions remain distinct from commands: no command dispatch, macros,
-/// implicit submit, clipboard, or rebinding of cancel and end-of-input.
+/// Editor actions are not macros or clipboard operations. Explicit submit
+/// aliases preserve the physical Enter path; cancel and EOF are not rebound.
 pub const Edit = enum {
     @"tui.editor.cursorUp",
     @"tui.editor.cursorDown",
@@ -175,6 +175,7 @@ pub const Edit = enum {
     @"tui.editor.undo",
     @"tui.input.newLine",
     @"tui.input.tab",
+    @"tui.input.submit",
 };
 
 const keys = std.meta.tags(Key);
@@ -548,7 +549,7 @@ pub const Bindings = struct {
                     picker_assignments[index] = movement;
                     continue;
                 }
-                if (edit == .@"tui.input.tab") switch (key) {
+                if (edit == .@"tui.input.tab" or edit == .@"tui.input.submit") switch (key) {
                     .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                     else => return error.UnknownEditorKey,
                 };
@@ -793,7 +794,8 @@ test "editor keys are unambiguous and do not inherit empty-input commands" {
     defer arena.deinit();
     const a = arena.allocator();
     for (std.meta.tags(Edit)) |action| {
-        if (action == .@"tui.input.tab") continue; // Tested separately with its narrower key vocabulary.
+        // Tested separately with their narrower key vocabulary.
+        if (action == .@"tui.input.tab" or action == .@"tui.input.submit") continue;
         const json = try std.fmt.allocPrint(a, "{{\"{s}\":[\"ctrl+p\",\"f2\"]}}", .{@tagName(action)});
         const map = try Bindings.parse(a, json);
         try t.expect(map.lookup(.@"ctrl+p") == null and map.lookup(.f2) == null);
@@ -810,7 +812,7 @@ test "editor keys are unambiguous and do not inherit empty-input commands" {
         ,
     }) |bad| try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, bad));
     try t.expectError(error.UnknownEditorAction, Bindings.parse(a,
-        \\{"tui.input.submit":"f2"}
+        \\{"tui.input.copy":"f2"}
     ));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
         \\{"tui.editor.cursorRight":"ctrl+c"}
@@ -840,7 +842,14 @@ test "Tab aliases are optional function keys and never configure submit" {
     }) |bad| try t.expectError(error.UnknownEditorKey, Bindings.parse(a, bad));
     try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.input.tab\":\"f2\",\"pi.reload\":\"f2\"}"));
     try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.editor.undo\":\"f2\",\"tui.input.tab\":\"f2\"}"));
-    try t.expectError(error.UnknownEditorAction, Bindings.parse(a, "{\"tui.input.submit\":\"f2\"}"));
+    try t.expectEqual(Edit.@"tui.input.submit", (try Bindings.parse(a, "{\"tui.input.submit\":\"f2\"}")).gesture(.f2).?);
+    for ([_][]const u8{
+        "{\"tui.input.submit\":\"f1\"}",
+        "{\"tui.input.submit\":\"ctrl+p\"}",
+        "{\"tui.input.submit\":\"enter\"}",
+        "{\"tui.input.submit\":\"ctrl+c\"}",
+    }) |bad| try t.expectError(error.UnknownEditorKey, Bindings.parse(a, bad));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.input.submit\":\"f2\",\"tui.input.tab\":\"f2\"}"));
 }
 
 test "session actions require explicit bindings and resolve only to builtins" {

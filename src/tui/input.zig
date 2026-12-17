@@ -58,6 +58,7 @@ pub fn readWithDraft(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, hi
 pub const DraftPreferences = struct {
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
+    double_escape: editor.DoubleEscapeAction = .none,
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
@@ -81,6 +82,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .initial_literal = initial_literal,
         .autocomplete_max_visible = prefs.autocomplete_max_visible,
         .editor_padding_x = prefs.editor_padding_x,
+        .double_escape = prefs.double_escape,
     });
     errdefer a.free(message.text);
     try keyboard.restore();

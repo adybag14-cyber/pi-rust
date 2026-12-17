@@ -411,6 +411,10 @@ The same file can add shortcuts for built-in edit operations. For example `{"tui
 
 Add `{"tui.input.tab":["f2","f3"]}` to that explicit keymap to complete or accept a visible command suggestion with additional function keys (F2–F12). This only edits the draft; Enter is still needed to submit. Physical Tab retains its behavior, and the extra keys do not complete literal drafts or apply to masked or block input.
 
+An explicit keymap can add a normal fullscreen submit key with `{"tui.input.submit":"f8"}` (F2–F12). When the suggestion list is visible, it accepts the selection just like Enter, without submitting. It never submits a literal draft, masked login text or block input. Physical Enter and cancellation remain unchanged.
+
+With `"doubleEscapeAction": "tree"` or `"fork"` in the user profile, a standalone pair of Escape keys in an empty fullscreen editor opens the corresponding picker. Confirmation is still required; the key pair never saves or forks by itself. `"none"` is the native default. Project settings, nonempty, masked or literal drafts, and piped input do not trigger this shortcut.
+
 `/scoped-models` shows the current cycling list. Supply a comma-separated model pattern list, `*` for all current-provider models, or `reset` for the startup selection. A scope change only affects cycling, not the live model or saved settings. `/reload` stages new theme files alongside Markdown resources; a broken explicit theme does not replace the live palette.
 
 Theme files can target a 256-color terminal. Set `{"terminal":{"trueColor":false}}` to map RGB colors to the nearest Pi cube or gray shade; literal palette indices stay unchanged. A boolean setting overrides `PI_TRUE_COLOR=1` or `0`. Use `"auto"` or omit the setting to follow the environment and terminal hints. GNU screen uses the 256-color fallback unless its terminal name ends in `-direct` or you explicitly enable RGB. The normal color guards still win: no theme colors for redirected output, `TERM=dumb` or `NO_COLOR`. This does not enable hyperlinks, images or terminal probes.
