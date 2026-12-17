@@ -286,11 +286,17 @@ pub fn renderAssistantIndented(io: Io, text: []const u8, code_indent: @import("m
 }
 
 pub fn renderAssistantPresented(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent, output_pad: bool) !void {
+    return renderAssistantWithLinks(io, text, code_indent, output_pad, false);
+}
+
+/// Only the explicitly enabled interactive collected-answer path calls this.
+pub fn renderAssistantWithLinks(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent, output_pad: bool, terminal_links: bool) !void {
     if (text.len == 0) return;
     const indent = code_indent.text();
-    if (!color and indent.len == 0 and !output_pad) return printLine(io, text);
+    if (!color and indent.len == 0 and !output_pad and !terminal_links) return printLine(io, text);
     const md = @import("markdown.zig");
-    var fmt: md.Formatter = .{};
+    var fmt: md.Formatter = .{ .links = terminal_links };
+    errdefer if (terminal_links) writeAll(io, md.link_close) catch {};
     var parsed: md.Line = .{};
     var buf: [40960]u8 = undefined;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -299,13 +305,13 @@ pub fn renderAssistantPresented(io: Io, text: []const u8, code_indent: @import("
         fmt.classify(&parsed, palette, line);
         if (output_pad) try writeAll(io, " ");
         if (parsed.code_body and indent.len != 0) try writeText(io, indent);
-        if (!color) {
+        if (!color and !terminal_links) {
             try writeText(io, line);
         } else if (parsed.used == 0) {
             try styled(io, parsed.base, line);
         } else {
             var rendered = Io.Writer.fixed(&buf);
-            parsed.draw(&rendered, line) catch {
+            parsed.drawWithColor(&rendered, line, color) catch {
                 // A future palette may exceed the bounded styled-line buffer.
                 try writeText(io, line);
                 if (output_pad) try writeAll(io, " ");
