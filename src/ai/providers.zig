@@ -7,11 +7,13 @@ pub const Provider = enum {
     anthropic,
     google,
     mock,
+    deepseek,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
         if (std.mem.eql(u8, s, "anthropic")) return .anthropic;
         if (std.mem.eql(u8, s, "google") or std.mem.eql(u8, s, "gemini")) return .google;
+        if (std.mem.eql(u8, s, "deepseek")) return .deepseek;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -21,6 +23,7 @@ pub const Provider = enum {
             .openai => "openai",
             .anthropic => "anthropic",
             .google => "google",
+            .deepseek => "deepseek",
             .mock => "mock",
         };
     }
@@ -53,16 +56,21 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .google, .id = "gemini-2.0-flash", .display = "Google Gemini 2.0 Flash" },
     .{ .provider = .google, .id = "gemini-1.5-pro", .display = "Google Gemini 1.5 Pro" },
     .{ .provider = .mock, .id = "mock", .display = "Mock (scripted)" },
+    .{ .provider = .deepseek, .id = "deepseek-flash", .display = "DeepSeek Flash" },
+    .{ .provider = .deepseek, .id = "deepseek-v4-pro", .display = "DeepSeek V4 Pro" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
 pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const std.process.Environ.Map) ?[]const u8 {
     if (explicit) |k| return k;
-    if (environ.get(config.ENV_API_KEY)) |k| return k;
+    // The new first-party route never takes an ambient generic or other
+    // provider's key. Explicit CLI credentials remain explicit.
+    if (provider != .deepseek) if (environ.get(config.ENV_API_KEY)) |k| return k;
     return switch (provider) {
         .openai => environ.get(config.ENV_OPENAI_KEY),
         .anthropic => environ.get(config.ENV_ANTHROPIC_KEY),
         .google => environ.get(config.ENV_GOOGLE_KEY) orelse environ.get(config.ENV_GEMINI_KEY),
+        .deepseek => environ.get(config.ENV_DEEPSEEK_KEY),
         .mock => null,
     };
 }
@@ -86,6 +94,7 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .openai => "gpt-4o-mini",
         .anthropic => "claude-sonnet-4-20250514",
         .google => "gemini-2.0-flash",
+        .deepseek => "deepseek-flash",
         .mock => "mock",
     };
 }
@@ -95,6 +104,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .openai => "https://api.openai.com/v1",
         .anthropic => "https://api.anthropic.com",
         .google => "https://generativelanguage.googleapis.com/v1beta",
+        .deepseek => "https://api.deepseek.com",
         .mock => "",
     };
 }
@@ -103,6 +113,24 @@ test "provider from string" {
     try std.testing.expect(Provider.fromString("openai").? == .openai);
     try std.testing.expect(Provider.fromString("gemini").? == .google);
     try std.testing.expect(Provider.fromString("nope") == null);
+}
+
+test "DeepSeek requires its own ambient key without selecting itself by presence" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "unrelated generic key marker");
+    try env.put(config.ENV_OPENAI_KEY, "unrelated OpenAI key marker");
+    try t.expect(resolveApiKey(.deepseek, null, &env) == null);
+    try env.put(config.ENV_DEEPSEEK_KEY, "isolated DeepSeek marker");
+    try t.expectEqualStrings("isolated DeepSeek marker", resolveApiKey(.deepseek, null, &env).?);
+    try t.expectEqualStrings("explicit", resolveApiKey(.deepseek, "explicit", &env).?);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    var only = std.process.Environ.Map.init(t.allocator);
+    defer only.deinit();
+    try only.put(config.ENV_DEEPSEEK_KEY, "isolated DeepSeek marker");
+    try t.expectEqual(Provider.openai, resolveProvider(null, &only));
+    try t.expectEqualStrings("https://api.deepseek.com", defaultBaseUrl(.deepseek));
 }
 
 test "resolveApiKey prefers explicit" {

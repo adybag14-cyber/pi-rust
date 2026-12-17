@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_login_lines_are_local_only_and_never_provider_or_queue_input", loginLines },
     .{ "test_request_deadline_does_not_retry_or_save_an_incomplete_turn", deadline },
     .{ "test_profile_provider_attempt_deadline_precedes_project_but_not_cli", profileDeadline },
+    .{ "test_explicit_deepseek_text_route_confines_credentials_and_keeps_custom_catalogs", deepseekText },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
@@ -289,6 +290,70 @@ fn anthropic(ctx: *Case) !void {
     const blocked = try nested(result, "content", 1);
     try std.testing.expectEqualStrings("y", try Case.text(blocked, "tool_use_id"));
     try std.testing.expect(try Case.truth(blocked, "is_error"));
+}
+
+fn deepseekText(ctx: *Case) !void {
+    const t = std.testing;
+    try ctx.env.put("PI_API_KEY", "dummy-value-not-a-credential");
+    const missing = try ctx.pi(&.{ "auth", "check", "--provider", "deepseek", "--json" }, .{ .mock = false, .success = false });
+    try t.expectEqualStrings("not_ready", try Case.text(try ctx.parse(missing.stdout), "status"));
+    try Case.absent(missing.stdout, "dummy-value-not-a-credential");
+    try ctx.env.put("DEEPSEEK_API_KEY", "NOT-A-KEY");
+    const present = try ctx.pi(&.{ "auth", "check", "--provider", "deepseek", "--json" }, .{ .mock = false });
+    try t.expectEqualStrings("ready", try Case.text(try ctx.parse(present.stdout), "status"));
+    try Case.absent(present.stdout, "NOT-A-KEY");
+    try Case.absent(present.stderr, "NOT-A-KEY");
+
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &.{
+        .{ .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"owned text answer\"}}]}" },
+        .{ .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"custom descriptor answer\"}}]}" },
+        .{ .body =
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[
+        \\{"id":"unrequested","type":"function","function":{"name":"read","arguments":"{\"path\":\"owned-provider-fixture.txt\"}"}}
+        \\]}}]}
+        },
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"mapped stream\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" },
+    });
+    defer endpoint.destroy();
+    if (!Case.localBase(url)) return error.NonLoopbackFixture;
+    const fake = &[_][]const u8{ "--provider", "deepseek", "--base-url", url, "--no-session" };
+    const no_key = try ctx.pi(try concat(ctx, &.{ fake, &.{ "--no-tools", "-p", "held" } }), .{ .mock = false, .success = false });
+    try Case.contains(no_key.stderr, "CustomBaseRequiresExplicitKey");
+    const no_tool_opt = try ctx.pi(try concat(ctx, &.{ fake, &.{ "--api-key", "dummy", "-p", "held" } }), .{ .mock = false, .success = false });
+    try Case.contains(no_tool_opt.stderr, "DeepSeekTextRequiresNoTools");
+    const no_thinking = try ctx.pi(try concat(ctx, &.{ fake, &.{ "--api-key", "dummy", "--no-tools", "--thinking", "high", "-p", "held" } }), .{ .mock = false, .success = false });
+    try Case.contains(no_thinking.stderr, "DeepSeekTextRequiresThinkingOff");
+    const answer = try ctx.pi(try concat(ctx, &.{ fake, &.{ "--api-key", "dummy", "--no-tools", "--max-output-tokens", "48", "-p", "exact synthetic message" } }), .{ .mock = false });
+    try t.expectEqualStrings("owned text answer\n", answer.stdout);
+
+    // The newly reserved name cannot invalidate an older explicit custom
+    // descriptor, borrow its credential from another scope, or substitute
+    // the built-in model/parameters for the owner's declared model.
+    const catalog = try std.fmt.allocPrint(ctx.a, "{{\"providers\":{{\"deepseek\":{{\"baseUrl\":\"{s}\",\"api\":\"openai-completions\",\"models\":[{{\"id\":\"proxy-fixture\"}}]}}}}}}", .{url});
+    try ctx.write("existing-deepseek.json", catalog);
+    const custom = try ctx.pi(&.{ "--provider", "deepseek", "--models-file", "existing-deepseek.json", "--model", "proxy-fixture", "--api-key", "test-key", "--no-tools", "--no-session", "-p", "custom message" }, .{ .mock = false });
+    try t.expectEqualStrings("custom descriptor answer\n", custom.stdout);
+
+    try ctx.write("owned-provider-fixture.txt", "do not execute a provider tool");
+    const unsolicited = try ctx.pi(try concat(ctx, &.{ fake, &.{ "--api-key", "dummy", "--no-tools", "-p", "no tool call" } }), .{ .mock = false, .success = false });
+    try Case.contains(unsolicited.stderr, "DeepSeekUnexpectedToolCall");
+    try Case.absent(unsolicited.stdout, "do not execute a provider tool");
+    const streamed = try ctx.pi(try concat(ctx, &.{ fake, &.{ "--api-key", "dummy", "--no-tools", "--stream", "-p", "synthetic stream" } }), .{ .mock = false });
+    try t.expectEqualStrings("mapped stream\n", streamed.stdout);
+    const got = try endpoint.finish();
+    try t.expectEqual(@as(usize, 4), got.len);
+    try t.expectEqualStrings("/chat/completions", got[0].target);
+    try t.expectEqualStrings("Bearer dummy", got[0].header("authorization") orelse return error.MissingHeader);
+    try t.expectEqualStrings("deepseek-flash", try Case.text(got[0].body, "model"));
+    try t.expectEqualStrings("disabled", try Case.text(try Case.field(got[0].body, "thinking"), "type"));
+    try t.expectEqual(@as(i64, 48), try Case.number(got[0].body, "max_tokens"));
+    try t.expect(got[0].body.object.get("tools") == null and got[0].body.object.get("max_completion_tokens") == null);
+    try t.expectEqualStrings("Bearer test-key", got[1].header("authorization") orelse return error.MissingHeader);
+    try t.expectEqualStrings("proxy-fixture", try Case.text(got[1].body, "model"));
+    try t.expect(got[1].body.object.get("thinking") == null);
+    try t.expect(try Case.truth(got[3].body, "stream"));
+    try t.expectEqualStrings("disabled", try Case.text(try Case.field(got[3].body, "thinking"), "type"));
 }
 
 fn openAiChat(ctx: *Case) !void {

@@ -589,6 +589,7 @@ pub fn credentialKey(provider: []const u8) ![]const u8 {
     if (std.mem.eql(u8, provider, "openai")) return "OPENAI_API_KEY";
     if (std.mem.eql(u8, provider, "anthropic")) return "ANTHROPIC_API_KEY";
     if (std.mem.eql(u8, provider, "google")) return "GOOGLE_API_KEY";
+    if (std.mem.eql(u8, provider, "deepseek")) return "DEEPSEEK_API_KEY";
     return error.UnknownProvider;
 }
 

@@ -13,6 +13,7 @@ pub const OpenAIClient = struct {
     max_output_tokens: ?usize = null,
     input_limits: ai.transport.InputLimits = .{},
     api: enum { chat, responses } = .chat,
+    deepseek_text: bool = false,
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
@@ -32,8 +33,9 @@ pub const OpenAIClient = struct {
     }
 
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
+        if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         const payload = switch (self.api) {
-            .chat => try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens),
+            .chat => try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens, self.deepseek_text),
             .responses => try responses.requestBodyLimited(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens),
         };
         defer gpa.free(payload);
@@ -44,13 +46,19 @@ pub const OpenAIClient = struct {
         const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{self.api_key});
         defer gpa.free(authorization);
         const headers = [_]std.http.Header{.{ .name = "authorization", .value = authorization }};
-        if (sink) |dst| return ai.transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = if (self.api == .chat) .chat else .responses, .sink = dst });
-        const result = try ai.transport.post(gpa, self.io, url, payload, &headers);
-        defer gpa.free(result);
-        return switch (self.api) {
-            .chat => parseOpenAIResponse(gpa, result),
-            .responses => responses.parseResponse(gpa, result),
+        var output = if (sink) |dst|
+            try ai.transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = if (self.api == .chat) .chat else .responses, .sink = dst })
+        else parsed: {
+            const result = try ai.transport.post(gpa, self.io, url, payload, &headers);
+            defer gpa.free(result);
+            break :parsed try switch (self.api) {
+                .chat => parseOpenAIResponse(gpa, result),
+                .responses => responses.parseResponse(gpa, result),
+            };
         };
+        errdefer output.deinit(gpa);
+        if (self.deepseek_text and output.tool_calls.len != 0) return error.DeepSeekUnexpectedToolCall;
+        return output;
     }
 };
 
@@ -103,9 +111,16 @@ pub fn buildRequestBody(
     messages: []const ai.ChatMessage,
     tools_json: []const u8,
 ) ![]u8 {
-    return requestBody(gpa, model, messages, tools_json, false, null);
+    return requestBody(gpa, model, messages, tools_json, false, null, false);
 }
-fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize) ![]u8 {
+fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize, deepseek_text: bool) ![]u8 {
+    if (deepseek_text) {
+        if (tools_json.len > 2) return error.DeepSeekTextRequiresNoTools;
+        for (messages) |msg| {
+            if (msg.images.len != 0 or msg.tool_call_id != null or msg.tool_calls_json != null or std.mem.eql(u8, msg.role, "tool"))
+                return error.DeepSeekTextOnlyTranscript;
+        }
+    }
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     var body: std.Io.Writer.Allocating = .init(gpa);
@@ -115,7 +130,14 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
     if (streaming) try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    if (max_output) |n| try w.print(",\"max_completion_tokens\":{d}", .{n});
+    if (deepseek_text) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
+    if (max_output) |n| {
+        if (deepseek_text) {
+            try w.print(",\"max_tokens\":{d}", .{n});
+        } else {
+            try w.print(",\"max_completion_tokens\":{d}", .{n});
+        }
+    }
     try w.writeAll(",\"messages\":[");
     for (messages, 0..) |msg, i| {
         if (i > 0) try w.writeAll(",");

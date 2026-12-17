@@ -292,6 +292,9 @@ fn start(init: std.process.Init) !void {
     if (cli.mock_script == null) cli.mock_script = environ.get(config.ENV_MOCK_SCRIPT);
     if (cli.mock_script != null) provider = .mock;
     if ((cli.offline or provider == .mock) and cli.mock_script == null) return error.ExpectedMockScript;
+    const deepseek_text = provider == .deepseek;
+    if (deepseek_text and cli.provider == null) return error.DeepSeekRequiresExplicitSelection;
+    if (deepseek_text and !cli.no_tools and !cli.no_builtin_tools) return error.DeepSeekTextRequiresNoTools;
 
     const vendor = if (provider == .mock) provider.name() else if (endpoint) |ep| ep.provider else provider.name();
     var provider_name: ?[]const u8 = vendor;
@@ -299,14 +302,19 @@ fn start(init: std.process.Init) !void {
     const has_custom = endpoint != null and provider != .mock;
     const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
     const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
+        if (provider == .deepseek) {
+            if (!std.mem.eql(u8, api, "openai-completions")) return error.DeepSeekTextRequiresChatCompletions;
+            break :blk false;
+        }
         if (provider != .openai) return error.ProviderMismatch;
         if (std.mem.eql(u8, api, "openai-responses")) break :blk true;
         if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
         return error.UnknownApi;
-    } else custom_base == null;
+    } else custom_base == null and !deepseek_text;
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
+        .deepseek => "openai-completions",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
     };
@@ -329,6 +337,7 @@ fn start(init: std.process.Init) !void {
         coding.models.reference(selected_id);
     try coding.models.validateId(ref.id);
     if (has_custom and coding.models.find(available, ref.id) == null) return error.UnknownCustomModel;
+    if (deepseek_text and coding.models.find(available, ref.id) == null) return error.UnknownDeepSeekModel;
     var model: ?[]const u8 = ref.id;
     var scoped_thinking: ?[]const u8 = null;
     for (choices) |choice| {
@@ -337,8 +346,14 @@ fn start(init: std.process.Init) !void {
             break;
         }
     }
-    cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse
-        settings.preference(vendor, ref.id).thinking orelse settings.thinking;
+    if (deepseek_text) {
+        const requested = cli.thinking orelse ref.thinking orelse scoped_thinking orelse "off";
+        if (!std.mem.eql(u8, requested, "off")) return error.DeepSeekTextRequiresThinkingOff;
+        cli.thinking = "off";
+    } else {
+        cli.thinking = cli.thinking orelse ref.thinking orelse scoped_thinking orelse
+            settings.preference(vendor, ref.id).thinking orelse settings.thinking;
+    }
 
     if (provider != .mock) {
         if (custom_base) |base| try coding.models.validateBase(base);
@@ -354,6 +369,7 @@ fn start(init: std.process.Init) !void {
             .openai => "OPENAI_API_KEY",
             .anthropic => "ANTHROPIC_API_KEY",
             .google => "GOOGLE_API_KEY",
+            .deepseek => "DEEPSEEK_API_KEY",
             .mock => "PI_API_KEY",
         };
         if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
@@ -408,7 +424,7 @@ fn start(init: std.process.Init) !void {
     defer if (owned_context) |p| gpa.free(p);
 
     // Explicit attachments must not silently disappear.
-    const block_images = cli.no_images or settings.block_images;
+    const block_images = cli.no_images or settings.block_images or deepseek_text;
     const model_blocks_images = coding.models.blocksImages(available, ref.id);
     var text_budget = PromptBudget{};
     for (cli.messages.items) |piece| try text_budget.add(piece.len);
@@ -506,6 +522,7 @@ fn start(init: std.process.Init) !void {
         } else if (api_key) |key| {
             openai_storage = .{
                 .api = if (responses_api) .responses else .chat,
+                .deepseek_text = deepseek_text,
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
@@ -517,7 +534,10 @@ fn start(init: std.process.Init) !void {
             input_field = &openai_storage.?.input_limits;
             break :blk openai_storage.?.client();
         } else {
-            try tui.render.printLine(io, "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
+            try tui.render.printLine(io, if (deepseek_text)
+                "error: set DEEPSEEK_API_KEY or --api-key to use the explicit DeepSeek text route."
+            else
+                "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
             try tui.render.printLine(io, "See `pi --help`.");
             std.process.exit(2);
         }
