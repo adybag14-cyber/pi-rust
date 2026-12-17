@@ -223,7 +223,12 @@ pub fn validateBase(url: []const u8) !void {
 }
 
 fn parseEndpoint(provider: []const u8, obj: Value) !Endpoint {
-    if (provider.len == 0 or provider.len > 64 or ai.Provider.fromString(provider) != null) return error.InvalidCustomProvider;
+    if (provider.len == 0 or provider.len > 64) return error.InvalidCustomProvider;
+    // Honor a user's previously valid, explicitly selected local descriptor
+    // named "deepseek". That descriptor still has the custom endpoint rules.
+    if (ai.Provider.fromString(provider)) |built_in| {
+        if (built_in != .deepseek) return error.InvalidCustomProvider;
+    }
     for (provider) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidCustomProvider;
     const base = try field(obj, "baseUrl");
     try validateBase(base);
@@ -256,6 +261,8 @@ pub const Catalog = struct {
             .provider = model.provider.name(),
             .id = model.id,
             .name = model.display,
+            .input = if (model.provider == .deepseek) &.{"text"} else null,
+            .reasoning = if (model.provider == .deepseek) false else null,
         });
         // Preserve the native preset order and older explicit defaults,
         // then append all additional chat IDs from the pinned Pi release.
@@ -283,6 +290,16 @@ pub const Catalog = struct {
                 const provider = item.key_ptr.*;
                 const obj = item.value_ptr.*;
                 const endpoint = try parseEndpoint(provider, obj);
+                if (eq(provider, "deepseek")) {
+                    var index: usize = 0;
+                    while (index < list.items.len) {
+                        if (eq(list.items[index].provider, provider)) {
+                            _ = list.orderedRemove(index);
+                        } else {
+                            index += 1;
+                        }
+                    }
+                }
                 try endpoints.append(arena, endpoint);
                 const models = obj.object.get("models") orelse return error.InvalidCatalog;
                 if (models != .array or models.array.items.len == 0 or models.array.items.len > max_models - list.items.len) return error.InvalidCatalog;
