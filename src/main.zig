@@ -898,6 +898,8 @@ fn runPackageCommand(
             const changed = try coding.packages.setCategory(gpa, io, registry, change);
             const state = if (change.enabled) "enabled" else "disabled";
             const result = if (changed) state else if (change.enabled) "already enabled" else "already disabled";
+            if (change.resource) |path|
+                return tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s}: {s} {s} {s}", .{ change.name, @tagName(change.category), path, result }));
             return tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s}: {s} {s}", .{ change.name, @tagName(change.category), result }));
         }
         const registered = try coding.packages.list(gpa, io, registry);

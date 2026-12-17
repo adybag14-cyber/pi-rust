@@ -38,8 +38,8 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
         .detail = "Alias for remove. It unregisters but never deletes the package directory.",
     };
     if (eq(name, "config")) return .{
-        .usage = "pi config [-l | --local] [<registered-name> (--enable | --disable) (skills | prompts)]",
-        .detail = "List or change one local package's resource category. No scripts, downloads, provider access or changes to settings.json.",
+        .usage = "pi config [-l | --local] [<registered-name> (--enable | --disable) (skills | prompts) [--resource <relative.md>]]",
+        .detail = "Change one local package category or an explicitly declared Markdown file. No scripts, downloads, provider access or changes to settings.json.",
     };
     if (eq(name, "update")) return .{
         .usage = "pi update [name-or-path] [-l | --local]",
@@ -49,12 +49,13 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
 }
 
 pub const Category = enum { skills, prompts };
-pub const ConfigChange = struct { name: []const u8, category: Category, enabled: bool };
+pub const ConfigChange = struct { name: []const u8, category: Category, enabled: bool, resource: ?[]const u8 = null };
 pub const ConfigOptions = struct { local: bool = false, change: ?ConfigChange = null };
 
 pub fn configOptions(args: []const []const u8) !ConfigOptions {
     var out: ConfigOptions = .{};
     var name: ?[]const u8 = null;
+    var resource_path: ?[]const u8 = null;
     var change: ?struct { category: Category, enabled: bool } = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -62,6 +63,11 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
         if (eq(arg, "--local") or eq(arg, "-l")) {
             if (out.local) return error.InvalidPackageArguments;
             out.local = true;
+        } else if (eq(arg, "--resource")) {
+            i += 1;
+            if (i >= args.len or resource_path != null) return error.InvalidPackageArguments;
+            try validateResourceKey(args[i]);
+            resource_path = args[i];
         } else if (eq(arg, "--enable") or eq(arg, "--disable")) {
             i += 1;
             if (i >= args.len or change != null) return error.InvalidPackageArguments;
@@ -76,8 +82,8 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
         }
     }
     if (change) |c| {
-        out.change = .{ .name = name orelse return error.MissingPackageName, .category = c.category, .enabled = c.enabled };
-    } else if (name != null) return error.InvalidPackageArguments;
+        out.change = .{ .name = name orelse return error.MissingPackageName, .category = c.category, .enabled = c.enabled, .resource = resource_path };
+    } else if (name != null or resource_path != null) return error.InvalidPackageArguments;
     return out;
 }
 
@@ -86,6 +92,8 @@ pub const Package = struct {
     path: []const u8,
     skills_enabled: ?bool = null,
     prompts_enabled: ?bool = null,
+    excluded_skills: ?[]const []const u8 = null,
+    excluded_prompts: ?[]const []const u8 = null,
 
     pub fn loads(self: Package, category: Category) bool {
         return switch (category) {
@@ -94,15 +102,43 @@ pub const Package = struct {
         };
     }
 
+    fn exclusions(self: Package, category: Category) []const []const u8 {
+        return switch (category) {
+            .skills => self.excluded_skills orelse &.{},
+            .prompts => self.excluded_prompts orelse &.{},
+        };
+    }
+
+    pub fn includesFile(self: Package, category: Category, absolute: []const u8) bool {
+        const excluded = self.exclusions(category);
+        if (excluded.len == 0) return true;
+        const relative = resourceRelative(self.path, absolute) orelse return false;
+        for (excluded) |item| if (sameResourcePath(item, relative)) return false;
+        return true;
+    }
+
     pub fn deinit(self: *Package, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.path);
+        freeExclusions(gpa, self.excluded_skills);
+        freeExclusions(gpa, self.excluded_prompts);
         self.* = undefined;
     }
     fn clone(self: Package, gpa: Allocator) !Package {
         const name = try gpa.dupe(u8, self.name);
         errdefer gpa.free(name);
-        return .{ .name = name, .path = try gpa.dupe(u8, self.path), .skills_enabled = self.skills_enabled, .prompts_enabled = self.prompts_enabled };
+        const path = try gpa.dupe(u8, self.path);
+        errdefer gpa.free(path);
+        const skill_files = try cloneExclusions(gpa, self.excluded_skills);
+        errdefer freeExclusions(gpa, skill_files);
+        return .{
+            .name = name,
+            .path = path,
+            .skills_enabled = self.skills_enabled,
+            .prompts_enabled = self.prompts_enabled,
+            .excluded_skills = skill_files,
+            .excluded_prompts = try cloneExclusions(gpa, self.excluded_prompts),
+        };
     }
 };
 
@@ -112,6 +148,72 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn validate(s: []const u8) !void {
     if (s.len == 0 or !std.unicode.utf8ValidateSlice(s)) return error.MalformedPackage;
     for (s) |ch| if (std.ascii.isControl(ch)) return error.MalformedPackage;
+}
+
+const max_exclusions = 64;
+
+fn freeExclusions(a: Allocator, names: ?[]const []const u8) void {
+    if (names) |entries| {
+        for (entries) |item| a.free(item);
+        a.free(entries);
+    }
+}
+
+fn cloneExclusions(a: Allocator, names: ?[]const []const u8) !?[]const []const u8 {
+    const entries = names orelse return null;
+    const owned = try a.alloc([]const u8, entries.len);
+    var n: usize = 0;
+    errdefer {
+        for (owned[0..n]) |item| a.free(item);
+        a.free(owned);
+    }
+    for (entries) |item| {
+        owned[n] = try a.dupe(u8, item);
+        n += 1;
+    }
+    return owned;
+}
+
+fn validateResourceKey(path: []const u8) !void {
+    if (path.len > 256 or !std.mem.endsWith(u8, path, ".md")) return error.InvalidPackageResourcePath;
+    for (path) |c| if (!std.ascii.isAlphanumeric(c) and c != '/' and c != '.' and c != '_' and c != '-' and c != ' ')
+        return error.InvalidPackageResourcePath;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or eq(part, ".") or eq(part, "..") or part[0] == ' ' or part[part.len - 1] == ' ' or part[part.len - 1] == '.')
+            return error.InvalidPackageResourcePath;
+    }
+}
+
+fn resourceSep(c: u8) bool {
+    return c == '/' or (@import("builtin").os.tag == .windows and c == '\\');
+}
+
+fn sameResourcePath(left: []const u8, right: []const u8) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |l, r| {
+        const a: u8 = if (resourceSep(l)) '/' else l;
+        const b: u8 = if (resourceSep(r)) '/' else r;
+        if (@import("builtin").os.tag == .windows) {
+            if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
+        } else if (a != b) return false;
+    }
+    return true;
+}
+
+fn resourceRelative(root: []const u8, absolute: []const u8) ?[]const u8 {
+    var end = root.len;
+    while (end != 0 and resourceSep(root[end - 1])) end -= 1;
+    if (absolute.len <= end + 1 or !resourceSep(absolute[end]) or !sameResourcePath(root[0..end], absolute[0..end])) return null;
+    return absolute[end + 1 ..];
+}
+
+fn validateExclusions(entries: []const []const u8) !void {
+    if (entries.len > max_exclusions) return error.TooManyPackageExclusions;
+    for (entries, 0..) |entry, i| {
+        try validateResourceKey(entry);
+        for (entries[0..i]) |previous| if (sameResourcePath(entry, previous)) return error.DuplicatePackageExclusion;
+    }
 }
 
 fn read(a: Allocator, io: Io, path: []const u8) !?[]const u8 {
@@ -139,6 +241,8 @@ const Registry = struct {
             for (entries) |pkg| {
                 try validate(pkg.name);
                 try validate(pkg.path);
+                try validateExclusions(pkg.exclusions(.skills));
+                try validateExclusions(pkg.exclusions(.prompts));
                 if (!std.fs.path.isAbsolute(pkg.path)) return error.ExpectedAbsolutePackagePath;
                 if (std.mem.startsWith(u8, pkg.path, "\\\\") or std.mem.startsWith(u8, pkg.path, "//")) return error.NonLocalPackage;
                 for (registry.items.items) |p| if (eq(pkg.name, p.name) or eq(pkg.path, p.path)) return error.DuplicatePackage;
@@ -303,7 +407,42 @@ pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !
     return false;
 }
 
-/// Change only an exact registered name and category. A disable needs
+/// Only an explicit file from the selected manifest category is eligible.
+fn changeExcludedFile(a: Allocator, io: Io, pkg: *Package, change: ConfigChange, spelling: []const u8) !bool {
+    try validateResourceKey(spelling);
+    const prefer_skills = change.category == .skills;
+    const info = try manifestFor(a, io, pkg.path, prefer_skills, !prefer_skills);
+    if (!eq(info.name, pkg.name)) return error.PackageNameChanged;
+    const relative = for (if (prefer_skills) info.skills else info.prompts) |item| {
+        if (!item.file) continue;
+        const path = resourceRelative(pkg.path, item.path) orelse return error.UnsafeResourcePath;
+        if (sameResourcePath(path, spelling)) break path;
+    } else return error.PackageResourceNotDeclared;
+    const current = pkg.exclusions(change.category);
+    var next: std.ArrayList([]const u8) = .empty;
+    var had = false;
+    for (current) |key| {
+        if (sameResourcePath(key, relative)) had = true else try next.append(a, key);
+    }
+    if (had == !change.enabled) return false;
+    if (!change.enabled) {
+        if (next.items.len >= max_exclusions) return error.TooManyPackageExclusions;
+        const canonical = try a.dupe(u8, relative);
+        for (canonical) |*c| if (resourceSep(c.*)) {
+            c.* = '/';
+        };
+        try validateResourceKey(canonical);
+        try next.append(a, canonical);
+    }
+    const exclusions: ?[]const []const u8 = if (next.items.len == 0) null else next.items;
+    switch (change.category) {
+        .skills => pkg.excluded_skills = exclusions,
+        .prompts => pkg.excluded_prompts = exclusions,
+    }
+    return true;
+}
+
+/// Change only an exact registered name and category. A category disable needs
 /// no package reads. Re-enable verifies only the opted-in local manifest
 /// category; neither operation imports code or changes trust.
 pub fn setCategory(gpa: Allocator, io: Io, agent_dir: []const u8, change: ConfigChange) !bool {
@@ -314,6 +453,11 @@ pub fn setCategory(gpa: Allocator, io: Io, agent_dir: []const u8, change: Config
     var registry = try Registry.load(a, io, agent_dir);
     for (registry.items.items) |*pkg| {
         if (!eq(pkg.name, change.name)) continue;
+        if (change.resource) |path| {
+            if (!(try changeExcludedFile(a, io, pkg, change, path))) return false;
+            try registry.save(a, io);
+            return true;
+        }
         if (pkg.loads(change.category) == change.enabled) return false;
         if (change.enabled) {
             const info = try manifestFor(a, io, pkg.path, change.category == .skills, change.category == .prompts);
