@@ -22,6 +22,8 @@ const max_model_preferences = 512;
 
 pub const QuietStartup = enum { full, header, quiet };
 
+pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
+
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
@@ -31,6 +33,7 @@ pub const Settings = struct {
     markdown_code_indent: CodeIndent = CodeIndent.standard,
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
+    fullscreen_exit_output: FullscreenExitOutput = .unchanged,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
@@ -203,6 +206,12 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
         s.theme = name;
     }
     if (obj.get("tuiMode")) |v| s.tui_mode = std.meta.stringToEnum(@TypeOf(s.tui_mode), try string(v)) orelse return error.InvalidTuiMode;
+    if (obj.get("fullscreenExitOutput")) |v| {
+        if (v == .string) {
+            if (std.mem.eql(u8, v.string, "transcript")) s.fullscreen_exit_output = .transcript;
+            if (std.mem.eql(u8, v.string, "resume-hint")) s.fullscreen_exit_output = .@"resume-hint";
+        }
+    }
     // Migrate queueMode only when the modern field is absent. The two
     // channels have independent defaults; neither controls the other.
     if (obj.get("steeringMode") orelse obj.get("queueMode")) |v| {
@@ -452,6 +461,9 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         // Project trust does not grant permission for extra provider calls.
         const global_retry = settings.retry;
         const global_output = settings.max_output_tokens;
+        // Putting old conversations into ordinary terminal scrollback is an
+        // explicit profile choice, not an implication of project trust.
+        const exit_output = settings.fullscreen_exit_output;
         // Changing delivery can split a batch into many provider requests.
         // Only the global profile and explicit RPC controls may choose it.
         const steering = settings.steering_mode;
@@ -459,6 +471,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         try fileLayer(gpa, io, &settings, path);
         settings.retry = global_retry;
         settings.max_output_tokens = global_output;
+        settings.fullscreen_exit_output = exit_output;
         settings.steering_mode = steering;
         settings.follow_up_mode = follow_up;
     }

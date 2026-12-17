@@ -16,6 +16,7 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
@@ -288,6 +289,59 @@ fn historyDraft(ctx: *Case) !void {
     try ctx.expectUsers("windows.jsonl", &.{ "first", "second", "first", "a👩‍💻!b", "second" });
     try Case.contains(output, "restored receipt");
     try Case.contains(output, "deduped receipt");
+}
+
+fn exitOutput(ctx: *Case) !void {
+    const base_archive =
+        \\{"type":"header","id":"exit-output","cwd":".","tipId":"a5","next_seq":6}
+        \\{"type":"message","id":"a1","parentId":null,"role":"user","content":"active conversation root"}
+        \\{"type":"message","id":"a2","parentId":"a1","role":"assistant","content":"INACTIVE-EXIT-MARKER"}
+        \\{"type":"message","id":"a3","parentId":"a1","role":"user","content":"visible line\n /login dummy-PRIVATE-EXIT-MARKER"}
+        \\{"type":"message","id":"a4","parentId":"a3","role":"assistant","content":"active conversation answer"}
+    ;
+    const long_entry = "\n{\"type\":\"message\",\"id\":\"a5\",\"parentId\":\"a4\",\"role\":\"assistant\",\"content\":\"" ++ "x" ** 1023 ++ "界CUT-EXIT-TAIL\"}\n";
+    const archive = base_archive ++ long_entry;
+    const args = @import("terminal_drive.zig").Options{
+        .session = "exit.jsonl",
+        .keys = "/quit\r",
+        .flags = &.{"--approve"},
+    };
+    try ctx.write("exit.jsonl", archive);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{}");
+    try ctx.write(".pi/settings.json", "{\"fullscreenExitOutput\":\"transcript\"}");
+    const initial = try checkTerm(try terminal.run(ctx, args));
+    try Case.absent(initial, "Recent conversation (active branch):");
+    try Case.absent(initial, "Saved session ID:");
+    try Case.absent(initial, "active conversation answer");
+
+    try ctx.write("agent/settings.json", "{\"fullscreenExitOutput\":\"transcript\"}");
+    const transcript_result = try checkTerm(try terminal.run(ctx, args));
+    const leave = "\x1b[?1049l";
+    const offset = std.mem.lastIndexOf(u8, transcript_result, leave) orelse return error.ScreenNotRestored;
+    try Case.absent(transcript_result[0..offset], "Recent conversation (active branch):");
+    try Case.contains(transcript_result[offset..], "Recent conversation (active branch):");
+    try Case.contains(transcript_result[offset..], "user: active conversation root");
+    try Case.contains(transcript_result[offset..], "assistant: active conversation answer");
+    try Case.absent(transcript_result, "INACTIVE-EXIT-MARKER");
+    try Case.absent(transcript_result, "PRIVATE-EXIT-MARKER");
+    try Case.absent(transcript_result[offset..], "CUT-EXIT-TAIL");
+    try Case.contains(transcript_result[offset..], " […]");
+    try Case.absent(transcript_result[offset..], "�");
+    try Case.absent(transcript_result, "Saved session ID:");
+
+    try ctx.write("agent/settings.json", "{\"fullscreenExitOutput\":\"resume-hint\"}");
+    const hint = try checkTerm(try terminal.run(ctx, args));
+    const hint_end = std.mem.lastIndexOf(u8, hint, leave) orelse return error.ScreenNotRestored;
+    try Case.contains(hint[hint_end..], "Saved session ID: exit-output");
+    try Case.absent(hint, "active conversation answer");
+    try Case.absent(hint, "exit.jsonl");
+
+    const redirected = try ctx.pi(&.{ "-i", "--tui-mode", "fullscreen", "--session", "exit.jsonl" }, .{ .input = "/quit\n" });
+    try Case.absent(redirected.stdout, "Saved session ID:");
+    try Case.absent(redirected.stdout, leave);
+    try std.testing.expectEqualStrings(archive, try ctx.read("exit.jsonl"));
 }
 
 fn browseTranscript(ctx: *Case) !void {

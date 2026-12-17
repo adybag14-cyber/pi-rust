@@ -109,6 +109,36 @@ pub fn transcript(io: Io, a: std.mem.Allocator, sess: *const @import("../agent/s
     }
 }
 
+/// Explicit opt-in fullscreen exit. Limit scrollback to a small active-only
+/// conversation excerpt; never redisplay imported commands or tool payloads.
+pub fn exitTranscript(io: Io, a: std.mem.Allocator, sess: *const @import("../agent/session.zig").Session) !void {
+    const entries = try sess.branchEntries(a);
+    defer a.free(entries);
+    var header = false;
+    for (entries[entries.len -| 32..]) |entry| {
+        const row = @import("../agent/transcript.zig").Row.from(entry);
+        if (row.kind != .message or (row.role != .user and row.role != .assistant) or row.hasToolCalls) continue;
+        const text = row.text orelse continue;
+        if (text.len == 0) continue;
+        if (!header) {
+            try printLine(io, "Recent conversation (active branch):");
+            header = true;
+        }
+        try writeAll(io, @tagName(row.role));
+        try writeAll(io, ": ");
+        const body = preview(text, 1024);
+        try writeText(io, body);
+        try writeAll(io, if (body.len < text.len) " […]\n" else "\n");
+    }
+}
+
+pub fn exitResumeHint(io: Io, id: []const u8) !void {
+    @import("../agent/session.zig").validateSessionId(id) catch return;
+    try writeAll(io, "Saved session ID: ");
+    try printLine(io, id);
+    try printLine(io, "Use /resume in the same Pi profile to select it.");
+}
+
 pub fn setColor(enabled: bool) void {
     color = enabled;
 }
