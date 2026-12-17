@@ -22,11 +22,50 @@ pub const cases = .{
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
+    .{ "test_repl_quiet_startup_keeps_replies_and_honours_verbose_override", quietStartup },
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
 };
+
+fn quietStartup(ctx: *Case) !void {
+    const path = "agent/settings.json";
+    const answer = "quiet fixture reply";
+    const input = "one\n/quit\n";
+    try ctx.answers(&.{answer});
+    const opts = &[_][]const u8{ "--no-session", "-i" };
+
+    const normal = try ctx.pi(opts, .{ .input = input });
+    try has(normal.stdout, "pi (pi-zig) coding agent");
+    try has(normal.stdout, "  context=");
+    try has(normal.stdout, "Commands: /help");
+    try has(normal.stdout, answer);
+
+    try ctx.write(path, "{\"quietStartup\":\"header\"}");
+    const header = try ctx.pi(opts, .{ .input = input });
+    try has(header.stdout, "pi (pi-zig) coding agent");
+    try not(header.stdout, "  context=");
+    try not(header.stdout, " skills=");
+    try has(header.stdout, "Commands: /help");
+    try has(header.stdout, answer);
+
+    try ctx.write(path, "{\"quietStartup\":true}");
+    const quiet = try ctx.pi(opts, .{ .input = input });
+    try not(quiet.stdout, "pi (pi-zig) coding agent");
+    try not(quiet.stdout, "  context=");
+    try not(quiet.stdout, "Commands: /help");
+    try has(quiet.stdout, answer);
+    const verbose = try ctx.pi(&.{ "--no-session", "-i", "--verbose" }, .{ .input = input });
+    try has(verbose.stdout, "pi (pi-zig) coding agent");
+    try has(verbose.stdout, "  context=");
+    try has(verbose.stdout, "Commands: /help");
+    try has(verbose.stdout, answer);
+
+    const one = try ctx.pi(&.{ "--no-session", "one" }, .{});
+    try eql(answer ++ "\n", one.stdout);
+    try eql("{\"quietStartup\":true}", try ctx.read(path));
+}
 
 fn localAuth(ctx: *Case, argv: []const []const u8, code: u8) ![]const u8 {
     const run = try ctx.pi(argv, .{ .mock = false, .success = code == 0 });

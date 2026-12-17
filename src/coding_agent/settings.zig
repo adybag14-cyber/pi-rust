@@ -20,6 +20,8 @@ pub const ModelPreference = struct {
 
 const max_model_preferences = 512;
 
+pub const QuietStartup = enum { full, header, quiet };
+
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
@@ -27,6 +29,7 @@ pub const Settings = struct {
     true_color: ?bool = null,
     terminal_progress: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
+    quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
@@ -173,6 +176,15 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
                     s.true_color = null;
                 }
             }
+        }
+    }
+    if (obj.get("quietStartup")) |value| {
+        switch (value) {
+            .bool => s.quiet_startup = if (value.bool) .quiet else .full,
+            .string => if (std.mem.eql(u8, value.string, "header")) {
+                s.quiet_startup = .header;
+            },
+            else => {},
         }
     }
     if (obj.get("markdown")) |markdown| {
@@ -333,6 +345,21 @@ fn fileLayer(gpa: Allocator, io: Io, s: *Settings, path: []const u8) !void {
     defer gpa.free(raw);
     try layer(gpa, s, raw);
 }
+test "quiet startup preserves the default unless a valid display override is present" {
+    const a = std.testing.allocator;
+    var profile = try parse(a, "{}");
+    defer profile.deinit(a);
+    try std.testing.expectEqual(QuietStartup.full, profile.quiet_startup);
+    try layer(a, &profile, "{\"quietStartup\":true}");
+    try std.testing.expectEqual(QuietStartup.quiet, profile.quiet_startup);
+    try layer(a, &profile, "{\"quietStartup\":\"header\"}");
+    try std.testing.expectEqual(QuietStartup.header, profile.quiet_startup);
+    try layer(a, &profile, "{\"quietStartup\":\"typo\"}");
+    try std.testing.expectEqual(QuietStartup.header, profile.quiet_startup);
+    try layer(a, &profile, "{\"quietStartup\":false}");
+    try std.testing.expectEqual(QuietStartup.full, profile.quiet_startup);
+}
+
 test "code block indent starts at two spaces and layers only validated data" {
     const a = std.testing.allocator;
     var settings = try parse(a, "{}");
