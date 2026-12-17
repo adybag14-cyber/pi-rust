@@ -19,6 +19,8 @@ pub const cases = .{
     .{ "test_tool_checkpoint_precedes_next_http_request_and_survives_failure", checkpoint },
     .{ "test_retry_opt_in_backoff_and_exact_attempt_cost", backoff },
     .{ "test_global_agent_retry_delay_cap_cannot_be_widened_by_a_project", cappedBackoff },
+    .{ "test_http_idle_limits_stop_stalled_headers_and_streams_without_replay", idleStalls },
+    .{ "test_http_progress_renews_idle_limit_independently_of_attempt_deadline", idleProgress },
     .{ "test_retry_never_replays_unauthorized_ambiguous_or_delayed_calls", noRetry },
     .{ "test_project_cannot_enable_provider_replays", project },
     .{ "test_provider_status_errors_do_not_leak_headers_or_misreport_success", safeErrors },
@@ -262,4 +264,72 @@ fn cappedBackoff(ctx: *Case) !void {
     try expect(sent.len == 3);
     try expect(Case.jsonEqual(sent[0].body, sent[1].body) and Case.jsonEqual(sent[0].body, sent[2].body));
     try expect(!(try ctx.exists("sessions")));
+}
+
+fn idleStalls(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"httpIdleTimeoutMs\":800,\"retry\":{\"enabled\":true,\"maxRetries\":2,\"baseDelayMs\":10}}");
+    // Even an explicitly approved project cannot remove a profile's limit.
+    try ctx.write(".pi/settings.json", "{\"httpIdleTimeoutMs\":\"disabled\"}");
+    const key = "NOT-A-KEY";
+    const next: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"unexpected replay\"}}]}" };
+    {
+        var hold: Endpoint.Gate = .{};
+        var fixture: Endpoint = undefined;
+        const url = try fixture.create(ctx, &.{ .{ .body = "", .silent_until_gate = true, .wait_gate = &hold }, next });
+        defer fixture.destroy();
+        const r = try call(ctx, "openai", url, key, &.{ "--approve", "--no-session", "--no-tools", "--max-turns", "4", "-p", "stall" }, "", false);
+        try has(r.stderr, "ProviderHttpHeaderIdleTimeout");
+        try not(r.stderr, key);
+        try not(r.stdout, "unexpected replay");
+        try expect(!hold.expired.load(.acquire));
+        hold.release();
+        try expect((try fixture.finish()).len == 1);
+    }
+    {
+        const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"visible-only-partial\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fixture\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"must-not-be-written.txt\\\",\\\"content\\\":\\\"synthetic\\\"}\"}}]}}]}\n\n";
+        var hold: Endpoint.Gate = .{};
+        var fixture: Endpoint = undefined;
+        const url = try fixture.create(ctx, &.{ .{ .body = partial, .extra_length = 48, .content_type = "text/event-stream", .wait_gate = &hold }, next });
+        defer fixture.destroy();
+        const r = try call(ctx, "openai", url, key, &.{ "--approve", "--session", "idle.jsonl", "--stream", "--tools", "write", "--max-turns", "4", "-p", "stall" }, "", false);
+        try has(r.stdout, "visible-only-partial");
+        try has(r.stderr, "ProviderHttpBodyIdleTimeout");
+        try not(r.stderr, key);
+        try expect(!(try ctx.exists("must-not-be-written.txt")));
+        if (try ctx.exists("idle.jsonl")) try not(try ctx.read("idle.jsonl"), "visible-only-partial");
+        try expect(!hold.expired.load(.acquire));
+        hold.release();
+        try expect((try fixture.finish()).len == 1);
+    }
+}
+
+fn idleProgress(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"httpIdleTimeoutMs\":1150}");
+    const parts: []const []const u8 = &.{
+        "delta\":{\"content\":\"steady\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" progress\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    };
+    {
+        var fixture: Endpoint = undefined;
+        const url = try fixture.create(ctx, &.{.{ .body = "data: {\"choices\":[{\"", .paced_parts = parts, .pace_ms = 430, .content_type = "text/event-stream" }});
+        defer fixture.destroy();
+        const r = try call(ctx, "openai", url, "dummy", &.{ "--no-session", "--no-tools", "--stream", "-p", "steady" }, "", true);
+        try has(r.stdout, "steady progress");
+        try expect((try fixture.finish()).len == 1);
+    }
+    {
+        var hold: Endpoint.Gate = .{};
+        var fixture: Endpoint = undefined;
+        const url = try fixture.create(ctx, &.{.{ .body = "", .wait_gate = &hold, .silent_until_gate = true }});
+        defer fixture.destroy();
+        const r = try call(ctx, "openai", url, "dummy", &.{ "--request-timeout-ms", "480", "--no-session", "--no-tools", "-p", "deadline" }, "", false);
+        try has(r.stderr, "ProviderTimeout");
+        try not(r.stderr, "ProviderHttpHeaderIdleTimeout");
+        try expect(!hold.expired.load(.acquire));
+        hold.release();
+        try expect((try fixture.finish()).len == 1);
+    }
 }

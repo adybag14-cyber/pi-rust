@@ -498,6 +498,7 @@ fn start(init: std.process.Init) !void {
                 .api_key = key,
                 .base_url = base_url,
                 .model = model.?,
+                .http_idle_timeout_ms = settings.http_idle_timeout_ms,
             };
             active_model_field = &anthropic_storage.?.model;
             output_field = &anthropic_storage.?.max_output_tokens;
@@ -514,6 +515,7 @@ fn start(init: std.process.Init) !void {
                 .api_key = key,
                 .base_url = base_url,
                 .model = model.?,
+                .http_idle_timeout_ms = settings.http_idle_timeout_ms,
             };
             active_model_field = &google_storage.?.model;
             output_field = &google_storage.?.max_output_tokens;
@@ -528,6 +530,7 @@ fn start(init: std.process.Init) !void {
                 .api_key = key,
                 .base_url = base_url,
                 .model = model.?,
+                .http_idle_timeout_ms = settings.http_idle_timeout_ms,
             };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;
@@ -876,7 +879,7 @@ fn runOne(
         },
         // A single bad provider response should not close the REPL. Local
         // persistence, fixture contract, resource and program errors stay fatal.
-        error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.ImageLimitExceeded, error.PromptTooLarge => {
+        error.ProviderNotFound, error.ProviderRateLimited, error.ProviderRequestFailed, error.ProviderRetryAfter, error.ProviderStopped, error.ProviderStreamError, error.ProviderHttpHeaderIdleTimeout, error.ProviderHttpBodyIdleTimeout, error.ProviderTimeout, error.ProviderUnauthorized, error.ProviderUnavailable, error.IncompleteStream, error.OutputTruncated, error.InvalidStream, error.EmptyResponse, error.ResponseTooLarge, error.StreamTooLong, error.TooManyStreamEvents, error.TooManyToolCalls, error.ImageLimitExceeded, error.PromptTooLarge => {
             if (emitter.has_text) try tui.render.writeAll(io, "\n");
             try tui.render.writeAll(io, "Turn failed: ");
             try tui.render.printLine(io, @errorName(err));

@@ -53,6 +53,7 @@ pub const Settings = struct {
     max_output_tokens: ?usize = null,
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
     provider_timeout_ms: ?usize = null,
+    http_idle_timeout_ms: ?usize = @import("../ai/transport.zig").default_http_idle_timeout_ms,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
     block_images: bool = false,
@@ -166,7 +167,7 @@ fn layer(gpa: Allocator, s: *Settings, raw: []const u8) !void {
 }
 
 /// Project display and content preferences cannot impose or relax the
-/// user's provider request deadline, even when that project is trusted.
+/// user's provider request deadline or HTTP idle limit, even when trusted.
 fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: bool) !void {
     const bom = "\xef\xbb\xbf";
     const document = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
@@ -295,6 +296,16 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (v != .integer or v.integer <= 0 or v.integer > 1_000_000_000) return error.InvalidOutputLimit;
         s.max_output_tokens = @intCast(v.integer);
     }
+    if (profile_deadline) if (obj.get("httpIdleTimeoutMs")) |idle| {
+        s.http_idle_timeout_ms = switch (idle) {
+            .integer => if (idle.integer == 0) null else if (idle.integer > 0 and idle.integer <= @import("../ai/transport.zig").max_http_idle_timeout_ms)
+                @intCast(idle.integer)
+            else
+                return error.InvalidHttpIdleTimeout,
+            .string => if (std.mem.eql(u8, idle.string, "disabled")) null else return error.InvalidHttpIdleTimeout,
+            else => return error.InvalidHttpIdleTimeout,
+        };
+    };
     if (obj.get("retry")) |v| {
         if (v != .object) return error.InvalidRetryPolicy;
         var policy = s.retry;
@@ -915,4 +926,30 @@ test "autocomplete preference only accepts a bounded numeric display size" {
         try t.expectEqual(c.wanted, s.autocomplete_max_visible);
     }
     try t.expectError(error.InvalidAutocompleteSize, parse(t.allocator, "{\"autocompleteMaxVisible\":\"six\"}"));
+}
+
+test "HTTP idle time limit is bounded, independent and user-profile only" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(@as(?usize, 300_000), s.http_idle_timeout_ms);
+    try layer(t.allocator, &s, "{\"httpIdleTimeoutMs\":1450,\"retry\":{\"provider\":{\"timeoutMs\":8125}}}");
+    try t.expectEqual(@as(?usize, 1450), s.http_idle_timeout_ms);
+    try t.expectEqual(@as(?usize, 8125), s.provider_timeout_ms);
+    try layerScoped(t.allocator, &s, "{\"httpIdleTimeoutMs\":\"wrong\"}", false);
+    try layerScoped(t.allocator, &s, "{\"httpIdleTimeoutMs\":0}", false);
+    try t.expectEqual(@as(?usize, 1450), s.http_idle_timeout_ms);
+    for ([_][]const u8{ "null", "true", "-1", "1.5", "3600001", "\"1\"", "\"off\"" }) |raw| {
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"httpIdleTimeoutMs\":{s}}}", .{raw});
+        defer t.allocator.free(json);
+        try t.expectError(error.InvalidHttpIdleTimeout, layer(t.allocator, &s, json));
+        try t.expectEqual(@as(?usize, 1450), s.http_idle_timeout_ms);
+    }
+    try layer(t.allocator, &s, "{\"httpIdleTimeoutMs\":0}");
+    try t.expectEqual(@as(?usize, null), s.http_idle_timeout_ms);
+    try layer(t.allocator, &s, "{\"httpIdleTimeoutMs\":3600000}");
+    try t.expectEqual(@as(?usize, 3_600_000), s.http_idle_timeout_ms);
+    try layer(t.allocator, &s, "{\"httpIdleTimeoutMs\":\"disabled\"}");
+    try t.expectEqual(@as(?usize, null), s.http_idle_timeout_ms);
+    try t.expectEqual(@as(?usize, 8125), s.provider_timeout_ms);
 }

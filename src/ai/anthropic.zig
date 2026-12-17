@@ -11,6 +11,7 @@ pub const AnthropicClient = struct {
     model: []const u8,
     max_output_tokens: ?usize = null,
     input_limits: ai.transport.InputLimits = .{},
+    http_idle_timeout_ms: ?usize = null,
 
     pub fn client(self: *AnthropicClient) ai.ModelClient {
         return .{
@@ -40,8 +41,8 @@ pub const AnthropicClient = struct {
             .{ .name = "x-api-key", .value = self.api_key },
             .{ .name = "anthropic-version", .value = "2023-06-01" },
         };
-        if (sink) |dst| return ai.transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = .anthropic, .sink = dst });
-        const result = try ai.transport.post(gpa, self.io, url, payload, &headers);
+        if (sink) |dst| return ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, .{ .protocol = .anthropic, .sink = dst }, self.http_idle_timeout_ms);
+        const result = try ai.transport.postWithIdleTimeout(gpa, self.io, url, payload, &headers, self.http_idle_timeout_ms);
         defer gpa.free(result);
         return parseAnthropicResponse(gpa, result);
     }

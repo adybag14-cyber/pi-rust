@@ -16,6 +16,7 @@ pub const GoogleClient = struct {
     model: []const u8,
     max_output_tokens: ?usize = null,
     input_limits: ai.transport.InputLimits = .{},
+    http_idle_timeout_ms: ?usize = null,
 
     pub fn client(self: *GoogleClient) ai.ModelClient {
         return .{ .ptr = self, .streamFn = streamImpl, .completeFn = completeImpl };
@@ -42,8 +43,8 @@ pub const GoogleClient = struct {
         const url = try transport.endpoint(gpa, self.base_url, suffix);
         defer gpa.free(url);
         const headers = [_]std.http.Header{.{ .name = "x-goog-api-key", .value = self.api_key }};
-        if (sink) |dst| return transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = .google, .sink = dst, .model = model, .turn = messages.len });
-        const response = try transport.post(gpa, self.io, url, payload, &headers);
+        if (sink) |dst| return transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, .{ .protocol = .google, .sink = dst, .model = model, .turn = messages.len }, self.http_idle_timeout_ms);
+        const response = try transport.postWithIdleTimeout(gpa, self.io, url, payload, &headers, self.http_idle_timeout_ms);
         defer gpa.free(response);
         return parseForModel(gpa, response, model, messages.len);
     }
