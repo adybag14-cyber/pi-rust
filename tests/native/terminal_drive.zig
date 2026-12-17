@@ -10,6 +10,7 @@ pub const Stage = struct {
     keys: []const u8,
     release: ?*std.atomic.Value(bool) = null,
     resize: ?Size = null,
+    confirm_windows_resize: bool = false,
 };
 
 pub const Options = struct {
@@ -41,6 +42,7 @@ pub const Drive = struct {
         if (options.stages.len > 32) return error.UnboundedConsoleInput;
         for (options.stages) |stage| {
             if (stage.keys.len == 0 or stage.keys.len > 4096) return error.UnboundedConsoleInput;
+            if (stage.confirm_windows_resize and stage.resize == null) return error.MissingConsoleSizeConfirmationTarget;
             if (stage.resize) |s| if (s.columns == 0 or s.columns > 200 or s.rows == 0 or s.rows > 80) return error.UnboundedConsoleSize;
         }
         return .{ .options = options, .deadline = proc.now(io, options.timeout_ms) };
@@ -88,6 +90,10 @@ pub const Drive = struct {
         if (!self.started or self.resized or self.complete()) return null;
         self.resized = true;
         return self.current().resize;
+    }
+
+    pub fn requiresWindowsResizeConfirmation(self: Drive) bool {
+        return !self.complete() and self.current().confirm_windows_resize;
     }
 
     pub fn written(self: *Drive, io: Io, sent: usize, cursor: usize) !void {
