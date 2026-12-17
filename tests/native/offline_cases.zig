@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_multiline_input_is_one_literal_prompt_not_local_commands", literalMultiline },
     .{ "test_paste_key_guard_and_incomplete_input_are_fail_closed", incompletePaste },
     .{ "test_interactive_themes_are_inert_trust_scoped_and_tty_gated", themes },
+    .{ "test_configured_theme_files_respect_project_scope_and_no_themes", configuredThemes },
     .{ "test_invalid_theme_file_never_renders_supplied_escape_sequences", invalidColor },
     .{ "test_model_inspection_json_keeps_unicode_ids_on_one_record", modelUnicode },
     .{ "test_model_explanation_refuses_execution_modes_and_has_bounded_suffixes", explainGuards },
@@ -131,6 +132,42 @@ fn themes(ctx: *Case) !void {
     try Case.absent(off.stdout, "global-theme");
     _ = try ctx.pi(&.{ "-i", "--no-session", "--use-theme", "not-a-theme" }, .{ .success = false });
     _ = try ctx.pi(&.{ "-i", "--no-session", "--tui-mode", "broken" }, .{ .success = false });
+}
+
+fn configuredThemes(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const colors = ",\"colors\":{\"accent\":29,\"success\":42,\"error\":160}}";
+    try ctx.write("agent/settings.json", "{\"themes\":[\"chosen/reader.json\"],\"theme\":\"reader-palette\"}");
+    try ctx.write("agent/chosen/reader.json", "{\"name\":\"reader-palette\"" ++ colors);
+    try ctx.write("agent/chosen/unused.json", "{\"name\":\"unlisted-palette\"" ++ colors);
+    try ctx.write(".pi/settings.json", "{\"themes\":[\"palettes/project.json\"],\"theme\":\"project-palette\"}");
+    try ctx.write(".pi/palettes/project.json", "{\"name\":\"project-palette\"" ++ colors);
+
+    const untrusted = try ctx.pi(&.{ "-i", "--no-session", "--no-approve" }, .{ .input = "/theme\n/quit\n" });
+    try Case.contains(untrusted.stdout, "* reader-palette");
+    try Case.absent(untrusted.stdout, "project-palette");
+    try Case.absent(untrusted.stdout, "unlisted-palette");
+    try Case.absent(untrusted.stdout, "\x1b");
+
+    const approved = try ctx.pi(&.{ "-i", "--no-session", "--approve" }, .{ .input = "/theme\n/reload\n/theme\n/quit\n" });
+    try Case.contains(approved.stdout, "* project-palette");
+    try Case.contains(approved.stdout, "reader-palette");
+    try Case.contains(approved.stdout, "Reloaded");
+    try Case.absent(approved.stdout, "unlisted-palette");
+    try Case.absent(approved.stdout, "\x1b");
+
+    try ctx.write("outside.json", "{\"name\":\"not-approved-palette\"" ++ colors);
+    try ctx.write(".pi/settings.json", "{\"themes\":[\"../outside.json\"]}");
+    const denied = try ctx.pi(&.{ "-i", "--no-session", "--approve" }, .{ .input = "/theme\n/quit\n", .success = false });
+    try Case.contains(denied.stderr, "InvalidConfiguredThemePath");
+    try Case.absent(denied.stdout, "not-approved-palette");
+    try Case.absent(denied.stderr, "not-approved-palette");
+    const disabled = try ctx.pi(&.{ "-i", "--no-session", "--approve", "--no-themes", "--use-theme", "light" }, .{ .input = "/theme\n/quit\n" });
+    try Case.contains(disabled.stdout, "* light");
+    try Case.absent(disabled.stdout, "reader-palette");
+    const one_shot = try ctx.pi(&.{ "--no-session", "--approve", "-p", "synthetic" }, .{});
+    try Case.contains(one_shot.stdout, "hello");
+    try Case.absent(one_shot.stdout, "not-approved-palette");
 }
 
 fn invalidColor(ctx: *Case) !void {

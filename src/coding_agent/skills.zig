@@ -8,6 +8,7 @@ pub const Skill = struct {
     name: []const u8,
     path: []const u8,
     content: []const u8,
+    explicit_only: bool = false,
 
     pub fn deinit(self: *Skill, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
@@ -81,20 +82,61 @@ fn loadMarkdown(gpa: Allocator, io: Io, path: []const u8, flat: bool) !?Skill {
     if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
     const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
     errdefer gpa.free(content);
-    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidSkillEncoding;
-    const doc = markdown.parse(content);
-    if (flat and !doc.has_description) {
-        // An arbitrary README in a skills directory is not a skill.
+    const name = (try markdownSkillName(path, content, flat)) orelse {
         gpa.free(content);
         return null;
-    }
+    };
+    const owned = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned);
+    return .{ .name = owned, .path = try gpa.dupe(u8, path), .content = content };
+}
+
+fn markdownSkillName(path: []const u8, content: []const u8, flat: bool) !?[]const u8 {
+    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidSkillEncoding;
+    const doc = markdown.parse(content);
+    // An arbitrary README in a scanned skills directory is not a skill.
+    if (flat and !doc.has_description) return null;
     const parent = std.fs.path.dirname(path) orelse ".";
     const name = doc.name orelse if (std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) std.fs.path.basename(parent) else std.fs.path.stem(path);
     if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, " \t\r\n/\\:") != null) return error.InvalidSkillName;
     for (name) |c| if (c < 0x20 or c == 0x7f or c == '"' or c == '<' or c == '>') return error.InvalidSkillName;
-    const owned = try gpa.dupe(u8, name);
-    errdefer gpa.free(owned);
-    return .{ .name = owned, .path = try gpa.dupe(u8, path), .content = content };
+    return name;
+}
+
+/// Skills in the scope's exact settings list are commands for the user,
+/// not automatically advertised resources for a model.
+pub fn loadConfigured(gpa: Allocator, io: Io, base: []const u8) ![]Skill {
+    const configured = @import("configured_files.zig");
+    const files = try configured.load(gpa, io, base, .skill, std.math.maxInt(usize));
+    errdefer configured.deinit(gpa, files);
+    const out = try gpa.alloc(Skill, files.len);
+    var count: usize = 0;
+    errdefer {
+        for (out[0..count]) |item| gpa.free(item.name);
+        gpa.free(out);
+    }
+    for (files, out) |file, *item| {
+        if (!std.unicode.utf8ValidateSlice(file.path)) return error.InvalidSkillPath;
+        const name = (try markdownSkillName(file.path, file.bytes, false)) orelse return error.InvalidSkillName;
+        item.* = .{ .name = try gpa.dupe(u8, name), .path = file.path, .content = file.bytes, .explicit_only = true };
+        count += 1;
+    }
+    gpa.free(files);
+    return out;
+}
+
+test "explicit configured skills are not advertised to the model" {
+    const gpa = std.testing.allocator;
+    const items = [_]Skill{
+        .{ .name = "ordinary", .path = "ordinary.md", .content = "---\ndescription: visible-catalog-text\n---\nordinary-body" },
+        .{ .name = "configured-only", .path = "configured-only.md", .content = "---\ndescription: manual-not-advertised\n---\nmanual-body", .explicit_only = true },
+    };
+    const summary = try summarizeFor(gpa, &items, .read);
+    defer gpa.free(summary);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "visible-catalog-text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "configured-only") == null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "manual-not-advertised") == null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "manual-body") == null);
 }
 
 const SkillPattern = @import("../agent/path_glob.zig").SkillPattern;
@@ -276,6 +318,7 @@ pub fn summarizeFor(a: Allocator, skills: []const Skill, reader: Reader) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     for (skills) |skill| {
+        if (skill.explicit_only) continue;
         const doc = markdown.parse(skill.content);
         if (doc.manual_only) continue;
         if (out.items.len == 0) {

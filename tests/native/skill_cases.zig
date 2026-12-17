@@ -13,8 +13,43 @@ const done: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"content\"
 
 pub const cases = .{
     .{ "test_folded_resource_descriptions_and_commented_manual_controls", folded },
+    .{ "test_exact_configured_skills_are_explicit_and_trust_scoped", configuredSkills },
     .{ "test_skill_catalog_requires_an_advertised_reader_and_escapes_metadata", inventory },
 };
+
+fn configuredSkills(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write("agent/settings.json", "{\"skills\":[\"selected/review.md\"]}");
+    try ctx.write("agent/selected/review.md", "---\nname: user-scope\n---\nUSER CONFIRMED SKILL");
+    try ctx.write("agent/selected/ignored.md", "---\nname: not-selected\n---\nIGNORED");
+    try ctx.write(".pi/settings.json", "{\"skills\":[\"local/verify/SKILL.md\"]}");
+    try ctx.write(".pi/local/verify/SKILL.md", "---\nname: project-scope\n---\nPROJECT EXPLICIT SKILL BODY");
+    const query = "{\"type\":\"get_commands\"}\n";
+    const not_trusted = try ctx.rpc(query, &.{ "--no-session", "--no-approve" });
+    const untrusted = (try field(try Case.data(not_trusted[0]), "commands")).array.items;
+    try expect(untrusted.len == 1);
+    const user = try command(ctx, untrusted, "skill:user-scope");
+    try eql("user", try text(try field(user, "sourceInfo"), "scope"));
+    const trusted = try ctx.rpc(query, &.{ "--no-session", "--approve" });
+    const list = (try field(try Case.data(trusted[0]), "commands")).array.items;
+    try expect(list.len == 2);
+    const project = try command(ctx, list, "skill:project-scope");
+    try eql("project", try text(try field(project, "sourceInfo"), "scope"));
+    try expect((try ctx.pick(list, "name", "skill:not-selected")).len == 0);
+    _ = try ctx.pi(&.{ "--approve", "--session", "scoped-skill.jsonl", "-p", "/skill:project-scope explicit request" }, .{});
+    const saved = try ctx.jsonLines(try ctx.read("scoped-skill.jsonl"));
+    try has(try text(saved[1], "content"), "PROJECT EXPLICIT SKILL BODY");
+    try has(try text(saved[1], "content"), "explicit request");
+
+    try ctx.write("outside-skill.md", "NOT A PROJECT SKILL");
+    try ctx.write(".pi/settings.json", "{\"skills\":[\"../outside-skill.md\"]}");
+    const denied = try ctx.pi(&.{ "--approve", "--mode", "rpc", "--no-session" }, .{ .success = false, .input = query });
+    try eql("", denied.stdout);
+    try has(denied.stderr, "InvalidConfiguredSkillPath");
+    try not(denied.stderr, "NOT A PROJECT SKILL");
+    const disabled = try ctx.rpc(query, &.{ "--no-session", "--approve", "--no-skills" });
+    try expect(try Case.count(try Case.data(disabled[0]), "commands") == 0);
+}
 
 fn options(ctx: *Case, url: []const u8, flags: []const []const u8, prompt: []const u8) ![]const []const u8 {
     return std.mem.concat(ctx.a, []const u8, &.{ &.{ "--provider", "openai", "--base-url", url, "--api-key", "dummy", "--no-session" }, flags, &.{ "-p", prompt } });

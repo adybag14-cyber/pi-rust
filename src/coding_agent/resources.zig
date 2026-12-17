@@ -184,12 +184,14 @@ pub const Snapshot = struct {
         if (opts.trusted) {
             const project = try std.fs.path.join(a, &.{ cwd, ".pi" });
             try inv.scanBase(project, "project", null);
+            if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
             if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
             try inv.loadPackages(project, "project");
             if (!opts.no_skills) try inv.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), "project", null, true);
         }
         if (agent_dir) |dir| {
             try inv.scanBase(dir, "user", null);
+            if (!opts.no_skills) for (try skills.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
             if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
             try inv.loadPackages(dir, "user");
         }
