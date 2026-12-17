@@ -16,7 +16,31 @@ pub const cases = .{
     .{ "test_rpc_compacts_a_complete_tool_batch_without_extra_requests", compactCompletedBatch },
     .{ "test_rpc_following_tool_turn_opens_before_retry_or_rejection", following },
     .{ "test_typed_rpc_turns_and_tree", typed },
+    .{ "test_rpc_settled_is_opted_in_and_only_replies_to_started_prompts", settledBlocking },
 };
+
+fn settledBlocking(ctx: *Case) !void {
+    try ctx.answers(&.{"bounded offline reply"});
+    const req =
+        \\{"type":"get_state"}
+        \\{"type":"prompt","message":5}
+        \\{"type":"prompt","message":"ordinary local fixture"}
+        \\
+    ;
+    for ([_]bool{ false, true }) |enabled| {
+        const out = try ctx.rpc(req, if (enabled) &.{"--rpc-settled-events"} else &.{});
+        const finished = try ctx.pick(out, "type", "agent_end");
+        const settled = try ctx.pick(out, "type", "agent_settled");
+        try std.testing.expectEqual(@as(usize, 1), finished.len);
+        try std.testing.expectEqual(@as(usize, if (enabled) 1 else 0), settled.len);
+        if (enabled) {
+            try std.testing.expect(Case.eql(try Case.text(out[out.len - 2], "type"), "agent_end"));
+            try std.testing.expect(Case.eql(try Case.text(out[out.len - 1], "type"), "agent_settled"));
+            try std.testing.expect(!(try Case.truth(settled[0], "aborted")));
+            try std.testing.expect(settled[0] == .object and settled[0].object.count() == 2);
+        }
+    }
+}
 
 fn compactCompletedBatch(ctx: *Case) !void {
     try ctx.write("agent/settings.json", "{\"compaction\":{\"reserveTokens\":128,\"keepRecentTokens\":32}}");
