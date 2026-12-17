@@ -72,6 +72,109 @@ pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !PromptTemplate {
     return .{ .name = name, .path = full, .content = content };
 }
 
+const max_configured = 32;
+const configured_byte_limit = 2 * 1024 * 1024;
+
+fn configuredPromptPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 384 or !std.mem.endsWith(u8, path, ".md")) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        count += 1;
+        if (count > 8 or part.len == 0 or part.len > 96 or !std.ascii.isAlphanumeric(part[0]) or part[part.len - 1] == '.') return false;
+        for (part) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-' and ch != '.') return false;
+        // Reject DOS device components on every platform so a config is portable.
+        const stem = part[0 .. std.mem.indexOfScalar(u8, part, '.') orelse part.len];
+        for ([_][]const u8{ "con", "prn", "aux", "nul" }) |device| if (std.ascii.eqlIgnoreCase(stem, device)) return false;
+        if (stem.len == 4 and (std.ascii.eqlIgnoreCase(stem[0..3], "com") or
+            std.ascii.eqlIgnoreCase(stem[0..3], "lpt")) and std.ascii.isDigit(stem[3])) return false;
+    }
+    return true;
+}
+
+/// Open the same ordinary file that is read. Neither directory hops nor
+/// the leaf are followed, and a descriptor is checked before reading.
+fn readConfigured(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {
+    const entry = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => if (optional) return null else return error.ConfiguredPromptMissing,
+        else => return err,
+    };
+    if (entry.kind != .file) {
+        if (optional) return null;
+        return error.ConfiguredPromptNotOrdinaryFile;
+    }
+    var file = try dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false });
+    defer file.close(io);
+    // Zig 0.16 Threaded opens these Windows handles asynchronously to keep
+    // the reparse point closed. Preserve that mode in its positional reader.
+    if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
+    const opened = try file.stat(io);
+    if (opened.kind != .file) return error.ConfiguredPromptNotOrdinaryFile;
+    if (opened.size > limit) return error.ConfiguredPromptTooLarge;
+    var buffer: [8192]u8 = undefined;
+    var reader: Io.File.Reader = .init(file, io, &buffer);
+    return try reader.interface.allocRemaining(gpa, .limited(limit));
+}
+
+fn readConfiguredPath(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, limit: usize) ![]u8 {
+    if (std.mem.indexOfScalar(u8, path, '/')) |cut| {
+        const next = try dir.openDir(io, path[0..cut], .{ .follow_symlinks = false });
+        defer next.close(io);
+        return readConfiguredPath(gpa, io, next, path[cut + 1 ..], limit);
+    }
+    return (try readConfigured(gpa, io, dir, path, limit, false)) orelse return error.ConfiguredPromptMissing;
+}
+
+/// An opt-in list of exact inert Markdown files, relative to this known
+/// settings scope. Defaults, external paths and pattern support are separate.
+pub fn loadConfigured(gpa: Allocator, io: Io, base: []const u8) ![]PromptTemplate {
+    const dir = Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop => return &.{},
+        else => return err,
+    };
+    defer dir.close(io);
+    const raw = (try readConfigured(gpa, io, dir, "settings.json", 1024 * 1024, true)) orelse return &.{};
+    defer gpa.free(raw);
+    const bom = "\xef\xbb\xbf";
+    const source = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
+    var cfg = try std.json.parseFromSlice(std.json.Value, gpa, source, .{});
+    defer cfg.deinit();
+    if (cfg.value != .object) return error.InvalidSettings;
+    const list = cfg.value.object.get("prompts") orelse return &.{};
+    if (list != .array or list.array.items.len > max_configured) return error.InvalidConfiguredPromptList;
+
+    var templates: std.ArrayList(PromptTemplate) = .empty;
+    errdefer {
+        for (templates.items) |*item| item.deinit(gpa);
+        templates.deinit(gpa);
+    }
+    var remaining: usize = configured_byte_limit;
+    for (list.array.items) |item| {
+        if (item != .string or !configuredPromptPath(item.string)) return error.InvalidConfiguredPromptPath;
+        const path = item.string;
+        const full = try std.fs.path.join(gpa, &.{ base, path });
+        errdefer gpa.free(full);
+        const name = try gpa.dupe(u8, std.fs.path.stem(path));
+        errdefer gpa.free(name);
+        const text = try readConfiguredPath(gpa, io, dir, path, @min(512 * 1024, remaining));
+        errdefer gpa.free(text);
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidMarkdown;
+        remaining -= text.len;
+        try templates.append(gpa, .{ .name = name, .path = full, .content = text });
+    }
+    return templates.toOwnedSlice(gpa);
+}
+
+test "configured prompt paths accept portable exact relative Markdown only" {
+    const t = std.testing;
+    for ([_][]const u8{ "note.md", "notes/Review-v2.md", "templates/v2.0/guide_2.md" }) |path| try t.expect(configuredPromptPath(path));
+    for ([_][]const u8{
+        "",            "/base/path.md", "C:note.md",      "../note.md",           "v/../note.md",     "./note.md",   "v\\note.md",
+        "!name.md",    "+name.md",      "-name.md",       "notes/*.md",           "note.txt",         "notes//a.md", "con.md",
+        "AUX/note.md", "com3.md",       "notes./name.md", "a/b/c/d/e/f/g/h/i.md", ".hidden/guide.md",
+    }) |path| try t.expect(!configuredPromptPath(path));
+}
+
 const spaceWidth = @import("../agent/command_space.zig").width;
 
 pub fn nameLength(raw: []const u8) usize {
