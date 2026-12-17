@@ -628,7 +628,11 @@ pub const Server = struct {
         }
         if (eq(cmd, "set_session_name")) {
             const title = try session.displayName(try str(obj, "name"), false);
+            const changed = !eq(title, sess.name);
             try self.store.rename(io, title);
+            if (self.state_events and changed) {
+                try send(io, .{ .type = "session_info_changed", .name = self.store.session.name });
+            }
             return req.ok({});
         }
         if (eq(cmd, "new_session")) {
