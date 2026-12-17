@@ -22,6 +22,7 @@ pub const cases = .{
     .{ "test_tree_new_resume_and_clone", cloneTree },
     .{ "test_session_parent_is_metadata_not_an_open_or_share_instruction", parentMeta },
     .{ "test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive", trimmedNames },
+    .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
     .{ "test_typed_rpc_recovery_no_silent_success", recover },
     .{ "test_rpc_first_rejected_input_leaves_no_session_file", firstRejected },
@@ -301,6 +302,60 @@ fn trimmedNames(ctx: *Case) !void {
     try eql(untampered, try text(try at(try field(last, "content"), 0), "text"));
     try expect(try truth(rows[8], "success"));
     try expect(try field(try Case.data(rows[9]), "text") == .null);
+}
+
+fn sessionStateEvents(ctx: *Case) !void {
+    try ctx.answers(&.{"unused offline reply"});
+    const input =
+        \\{"type":"get_state","id":"initial"}
+        \\{"type":"set_session_name","id":"set-first","name":"  Alpha Ω  "}
+        \\{"type":"set_session_name","id":"same","name":"Alpha Ω"}
+        \\{"type":"set_session_name","id":"invalid","name":"bad\u202econtrol"}
+        \\{"type":"get_state","id":"unchanged"}
+        \\{"type":"set_session_name","id":"set-second","name":"  第二  "}
+        \\{"type":"get_state","id":"final"}
+        \\
+    ;
+    const ids = [_][]const u8{ "initial", "set-first", "same", "invalid", "unchanged", "set-second", "final" };
+    const titles_before = [_]?[]const u8{ null, "Alpha Ω", null, null, null, "第二", null };
+    const normal = try ctx.rpc(input, &.{"--no-session"});
+    const typed_events = try ctx.rpc(input, &.{ "--session", "title-events.jsonl", "--rpc-state-events" });
+    try std.testing.expectEqual(@as(usize, ids.len), normal.len);
+    try std.testing.expectEqual(@as(usize, ids.len + 2), typed_events.len);
+    var i: usize = 0;
+    for (ids, titles_before, normal) |id, title_before, default_row| {
+        try eql("response", try text(default_row, "type"));
+        try eql(id, try text(default_row, "id"));
+        if (title_before) |value| {
+            const update = typed_events[i];
+            try eql("session_info_changed", try text(update, "type"));
+            try eql(value, try text(update, "name"));
+            try std.testing.expectEqual(@as(usize, 2), update.object.count());
+            i += 1;
+        }
+        const response = typed_events[i];
+        try eql("response", try text(response, "type"));
+        try eql(id, try text(response, "id"));
+        try eql(try text(default_row, "command"), try text(response, "command"));
+        const ok = !Case.eql(id, "invalid");
+        try std.testing.expectEqual(ok, try truth(default_row, "success"));
+        try std.testing.expectEqual(ok, try truth(response, "success"));
+        if (Case.eql(id, "unchanged") or Case.eql(id, "final")) {
+            const wanted = if (Case.eql(id, "unchanged")) "Alpha Ω" else "第二";
+            try eql(wanted, try text(try Case.data(response), "sessionName"));
+        }
+        i += 1;
+    }
+    try std.testing.expectEqual(typed_events.len, i);
+    const recovered = try ctx.rpc("{\"type\":\"get_state\",\"id\":\"reopened\"}\n", &.{
+        "--session", "title-events.jsonl", "--rpc-state-events",
+    });
+    try std.testing.expectEqual(@as(usize, 1), recovered.len);
+    try eql("response", try text(recovered[0], "type"));
+    try eql("reopened", try text(recovered[0], "id"));
+    const data = try Case.data(recovered[0]);
+    try eql("第二", try text(data, "sessionName"));
+    try std.testing.expectEqual(@as(i64, 0), try num(data, "messageCount"));
 }
 
 fn typed(ctx: *Case) !void {
