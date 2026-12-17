@@ -27,6 +27,8 @@ pub const cases = .{
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
+    .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
+    .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -1606,4 +1608,58 @@ fn viewportLimits(ctx: *Case) !void {
     try Case.contains(expanded, "/picker-e");
     try Case.absent(expanded, "/picker-f");
     try Case.absent(expanded, "not dispatched by typing or cancelling");
+}
+
+fn configuredEscapePair(ctx: *Case) !void {
+    const fixture =
+        \\{"type":"header","id":"escape-pair-fixture","cwd":".","tipId":"response","next_seq":3}
+        \\{"type":"message","id":"start","parentId":null,"role":"user","content":"synthetic first prompt"}
+        \\{"type":"message","id":"response","parentId":"start","role":"assistant","content":"synthetic saved reply"}
+        \\
+    ;
+    const archive = "escape-pair.jsonl";
+    try ctx.write(archive, fixture);
+    try ctx.write(".pi/settings.json", "{\"doubleEscapeAction\":\"none\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "{\"doubleEscapeAction\":\"tree\"}", "Select branch tip", "Fork before a user turn" },
+        .{ "{\"doubleEscapeAction\":\"fork\"}", "Fork before a user turn", "Select branch tip" },
+    }) |case| {
+        try ctx.write("agent/settings.json", case[0]);
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{"--approve"},
+            .stages = &.{
+                .{ .keys = "\x1b\x1b" },
+                .{ .wait_for = .{ .saw = case[1] }, .keys = "\x03" },
+                .{ .wait_for = .prompt, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, case[1]);
+        try Case.absent(output, case[2]);
+        try Case.absent(output, "Branch selected.");
+        try Case.absent(output, "Forked.");
+        try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+    }
+}
+
+fn submitAlias(ctx: *Case) !void {
+    try ctx.write("submit-keymap.json", "{\"tui.input.submit\":\"f8\"}");
+    try ctx.answers(&.{ "explicit F8 reply", "literal Enter reply" });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const archive = "submit-keys.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "submit-keymap.json" },
+        .stages = &.{
+            .{ .keys = "ordinary draft λ\x1b[19~" },
+            .{ .wait_for = .{ .saw = "explicit F8 reply" }, .keys = "\x1b[200~literal λ\x1b[201~\x1b[19~!\r" },
+            .{ .wait_for = .{ .saw = "literal Enter reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "explicit F8 reply");
+    try Case.contains(output, "literal Enter reply");
+    try ctx.expectUsers(archive, &.{ "ordinary draft λ", "literal λ!" });
 }
