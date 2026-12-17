@@ -894,6 +894,16 @@ fn runPackageCommand(
     if (std.mem.eql(u8, cmd, "config")) {
         const choice = try coding.packages.configOptions(cmd_args);
         const registry = if (choice.local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
+        if (choice.inspect) |name| {
+            const files = try coding.packages.listResourceFiles(arena, io, registry, name);
+            if (files.len == 0) return tui.render.printLine(io, "(no declared selectable files in enabled categories)");
+            for (files) |item| {
+                try tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s}\t{s}\t{s}", .{
+                    @tagName(item.category), item.path, if (item.enabled) "enabled" else "disabled",
+                }));
+            }
+            return;
+        }
         if (choice.change) |change| {
             const changed = try coding.packages.setCategory(gpa, io, registry, change);
             const state = if (change.enabled) "enabled" else "disabled";

@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
+    .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
 };
 
@@ -472,6 +473,42 @@ fn configureResourceFile(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "skills", "--resource", skill }, .{ .mock = false });
     try packageCommandNames(ctx, true, &.{ "alpha", "beta", "skill:check" });
     try eql(saved, try ctx.read(registry));
+    try expect(!(try ctx.exists("agent/packages.json")));
+}
+
+fn listResourceFiles(ctx: *Case) !void {
+    const pkg = "@local/list-files";
+    const alpha = "prompts/alpha.md";
+    const skill = "skills/check/SKILL.md";
+    const registry = ".pi/packages.json";
+    const args = &[_][]const u8{ "config", "--local", pkg, "--resources" };
+    try ctx.write("inventory/package.json", "{\"name\":\"" ++ pkg ++ "\",\"pi\":{\"prompts\":[\"./" ++ alpha ++ "\",\"./prompts/*.md\"],\"skills\":[\"./" ++ skill ++ "\"]}}");
+    try ctx.write("inventory/" ++ alpha, "ALPHA-CONTENTS-NOT-IN-INVENTORY");
+    try ctx.write("inventory/prompts/beta.md", "BETA-CONTENTS-NOT-IN-INVENTORY");
+    try ctx.write("inventory/" ++ skill, "---\ndescription: A privately chosen fixture\n---\nSKILL-CONTENTS-NOT-IN-INVENTORY");
+    _ = try ctx.pi(&.{ "install", "./inventory", "--local" }, .{ .mock = false });
+    const initial = try ctx.read(registry);
+    const report = try ctx.pi(args, .{ .mock = false });
+    try has(report.stdout, "prompts\tprompts/alpha.md\tenabled");
+    try has(report.stdout, "skills\tskills/check/SKILL.md\tenabled");
+    try Case.absent(report.stdout, "beta.md");
+    try Case.absent(report.stdout, "CONTENTS-NOT-IN-INVENTORY");
+    try eql(initial, try ctx.read(registry));
+    _ = try ctx.pi(&.{ "config", "--local", pkg, "--resources", "--disable", "prompts" }, .{ .success = false, .mock = false });
+    try eql(initial, try ctx.read(registry));
+
+    _ = try ctx.pi(&.{ "config", "--local", pkg, "--disable", "prompts", "--resource", alpha }, .{ .mock = false });
+    const exact = try ctx.read(registry);
+    const report2 = try ctx.pi(args, .{ .mock = false });
+    try has(report2.stdout, "prompts\tprompts/alpha.md\tdisabled");
+    try eql(exact, try ctx.read(registry));
+    _ = try ctx.pi(&.{ "config", "--local", pkg, "--disable", "skills" }, .{ .mock = false });
+    const narrowed = try ctx.read(registry);
+    const report3 = try ctx.pi(args, .{ .mock = false });
+    try has(report3.stdout, "prompts\tprompts/alpha.md\tdisabled");
+    try Case.absent(report3.stdout, "SKILL.md");
+    try eql(narrowed, try ctx.read(registry));
+    _ = try ctx.pi(&.{ "config", pkg, "--resources" }, .{ .success = false, .mock = false });
     try expect(!(try ctx.exists("agent/packages.json")));
 }
 
