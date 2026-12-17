@@ -25,6 +25,7 @@ pub const cases = .{
     .{ "test_repl_quiet_startup_keeps_replies_and_honours_verbose_override", quietStartup },
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
+    .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
@@ -67,6 +68,68 @@ fn quietStartup(ctx: *Case) !void {
     const one = try ctx.pi(&.{ "--no-session", "one" }, .{});
     try eql(answer ++ "\n", one.stdout);
     try eql("{\"quietStartup\":true}", try ctx.read(path));
+}
+
+fn configuredPrompts(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write("agent/settings.json", "{\"prompts\":[\"chosen/user-note.md\",\"chosen/shared.md\"]}");
+    try ctx.write("agent/chosen/user-note.md", "USER-SCOPE $1");
+    try ctx.write("agent/chosen/shared.md", "USER-SHARED $1");
+    try ctx.write("agent/chosen/not-selected.md", "NOT SELECTED");
+    try ctx.write(".pi/settings.json", "\xef\xbb\xbf{\"prompts\":[\"templates/project-note.md\",\"templates/shared.md\"]}");
+    try ctx.write(".pi/templates/project-note.md", "PROJECT-SCOPE $1");
+    try ctx.write(".pi/templates/shared.md", "PROJECT-SHARED $1");
+    try ctx.write("one-off.md", "EXPLICIT $1");
+
+    const question = "{\"type\":\"get_commands\"}\n";
+    const ignored = try ctx.rpc(question, &.{ "--no-session", "--no-approve" });
+    try std.testing.expectEqual(@as(usize, 1), ignored.len);
+    const user = (try Case.field(try Case.data(ignored[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 2), user.len);
+    try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(user, "name", "user-note")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.pick(user, "name", "project-note")).len);
+    const user_shared = (try ctx.pick(user, "name", "shared"))[0];
+    try std.testing.expectEqualStrings("user", try Case.text(try Case.field(user_shared, "sourceInfo"), "scope"));
+
+    const trusted = try ctx.rpc(
+        \\{"type":"get_commands"}
+        \\{"type":"reload"}
+        \\{"type":"get_commands"}
+        \\
+    , &.{ "--no-session", "--approve" });
+    try std.testing.expectEqual(@as(usize, 3), trusted.len);
+    try std.testing.expect(try Case.truth(trusted[1], "success"));
+    const first = try Case.field(try Case.data(trusted[0]), "commands");
+    const last = try Case.field(try Case.data(trusted[2]), "commands");
+    try std.testing.expect(Case.jsonEqual(first, last));
+    try std.testing.expectEqual(@as(usize, 3), first.array.items.len);
+    const shared = try ctx.pick(first.array.items, "name", "shared");
+    try std.testing.expectEqual(@as(usize, 1), shared.len);
+    try std.testing.expectEqualStrings("project", try Case.text(try Case.field(shared[0], "sourceInfo"), "scope"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.pick(first.array.items, "name", "not-selected")).len);
+    const project = try ctx.pick(first.array.items, "name", "project-note");
+    try std.testing.expectEqual(@as(usize, 1), project.len);
+    try std.testing.expectEqualStrings("project", try Case.text(try Case.field(project[0], "sourceInfo"), "scope"));
+
+    _ = try ctx.pi(&.{ "--approve", "--session", "prompt-scope.jsonl", "-p", "/shared exactly" }, .{});
+    const session = try ctx.jsonLines(try ctx.read("prompt-scope.jsonl"));
+    try std.testing.expectEqualStrings("PROJECT-SHARED exactly", try Case.text(session[1], "content"));
+
+    try ctx.write("outside.md", "OUTSIDE-SCOPE");
+    try ctx.write(".pi/settings.json", "{\"prompts\":[\"../outside.md\"]}");
+    const rejected = try ctx.pi(&.{ "--approve", "--mode", "rpc", "--no-session" }, .{
+        .success = false,
+        .input = question,
+    });
+    try std.testing.expectEqualStrings("", rejected.stdout);
+    try Case.contains(rejected.stderr, "InvalidConfiguredPromptPath");
+    try Case.absent(rejected.stderr, "OUTSIDE-SCOPE");
+    const remains_user = try ctx.rpc(question, &.{ "--no-session", "--no-approve" });
+    try std.testing.expectEqual(@as(usize, 2), try Case.count(try Case.data(remains_user[0]), "commands"));
+    const only_explicit = try ctx.rpc(question, &.{ "--no-session", "--approve", "--no-prompt-templates", "--prompt-template", "one-off.md" });
+    const only = (try Case.field(try Case.data(only_explicit[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), only.len);
+    try std.testing.expectEqualStrings("one-off", try Case.text(only[0], "name"));
 }
 
 fn localAuth(ctx: *Case, argv: []const []const u8, code: u8) ![]const u8 {
