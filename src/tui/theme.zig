@@ -113,12 +113,20 @@ pub const Registry = struct {
         self.active = self.index(name) orelse return error.UnknownTheme;
     }
 
-    fn loadFile(self: *Registry, io: Io, dir: Io.Dir, path: []const u8) !void {
+    fn reserveFile(self: *Registry) !void {
         if (self.attempts >= max_files) return error.TooManyThemes;
         self.attempts += 1;
+    }
+
+    fn loadFile(self: *Registry, io: Io, dir: Io.Dir, path: []const u8) !void {
+        try self.reserveFile();
         const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.ExpectedThemeFile;
         const json = try dir.readFileAlloc(io, path, self.arena, .limited(max_file_size));
+        try self.applyFile(json);
+    }
+
+    fn applyFile(self: *Registry, json: []const u8) !void {
         const parsed = try parseDepth(self.arena, json, self.rgb_enabled);
         if (self.index(parsed.name)) |i| {
             self.items.items[i] = parsed;
@@ -151,6 +159,13 @@ pub const Registry = struct {
             error.FileNotFound, error.NotDir, error.AccessDenied => {},
             else => return err,
         };
+        const profile = if (project) try std.fs.path.join(self.arena, &.{ base, ".pi" }) else base;
+        const configured = @import("../coding_agent/configured_files.zig");
+        // Theme parser values may borrow the JSON; keep both inside this arena.
+        for (try configured.load(self.arena, io, profile, .theme, max_files - self.attempts)) |file| {
+            try self.reserveFile();
+            try self.applyFile(file.bytes);
+        }
     }
 
     /// All storage belongs to the interactive session's arena. No theme
