@@ -26,6 +26,7 @@ pub const cases = .{
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
+    .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
 };
 
@@ -426,6 +427,51 @@ fn configurePackage(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts" }, .{ .mock = false });
     try packageCommandNames(ctx, true, &.{ "skill:check", "fixture" });
     try eql(start, try ctx.read(registry));
+    try expect(!(try ctx.exists("agent/packages.json")));
+}
+
+fn configureResourceFile(ctx: *Case) !void {
+    const pkg = "@local/one-file";
+    const registry = ".pi/packages.json";
+    const alpha = "prompts/alpha.md";
+    const skill = "skills/check/SKILL.md";
+    try ctx.write("choice/package.json", "{\"name\":\"" ++ pkg ++ "\",\"pi\":{\"skills\":[\"./" ++ skill ++ "\"],\"prompts\":[\"./" ++ alpha ++ "\",\"./prompts/*.md\"]}}");
+    try ctx.write("choice/" ++ alpha, "An explicitly declared offline fixture.");
+    try ctx.write("choice/prompts/beta.md", "A different prompt from directory discovery.");
+    try ctx.write("choice/" ++ skill, "---\ndescription: A synthetic skill\n---\nThis file does not execute.");
+    _ = try ctx.pi(&.{ "install", "./choice", "--local" }, .{ .mock = false });
+    const saved = try ctx.read(registry);
+    try packageCommandNames(ctx, true, &.{ "alpha", "beta", "skill:check" });
+    try packageCommandNames(ctx, false, &.{});
+
+    const changed = try ctx.pi(&.{ "config", "--local", pkg, "--disable", "prompts", "--resource", alpha }, .{ .mock = false });
+    try has(changed.stdout, "prompts prompts/alpha.md disabled");
+    const filtered = try ctx.read(registry);
+    try has(filtered, "excluded_prompts");
+    try Case.absent(filtered, "prompts_enabled");
+    try packageCommandNames(ctx, true, &.{ "beta", "skill:check" });
+    try packageCommandNames(ctx, false, &.{});
+    const again = try ctx.pi(&.{ "config", "--local", pkg, "--disable", "prompts", "--resource", alpha }, .{ .mock = false });
+    try has(again.stdout, "already disabled");
+    try eql(filtered, try ctx.read(registry));
+
+    for ([_][]const u8{ "prompts/beta.md", "../alpha.md", "prompts//alpha.md", "prompts/*.md", "skills/check/SKILL.md" }) |invalid| {
+        _ = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts", "--resource", invalid }, .{ .success = false, .mock = false });
+        try eql(filtered, try ctx.read(registry));
+    }
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts" }, .{ .mock = false });
+    try packageCommandNames(ctx, true, &.{"skill:check"});
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts" }, .{ .mock = false });
+    try packageCommandNames(ctx, true, &.{ "beta", "skill:check" });
+    try eql(filtered, try ctx.read(registry));
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts", "--resource", alpha }, .{ .mock = false });
+    try eql(saved, try ctx.read(registry));
+
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "skills", "--resource", skill }, .{ .mock = false });
+    try packageCommandNames(ctx, true, &.{ "alpha", "beta" });
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "skills", "--resource", skill }, .{ .mock = false });
+    try packageCommandNames(ctx, true, &.{ "alpha", "beta", "skill:check" });
+    try eql(saved, try ctx.read(registry));
     try expect(!(try ctx.exists("agent/packages.json")));
 }
 

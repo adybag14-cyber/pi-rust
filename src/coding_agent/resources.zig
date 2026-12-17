@@ -63,9 +63,15 @@ const Inventory = struct {
     commands: std.ArrayList(Command) = .empty,
     templates: std.ArrayList(prompts.PromptTemplate) = .empty,
     found: std.ArrayList(skills.Skill) = .empty,
+    package_filter: ?packages.Package = null,
 
     fn add(self: *Inventory, item: anytype, scope: []const u8, pkg: ?[]const u8) !void {
         const is_skill = @TypeOf(item) == skills.Skill;
+        if (pkg != null) {
+            if (self.package_filter) |filter| {
+                if (!filter.includesFile(if (is_skill) .skills else .prompts, item.path)) return;
+            }
+        }
         if (!is_skill and (reserved(item.name) or item.name.len == 0 or prompts.nameLength(item.name) != item.name.len)) return;
         if (is_skill and !eq(scope, "temporary")) {
             var has_filter = false;
@@ -117,11 +123,17 @@ const Inventory = struct {
             if (!load_skills and !load_prompts) continue;
             const info = try packages.manifestFor(self.a, self.io, pkg.path, load_skills, load_prompts);
             if (!eq(pkg.name, info.name)) return error.PackageNameChanged;
+            self.package_filter = pkg;
+            defer self.package_filter = null;
             if (load_skills) for (info.skills) |skill| {
-                if (skill.file) try self.add(try skills.loadFile(self.a, self.io, skill.path), scope, pkg.name) else try self.scan(skill.path, scope, pkg.name, true);
+                if (skill.file) {
+                    if (pkg.includesFile(.skills, skill.path)) try self.add(try skills.loadFile(self.a, self.io, skill.path), scope, pkg.name);
+                } else try self.scan(skill.path, scope, pkg.name, true);
             };
             if (load_prompts) for (info.prompts) |template| {
-                if (template.file) try self.add(try prompts.loadFile(self.a, self.io, template.path), scope, pkg.name) else try self.scan(template.path, scope, pkg.name, false);
+                if (template.file) {
+                    if (pkg.includesFile(.prompts, template.path)) try self.add(try prompts.loadFile(self.a, self.io, template.path), scope, pkg.name);
+                } else try self.scan(template.path, scope, pkg.name, false);
             };
         }
     }
