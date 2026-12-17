@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_fullscreen_model_order_is_applied_without_prompting", terminalOrder },
     .{ "test_login_lines_are_local_only_and_never_provider_or_queue_input", loginLines },
     .{ "test_request_deadline_does_not_retry_or_save_an_incomplete_turn", deadline },
+    .{ "test_profile_provider_attempt_deadline_precedes_project_but_not_cli", profileDeadline },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
@@ -113,6 +114,62 @@ fn deadline(ctx: *Case) !void {
     for ([_][]const u8{ "0", "-10", "3600001", "not-a-number" }) |value| {
         _ = try ctx.pi(&.{ "--request-timeout-ms", value, "-p", "not sent" }, .{ .success = false });
     }
+}
+
+fn profileDeadline(ctx: *Case) !void {
+    const profile_path = "agent/settings.json";
+    const project_path = ".pi/settings.json";
+    const local = "{\"retry\":{\"provider\":{\"timeoutMs\":1000}}}";
+    const project_only = "{\"retry\":{\"provider\":{\"timeoutMs\":60000}}}";
+    try ctx.answers(&.{"unused offline answer"});
+    try ctx.write(project_path, project_only);
+    const req = "{\"type\":\"get_state\"}\n";
+    const ignored = try ctx.rpc(req, &.{"--approve"});
+    try std.testing.expectEqual(@as(usize, 1), ignored.len);
+    const unchanged = try Case.data(ignored[0]);
+    try std.testing.expect(unchanged == .object and !unchanged.object.contains("requestTimeoutMs"));
+
+    try ctx.write(profile_path, local);
+    const applied = try ctx.rpc(req, &.{"--approve"});
+    try std.testing.expectEqual(@as(usize, 1), applied.len);
+    try std.testing.expectEqual(@as(i64, 1000), try Case.number(try Case.data(applied[0]), "requestTimeoutMs"));
+    const overridden = try ctx.rpc(req, &.{ "--approve", "--request-timeout-ms", "2500" });
+    try std.testing.expectEqual(@as(usize, 1), overridden.len);
+    try std.testing.expectEqual(@as(i64, 2500), try Case.number(try Case.data(overridden[0]), "requestTimeoutMs"));
+
+    // The mock profile witnesses establish precedence. The local stalled
+    // transport independently proves the configured limit really cancels.
+    var gate = Endpoint.Gate{};
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{.{
+        .body = "",
+        .content_type = "text/event-stream",
+        .silent_until_gate = true,
+        .wait_gate = &gate,
+        .extra_length = 100,
+    }});
+    defer server.destroy();
+    const out = ctx.pi(&.{
+        "--provider", "openai",                 "--base-url", url,                    "--api-key",        "dummy", "--approve",
+        "--session",  "profile-deadline.jsonl", "--retries",  "2",                    "--retry-delay-ms", "10",    "--mode",
+        "json",       "--event-format",         "pi",         "bounded profile only",
+    }, .{ .mock = false, .success = false });
+    gate.release();
+    const stopped = try out;
+    try Case.contains(stopped.stderr, "ProviderTimeout");
+    const result = try ctx.jsonLines(stopped.stdout);
+    try std.testing.expect(result.len > 0);
+    try std.testing.expectEqualStrings("ProviderTimeout", try Case.text(result[result.len - 1], "error"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.pick(result, "type", "auto_retry_start")).len);
+    try std.testing.expect(!(try ctx.exists("profile-deadline.jsonl")));
+    try std.testing.expectEqual(@as(usize, 1), (try server.finish()).len);
+    try std.testing.expect(!gate.expired.load(.acquire));
+    try std.testing.expectEqualStrings(local, try ctx.read(profile_path));
+    try std.testing.expectEqualStrings(project_only, try ctx.read(project_path));
+
+    try ctx.write(profile_path, "{\"retry\":{\"provider\":{\"timeoutMs\":0}}}");
+    const refused = try ctx.pi(&.{ "-p", "not sent" }, .{ .success = false });
+    try Case.contains(refused.stderr, "InvalidRetryProviderTimeout");
 }
 
 fn deadlineRetry(ctx: *Case) !void {
