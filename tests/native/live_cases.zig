@@ -14,15 +14,24 @@ const num = Case.number;
 pub const cases = .{
     .{ "test_live_rpc_steering_and_follow_up", steering },
     .{ "test_live_rpc_cooperative_abort", abort },
+    .{ "test_live_rpc_settled_marks_complete_queue_or_abort_only_once", settlement },
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
+    .{ "test_live_canceling_only_retry_reports_settlement_without_prompt_abort", retrySettlement },
 };
 
 fn steering(ctx: *Case) !void {
-    return run(ctx, false);
+    return run(ctx, false, false);
 }
 
 fn abort(ctx: *Case) !void {
-    return run(ctx, true);
+    return run(ctx, true, false);
+}
+
+fn settlement(ctx: *Case) !void {
+    // An aborted run leaves no saved session; the next synthetic run can
+    // therefore qualify a different settlement from the same clean state.
+    try run(ctx, true, true);
+    try run(ctx, false, true);
 }
 
 fn response(live: *Live, command: []const u8) !Json {
@@ -48,7 +57,7 @@ fn complete(content: []const u8) Endpoint.Reply {
     return .{ .content_type = "text/event-stream", .body = content };
 }
 
-fn run(ctx: *Case, cancel: bool) !void {
+fn run(ctx: *Case, cancel: bool, settled: bool) !void {
     const leader = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n";
     const tail = "data: {\"choices\":[{\"delta\":{\"content\":\"ial\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     var gate: Endpoint.Gate = .{};
@@ -60,7 +69,9 @@ fn run(ctx: *Case, cancel: bool) !void {
     });
     defer endpoint.destroy();
     var live: Live = undefined;
-    try start(&live, ctx, url, &.{ "--stream", "--session", "live.jsonl", "--no-tools" });
+    const active_flags = &[_][]const u8{ "--stream", "--session", "live.jsonl", "--no-tools" };
+    const flags: []const []const u8 = if (settled) try std.mem.concat(ctx.a, []const u8, &.{ active_flags, &.{"--rpc-settled-events"} }) else active_flags;
+    try start(&live, ctx, url, flags);
     defer live.release();
     defer gate.release();
     try send(&live, "prompt", ",\"message\":\"begin\"");
@@ -87,6 +98,11 @@ fn run(ctx: *Case, cancel: bool) !void {
         try expect(try truth(try Case.data(try response(&live, "abort")), "abortRequested"));
     } else gate.release();
     const ended = try live.through("type", "agent_end");
+    if (settled) {
+        const outcome = try live.through("type", "agent_settled");
+        try expect(try truth(outcome, "aborted") == cancel);
+        try expect(outcome == .object and outcome.object.count() == 2);
+    }
     try expect(!gate.expired.load(.acquire));
     gate.release();
     try send(&live, "get_state", null);
@@ -109,6 +125,21 @@ fn run(ctx: *Case, cancel: bool) !void {
     const requests = try endpoint.finish();
     const rows = try ctx.jsonLines(result.stdout);
     const turns = try ctx.pick(rows, "type", "turn_end");
+    const settlements = try ctx.pick(rows, "type", "agent_settled");
+    try expect(settlements.len == @as(usize, if (settled) 1 else 0));
+    if (settled) {
+        var final_end: ?usize = null;
+        var final_turn: ?usize = null;
+        var finish: ?usize = null;
+        for (rows, 0..) |row, i| {
+            const kind = try text(row, "type");
+            if (Case.eql(kind, "agent_end")) final_end = i;
+            if (Case.eql(kind, "turn_end")) final_turn = i;
+            if (Case.eql(kind, "agent_settled")) finish = i;
+        }
+        try expect((final_turn orelse return error.MissingFixture) < (final_end orelse return error.MissingFixture));
+        try expect((final_end orelse return error.MissingFixture) < (finish orelse return error.MissingFixture));
+    }
     if (cancel) {
         try expect(turns.len == 1 and requests.len == 1);
         const aborted = try field(turns[0], "message");
@@ -130,6 +161,14 @@ fn run(ctx: *Case, cancel: bool) !void {
 }
 
 fn stopRetry(ctx: *Case) !void {
+    return stopRetryWithSettlement(ctx, false);
+}
+
+fn retrySettlement(ctx: *Case) !void {
+    return stopRetryWithSettlement(ctx, true);
+}
+
+fn stopRetryWithSettlement(ctx: *Case, settled: bool) !void {
     var fixture: Endpoint = undefined;
     const url = try fixture.create(ctx, &.{
         .{ .status = 429, .body = "{}" },
@@ -137,7 +176,11 @@ fn stopRetry(ctx: *Case) !void {
     });
     defer fixture.destroy();
     var live: Live = undefined;
-    try start(&live, ctx, url, &.{ "--retry-delay-ms", "10000", "--no-session" });
+    const flags: []const []const u8 = if (settled)
+        &.{ "--retry-delay-ms", "10000", "--no-session", "--rpc-settled-events" }
+    else
+        &.{ "--retry-delay-ms", "10000", "--no-session" };
+    try start(&live, ctx, url, flags);
     defer live.release();
     try live.send("{\"type\":\"set_auto_retry\",\"enabled\":true}\n{\"type\":\"prompt\",\"message\":\"test\"}\n");
     _ = try live.through("type", "auto_retry_start");
@@ -150,7 +193,11 @@ fn stopRetry(ctx: *Case) !void {
     const result = try live.finish();
     try expect(result.term == .exited and result.term.exited == 0);
     try Case.absent(result.stderr, "leaked");
-    const ends = try ctx.pick(try ctx.jsonLines(result.stdout), "type", "agent_end");
+    const rows = try ctx.jsonLines(result.stdout);
+    const ends = try ctx.pick(rows, "type", "agent_end");
+    const settlements = try ctx.pick(rows, "type", "agent_settled");
+    try expect(settlements.len == @as(usize, if (settled) 1 else 0));
+    if (settled) try expect(!try truth(settlements[0], "aborted"));
     try expect(ends.len == 1);
     try eql("RetryCancelled", try text(ends[0], "error"));
     try expect((try fixture.finish()).len == 1);

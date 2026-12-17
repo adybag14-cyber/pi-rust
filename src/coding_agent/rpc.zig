@@ -161,6 +161,7 @@ pub const Server = struct {
     concurrent: bool = false,
     allow_shell: bool = false,
     state_events: bool = false,
+    settled_events: bool = false,
     tool_call_deltas: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
@@ -234,10 +235,20 @@ pub const Server = struct {
     fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
         _ = self.runPrompt(arena, prompt, images) catch |err| {
+            const aborted = self.queue.aborted() or err == error.Aborted;
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
             try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+            return self.emitSettled(aborted);
         };
+        return self.emitSettled(self.queue.aborted());
+    }
+
+    /// Only after the terminal prompt lifecycle; never for control commands,
+    /// local shell, default clients, or an incomplete automatic turn.
+    fn emitSettled(self: *Server, aborted: bool) !void {
+        if (!self.settled_events) return;
+        try send(self.live.io, .{ .type = "agent_settled", .aborted = aborted });
     }
 
     /// Direct shell is available only on explicitly opted-in local stdin RPC.
