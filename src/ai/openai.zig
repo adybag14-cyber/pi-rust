@@ -12,6 +12,7 @@ pub const OpenAIClient = struct {
     model: []const u8,
     max_output_tokens: ?usize = null,
     input_limits: ai.transport.InputLimits = .{},
+    http_idle_timeout_ms: ?usize = null,
     api: enum { chat, responses } = .chat,
     deepseek_text: bool = false,
 
@@ -47,9 +48,9 @@ pub const OpenAIClient = struct {
         defer gpa.free(authorization);
         const headers = [_]std.http.Header{.{ .name = "authorization", .value = authorization }};
         var output = if (sink) |dst|
-            try ai.transport.postStream(gpa, self.io, url, payload, &headers, .{ .protocol = if (self.api == .chat) .chat else .responses, .sink = dst })
+            try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, .{ .protocol = if (self.api == .chat) .chat else .responses, .sink = dst }, self.http_idle_timeout_ms)
         else parsed: {
-            const result = try ai.transport.post(gpa, self.io, url, payload, &headers);
+            const result = try ai.transport.postWithIdleTimeout(gpa, self.io, url, payload, &headers, self.http_idle_timeout_ms);
             defer gpa.free(result);
             break :parsed try switch (self.api) {
                 .chat => parseOpenAIResponse(gpa, result),

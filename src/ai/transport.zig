@@ -6,6 +6,8 @@ const Io = std.Io;
 const ai = @import("root.zig");
 
 pub const max_response_bytes = 16 * 1024 * 1024;
+pub const default_http_idle_timeout_ms = 300_000;
+pub const max_http_idle_timeout_ms = 3_600_000;
 
 // Only the model limits this client can enforce. Check the exact encoded
 // body (including schemas and attachment encoding) before opening a socket.
@@ -55,17 +57,109 @@ pub fn endpoint(gpa: Allocator, base: []const u8, suffix: []const u8) ![]u8 {
 }
 
 pub fn post(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header) ![]u8 {
-    return request(gpa, io, url, payload, sensitive, false, null);
+    return postWithIdleTimeout(gpa, io, url, payload, sensitive, null);
 }
 pub fn postStream(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, config: ai.sse.Config) !ai.ModelResponse {
-    return request(gpa, io, url, payload, sensitive, true, config);
+    return postStreamWithIdleTimeout(gpa, io, url, payload, sensitive, config, null);
 }
-fn request(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, comptime streaming: bool, config: ?ai.sse.Config) !(if (streaming) ai.ModelResponse else []u8) {
+
+/// With an idle timeout, each pending HTTP read has its own inactivity limit.
+/// Null preserves the transport behavior for existing Zig SDK consumers.
+pub fn postWithIdleTimeout(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, idle_ms: ?usize) ![]u8 {
+    return request(gpa, io, url, payload, sensitive, false, null, idle_ms);
+}
+pub fn postStreamWithIdleTimeout(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, config: ai.sse.Config, idle_ms: ?usize) !ai.ModelResponse {
+    return request(gpa, io, url, payload, sensitive, true, config, idle_ms);
+}
+
+// Below the HTTP parser and above the plain/TLS connection reader. A refill
+// waits for at least one newly available HTTP byte, not a complete header,
+// JSON document or SSE event. Parsing, decompression and sink work are not
+// counted as inactivity. The pending read always joins before buffers or the
+// connection can be freed. No timers, new buffers or workers when disabled.
+const IdleReader = struct {
+    interface: Io.Reader,
+    source: *Io.Reader,
+    io: Io,
+    duration: Io.Clock.Duration,
+    reading_body: bool = false,
+    failure: ?anyerror = null,
+
+    fn init(io: Io, source: *Io.Reader, buffer: []u8, ms: usize) IdleReader {
+        return .{
+            .interface = .{ .vtable = &.{ .stream = stream, .readVec = readVec }, .buffer = buffer, .seek = 0, .end = 0 },
+            .source = source,
+            .io = io,
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) },
+        };
+    }
+
+    fn fill(source: *Io.Reader, io: Io, ready: *Io.Event) Io.Reader.Error!void {
+        defer ready.set(io);
+        _ = try source.peekGreedy(1);
+    }
+
+    fn fail(self: *IdleReader, err: anyerror) Io.Reader.Error {
+        self.failure = err;
+        return error.ReadFailed;
+    }
+
+    fn available(self: *IdleReader) Io.Reader.Error![]const u8 {
+        if (self.failure != null) return error.ReadFailed;
+        if (self.source.bufferedLen() != 0) return self.source.buffered();
+        var ready: Io.Event = .unset;
+        const deadline = (Io.Timeout{ .duration = self.duration }).toDeadline(self.io);
+        var pending = self.io.concurrent(fill, .{ self.source, self.io, &ready }) catch |err| return self.fail(err);
+        var joined = false;
+        defer if (!joined) {
+            pending.cancel(self.io) catch {};
+        };
+        ready.waitTimeout(self.io, deadline) catch |err| switch (err) {
+            error.Timeout => if (!ready.isSet()) return self.fail(if (self.reading_body) error.ProviderHttpBodyIdleTimeout else error.ProviderHttpHeaderIdleTimeout),
+            error.Canceled => return self.fail(error.Canceled),
+        };
+        joined = true;
+        try pending.await(self.io);
+        return self.source.buffered();
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        if (limit == .nothing) return 0;
+        const self: *IdleReader = @alignCast(@fieldParentPtr("interface", r));
+        const data = try self.available();
+        const n = try w.write(data[0..@min(@intFromEnum(limit), data.len)]);
+        self.source.toss(n);
+        return n;
+    }
+
+    fn readVec(r: *Io.Reader, vec: [][]u8) Io.Reader.Error!usize {
+        const self: *IdleReader = @alignCast(@fieldParentPtr("interface", r));
+        const data = try self.available();
+        const destination = if (vec[0].len == 0) r.buffer[r.end..] else vec[0];
+        const n = @min(destination.len, data.len);
+        @memcpy(destination[0..n], data[0..n]);
+        self.source.toss(n);
+        if (vec[0].len != 0) return n;
+        r.end += n;
+        return 0;
+    }
+
+    fn translate(reader: ?*const IdleReader, err: anyerror) anyerror {
+        if (reader) |idle| return idle.failure orelse err;
+        return err;
+    }
+};
+
+fn request(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []const std.http.Header, comptime streaming: bool, config: ?ai.sse.Config, idle_ms: ?usize) !(if (streaming) ai.ModelResponse else []u8) {
+    if (idle_ms) |ms| if (ms == 0 or ms > max_http_idle_timeout_ms) return error.InvalidHttpIdleTimeout;
     for (sensitive) |h| {
         if (h.value.len == 0 or std.mem.indexOfAny(u8, h.value, "\r\n\x00") != null) return error.InvalidHeader;
     }
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    var idle_buffer: ?[]u8 = null;
+    defer if (idle_buffer) |buffer| gpa.free(buffer);
+    var idle_storage: IdleReader = undefined;
     var req = try client.request(.POST, try std.Uri.parse(url), .{
         .keep_alive = false,
         .redirect_behavior = .unhandled,
@@ -76,7 +170,15 @@ fn request(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []
     });
     defer req.deinit();
     try req.sendBodyComplete(payload);
-    var response = try req.receiveHead(&.{});
+    const idle: ?*IdleReader = if (idle_ms) |ms| blk: {
+        const underlying = req.reader.in;
+        idle_buffer = try gpa.alloc(u8, underlying.buffer.len);
+        idle_storage = IdleReader.init(io, underlying, idle_buffer.?, ms);
+        req.reader.in = &idle_storage.interface;
+        break :blk &idle_storage;
+    } else null;
+    var response = req.receiveHead(&.{}) catch |err| return IdleReader.translate(idle, err);
+    if (idle) |timer| timer.reading_body = true;
     const code = @intFromEnum(response.head.status);
     // If the service declares its own cooldown, do not substitute our local
     // backoff or resend early. Leave scheduling of that case to the caller.
@@ -108,10 +210,10 @@ fn request(gpa: Allocator, io: Io, url: []const u8, payload: []u8, sensitive: []
     var transfer_buffer: [256]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, buffer);
-    if (streaming) return ai.sse.read(gpa, reader, config.?);
+    if (streaming) return ai.sse.read(gpa, reader, config.?) catch |err| return IdleReader.translate(idle, err);
     return reader.allocRemaining(gpa, .limited(max_response_bytes)) catch |err| switch (err) {
         error.StreamTooLong => error.ResponseTooLarge,
-        else => err,
+        else => IdleReader.translate(idle, err),
     };
 }
 

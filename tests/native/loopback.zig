@@ -35,6 +35,8 @@ pub const Reply = struct {
     after_gate: []const u8 = "",
     extra_length: usize = 0, // mismatch intentionally exercises incomplete response
     gate_ms: i64 = 5000,
+    paced_parts: []const []const u8 = &.{},
+    pace_ms: i64 = 0,
 };
 
 pub const Header = struct { name: []const u8, value: []const u8 };
@@ -194,13 +196,19 @@ fn one(self: *Endpoint, stream: net.Stream) !bool {
         try waitReplyGate(io, planned);
         return false;
     }
-    const total = planned.body.len + planned.extra_length + planned.after_gate.len;
+    var total = planned.body.len + planned.extra_length + planned.after_gate.len;
+    for (planned.paced_parts) |part| total += part.len;
     try out.print("HTTP/1.1 {d} Fixture\r\nConnection: close\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}\r\n", .{ planned.status, planned.content_type, total, planned.extra_headers });
     try out.writeAll(planned.body);
     try out.flush();
     try waitReplyGate(io, planned);
     if (planned.after_gate.len != 0) {
         try out.writeAll(planned.after_gate);
+        try out.flush();
+    }
+    for (planned.paced_parts) |part| {
+        try Io.sleep(io, .fromMilliseconds(planned.pace_ms), .awake);
+        try out.writeAll(part);
         try out.flush();
     }
     return false;
