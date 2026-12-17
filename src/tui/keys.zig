@@ -174,6 +174,7 @@ pub const Edit = enum {
     @"tui.editor.yankPop",
     @"tui.editor.undo",
     @"tui.input.newLine",
+    @"tui.input.tab",
 };
 
 const keys = std.meta.tags(Key);
@@ -547,6 +548,10 @@ pub const Bindings = struct {
                     picker_assignments[index] = movement;
                     continue;
                 }
+                if (edit == .@"tui.input.tab") switch (key) {
+                    .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                    else => return error.UnknownEditorKey,
+                };
                 if (key.isTreeBranchChord() or key.isScopeMovement() or key.isPickerMovement()) return error.UnknownEditorKey;
                 switch (key) {
                     .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t", .@"shift+l" => return error.UnknownEditorKey,
@@ -788,6 +793,7 @@ test "editor keys are unambiguous and do not inherit empty-input commands" {
     defer arena.deinit();
     const a = arena.allocator();
     for (std.meta.tags(Edit)) |action| {
+        if (action == .@"tui.input.tab") continue; // Tested separately with its narrower key vocabulary.
         const json = try std.fmt.allocPrint(a, "{{\"{s}\":[\"ctrl+p\",\"f2\"]}}", .{@tagName(action)});
         const map = try Bindings.parse(a, json);
         try t.expect(map.lookup(.@"ctrl+p") == null and map.lookup(.f2) == null);
@@ -812,6 +818,29 @@ test "editor keys are unambiguous and do not inherit empty-input commands" {
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
         \\{"tui.editor.cursorLeft":"ctrl+d"}
     ));
+}
+
+test "Tab aliases are optional function keys and never configure submit" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a, "{\"tui.input.tab\":[\"f2\",\"f12\"]}");
+    try t.expectEqual(Edit.@"tui.input.tab", map.gesture(.f2).?);
+    try t.expectEqual(Edit.@"tui.input.tab", map.gesture(.f12).?);
+    try t.expect(map.lookup(.f2) == null);
+    try t.expectEqualStrings("/help", map.lookup(.f1).?);
+    try t.expect((try Bindings.parse(a, "{\"tui.input.tab\":[]}")).gesture(.f2) == null);
+    for ([_][]const u8{
+        "{\"tui.input.tab\":\"f1\"}",
+        "{\"tui.input.tab\":\"ctrl+p\"}",
+        "{\"tui.input.tab\":\"shift+tab\"}",
+        "{\"tui.input.tab\":\"ctrl+c\"}",
+        "{\"tui.input.tab\":\"enter\"}",
+    }) |bad| try t.expectError(error.UnknownEditorKey, Bindings.parse(a, bad));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.input.tab\":\"f2\",\"pi.reload\":\"f2\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.editor.undo\":\"f2\",\"tui.input.tab\":\"f2\"}"));
+    try t.expectError(error.UnknownEditorAction, Bindings.parse(a, "{\"tui.input.submit\":\"f2\"}"));
 }
 
 test "session actions require explicit bindings and resolve only to builtins" {

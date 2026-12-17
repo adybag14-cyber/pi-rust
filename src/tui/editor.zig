@@ -702,6 +702,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.yankPop" => .yank_pop,
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
+        .@"tui.input.tab" => .ignore, // Already translated through the physical Tab path.
     };
 }
 
@@ -822,7 +823,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
     if (block or buf.literal) try frame.paint(io, &buf, opts, block, false);
     while (true) {
         const was_buffered = reader.bufferedLen() != 0;
-        const b = try reader.takeByte();
+        const raw = try reader.takeByte();
         if (opts.live_viewport and !was_buffered) if (io) |channel| {
             if (@import("terminal.zig").viewport(channel)) |size| {
                 if (size.columns != opts.columns or size.rows != opts.rows) {
@@ -843,6 +844,19 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         const prior_kill = edits.killing;
         edits.typed = 0;
         edits.killing = false;
+        var shortcut = keys.Key.control(raw);
+        const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
+        // Additional Tab keys complete the draft exactly like physical Tab.
+        // The requested function key cannot submit and never edits literal,
+        // masked or block input. Escapes within paste are handled separately.
+        const b: u8 = logical: {
+            if (escaped != null and !block and !buf.literal and !buf.masked) {
+                if (shortcut) |key| {
+                    if (opts.bindings.gesture(key) == .@"tui.input.tab") break :logical '\t';
+                }
+            }
+            break :logical raw;
+        };
         const had_suggestions = buf.suggestions.items.len > 0;
         if (had_suggestions and (b == '\r' or b == '\n' or b == '\t')) {
             try edits.save(a, &buf);
@@ -852,15 +866,11 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
             continue;
         }
-        var shortcut = keys.Key.control(b);
         const physical: Action = switch (b) {
-            0x1b => blk: {
-                const escaped = try escape(reader, &shortcut);
-                break :blk switch (escaped) {
-                    .ctrl_page_up => .page_up,
-                    .ctrl_page_down => .page_down,
-                    else => escaped,
-                };
+            0x1b => switch (escaped.?) {
+                .ctrl_page_up => .page_up,
+                .ctrl_page_down => .page_down,
+                else => escaped.?,
             },
             '\r', '\n' => {
                 try frame.paint(io, &buf, opts, block, true);
@@ -1015,7 +1025,7 @@ test "mapped editing gestures match native draft, history and literal operations
     defer history.clear(a);
     var prompt = "historic draft".*;
     try history.remember(a, .{ .text = &prompt, .literal = false });
-    const opts = Options{ .history = &history, .commands = &.{} };
+    const opts = Options{ .history = &history, .commands = &.{"demo"} };
     const translations = [_]struct { keys.Edit, []const u8 }{
         .{ .@"tui.editor.cursorUp", "\x1b[A" },
         .{ .@"tui.editor.cursorDown", "\x1b[B" },
@@ -1041,6 +1051,7 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.editor.yankPop", "\x1by" },
         .{ .@"tui.editor.undo", "\x1f" },
         .{ .@"tui.input.newLine", "\x1b\r" },
+        .{ .@"tui.input.tab", "\t" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
     for (translations) |entry| {
@@ -1053,6 +1064,7 @@ test "mapped editing gestures match native draft, history and literal operations
             .@"tui.editor.yankPop" => "one two\x17\x02\x15\x19",
             .@"tui.editor.pageUp" => "one\x1b\rtwo\x1b\rthree",
             .@"tui.editor.pageDown" => "one\x1b\rtwo\x1b\rthree\x1b[1;5H",
+            .@"tui.input.tab" => "/de",
             else => "e\u{301}X 👩‍💻 X!\x1b[D\x1b[D\x1b[D",
         };
         const finish = "X+\r";
@@ -1087,6 +1099,26 @@ test "editor bindings cannot submit, edit masked input or reinterpret pasted tex
         try t.expectEqualStrings(entry[1], got);
     }
     var pasted_key = Io.Reader.fixed(input.start ++ "a\x1bOQ" ++ input.end ++ "\r");
+    try t.expectError(error.InvalidPaste, edit(&pasted_key, a, null, opts, 1024, false));
+}
+
+test "completion aliases leave masked, block and literal drafts alone" {
+    const t = std.testing;
+    const a = t.allocator;
+    var opts = Options{ .history = &.{}, .commands = &.{"demo"} };
+    opts.bindings.editing[@intFromEnum(keys.Key.f2)] = .@"tui.input.tab";
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "/de\x1bOQ\r", "/de", true },
+        .{ "/login mock DUMMY\x1bOQ\r", "/login mock DUMMY", false },
+        .{ input.start ++ "/de" ++ input.end ++ "\x1bOQ\r", input.start ++ "/de" ++ input.end, false },
+        .{ "/de\x1bOQ\x03", "", false },
+    }) |entry| {
+        var reader = Io.Reader.fixed(entry[0]);
+        const got = try edit(&reader, a, null, opts, 1024, entry[2]);
+        defer a.free(got);
+        try t.expectEqualStrings(entry[1], got);
+    }
+    var pasted_key = Io.Reader.fixed(input.start ++ "/de\x1bOQ" ++ input.end ++ "\r");
     try t.expectError(error.InvalidPaste, edit(&pasted_key, a, null, opts, 1024, false));
 }
 

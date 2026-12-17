@@ -26,6 +26,7 @@ pub const cases = .{
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
+    .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -251,6 +252,28 @@ fn suggestions(ctx: *Case) !void {
     try ctx.write("agent/prompts/flavor-b.md", "Second $1");
     _ = try run(ctx, "/flav\t\x1b[B\rjuice\r" ++ "/lo\t\x1b[B\r\x03" ++ "/quit\r", false);
     try ctx.expectUsers("windows.jsonl", &.{"Second juice"});
+}
+
+fn completionAliases(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("keys-completion.json", "{\"tui.input.tab\":[\"f2\",\"f3\"]}");
+    try ctx.write("agent/prompts/flavor-a.md", "First $1");
+    try ctx.write("agent/prompts/flavor-b.md", "Second $1");
+    try ctx.answers(&.{ "alias completion receipt", "ordinary tab receipt", "literal draft receipt" });
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .flags = &.{ "--keybindings", "keys-completion.json" },
+        .stages = &.{
+            .{ .keys = "/flav\x1b[12~\x1b[B\x1b[13~juice\r" },
+            .{ .wait_for = .prompt, .keys = "/flav\t\rtea\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[200~/flav\x1b[201~\x1b[12~\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+    try ctx.expectUsers("windows.jsonl", &.{ "Second juice", "First tea", "/flav" });
+    try Case.contains(output, "alias completion receipt");
+    try Case.contains(output, "ordinary tab receipt");
+    try Case.contains(output, "literal draft receipt");
 }
 
 fn bomProfileSettings(ctx: *Case) !void {
