@@ -672,6 +672,8 @@ pub fn credentialKey(provider: []const u8) ![]const u8 {
     if (std.mem.eql(u8, provider, "huggingface")) return "HF_TOKEN";
     if (std.mem.eql(u8, provider, "fireworks")) return "FIREWORKS_API_KEY";
     if (std.mem.eql(u8, provider, "together")) return "TOGETHER_API_KEY";
+    if (std.mem.eql(u8, provider, "vercel-ai-gateway")) return "AI_GATEWAY_API_KEY";
+    if (std.mem.eql(u8, provider, "opencode")) return "OPENCODE_API_KEY";
     return error.UnknownProvider;
 }
 

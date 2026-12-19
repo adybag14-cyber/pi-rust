@@ -328,7 +328,7 @@ fn start(init: std.process.Init) !void {
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
-        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together => "openai-completions",
+        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode => "openai-completions",
         .xai => "openai-responses",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
@@ -401,6 +401,8 @@ fn start(init: std.process.Init) !void {
             .huggingface => config.ENV_HF_TOKEN,
             .fireworks => config.ENV_FIREWORKS_KEY,
             .together => config.ENV_TOGETHER_KEY,
+            .vercel_ai_gateway => config.ENV_AI_GATEWAY_KEY,
+            .opencode => config.ENV_OPENCODE_KEY,
             .mock => "PI_API_KEY",
         };
         if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
@@ -587,6 +589,10 @@ fn start(init: std.process.Init) !void {
                 "error: set FIREWORKS_API_KEY or --api-key to use the explicit Fireworks text route."
             else if (provider == .together)
                 "error: set TOGETHER_API_KEY or --api-key to use the explicit Together text route."
+            else if (provider == .vercel_ai_gateway)
+                "error: set AI_GATEWAY_API_KEY or --api-key to use the explicit Vercel AI Gateway text route."
+            else if (provider == .opencode)
+                "error: set OPENCODE_API_KEY or --api-key to use the explicit OpenCode Console pay-as-you-go text route."
             else
                 "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
             try tui.render.printLine(io, "See `pi --help`.");

@@ -17,6 +17,8 @@ pub const cases = .{
     .{ "test_huggingface_text_route_preserves_routed_ids_and_token_scope", huggingFaceTextRoute },
     .{ "test_fireworks_text_route_preserves_account_id_and_key_scope", fireworksTextRoute },
     .{ "test_together_text_route_preserves_vendor_id_and_key_scope", togetherTextRoute },
+    .{ "test_vercel_gateway_text_route_has_explicit_gateway_key_scope", vercelGatewayTextRoute },
+    .{ "test_opencode_console_text_route_has_no_implicit_plan_switch", openCodeConsoleTextRoute },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -429,6 +431,14 @@ fn fireworksTextRoute(ctx: *Case) !void {
 
 fn togetherTextRoute(ctx: *Case) !void {
     try checkTextRoutes(ctx, &.{.{ .provider = "together", .key = "TOGETHER_API_KEY", .model = "meta-models/Muse-Glimmer-30B" }});
+}
+
+fn vercelGatewayTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "vercel-ai-gateway", .key = "AI_GATEWAY_API_KEY", .model = "anthropic/claude-sonnet-5" }});
+}
+
+fn openCodeConsoleTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "opencode", .key = "OPENCODE_API_KEY", .model = "glm-5.3" }});
 }
 
 fn xaiTextResponses(ctx: *Case) !void {

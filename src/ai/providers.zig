@@ -15,6 +15,8 @@ pub const Provider = enum {
     huggingface,
     fireworks,
     together,
+    vercel_ai_gateway,
+    opencode,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -28,6 +30,8 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "huggingface")) return .huggingface;
         if (std.mem.eql(u8, s, "fireworks")) return .fireworks;
         if (std.mem.eql(u8, s, "together")) return .together;
+        if (std.mem.eql(u8, s, "vercel-ai-gateway")) return .vercel_ai_gateway;
+        if (std.mem.eql(u8, s, "opencode")) return .opencode;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -45,6 +49,8 @@ pub const Provider = enum {
             .huggingface => "huggingface",
             .fireworks => "fireworks",
             .together => "together",
+            .vercel_ai_gateway => "vercel-ai-gateway",
+            .opencode => "opencode",
             .mock => "mock",
         };
     }
@@ -53,7 +59,7 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode => true,
             else => false,
         };
     }
@@ -104,6 +110,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .fireworks, .id = "accounts/fireworks/models/glm-5p3-flash", .display = "GLM 5.3 Flash (Fireworks text route)" },
     .{ .provider = .together, .id = "meta-models/Muse-Glimmer-30B", .display = "Muse Glimmer 30B (Together text route)" },
     .{ .provider = .huggingface, .id = "google/gemma-4-31B-it:cerebras", .display = "Gemma 4 31B (Hugging Face routed text)" },
+    .{ .provider = .vercel_ai_gateway, .id = "anthropic/claude-sonnet-5", .display = "Claude Sonnet 5 (Vercel AI Gateway text route)" },
+    .{ .provider = .opencode, .id = "glm-5.3", .display = "GLM 5.3 (OpenCode Console text route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -124,6 +132,8 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .huggingface => environ.get(config.ENV_HF_TOKEN),
         .fireworks => environ.get(config.ENV_FIREWORKS_KEY),
         .together => environ.get(config.ENV_TOGETHER_KEY),
+        .vercel_ai_gateway => environ.get(config.ENV_AI_GATEWAY_KEY),
+        .opencode => environ.get(config.ENV_OPENCODE_KEY),
         .mock => null,
     };
 }
@@ -155,6 +165,8 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .huggingface => "zai-org/GLM-5.3",
         .fireworks => "accounts/fireworks/models/glm-5p3-flash",
         .together => "meta-models/Muse-Glimmer-30B",
+        .vercel_ai_gateway => "anthropic/claude-sonnet-5",
+        .opencode => "glm-5.3",
         .mock => "mock",
     };
 }
@@ -172,6 +184,8 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .huggingface => "https://router.huggingface.co/v1",
         .fireworks => "https://api.fireworks.ai/inference/v1",
         .together => "https://api.together.ai/v1",
+        .vercel_ai_gateway => "https://ai-gateway.vercel.sh/v1",
+        .opencode => "https://opencode.ai/inference/openai/v1",
         .mock => "",
     };
 }
@@ -276,4 +290,27 @@ test "additional text routers never use generic credentials or select an ambient
         try only.put(route.key, "NOT-A-KEY");
         try t.expectEqual(Provider.openai, resolveProvider(null, &only));
     }
+}
+
+test "explicit gateway and Console text routes keep their keys and avoid subscription fallback" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "unrelated mock value");
+    try env.put("VERCEL_OIDC_TOKEN", "unrelated mock identity");
+    try t.expect(resolveApiKey(.vercel_ai_gateway, null, &env) == null);
+    try t.expect(resolveApiKey(.opencode, null, &env) == null);
+    try env.put(config.ENV_AI_GATEWAY_KEY, "NOT-A-KEY");
+    try t.expectEqualStrings("NOT-A-KEY", resolveApiKey(.vercel_ai_gateway, null, &env).?);
+    try t.expect(resolveApiKey(.opencode, null, &env) == null);
+    _ = env.swapRemove(config.ENV_AI_GATEWAY_KEY);
+    try env.put(config.ENV_OPENCODE_KEY, "test-key");
+    try t.expectEqualStrings("test-key", resolveApiKey(.opencode, null, &env).?);
+    try t.expect(resolveApiKey(.vercel_ai_gateway, null, &env) == null);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expectEqual(Provider.vercel_ai_gateway, Provider.fromString("vercel-ai-gateway").?);
+    try t.expectEqual(Provider.opencode, Provider.fromString("opencode").?);
+    try t.expect(Provider.fromString("opencode-go") == null);
+    try t.expectEqualStrings("https://ai-gateway.vercel.sh/v1", defaultBaseUrl(.vercel_ai_gateway));
+    try t.expectEqualStrings("https://opencode.ai/inference/openai/v1", defaultBaseUrl(.opencode));
 }

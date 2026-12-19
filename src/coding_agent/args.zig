@@ -580,7 +580,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -h, --help                 Show help
         \\  -v, --version              Show version
         \\  --provider <name>          openai | anthropic | google | deepseek | cerebras | nvidia | openrouter | xai
-        \\                             huggingface | fireworks | together | mock
+        \\                             huggingface | fireworks | together
+        \\                             vercel-ai-gateway | opencode | mock
         \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               [provider/]ID[:thinking]
         \\  --models <patterns>        Ordered comma-separated cycling patterns
