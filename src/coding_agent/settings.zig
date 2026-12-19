@@ -20,6 +20,139 @@ pub const ModelPreference = struct {
 
 pub const max_model_preferences = 512;
 
+/// Trusted user-profile preferences, not request replay admission. The
+/// provider transport must still enforce its separate effect and wait rules.
+pub const ProviderRetryPreferences = struct {
+    pub const max_allowed_retries = 5;
+    pub const default_server_delay_ms = 60_000;
+    pub const max_configured_delay_ms = 3_600_000;
+
+    max_retries: usize = 0,
+    max_retry_delay_ms: usize = default_server_delay_ms,
+
+    fn layer(self: ProviderRetryPreferences, object: std.json.ObjectMap) !ProviderRetryPreferences {
+        var next = self;
+        if (object.get("maxRetries")) |value| {
+            if (value != .integer or value.integer < 0 or value.integer > max_allowed_retries)
+                return error.InvalidProviderRetryCount;
+            next.max_retries = @intCast(value.integer);
+        }
+        if (object.get("maxRetryDelayMs")) |value| {
+            if (value != .integer or value.integer < 0 or value.integer > max_configured_delay_ms)
+                return error.InvalidProviderRetryServerDelay;
+            next.max_retry_delay_ms = @intCast(value.integer);
+        }
+        return next;
+    }
+
+    /// Zero removes only the optional per-server delay limit, never a
+    /// transport-wide wait/deadline. Max retries of zero is still one shot.
+    pub fn serverDelayLimit(self: ProviderRetryPreferences) ?usize {
+        return if (self.max_retry_delay_ms == 0) null else self.max_retry_delay_ms;
+    }
+
+    pub const max_total_wait_ms = 300_000;
+
+    /// Produced from trusted local request state, not by a provider, an
+    /// extension, a project file, or a protocol request. Unset facts deny.
+    pub const OneShotRequest = struct {
+        origin: enum { other, explicit_cli_single_text } = .other,
+        route: enum { unqualified, exact_builtin_stateless_text } = .unqualified,
+        history: enum { unknown, fresh_no_session, existing_or_continuation } = .unknown,
+        media: enum { unknown, text_only, attached } = .unknown,
+        tools: enum { unknown, explicitly_disabled, admitted } = .unknown,
+        agent_retry: enum { unknown, disabled, active } = .unknown,
+        handling: enum { before_request, committed_output, aborted } = .aborted,
+    };
+
+    pub const Admission = union(enum) {
+        not_requested,
+        unsupported_request,
+        agent_retries_enabled,
+        one_shot: Budget,
+
+        pub const Budget = struct {
+            max_retries: usize,
+            server_delay_limit_ms: ?usize,
+            total_wait_limit_ms: usize,
+        };
+    };
+
+    /// Pure candidate admission for future controlled wiring. A permitted
+    /// attempt can still consume provider usage; this only excludes tool,
+    /// session and continuation effects. The transport must independently
+    /// reject unapproved statuses, nonterminal or partial streams, and waits
+    /// exceeding actual deadline/total budget. No I/O or activation here.
+    pub fn admit(self: ProviderRetryPreferences, request: OneShotRequest) Admission {
+        if (self.max_retries == 0) return .not_requested;
+        if (self.max_retries > max_allowed_retries or self.max_retry_delay_ms > max_configured_delay_ms)
+            return .unsupported_request;
+        if (request.origin != .explicit_cli_single_text or request.route != .exact_builtin_stateless_text or
+            request.history != .fresh_no_session or request.media != .text_only or request.tools != .explicitly_disabled or
+            request.handling != .before_request) return .unsupported_request;
+        if (request.agent_retry != .disabled) return .agent_retries_enabled;
+        return .{ .one_shot = .{
+            .max_retries = self.max_retries,
+            .server_delay_limit_ms = self.serverDelayLimit(),
+            .total_wait_limit_ms = max_total_wait_ms,
+        } };
+    }
+};
+
+pub const ProviderTransport = enum {
+    auto,
+    sse,
+    websocket,
+    @"websocket-cached",
+
+    fn parse(value: std.json.Value) !ProviderTransport {
+        if (value != .string) return error.InvalidProviderTransport;
+        return std.meta.stringToEnum(ProviderTransport, value.string) orelse error.InvalidProviderTransport;
+    }
+
+    // Other native endpoints and explicit overrides retain their current
+    // wire behavior. Do not silently substitute SSE for a requested socket.
+    pub fn useNativeResponsesSse(self: ProviderTransport, canonical_responses: bool, tools_disabled: bool) !bool {
+        if (!canonical_responses or self == .auto) return false;
+        return switch (self) {
+            .auto => false,
+            .sse => if (tools_disabled) true else error.ProviderTransportRequiresNoTools,
+            .websocket, .@"websocket-cached" => error.ProviderWebSocketTransportUnavailable,
+        };
+    }
+};
+
+// Profile preference for a future connect phase; it cannot open or prolong
+// any connection, change HTTP inactivity or disable an outer request timer.
+pub const WebSocketConnectBudget = struct {
+    pub const default_ms: usize = 15_000;
+    pub const max_ms: usize = 3_600_000;
+
+    timeout_ms: ?usize = default_ms,
+
+    fn parse(value: std.json.Value) !WebSocketConnectBudget {
+        const ms: ?usize = switch (value) {
+            .integer => if (value.integer == 0)
+                null
+            else if (value.integer > 0 and value.integer <= max_ms)
+                @intCast(value.integer)
+            else
+                return error.InvalidWebSocketConnectTimeout,
+            .string => if (std.mem.eql(u8, value.string, "disabled")) null else return error.InvalidWebSocketConnectTimeout,
+            else => return error.InvalidWebSocketConnectTimeout,
+        };
+        return .{ .timeout_ms = ms };
+    }
+
+    pub fn remaining(self: WebSocketConnectBudget, outer_ms: ?usize) !?usize {
+        if (outer_ms) |outer| {
+            if (outer == 0) return error.ProviderConnectionDeadlineElapsed;
+            return @min(self.timeout_ms orelse outer, outer);
+        }
+        return self.timeout_ms;
+    }
+};
+
 pub const QuietStartup = enum { full, header, quiet };
 pub const NoticeSettings = @import("notices.zig").Preferences;
 
@@ -260,6 +393,9 @@ pub const Settings = struct {
     max_output_tokens: ?usize = null,
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
     provider_timeout_ms: ?usize = null,
+    provider_retry: ProviderRetryPreferences = .{},
+    provider_transport: ProviderTransport = .auto,
+    websocket_connect: WebSocketConnectBudget = .{},
     http_idle_timeout_ms: ?usize = @import("../ai/transport.zig").default_http_idle_timeout_ms,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
@@ -566,6 +702,12 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (v != .integer or v.integer <= 0 or v.integer > 1_000_000_000) return error.InvalidOutputLimit;
         s.max_output_tokens = @intCast(v.integer);
     }
+    if (profile_deadline) if (obj.get("transport")) |transport| {
+        s.provider_transport = try ProviderTransport.parse(transport);
+    };
+    if (profile_deadline) if (obj.get("websocketConnectTimeoutMs")) |connect| {
+        s.websocket_connect = try WebSocketConnectBudget.parse(connect);
+    };
     if (profile_deadline) if (obj.get("httpIdleTimeoutMs")) |idle| {
         s.http_idle_timeout_ms = switch (idle) {
             .integer => if (idle.integer == 0) null else if (idle.integer > 0 and idle.integer <= @import("../ai/transport.zig").max_http_idle_timeout_ms)
@@ -597,11 +739,14 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         }
         if (profile_deadline) if (v.object.get("provider")) |provider| {
             if (provider != .object) return error.InvalidRetryProviderTimeout;
-            if (provider.object.get("timeoutMs")) |deadline| {
+            const staged = try s.provider_retry.layer(provider.object);
+            const deadline_ms = if (provider.object.get("timeoutMs")) |deadline| timeout: {
                 if (deadline != .integer or deadline.integer < 1 or deadline.integer > 3_600_000)
                     return error.InvalidRetryProviderTimeout;
-                s.provider_timeout_ms = @intCast(deadline.integer);
-            }
+                break :timeout @as(?usize, @intCast(deadline.integer));
+            } else s.provider_timeout_ms;
+            s.provider_retry = staged;
+            s.provider_timeout_ms = deadline_ms;
         };
         if (policy.max_retries == 0) policy.enabled = false;
         s.retry = policy;
@@ -811,6 +956,113 @@ test "terminal hyperlinks require a deliberate boolean profile value" {
         try layer(t.allocator, &s, fixture);
         try t.expect(!s.terminal_links);
     }
+}
+
+test "provider retry profile defaults remain one shot and project input grants nothing" {
+    const t = std.testing;
+    const p = ProviderRetryPreferences;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(p{}, s.provider_retry);
+    try t.expectEqual(@as(?usize, 60_000), s.provider_retry.serverDelayLimit());
+    try layerScoped(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":5,\"maxRetryDelayMs\":0}}}", false);
+    try t.expectEqual(p{}, s.provider_retry);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":2,\"timeoutMs\":1250}}}");
+    try t.expectEqual(p{ .max_retries = 2 }, s.provider_retry);
+    try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetryDelayMs\":0}}}");
+    try t.expectEqual(p{ .max_retries = 2, .max_retry_delay_ms = 0 }, s.provider_retry);
+    try t.expectEqual(@as(?usize, null), s.provider_retry.serverDelayLimit());
+    try layerScoped(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":false,\"timeoutMs\":0,\"maxRetryDelayMs\":\"garbage\"}}}", false);
+    try t.expectEqual(p{ .max_retries = 2, .max_retry_delay_ms = 0 }, s.provider_retry);
+    try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":5,\"maxRetryDelayMs\":3600000}}}");
+    try t.expectEqual(p{ .max_retries = 5, .max_retry_delay_ms = 3_600_000 }, s.provider_retry);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":0}}}");
+    try t.expectEqual(p{ .max_retries = 0, .max_retry_delay_ms = 3_600_000 }, s.provider_retry);
+}
+
+test "provider retry pure admission permits only an explicitly selected fresh text request" {
+    const t = std.testing;
+    const p = ProviderRetryPreferences;
+    const base: p.OneShotRequest = .{
+        .origin = .explicit_cli_single_text,
+        .route = .exact_builtin_stateless_text,
+        .history = .fresh_no_session,
+        .media = .text_only,
+        .tools = .explicitly_disabled,
+        .agent_retry = .disabled,
+        .handling = .before_request,
+    };
+    try t.expectEqual(p.Admission.not_requested, (p{}).admit(base));
+    const selected = p{ .max_retries = 2 };
+    try t.expectEqual(p.Admission{ .one_shot = .{
+        .max_retries = 2,
+        .server_delay_limit_ms = 60_000,
+        .total_wait_limit_ms = 300_000,
+    } }, selected.admit(base));
+    const uncapped_server_delay = p{ .max_retries = 1, .max_retry_delay_ms = 0 };
+    try t.expectEqual(p.Admission{ .one_shot = .{
+        .max_retries = 1,
+        .server_delay_limit_ms = null,
+        .total_wait_limit_ms = 300_000,
+    } }, uncapped_server_delay.admit(base));
+    try t.expectEqual(p.Admission.unsupported_request, (p{ .max_retries = 6 }).admit(base));
+    try t.expectEqual(p.Admission.unsupported_request, (p{ .max_retries = 2, .max_retry_delay_ms = 3_600_001 }).admit(base));
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(.{}));
+    var unsafe = base;
+    unsafe.origin = .other;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.route = .unqualified;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.history = .existing_or_continuation;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.media = .attached;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.tools = .admitted;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.handling = .committed_output;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe.handling = .aborted;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.agent_retry = .active;
+    try t.expectEqual(p.Admission.agent_retries_enabled, selected.admit(unsafe));
+    unsafe.agent_retry = .unknown;
+    try t.expectEqual(p.Admission.agent_retries_enabled, selected.admit(unsafe));
+}
+
+test "provider retry and timeout updates refuse malformed input without partial mutation" {
+    const t = std.testing;
+    const p = ProviderRetryPreferences;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":1,\"maxRetryDelayMs\":80,\"timeoutMs\":2410}}}");
+    const prior = p{ .max_retries = 1, .max_retry_delay_ms = 80 };
+    for ([_][]const u8{ "6", "-1", "1.5", "\"2\"", "true", "null" }) |bad| {
+        const raw = try std.fmt.allocPrint(t.allocator, "{{\"retry\":{{\"provider\":{{\"maxRetries\":{s},\"timeoutMs\":900}}}}}}", .{bad});
+        defer t.allocator.free(raw);
+        try t.expectError(error.InvalidProviderRetryCount, layer(t.allocator, &s, raw));
+        try t.expectEqual(prior, s.provider_retry);
+        try t.expectEqual(@as(?usize, 2410), s.provider_timeout_ms);
+    }
+    for ([_][]const u8{ "3600001", "-1", "0.5", "\"60\"", "false", "[]", "null" }) |bad| {
+        const raw = try std.fmt.allocPrint(t.allocator, "{{\"retry\":{{\"provider\":{{\"maxRetries\":4,\"maxRetryDelayMs\":{s}}}}}}}", .{bad});
+        defer t.allocator.free(raw);
+        try t.expectError(error.InvalidProviderRetryServerDelay, layer(t.allocator, &s, raw));
+        try t.expectEqual(prior, s.provider_retry);
+        try t.expectEqual(@as(?usize, 2410), s.provider_timeout_ms);
+    }
+    try t.expectError(error.InvalidRetryProviderTimeout, layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":4,\"timeoutMs\":0}}}"));
+    try t.expectEqual(prior, s.provider_retry);
+    try t.expectEqual(@as(?usize, 2410), s.provider_timeout_ms);
 }
 
 test "bounded provider timeout comes only from the profile deadline layer" {
@@ -1397,4 +1649,63 @@ test "fullscreen scrollbar accepts only the three configured modes" {
     try t.expectError(error.InvalidFullscreenScrollbar, layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"never\"}"));
     try layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"hidden\"}");
     try t.expectEqual(@as(@TypeOf(s.transcript_scrollbar), .hidden), s.transcript_scrollbar);
+}
+
+test "provider transport preference layers only from the user profile and refuses unsupported modes" {
+    const t = std.testing;
+    var profile: Settings = .{};
+    defer profile.deinit(t.allocator);
+    try t.expectEqual(ProviderTransport.auto, profile.provider_transport);
+    try t.expect(!try profile.provider_transport.useNativeResponsesSse(true, false));
+    try layer(t.allocator, &profile, "{\"transport\":\"sse\"}");
+    try t.expect(try profile.provider_transport.useNativeResponsesSse(true, true));
+    try t.expect(!try profile.provider_transport.useNativeResponsesSse(false, false));
+    try t.expectError(error.ProviderTransportRequiresNoTools, profile.provider_transport.useNativeResponsesSse(true, false));
+
+    try layerScoped(t.allocator, &profile, "{\"transport\":\"websocket\"}", false);
+    try layerScoped(t.allocator, &profile, "{\"transport\":[\"project-only\"]}", false);
+    try t.expectEqual(ProviderTransport.sse, profile.provider_transport);
+    for ([_][]const u8{ "null", "false", "1", "\"SSE\"", "\"http\"" }) |raw| {
+        const setting = try std.fmt.allocPrint(t.allocator, "{{\"transport\":{s}}}", .{raw});
+        defer t.allocator.free(setting);
+        try t.expectError(error.InvalidProviderTransport, layer(t.allocator, &profile, setting));
+        try t.expectEqual(ProviderTransport.sse, profile.provider_transport);
+    }
+    try layer(t.allocator, &profile, "{\"transport\":\"websocket\"}");
+    try t.expectError(error.ProviderWebSocketTransportUnavailable, profile.provider_transport.useNativeResponsesSse(true, true));
+    try layer(t.allocator, &profile, "{\"transport\":\"websocket-cached\"}");
+    try t.expectError(error.ProviderWebSocketTransportUnavailable, profile.provider_transport.useNativeResponsesSse(true, true));
+    try t.expect(!try profile.provider_transport.useNativeResponsesSse(false, true));
+    try layer(t.allocator, &profile, "{\"transport\":\"auto\"}");
+    try t.expectEqual(ProviderTransport.auto, profile.provider_transport);
+}
+
+test "profile WebSocket connect budget cannot remove an independent request deadline" {
+    const t = std.testing;
+    var profile: Settings = .{};
+    defer profile.deinit(t.allocator);
+    try t.expectEqual(@as(?usize, 15_000), try profile.websocket_connect.remaining(null));
+    try t.expectEqual(@as(?usize, 600), try profile.websocket_connect.remaining(600));
+    try t.expectEqual(@as(?usize, 15_000), try profile.websocket_connect.remaining(20_000));
+    try layer(t.allocator, &profile, "{\"websocketConnectTimeoutMs\":2400,\"httpIdleTimeoutMs\":7900}");
+    try t.expectEqual(@as(?usize, 2400), try profile.websocket_connect.remaining(3000));
+    try t.expectEqual(@as(?usize, 7900), profile.http_idle_timeout_ms);
+    try layerScoped(t.allocator, &profile, "{\"websocketConnectTimeoutMs\":0}", false);
+    try layerScoped(t.allocator, &profile, "{\"websocketConnectTimeoutMs\":\"bad project input\"}", false);
+    try t.expectEqual(@as(?usize, 2400), try profile.websocket_connect.remaining(null));
+    for ([_][]const u8{ "-1", "1.2", "3600001", "\"2400\"", "\"off\"", "true", "null" }) |bad| {
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"websocketConnectTimeoutMs\":{s}}}", .{bad});
+        defer t.allocator.free(json);
+        try t.expectError(error.InvalidWebSocketConnectTimeout, layer(t.allocator, &profile, json));
+        try t.expectEqual(@as(?usize, 2400), try profile.websocket_connect.remaining(null));
+    }
+    for ([_][]const u8{ "0", "\"disabled\"" }) |raw| {
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"websocketConnectTimeoutMs\":{s}}}", .{raw});
+        defer t.allocator.free(json);
+        try layer(t.allocator, &profile, json);
+        try t.expectEqual(@as(?usize, null), try profile.websocket_connect.remaining(null));
+        try t.expectEqual(@as(?usize, 600), try profile.websocket_connect.remaining(600));
+        try t.expectError(error.ProviderConnectionDeadlineElapsed, profile.websocket_connect.remaining(0));
+        try t.expectEqual(@as(?usize, 7900), profile.http_idle_timeout_ms);
+    }
 }

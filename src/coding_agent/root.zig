@@ -27,3 +27,7 @@ pub const system_prompt = @import("system_prompt.zig");
 test {
     std.testing.refAllDecls(@This());
 }
+
+test {
+    _ = @import("model_aliases.zig");
+}

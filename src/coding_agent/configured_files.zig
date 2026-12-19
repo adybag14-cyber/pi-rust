@@ -59,6 +59,11 @@ pub fn deinit(gpa: Allocator, files: []File) void {
 const max_configured = 32;
 const max_directory_entries = 512;
 
+/// Pure shared spelling check. A matching name grants no filesystem access.
+pub fn isPortableRelativePath(path: []const u8) bool {
+    return pathValid(path, "");
+}
+
 fn pathValid(path: []const u8, suffix: []const u8) bool {
     if (path.len == 0 or path.len > 384 or !std.mem.endsWith(u8, path, suffix)) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
@@ -167,6 +172,24 @@ fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool
     // candidate: this helper is called only for an already declared file.
     return listed orelse !pattern_excluded;
 }
+
+/// Internal SDK view of the existing lexical filter. No roots, handles,
+/// reads or discovery decisions pass through this adapter.
+pub const FilterMetadata = struct {
+    pub const Pattern = NameFilter;
+    pub const Decision = Rule;
+    pub const validRelativeName = pathValid;
+    pub const sameRelativeName = sameName;
+    pub const allowsExisting = allowedByRules;
+
+    pub fn compile(raw: []const u8) ?Pattern {
+        return NameFilter.parse(raw);
+    }
+
+    pub fn matches(pattern: Pattern, path: []const u8) bool {
+        return pattern.matches(path);
+    }
+};
 
 /// For a basename from an admitted discovery directory. No re-resolution
 /// of the display path and no links, roots, alternate streams or traversal.

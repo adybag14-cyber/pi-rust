@@ -4,6 +4,7 @@ const Io = std.Io;
 const Usage = @import("../ai/usage.zig").Usage;
 const accounting = @import("accounting.zig");
 
+const usage_evidence = @import("usage_evidence.zig");
 /// Compaction keeps the source branch for navigation. Its synthetic summary
 /// and retained copies are context, not new messages or provider requests.
 pub const EntryKind = enum { message, summary, replay };
@@ -1090,6 +1091,21 @@ pub const Session = struct {
         }
         totals.finish();
         return totals;
+    }
+
+    /// Bounded numeric evidence over exactly the original rows already used
+    /// by native accounting. No content, storage, model identity, or cost.
+    pub fn usageEvidence(self: *const Session) !usage_evidence.Recorded {
+        return projectUsageEvidence(self.entries.items);
+    }
+
+    fn projectUsageEvidence(entries: []const SessionEntry) !usage_evidence.Recorded {
+        if (entries.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
+        var result: usage_evidence.Builder = .{};
+        for (entries) |*usage_row| {
+            if (usage_row.usageSource() != null) try result.add(usage_row.usage);
+        }
+        return result.finish();
     }
 
     /// Same message scope as stats(), grouped only by identity explicitly
@@ -2438,4 +2454,30 @@ test "empty active roots survive rejected prompts and cloning; legacy omitted ti
         defer topology.deinit();
         try t.expect(topology.entries[0].active);
     }
+}
+
+test "session numeric usage evidence keeps original receipts and refuses an oversized scan" {
+    const t = std.testing;
+    const rows = [_]SessionEntry{
+        .{ .id = "a", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 12, .output = 7, .cacheRead = 3, .reasoning = 0 } },
+        .{ .id = "b", .parent_id = "a", .role = "assistant", .content = "" },
+        .{ .id = "c", .parent_id = "b", .role = "tool", .content = "", .usage = .{ .input = 2, .output = 1, .cacheWrite = 4, .cacheWrite1h = 2 } },
+        .{ .id = "d", .parent_id = "c", .role = "tool", .content = "" },
+        .{ .id = "e", .parent_id = "d", .role = "assistant", .content = "", .kind = .replay, .usage = .{ .input = 99 } },
+        .{ .id = "f", .parent_id = "e", .role = "assistant", .content = "", .kind = .summary, .usage = .{ .input = 99 } },
+        .{ .id = "g", .parent_id = "f", .role = "user", .content = "", .usage = .{ .input = 99 } },
+    };
+    const result = try Session.projectUsageEvidence(&rows);
+    try t.expectEqual(@as(usize, 3), result.eligible_entries);
+    try t.expectEqual(@as(usize, 2), result.usage_entries);
+    try t.expectEqualDeep(usage_evidence.Reading{ .source = .observed, .tokens = 14 }, result.input.subtotal);
+    try t.expectEqualDeep(usage_evidence.Reading{ .source = .observed, .tokens = 8 }, result.output.subtotal);
+    try t.expectEqualDeep(usage_evidence.Reading{ .source = .observed, .tokens = 0 }, result.reasoning.subtotal);
+    try t.expectEqualDeep(usage_evidence.Reading{ .source = .observed, .tokens = 2 }, result.cache_write_1h.subtotal);
+    try t.expectEqual(@as(usize, 1), result.cache_read.ambiguous_zero_entries);
+    try t.expect(!result.input.complete and !result.reasoning.complete);
+    const excessive = try t.allocator.alloc(SessionEntry, usage_evidence.max_entries + 1);
+    defer t.allocator.free(excessive);
+    // The extent is rejected before reading any entry.
+    try t.expectError(error.UsageEvidenceTooManyEntries, Session.projectUsageEvidence(excessive));
 }

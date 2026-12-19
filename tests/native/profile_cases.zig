@@ -30,6 +30,7 @@ pub const cases = .{
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
+    .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
@@ -521,6 +522,54 @@ fn packageCommandNames(ctx: *Case, trusted: bool, expected: []const []const u8) 
         };
         try expect(count == 1);
     }
+}
+
+fn profilePackageSelection(ctx: *Case) !void {
+    const registry = "agent/packages.json";
+    const settings_file = "agent/settings.json";
+    const package_data = [_]struct { dir: []const u8, name: []const u8, prompt: []const u8, install: bool }{
+        .{ .dir = "agent/alpha", .name = "@local/profile-alpha", .prompt = "profile-alpha", .install = true },
+        .{ .dir = "agent/beta", .name = "@local/profile-beta", .prompt = "profile-beta", .install = true },
+        .{ .dir = "agent/dormant", .name = "@local/profile-dormant", .prompt = "profile-dormant", .install = false },
+        .{ .dir = "project-package", .name = "@local/project-package", .prompt = "project-package", .install = true },
+    };
+    for (package_data, 0..) |item, i| {
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/package.json", .{item.dir}), try std.fmt.allocPrint(
+            ctx.a,
+            "{{\"name\":\"{s}\"}}",
+            .{item.name},
+        ));
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/prompts/{s}.md", .{ item.dir, item.prompt }), "A synthetic package prompt.");
+        if (item.install) {
+            const source = try std.fmt.allocPrint(ctx.a, "path:./{s}", .{item.dir});
+            const args: []const []const u8 = if (i + 1 == package_data.len)
+                &.{ "install", source, "--local" }
+            else
+                &.{ "install", source };
+            _ = try ctx.pi(args, .{ .mock = false });
+        }
+    }
+    const original = try ctx.read(registry);
+    const project_registry = try ctx.read(".pi/packages.json");
+    try packageCommandNames(ctx, false, &.{ "profile-alpha", "profile-beta" });
+    try packageCommandNames(ctx, true, &.{ "profile-alpha", "profile-beta", "project-package" });
+
+    try ctx.write(settings_file, "{\"packages\":[\"./alpha\",\"./dormant\"]}");
+    try ctx.write(".pi/settings.json", "{\"packages\":[]}");
+    // The excluded registration must not reach its manifest reader.
+    try ctx.write("agent/beta/package.json", "malformed intentionally inert manifest");
+    try packageCommandNames(ctx, false, &.{"profile-alpha"});
+    try packageCommandNames(ctx, true, &.{ "profile-alpha", "project-package" });
+
+    try ctx.write(settings_file, "{\"packages\":[]}");
+    try packageCommandNames(ctx, false, &.{});
+    try packageCommandNames(ctx, true, &.{"project-package"});
+    try ctx.write(settings_file, "{\"packages\":[\"./alpha\",\"git:unavailable.invalid/fake\"]}");
+    const failed = try ctx.pi(&.{ "--mode", "rpc", "--no-session" }, .{ .input = commands, .success = false });
+    try eql("", failed.stdout);
+    try has(failed.stderr, "UnsupportedPackageSelectionSource");
+    try eql(original, try ctx.read(registry));
+    try eql(project_registry, try ctx.read(".pi/packages.json"));
 }
 
 fn configurePackage(ctx: *Case) !void {

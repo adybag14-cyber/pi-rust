@@ -81,6 +81,46 @@ const EntryFormat = enum {
     }
 };
 
+// This is a native opt-in picker view, not the default all-branch list.
+const visible_fork_max_ancestors: usize = 4096;
+const visible_fork_max_rows: usize = 256;
+const visible_fork_max_bytes: usize = 64 * 1024;
+const visible_fork_max_scanned_text: usize = 256 * 1024;
+
+fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]session.Session.ForkMessage {
+    const ForkMessage = session.Session.ForkMessage;
+    var rows: std.ArrayList(ForkMessage) = .empty;
+    errdefer rows.deinit(arena);
+    var remaining = visible_fork_max_bytes;
+    var inspect_remaining = visible_fork_max_scanned_text;
+    var steps: usize = 0;
+    var current = sess.lastEntryId();
+    while (current) |id| {
+        if (steps >= sess.entries.items.len) return error.InvalidSession;
+        if (steps == visible_fork_max_ancestors) return error.VisibleForkProjectionTooLarge;
+        steps += 1;
+        const entry = sess.entry(id) orelse return error.InvalidSession;
+        current = entry.parent_id;
+        if (entry.kind != .message or !entry.canForkBefore() or entry.content.len == 0 or entry.is_error or
+            entry.tool_call_id != null or entry.tool_calls_json != null or entry.tool_name != null) continue;
+
+        // Bound the cost even if every candidate row is omitted by the
+        // shared local login/shell presentation rule. It does not detect
+        // secrets deliberately included in otherwise ordinary user prose.
+        if (entry.content.len > inspect_remaining) return error.VisibleForkProjectionTooLarge;
+        inspect_remaining -= entry.content.len;
+        if (agent.transcript.hidden(entry) != null) continue;
+
+        if (rows.items.len == visible_fork_max_rows or entry.id.len > remaining) return error.VisibleForkProjectionTooLarge;
+        remaining -= entry.id.len;
+        if (entry.content.len > remaining) return error.VisibleForkProjectionTooLarge;
+        remaining -= entry.content.len;
+        try rows.append(arena, .{ .entryId = entry.id, .text = entry.content });
+    }
+    std.mem.reverse(ForkMessage, rows.items);
+    return rows.toOwnedSlice(arena);
+}
+
 const Entry = struct {
     type: []const u8 = "message",
     id: []const u8,
@@ -687,7 +727,14 @@ pub const Server = struct {
             const format = try EntryFormat.parse(obj);
             return req.ok(.{ .tree = try Tree.build(arena, sess, format), .leafId = nullable(sess.lastEntryId()) });
         }
-        if (eq(cmd, "get_fork_messages")) return req.ok(.{ .messages = try sess.forkMessages(arena) });
+        if (eq(cmd, "get_fork_messages")) {
+            const format = try EntryFormat.parse(obj);
+            const messages = switch (format) {
+                .native => try sess.forkMessages(arena),
+                .visible => try visibleForkMessages(arena, sess),
+            };
+            return req.ok(.{ .messages = messages });
+        }
         if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
         if (eq(cmd, "get_model_stats")) {
             var report = try sess.modelStats(arena);

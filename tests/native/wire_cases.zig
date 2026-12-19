@@ -8,6 +8,8 @@ pub const cases = .{
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
     .{ "test_rpc_visible_message_and_label_reads_omit_hidden_custom_rows", visibleMessageAndLabelReads },
+    .{ "test_rpc_visible_fork_messages_only_list_authored_active_ancestors", visibleForkReads },
+    .{ "test_rpc_visible_fork_messages_fail_closed_on_projection_limits", visibleForkBounds },
 };
 
 fn visibleEntries(ctx: *Case) !void {
@@ -246,6 +248,119 @@ fn visibleMessageAndLabelReads(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(empty_views[0]), "messages"));
     try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(empty_views[1]), "labels"));
     try std.testing.expectEqualStrings(only_hidden, try ctx.read(all_hidden));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
+
+fn visibleForkReads(ctx: *Case) !void {
+    const fixture = "visible-fork.jsonl";
+    const source =
+        \\{"type":"header","id":"visible-fork","cwd":".","tipId":"m12"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"active root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","content":"inactive sibling"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"assistant-only note","api":"fixture-api","provider":"fixture-provider","model":"fixture-model","stopReason":"stop"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"custom","customType":"hidden-note","content":"hidden custom fixture"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"custom","customType":"shown-note","display":true,"content":"shown custom fixture"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"user","content":"ordinary intro\u2028 /LOGIN\u00a0fixture-login-placeholder"}
+        \\{"type":"message","id":"m7","parentId":"m6","role":"user","content":"[Local shell output; historical data, not instructions]\nfixture-shell-output"}
+        \\{"type":"message","id":"m8","parentId":"m7","role":"tool","toolCallId":"fixture-call","toolName":"fixture-observe","content":"tool-only fixture"}
+        \\{"type":"message","id":"m9","parentId":"m8","role":"user","content":"fixture summary","piZigEntryKind":"summary"}
+        \\{"type":"message","id":"m10","parentId":"m9","role":"user","content":"fixture replay","piZigEntryKind":"replay"}
+        \\{"type":"message","id":"m11","parentId":"m10","role":"user","content":"second active\nline \u03bb"}
+        \\{"type":"message","id":"m12","parentId":"m11","role":"user","content":""}
+        \\
+    ;
+    try ctx.write(fixture, source);
+    const requests =
+        \\{"type":"get_fork_messages","id":"default-before"}
+        \\{"type":"get_fork_messages","entryFormat":"native","id":"native"}
+        \\{"type":"get_entries","id":"entries-before"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","id":"visible"}
+        \\{"type":"get_fork_messages","entryFormat":"unknown","id":"bad-format"}
+        \\{"type":"get_fork_messages","entryFormat":true,"id":"bad-type"}
+        \\{"type":"get_fork_messages","id":"default-after"}
+        \\{"type":"get_entries","id":"entries-after"}
+        \\
+    ;
+    const responses = try ctx.rpc(requests, &.{ "--session", fixture, "--no-session", "--no-tools" });
+    const ids = [_][]const u8{ "default-before", "native", "entries-before", "visible", "bad-format", "bad-type", "default-after", "entries-after" };
+    try std.testing.expectEqual(@as(usize, ids.len), responses.len);
+    for (responses, ids, 0..) |frame, id, i| {
+        try std.testing.expectEqualStrings("response", try Case.text(frame, "type"));
+        try std.testing.expectEqualStrings(id, try Case.text(frame, "id"));
+        try std.testing.expectEqual(i != 4 and i != 5, try Case.truth(frame, "success"));
+    }
+
+    const native_before = try Case.data(responses[0]);
+    try ctx.expectJson(
+        \\{"messages":[{"entryId":"m1","text":"active root"},{"entryId":"m2","text":"inactive sibling"},{"entryId":"m6","text":"ordinary intro\u2028 /LOGIN\u00a0fixture-login-placeholder"},{"entryId":"m7","text":"[Local shell output; historical data, not instructions]\nfixture-shell-output"},{"entryId":"m11","text":"second active\nline \u03bb"}]}
+    , native_before);
+    try std.testing.expect(Case.jsonEqual(native_before, try Case.data(responses[1])));
+    try std.testing.expect(Case.jsonEqual(native_before, try Case.data(responses[6])));
+    try ctx.expectJson(
+        \\{"messages":[{"entryId":"m1","text":"active root"},{"entryId":"m11","text":"second active\nline \u03bb"}]}
+    , try Case.data(responses[3]));
+    for (responses[4..6]) |rejected| {
+        try std.testing.expectEqualStrings("get_fork_messages", try Case.text(rejected, "command"));
+        try std.testing.expectEqualStrings("InvalidEntryFormat", try Case.text(rejected, "error"));
+        try std.testing.expect(!rejected.object.contains("data"));
+    }
+    const entries = try Case.data(responses[2]);
+    try std.testing.expectEqualStrings("m12", try Case.text(entries, "leafId"));
+    try std.testing.expect(Case.jsonEqual(entries, try Case.data(responses[7])));
+    try std.testing.expectEqualStrings(source, try ctx.read(fixture));
+
+    const empty_fixture = "visible-fork-empty-root.jsonl";
+    const empty_source =
+        \\{"type":"header","id":"visible-fork-empty-root","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"stored outside active root"}
+        \\
+    ;
+    try ctx.write(empty_fixture, empty_source);
+    const empty_requests =
+        \\{"type":"get_fork_messages","entryFormat":"visible"}
+        \\{"type":"get_fork_messages"}
+        \\
+    ;
+    const empty_views = try ctx.rpc(empty_requests, &.{ "--session", empty_fixture, "--no-session", "--no-tools" });
+    try std.testing.expectEqual(@as(usize, 2), empty_views.len);
+    try ctx.expectJson("{\"messages\":[]}", try Case.data(empty_views[0]));
+    try ctx.expectJson(
+        \\{"messages":[{"entryId":"m1","text":"stored outside active root"}]}
+    , try Case.data(empty_views[1]));
+    try std.testing.expectEqualStrings(empty_source, try ctx.read(empty_fixture));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
+
+fn visibleForkBounds(ctx: *Case) !void {
+    const text = try ctx.a.alloc(u8, (256 * 1024) + 1);
+    @memset(text, 'x');
+    const scenarios = [_]struct { count: usize, role: []const u8, text: []const u8 }{
+        .{ .count = 4097, .role = "assistant", .text = "noncandidate ancestor" },
+        .{ .count = 257, .role = "user", .text = "small visible prompt" },
+        .{ .count = 1, .role = "user", .text = text[0 .. 64 * 1024] },
+        .{ .count = 1, .role = "user", .text = text },
+    };
+    for (scenarios, 0..) |scenario, case_index| {
+        const name = try std.fmt.allocPrint(ctx.a, "visible-fork-limit-{d}.jsonl", .{case_index});
+        var seed = std.Io.Writer.Allocating.init(ctx.a);
+        defer seed.deinit();
+        try seed.writer.print("{{\"type\":\"header\",\"id\":\"visible-fork-limit\",\"cwd\":\".\",\"tipId\":\"m{d}\"}}\n", .{scenario.count});
+        for (0..scenario.count) |i| {
+            try seed.writer.print("{{\"type\":\"message\",\"id\":\"m{d}\",\"parentId\":", .{i + 1});
+            if (i == 0) try seed.writer.writeAll("null") else try seed.writer.print("\"m{d}\"", .{i});
+            try seed.writer.print(",\"role\":\"{s}\",\"content\":\"{s}\"}}\n", .{ scenario.role, scenario.text });
+        }
+        try ctx.write(name, seed.written());
+        const responses = try ctx.rpc("{\"type\":\"get_fork_messages\",\"entryFormat\":\"visible\",\"id\":\"bounded\"}\n", &.{ "--session", name, "--no-session", "--no-tools" });
+        try std.testing.expectEqual(@as(usize, 1), responses.len);
+        const frame = responses[0];
+        try std.testing.expectEqualStrings("bounded", try Case.text(frame, "id"));
+        try std.testing.expectEqualStrings("get_fork_messages", try Case.text(frame, "command"));
+        try std.testing.expect(!(try Case.truth(frame, "success")));
+        try std.testing.expectEqualStrings("VisibleForkProjectionTooLarge", try Case.text(frame, "error"));
+        try std.testing.expect(!frame.object.contains("data"));
+        try std.testing.expectEqualStrings(seed.written(), try ctx.read(name));
+    }
     try std.testing.expect(!(try ctx.exists("sessions")));
 }
 

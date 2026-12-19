@@ -87,5 +87,7 @@ pub const ModelClient = struct {
 };
 
 test {
+    _ = @import("websocket_frame.zig");
+    _ = @import("websocket_text.zig");
     std.testing.refAllDecls(@This());
 }

@@ -94,6 +94,12 @@ pub fn main(init: std.process.Init) !void {
     if (package_files.mode != .explicit_selectors or package_files.literal_hits != 1 or
         package_files.literal_misses != 1 or package_files.selectors.indeterminate != 1)
         return error.PackageInventoryReviewMismatch;
+    const package_filter = try pi.sdk_inspection.previewPackageResourceFilter(a, manifest_before, .prompts,
+        &.{ "prompts/one.md", "prompts/other.md", "out-of-package.md" },
+        &.{ "!prompts/*.md", "+prompts/one.md", "+out-of-package.md" });
+    const package_selection = package_filter.tally orelse return error.PackageFilterUnresolved;
+    if (package_selection.manifest_matches != 2 or package_selection.manifest_admitted != 2 or
+        package_selection.selected != 1) return error.PackageFilterPreviewMismatch;
     const package_change = try pi.sdk_inspection.reviewPackageManifestChange(a, manifest_before, manifest_after);
     if (package_change.identity != .unchanged or !package_change.scripts_changed or
         package_change.prompts.added_literals != 1 or package_change.prompts.removed_literals != 1)
@@ -152,6 +158,14 @@ pub fn main(init: std.process.Init) !void {
     var added = try session.getEntriesSince(a, cursor.entry.id);
     defer added.deinit();
     if (added.entries.len != 2 or !std.mem.eql(u8, added.entries[1].content, second.final_text)) return error.CursorMismatch;
+    const recorded_evidence = try session.usageEvidence();
+    if (recorded_evidence.eligible_entries != 2 or recorded_evidence.usage_entries != 0 or
+        recorded_evidence.input.subtotal.source != .unavailable or recorded_evidence.input.subtotal.tokens != null)
+        return error.ExpectedUnavailableUsageEvidence;
+    const planned_evidence = pi.sdk.projectContextUsageEvidence(try session.contextUsage());
+    if (planned_evidence.observed_anchor.source != .unavailable or planned_evidence.planning_estimate.source != .estimated or
+        (planned_evidence.planning_estimate.tokens orelse 0) == 0)
+        return error.ExpectedLocalUsageEstimate;
     const stats = try session.stats();
     if (stats.totalMessages != 4 or stats.sessionFile != null) return error.SessionMismatch;
 
