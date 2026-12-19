@@ -122,6 +122,37 @@ pub const ProviderTransport = enum {
     }
 };
 
+// Profile preference for a future connect phase; it cannot open or prolong
+// any connection, change HTTP inactivity or disable an outer request timer.
+pub const WebSocketConnectBudget = struct {
+    pub const default_ms: usize = 15_000;
+    pub const max_ms: usize = 3_600_000;
+
+    timeout_ms: ?usize = default_ms,
+
+    fn parse(value: std.json.Value) !WebSocketConnectBudget {
+        const ms: ?usize = switch (value) {
+            .integer => if (value.integer == 0)
+                null
+            else if (value.integer > 0 and value.integer <= max_ms)
+                @intCast(value.integer)
+            else
+                return error.InvalidWebSocketConnectTimeout,
+            .string => if (std.mem.eql(u8, value.string, "disabled")) null else return error.InvalidWebSocketConnectTimeout,
+            else => return error.InvalidWebSocketConnectTimeout,
+        };
+        return .{ .timeout_ms = ms };
+    }
+
+    pub fn remaining(self: WebSocketConnectBudget, outer_ms: ?usize) !?usize {
+        if (outer_ms) |outer| {
+            if (outer == 0) return error.ProviderConnectionDeadlineElapsed;
+            return @min(self.timeout_ms orelse outer, outer);
+        }
+        return self.timeout_ms;
+    }
+};
+
 pub const QuietStartup = enum { full, header, quiet };
 pub const NoticeSettings = @import("notices.zig").Preferences;
 
@@ -364,6 +395,7 @@ pub const Settings = struct {
     provider_timeout_ms: ?usize = null,
     provider_retry: ProviderRetryPreferences = .{},
     provider_transport: ProviderTransport = .auto,
+    websocket_connect: WebSocketConnectBudget = .{},
     http_idle_timeout_ms: ?usize = @import("../ai/transport.zig").default_http_idle_timeout_ms,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
@@ -672,6 +704,9 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     }
     if (profile_deadline) if (obj.get("transport")) |transport| {
         s.provider_transport = try ProviderTransport.parse(transport);
+    };
+    if (profile_deadline) if (obj.get("websocketConnectTimeoutMs")) |connect| {
+        s.websocket_connect = try WebSocketConnectBudget.parse(connect);
     };
     if (profile_deadline) if (obj.get("httpIdleTimeoutMs")) |idle| {
         s.http_idle_timeout_ms = switch (idle) {
@@ -1643,4 +1678,34 @@ test "provider transport preference layers only from the user profile and refuse
     try t.expect(!try profile.provider_transport.useNativeResponsesSse(false, true));
     try layer(t.allocator, &profile, "{\"transport\":\"auto\"}");
     try t.expectEqual(ProviderTransport.auto, profile.provider_transport);
+}
+
+test "profile WebSocket connect budget cannot remove an independent request deadline" {
+    const t = std.testing;
+    var profile: Settings = .{};
+    defer profile.deinit(t.allocator);
+    try t.expectEqual(@as(?usize, 15_000), try profile.websocket_connect.remaining(null));
+    try t.expectEqual(@as(?usize, 600), try profile.websocket_connect.remaining(600));
+    try t.expectEqual(@as(?usize, 15_000), try profile.websocket_connect.remaining(20_000));
+    try layer(t.allocator, &profile, "{\"websocketConnectTimeoutMs\":2400,\"httpIdleTimeoutMs\":7900}");
+    try t.expectEqual(@as(?usize, 2400), try profile.websocket_connect.remaining(3000));
+    try t.expectEqual(@as(?usize, 7900), profile.http_idle_timeout_ms);
+    try layerScoped(t.allocator, &profile, "{\"websocketConnectTimeoutMs\":0}", false);
+    try layerScoped(t.allocator, &profile, "{\"websocketConnectTimeoutMs\":\"bad project input\"}", false);
+    try t.expectEqual(@as(?usize, 2400), try profile.websocket_connect.remaining(null));
+    for ([_][]const u8{ "-1", "1.2", "3600001", "\"2400\"", "\"off\"", "true", "null" }) |bad| {
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"websocketConnectTimeoutMs\":{s}}}", .{bad});
+        defer t.allocator.free(json);
+        try t.expectError(error.InvalidWebSocketConnectTimeout, layer(t.allocator, &profile, json));
+        try t.expectEqual(@as(?usize, 2400), try profile.websocket_connect.remaining(null));
+    }
+    for ([_][]const u8{ "0", "\"disabled\"" }) |raw| {
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"websocketConnectTimeoutMs\":{s}}}", .{raw});
+        defer t.allocator.free(json);
+        try layer(t.allocator, &profile, json);
+        try t.expectEqual(@as(?usize, null), try profile.websocket_connect.remaining(null));
+        try t.expectEqual(@as(?usize, 600), try profile.websocket_connect.remaining(600));
+        try t.expectError(error.ProviderConnectionDeadlineElapsed, profile.websocket_connect.remaining(0));
+        try t.expectEqual(@as(?usize, 7900), profile.http_idle_timeout_ms);
+    }
 }
