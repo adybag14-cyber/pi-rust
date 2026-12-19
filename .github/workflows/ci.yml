@@ -35,6 +35,20 @@ jobs:
       - name: Zig version
         run: zig version
 
+      - name: Diagnose the exact package selection formatter failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          source=src/coding_agent/package_selection.zig
+          if zig fmt --check "$source"; then exit 0; fi
+          mkdir -p .zig-cache
+          canonical="$(mktemp "$PWD/.zig-cache/package-selection-format.XXXXXX")"
+          zig fmt --stdin < "$source" > "$canonical"
+          difference=0
+          git -c color.ui=never --no-pager diff --no-index --no-ext-diff --unified=3 -- "$source" "$canonical" || difference=$?
+          [[ "$difference" == 1 ]]
+          exit 1
+
       - name: Build, test, and check with Python blocked
         shell: bash
         run: |
