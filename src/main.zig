@@ -757,7 +757,7 @@ fn start(init: std.process.Init) !void {
     }
     if (startup != .quiet) try tui.render.printLine(io, "Type a prompt and press Enter. Commands: /help /quit /session /paste");
 
-    var foreground = tui.input.Foreground{ .reader = prompt_reader };
+    var foreground = tui.input.Foreground{ .reader = prompt_reader, .interrupts = &keymap.interrupts };
     if (fullscreen and provider != .mock) {
         agent_cfg.request_monitor = foreground.monitor();
         try tui.render.printLine(io, "Press Ctrl+C first while waiting for a model to cancel that request.");

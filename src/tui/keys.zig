@@ -634,6 +634,41 @@ pub const TranscriptBindings = struct {
     }
 };
 
+/// Optional foreground-only cancellation aliases. Raw Ctrl+C is reserved
+/// and always remains available; this map is not an editor or picker action.
+pub const InterruptBindings = struct {
+    functions: [11]bool = @splat(false),
+
+    fn assign(self: *InterruptBindings, key: Key) !void {
+        const raw = @intFromEnum(key);
+        if (raw < @intFromEnum(Key.f2) or raw > @intFromEnum(Key.f12)) return error.UnknownInterruptKey;
+        const entry = &self.functions[raw - @intFromEnum(Key.f2)];
+        if (entry.*) return error.DuplicateInterruptKey;
+        entry.* = true;
+    }
+
+    pub fn accepts(self: InterruptBindings, number: u8) bool {
+        return number >= 2 and number <= 12 and self.functions[number - 2];
+    }
+
+    /// Only a complete event at the front of the unread input can interrupt.
+    /// Partial sequences, a bracketed-paste start and typed text stay intact.
+    pub fn prefix(self: InterruptBindings, bytes: []const u8) ?usize {
+        if (bytes.len != 0 and bytes[0] == 3) return 1;
+        const sequences = [_]struct { u8, []const u8 }{
+            .{ 2, "\x1bOQ" },    .{ 3, "\x1bOR" },    .{ 4, "\x1bOS" },
+            .{ 2, "\x1b[12~" },  .{ 3, "\x1b[13~" },  .{ 4, "\x1b[14~" },
+            .{ 5, "\x1b[15~" },  .{ 6, "\x1b[17~" },  .{ 7, "\x1b[18~" },
+            .{ 8, "\x1b[19~" },  .{ 9, "\x1b[20~" },  .{ 10, "\x1b[21~" },
+            .{ 11, "\x1b[23~" }, .{ 12, "\x1b[24~" },
+        };
+        for (sequences) |event| {
+            if (self.accepts(event[0]) and std.mem.startsWith(u8, bytes, event[1])) return event[1].len;
+        }
+        return null;
+    }
+};
+
 /// The implicit keymap belongs only to the selected user profile.
 pub const Source = union(enum) {
     none,
@@ -665,6 +700,7 @@ pub const Bindings = struct {
     tree_keys: TreeBindings = .{},
     scope_keys: ModelScopeBindings = .{},
     startup_saves: StartupSaveBindings = .{},
+    interrupts: InterruptBindings = .{},
     picker_moves: PickerMoveBindings = .{},
     transcript_moves: TranscriptBindings = .{},
 
@@ -720,6 +756,15 @@ pub const Bindings = struct {
                 const action = self.transcript_moves.get(key) orelse continue;
                 try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
             }
+        }
+        var interrupt_heading = false;
+        for (2..13) |number| {
+            if (!self.interrupts.accepts(@intCast(number))) continue;
+            if (!interrupt_heading) {
+                try result.writer.writeAll("\n  Waiting on a model request (Ctrl+C still works):");
+                interrupt_heading = true;
+            }
+            try result.writer.print("\n    f{d} -> app.interrupt", .{number});
         }
         return result.toOwnedSlice();
     }
@@ -798,9 +843,11 @@ pub const Bindings = struct {
             const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
             const scope_action = std.meta.stringToEnum(ModelScopeAction, field.key_ptr.*);
             const startup_save = std.meta.stringToEnum(StartupSave, field.key_ptr.*);
+            const interrupt_action = std.mem.eql(u8, field.key_ptr.*, "app.interrupt");
             const picker_move = std.meta.stringToEnum(PickerMove, field.key_ptr.*);
             const transcript = std.meta.stringToEnum(TranscriptMotion, field.key_ptr.*);
-            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and startup_save == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
+            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and
+                startup_save == null and !interrupt_action and picker_move == null and transcript == null) return error.UnknownEditorAction;
             if (transcript) |motion| {
                 for (&result.transcript_moves.values) |*entry| {
                     if (entry.* == motion) entry.* = null;
@@ -851,6 +898,10 @@ pub const Bindings = struct {
                 };
                 if (startup_save) |binding| {
                     try result.startup_saves.assign(binding, key);
+                    continue;
+                }
+                if (interrupt_action) {
+                    try result.interrupts.assign(key);
                     continue;
                 }
                 if (resume_action) |toggle| {
@@ -1030,6 +1081,29 @@ test "message-copy bindings do not reassign raw cancel, selection or tree action
     try t.expectError(error.UnknownMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"ctrl+p\"}"));
     try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"f8\",\"tui.select.confirm\":\"f8\"}"));
     try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"f8\",\"app.message.copy\":\"f8\"}"));
+}
+
+test "foreground interrupt aliases are explicit and never replace fixed control input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults_map: Bindings = .{};
+    try t.expect(defaults_map.interrupts.prefix("\x1b[18~") == null);
+    const custom = try Bindings.parse(a, "{\"app.interrupt\":[\"f2\",\"f7\",\"f12\"],\"pi.help\":\"f7\"}");
+    try t.expectEqualStrings("/help", custom.lookup(.f7).?);
+    try t.expectEqual(@as(?usize, 1), custom.interrupts.prefix("\x03later"));
+    try t.expectEqual(@as(?usize, 3), custom.interrupts.prefix("\x1bOQlater"));
+    try t.expectEqual(@as(?usize, 5), custom.interrupts.prefix("\x1b[18~later"));
+    try t.expectEqual(@as(?usize, 5), custom.interrupts.prefix("\x1b[24~"));
+    for ([_][]const u8{ "", "\x1b", "\x1b[18", "\x1b[18;2~", "\x1b[19~", "draft\x1b[18~", "\x1b[200~\x1b[18~\x1b[201~" }) |bytes|
+        try t.expect(custom.interrupts.prefix(bytes) == null);
+    try t.expectError(error.DuplicateInterruptKey, Bindings.parse(a, "{\"app.interrupt\":[\"f2\",\"f2\"]}"));
+    try t.expectError(error.UnknownInterruptKey, Bindings.parse(a, "{\"app.interrupt\":\"up\"}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.interrupt\":\"ctrl+c\"}"));
+    const disabled = try Bindings.parse(a, "{\"app.interrupt\":[]}");
+    try t.expectEqual(@as(?usize, 1), disabled.interrupts.prefix("\x03"));
+    try t.expect(disabled.interrupts.prefix("\x1bOQ") == null);
 }
 
 test "startup save bindings are explicit, selector-local, distinct from confirm and cancel" {

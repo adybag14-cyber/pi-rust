@@ -33,6 +33,7 @@ pub const cases = .{
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
+    .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
@@ -1705,6 +1706,15 @@ fn rawEditor(ctx: *Case) !void {
 }
 
 fn cancelStream(ctx: *Case) !void {
+    return cancelStreamWithKey(ctx, "\x03");
+}
+
+fn interruptAlias(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"app.interrupt\":\"f7\"}");
+    return cancelStreamWithKey(ctx, "\x1b[18~");
+}
+
+fn cancelStreamWithKey(ctx: *Case, cancel_key: []const u8) !void {
     var gate: Endpoint.Gate = .{};
     const replies = [_]Endpoint.Reply{
         .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"tentative\"},\"finish_reason\":null}]}\r\n\r\n", .wait_gate = &gate, .gate_ms = 7000, .extra_length = 50 },
@@ -1724,7 +1734,7 @@ fn cancelStream(ctx: *Case) !void {
         .stage_timeout_ms = 4000,
         .stages = &.{
             .{ .keys = "discard me\r" },
-            .{ .wait_for = .{ .saw = "tentative" }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = "tentative" }, .keys = cancel_key },
             .{ .wait_for = .{ .saw = "Model request cancelled." }, .keys = "keep this\r", .release = &gate.released },
             .{ .wait_for = .{ .saw = "recovered" }, .keys = "/quit\r" },
         },
