@@ -469,7 +469,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     while (remaining > 0) {
         remaining -= 1;
         const e = entries[remaining];
-        if (e.kind == .summary or !eq(e.role, "user")) continue;
+        if (!e.canForkBefore()) continue;
         const text = if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
         try labels.append(a, try std.fmt.allocPrint(a, "{s}{s} {s} {s}  {s}", .{
             if (eq(e.id, active)) "* " else "  ", preview(e.id), preview(e.role), preview(e.label orelse ""), text,
@@ -479,9 +479,8 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     const chosen = try selectFlat(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0) orelse return .handled;
     const entry = entries[indices.items[chosen]];
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
-    const text = try ctx.gpa.dupe(u8, entry.content);
+    const text = try store.forkBefore(ctx.io, ctx.gpa, entry.id);
     errdefer ctx.gpa.free(text);
-    try store.switchTo(ctx.io, .{ .branch = entry.parent_id });
     try render.printLine(ctx.io, "Forked. Edit the literal draft; Enter sends, Ctrl+C discards.");
     return .{ .switched = text };
 }

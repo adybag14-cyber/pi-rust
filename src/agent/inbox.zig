@@ -37,6 +37,11 @@ pub const Snapshot = struct {
     followUp: []const []const u8,
 };
 
+pub const VersionedSnapshot = struct {
+    revision: u64,
+    pending: Snapshot,
+};
+
 const Channel = struct {
     pending: List = .empty,
     mode: Mode = .@"one-at-a-time",
@@ -59,6 +64,9 @@ pub const Inbox = struct {
     steering: Channel = .{},
     follow: Channel = .{},
     bytes: usize = 0,
+    // Read and changed only under mu, as part of the very same state
+    // transition whose text may be copied for local RPC clients.
+    revision: u64 = 0,
     active: std.atomic.Value(bool) = .init(false),
     canceled: std.atomic.Value(bool) = .init(false),
     retrying: std.atomic.Value(bool) = .init(false),
@@ -75,6 +83,7 @@ pub const Inbox = struct {
         self.* = undefined;
     }
     fn discard(self: *Inbox) void {
+        if (self.len() != 0) self.revision +|= 1;
         self.steering.discard(self.gpa);
         self.follow.discard(self.gpa);
         self.bytes = 0;
@@ -185,6 +194,7 @@ pub const Inbox = struct {
         errdefer media.free(self.gpa, copy);
         try self.channel(kind).pending.append(self.gpa, .{ .text = owned, .images = copy });
         self.bytes += amount;
+        self.revision +|= 1;
     }
     pub fn clear(self: *Inbox) void {
         self.mu.lockUncancelable(self.io);
@@ -197,6 +207,18 @@ pub const Inbox = struct {
         const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
         if (discard_after_copy) self.discard();
         return result;
+    }
+
+    /// Copy a coherent text-only view if the queue has changed. This never
+    /// serializes images, and the caller does I/O after the queue lock is free.
+    pub fn snapshotSince(self: *Inbox, arena: Allocator, revision: u64) !?VersionedSnapshot {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.revision == revision) return null;
+        return .{
+            .revision = self.revision,
+            .pending = .{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) },
+        };
     }
 
     /// Steering is delivered after a complete batch of tool results. Follow-up
@@ -217,9 +239,40 @@ pub const Inbox = struct {
             item.* = selected.pending.orderedRemove(0);
             self.bytes -= item.size();
         }
+        self.revision +|= 1;
         return .{ .allocator = self.gpa, .items = batch };
     }
 };
+
+test "queue versions capture only real changes and copy ordered text without ownership leaks" {
+    const t = std.testing;
+    var queue = Inbox{ .gpa = t.allocator, .io = t.io };
+    defer queue.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expect(try queue.snapshotSince(a, 0) == null);
+    queue.begin(0);
+    defer queue.finish();
+    try queue.push(.steer, "first", true);
+    try queue.push(.followUp, "last", true);
+    const both = (try queue.snapshotSince(a, 0)).?;
+    try t.expectEqual(@as(u64, 2), both.revision);
+    try t.expectEqualStrings("first", both.pending.steering[0]);
+    try t.expectEqualStrings("last", both.pending.followUp[0]);
+    try t.expect(try queue.snapshotSince(a, both.revision) == null);
+    const batch = (try queue.pop(false)).?;
+    defer batch.deinit();
+    const follow = (try queue.snapshotSince(a, both.revision)).?;
+    try t.expectEqual(@as(usize, 0), follow.pending.steering.len);
+    try t.expectEqualStrings("last", follow.pending.followUp[0]);
+    try t.expect(queue.abort());
+    const cleared = (try queue.snapshotSince(a, follow.revision)).?;
+    try t.expectEqual(@as(usize, 0), cleared.pending.followUp.len);
+    try t.expectEqualStrings("first", both.pending.steering[0]); // Copies survive queue mutation.
+    queue.clear();
+    try t.expect(try queue.snapshotSince(a, cleared.revision) == null);
+}
 
 test "steering precedes follow-up, drains by mode, clear copies into request memory" {
     const a = std.testing.allocator;

@@ -126,6 +126,12 @@ pub const SessionEntry = struct {
     /// Provider-specific opaque replay data. Never saved, exported or sent over RPC.
     continuation: ?[]const u8 = null,
 
+    /// A compacted replay can still be a valid explicit branch anchor.
+    /// Discovery lists only the original authored copy of a user message.
+    pub fn canForkBefore(self: *const SessionEntry) bool {
+        return self.kind != .summary and std.mem.eql(u8, self.role, "user");
+    }
+
     pub fn hiddenCustom(self: *const SessionEntry) bool {
         return !self.display and std.mem.eql(u8, self.role, "custom");
     }
@@ -450,6 +456,15 @@ pub const Session = struct {
         const copy = try self.gpa.dupe(u8, path);
         if (self.parent_session) |p| self.gpa.free(p);
         self.parent_session = copy;
+        self.dirty = true;
+    }
+
+    /// Rebind only a newly created local copy to the actual invoking
+    /// project. Archival cwd stays inert; this never changes process cwd.
+    fn rebindCopyToProject(self: *Session, cwd: []const u8) !void {
+        const copy = try self.gpa.dupe(u8, cwd);
+        self.gpa.free(self.cwd);
+        self.cwd = copy;
         self.dirty = true;
     }
 
@@ -1097,7 +1112,7 @@ pub const Session = struct {
         var entries: std.ArrayList(ForkMessage) = .empty;
         errdefer entries.deinit(a);
         for (self.entries.items) |e| {
-            if (e.kind == .message and std.mem.eql(u8, e.role, "user") and e.content.len > 0) {
+            if (e.kind == .message and e.canForkBefore() and e.content.len > 0) {
                 try entries.append(a, .{ .entryId = e.id, .text = e.content });
             }
         }
@@ -1669,6 +1684,10 @@ pub const Store = struct {
                 var loaded = try Session.load(gpa, io, path);
                 errdefer loaded.deinit();
                 if (!std.mem.eql(u8, id, loaded.id)) return error.SessionChanged;
+                // Exact IDs are local to the current project. An explicit
+                // shared store still has one slot per ID, so a collision
+                // must not resume another project's work or create a duplicate.
+                if (!sameProject(loaded.cwd, cwd)) return error.SessionProjectMismatch;
                 // An upstream archive cannot be updated in place; choose a
                 // fresh --session-id and --fork the source explicitly.
                 if (loaded.foreign_source) return error.ForeignSessionIdNeedsFork;
@@ -1683,6 +1702,7 @@ pub const Store = struct {
             defer loaded.deinit();
             var cloned = try loaded.fork(gpa, id);
             errdefer cloned.deinit();
+            try cloned.rebindCopyToProject(cwd);
             if (opts.persist) try cloned.setParent(path);
             state.session.deinit();
             state.session = cloned;
@@ -1785,13 +1805,29 @@ pub const Store = struct {
     pub const Destination = union(enum) {
         fresh: []const u8,
         linked: struct { cwd: []const u8, parent: []const u8 },
-        clone,
+        clone, // Whole tree (native backup/copy semantics).
+        clone_active, // Pi-style copy of the current branch.
         branch: ?[]const u8,
         import_file: []const u8,
         archive: *const Session,
     };
 
     pub fn switchTo(self: *Store, io: Io, target: Destination) !void {
+        // Reject an empty active branch or a missing explicit anchor before
+        // writing any file. A null branch anchor instead means fork at root.
+        switch (target) {
+            .clone_active => if (self.session.lastEntryId() == null) return error.EmptySession,
+            .branch => |tip| if (tip) |id| {
+                if (self.session.entry(id) == null) return error.UnknownEntry;
+            },
+            else => {},
+        }
+        // A clean handle's save is a no-op. Validate its source too when
+        // copying, so a second writer's new bytes cannot be silently ignored.
+        if (!self.session.dirty) switch (target) {
+            .clone, .clone_active, .branch => try self.ensureCurrent(io),
+            else => {},
+        };
         try self.save(io);
         const gpa = self.session.gpa;
         const id = try generateSessionId(gpa, io);
@@ -1800,6 +1836,7 @@ pub const Store = struct {
             .fresh => |cwd| try Session.init(gpa, id, cwd),
             .linked => |link| try Session.init(gpa, id, link.cwd),
             .clone => try self.session.fork(gpa, id),
+            .clone_active => try self.session.forkThrough(gpa, id, self.session.lastEntryId().?),
             .archive => |archive| try archive.fork(gpa, id),
             .branch => |tip| try self.session.forkThrough(gpa, id, tip),
             .import_file => |path| blk: {
@@ -1812,7 +1849,7 @@ pub const Store = struct {
         switch (target) {
             .linked => |link| try s.setParent(link.parent),
             .import_file => |path| if (self.path != null) try s.setParent(path),
-            .clone, .branch => if (self.exists) {
+            .clone, .clone_active, .branch => if (self.exists) {
                 if (self.path) |p| try s.setParent(p);
             },
             .archive => {
@@ -1827,6 +1864,18 @@ pub const Store = struct {
         var candidate = Store{ .session = s, .path = new_path, .dir = self.dir };
         try candidate.save(io);
         self.swap(candidate.session, new_path, candidate.exists);
+    }
+
+    /// Validate one explicit user anchor and copy its text before replacing
+    /// the store. A caller must decide how to display/edit the returned data;
+    /// this operation never interprets it as an instruction or sends it.
+    pub fn forkBefore(self: *Store, io: Io, a: std.mem.Allocator, entry_id: []const u8) ![]u8 {
+        const entry = self.session.entry(entry_id) orelse return error.UnknownEntry;
+        if (!entry.canForkBefore()) return error.ExpectedUserEntry;
+        const text = try a.dupe(u8, entry.content);
+        errdefer a.free(text);
+        try self.switchTo(io, .{ .branch = entry.parent_id });
+        return text;
     }
 
     /// Accept ownership only on success. In particular, if the source file
@@ -2142,6 +2191,53 @@ test "session selector handles big histories, ambiguous prefixes, and external e
     var on_disk = try Session.load(gpa, io, path_b);
     defer on_disk.deinit();
     try std.testing.expectEqualStrings("thread two", on_disk.name);
+}
+
+test "fork and active clone refuse a stale file without changing the visible session" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try Store.open(a, io, dir, dir, .{ .session_id = "parent" });
+    defer store.deinit();
+    try store.session.setName("original title");
+    _ = try store.session.appendMessage(null, "user", "/literal old question", null, null);
+    _ = try store.session.appendMessage("m1", "assistant", "reply", null, null);
+    try store.save(io);
+
+    const source = try a.dupe(u8, store.path.?);
+    defer a.free(source);
+    var other = try Session.load(a, io, source);
+    defer other.deinit();
+    try other.setName("externally saved title");
+    try other.save(io, source);
+    const external = try Session.readBytes(a, io, source);
+    defer a.free(external);
+
+    try std.testing.expectError(error.ExpectedUserEntry, store.forkBefore(io, a, "m2"));
+    try std.testing.expectError(error.UnknownEntry, store.forkBefore(io, a, "missing"));
+    try std.testing.expectError(error.SessionChanged, store.forkBefore(io, a, "m1"));
+    try std.testing.expectError(error.SessionChanged, store.switchTo(io, .clone_active));
+    try std.testing.expectEqualStrings(source, store.path.?);
+    try std.testing.expectEqualStrings("original title", store.session.name);
+    try std.testing.expectEqualStrings("m2", store.session.lastEntryId().?);
+    const old_only = try listSessions(a, io, dir);
+    defer freeSessions(a, old_only);
+    try std.testing.expectEqual(@as(usize, 1), old_only.len);
+
+    try store.resumeSession(io, source);
+    const draft = try store.forkBefore(io, a, "m1");
+    defer a.free(draft);
+    try std.testing.expectEqualStrings("/literal old question", draft);
+    try std.testing.expectEqualStrings("externally saved title", store.session.name);
+    try std.testing.expectEqualStrings(source, store.session.parent_session.?);
+    try std.testing.expect(store.session.lastEntryId() == null);
+    try std.testing.expectEqual(@as(usize, 0), store.session.entries.items.len);
+    const source_after = try Session.readBytes(a, io, source);
+    defer a.free(source_after);
+    try std.testing.expectEqualStrings(external, source_after);
 }
 
 test "parser rejects corrupt trees and recovers legacy missing sequence" {

@@ -17,7 +17,57 @@ pub const cases = .{
     .{ "test_rpc_following_tool_turn_opens_before_retry_or_rejection", following },
     .{ "test_typed_rpc_turns_and_tree", typed },
     .{ "test_rpc_settled_is_opted_in_and_only_replies_to_started_prompts", settledBlocking },
+    .{ "test_rpc_queue_events_publish_ordered_text_snapshots_on_mutations_only", queueChanges },
 };
+
+fn expectQueue(frame: Json, steer: []const []const u8, follow: []const []const u8) !void {
+    try expect(frame == .object and frame.object.count() == 3);
+    try eql("queue_update", try text(frame, "type"));
+    const left = try field(frame, "steering");
+    const right = try field(frame, "followUp");
+    try expect(left == .array and right == .array);
+    try expect(left.array.items.len == steer.len and right.array.items.len == follow.len);
+    for (left.array.items, steer) |value, expected| {
+        try expect(value == .string);
+        try eql(expected, value.string);
+    }
+    for (right.array.items, follow) |value, expected| {
+        try expect(value == .string);
+        try eql(expected, value.string);
+    }
+}
+
+fn queueChanges(ctx: *Case) !void {
+    try ctx.answers(&.{ "base fixture reply", "drained fixture reply" });
+    const input =
+        \\{"id":"s","type":"steer","message":"first pending"}
+        \\{"id":"f","type":"follow_up","message":"last pending"}
+        \\{"id":"peek","type":"get_queue"}
+        \\{"id":"drop","type":"clear_queue"}
+        \\{"id":"empty","type":"clear_queue"}
+        \\{"id":"tail","type":"follow_up","message":"deliver after current input"}
+        \\{"id":"run","type":"prompt","message":"ordinary fixture"}
+        \\{"id":"read","type":"get_queue"}
+        \\
+    ;
+    const baseline = try ctx.rpc(input, &.{});
+    try expect((try ctx.pick(baseline, "type", "queue_update")).len == 0);
+    const frames = try ctx.rpc(input, &.{ "--rpc-queue-events", "--rpc-settled-events" });
+    const notices = try ctx.pick(frames, "type", "queue_update");
+    try expect(notices.len == 5);
+    try expectQueue(notices[0], &.{"first pending"}, &.{});
+    try expectQueue(notices[1], &.{"first pending"}, &.{"last pending"});
+    try expectQueue(notices[2], &.{}, &.{});
+    try expectQueue(notices[3], &.{}, &.{"deliver after current input"});
+    try expectQueue(notices[4], &.{}, &.{});
+    const clear = try ctx.pick(frames, "id", "drop");
+    try expect(clear.len == 1);
+    const clear_data = try Case.data(clear[0]);
+    try eql("first pending", (try at(try field(clear_data, "steering"), 0)).string);
+    try eql("last pending", (try at(try field(clear_data, "followUp"), 0)).string);
+    const end = try ctx.pick(frames, "type", "agent_settled");
+    try expect(end.len == 1 and !(try truth(end[0], "aborted")));
+}
 
 fn settledBlocking(ctx: *Case) !void {
     try ctx.answers(&.{"bounded offline reply"});

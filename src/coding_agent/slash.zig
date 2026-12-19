@@ -53,7 +53,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
             \\  /help /quit /exit /session [models|history|browse] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
-            \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone
+            \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone [--all-branches]
             \\  /backup <new.jsonl> /import <path> /import-copy <path>
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
@@ -243,11 +243,17 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "fork") or std.mem.eql(u8, cmd, "clone")) {
         const store = ctx.store orelse return error.NoSessionStore;
         const is_clone = std.mem.eql(u8, cmd, "clone");
-        const target: session_mod.Store.Destination = if (is_clone)
-            .clone
-        else
-            .{ .branch = if (arg.len > 0) arg else ctx.sess.lastEntryId() };
+        const target: session_mod.Store.Destination = if (is_clone) blk: {
+            if (arg.len == 0) break :blk .clone_active;
+            if (std.mem.eql(u8, arg, "--all-branches")) break :blk .clone;
+            try tui_render.printLine(ctx.io, "Usage: /clone [--all-branches]");
+            return .handled;
+        } else .{ .branch = if (arg.len > 0) arg else ctx.sess.lastEntryId() };
         store.switchTo(ctx.io, target) catch |err| switch (err) {
+            error.EmptySession => {
+                try tui_render.printLine(ctx.io, "No active branch to clone. Use /clone --all-branches to retain other branches.");
+                return .handled;
+            },
             error.UnknownEntry => {
                 try tui_render.printLine(ctx.io, "Unknown entry. Use /tree to list entry IDs.");
                 return .handled;
