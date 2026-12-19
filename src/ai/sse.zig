@@ -49,6 +49,16 @@ fn indexOf(obj: Value, key: []const u8) !usize {
 fn array(v: Value) ![]const Value {
     return if (v == .array) v.array.items else error.InvalidStream;
 }
+fn completeChatUsage(raw: ?Value) bool {
+    const usage = raw orelse return false;
+    const input = get(usage, "prompt_tokens") orelse return false;
+    const output = get(usage, "completion_tokens") orelse return false;
+    const total = get(usage, "total_tokens") orelse return false;
+    if (input != .integer or input.integer < 0 or output != .integer or output.integer < 0 or
+        total != .integer or total.integer < 0) return false;
+    return @as(u64, @intCast(input.integer)) + @as(u64, @intCast(output.integer)) ==
+        @as(u64, @intCast(total.integer));
+}
 
 const Fragment = struct {
     id: []const u8 = "",
@@ -99,7 +109,7 @@ const Decoder = struct {
         const choices = try array(try field(obj, "choices"));
         if (choices.len == 0) {
             if (self.cfg.chat_terminal_usage_at_eof and self.stopped)
-                self.chat_terminal_usage_seen = reported_usage != null;
+                self.chat_terminal_usage_seen = reported_usage != null and completeChatUsage(get(obj, "usage"));
             return;
         }
         if (self.stopped or choices.len != 1) return error.InvalidStream;
@@ -489,6 +499,11 @@ test "Ant Ling can finish at EOF only after a stopped text choice and complete u
     try std.testing.expectError(error.IncompleteStream, read(gpa, &early_usage, cfg));
     var wrong_shape = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20}}\n\n");
     try std.testing.expectError(error.IncompleteStream, read(gpa, &wrong_shape, cfg));
+
+    var inferred_total = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &inferred_total, cfg));
+    var inconsistent_total = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":29}}\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &inconsistent_total, cfg));
 
     var standard_marker = Io.Reader.fixed(stopped ++ "data: [DONE]\n\n");
     var with_marker = try read(gpa, &standard_marker, cfg);
