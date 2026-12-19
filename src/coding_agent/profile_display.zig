@@ -29,7 +29,16 @@ pub const Field = enum {
     cache_notice,
     compaction_notice,
     collapse_changelog,
+    steer_policy,
+    follow_up_policy,
+    local_compaction,
+    compaction_reserve,
+    compaction_recent,
+    compaction_context,
 };
+
+pub const display_fields = std.meta.tags(Field)[0..@intFromEnum(Field.steer_policy)];
+pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..];
 
 pub const Choice = struct {
     label: []const u8,
@@ -99,6 +108,25 @@ pub fn spec(field: Field) Spec {
         .cache_notice => .{ .label = "Reported cache-drop notices", .key = "cacheMisses", .section = "notices", .choices = &on_off },
         .compaction_notice => .{ .label = "Local compaction notices", .key = "compactionCosts", .section = "notices", .choices = &on_off },
         .collapse_changelog => .{ .label = "Condensed changelog", .key = "collapseChangelog", .choices = &on_off },
+        .steer_policy => .{ .label = "Steering queue", .key = "steeringMode", .choices = &.{
+            inherit, text("One at a time", "one-at-a-time"), text("All pending", "all"),
+        } },
+        .follow_up_policy => .{ .label = "Follow-up queue", .key = "followUpMode", .choices = &.{
+            inherit, text("One at a time", "one-at-a-time"), text("All pending", "all"),
+        } },
+        .local_compaction => .{ .label = "Local automatic compaction", .key = "enabled", .section = "compaction", .choices = &on_off },
+        .compaction_reserve => .{ .label = "Compaction token reserve", .key = "reserveTokens", .section = "compaction", .choices = &.{
+            inherit, number("No reserve", 0), number("4,096 tokens", 4096), number("8,192 tokens", 8192),
+            number("16,384 tokens", 16384), number("32,768 tokens", 32768),
+        } },
+        .compaction_recent => .{ .label = "Recent tokens to keep", .key = "keepRecentTokens", .section = "compaction", .choices = &.{
+            inherit, number("4,096 tokens", 4096), number("8,192 tokens", 8192), number("16,384 tokens", 16384),
+            number("20,000 tokens", 20000), number("32,768 tokens", 32768),
+        } },
+        .compaction_context => .{ .label = "Compaction context window hint", .key = "contextWindow", .section = "compaction", .choices = &.{
+            inherit, number("8,192 tokens", 8192), number("16,384 tokens", 16384), number("32,768 tokens", 32768),
+            number("65,536 tokens", 65536), number("131,072 tokens", 131072),
+        } },
     };
 }
 
@@ -493,6 +521,51 @@ test "profile presets support full numeric ranges and reflect the saved value wi
     const cleared = try Snapshot.open(a, io, root);
     try t.expectEqual(@as(usize, 0), try cleared.currentChoice(a, .wheel));
     try t.expect((try parse(a, cleared.original.?)).object.get("fullscreenWheelScrollLines") == null);
+}
+
+test "explicit profile conversation presets preserve queue and compaction policy boundaries" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"queueMode\":\"one-at-a-time\",\"compaction\":{\"retain\":\"unchanged\"},\"defaultProvider\":\"mock\"}",
+    });
+    try t.expectEqual(@as(usize, 6), conversation_fields.len);
+    try t.expectEqual(Field.collapse_changelog, display_fields[display_fields.len - 1]);
+    for ([_]struct { Field, usize }{
+        .{ .steer_policy, 1 }, .{ .follow_up_policy, 2 },    .{ .local_compaction, 1 },
+        .{ .compaction_reserve, 3 }, .{ .compaction_recent, 4 }, .{ .compaction_context, 4 },
+    }) |entry| {
+        const before = try Snapshot.open(a, io, root);
+        try t.expect(try before.save(a, io, entry[0], entry[1]));
+        const after = try Snapshot.open(a, io, root);
+        try t.expectEqual(entry[1], try after.currentChoice(a, entry[0]));
+        try t.expect(!(try after.save(a, io, entry[0], entry[1])));
+    }
+    const saved = try Snapshot.open(a, io, root);
+    var settings = try config.parse(a, saved.original.?);
+    defer settings.deinit(a);
+    try t.expectEqual(@as(usize, 8192), settings.compaction.reserve_tokens);
+    try t.expectEqual(@as(usize, 20000), settings.compaction.keep_recent_tokens);
+    try t.expectEqual(@as(?usize, 65536), settings.compaction.context_window);
+    try t.expect(settings.auto_compaction);
+    try t.expectEqualStrings("one-at-a-time", @tagName(settings.steering_mode));
+    try t.expectEqualStrings("all", @tagName(settings.follow_up_mode));
+    const tree = (try parse(a, saved.original.?)).object;
+    try t.expectEqualStrings("mock", tree.get("defaultProvider").?.string);
+    try t.expectEqualStrings("unchanged", tree.get("compaction").?.object.get("retain").?.string);
+    try t.expect(try saved.save(a, io, .follow_up_policy, 0));
+    const reset = try Snapshot.open(a, io, root);
+    try t.expectEqualStrings("one-at-a-time", (try parse(a, reset.original.?)).object.get("queueMode").?.string);
+    try t.expect((try parse(a, reset.original.?)).object.get("followUpMode") == null);
 }
 
 test "model-specific thinking and built-in startup theme save and reset independently" {

@@ -53,6 +53,7 @@ pub const cases = .{
     .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
     .{ "test_fullscreen_profile_display_defaults_select_and_retain_an_exact_wheel_range_value", displayExactRange },
     .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
+    .{ "test_conversation_presets_save_individual_queue_and_local_compaction_defaults", conversationPresets },
     .{ "test_startup_profile_persists_independent_per_model_thinking_and_theme", modelThinkingAndTheme },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
@@ -2211,6 +2212,43 @@ fn draftSelection(ctx: *Case) !void {
     } else {
         try Case.absent(output, "\x1b]52;");
     }
+}
+
+fn conversationPresets(ctx: *Case) !void {
+    const profile_path = "agent/settings.json";
+    const start = "{\"queueMode\":\"one-at-a-time\",\"compaction\":{\"contextWindow\":32768,\"reserveTokens\":8192},\"retained\":42}";
+    try ctx.write(profile_path, start);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "queue and local\r" },
+            .{ .wait_for = .{ .saw = "Conversation defaults (user profile)" }, .keys = "follow-up queue\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Follow-up queue" }, .keys = "all pending\r" },
+            .{ .wait_for = .{ .saw = "Save Follow-up queue: All pending?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "queue and local\r" },
+            .{ .wait_for = .{ .saw = "Conversation defaults (user profile)" }, .keys = "local automatic compaction\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Local automatic compaction" }, .keys = "on\r" },
+            .{ .wait_for = .{ .saw = "Save Local automatic compaction: On?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Saved to your user profile for future starts."));
+    const profile = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read(profile_path), .{});
+    try std.testing.expectEqualStrings("all", profile.object.get("followUpMode").?.string);
+    try std.testing.expectEqualStrings("one-at-a-time", profile.object.get("queueMode").?.string);
+    try std.testing.expect(profile.object.get("steeringMode") == null);
+    try std.testing.expectEqual(@as(i64, 42), profile.object.get("retained").?.integer);
+    const budget = profile.object.get("compaction").?.object;
+    try std.testing.expect(budget.get("enabled").?.bool);
+    try std.testing.expectEqual(@as(i64, 32768), budget.get("contextWindow").?.integer);
+    try std.testing.expectEqual(@as(i64, 8192), budget.get("reserveTokens").?.integer);
 }
 
 fn modelThinkingAndTheme(ctx: *Case) !void {

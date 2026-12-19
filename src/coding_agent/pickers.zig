@@ -276,14 +276,18 @@ const TreeLabelState = struct {
 
 fn saveDisplayDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) !Result {
     const profile = @import("profile_display.zig");
+    return saveProfileDefaults(ctx, reader, a, profile.display_fields, "Display defaults (user profile)");
+}
+
+fn saveProfileDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator, fields: []const @import("profile_display.zig").Field, title: []const u8) !Result {
+    const profile = @import("profile_display.zig");
     const dir = ctx.agent_dir orelse {
         try render.printLine(ctx.io, "No user profile is selected; nothing saved.");
         return .handled;
     };
-    const fields = std.meta.tags(profile.Field);
-    var labels: [fields.len][]const u8 = undefined;
-    for (fields, &labels) |field, *label| label.* = profile.spec(field).label;
-    const chosen = try selectFlat(ctx, reader, "Display defaults (user profile)", &labels, 0) orelse return .handled;
+    const labels = try a.alloc([]const u8, fields.len);
+    for (fields, labels) |field, *label| label.* = profile.spec(field).label;
+    const chosen = try selectFlat(ctx, reader, title, labels, 0) orelse return .handled;
     const field = fields[chosen];
     const details = profile.spec(field);
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
@@ -310,7 +314,8 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
         "Current model", "Current ordered model cycle", "Save thinking for the current model",
-        "Reset saved thinking for the current model", "Startup color theme", "Current default thinking guidance",
+        "Reset saved thinking for the current model", "Startup color theme", "Queue and local compaction policies",
+        "Current default thinking guidance",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
@@ -332,7 +337,8 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
                 else => unreachable,
             } };
         },
-        5 => .{ .thinking = live.thinking orelse "off" },
+        5 => return saveProfileDefaults(ctx, reader, a, profile.conversation_fields, "Conversation defaults (user profile)"),
+        6 => .{ .thinking = live.thinking orelse "off" },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
