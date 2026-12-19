@@ -788,6 +788,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"app.exit",
         .@"app.message.followUp",
         .@"app.message.dequeue",
+        .@"app.clipboard.pasteImage",
         .@"app.suspend",
         .@"app.editor.external",
         => .ignore, // Routed through physical key paths only when in scope.
@@ -815,6 +816,10 @@ pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@imp
         },
         'q' => {
             shortcut.* = .@"alt+q";
+            return .ignore;
+        },
+        'v' => {
+            shortcut.* = .@"alt+v";
             return .ignore;
         },
         'y' => {
@@ -1074,6 +1079,10 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                                 std.mem.trim(u8, buf.bytes.items, " \t\r\n").len != 0 and validDraft(buf.bytes.items))
                             {
                                 received.* = .hold_follow_up;
+                                break :logical '\r';
+                            }
+                            if (gesture == .@"app.clipboard.pasteImage" and validDraft(buf.bytes.items)) {
+                                received.* = .stage_clipboard_image;
                                 break :logical '\r';
                             }
                             if (gesture == .@"app.message.dequeue" and buf.bytes.items.len == 0) {
@@ -1449,6 +1458,7 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"app.exit", "\x04" },
         .{ .@"app.message.followUp", "\x1bOR" },
         .{ .@"app.message.dequeue", "\x1bOR" },
+        .{ .@"app.clipboard.pasteImage", "\x1bOR" },
         .{ .@"app.suspend", "\x1bOR" },
         .{ .@"app.editor.external", "\x1bOR" },
     };
@@ -1490,6 +1500,29 @@ test "mapped editing gestures match native draft, history and literal operations
         try t.expectEqualStrings(want, got);
         if (binding == .@"tui.input.copy") try t.expectEqualStrings("abX+z", got);
     }
+}
+
+test "configured clipboard gesture returns a draft for explicit review, never a submission" {
+    const t = std.testing;
+    const a = t.allocator;
+    var intent: input.Intent = .submit;
+    var opts: Options = .{ .history = &.{}, .commands = &.{}, .intent = &intent };
+    opts.bindings.editing[@intFromEnum(keys.Key.f6)] = .@"app.clipboard.pasteImage";
+    opts.bindings.editing[@intFromEnum(keys.Key.@"alt+v")] = .@"app.clipboard.pasteImage";
+    for ([_][]const u8{ "draft text\x1b[17~", "draft text\x1bv", "draft text\x1b[118;3u" }) |packet| {
+        intent = .submit;
+        var reader = Io.Reader.fixed(packet);
+        const draft = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.stage_clipboard_image, intent);
+        try t.expectEqualStrings("draft text", draft);
+    }
+    intent = .submit;
+    var literal = Io.Reader.fixed("\x1b[200~pasted text\x1b[201~\x1b[17~\r");
+    const draft = try edit(&literal, a, null, opts, 512, false);
+    defer a.free(draft);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings(input.start ++ "pasted text" ++ input.end, draft);
 }
 
 test "configured follow-up hold routes only normal drafts and leaves newline default intact" {

@@ -20,6 +20,7 @@ pub const cases = .{
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
     .{ "test_profile_mermaid_and_explicit_png_defaults_require_confirmation", profileMermaidAndImages },
     .{ "test_interactive_png_requires_staging_then_an_explicit_single_send", explicitTerminalAttachment },
+    .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
@@ -2617,6 +2618,25 @@ fn profileMermaidAndImages(ctx: *Case) !void {
     try std.testing.expectEqualStrings("| ", md.get("codeBlockIndent").?.string);
     try std.testing.expect(images.get("autoResize").?.bool and images.get("blockImages").?.bool);
     try std.testing.expectEqual(@as(i64, 17), images.get("local").?.integer);
+}
+
+fn deniedClipboardImageKeepsDraft(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"app.clipboard.pasteImage\":\"f6\"}");
+    _ = ctx.env.orderedRemove("PI_CLIPBOARD_IMAGE");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"reviewed without an attachment"});
+    const archive = "clipboard-no-consent.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "keep the draft\x1b[17~" },
+            .{ .wait_for = .{ .saw = "Clipboard image capture is off; the draft was kept." }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "reviewed without an attachment" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(output, "Clipboard PNG staged locally.");
+    try ctx.expectUsers(archive, &.{"keep the draft"});
 }
 
 fn explicitTerminalAttachment(ctx: *Case) !void {

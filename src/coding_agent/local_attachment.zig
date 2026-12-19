@@ -111,6 +111,18 @@ pub const Pending = struct {
         defer scratch.deinit();
         const memory = scratch.allocator();
         const bytes = try load(memory, io, directory, leaf);
+        return self.replace(a, memory, bytes, active, resize);
+    }
+
+    pub fn stageCaptured(self: *Pending, a: Allocator, canonical_png: []const u8, active: Conversation, blocked: bool, resize: bool) !void {
+        if (blocked) return error.ImagesBlocked;
+        if (images.identify(canonical_png) != .png) return error.UnsupportedImage;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        return self.replace(a, scratch.allocator(), canonical_png, active, resize);
+    }
+
+    fn replace(self: *Pending, a: Allocator, memory: Allocator, bytes: []const u8, active: Conversation, resize: bool) !void {
         var builder: images.Builder = .{ .local_png_resize_allocator = if (resize) a else null };
         try builder.add(memory, bytes);
         const owned = try images.clone(a, builder.items.items);

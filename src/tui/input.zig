@@ -16,7 +16,7 @@ pub const start = "\x1b[200~";
 pub const end = "\x1b[201~";
 const limit = 8 * 1024 * 1024;
 
-pub const Intent = enum { submit, hold_follow_up, restore_follow_up };
+pub const Intent = enum { submit, hold_follow_up, restore_follow_up, stage_clipboard_image };
 
 pub const Message = struct {
     text: []u8,

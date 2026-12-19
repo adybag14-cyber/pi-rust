@@ -817,6 +817,7 @@ fn start(init: std.process.Init) !void {
     const local_attachment_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
         environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
         environ.get("TMUX") == null and environ.get("STY") == null;
+    const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_attachment_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
         try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
@@ -876,6 +877,35 @@ fn start(init: std.process.Init) !void {
                     else => return err,
                 };
                 try tui.render.printLine(io, "Follow-up draft held locally; not sent.");
+                continue;
+            },
+            .stage_clipboard_image => {
+                if (input.text.len != 0) next_draft = try gpa.dupe(u8, input.text);
+                if (!clipboard_image_consent) {
+                    try tui.render.printLine(io, "Clipboard image capture is off; the draft was kept.");
+                    continue;
+                }
+                const blocked = agent_cfg.block_images or agent_cfg.model_blocks_images or settings.block_images;
+                if (blocked) {
+                    try tui.render.printLine(io, "Images are blocked for this model or profile; the draft was kept.");
+                    continue;
+                }
+                const captured = tui.clipboard.captureLocalPng(gpa, clipboard_image_consent) catch |err| {
+                    try tui.render.printLine(io, @errorName(err));
+                    continue;
+                } orelse {
+                    try tui.render.printLine(io, "No supported PNG was available on the clipboard.");
+                    continue;
+                };
+                defer {
+                    std.crypto.secureZero(u8, captured);
+                    gpa.free(captured);
+                }
+                attachment.stageCaptured(gpa, captured, attachment_context, blocked, settings.resize_explicit_png) catch |err| {
+                    try tui.render.printLine(io, @errorName(err));
+                    continue;
+                };
+                try tui.render.printLine(io, "Clipboard PNG staged locally. Use /attach send <prompt> to submit it once.");
                 continue;
             },
             .restore_follow_up => {

@@ -77,6 +77,7 @@ pub const Key = enum {
     @"ctrl+k",
     @"ctrl+q",
     @"alt+q",
+    @"alt+v",
     @"ctrl+w",
     @"ctrl+y",
     @"ctrl+z",
@@ -142,6 +143,7 @@ pub const Key = enum {
             .{ "98;5", .@"ctrl+b" },           .{ "101;5", .@"ctrl+e" },
             .{ "102;5", .@"ctrl+f" },          .{ "103;5", .@"ctrl+g" },
             .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
+            .{ "118;3", .@"alt+v" },
             .{ "113;5", .@"ctrl+q" },          .{ "113;3", .@"alt+q" },
             .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
             .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
@@ -366,6 +368,7 @@ pub const Edit = enum {
     @"app.exit",
     @"app.message.followUp",
     @"app.message.dequeue",
+    @"app.clipboard.pasteImage",
     @"app.suspend",
     @"app.editor.external",
 };
@@ -1090,6 +1093,7 @@ pub const Bindings = struct {
                         switch (key) {
                             .@"alt+enter", .@"ctrl+q" => if (edit_action != .@"app.message.followUp") return error.UnknownEditorKey,
                             .@"alt+up", .@"alt+q" => if (edit_action != .@"app.message.dequeue") return error.UnknownEditorKey,
+                            .@"alt+v" => if (edit_action != .@"app.clipboard.pasteImage") return error.UnknownEditorKey,
                             .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                             else => return error.UnknownEditorKey,
                         }
@@ -1436,6 +1440,7 @@ fn isScopedComposerGesture(action: Edit) bool {
         .@"app.exit",
         .@"app.message.followUp",
         .@"app.message.dequeue",
+        .@"app.clipboard.pasteImage",
         .@"app.suspend",
         .@"app.editor.external",
         => true,
