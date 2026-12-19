@@ -675,7 +675,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
             if (bindings) |map| ctx.bindings.?.* = map;
-            if (presentation) |profile| ctx.local_presentation.?.* = profile;
+            if (presentation) |profile| ctx.local_presentation.?.commit(profile);
             if (replacement) |fresh| {
                 const old = ctx.themes.?;
                 old.deinit();

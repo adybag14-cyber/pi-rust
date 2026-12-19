@@ -158,6 +158,11 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
+fn parseOutputPad(value: Value) ?bool {
+    if (value != .integer or (value.integer != 0 and value.integer != 1)) return null;
+    return value.integer == 1;
+}
+
 /// Reloadable local presentation only. Never carries a provider, a path,
 /// terminal clipboard/image permission, tools or an endpoint.
 pub const LocalPresentation = struct {
@@ -167,17 +172,21 @@ pub const LocalPresentation = struct {
     double_escape: Escape = .none,
     clear_on_shrink: ?bool = null,
     mermaid: Mermaid = .off,
+    // A staged malformed hint holds the previous committed padding.
+    output_pad: ?bool = false,
 
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
             .double_escape = s.double_escape,
             .clear_on_shrink = s.terminal_clear_on_shrink,
             .mermaid = if (s.markdown_mermaid_final) .final else if (s.markdown_mermaid_streaming) .streaming else .off,
+            .output_pad = s.output_pad,
         };
     }
 
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
         var out = self;
+        if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
         if (obj.get("doubleEscapeAction")) |value| {
             if (value != .string) return error.InvalidDoubleEscapeAction;
             out.double_escape = std.meta.stringToEnum(Escape, value.string) orelse return error.InvalidDoubleEscapeAction;
@@ -199,6 +208,12 @@ pub const LocalPresentation = struct {
             };
         }
         return out;
+    }
+
+    pub fn commit(self: *LocalPresentation, staged: LocalPresentation) void {
+        const last_good_pad = self.output_pad orelse false;
+        self.* = staged;
+        if (self.output_pad == null) self.output_pad = last_good_pad;
     }
 
     /// Stage the exact owner-selected user profile only. A malformed or
@@ -367,6 +382,8 @@ pub const Settings = struct {
     markdown_mermaid_final: bool = false,
     markdown_mermaid_streaming: bool = false,
     output_pad: bool = false,
+    // Preserve a valid startup project override, including an explicit zero.
+    project_output_pad: ?bool = null,
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
@@ -603,7 +620,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         }
     }
     if (obj.get("outputPad")) |v| {
-        if (v == .integer and (v.integer == 0 or v.integer == 1)) s.output_pad = v.integer == 1;
+        if (parseOutputPad(v)) |padding| {
+            s.output_pad = padding;
+            if (!profile_deadline) s.project_output_pad = padding;
+        }
     }
     if (obj.get("markdown")) |markdown| {
         if (markdown == .object) {

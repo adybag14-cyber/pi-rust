@@ -23,6 +23,7 @@ pub const cases = .{
     .{ "test_interactive_png_requires_staging_then_an_explicit_single_send", explicitTerminalAttachment },
     .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
+    .{ "test_local_fullscreen_output_padding_reload_preserves_last_good_and_project_override", reloadCollectedOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_native_composer_drawn_caret_remains_presentation_only", drawnCaret },
@@ -1819,6 +1820,92 @@ fn assistantOutputPad(ctx: *Case) !void {
     try Case.contains(plain.stdout, answer);
     try Case.absent(plain.stdout, " reply marker one");
     try std.testing.expectEqualStrings("{\"outputPad\":1}", try ctx.read(profile));
+}
+
+fn reloadCollectedOutputPad(ctx: *Case) !void {
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const off = "{\"outputPad\":0}";
+    const on = "{\"outputPad\":1}";
+    const malformed = "{\"outputPad\":true}";
+    const before = "padding witness before";
+    const pending = "padding witness pending";
+    const after = "padding witness committed";
+    const retained = "padding witness retained";
+    const valid_written = "owned padding value written";
+    const invalid_written = "owned malformed padding written";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const fixture = struct {
+        fn padFixtureReply(c: *Case, reply_text: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .content = reply_text }, .{}));
+        }
+
+        fn writePadFixture(c: *Case, relative_target: []const u8, json_value: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = "owner-pad", .name = "write", .arguments = .{ .path = relative_target, .content = json_value } },
+            } }, .{}));
+        }
+    };
+    for ([_]bool{ false, true }) |project_masks| {
+        // With a trusted explicit zero, even the enabled startup owner value
+        // must remain masked after a later owner reload.
+        if (project_masks) try ctx.write(project, off);
+        try ctx.write(profile, if (project_masks) on else off);
+        try ctx.answersValue([_]Case.Json{
+            try fixture.padFixtureReply(ctx, before),
+            try fixture.writePadFixture(ctx, profile, on),
+            try fixture.padFixtureReply(ctx, valid_written),
+            try fixture.padFixtureReply(ctx, pending),
+            try fixture.padFixtureReply(ctx, after),
+            try fixture.writePadFixture(ctx, profile, malformed),
+            try fixture.padFixtureReply(ctx, invalid_written),
+            try fixture.padFixtureReply(ctx, retained),
+        });
+        const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--approve", "--tools", "write" },
+            .timeout_ms = 19000,
+            .stages = &.{
+                .{ .keys = "show original padding\r" },
+                .{ .wait_for = .{ .saw = before }, .keys = "write owned valid padding\r" },
+                .{ .wait_for = .{ .saw = valid_written }, .keys = "show not yet reloaded\r" },
+                .{ .wait_for = .{ .saw = pending }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show committed padding\r" },
+                .{ .wait_for = .{ .saw = after }, .keys = "write owned malformed padding\r" },
+                .{ .wait_for = .{ .saw = invalid_written }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show last good padding\r" },
+                .{ .wait_for = .{ .saw = retained }, .keys = "/quit\r" },
+            },
+        })));
+        try Case.absent(output, " " ++ before);
+        try Case.absent(output, " " ++ pending);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Reloaded:"));
+        try std.testing.expectEqualStrings(malformed, try ctx.read(profile));
+        if (project_masks) {
+            try Case.absent(output, " " ++ after);
+            try Case.absent(output, " " ++ retained);
+            try std.testing.expectEqualStrings(off, try ctx.read(project));
+        } else {
+            try Case.contains(output, " " ++ after);
+            try Case.contains(output, " " ++ retained);
+            try ctx.write(profile, on);
+            const redirected_head_line = "padding witness redirected first";
+            const redirected_next_line = "padding witness redirected second";
+            try ctx.answers(&.{redirected_head_line ++ "\n" ++ redirected_next_line});
+            const plain = try ctx.pi(&.{ "--no-session", "-i", "--tui-mode", "fullscreen" }, .{ .input = "show pipe padding\n/quit\n" });
+            // Forced line mode writes the inherited prompt on the first reply line.
+            const redirected_lf_frame = "> " ++ redirected_head_line ++ "\n" ++ redirected_next_line ++ "\n";
+            const redirected_crlf_frame = "> " ++ redirected_head_line ++ "\r\n" ++ redirected_next_line ++ "\r\n";
+            try std.testing.expect(std.mem.indexOf(u8, plain.stdout, redirected_lf_frame) != null or
+                std.mem.indexOf(u8, plain.stdout, redirected_crlf_frame) != null);
+            try Case.absent(plain.stdout, ">  " ++ redirected_head_line);
+            try Case.absent(plain.stdout, redirected_head_line ++ " ");
+            try Case.absent(plain.stdout, "\n " ++ redirected_next_line);
+            try Case.absent(plain.stdout, redirected_next_line ++ " ");
+        }
+    }
 }
 
 fn assistantVisibleLinks(ctx: *Case) !void {
