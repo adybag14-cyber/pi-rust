@@ -3630,6 +3630,72 @@ test "native read execution brackets admitted file attempts but not denial or ma
     }
 }
 
+test "native SDK read execution reports no marks for a granted but aborted call" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Witness = struct {
+        owner: ?*AgentSession = null,
+        calls: usize = 0,
+        results: usize = 0,
+        executions: usize = 0,
+        abort_accepted: bool = false,
+        rejected: bool = false,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn execution(ctx: ?*anyopaque, _: NativeReadExecution) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.executions += 1;
+        }
+
+        fn receive(ctx: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (event.kind) {
+                .tool_call => {
+                    self.calls += 1;
+                    self.abort_accepted = self.owner.?.abort();
+                },
+                .tool_result => {
+                    self.results += 1;
+                    self.rejected = event.is_error and std.mem.eql(u8, event.text, "Aborted before execution");
+                },
+                else => {},
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "owned-abort.txt", .data = "fictional granted read fixture\n" });
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path[0..try tmp.dir.realPath(t.io, &path)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":["read"]},"tool_calls":[{"id":"owned-abort","name":"read","arguments":{"path":"owned-abort.txt"}}]}]
+    );
+    defer mock.deinit(a);
+    var witness: Witness = .{};
+    var session = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .cwd = cwd,
+        .tools = &.{.read},
+        .native_extension = .{
+            .id = "owned.read-abort",
+            .manifest = "{\"id\":\"owned.read-abort\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+            .context = &witness,
+            .receive = Witness.lifecycle,
+            .observe_read_execution = Witness.execution,
+        },
+    });
+    defer session.deinit();
+    witness.owner = &session;
+    try t.expectError(error.Aborted, session.prompt("Abort the owned fixture before execution", .{ .context = &witness, .receive = Witness.receive }));
+    try t.expect(witness.abort_accepted and witness.rejected);
+    try t.expectEqual(@as(usize, 1), witness.calls);
+    try t.expectEqual(@as(usize, 1), witness.results);
+    try t.expectEqual(@as(usize, 0), witness.executions);
+    try t.expectEqual(@as(usize, 1), mock.index);
+    try t.expect(session.state().active_tools.contains(.read));
+}
+
 test "native session observation flags are explicit independent and bounded" {
     const t = std.testing;
     const cases = [_]struct {
