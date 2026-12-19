@@ -838,10 +838,6 @@ fn start(init: std.process.Init) !void {
                         continue;
                     },
                 }
-                const cmd = std.mem.sliceTo(trimmed, ' ');
-                for ([_][]const u8{ "/new", "/resume", "/import", "/import-copy", "/fork", "/clone", "/tree" }) |action| {
-                    if (std.mem.eql(u8, cmd, action)) history.clear(gpa);
-                }
             }
             const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
                 try tui.render.printLine(io, @errorName(err));
@@ -849,8 +845,11 @@ fn start(init: std.process.Init) !void {
             };
             switch (sr) {
                 .quit => break,
-                .handled => {
+                .handled, .navigated => {
                     try store.save(io);
+                    // Recall belongs to this active session/branch. Keep it
+                    // on failed navigation rather than guessing from command text.
+                    if (fullscreen and sr == .navigated) history.clear(gpa);
                     continue;
                 },
                 .not_command, .run_prompt => {},

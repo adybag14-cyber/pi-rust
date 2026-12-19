@@ -15,6 +15,9 @@ pub const LiveState = live_state.LiveState;
 
 pub const SlashResult = enum {
     handled,
+    // Only a completed session replacement or a selected branch, not
+    // help, cancellation, a missing target or a failed save.
+    navigated,
     quit,
     not_command,
     run_prompt,
@@ -139,7 +142,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         const store = ctx.store orelse return error.NoSessionStore;
         try store.switchTo(ctx.io, .{ .fresh = ctx.cwd });
         try tui_render.printLine(ctx.io, "Started new session.");
-        return .handled;
+        return .navigated;
     }
     if (std.mem.eql(u8, cmd, "name")) {
         if (arg.len == 0) {
@@ -254,7 +257,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             };
         }
         try tui_render.printLine(ctx.io, "Session imported. Working directory, tool permissions and model unchanged.");
-        return .handled;
+        return .navigated;
     }
     if (std.mem.eql(u8, cmd, "fork") or std.mem.eql(u8, cmd, "clone")) {
         const store = ctx.store orelse return error.NoSessionStore;
@@ -277,7 +280,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             else => return err,
         };
         try tui_render.printLine(ctx.io, if (is_clone) "Session cloned." else "Branch forked.");
-        return .handled;
+        return .navigated;
     }
     if (std.mem.eql(u8, cmd, "labels")) {
         const labels = try ctx.sess.labels(ctx.gpa);
@@ -315,7 +318,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         const tree = try ctx.sess.treeSummary(ctx.gpa);
         defer ctx.gpa.free(tree);
         try tui_render.writeText(ctx.io, tree);
-        return .handled;
+        return if (arg.len == 0) .handled else .navigated;
     }
     if (std.mem.eql(u8, cmd, "commands")) {
         if (ctx.live) |live| if (live.snapshot) |snap| {
@@ -505,7 +508,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
                 return .handled;
             };
             try tui_render.printLine(ctx.io, "Session resumed.");
-            return .handled;
+            return .navigated;
         }
         if (ctx.session_dir) |sd| {
             const sessions = try session_mod.listSessionsForCwd(ctx.gpa, ctx.io, sd, ctx.cwd);
@@ -592,7 +595,9 @@ test "slash session new model quit drive real session state" {
     try std.testing.expect((try handle(ctx, "/name my-sess")) == .handled);
     try std.testing.expectEqualStrings("my-sess", sess.name);
     try std.testing.expect((try handle(ctx, "/compact")) == .handled);
-    try std.testing.expect((try handle(ctx, "/new")) == .handled);
+    try std.testing.expect((try handle(ctx, "/clone --unexpected")) == .handled);
+    try std.testing.expect((try handle(ctx, "/tree")) == .handled);
+    try std.testing.expect((try handle(ctx, "/new")) == .navigated);
     try std.testing.expectEqual(@as(usize, 0), sess.entries.items.len);
     try std.testing.expect((try handle(ctx, "/quit")) == .quit);
     try std.testing.expect((try handle(ctx, "not a slash")) == .not_command);

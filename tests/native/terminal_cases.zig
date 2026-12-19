@@ -85,6 +85,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
     .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
+    .{ "test_fullscreen_prompt_recall_survives_failed_session_navigation", recallSurvivesFailedNavigation },
 };
 
 fn run(ctx: *Case, keys: []const u8, resume_mode: bool) ![]const u8 {
@@ -1204,6 +1205,37 @@ fn allPickers(ctx: *Case) !void {
     }
     for ([_][]const u8{ "Select model", "Branch selected", "Session resumed" }) |text|
         try Case.contains(output, text);
+}
+
+fn recallSurvivesFailedNavigation(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{ "first-local-ack", "recall-after-missing", "recall-after-argument", "new-local-ack" });
+    const old = "old-session-local-text";
+    const fresh = "new-session-local-text";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = old ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/resume absent-history-file.jsonl\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[A\r" },
+            .{ .wait_for = .prompt, .keys = "/clone --unexpected\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[A\r" },
+            .{ .wait_for = .prompt, .keys = "/new\r" },
+            .{ .wait_for = .prompt, .keys = "\x1b[A\r" },
+            .{ .wait_for = .prompt, .keys = fresh ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+    try ctx.expectUsers("windows.jsonl", &.{ old, old, old });
+    const paths = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 1), paths.len);
+    try ctx.expectUsers(paths[0], &.{fresh});
+    try Case.contains(output, "FileNotFound");
+    try Case.contains(output, "Usage: /clone");
+    try Case.contains(output, "recall-after-missing");
+    try Case.contains(output, "recall-after-argument");
+    try Case.contains(output, "new-local-ack");
 }
 
 fn checkTerm(result: anytype) ![]const u8 {
