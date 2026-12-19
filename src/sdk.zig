@@ -19,6 +19,12 @@ pub const fileUsageByModelAt = agent.session.fileUsageByModelAt;
 /// Null selects the whole archive; a non-null ID selects its ancestry.
 pub const jsonlUsage = agent.session.jsonlUsage;
 pub const jsonlUsageByModel = agent.session.jsonlUsageByModel;
+/// Numeric observation over caller-owned JSONL. The scope is mandatory.
+/// Independent Pi is a caller declaration, never inferred or authenticated.
+pub const ArchiveUsageOptions = @import("agent/accounting.zig").ArchiveUsageOptions;
+pub const ArchiveUsageScope = @import("agent/accounting.zig").ArchiveUsageScope;
+pub const ArchiveUsageEvidence = @import("agent/accounting.zig").ArchiveUsageEvidence;
+pub const inspectArchiveUsageEvidence = agent.session.inspectArchiveUsageEvidence;
 pub const HeaderSnapshot = agent.session.HeaderSnapshot;
 pub const inspectJsonlHeader = agent.session.inspectJsonlHeader;
 pub const jsonlBranches = agent.session.jsonlBranches;
@@ -5125,6 +5131,207 @@ test "SDK active usage evidence is idle-only and does not dispatch or save" {
     try t.expectEqualStrings(before, after);
     try t.expectEqual(@as(usize, 0), mock.index);
     try t.expect(live.store.path == null and !stored.dirty);
+}
+
+test "SDK archive usage evidence follows exact ancestry and counts only original receipt kinds" {
+    const t = std.testing;
+    const a = t.allocator;
+    const pi =
+        \\{"type":"session","version":3,"id":"offline-archive","cwd":"."}
+        \\{"type":"message","id":"base","parentId":null,"message":{"role":"assistant","usage":{"input":2,"output":3}}}
+        \\{"type":"message","id":"other","parentId":"base","message":{"role":"assistant","usage":{"input":100,"output":5}}}
+        \\{"type":"message","id":"tool","parentId":"base","message":{"role":"toolResult","usage":{"input":5,"output":1}}}
+        \\{"type":"usage","id":"receipt","parentId":"tool","usage":{"input":7,"output":0}}
+        \\{"type":"compaction","id":"bare-compaction","parentId":"receipt","summary":"not usage"}
+        \\{"type":"compaction","id":"compaction","parentId":"bare-compaction","usage":{"input":11,"output":2}}
+        \\{"type":"branch_summary","id":"bare-branch","parentId":"compaction","summary":"not usage either"}
+        \\{"type":"branch_summary","id":"summary","parentId":"bare-branch","usage":{"input":13,"output":4}}
+        \\{"type":"message","id":"projected","parentId":"summary","piZigEntryKind":"replay","message":{"role":"assistant","usage":{"input":13,"output":4}}}
+        \\{"type":"custom","id":"tip","parentId":"projected","usage":{"input":200,"output":90}}
+    ;
+    const old = try jsonlUsage(a, pi, "tip");
+    try t.expectEqual(@as(usize, 6), old.totals.usageRecords);
+    try t.expectEqual(@as(u64, 51), old.totals.tokens.input);
+    const selected = try inspectArchiveUsageEvidence(a, pi, .{ .scope = .{ .ancestry = "tip" } });
+    try t.expectEqual(@as(usize, 1), selected.by_kind.assistant);
+    try t.expectEqual(@as(usize, 1), selected.by_kind.toolResult);
+    try t.expectEqual(@as(usize, 1), selected.by_kind.usage);
+    try t.expectEqual(@as(usize, 1), selected.by_kind.compaction);
+    try t.expectEqual(@as(usize, 1), selected.by_kind.branch_summary);
+    try t.expectEqual(@as(usize, 5), selected.recorded.eligible_entries);
+    try t.expectEqual(@as(usize, 5), selected.recorded.usage_entries);
+    try t.expectEqual(@as(?u64, 38), selected.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 10), selected.recorded.output.subtotal.tokens);
+    try t.expectEqual(@as(usize, 5), selected.charges.unknown_receipts);
+    try t.expect(selected.charges.total == null and !selected.charges.complete);
+    const other = try inspectArchiveUsageEvidence(a, pi, .{ .scope = .{ .ancestry = "other" } });
+    try t.expectEqual(@as(?u64, 102), other.recorded.input.subtotal.tokens);
+    const whole = try inspectArchiveUsageEvidence(a, pi, .{ .scope = .whole_file });
+    try t.expectEqual(@as(usize, 6), whole.recorded.eligible_entries);
+    try t.expectEqual(@as(?u64, 138), whole.recorded.input.subtotal.tokens);
+    try t.expectError(error.UnknownEntry, inspectArchiveUsageEvidence(a, pi, .{ .scope = .{ .ancestry = "absent" } }));
+    try t.expectError(error.UnknownEntry, inspectArchiveUsageEvidence(a, pi, .{ .scope = .{ .ancestry = "" } }));
+    try t.expectEqualDeep(old, try jsonlUsage(a, pi, "tip"));
+
+    const native =
+        \\{"type":"header","id":"native","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"original","parentId":null,"role":"assistant","usage":{"input":2,"output":3}}
+        \\{"type":"message","id":"copy","parentId":"original","piZigEntryKind":"replay","role":"assistant","usage":{"input":2,"output":3}}
+        \\{"type":"message","id":"summary","parentId":"copy","piZigEntryKind":"summary","role":"user","usage":{"input":900,"output":7}}
+    ;
+    const original = try inspectArchiveUsageEvidence(a, native, .{ .scope = .{ .ancestry = "summary" } });
+    try t.expectEqual(@as(usize, 1), original.recorded.eligible_entries);
+    try t.expectEqual(@as(?u64, 2), original.recorded.input.subtotal.tokens);
+    try t.expectEqualDeep(original, try inspectArchiveUsageEvidence(a, native, .{ .scope = .whole_file }));
+    try t.expectEqual(@as(usize, 2), (try jsonlUsage(a, native, null)).projectionEntries);
+}
+
+test "SDK archive usage evidence keeps normalized cache zero distinct from observed Pi zero" {
+    const t = std.testing;
+    const a = t.allocator;
+    var local = try agent.session.Session.init(a, "local-zeros", ".");
+    defer local.deinit();
+    _ = try local.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "fictional", .usage = .{ .input = 2, .output = 0 } });
+    const serialized = try local.toJsonl(a);
+    defer a.free(serialized);
+    try t.expect(std.mem.indexOf(u8, serialized, "\"cacheRead\":0") != null);
+    const native = try inspectArchiveUsageEvidence(a, serialized, .{ .scope = .whole_file });
+    try t.expectEqual(@as(usize, 1), native.recorded.cache_read.ambiguous_zero_entries);
+    try t.expect(native.recorded.cache_read.subtotal.tokens == null and native.supplied_pi_cache_zeros == null);
+    try t.expectError(error.ArchiveUsageOriginMismatch, inspectArchiveUsageEvidence(a, serialized, .{ .scope = .whole_file, .origin = .caller_declared_independent_pi }));
+
+    const pi =
+        \\{"type":"session","version":3,"id":"pi-zeros","cwd":"."}
+        \\{"type":"message","id":"zero","parentId":null,"message":{"role":"assistant","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}}
+        \\{"type":"message","id":"absent","parentId":null,"message":{"role":"assistant","usage":{"input":1,"output":2}}}
+        \\{"type":"message","id":"positive","parentId":null,"message":{"role":"assistant","usage":{"input":2,"output":3,"cacheRead":2,"cacheWrite":0}}}
+        \\{"type":"message","id":"marked","parentId":null,"piZigContextReset":true,"message":{"role":"assistant","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}}
+        \\{"type":"message","id":"masked","parentId":null,"message":{"role":"assistant","piZigUsageKnown":false,"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}}
+        \\{"type":"message","id":"invalid","parentId":null,"message":{"role":"assistant","usage":{"input":0,"output":0,"cacheRead":-1,"cacheWrite":"0"}}}
+    ;
+    const ordinary = try inspectArchiveUsageEvidence(a, pi, .{ .scope = .whole_file });
+    try t.expect(ordinary.supplied_pi_cache_zeros == null);
+    try t.expectEqual(@as(usize, 5), ordinary.recorded.usage_entries);
+    try t.expectEqual(@as(usize, 4), ordinary.recorded.cache_read.ambiguous_zero_entries);
+    try t.expectEqual(@as(?u64, 2), ordinary.recorded.cache_read.subtotal.tokens);
+    const declared = try inspectArchiveUsageEvidence(a, pi, .{ .scope = .whole_file, .origin = .caller_declared_independent_pi });
+    try t.expectEqualDeep(ordinary.recorded, declared.recorded);
+    try t.expectEqual(@as(usize, 1), declared.supplied_pi_cache_zeros.?.cache_read_entries);
+    try t.expectEqual(@as(usize, 2), declared.supplied_pi_cache_zeros.?.cache_write_entries);
+    const just_zero = try inspectArchiveUsageEvidence(a, pi, .{ .scope = .{ .ancestry = "zero" }, .origin = .caller_declared_independent_pi });
+    try t.expectEqual(@as(usize, 1), just_zero.supplied_pi_cache_zeros.?.cache_read_entries);
+    try t.expect(just_zero.recorded.cache_read.subtotal.tokens == null and !just_zero.recorded.cache_read.complete);
+    const duplicate =
+        \\{"type":"session","version":3,"id":"duplicate-cache","cwd":"."}
+        \\{"type":"message","id":"x","parentId":null,"message":{"role":"assistant","usage":{"input":0,"output":0,"cacheRead":0,"cacheRead":3}}}
+    ;
+    try t.expectError(error.DuplicateField, inspectArchiveUsageEvidence(a, duplicate, .{ .scope = .whole_file, .origin = .caller_declared_independent_pi }));
+}
+
+test "SDK archive usage evidence withholds incomplete and unclassified charges" {
+    const t = std.testing;
+    const a = t.allocator;
+    const raw =
+        \\{"type":"header","id":"prices","cwd":"."}
+        \\{"type":"message","id":"zero","parentId":null,"role":"assistant","usage":{"input":0,"output":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":true}}}
+        \\{"type":"message","id":"estimate","parentId":"zero","role":"assistant","usage":{"input":3,"output":1,"cost":{"input":0.25,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.25,"estimateSource":"local"}}}
+        \\{"type":"message","id":"unclassified","parentId":"estimate","role":"assistant","usage":{"input":1,"output":1,"cost":{"input":9.5,"output":0,"cacheRead":0,"cacheWrite":0,"total":9.5,"totalFromProvider":false}}}
+        \\{"type":"message","id":"masked","parentId":"estimate","role":"assistant","piZigCostKnown":false,"usage":{"input":1,"output":1,"cost":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"total":1,"totalFromProvider":true}}}
+        \\{"type":"message","id":"negative","parentId":"estimate","role":"assistant","usage":{"input":1,"output":1,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":-1,"totalFromProvider":true}}}
+        \\{"type":"message","id":"missing-part","parentId":"estimate","role":"assistant","usage":{"input":1,"output":1,"cost":{"input":0,"output":0,"cacheRead":0,"total":1,"totalFromProvider":true}}}
+        \\{"type":"message","id":"conflict","parentId":"estimate","role":"assistant","usage":{"input":1,"output":1,"cost":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"total":1,"totalFromProvider":true,"estimateSource":"local"}}}
+        \\{"type":"message","id":"malformed","parentId":"estimate","role":"assistant","usage":{"input":1,"output":1,"cost":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0,"total":1,"totalFromProvider":"true","estimateSource":"local"}}}
+        \\{"type":"message","id":"large","parentId":null,"role":"assistant","usage":{"input":1,"output":1,"cost":{"input":1e308,"output":0,"cacheRead":0,"cacheWrite":0,"total":1e308,"totalFromProvider":true}}}
+        \\{"type":"message","id":"overflow","parentId":"large","role":"assistant","usage":{"input":1,"output":1,"cost":{"input":1e308,"output":0,"cacheRead":0,"cacheWrite":0,"total":1e308,"totalFromProvider":true}}}
+    ;
+    const zero = (try inspectArchiveUsageEvidence(a, raw, .{ .scope = .{ .ancestry = "zero" } })).charges;
+    try t.expect(zero.complete and zero.reported_receipts == 1);
+    try t.expectEqual(@as(?f64, 0), zero.total);
+    const complete = (try inspectArchiveUsageEvidence(a, raw, .{ .scope = .{ .ancestry = "estimate" } })).charges;
+    try t.expect(complete.complete and complete.reported_receipts == 1 and complete.estimated_receipts == 1);
+    try t.expectEqual(@as(?f64, 0.25), complete.total);
+    const old = try jsonlUsage(a, raw, "unclassified");
+    const old_bytes = try std.json.Stringify.valueAlloc(a, old, .{});
+    defer a.free(old_bytes);
+    try t.expectEqual(.mixed, old.totals.costBasis);
+    try t.expectEqual(@as(f64, 9.75), old.totals.cost.float);
+    const legacy = (try inspectArchiveUsageEvidence(a, raw, .{ .scope = .{ .ancestry = "unclassified" } })).charges;
+    try t.expect(legacy.legacy_unclassified_receipts == 1 and legacy.unknown_receipts == 0 and !legacy.complete and legacy.total == null);
+    const again = try std.json.Stringify.valueAlloc(a, try jsonlUsage(a, raw, "unclassified"), .{});
+    defer a.free(again);
+    try t.expectEqualStrings(old_bytes, again);
+    for ([_][]const u8{ "masked", "negative", "missing-part", "conflict", "malformed" }) |id| {
+        const incomplete = (try inspectArchiveUsageEvidence(a, raw, .{ .scope = .{ .ancestry = id } })).charges;
+        try t.expectEqual(@as(usize, 1), incomplete.unknown_receipts);
+        try t.expectEqual(@as(usize, 0), incomplete.legacy_unclassified_receipts);
+        try t.expect(!incomplete.complete and incomplete.total == null);
+    }
+    const overflowing = (try inspectArchiveUsageEvidence(a, raw, .{ .scope = .{ .ancestry = "overflow" } })).charges;
+    try t.expect(overflowing.reported_receipts == 2 and !overflowing.complete and overflowing.total == null);
+    const nonfinite =
+        \\{"type":"header","id":"nonfinite","cwd":"."}
+        \\{"type":"message","id":"x","parentId":null,"role":"assistant","usage":{"input":0,"output":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":1e309,"totalFromProvider":true}}}
+    ;
+    if (jsonlUsage(a, nonfinite, null)) |_| {
+        const invalid = (try inspectArchiveUsageEvidence(a, nonfinite, .{ .scope = .whole_file })).charges;
+        try t.expect(invalid.unknown_receipts == 1 and !invalid.complete and invalid.total == null);
+    } else |parse_err| {
+        try t.expectError(parse_err, inspectArchiveUsageEvidence(a, nonfinite, .{ .scope = .whole_file }));
+    }
+}
+
+test "SDK archive usage evidence is bounded and does not expose source payloads" {
+    const t = std.testing;
+    const a = t.allocator;
+    const sentinel =
+        \\{"type":"header","id":"SESSION-SENTINEL","cwd":"PATH-SENTINEL","tipId":"ENTRY-SENTINEL"}
+        \\{"type":"message","id":"ENTRY-SENTINEL","parentId":null,"role":"assistant","provider":"VENDOR-SENTINEL","api":"API-SENTINEL","model":"MODEL-SENTINEL","content":"PAYLOAD-SENTINEL","usage":{"input":6,"output":0}}
+    ;
+    const owned = try a.dupe(u8, sentinel);
+    defer a.free(owned);
+    const view = try inspectArchiveUsageEvidence(a, owned, .{ .scope = .whole_file });
+    try t.expectEqualStrings(sentinel, owned);
+    @memset(owned, 0);
+    const rendered = try std.json.Stringify.valueAlloc(a, view, .{});
+    defer a.free(rendered);
+    try t.expect(std.mem.indexOf(u8, rendered, "SENTINEL") == null);
+    try t.expectEqual(@as(?u64, 6), view.recorded.input.subtotal.tokens);
+
+    const header = "{\"type\":\"session\",\"version\":3,\"id\":\"bounds\",\"cwd\":\".\"}\n";
+    const broken = header ++ "{\"type\":\"message\",\"id\":\"child\",\"parentId\":\"future\",\"message\":{\"role\":\"assistant\"}}\n";
+    try t.expectError(error.InvalidSession, inspectArchiveUsageEvidence(a, broken, .{ .scope = .{ .ancestry = "child" } }));
+    const row = "{\"type\":\"message\",\"id\":\"once\",\"parentId\":null,\"message\":{\"role\":\"assistant\"}}\n";
+    try t.expectError(error.InvalidSession, inspectArchiveUsageEvidence(a, header ++ row ++ row, .{ .scope = .whole_file }));
+    const empty = try inspectArchiveUsageEvidence(a, header, .{ .scope = .whole_file });
+    try t.expectEqual(@as(usize, 0), empty.recorded.eligible_entries);
+    try t.expect(!empty.recorded.input.complete and !empty.charges.complete and empty.charges.total == null);
+    try t.expectError(error.UnknownEntry, inspectArchiveUsageEvidence(a, header, .{ .scope = .{ .ancestry = "once" } }));
+
+    var many: Io.Writer.Allocating = .init(a);
+    defer many.deinit();
+    try many.writer.writeAll(header);
+    for (0..ArchiveUsageEvidence.max_receipts) |i| {
+        try many.writer.print("{{\"type\":\"message\",\"id\":\"r{d}\",\"parentId\":null,\"message\":{{\"role\":\"assistant\"}}}}\n", .{i});
+    }
+    const exact_limit = many.written().len;
+    try many.writer.writeAll(row);
+    const admitted = try inspectArchiveUsageEvidence(a, many.written()[0..exact_limit], .{ .scope = .whole_file });
+    try t.expectEqual(@as(usize, ArchiveUsageEvidence.max_receipts), admitted.recorded.eligible_entries);
+    try t.expectError(error.UsageEvidenceTooManyEntries, inspectArchiveUsageEvidence(a, many.written(), .{ .scope = .whole_file }));
+    const just_one = try inspectArchiveUsageEvidence(a, many.written(), .{ .scope = .{ .ancestry = "once" } });
+    try t.expectEqual(@as(usize, 1), just_one.recorded.eligible_entries);
+    try t.expectEqual(@as(usize, ArchiveUsageEvidence.max_receipts + 1), (try jsonlUsage(a, many.written(), null)).byKind.assistant);
+
+    const too_many_bytes = try a.alloc(u8, agent.session.Session.max_session_bytes + 1);
+    defer a.free(too_many_bytes);
+    try t.expectError(error.SessionTooLarge, inspectArchiveUsageEvidence(a, too_many_bytes, .{ .scope = .whole_file }));
+    const overflow =
+        \\{"type":"header","id":"token-overflow","cwd":"."}
+        \\{"type":"message","id":"a","parentId":null,"role":"assistant","usage":{"input":9223372036854775807,"output":0}}
+        \\{"type":"message","id":"b","parentId":"a","role":"assistant","usage":{"input":9223372036854775807,"output":0}}
+        \\{"type":"message","id":"c","parentId":"b","role":"assistant","usage":{"input":2,"output":0}}
+    ;
+    try t.expectError(error.UsageEvidenceOverflow, inspectArchiveUsageEvidence(a, overflow, .{ .scope = .whole_file }));
 }
 
 test "SDK reads an inactive branch's original usage without switching its live session" {

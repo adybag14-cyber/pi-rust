@@ -5,3 +5,5 @@ src/tui/word_boundary_cases.txt text eol=lf
 # Keep scoped SDK formatter checks on the committed line endings.
 src/agent/inbox.zig text eol=lf
 src/sdk.zig text eol=lf
+src/agent/accounting.zig text eol=lf
+src/agent/session.zig text eol=lf

@@ -1432,11 +1432,28 @@ pub fn jsonlUsageByModel(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const
     return .{ .file = file, .byModel = groups.finish() };
 }
 
+/// Observe classified receipts from caller-supplied bytes only. Selection
+/// is explicit and uses the same structural checks and original row order as
+/// ordinary archive usage. The result holds no source slices.
+pub fn inspectArchiveUsageEvidence(gpa: std.mem.Allocator, raw: []const u8, opts: accounting.ArchiveUsageOptions) !accounting.ArchiveUsageEvidence {
+    const leaf: ?[]const u8 = switch (opts.scope) {
+        .whole_file => null,
+        .ancestry => |id| if (id.len != 0) id else return error.UnknownEntry,
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var file: accounting.File = .{};
+    var evidence: accounting.ArchiveEvidenceBuilder = .{ .options = opts };
+    _ = try inspect(arena.allocator(), raw, .{ .usage = &file, .leaf = leaf, .archive_evidence = &evidence });
+    return evidence.finish();
+}
+
 const Inspection = struct {
     tree: ?*SessionTree = null,
     usage: ?*accounting.File = null,
     groups: ?*accounting.Builder = null,
     leaf: ?[]const u8 = null,
+    archive_evidence: ?*accounting.ArchiveEvidenceBuilder = null,
 };
 
 const BillingRow = struct {
@@ -1476,6 +1493,9 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
             if ((try string(row.object, "id")).len == 0) return error.InvalidSession;
             header = true;
             if (options.usage) |report| report.format = if (is_pi) .pi else .native;
+            if (options.archive_evidence) |evidence| {
+                if (evidence.options.origin == .caller_declared_independent_pi and !is_pi) return error.ArchiveUsageOriginMismatch;
+            }
             if (is_pi) {
                 const v = row.object.get("version") orelse std.json.Value{ .integer = 1 };
                 if (v != .integer or v.integer < 1 or v.integer > 3) return error.UnsupportedSessionVersion;
@@ -1508,7 +1528,7 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
             if (options.leaf != null) {
                 try records.append(arena, .{ .line = line, .parent = parent });
             } else {
-                try report.recordWithModels(row, kind, options.groups);
+                try report.recordWithEvidence(row, kind, options.groups, options.archive_evidence);
             }
         }
         try ids.put(arena, id, nodes.items.len);
@@ -1535,7 +1555,7 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
             if (!record.selected) continue;
             defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const row = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), record.line, .{});
-            try report.recordWithModels(row, try string(row.object, "type"), options.groups);
+            try report.recordWithEvidence(row, try string(row.object, "type"), options.groups, options.archive_evidence);
         }
     }
     const selected: ?usize = if (active) |id|

@@ -2,7 +2,10 @@
 //! model arguments, extension data or user-supplied strings in the default
 //! output. Model grouping is opt-in: identifiers can themselves be private.
 const std = @import("std");
-const Usage = @import("../ai/usage.zig").Usage;
+const usage_types = @import("../ai/usage.zig");
+const Usage = usage_types.Usage;
+const Cost = usage_types.Cost;
+const numeric_evidence = @import("usage_evidence.zig");
 const Value = std.json.Value;
 
 pub const Tokens = struct {
@@ -145,6 +148,140 @@ pub const Builder = struct {
     }
 };
 
+pub const ArchiveUsageScope = union(enum) {
+    whole_file,
+    ancestry: []const u8,
+};
+
+pub const ArchiveUsageOptions = struct {
+    scope: ArchiveUsageScope,
+    origin: enum { unspecified, caller_declared_independent_pi } = .unspecified,
+};
+
+pub const ArchiveChargeEvidence = struct {
+    unknown_receipts: usize = 0,
+    legacy_unclassified_receipts: usize = 0,
+    reported_receipts: usize = 0,
+    estimated_receipts: usize = 0,
+    complete: bool = false,
+    /// Only a complete, explicitly tagged stored aggregate. Never a bill.
+    total: ?f64 = null,
+};
+
+pub const SuppliedPiCacheZeros = struct {
+    cache_read_entries: usize = 0,
+    cache_write_entries: usize = 0,
+};
+
+pub const ArchiveUsageEvidence = struct {
+    pub const max_receipts = numeric_evidence.max_entries;
+
+    by_kind: Counts,
+    recorded: numeric_evidence.Recorded,
+    charges: ArchiveChargeEvidence,
+    /// Literal zero fields in caller-declared independent Pi bytes, not
+    /// verified provenance and never promoted into normalized token totals.
+    supplied_pi_cache_zeros: ?SuppliedPiCacheZeros,
+};
+
+const StoredChargeKind = enum { unknown, legacy_unclassified, reported, estimated };
+
+fn storedChargeKind(raw_usage: Value, charge: Cost) StoredChargeKind {
+    if (raw_usage != .object) return .unknown;
+    const raw = raw_usage.object.get("cost") orelse return .unknown;
+    if (raw != .object) return .unknown;
+    if (raw.object.get("totalFromProvider")) |marker| {
+        if (marker != .bool) return .unknown;
+    }
+    if (raw.object.get("estimateSource")) |marker| {
+        if (marker != .string or charge.totalFromProvider or charge.estimateSource == null) return .unknown;
+    }
+    if (charge.totalFromProvider) return .reported;
+    if (charge.estimateSource != null) return .estimated;
+    return .legacy_unclassified;
+}
+
+const ArchiveCharges = struct {
+    result: ArchiveChargeEvidence = .{},
+    sum: f64 = 0,
+    overflowed: bool = false,
+
+    fn add(self: *ArchiveCharges, usage: ?Usage, raw: Value) void {
+        const charge = (if (usage) |valid| valid.cost else null) orelse {
+            self.result.unknown_receipts += 1;
+            return;
+        };
+        switch (storedChargeKind(raw, charge)) {
+            .unknown => {
+                self.result.unknown_receipts += 1;
+                return;
+            },
+            .legacy_unclassified => {
+                self.result.legacy_unclassified_receipts += 1;
+                return;
+            },
+            .reported => self.result.reported_receipts += 1,
+            .estimated => self.result.estimated_receipts += 1,
+        }
+        if (self.overflowed) return;
+        const after = self.sum + charge.total;
+        if (!std.math.isFinite(after) or charge.total > std.math.floatMax(f64) - self.sum) {
+            self.overflowed = true;
+            return;
+        }
+        self.sum = after;
+    }
+
+    fn finish(self: ArchiveCharges, eligible: usize) ArchiveChargeEvidence {
+        var result = self.result;
+        result.complete = eligible != 0 and result.reported_receipts + result.estimated_receipts == eligible and !self.overflowed;
+        if (result.complete) result.total = self.sum;
+        return result;
+    }
+};
+
+fn hasZigMarker(row: Value) bool {
+    for (row.object.keys()) |key| {
+        if (std.mem.startsWith(u8, key, "piZig")) return true;
+    }
+    return false;
+}
+
+fn literalZero(obj: Value, key: []const u8) bool {
+    if (obj != .object) return false;
+    const value = obj.object.get(key) orelse return false;
+    return value == .integer and value.integer == 0;
+}
+
+pub const ArchiveEvidenceBuilder = struct {
+    options: ArchiveUsageOptions,
+    by_kind: Counts = .{},
+    recorded: numeric_evidence.Builder = .{},
+    charges: ArchiveCharges = .{},
+    pi_zeros: SuppliedPiCacheZeros = .{},
+
+    fn add(self: *ArchiveEvidenceBuilder, comptime source: Source, usage: ?Usage, raw: Value, row: Value, outer: ?Value) !void {
+        try self.recorded.add(usage);
+        @field(self.by_kind, @tagName(source)) += 1;
+        self.charges.add(usage, raw);
+        if (usage == null or self.options.origin != .caller_declared_independent_pi or hasZigMarker(row)) return;
+        if (outer) |wrapper| {
+            if (hasZigMarker(wrapper)) return;
+        }
+        if (literalZero(raw, "cacheRead")) self.pi_zeros.cache_read_entries += 1;
+        if (literalZero(raw, "cacheWrite")) self.pi_zeros.cache_write_entries += 1;
+    }
+
+    pub fn finish(self: ArchiveEvidenceBuilder) ArchiveUsageEvidence {
+        return .{
+            .by_kind = self.by_kind,
+            .recorded = self.recorded.finish(),
+            .charges = self.charges.finish(self.recorded.eligible),
+            .supplied_pi_cache_zeros = if (self.options.origin == .caller_declared_independent_pi) self.pi_zeros else null,
+        };
+    }
+};
+
 pub const File = struct {
     format: enum { native, pi } = .native,
     scope: enum { whole_file, ancestry } = .whole_file,
@@ -158,49 +295,67 @@ pub const File = struct {
     }
 
     pub fn recordWithModels(self: *File, row: Value, kind: []const u8, groups: ?*Builder) !void {
+        return self.recordWithEvidence(row, kind, groups, null);
+    }
+
+    pub fn recordWithEvidence(self: *File, row: Value, kind: []const u8, groups: ?*Builder, evidence: ?*ArchiveEvidenceBuilder) !void {
         self.entries += 1;
         if (self.format == .native) {
             if (!std.mem.eql(u8, kind, "message")) return error.UnsupportedSession;
-            if (row.object.get("piZigEntryKind")) |v| {
-                const projection = if (v == .string) std.meta.stringToEnum(@import("session.zig").EntryKind, v.string) orelse return error.InvalidSession else return error.InvalidSession;
-                if (projection != .message) {
-                    self.projectionEntries += 1;
-                    return;
-                }
+            if (try isProjection(row)) {
+                self.projectionEntries += 1;
+                return;
             }
-            return self.message(groups, row);
+            return self.message(groups, evidence, row, null);
         }
-        if (std.mem.eql(u8, kind, "message")) return self.message(groups, row.object.get("message") orelse return error.InvalidSession);
-        if (std.mem.eql(u8, kind, "usage")) return self.add(groups, .usage, row);
+        if (std.mem.eql(u8, kind, "message")) return self.message(groups, evidence, row.object.get("message") orelse return error.InvalidSession, row);
+        if (std.mem.eql(u8, kind, "usage")) return self.add(groups, evidence, .usage, row, null);
         if (!hasUsage(row)) return;
-        if (std.mem.eql(u8, kind, "compaction")) return self.add(groups, .compaction, row);
-        if (std.mem.eql(u8, kind, "branch_summary")) return self.add(groups, .branch_summary, row);
+        if (std.mem.eql(u8, kind, "compaction")) return self.add(groups, evidence, .compaction, row, null);
+        if (std.mem.eql(u8, kind, "branch_summary")) return self.add(groups, evidence, .branch_summary, row, null);
         // Extensions are not authoritative accounting rows.
+    }
+
+    fn isProjection(row: Value) !bool {
+        const tag = row.object.get("piZigEntryKind") orelse return false;
+        if (tag != .string) return error.InvalidSession;
+        const kind = std.meta.stringToEnum(@import("session.zig").EntryKind, tag.string) orelse return error.InvalidSession;
+        return kind != .message;
     }
 
     fn hasUsage(row: Value) bool {
         return (row.object.get("usage") orelse Value.null) != .null;
     }
 
-    fn message(self: *File, groups: ?*Builder, row: Value) !void {
+    fn message(self: *File, groups: ?*Builder, evidence: ?*ArchiveEvidenceBuilder, row: Value, outer: ?Value) !void {
         if (row != .object) return error.InvalidSession;
         const role = row.object.get("role") orelse return error.InvalidSession;
         if (role != .string) return error.InvalidSession;
-        if (std.mem.eql(u8, role.string, "assistant")) return self.add(groups, .assistant, row);
-        if (std.mem.eql(u8, role.string, if (self.format == .native) "tool" else "toolResult") and hasUsage(row)) return self.add(groups, .toolResult, row);
+        if (std.mem.eql(u8, role.string, "assistant")) return self.add(groups, evidence, .assistant, row, outer);
+        if (std.mem.eql(u8, role.string, if (self.format == .native) "tool" else "toolResult") and hasUsage(row)) return self.add(groups, evidence, .toolResult, row, outer);
     }
 
-    fn add(self: *File, groups: ?*Builder, comptime source: Source, row: Value) !void {
+    fn add(self: *File, groups: ?*Builder, evidence: ?*ArchiveEvidenceBuilder, comptime source: Source, row: Value, outer: ?Value) !void {
         @field(self.byKind, @tagName(source)) += 1;
         const known = row.object.get("piZigUsageKnown") orelse Value{ .bool = true };
         const priced = row.object.get("piZigCostKnown") orelse Value{ .bool = true };
         if (known != .bool or priced != .bool) return error.InvalidSession;
-        var u = if (known.bool) Usage.parse(row.object.get("usage"), .pi) else null;
+        const raw = row.object.get("usage");
+        var u = if (known.bool) Usage.parse(raw, .pi) else null;
         if (!priced.bool) if (u) |*v| {
             v.cost = null;
         };
         self.totals.add(u);
         if (groups) |collector| try collector.add(source, u, fromRow(row, "provider"), fromRow(row, "api"), fromRow(row, "model"));
+        if (evidence) |observer| {
+            if (self.format == .pi) {
+                if (try isProjection(row)) return;
+                if (outer) |wrapper| {
+                    if (try isProjection(wrapper)) return;
+                }
+            }
+            try observer.add(source, u, raw orelse Value.null, row, outer);
+        }
     }
 };
 
