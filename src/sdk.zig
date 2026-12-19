@@ -560,6 +560,25 @@ pub const PerCallListener = struct {
     receive: *const fn (?*anyopaque, Event) PerCallListenerDecision,
 };
 
+/// Direct SDK caller's outcome, not an observation of provider delivery.
+pub const PromptCompletion = union(enum) {
+    not_started: anyerror,
+    aborted,
+    run_failed: anyerror,
+    completed: agent.RunResult,
+    turn_limit: agent.RunResult,
+
+    /// Use the same allocator as the prompt's owning session.
+    pub fn deinit(self: *PromptCompletion, allocator: Allocator) void {
+        switch (self.*) {
+            .completed => |*result| result.deinit(allocator),
+            .turn_limit => |*result| result.deinit(allocator),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
 const CallListener = union(enum) {
     legacy: Listener,
     controlled: PerCallListener,
@@ -1323,16 +1342,28 @@ pub const AgentSession = struct {
     }
 
     pub fn promptInput(self: *AgentSession, input: Input, listener: ?Listener) !agent.RunResult {
-        return self.runPromptInput(input, if (listener) |local| CallListener{ .legacy = local } else null);
+        return self.runPromptInput(input, if (listener) |local| CallListener{ .legacy = local } else null, null);
     }
 
     /// Stop only this local listener after its current event. The prompt and
     /// other listeners keep going. Never registered on the session.
     pub fn promptInputWithListenerControl(self: *AgentSession, input: Input, listener: PerCallListener) !agent.RunResult {
-        return self.runPromptInput(input, CallListener{ .controlled = listener });
+        return self.runPromptInput(input, CallListener{ .controlled = listener }, null);
     }
 
-    fn runPromptInput(self: *AgentSession, input: Input, listener: ?CallListener) !agent.RunResult {
+    /// Run the same single prompt with an explicit local completion. Submitted
+    /// to the local engine does not mean a provider received the request.
+    pub fn promptInputWithOutcome(self: *AgentSession, input: Input, listener: ?Listener) PromptCompletion {
+        var entered_run = false;
+        const result = self.runPromptInput(input, if (listener) |local| CallListener{ .legacy = local } else null, &entered_run) catch |err| {
+            if (!entered_run) return .{ .not_started = err };
+            if (err == error.Aborted) return .aborted;
+            return .{ .run_failed = err };
+        };
+        return if (result.hit_turn_limit) .{ .turn_limit = result } else .{ .completed = result };
+    }
+
+    fn runPromptInput(self: *AgentSession, input: Input, listener: ?CallListener, entered_run: ?*bool) !agent.RunResult {
         if (self.running) return error.AgentBusy;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -1359,6 +1390,7 @@ pub const AgentSession = struct {
         const activity = if (self.native_extension) |extension| extension.observe_activity != null else false;
         const observing = listener != null or self.observers.items.len != 0 or activity;
         if (activity) self.notifyNativeActivity(.prompt_started);
+        if (entered_run) |entered| entered.* = true;
         const result = agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (observing) Delivery.dispatch else null, if (observing) &delivery else null) catch |err| {
             outcome = if (err == error.Aborted) .aborted else .failed;
             return err;
@@ -1501,6 +1533,12 @@ pub const AgentSession = struct {
     pub fn modelStats(self: *AgentSession, allocator: Allocator) !ModelStats {
         if (self.running) return error.AgentBusy;
         return self.store.session.modelStats(allocator);
+    }
+
+    /// Owned opt-in model groups for one exact branch, without selecting it.
+    pub fn branchModelStats(self: *const AgentSession, allocator: Allocator, anchor: UsageBranchAnchor) !ModelStats {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.branchModelStats(allocator, anchor);
     }
 
     pub fn label(self: *AgentSession, entry_id: []const u8, name: ?[]const u8) !void {
@@ -4586,6 +4624,162 @@ test "SDK reads bounded owned branch links without reading payloads or moving th
     try t.expectEqualStrings(leaf, capped.links[0].id);
 }
 
+test "SDK groups original model usage on an explicit branch without switching or repricing" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "branch-model-accounting-fixture" });
+    defer live.deinit();
+    const stored = &live.store.session;
+
+    const common = try stored.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "fictional common receipt",
+        .provider = "fixture-vendor",
+        .api = "fixture-api",
+        .model = "z-first",
+        .usage = .{ .input = 2, .output = 0, .cost = .{ .totalFromProvider = true } },
+    });
+    const current = try stored.append(.{
+        .id = "",
+        .parent_id = common,
+        .role = "assistant",
+        .content = "fictional sibling receipt",
+        .provider = "fixture-vendor",
+        .api = "fixture-api",
+        .model = "active-only",
+        .usage = .{ .input = 90, .output = 10, .cost = .{ .total = 5 } },
+    });
+    const other = try stored.append(.{
+        .id = "",
+        .parent_id = common,
+        .role = "assistant",
+        .content = "fictional estimated receipt",
+        .provider = "fixture-vendor",
+        .api = "fixture-api",
+        .model = "a-second",
+        .usage = .{ .input = 7, .output = 3, .cost = .{ .total = 0.25, .estimateSource = .local } },
+    });
+    const replay = try stored.append(.{
+        .id = "",
+        .parent_id = other,
+        .kind = .replay,
+        .role = "assistant",
+        .content = "fictional replay",
+        .provider = "fixture-vendor",
+        .api = "fixture-api",
+        .model = "projected-only",
+    });
+    const repeated = try stored.append(.{
+        .id = "",
+        .parent_id = replay,
+        .role = "assistant",
+        .content = "fictional duplicate model, separate receipt",
+        .provider = "fixture-vendor",
+        .api = "fixture-api",
+        .model = "z-first",
+        .usage = .{ .input = 4, .output = 1, .cost = .{ .totalFromProvider = true } },
+    });
+    const tool_row = try stored.append(.{
+        .id = "",
+        .parent_id = repeated,
+        .role = "tool",
+        .content = "fictional receipt without model identity",
+        .usage = .{ .input = 1, .output = 0 },
+    });
+    const leaf = try stored.append(.{
+        .id = "",
+        .parent_id = tool_row,
+        .role = "assistant",
+        .content = "fictional unavailable usage",
+        .provider = "fixture-vendor",
+        .api = "fixture-api",
+        .model = "usage-unknown",
+    });
+    try stored.setTip(current);
+    stored.dirty = false;
+    try t.expect(live.store.path == null);
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+    const prior_numeric = try live.branchUsageEvidence(.{ .entry = leaf });
+
+    var result = try live.branchModelStats(a, .{ .entry = leaf });
+    defer result.deinit();
+    try t.expectEqual(@as(usize, 4), result.groups.len);
+    const zero = result.groups[0];
+    try t.expectEqualStrings("z-first", zero.model.?);
+    try t.expectEqualStrings("fixture-vendor", zero.provider.?);
+    try t.expectEqualStrings("fixture-api", zero.api.?);
+    try t.expect(zero.provider.?.ptr != stored.entry(common).?.provider.?.ptr);
+    try t.expectEqual(@as(usize, 2), zero.byKind.assistant);
+    try t.expectEqual(@as(u64, 6), zero.totals.tokens.input);
+    try t.expectEqual(@as(u64, 1), zero.totals.tokens.output);
+    try t.expectEqual(@as(usize, 2), zero.totals.providerBilledRecords);
+    try t.expect(zero.totals.usageComplete);
+    try t.expectEqual(.reported, zero.totals.costBasis);
+    try t.expectEqual(@as(f64, 0), zero.totals.cost.float);
+
+    const estimated = result.groups[1];
+    try t.expectEqualStrings("a-second", estimated.model.?);
+    try t.expectEqual(.estimated, estimated.totals.costBasis);
+    try t.expectEqual(@as(f64, 0.25), estimated.totals.cost.float);
+
+    const no_identity = result.groups[2];
+    try t.expect(no_identity.provider == null and no_identity.api == null and no_identity.model == null);
+    try t.expectEqual(@as(usize, 1), no_identity.byKind.toolResult);
+    try t.expectEqual(@as(u64, 1), no_identity.totals.tokens.input);
+    try t.expect(no_identity.totals.usageComplete and no_identity.totals.cost == .null);
+    try t.expectEqual(.unknown, no_identity.totals.costBasis);
+
+    const absent = result.groups[3];
+    try t.expectEqualStrings("usage-unknown", absent.model.?);
+    try t.expectEqual(@as(usize, 0), absent.totals.usageRecords);
+    try t.expect(!absent.totals.usageComplete and absent.totals.cost == .null);
+    try t.expectEqualDeep(prior_numeric, try live.branchUsageEvidence(.{ .entry = leaf }));
+
+    var active = try live.branchModelStats(a, .{ .entry = current });
+    defer active.deinit();
+    try t.expectEqual(@as(usize, 2), active.groups.len);
+    try t.expectEqualStrings("active-only", active.groups[1].model.?);
+    var all = try live.modelStats(a);
+    defer all.deinit();
+    try t.expectEqual(@as(usize, 5), all.groups.len);
+    var empty = try live.branchModelStats(a, .empty_root);
+    defer empty.deinit();
+    try t.expectEqual(@as(usize, 0), empty.groups.len);
+    try t.expectError(error.UnknownEntry, live.branchModelStats(a, .{ .entry = "absent" }));
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        try t.expectError(error.AgentBusy, live.branchModelStats(a, .{ .entry = leaf }));
+    }
+    {
+        const row = &stored.entries.items[stored.index.get(leaf).?];
+        const old_parent = row.parent_id;
+        defer {
+            row.parent_id = old_parent;
+        }
+        row.parent_id = leaf;
+        try t.expectError(error.InvalidSession, live.branchModelStats(a, .{ .entry = leaf }));
+        try t.expectError(error.InvalidSession, live.branchUsageEvidence(.{ .entry = leaf }));
+    }
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqualStrings(current, live.state().active_leaf.?);
+    try t.expect(!stored.dirty and live.store.path == null and mock.index == 0);
+
+    for (stored.entries.items.len..usage_evidence.max_entries + 1) |_| {
+        _ = try stored.appendMessage(null, "user", "", null, null);
+    }
+    try t.expectError(error.UsageEvidenceTooManyEntries, live.branchModelStats(a, .{ .entry = leaf }));
+}
+
 test "SDK model context budgets are explicit, bounded, and not sticky" {
     const t = std.testing;
     const a = t.allocator;
@@ -4705,6 +4899,108 @@ test "native SDK manifests are inert bounded data and rejected before lifecycle"
     var muted = try createAgentSession(t.allocator, t.io, defaults);
     muted.deinit();
     try t.expectEqual(@as(usize, 0), fixture.count);
+}
+
+test "SDK distinguishes prompt completion, cap, cancellation and refusal without widening the run" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[
+        \\  {"content":"completed fixture","expect":{"tools":[]}},
+        \\  {"content":"limited fixture","expect":{"tools":[]}},
+        \\  {"chunks":["first delta","unseen delta"],"expect":{"tools":[]}},
+        \\  {"failure":"unavailable","expect":{"tools":[]}},
+        \\  {"content":"recovered fixture","expect":{"tools":[]}},
+        \\  {"content":"legacy next fixture","expect":{"tools":[]}}
+        \\]
+    );
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "local-prompt-outcome",
+        .max_turns = 1,
+        .tools = &.{},
+    });
+    defer live.deinit();
+
+    const OutcomeListenerFixture = struct {
+        owner: *AgentSession,
+        allocator: Allocator,
+        action: enum { queue, cancel },
+        acted: bool = false,
+        action_succeeded: bool = false,
+        reentry_blocked: bool = false,
+
+        fn receive(ctx: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event.kind != .text_delta or self.acted) return;
+            self.acted = true;
+            var nested = self.owner.promptInputWithOutcome(.{ .text = "must not re-enter" }, null);
+            defer nested.deinit(self.allocator);
+            self.reentry_blocked = switch (nested) {
+                .not_started => |err| err == error.AgentBusy,
+                else => false,
+            };
+            switch (self.action) {
+                .queue => {
+                    self.owner.followUp("keep this fictional draft queued") catch return;
+                    self.action_succeeded = true;
+                },
+                .cancel => self.action_succeeded = self.owner.abort(),
+            }
+        }
+    };
+
+    var refused = live.promptInputWithOutcome(.{ .text = " " }, null);
+    defer refused.deinit(a);
+    try t.expectEqual(.not_started, std.meta.activeTag(refused));
+    try t.expect(refused.not_started == error.EmptyPrompt);
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expectEqual(@as(usize, 0), try live.getEntryCount());
+
+    var completed = live.promptInputWithOutcome(.{ .text = "first fictional prompt" }, null);
+    defer completed.deinit(a);
+    try t.expectEqual(.completed, std.meta.activeTag(completed));
+    try t.expectEqualStrings("completed fixture", completed.completed.final_text);
+    try t.expectEqual(@as(usize, 1), completed.completed.turns);
+    try t.expect(!completed.completed.hit_turn_limit);
+
+    var follow: OutcomeListenerFixture = .{ .owner = &live, .allocator = a, .action = .queue };
+    var limited = live.promptInputWithOutcome(.{ .text = "fictional prompt with owned follow-up" }, .{ .context = &follow, .receive = OutcomeListenerFixture.receive });
+    defer limited.deinit(a);
+    try t.expectEqual(.turn_limit, std.meta.activeTag(limited));
+    try t.expectEqualStrings("limited fixture", limited.turn_limit.final_text);
+    try t.expect(limited.turn_limit.hit_turn_limit and follow.action_succeeded and follow.reentry_blocked);
+    try t.expectEqual(@as(usize, 1), limited.turn_limit.turns);
+    try t.expectEqual(@as(usize, 2), mock.index);
+    try t.expectEqual(@as(usize, 1), live.pending());
+    try t.expect(!live.state().running);
+    try live.clearQueue();
+
+    var interrupt: OutcomeListenerFixture = .{ .owner = &live, .allocator = a, .action = .cancel };
+    var aborted = live.promptInputWithOutcome(.{ .text = "fictional interrupted prompt" }, .{ .context = &interrupt, .receive = OutcomeListenerFixture.receive });
+    defer aborted.deinit(a);
+    try t.expectEqual(.aborted, std.meta.activeTag(aborted));
+    try t.expect(interrupt.action_succeeded and interrupt.reentry_blocked);
+    try t.expectEqual(@as(usize, 3), mock.index);
+    try t.expect(!live.state().running);
+
+    var failed = live.promptInputWithOutcome(.{ .text = "fictional failed prompt" }, null);
+    defer failed.deinit(a);
+    try t.expectEqual(.run_failed, std.meta.activeTag(failed));
+    try t.expect(failed.run_failed == error.ProviderUnavailable);
+    try t.expectEqual(@as(usize, 4), mock.index);
+
+    var recovered = live.promptInputWithOutcome(.{ .text = "fictional recovery prompt" }, null);
+    defer recovered.deinit(a);
+    try t.expectEqual(.completed, std.meta.activeTag(recovered));
+    try t.expectEqualStrings("recovered fixture", recovered.completed.final_text);
+    var legacy = try live.promptInput(.{ .text = "next legacy prompt" }, null);
+    defer legacy.deinit(a);
+    try t.expectEqualStrings("legacy next fixture", legacy.final_text);
+    try t.expect(!legacy.hit_turn_limit and !live.state().running and live.store.path == null);
+    try t.expectEqual(@as(usize, 6), mock.index);
+    try t.expectEqual(@as(usize, 0), live.pending());
 }
 
 test "redacted native SDK prompt outcomes are authorized explicitly and delivered once" {
