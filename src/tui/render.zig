@@ -11,6 +11,10 @@ pub fn setSilent(v: bool) void {
     silent = v;
 }
 
+pub fn terminalWritesEnabled() bool {
+    return !silent;
+}
+
 var color: bool = false;
 const Palette = @import("theme.zig").Palette;
 var palette: Palette = .{};

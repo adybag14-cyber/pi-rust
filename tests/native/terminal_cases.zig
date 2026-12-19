@@ -89,6 +89,8 @@ pub const cases = .{
     .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
     .{ "test_fullscreen_literal_draft_reflows_at_real_viewport_changes", draftResizes },
     .{ "test_posix_fullscreen_idle_composer_repaints_after_width_and_height_resize_without_input", idleComposerResizes },
+    .{ "test_windows_owned_conpty_composer_observations_and_split_input", idleComposerWindowsPilot },
+    .{ "test_windows_fullscreen_idle_composer_repaints_after_width_and_height_resize_without_input", idleComposerWindows },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -1161,6 +1163,43 @@ fn idleComposerResizes(ctx: *Case) !void {
     try Case.contains(output, "\x1b[?2004l");
     try Case.contains(output, "\x1b[?1049l");
     try std.testing.expectEqualStrings(snapshot, try ctx.read(archive));
+    try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
+}
+
+fn idleComposerWindowsPilot(ctx: *Case) !void {
+    return idleComposerWindowsWithProof(ctx, true);
+}
+
+fn idleComposerWindows(ctx: *Case) !void {
+    return idleComposerWindowsWithProof(ctx, false);
+}
+
+fn idleComposerWindowsWithProof(ctx: *Case, pilot: bool) !void {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const archive = "idle-composer-win.jsonl";
+    const snapshot =
+        \\{"type":"header","id":"idle-win","cwd":".","tipId":"first"}
+        \\{"type":"message","id":"first","role":"user","content":"already saved"}
+        \\
+    ;
+    const fixture_settings = "{\"editorPaddingX\":0,\"showHardwareCursor\":false}";
+    try ctx.write(archive, snapshot);
+    try ctx.write("agent/settings.json", fixture_settings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    var endpoint: Endpoint = undefined;
+    const address = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+    const out = try checkTerm(try terminal.runIdleComposer(ctx, archive, address, if (pilot) .transport_pilot else .repaint));
+    try Case.contains(out, "^C");
+    try Case.contains(out, "session id=idle-win");
+    try Case.contains(out, "\x1b[?25h");
+    try Case.contains(out, "\x1b[?2004l");
+    try Case.contains(out, "\x1b[?1049l");
+    try std.testing.expectEqualStrings(snapshot, try ctx.read(archive));
+    try std.testing.expectEqualStrings(fixture_settings, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
     try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
 }
 

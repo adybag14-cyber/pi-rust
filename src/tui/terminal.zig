@@ -85,6 +85,8 @@ pub fn viewport(io: Io) ?Viewport {
 }
 
 pub const idle_composer_resize = os == .linux or os == .macos;
+pub const windows_idle_composer = os == .windows and !@import("builtin").single_threaded;
+pub const WindowsComposerRead = if (windows_idle_composer) Windows.ComposerRead else struct {};
 
 pub const ComposerWait = union(enum) {
     input,
@@ -129,6 +131,10 @@ pub fn consoleOutput() bool {
 
 pub fn writeConsole(bytes: []const u8) !void {
     if (os != .windows) unreachable;
+    return writeConsoleWithHandle(bytes, null);
+}
+
+fn writeConsoleWithHandle(bytes: []const u8, owned: ?Windows.Handle) !void {
     var units: [1024]u16 = undefined;
     var rest = bytes;
     while (rest.len != 0) {
@@ -139,7 +145,7 @@ pub fn writeConsole(bytes: []const u8) !void {
         var offset: usize = 0;
         while (offset < count) {
             var written: u32 = 0;
-            if (Windows.WriteConsoleW(Io.File.stdout().handle, units[offset..].ptr, @intCast(count - offset), &written, null) == 0 or written == 0 or written > count - offset) return error.WriteFailed;
+            if (Windows.WriteConsoleW(owned orelse Io.File.stdout().handle, units[offset..].ptr, @intCast(count - offset), &written, null) == 0 or written == 0 or written > count - offset) return error.WriteFailed;
             offset += written;
         }
         rest = rest[n..];
@@ -295,13 +301,157 @@ const Windows = struct {
     }
 
     fn viewport(_: Io) ?Viewport {
+        return viewportAt(Io.File.stdout().handle);
+    }
+
+    fn viewportAt(output: Handle) ?Viewport {
         var info: Info = undefined;
-        if (GetConsoleScreenBufferInfo(Io.File.stdout().handle, &info) == 0) return null;
+        if (GetConsoleScreenBufferInfo(output, &info) == 0) return null;
         const width = @as(i32, info.window.right) - info.window.left + 1;
         const height = @as(i32, info.window.bottom) - info.window.top + 1;
         if (width <= 0 or height <= 0) return null;
         return .{ .columns = @intCast(width), .rows = @intCast(height) };
     }
+
+    /// One helper per editor, not per key. It calls only the existing wide
+    /// reader's buffer fill. The foreground owns rendering, key decoding
+    /// and all console mode changes. A requested read always ends naturally:
+    /// neither a repaint failure nor a stop hint cancels the console read.
+    const ComposerRead = struct {
+        const Phase = enum(u32) { idle, reading, finished, stopping };
+        const interval_ms: u32 = 40;
+
+        thread: ?std.Thread = null,
+        request_event: ?Handle = null,
+        finish_event: ?Handle = null,
+        reader: ?*Io.Reader = null,
+        output: ?Handle = null,
+        state: std.atomic.Value(u32) = .init(@intFromEnum(Phase.idle)),
+        read_error: ?Io.Reader.Error = null,
+        unavailable: bool = false,
+
+        extern "kernel32" fn CreateEventW(attributes: ?*anyopaque, manual: i32, initial: i32, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+        extern "kernel32" fn SetEvent(event: Handle) callconv(.winapi) i32;
+        extern "kernel32" fn WaitForSingleObject(handle: Handle, ms: u32) callconv(.winapi) u32;
+        extern "kernel32" fn CloseHandle(handle: Handle) callconv(.winapi) i32;
+        extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+
+        fn phase(self: *const ComposerRead) Phase {
+            return @enumFromInt(self.state.load(.acquire));
+        }
+
+        fn publish(self: *ComposerRead, next: Phase) void {
+            self.state.store(@intFromEnum(next), .release);
+        }
+
+        fn waitHint(event: Handle) void {
+            const result = WaitForSingleObject(event, interval_ms);
+            // Events shorten the wait only. No wait result grants ownership;
+            // retry the atomic phase even on a missed/failed notification.
+            if (result != 0 and result != 0x102) Sleep(interval_ms);
+        }
+
+        fn run(self: *ComposerRead) void {
+            while (true) switch (self.phase()) {
+                .idle, .finished => waitHint(self.request_event.?),
+                .stopping => return,
+                .reading => {
+                    self.read_error = if (self.reader.?.peekByte()) |_| null else |err| err;
+                    // Exactly one producer until the foreground releases this
+                    // generation. On success the full burst is still buffered.
+                    self.publish(.finished);
+                    _ = SetEvent(self.finish_event.?);
+                },
+            };
+        }
+
+        fn open(self: *ComposerRead, reader: *Io.Reader) bool {
+            const output = Io.File.stdout().handle;
+            if (usableOutput(output) == null) return false;
+            const request = CreateEventW(null, 0, 0, null) orelse return false;
+            const finish_event = CreateEventW(null, 0, 0, null) orelse {
+                _ = CloseHandle(request);
+                return false;
+            };
+            self.reader = reader;
+            self.output = output;
+            self.request_event = request;
+            self.finish_event = finish_event;
+            self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
+                _ = CloseHandle(finish_event);
+                _ = CloseHandle(request);
+                self.* = .{};
+                return false;
+            };
+            return true;
+        }
+
+        pub fn begin(self: *ComposerRead, reader: *Io.Reader) bool {
+            std.debug.assert(self.phase() == .idle);
+            if (reader.vtable.stream != &Windows.consoleStream or reader.bufferedLen() != 0) return false;
+            if (self.thread == null) {
+                if (self.unavailable) return false;
+                if (!self.open(reader)) {
+                    self.unavailable = true;
+                    return false;
+                }
+            }
+            if (self.reader.? != reader or self.output.? != Io.File.stdout().handle) return false;
+            self.publish(.reading);
+            _ = SetEvent(self.request_event.?);
+            return true;
+        }
+
+        pub fn pending(self: *const ComposerRead) bool {
+            return self.phase() == .reading;
+        }
+
+        pub fn wait(self: *const ComposerRead) void {
+            waitHint(self.finish_event.?);
+        }
+
+        /// Acquire the completed generation before the foreground accesses the
+        /// reader again. Do not toss or copy any part of that buffered burst.
+        pub fn finish(self: *ComposerRead) Io.Reader.Error!void {
+            while (self.pending()) self.wait();
+            std.debug.assert(self.phase() == .finished);
+            const read_error = self.read_error;
+            self.publish(.idle);
+            if (read_error) |err| return err;
+        }
+
+        fn usableOutput(output: Handle) ?Viewport {
+            if (output != Io.File.stdout().handle) return null;
+            var mode: u32 = 0;
+            if (Windows.GetConsoleMode(output, &mode) == 0 or mode & 0x04 == 0) return null;
+            return Windows.viewportAt(output);
+        }
+
+        pub fn viewport(self: *const ComposerRead) ?Viewport {
+            if (!self.pending()) return null;
+            return usableOutput(self.output.?);
+        }
+
+        /// The repaint is scoped to the original console handle. It cannot
+        /// reroute bytes to an output pipe if that handle ceases to qualify.
+        pub fn present(self: *const ComposerRead, expected: Viewport, bytes: []const u8) !bool {
+            const measured = self.viewport() orelse return false;
+            if (measured.columns != expected.columns or measured.rows != expected.rows or !self.pending()) return false;
+            try writeConsoleWithHandle(bytes, self.output);
+            return true;
+        }
+
+        pub fn close(self: *ComposerRead) void {
+            const thread = self.thread orelse return;
+            while (self.pending()) self.wait();
+            self.publish(.stopping);
+            _ = SetEvent(self.request_event.?);
+            thread.join();
+            _ = CloseHandle(self.finish_event.?);
+            _ = CloseHandle(self.request_event.?);
+            self.* = .{};
+        }
+    };
 
     const ConsoleEvent = extern struct {
         kind: u16,
