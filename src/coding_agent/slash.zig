@@ -11,6 +11,34 @@ const theme = @import("../tui/theme.zig");
 const tui_render = @import("../tui/render.zig");
 const live_state = @import("live_state.zig");
 
+fn modelAliasSelector(line: []const u8) ?[]const u8 {
+    const space = @import("../agent/command_space.zig");
+    const command = "/model";
+    if (!std.mem.startsWith(u8, line, command)) return null;
+    const args = line[command.len..];
+    if (space.width(args) == 0) return null;
+    const trimmed = space.trim(args);
+    const flag = "--alias";
+    if (!std.mem.startsWith(u8, trimmed, flag)) return null;
+    const value = trimmed[flag.len..];
+    if (value.len == 0 or value[0] == '=') return "";
+    if (space.width(value) == 0) return null;
+    if (args[0] != ' ' or value[0] != ' ') return "";
+    return std.mem.trim(u8, value, " ");
+}
+
+test "model alias selector claims malformed reserved syntax without activating it" {
+    const t = std.testing;
+    try t.expectEqualStrings("quick", modelAliasSelector("/model --alias quick").?);
+    try t.expectEqualStrings("quick", modelAliasSelector("/model  --alias   quick").?);
+    for ([_][]const u8{ "/model --alias", "/model --alias=quick", "/model\t--alias quick", "/model --alias\tquick", "/model\u{a0}--alias quick" }) |line| {
+        try t.expectEqualStrings("", modelAliasSelector(line).?);
+    }
+    for ([_][]const u8{ "/model", "/model quick", "/models --alias quick", "/model --alias-other" }) |line| {
+        try t.expect(modelAliasSelector(line) == null);
+    }
+}
+
 pub const LiveState = live_state.LiveState;
 
 pub const SlashResult = enum {
@@ -348,6 +376,14 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         if (try live_state.cycleModel(live, previous)) |target| {
             try tui_render.printLine(ctx.io, target.id);
         } else try tui_render.printLine(ctx.io, "No alternate model in scope.");
+        return .handled;
+    }
+    if (modelAliasSelector(line)) |name| {
+        if (name.len == 0) return error.ModelAliasRequiresExplicitName;
+        const live = ctx.live orelse return error.ModelAliasNotRegistered;
+        const selected = try live_state.applyModelAlias(live, name);
+        var buf: [352]u8 = undefined;
+        try tui_render.printLine(ctx.io, try std.fmt.bufPrint(&buf, "Selected alias {s} -> openai/{s}.", .{ selected.name, selected.physical_model }));
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "model")) {

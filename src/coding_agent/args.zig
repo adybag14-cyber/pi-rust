@@ -24,6 +24,7 @@ pub const Args = struct {
     provider: ?[]const u8 = null,
     api: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    register_model_alias: ?[]const u8 = null,
     models: ?[]const []const u8 = null,
     models_file: ?[]const u8 = null,
     key_env: ?[]const u8 = null,
@@ -288,6 +289,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.model = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--register-model-alias")) {
+            i += 1;
+            if (i >= raw_args.len or raw_args[i].len == 0 or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            if (result.register_model_alias != null) return error.DuplicateModelAlias;
+            result.register_model_alias = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--api-key")) {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -590,6 +596,8 @@ pub fn printHelp(writer: anytype) !void {
         \\                             ant-ling (requires --no-tools --api-key-env ANT_LING_API_KEY)
         \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               [provider/]ID[:thinking]
+        \\  --register-model-alias NAME  Local canonical Responses only: requires exact --model, --no-tools and --no-mcp
+        \\                              Use /model --alias NAME to select that physical model.
         \\  --models <patterns>        Ordered comma-separated cycling patterns
         \\  --models-file <file>       Inert custom Pi providers JSON, no credentials
         \\  --api-key-env <NAME>       Explicit environment variable for provider key

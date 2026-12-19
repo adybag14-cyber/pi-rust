@@ -13,6 +13,7 @@ const not = Case.absent;
 
 pub const cases = .{
     .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
+    .{ "test_foreground_model_alias_launch_rejects_unproved_authority_before_credentials", aliasLaunchDenied },
     .{ "test_scoped_model_listing_shows_local_text_limits_without_rewriting_custom_aliases", scopedCapabilityListing },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
     .{ "test_model_scope_preserves_literal_router_tags_and_qualification", scopeLiteralTags },
@@ -23,6 +24,27 @@ pub const cases = .{
     .{ "test_reload_replaces_theme_snapshot_only_after_success", themes },
     .{ "test_custom_base_rejects_ambient_credentials_and_logout_is_scoped", credentials },
 };
+
+fn aliasLaunchDenied(ctx: *Case) !void {
+    const policy: []const []const u8 = &.{ "--register-model-alias", "quick", "--provider", "openai", "--api", "openai-responses", "--no-tools", "--no-mcp" };
+    const explicit = try std.mem.concat(ctx.a, []const u8, &.{ policy, &.{ "--model", "gpt-4o" } });
+    const invalid = [_]struct { args: []const []const u8, diagnostic: []const u8 }{
+        .{ .args = policy, .diagnostic = "ModelAliasRequiresExplicitPhysicalModel" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{"--interactive"} }), .diagnostic = "ModelAliasRequiresForeground" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--mode", "rpc" } }), .diagnostic = "ModelAliasRequiresForeground" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--base-url", "https://api.openai.com/v1" } }), .diagnostic = "ModelAliasRequiresCanonicalResponses" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--models-file", "not-opened.json" } }), .diagnostic = "ModelAliasRequiresCanonicalResponses" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--register-model-alias", "second" } }), .diagnostic = "DuplicateModelAlias" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--tools", "read" } }), .diagnostic = "ModelAliasRequiresNoTools" },
+    };
+    for (invalid) |fixture| {
+        const result = try ctx.pi(fixture.args, .{ .mock = false, .success = false });
+        try has(result.stderr, fixture.diagnostic);
+        try std.testing.expectEqual(@as(usize, 0), result.stdout.len);
+        try not(result.stderr, "OPENAI_API_KEY");
+        try not(result.stderr, "not-opened.json");
+    }
+}
 
 fn serialize(ctx: *Case, value: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(ctx.a, value, .{});
