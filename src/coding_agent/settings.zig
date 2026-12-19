@@ -20,6 +20,38 @@ pub const ModelPreference = struct {
 
 pub const max_model_preferences = 512;
 
+/// Trusted user-profile preferences, not request replay admission. The
+/// provider transport must still enforce its separate effect and wait rules.
+pub const ProviderRetryPreferences = struct {
+    pub const max_allowed_retries = 5;
+    pub const default_server_delay_ms = 60_000;
+    pub const max_configured_delay_ms = 3_600_000;
+
+    max_retries: usize = 0,
+    max_retry_delay_ms: usize = default_server_delay_ms,
+
+    fn layer(self: ProviderRetryPreferences, object: std.json.ObjectMap) !ProviderRetryPreferences {
+        var next = self;
+        if (object.get("maxRetries")) |value| {
+            if (value != .integer or value.integer < 0 or value.integer > max_allowed_retries)
+                return error.InvalidProviderRetryCount;
+            next.max_retries = @intCast(value.integer);
+        }
+        if (object.get("maxRetryDelayMs")) |value| {
+            if (value != .integer or value.integer < 0 or value.integer > max_configured_delay_ms)
+                return error.InvalidProviderRetryServerDelay;
+            next.max_retry_delay_ms = @intCast(value.integer);
+        }
+        return next;
+    }
+
+    /// Zero removes only the optional per-server delay limit, never a
+    /// transport-wide wait/deadline. Max retries of zero is still one shot.
+    pub fn serverDelayLimit(self: ProviderRetryPreferences) ?usize {
+        return if (self.max_retry_delay_ms == 0) null else self.max_retry_delay_ms;
+    }
+};
+
 pub const QuietStartup = enum { full, header, quiet };
 pub const NoticeSettings = @import("notices.zig").Preferences;
 
@@ -260,6 +292,7 @@ pub const Settings = struct {
     max_output_tokens: ?usize = null,
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
     provider_timeout_ms: ?usize = null,
+    provider_retry: ProviderRetryPreferences = .{},
     http_idle_timeout_ms: ?usize = @import("../ai/transport.zig").default_http_idle_timeout_ms,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
@@ -597,11 +630,14 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         }
         if (profile_deadline) if (v.object.get("provider")) |provider| {
             if (provider != .object) return error.InvalidRetryProviderTimeout;
-            if (provider.object.get("timeoutMs")) |deadline| {
+            const staged = try s.provider_retry.layer(provider.object);
+            const deadline_ms = if (provider.object.get("timeoutMs")) |deadline| timeout: {
                 if (deadline != .integer or deadline.integer < 1 or deadline.integer > 3_600_000)
                     return error.InvalidRetryProviderTimeout;
-                s.provider_timeout_ms = @intCast(deadline.integer);
-            }
+                break :timeout @as(?usize, @intCast(deadline.integer));
+            } else s.provider_timeout_ms;
+            s.provider_retry = staged;
+            s.provider_timeout_ms = deadline_ms;
         };
         if (policy.max_retries == 0) policy.enabled = false;
         s.retry = policy;
@@ -811,6 +847,58 @@ test "terminal hyperlinks require a deliberate boolean profile value" {
         try layer(t.allocator, &s, fixture);
         try t.expect(!s.terminal_links);
     }
+}
+
+test "provider retry profile defaults remain one shot and project input grants nothing" {
+    const t = std.testing;
+    const p = ProviderRetryPreferences;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(p{}, s.provider_retry);
+    try t.expectEqual(@as(?usize, 60_000), s.provider_retry.serverDelayLimit());
+    try layerScoped(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":5,\"maxRetryDelayMs\":0}}}", false);
+    try t.expectEqual(p{}, s.provider_retry);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":2,\"timeoutMs\":1250}}}");
+    try t.expectEqual(p{ .max_retries = 2 }, s.provider_retry);
+    try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetryDelayMs\":0}}}");
+    try t.expectEqual(p{ .max_retries = 2, .max_retry_delay_ms = 0 }, s.provider_retry);
+    try t.expectEqual(@as(?usize, null), s.provider_retry.serverDelayLimit());
+    try layerScoped(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":false,\"timeoutMs\":0,\"maxRetryDelayMs\":\"garbage\"}}}", false);
+    try t.expectEqual(p{ .max_retries = 2, .max_retry_delay_ms = 0 }, s.provider_retry);
+    try t.expectEqual(@as(?usize, 1250), s.provider_timeout_ms);
+
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":5,\"maxRetryDelayMs\":3600000}}}");
+    try t.expectEqual(p{ .max_retries = 5, .max_retry_delay_ms = 3_600_000 }, s.provider_retry);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":0}}}");
+    try t.expectEqual(p{ .max_retries = 0, .max_retry_delay_ms = 3_600_000 }, s.provider_retry);
+}
+
+test "provider retry and timeout updates refuse malformed input without partial mutation" {
+    const t = std.testing;
+    const p = ProviderRetryPreferences;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":1,\"maxRetryDelayMs\":80,\"timeoutMs\":2410}}}");
+    const prior = p{ .max_retries = 1, .max_retry_delay_ms = 80 };
+    for ([_][]const u8{ "6", "-1", "1.5", "\"2\"", "true", "null" }) |bad| {
+        const raw = try std.fmt.allocPrint(t.allocator, "{{\"retry\":{{\"provider\":{{\"maxRetries\":{s},\"timeoutMs\":900}}}}}}", .{bad});
+        defer t.allocator.free(raw);
+        try t.expectError(error.InvalidProviderRetryCount, layer(t.allocator, &s, raw));
+        try t.expectEqual(prior, s.provider_retry);
+        try t.expectEqual(@as(?usize, 2410), s.provider_timeout_ms);
+    }
+    for ([_][]const u8{ "3600001", "-1", "0.5", "\"60\"", "false", "[]", "null" }) |bad| {
+        const raw = try std.fmt.allocPrint(t.allocator, "{{\"retry\":{{\"provider\":{{\"maxRetries\":4,\"maxRetryDelayMs\":{s}}}}}}}", .{bad});
+        defer t.allocator.free(raw);
+        try t.expectError(error.InvalidProviderRetryServerDelay, layer(t.allocator, &s, raw));
+        try t.expectEqual(prior, s.provider_retry);
+        try t.expectEqual(@as(?usize, 2410), s.provider_timeout_ms);
+    }
+    try t.expectError(error.InvalidRetryProviderTimeout, layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":4,\"timeoutMs\":0}}}"));
+    try t.expectEqual(prior, s.provider_retry);
+    try t.expectEqual(@as(?usize, 2410), s.provider_timeout_ms);
 }
 
 test "bounded provider timeout comes only from the profile deadline layer" {
