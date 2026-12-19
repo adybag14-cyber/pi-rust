@@ -814,6 +814,9 @@ fn start(init: std.process.Init) !void {
             environ.get("SSH_TTY") != null or environ.get("TMUX") != null or environ.get("STY") != null,
     );
 
+    const local_attachment_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
+        environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
+        environ.get("TMUX") == null and environ.get("STY") == null;
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
         try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
@@ -825,6 +828,8 @@ fn start(init: std.process.Init) !void {
     defer if (next_draft) |draft| gpa.free(draft);
     var follow_up_drafts: coding.followup_drafts.Queue = .{};
     defer follow_up_drafts.deinit(gpa);
+    var attachment: coding.local_attachment.Pending = .{};
+    defer attachment.clear(gpa);
     var history: tui.editor.History = .{};
     defer history.clear(gpa);
     var command_names: [coding.resources.builtins.len + coding.resources.max_commands][]const u8 = undefined;
@@ -844,6 +849,9 @@ fn start(init: std.process.Init) !void {
         }
         if (follow_up_drafts.sync(gpa, sess.id, sess.tip_id))
             try tui.render.printLine(io, "Held follow-up drafts cleared because the active conversation changed.");
+        const attachment_context: coding.local_attachment.Conversation = .{ .id = sess.id, .tip = sess.tip_id };
+        if (attachment.sync(gpa, attachment_context))
+            try tui.render.printLine(io, "Staged PNG cleared because the active conversation changed.");
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
@@ -882,6 +890,49 @@ fn start(init: std.process.Init) !void {
         const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
         const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+        if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
+            if (!local_attachment_terminal) {
+                try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
+                continue;
+            }
+            const arg = std.mem.trim(u8, trimmed[command_end..], " \t");
+            const action_end = std.mem.indexOfAny(u8, arg, " \t") orelse arg.len;
+            const action = arg[0..action_end];
+            const value = std.mem.trim(u8, arg[action_end..], " \t");
+            const blocked = agent_cfg.block_images or agent_cfg.model_blocks_images or settings.block_images;
+            if (std.mem.eql(u8, action, "clear") and value.len == 0) {
+                attachment.clear(gpa);
+                try tui.render.printLine(io, "No PNG is staged.");
+            } else if (std.mem.eql(u8, action, "add") and value.len != 0) {
+                attachment.stage(gpa, io, Io.Dir.cwd(), value, attachment_context, blocked, settings.resize_explicit_png) catch |err| {
+                    try tui.render.printLine(io, @errorName(err));
+                    continue;
+                };
+                try tui.render.printLine(io, "PNG staged locally. Use /attach send <prompt> to submit it once, or /attach clear.");
+            } else if (std.mem.eql(u8, action, "send") and value.len != 0) {
+                if (blocked) {
+                    attachment.clear(gpa);
+                    try tui.render.printLine(io, "Images are blocked for this model or profile. Nothing was sent.");
+                    continue;
+                }
+                if (!attachment.hasImage()) {
+                    try tui.render.printLine(io, "No PNG is staged.");
+                    continue;
+                }
+                // This is literal user text, not a slash/template expansion,
+                // and the media is neither stored nor reused by later turns.
+                defer attachment.clear(gpa);
+                var with_attachment = agent_cfg;
+                with_attachment.input_images = attachment.view();
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                try store.save(io);
+            } else {
+                try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
+                try tui.render.printLine(io, "Use /attach add <PNG filename>, /attach send <prompt>, or /attach clear.");
+            }
+            continue;
+        }
+
         if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/follow-up")) {
             if (fullscreen and std.mem.eql(u8, std.mem.trim(u8, trimmed[command_end..], " \t"), "send")) {
                 if (follow_up_drafts.take(gpa, false)) |held| {
