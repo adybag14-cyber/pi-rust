@@ -15,6 +15,7 @@ pub const cases = .{
     .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
     .{ "test_scoped_model_listing_shows_local_text_limits_without_rewriting_custom_aliases", scopedCapabilityListing },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
+    .{ "test_model_scope_preserves_literal_router_tags_and_qualification", scopeLiteralTags },
     .{ "test_per_model_local_defaults_are_bounded_and_trust_gated", perModelDefaults },
     .{ "test_rpc_opt_in_thinking_state_events_follow_actual_changes", thinkingStateEvents },
     .{ "test_rpc_exact_scopes_are_atomic_preserve_startup_and_cycle_both_ways", atomicScopes },
@@ -127,6 +128,31 @@ fn scopedCapabilityListing(ctx: *Case) !void {
     try ctx.expectJson("{\"provider\":\"minimax\",\"id\":\"local-capability-fixture\",\"api\":\"openai-responses\",\"input\":[\"text\",\"image\"],\"reasoning\":true,\"catalogSource\":\"local\"}", rows[0]);
     try not(output.stdout, address);
     try not(output.stderr, address);
+    try expect((try fixture.finish()).len == 0);
+}
+
+fn scopeLiteralTags(ctx: *Case) !void {
+    var fixture: Endpoint = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const Item = struct { id: []const u8 };
+    const Provider = struct { api: []const u8 = "openai-completions", baseUrl: []const u8, models: []const Item };
+    const raw = try serialize(ctx, .{ .providers = .{
+        .gateway = Provider{ .baseUrl = endpoint, .models = &.{.{ .id = "vendor/sky:high" }} },
+        .vendor = Provider{ .baseUrl = endpoint, .models = &.{ .{ .id = "sky" }, .{ .id = "sky:high" } } },
+    } });
+    try ctx.write("scope-literal-local.json", raw);
+    const list = try ctx.pi(&.{ "--list-models", "--mode", "json", "--models-file", "scope-literal-local.json", "--models", "VENDOR/SKY:HIGH,vendor/sky:medium" }, .{ .mock = false });
+    const rows = try ctx.jsonLines(list.stdout);
+    try expect(rows.len == 2);
+    try ctx.expectJson("{\"provider\":\"vendor\",\"id\":\"sky:high\"}", rows[0]);
+    try ctx.expectJson("{\"provider\":\"vendor\",\"id\":\"sky\"}", rows[1]);
+    const gateway = try ctx.pi(&.{ "--list-models", "--mode", "json", "--models-file", "scope-literal-local.json", "--provider", "gateway", "--models", "vendor/sky:high" }, .{ .mock = false });
+    const bounded = try ctx.jsonLines(gateway.stdout);
+    try expect(bounded.len == 1);
+    try ctx.expectJson("{\"provider\":\"gateway\",\"id\":\"vendor/sky:high\"}", bounded[0]);
+    try not(list.stdout, endpoint);
+    try not(gateway.stdout, endpoint);
     try expect((try fixture.finish()).len == 0);
 }
 
