@@ -244,3 +244,44 @@ test "provider HTTP retry never replays terminal denial or a response after visi
     try t.expectEqual(@as(usize, "visible".len), trace.bytes);
     try t.expectEqual(@as(usize, 1), f.count());
 }
+
+test "admitted provider retry honors an HTTP date, longer dual hints, and a server veto" {
+    const denied = [_]struct { headers: []const u8, err: anyerror }{
+        .{ .headers = "Retry-After: 1\r\nRetry-After-Ms: 100\r\n", .err = error.ProviderRetryAfter },
+        .{ .headers = "Retry-After: 0\r\nRetry-After-Ms: 1000\r\n", .err = error.ProviderRetryAfter },
+        .{ .headers = "Retry-After: 0\r\nRetry-After-Ms: nonsense\r\n", .err = error.ProviderRetryAfter },
+        .{ .headers = "Retry-After-Ms: 0\r\nRetry-After-Ms: 0\r\n", .err = error.ProviderRetryAfter },
+        .{ .headers = "Retry-After: 0\r\nX-Should-Retry: false\r\n", .err = error.ProviderTransportRetryDeclined },
+        .{ .headers = "X-Should-Retry: true\r\nx-should-retry: false\r\n", .err = error.ProviderTransportRetryDeclined },
+    };
+    for (denied) |row| {
+        var f: Fixture = undefined;
+        const url = try f.start(&.{ .{ .status = 429, .extra_headers = row.headers }, ok });
+        defer t.allocator.free(url);
+        defer f.deinit();
+        try t.expectError(row.err, request(url, policy(3, 250)));
+        try t.expectEqual(@as(usize, 1), f.count());
+    }
+    {
+        var f: Fixture = undefined;
+        const url = try f.start(&.{ .{ .status = 429, .extra_headers = "Retry-After-Ms: 0\r\nX-Should-Retry: false\r\n" }, ok });
+        defer t.allocator.free(url);
+        defer f.deinit();
+        try t.expectError(error.ProviderRateLimited, request(url, .{ .http_idle_timeout_ms = 1800 }));
+        try t.expectEqual(@as(usize, 1), f.count());
+    }
+    {
+        var f: Fixture = undefined;
+        const url = try f.start(&.{
+            .{ .status = 429, .extra_headers = "Retry-After: Thu, 01 Jan 1970 00:00:00 GMT\r\n" },
+            .{ .status = 503, .extra_headers = "Retry-After-Ms: 0\r\nX-Should-Retry: true\r\n" },
+            ok,
+        });
+        defer t.allocator.free(url);
+        defer f.deinit();
+        const answer = try request(url, policy(2, 250));
+        defer t.allocator.free(answer);
+        try t.expectEqualStrings(ok.body, answer);
+        try t.expectEqual(@as(usize, 3), f.count());
+    }
+}
