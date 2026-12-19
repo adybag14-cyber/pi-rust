@@ -465,7 +465,9 @@ fn start(init: std.process.Init) !void {
     var text_budget = PromptBudget{};
     for (cli.messages.items) |piece| try text_budget.add(piece.len);
     for (sequence) |piece| try text_budget.add(piece.len);
-    var pictures = ai.images.Builder{};
+    var pictures: ai.images.Builder = .{
+        .local_png_resize_allocator = if (settings.resize_explicit_png) gpa else null,
+    };
     for (cli.file_args.items) |fp| {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();

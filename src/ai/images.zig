@@ -1,5 +1,6 @@
 //! Explicit user image attachments. Validate encoding and signatures, not
-//! pixel contents. Never resolve URLs, decode pixels, or write image bytes out.
+//! pixel contents unless the local CLI explicitly opts into bounded PNG
+//! preparation. Never resolve URLs or write image bytes out.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -48,6 +49,9 @@ pub fn identify(bytes: []const u8) ?Format {
 pub const Builder = struct {
     items: std.ArrayList(Image) = .empty,
     bytes: usize = 0,
+    // Only the explicitly opted-in local CLI path supplies this scratch
+    // allocator. SDK, RPC and regular attachment behaviour stay unchanged.
+    local_png_resize_allocator: ?Allocator = null,
 
     fn check(self: Builder, n: usize) !void {
         if (self.items.items.len >= max_count or n > max_file_bytes or n > max_prompt_bytes - self.bytes) return error.ImageLimitExceeded;
@@ -56,9 +60,21 @@ pub const Builder = struct {
     pub fn add(self: *Builder, arena: Allocator, bytes: []const u8) !void {
         try self.check(bytes.len);
         const format = identify(bytes) orelse return error.UnsupportedImage;
-        const data = try arena.alloc(u8, base64.Encoder.calcSize(bytes.len));
-        try self.items.append(arena, .{ .format = format, .data = base64.Encoder.encode(data, bytes) });
-        self.bytes += bytes.len;
+        const resize = self.local_png_resize_allocator;
+        const edge = 2000;
+        const large_png = format == .png and
+            (std.mem.readInt(u32, bytes[16..20], .big) > edge or std.mem.readInt(u32, bytes[20..24], .big) > edge);
+        const scaled = if (large_png and resize != null)
+            try @import("png_resize.zig").downscale(resize.?, bytes, edge)
+        else
+            null;
+        defer if (scaled) |result| resize.?.free(result.bytes);
+        const payload = if (scaled) |result| result.bytes else bytes;
+        const budget = @max(bytes.len, payload.len);
+        try self.check(budget);
+        const data = try arena.alloc(u8, base64.Encoder.calcSize(payload.len));
+        try self.items.append(arena, .{ .format = format, .data = base64.Encoder.encode(data, payload) });
+        self.bytes += budget;
     }
 
     fn addEncoded(self: *Builder, arena: Allocator, mime_type: []const u8, data: []const u8) !void {

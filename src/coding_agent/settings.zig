@@ -100,6 +100,7 @@ pub const Settings = struct {
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
     block_images: bool = false,
+    resize_explicit_png: bool = false,
 
     pub fn preference(self: *const Settings, provider: []const u8, id: []const u8) ModelPreference {
         // Model IDs may contain another slash; split at the provider boundary.
@@ -446,6 +447,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     }
     if (obj.get("images")) |v| {
         if (v != .object) return error.InvalidImagesSetting;
+        if (profile_deadline) if (v.object.get("autoResize")) |choice| {
+            if (choice != .bool) return error.InvalidImagesSetting;
+            s.resize_explicit_png = choice.bool;
+        };
         if (v.object.get("blockImages")) |item| {
             if (item != .bool) return error.InvalidImagesSetting;
             // A project cannot undo a global no-images rule.
