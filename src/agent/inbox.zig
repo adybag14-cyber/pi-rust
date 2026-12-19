@@ -5,6 +5,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const media = @import("../ai/images.zig");
 const List = std.ArrayList(Pending);
+const max_pending_items: usize = 64;
+const max_pending_bytes: usize = 8 * 1024 * 1024;
 
 pub const Pending = struct {
     text: []const u8,
@@ -222,7 +224,7 @@ pub const Inbox = struct {
         if (self.busy() and self.aborted()) return error.Aborting;
         if (text.len == 0 and images.len == 0) return error.EmptyPrompt;
         const amount = text.len +| media.encodedSize(images);
-        if (self.len() >= 64 or amount > 8 * 1024 * 1024 - self.bytes) return error.QueueFull;
+        if (self.len() >= max_pending_items or amount > max_pending_bytes - self.bytes) return error.QueueFull;
         const owned = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(owned);
         const copy = try media.clone(self.gpa, images);
@@ -248,12 +250,51 @@ pub const Inbox = struct {
         return discarded;
     }
 
+    /// Called by the idle session owner; neither lane's delivery mode changes.
+    pub fn movePendingLane(self: *Inbox, from: Kind, to: Kind) !usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.busy()) return error.AgentBusy;
+        if (from == to) return error.SameQueueLane;
+
+        const source = &self.channel(from).pending;
+        const destination = &self.channel(to).pending;
+        const moving = source.items.len;
+        if (moving == 0) return 0;
+        if (moving > max_pending_items or destination.items.len > max_pending_items - moving or
+            self.bytes > max_pending_bytes) return error.QueueFull;
+
+        try destination.ensureUnusedCapacity(self.gpa, moving);
+        destination.appendSliceAssumeCapacity(source.items);
+        source.clearRetainingCapacity();
+        self.revision +|= 1;
+        return moving;
+    }
+
     pub fn snapshot(self: *Inbox, arena: Allocator, discard_after_copy: bool) !Snapshot {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
         if (discard_after_copy) self.discard();
         return result;
+    }
+
+    pub fn takeFrontTextDraft(self: *Inbox, allocator: Allocator, kind: Kind) !?[]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.busy()) return error.AgentBusy;
+
+        const pending = &self.channel(kind).pending;
+        if (pending.items.len == 0) return null;
+        const head = pending.items[0];
+        if (head.images.len != 0) return error.PendingDraftHasAttachments;
+
+        const text = try allocator.dupe(u8, head.text);
+        const removed = pending.orderedRemove(0);
+        self.bytes -= removed.text.len;
+        removed.deinit(self.gpa);
+        self.revision +|= 1;
+        return text;
     }
 
     pub fn takeTextDrafts(self: *Inbox, allocator: Allocator, kind: Kind) ![]const []const u8 {

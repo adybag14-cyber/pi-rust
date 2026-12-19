@@ -62,6 +62,14 @@ jobs:
           source tests/native/no_node_ci.sh
           guard_node_aliases "$PWD" check
           zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
+          zig fmt --check src/agent/inbox.zig src/sdk.zig
+          printf '%s\n' 'SDK source format accepted'
+          zig test -OReleaseSafe -j2 src/root.zig \
+            --test-filter 'SDK moves idle pending drafts in FIFO order without copying payloads or losing them on failure' \
+            --test-filter 'SDK takes only the idle plaintext head and refuses to bypass an attachment or failed copy' \
+            --test-filter 'SDK owned model choices refuse stale and foreign scope generations' \
+            --test-filter 'SDK ordered subscriptions support immediate removal, callback status and single-call listeners' \
+            --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version
           shopt -s nullglob dotglob
