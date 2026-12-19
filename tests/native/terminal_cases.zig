@@ -315,8 +315,10 @@ fn suspendAndResume(ctx: *Case) !void {
         .session = archive,
         .timeout_ms = 16000,
         .stages = &.{
-            .{ .keys = "prefix\x1b[D" },
-            .{ .wait_for = .{ .saw = "prefix" }, .keys = "\x1a" },
+            // The first stage waits for raw mode and the full prompt. Keep
+            // these ordered keys together instead of depending on a paint
+            // that happens to emit the whole draft as contiguous bytes.
+            .{ .keys = "prefix\x1b[D\x1a" },
             .{ .wait_for = .{ .saw = "Composer resumed." }, .keys = "Z\r" },
             .{ .wait_for = .{ .saw = "continued draft response" }, .keys = "/quit\r" },
         },
