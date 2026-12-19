@@ -143,14 +143,13 @@ pub const Key = enum {
             .{ "98;5", .@"ctrl+b" },           .{ "101;5", .@"ctrl+e" },
             .{ "102;5", .@"ctrl+f" },          .{ "103;5", .@"ctrl+g" },
             .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
-            .{ "118;3", .@"alt+v" },
-            .{ "113;5", .@"ctrl+q" },          .{ "113;3", .@"alt+q" },
-            .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
-            .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
-            .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
-            .{ "103;6", .@"ctrl+shift+g" },    .{ "71;6", .@"ctrl+shift+g" },
-            .{ "45;5", .@"ctrl+-" },           .{ "93;5", .@"ctrl+]" },
-            .{ "93;7", .@"ctrl+alt+]" },
+            .{ "118;3", .@"alt+v" },           .{ "113;5", .@"ctrl+q" },
+            .{ "113;3", .@"alt+q" },           .{ "117;5", .@"ctrl+u" },
+            .{ "119;5", .@"ctrl+w" },          .{ "121;5", .@"ctrl+y" },
+            .{ "122;5", .@"ctrl+z" },          .{ "102;6", .@"ctrl+shift+f" },
+            .{ "70;6", .@"ctrl+shift+f" },     .{ "103;6", .@"ctrl+shift+g" },
+            .{ "71;6", .@"ctrl+shift+g" },     .{ "45;5", .@"ctrl+-" },
+            .{ "93;5", .@"ctrl+]" },           .{ "93;7", .@"ctrl+alt+]" },
         }) |pair| {
             if (!std.mem.startsWith(u8, code, pair[0])) continue;
             const suffix = code[pair[0].len..];
@@ -1551,7 +1550,7 @@ test "explicit Escape model interruption accepts only complete unmodified key re
         try t.expect(off.prefix(sequence) == null);
     }
     for ([_][]const u8{
-        "\x1b", "\x1bq", "\x1b[27;1:3u", "\x1b[27;2u", "\x1b[200~\x1b[27u\x1b[201~",
+        "\x1b",                  "\x1bq",             "\x1b[27;1:3u", "\x1b[27;2u", "\x1b[200~\x1b[27u\x1b[201~",
         "already typed\x1b[27u", "\x1b[27;1:3ulater",
     }) |untouched| try t.expect(configured.prefix(untouched) == null);
     try t.expectEqual(@as(usize, 5), configured.prefix("\x1b[18~").?);

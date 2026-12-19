@@ -250,7 +250,6 @@ fn encode(a: Allocator, shape: Shape, raster: []const u8, color: ColorFields) ![
     return out;
 }
 
-
 /// Find the end of the first bounded, checksummed PNG container without
 /// inspecting any bytes after it. Pixel admission and metadata stripping
 /// belong to canonicalClipboardPng, not this container witness.

@@ -171,8 +171,8 @@ test "interactive PNG filenames are single ordinary names" {
     const t = std.testing;
     try t.expect(validName("plain A.PNG"));
     for ([_][]const u8{
-        ".hidden.png", "../x.png", "sub/x.png", "sub\\x.png", "C:x.png", "NUL.png", "AuX.photo.png",
-        "COM2.png", "LPT7.backup.png", "x.png ", "x.png:secret", "x\x1b.png", "not.jpg",
+        ".hidden.png", "../x.png",        "sub/x.png", "sub\\x.png",   "C:x.png",   "NUL.png", "AuX.photo.png",
+        "COM2.png",    "LPT7.backup.png", "x.png ",    "x.png:secret", "x\x1b.png", "not.jpg",
     }) |unsafe_name| try t.expect(!validName(unsafe_name));
 }
 
