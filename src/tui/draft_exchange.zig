@@ -167,9 +167,9 @@ test "external draft file interchange is isolated and rejects unsafe returned by
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     try tmp.dir.writeFile(io, .{ .sub_path = "unrelated.txt", .data = "retained" });
-    try t.expectError(error.InvalidExternalDraft, Draft.create(a, io, root, "/login example-secret"));
+    try t.expectError(error.InvalidExternalDraft, Draft.create(io, root, "/login example-secret"));
     const name = transaction: {
-        const value = try Draft.create(a, io, root, "prior π");
+        const value = try Draft.create(io, root, "prior π");
         defer value.close(io);
         const original = try value.read(a, io);
         defer a.free(original);

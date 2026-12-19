@@ -2308,12 +2308,12 @@ fn draftSelection(ctx: *Case) !void {
 fn autoCopyDraft(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
-    const cases = [_]struct { profile: bool, consent: bool, archive: []const u8 }{
+    const experiments = [_]struct { profile: bool, consent: bool, archive: []const u8 }{
         .{ .profile = false, .consent = true, .archive = "copy-disabled.jsonl" },
         .{ .profile = true, .consent = false, .archive = "copy-no-terminal-consent.jsonl" },
         .{ .profile = true, .consent = true, .archive = "copy-enabled.jsonl" },
     };
-    for (cases) |case| {
+    for (experiments) |case| {
         try ctx.write("agent/settings.json", if (case.profile) "{\"fullscreenCopyOnSelect\":true}" else "{}");
         _ = ctx.env.orderedRemove("PI_CLIPBOARD_OSC52");
         // Only the capture-only POSIX PTY can witness a positive clipboard

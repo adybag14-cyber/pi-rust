@@ -175,8 +175,8 @@ fn externalDraftFixture(a: std.mem.Allocator, io: Io) !void {
     for (leaf[prefix.len..]) |b| if (!((b >= '0' and b <= '9') or (b >= 'a' and b <= 'f')))
         return error.UnownedDraftFixture;
     const dir = Io.Dir.cwd();
-    const named = try dir.statFile(io, name, .{ .follow_symlinks = false });
-    if (named.kind != .file or named.nlink != 1 or named.size > 64) return error.UnownedDraftFixture;
+    const named_stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    if (named_stat.kind != .file or named_stat.nlink != 1 or named_stat.size > 64) return error.UnownedDraftFixture;
     const normal = try dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false });
     const version = builtin.zig_version;
     const file = if (comptime builtin.os.tag == .windows and version.major == 0 and version.minor == 16 and version.patch == 0) changed: {
@@ -188,7 +188,7 @@ fn externalDraftFixture(a: std.mem.Allocator, io: Io) !void {
     {
         defer file.close(io);
         const opened = try file.stat(io);
-        if (opened.kind != .file or opened.nlink != 1 or opened.inode != named.inode or opened.size != named.size)
+        if (opened.kind != .file or opened.nlink != 1 or opened.inode != named_stat.inode or opened.size != named_stat.size)
             return error.UnownedDraftFixture;
         var contents: [65]u8 = undefined;
         const got = try file.readPositionalAll(io, &contents, 0);

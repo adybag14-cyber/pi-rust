@@ -97,7 +97,7 @@ fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
     if (palette != .object or palette.object.count() == 0) return error.InvalidThemeColors;
     var out: Palette = .{ .name = name.string };
     inline for (std.meta.fields(Palette)) |f| {
-        if (comptime !std.mem.eql(u8, f.name, "name")) {
+        if (comptime f.type == []const u8 and !std.mem.eql(u8, f.name, "name")) {
             if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars, rgb_enabled);
         }
     }
@@ -339,7 +339,7 @@ test "profile palette choices exclude transient and project definitions and pres
     var palette = try Registry.init(a, t.io, null, null, &.{}, true);
     try palette.applyFile("{\"name\":\"profile-light\",\"colors\":{\"accent\":25}}", .user);
     try palette.applyFile("{\"name\":\"profile-dark\",\"colors\":{\"accent\":31}}", .user);
-    try palette.applyFile("{\"name\":\"demo-project\",\"colors\":{\"accent\":33}}", .project);
+    try palette.applyFile("{\"name\":\"demo-project\",\"colors\":{\"accent\":33,\"origin\":\"user\"}}", .project);
     try palette.applyFile("{\"name\":\"demo-cli\",\"colors\":{\"accent\":47}}", .explicit);
     const user_choices = try palette.profileChoices(a, false);
     try t.expectEqual(@as(usize, 2), user_choices.len);
