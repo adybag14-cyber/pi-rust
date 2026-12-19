@@ -142,6 +142,151 @@ pub fn inspectConfig(gpa: Allocator, user_json: []const u8, project_json: ?[]con
     return .{ .memory = memory, .servers = rows };
 }
 
+/// Recognized containers only, not automatic client discovery. Codex TOML
+/// is deliberately not accepted by this JSON-only review.
+pub const MigrationSource = enum { pi_json, vscode_json, opencode_json };
+pub const MigrationTransport = enum { stdio, http, unsupported };
+pub const MigrationCollision = enum { none, same_name, normalized_name };
+pub const MigrationRow = struct {
+    /// Display name only, validated against the existing Pi name grammar.
+    name: []const u8,
+    enabled: bool,
+    transport: MigrationTransport,
+    collision: MigrationCollision,
+    manual_values: bool,
+    credential_fields_present: bool,
+};
+
+pub const MigrationSnapshot = struct {
+    memory: std.heap.ArenaAllocator,
+    rows: []const MigrationRow,
+
+    pub fn deinit(self: *MigrationSnapshot) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+fn nonemptyString(v: ?Value) bool {
+    const item = v orelse return false;
+    return item == .string and item.string.len != 0;
+}
+
+fn httpShape(v: ?Value) bool {
+    const item = v orelse return false;
+    return item == .string and
+        (std.mem.startsWith(u8, item.string, "https://") or std.mem.startsWith(u8, item.string, "http://"));
+}
+
+fn commandArrayShape(v: ?Value) bool {
+    const item = v orelse return false;
+    if (item != .array or item.array.items.len == 0 or item.array.items.len > 128) return false;
+    if (!nonemptyString(item.array.items[0])) return false;
+    for (item.array.items) |arg| if (arg != .string) return false;
+    return true;
+}
+
+fn migrationTransport(source: MigrationSource, data: Value) MigrationTransport {
+    const object = data.object;
+    const command = object.get("command");
+    const url = object.get("url");
+    const kind = object.get("type");
+    if (kind) |tag| if (tag != .string) return .unsupported;
+    if (command != null and url != null) return .unsupported;
+    if (source == .opencode_json) {
+        const tag = kind orelse return .unsupported;
+        if (eq(tag.string, "local") and commandArrayShape(command)) return .stdio;
+        if (eq(tag.string, "remote") and httpShape(url)) return .http;
+        return .unsupported;
+    }
+    if (nonemptyString(command) and (kind == null or eq(kind.?.string, "stdio"))) return .stdio;
+    if (httpShape(url) and (kind == null or eq(kind.?.string, "http"))) return .http;
+    return .unsupported;
+}
+
+fn wantsManualText(value: Value) bool {
+    return value == .string and
+        (std.mem.indexOf(u8, value.string, "$" ++ "{") != null or std.mem.indexOf(u8, value.string, "{env:") != null);
+}
+
+fn needsManualValues(data: Value) bool {
+    for ([_][]const u8{ "command", "args", "url", "env", "environment" }) |key| {
+        const item = data.object.get(key) orelse continue;
+        switch (item) {
+            .string => if (wantsManualText(item)) return true,
+            .array => |list| {
+                for (list.items) |element| if (wantsManualText(element)) return true;
+            },
+            .object => |obj| {
+                var each = obj.iterator();
+                while (each.next()) |pair| if (wantsManualText(pair.value_ptr.*)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Inspect a caller-supplied JSON configuration and, optionally, compare
+/// names against the caller's Pi-style config. Do not convert or emit an
+/// executable config. No discovery, connections, substitutions or writes.
+pub fn inspectMigration(gpa: Allocator, source: MigrationSource, bytes: []const u8, existing: ?[]const u8) !MigrationSnapshot {
+    if (bytes.len > max_bytes) return error.McpConfigTooLarge;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try wire.checkJson(a, bytes);
+    const outer = try std.json.parseFromSliceLeaky(Value, a, bytes, .{});
+    if (outer != .object) return error.InvalidMcpConfig;
+    const container = switch (source) {
+        .pi_json => "mcpServers",
+        .vscode_json => "servers",
+        .opencode_json => "mcp",
+    };
+    const items = outer.object.get(container) orelse return error.InvalidMcpConfig;
+    if (items != .object or items.object.count() > 128) return error.InvalidMcpConfig;
+    var target: std.StringHashMapUnmanaged([]const u8) = .empty;
+    if (existing) |raw| {
+        const now = try inspect(a, raw);
+        for (now) |server| {
+            if (server.kind == .override) return error.InvalidMcpConfig;
+            const key = try std.mem.replaceOwned(u8, a, server.name, "-", "_");
+            try target.put(a, key, server.name);
+        }
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    errdefer memory.deinit();
+    const owned = memory.allocator();
+    const rows = try owned.alloc(MigrationRow, items.object.count());
+    var count: usize = 0;
+    var iter = items.object.iterator();
+    while (iter.next()) |pair| {
+        const name = pair.key_ptr.*;
+        const data = pair.value_ptr.*;
+        if (!valid(name, false) or data != .object) return error.InvalidMcpConfig;
+        const key = try std.mem.replaceOwned(u8, a, name, "-", "_");
+        if ((try seen.getOrPut(a, key)).found_existing) return error.DuplicateMcpServer;
+        const enabled = data.object.get("enabled") orelse Value{ .bool = true };
+        if (enabled != .bool) return error.InvalidMcpConfig;
+        const collision: MigrationCollision = if (target.get(key)) |spelling|
+            if (eq(spelling, name)) .same_name else .normalized_name
+        else
+            .none;
+        rows[count] = .{
+            .name = try owned.dupe(u8, name),
+            .enabled = enabled.bool,
+            .transport = migrationTransport(source, data),
+            .collision = collision,
+            .manual_values = needsManualValues(data),
+            .credential_fields_present = data.object.contains("auth") or data.object.contains("oauth") or
+                data.object.contains("headers") or data.object.contains("env") or data.object.contains("environment"),
+        };
+        count += 1;
+    }
+    return .{ .memory = memory, .rows = rows };
+}
+
 fn configKind(kind: Kind) ConfigKind {
     return switch (kind) {
         .stdio => .stdio,
@@ -686,4 +831,64 @@ test "MCP event parser consumes a single bounded reply and requires matching ide
     try std.testing.expectError(error.InvalidMcpResponse, response(store.allocator(),
         \\{"jsonrpc":"2.0","id":3,"result":{}}
     , 2));
+}
+
+test "MCP migration review displays only owned names and inert classifications" {
+    const t = std.testing;
+    const a = t.allocator;
+    var raw = try a.dupe(u8,
+        \\{"inputs":[{"id":"never-copy-input-label"}],"servers":{
+        \\  "alpha":{"type":"stdio","command":"never-spawn-program","args":["never-copy-argument"],"env":{"PRIVATE":"never-copy-value"}},
+        \\  "beta-gamma":{"type":"http","url":"https://fixture.invalid/never-copy-url","headers":{"X-Private":"never-copy-header"},"enabled":false},
+        \\  "old":{"type":"sse","url":"https://fixture.invalid/sse"}
+        \\}}
+    );
+    defer a.free(raw);
+    var report = try inspectMigration(a, .vscode_json, raw,
+        \\{"mcpServers":{"alpha":{"command":"fictional-already-listed"},"beta_gamma":{"url":"https://fixture.invalid/"}}}
+    );
+    defer report.deinit();
+    @memset(raw, 'x');
+    try t.expectEqual(3, report.rows.len);
+    try t.expectEqualStrings("alpha", report.rows[0].name);
+    try t.expectEqual(.stdio, report.rows[0].transport);
+    try t.expectEqual(.same_name, report.rows[0].collision);
+    try t.expect(report.rows[0].credential_fields_present);
+    try t.expectEqualStrings("beta-gamma", report.rows[1].name);
+    try t.expectEqual(.normalized_name, report.rows[1].collision);
+    try t.expectEqual(.http, report.rows[1].transport);
+    try t.expect(!report.rows[1].enabled);
+    try t.expectEqual(.unsupported, report.rows[2].transport);
+    const displayed = try std.json.Stringify.valueAlloc(a, report.rows, .{});
+    defer a.free(displayed);
+    for ([_][]const u8{ "never-copy-", "never-spawn-", "fixture.invalid", "fictional-already-listed", "PRIVATE" }) |word| {
+        try t.expect(std.mem.indexOf(u8, displayed, word) == null);
+    }
+}
+
+test "MCP migration patterns remain inert and conflicting names fail closed" {
+    const t = std.testing;
+    const a = t.allocator;
+    const open_code =
+        \\{"mcp":{
+        \\  "local":{"type":"local","command":["invented-no-action","{env:FICTIONAL_VALUE}"]},
+        \\  "remote":{"type":"remote","url":"https://fixture.invalid/resource"},
+        \\  "invalid":{"type":"local","command":[]}
+        \\}}
+    ;
+    var report = try inspectMigration(a, .opencode_json, open_code, null);
+    defer report.deinit();
+    try t.expectEqual(3, report.rows.len);
+    try t.expect(report.rows[0].manual_values);
+    try t.expectEqual(.stdio, report.rows[0].transport);
+    try t.expectEqual(.http, report.rows[1].transport);
+    try t.expectEqual(.unsupported, report.rows[2].transport);
+    try t.expectError(error.InvalidMcpConfig, inspectMigration(a, .vscode_json, open_code, null));
+    try t.expectError(error.DuplicateMcpServer, inspectMigration(a, .pi_json,
+        \\{"mcpServers":{"a-b":{"command":"invented"},"a_b":{"command":"invented"}}}
+    , null));
+    var bigger = try a.alloc(u8, max_bytes + 1);
+    defer a.free(bigger);
+    @memset(bigger, ' ');
+    try t.expectError(error.McpConfigTooLarge, inspectMigration(a, .pi_json, bigger, null));
 }

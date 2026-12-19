@@ -173,11 +173,84 @@ fn validatePackage(a: std.mem.Allocator) !void {
         report.declarations.extensions != null) return error.PackageInspectionScope;
 }
 
+fn validatePassivePreflights(a: std.mem.Allocator) !void {
+    var report = try sdk.inspectMcpMigration(a, .vscode_json,
+        \\{"servers":{"fixture_name":{"type":"stdio","command":"never-execute-this"}}}
+    , null);
+    defer report.deinit();
+    if (report.rows.len != 1 or report.rows[0].transport != .stdio or
+        !eq(u8, report.rows[0].name, "fixture_name") or report.rows[0].collision != .none)
+        return error.McpMigrationScope;
+    const selection = try sdk.inspectPackageSelectors(a,
+        \\{"pi":{"prompts":["prompts/*.md","prompts/**/*.md"],"skills":[]}}
+    );
+    const prompts = selection.prompts orelse return error.PackageSelectorBoundary;
+    const skills = selection.skills orelse return error.PackageSelectorBoundary;
+    if (!selection.explicit_pi or prompts.compatible != 1 or
+        prompts.unsupported_pattern != 1 or skills.compatible != 0)
+        return error.PackageSelectorBoundary;
+}
+
+const NativeSessionHook = struct {
+    phase: u8 = 0,
+    markers: usize = 0,
+
+    fn lifecycle(ctx: ?*anyopaque, event: sdk.NativeLifecycleEvent) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (!eq(u8, event.extension_id, "archive.session-hook")) {
+            self.phase = 99;
+            return;
+        }
+        self.phase = switch (event.kind) {
+            .session_start => if (self.phase == 0 and self.markers == 0) 1 else 99,
+            .shutdown => if (self.phase == 1 and self.markers == 2) 2 else 99,
+        };
+    }
+
+    fn changed(ctx: ?*anyopaque, kind: sdk.NativeSessionChange) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const expected: []const sdk.NativeSessionChange = &.{ .renamed, .created };
+        if (self.phase != 1 or self.markers >= expected.len or expected[self.markers] != kind) {
+            self.phase = 99;
+            return;
+        }
+        self.markers += 1;
+    }
+
+    fn noModel(_: *anyopaque, _: std.mem.Allocator, _: []const pi.ai.ChatMessage, _: []const u8) anyerror!pi.ai.ModelResponse {
+        return error.UnexpectedModelCall;
+    }
+
+    fn verify(init: std.process.Init) !void {
+        var hook: NativeSessionHook = .{};
+        var session = try sdk.createAgentSession(init.gpa, init.io, .{
+            .client = .{ .ptr = &hook, .completeFn = noModel },
+            .native_extension = .{
+                .id = "archive.session-hook",
+                .manifest = "{\"id\":\"archive.session-hook\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+                .context = &hook,
+                .receive = lifecycle,
+                .observe_session = changed,
+            },
+        });
+        defer session.deinit();
+        try session.setSessionName("Archive-only fixture");
+        try session.setSessionName("Archive-only fixture");
+        try session.newSession();
+        if (hook.phase != 1 or hook.markers != 2 or !(try session.detachNativeExtension()))
+            return error.NativeSessionNotificationScope;
+        try session.newSession();
+        if (hook.phase != 2 or hook.markers != 2) return error.NativeSessionNotificationAfterDetach;
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
     try validateMigration(init.gpa);
     try validateMcp(init.gpa);
+    try validatePassivePreflights(init.gpa);
     try validatePackage(init.gpa);
     try NativeHook.verify(init);
+    try NativeSessionHook.verify(init);
     try std.Io.File.stdout().writeStreamingAll(init.io, "Independent archive SDK contract passed\n");
 }
