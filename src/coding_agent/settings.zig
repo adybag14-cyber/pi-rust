@@ -620,6 +620,13 @@ pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
     }
     try out.print(gpa, "retry={} max_retries={d} base_delay_ms={d}\n", .{ s.retry.enabled, s.retry.max_retries, s.retry.base_delay_ms });
     try out.print(gpa, "thinking={s}\nauto_compaction={}\n", .{ s.thinking orelse "off", s.auto_compaction });
+    if (s.transcript_wheel) |wheel| switch (wheel) {
+        .auto => try out.appendSlice(gpa, "fullscreenWheelScrollLines=auto\n"),
+        .lines => |n| try out.print(gpa, "fullscreenWheelScrollLines={d}\n", .{n}),
+    };
+    if (s.terminal_clear_on_shrink) |enabled|
+        try out.print(gpa, "terminal.clearOnShrink={}\n", .{enabled});
+    if (s.collapse_changelog) try out.appendSlice(gpa, "collapseChangelog=true\n");
     {
         const t = s.tools orelse &default_tools;
         try out.appendSlice(gpa, "tools=");

@@ -668,10 +668,21 @@ pub const Bindings = struct {
         }
         var first = true;
         for (keys) |key| {
-            const action = self.gesture(key) orelse continue;
+            const action = self.gesture(key) orelse fallback: {
+                const physical = self.stableDefault(key) orelse continue;
+                if (self.replaces(physical)) continue;
+                break :fallback physical;
+            };
             if (first) try result.writer.writeAll("\n  Editor shortcuts:");
             first = false;
             try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+        }
+        if (self.stable_editor_profile) {
+            try result.writer.writeAll("\n  Transcript shortcuts:");
+            for (keys) |key| {
+                const action = self.transcript_moves.get(key) orelse continue;
+                try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+            }
         }
         return result.toOwnedSlice();
     }
@@ -1191,6 +1202,10 @@ test "stable editor bindings distinguish physical defaults from named overrides"
     try t.expectEqual(TranscriptMotion.@"tui.altScreen.search", map.transcript_moves.get(.f2).?);
     try t.expect(map.transcript_moves.get(.@"ctrl+f") == null and map.transcript_moves.get(.@"ctrl+shift+f") == null);
     try t.expect(map.lookup(.@"ctrl+z") == null);
+    const description = try map.describe(a);
+    try t.expect(std.mem.indexOf(u8, description, "left -> tui.editor.cursorLeft") == null);
+    try t.expect(std.mem.indexOf(u8, description, "right -> tui.editor.cursorRight") != null);
+    try t.expect(std.mem.indexOf(u8, description, "f2 -> tui.altScreen.search") != null);
     try t.expect(!((try Bindings.parse(a, "{\"tui.editor.cursorLeft\":[]}")).replaces(.@"tui.editor.cursorLeft")));
     try t.expectError(error.InvalidKeybindingsSchema, Bindings.parse(a, "{\"$schema\":\"https://example.invalid/schema\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.session.new\":\"ctrl+w\"}"));
