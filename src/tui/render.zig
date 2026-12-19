@@ -113,13 +113,37 @@ pub fn transcript(io: Io, a: std.mem.Allocator, sess: *const @import("../agent/s
     }
 }
 
+const ExitSession = @import("../agent/session.zig");
+const exit_record_limit = 32;
+
+/// Keep only the display tail, but validate the complete active ancestry
+/// just as branchEntries does, including older missing or repeated parents.
+/// The entries are borrowed for this call; nothing is kept on the session.
+fn exitRecordTail(sess: *const ExitSession.Session, storage: *[exit_record_limit]*const ExitSession.SessionEntry) error{InvalidSession}![]const *const ExitSession.SessionEntry {
+    var current = sess.lastEntryId();
+    var visited: usize = 0;
+    var kept: usize = 0;
+    while (current) |id| {
+        const entry = sess.entry(id) orelse return error.InvalidSession;
+        if (visited >= sess.entries.items.len) return error.InvalidSession;
+        if (kept < storage.len) {
+            storage[kept] = entry;
+            kept += 1;
+        }
+        visited += 1;
+        current = entry.parent_id;
+    }
+    std.mem.reverse(*const ExitSession.SessionEntry, storage[0..kept]);
+    return storage[0..kept];
+}
+
 /// Explicit opt-in fullscreen exit. Limit scrollback to a small active-only
 /// conversation excerpt; never redisplay imported commands or tool payloads.
-pub fn exitTranscript(io: Io, a: std.mem.Allocator, sess: *const @import("../agent/session.zig").Session) !void {
-    const entries = try sess.branchEntries(a);
-    defer a.free(entries);
+pub fn exitTranscript(io: Io, _: std.mem.Allocator, sess: *const ExitSession.Session) !void {
+    var storage: [exit_record_limit]*const ExitSession.SessionEntry = undefined;
+    const entries = try exitRecordTail(sess, &storage);
     var header = false;
-    for (entries[entries.len -| 32..]) |entry| {
+    for (entries) |entry| {
         const row = @import("../agent/transcript.zig").Row.from(entry);
         if (row.kind != .message or (row.role != .user and row.role != .assistant) or row.hasToolCalls) continue;
         const text = row.text orelse continue;
@@ -237,6 +261,42 @@ pub fn printLine(io: Io, text: []const u8) !void {
     try writeAll(io, "\n");
 }
 
+const max_report_bytes = 1536;
+const max_report_lines = 8;
+
+/// Stage the whole presentation before writing. Only the small, printable
+/// app report class is decorated; an unexpected shape keeps the old bytes.
+fn paddedReportBody(storage: []u8, text: []const u8) ?[]const u8 {
+    if (text.len == 0 or text.len > max_report_bytes) return null;
+    var writer = Io.Writer.fixed(storage);
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (n == max_report_lines or line.len == 0) return null;
+        for (line) |byte| {
+            if (byte < ' ' or byte > '~') return null;
+        }
+        if (n != 0) writer.writeByte('\n') catch return null;
+        writer.writeByte(' ') catch return null;
+        writer.writeAll(line) catch return null;
+        writer.writeByte(' ') catch return null;
+        n += 1;
+    }
+    return writer.buffered();
+}
+
+fn collectedReportBody(storage: []u8, text: []const u8, pad: bool) []const u8 {
+    if (!pad) return text;
+    return paddedReportBody(storage, text) orelse text;
+}
+
+/// Render a finished plain report through the existing terminal text path.
+pub fn printCollectedReport(io: Io, text: []const u8, pad: bool) !void {
+    if (!pad) return printLine(io, text);
+    var storage: [max_report_bytes + 2 * max_report_lines]u8 = undefined;
+    return printLine(io, collectedReportBody(&storage, text, pad));
+}
+
 fn styled(io: Io, style: []const u8, text: []const u8) !void {
     if (color and style.len != 0) try writeAll(io, style);
     try writeText(io, text);
@@ -339,6 +399,69 @@ pub fn renderAssistantWithDiagrams(io: Io, text: []const u8, code_indent: @impor
         if (output_pad) try writeAll(io, " ");
         try writeAll(io, "\n");
     }
+}
+
+test "collected report pads each complete ASCII row and keeps exact unpadded fallbacks" {
+    const t = std.testing;
+    var storage: [max_report_bytes + 2 * max_report_lines]u8 = undefined;
+    const raw = "Branch preview: retain 7.\ninput: 0 observed";
+    try t.expectEqualStrings(" Branch preview: retain 7. \n input: 0 observed ", collectedReportBody(&storage, raw, true));
+    try t.expectEqualStrings(raw, collectedReportBody(&storage, raw, false));
+
+    var short: [5]u8 = undefined;
+    try t.expectEqualStrings(raw, collectedReportBody(&short, raw, true));
+    const eight = "0\n1\n2\n3\n4\n5\n6\n7";
+    try t.expectEqualStrings(" 0 \n 1 \n 2 \n 3 \n 4 \n 5 \n 6 \n 7 ", collectedReportBody(&storage, eight, true));
+    const full = "x" ** max_report_bytes;
+    try t.expectEqualStrings(" " ++ full ++ " ", collectedReportBody(&storage, full, true));
+    for ([_][]const u8{ "", "line\n", "\nrow", "a\n\nb", "0\n1\n2\n3\n4\n5\n6\n7\n8", "bad\trow", "stray\r\nnewline", "bad\x1b", "non-ASCII \u{2603}", full ++ "x" }) |ineligible| {
+        try t.expectEqualStrings(ineligible, collectedReportBody(&storage, ineligible, true));
+    }
+}
+
+test "fullscreen recap keeps a fixed active tail but still rejects invalid older ancestry" {
+    const t = std.testing;
+    const a = t.allocator;
+    var sess = try ExitSession.Session.init(a, "recap-tail-fixture", ".");
+    defer sess.deinit();
+    var storage: [exit_record_limit]*const ExitSession.SessionEntry = undefined;
+    try t.expectEqual(@as(usize, 0), (try exitRecordTail(&sess, &storage)).len);
+
+    const root = try sess.appendMessage(null, "user", "oldest active root", null, null);
+    const early = try sess.appendMessage(root, "assistant", "early active record", null, null);
+    const sibling = try sess.appendMessage(root, "assistant", "inactive sibling witness", null, null);
+    try sess.setTip(early);
+    const short = try exitRecordTail(&sess, &storage);
+    try t.expectEqual(@as(usize, 2), short.len);
+    try t.expectEqualStrings(root, short[0].id);
+    try t.expectEqualStrings(early, short[1].id);
+
+    var tip = early;
+    for (0..40) |_| tip = try sess.appendMessage(tip, "assistant", "active recap fixture", null, null);
+    tip = try sess.append(.{ .id = "", .parent_id = tip, .role = "assistant", .kind = .summary, .content = "non-message budget witness" });
+    // The last physical row is not the active tip.
+    _ = try sess.appendMessage(sibling, "assistant", "inactive physical last row", null, null);
+    try sess.setTip(tip);
+    const reference = try sess.branchEntries(a);
+    defer a.free(reference);
+    const cut = reference[reference.len - exit_record_limit ..];
+    const candidate = try exitRecordTail(&sess, &storage);
+    try t.expectEqual(exit_record_limit, candidate.len);
+    try t.expectEqualSlices(*const ExitSession.SessionEntry, cut, candidate);
+    try t.expectEqualStrings(tip, candidate[candidate.len - 1].id);
+    try t.expectEqual(ExitSession.EntryKind.summary, candidate[candidate.len - 1].kind);
+
+    // Test only: corrupt the oldest root after normal admission. It sits
+    // behind the display cutoff. Restore the owned pointer before deinit.
+    const oldest = &sess.entries.items[0];
+    const original_parent = oldest.parent_id;
+    defer oldest.parent_id = original_parent;
+    oldest.parent_id = "missing-recap-fixture-id";
+    try t.expectError(error.InvalidSession, sess.branchEntries(a));
+    try t.expectError(error.InvalidSession, exitRecordTail(&sess, &storage));
+    oldest.parent_id = oldest.id;
+    try t.expectError(error.InvalidSession, sess.branchEntries(a));
+    try t.expectError(error.InvalidSession, exitRecordTail(&sess, &storage));
 }
 
 test "terminal output filters controls, C1, bidi, invalid bytes and keeps Unicode" {

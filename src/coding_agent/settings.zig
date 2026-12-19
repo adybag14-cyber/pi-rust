@@ -158,9 +158,25 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
+const default_autocomplete_limit: usize = 4;
+
+fn parseAutocompleteLimit(value: Value) error{InvalidAutocompleteSize}!usize {
+    const bounded: usize = switch (value) {
+        .integer => |n| @intCast(@min(@max(n, 3), 20)),
+        .float => |n| if (std.math.isFinite(n)) @intFromFloat(@min(@max(@floor(n), 3.0), 20.0)) else return error.InvalidAutocompleteSize,
+        else => return error.InvalidAutocompleteSize,
+    };
+    return bounded;
+}
+
 fn parseOutputPad(value: Value) ?bool {
     if (value != .integer or (value.integer != 0 and value.integer != 1)) return null;
     return value.integer == 1;
+}
+
+fn parseCodeBlockIndent(value: Value) ?CodeIndent {
+    if (value != .string) return null;
+    return CodeIndent.parse(value.string);
 }
 
 /// Reloadable local presentation only. Never carries a provider, a path,
@@ -174,6 +190,9 @@ pub const LocalPresentation = struct {
     mermaid: Mermaid = .off,
     // A staged malformed hint holds the previous committed padding.
     output_pad: ?bool = false,
+    autocomplete_max_visible: usize = default_autocomplete_limit,
+    // A present malformed indent leaves the last good decoration in place.
+    code_block_indent: ?CodeIndent = CodeIndent.standard,
 
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
@@ -181,7 +200,20 @@ pub const LocalPresentation = struct {
             .clear_on_shrink = s.terminal_clear_on_shrink,
             .mermaid = if (s.markdown_mermaid_final) .final else if (s.markdown_mermaid_streaming) .streaming else .off,
             .output_pad = s.output_pad,
+            .autocomplete_max_visible = s.autocomplete_max_visible,
+            .code_block_indent = s.markdown_code_indent,
         };
+    }
+
+    /// Only a later local fullscreen chooser observes a committed owner
+    /// value. A trusted project limit admitted at startup stays in force.
+    pub fn autocompleteLimit(self: *const LocalPresentation, startup: *const Settings, local_fullscreen: bool) usize {
+        if (!local_fullscreen) return startup.autocomplete_max_visible;
+        return startup.project_autocomplete_max_visible orelse self.autocomplete_max_visible;
+    }
+
+    pub fn codeBlockIndent(self: LocalPresentation, startup_project: ?CodeIndent) CodeIndent {
+        return startup_project orelse (self.code_block_indent orelse CodeIndent.standard);
     }
 
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
@@ -198,6 +230,11 @@ pub const LocalPresentation = struct {
             };
         }
         if (obj.get("markdown")) |markdown| {
+            if (markdown == .object) {
+                if (markdown.object.get("codeBlockIndent")) |value| out.code_block_indent = parseCodeBlockIndent(value);
+            } else {
+                out.code_block_indent = null;
+            }
             if (markdown == .object) if (markdown.object.get("mermaid")) |value| {
                 out.mermaid = if (value == .string and std.mem.eql(u8, value.string, "final"))
                     .final
@@ -212,8 +249,10 @@ pub const LocalPresentation = struct {
 
     pub fn commit(self: *LocalPresentation, staged: LocalPresentation) void {
         const last_good_pad = self.output_pad orelse false;
+        const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
         self.* = staged;
         if (self.output_pad == null) self.output_pad = last_good_pad;
+        if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
     }
 
     /// Stage the exact owner-selected user profile only. A malformed or
@@ -234,7 +273,11 @@ pub const LocalPresentation = struct {
         const parsed = try std.json.parseFromSlice(Value, gpa, document, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSettings;
-        return (LocalPresentation{}).merged(parsed.value.object);
+        var staged = try (LocalPresentation{}).merged(parsed.value.object);
+        if (parsed.value.object.get("autocompleteMaxVisible")) |value| {
+            staged.autocomplete_max_visible = try parseAutocompleteLimit(value);
+        }
+        return staged;
     }
 };
 
@@ -379,6 +422,8 @@ pub const Settings = struct {
     terminal_links: bool = false,
     terminal_links_explicit: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
+    // A valid admitted project decoration, including an explicit empty string.
+    project_markdown_code_indent: ?CodeIndent = null,
     markdown_mermaid_final: bool = false,
     markdown_mermaid_streaming: bool = false,
     output_pad: bool = false,
@@ -392,7 +437,8 @@ pub const Settings = struct {
     draft_copy_on_select: bool = false,
     terminal_clear_on_shrink: ?bool = null,
     collapse_changelog: bool = false,
-    autocomplete_max_visible: usize = 4,
+    autocomplete_max_visible: usize = default_autocomplete_limit,
+    project_autocomplete_max_visible: ?usize = null,
     editor_padding_x: usize = 0,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
     show_hardware_cursor: bool = true,
@@ -628,9 +674,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     if (obj.get("markdown")) |markdown| {
         if (markdown == .object) {
             if (markdown.object.get("codeBlockIndent")) |value| {
-                if (value == .string) {
-                    // A malformed display hint must not affect a working profile.
-                    if (CodeIndent.parse(value.string)) |indent| s.markdown_code_indent = indent;
+                // A malformed display hint must not affect a working profile.
+                if (parseCodeBlockIndent(value)) |indent| {
+                    s.markdown_code_indent = indent;
+                    if (!profile_deadline) s.project_markdown_code_indent = indent;
                 }
             }
         }
@@ -665,12 +712,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     if (obj.get("followUpMode")) |v| {
         s.follow_up_mode = std.meta.stringToEnum(QueueMode, try string(v)) orelse return error.InvalidQueueMode;
     }
-    if (obj.get("autocompleteMaxVisible")) |v| {
-        s.autocomplete_max_visible = switch (v) {
-            .integer => |n| @intCast(@min(@max(n, 3), 20)),
-            .float => |n| if (std.math.isFinite(n)) @intFromFloat(@min(@max(@floor(n), 3.0), 20.0)) else return error.InvalidAutocompleteSize,
-            else => return error.InvalidAutocompleteSize,
-        };
+    if (obj.get("autocompleteMaxVisible")) |value| {
+        const limit = try parseAutocompleteLimit(value);
+        s.autocomplete_max_visible = limit;
+        if (!profile_deadline) s.project_autocomplete_max_visible = limit;
     }
     if (obj.get("editorPaddingX")) |value| s.editor_padding_x = switch (value) {
         .integer => @intCast(std.math.clamp(value.integer, 0, 3)),
@@ -867,6 +912,53 @@ test "code block indent starts at two spaces and layers only validated data" {
     }
     try layer(a, &settings, "{\"markdown\":{\"codeBlockIndent\":\"\"}}");
     try std.testing.expectEqualStrings("", settings.markdown_code_indent.text());
+}
+
+test "local Markdown code block indentation keeps the last good owner value and explicit project empty" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fixture = struct {
+        fn staged(raw: []const u8) !LocalPresentation {
+            const doc = try std.json.parseFromSlice(Value, std.testing.allocator, raw, .{});
+            defer doc.deinit();
+            return (LocalPresentation{}).merged(doc.value.object);
+        }
+
+        fn expectIndent(state: LocalPresentation, project: ?CodeIndent, expected: []const u8) !void {
+            const actual = state.codeBlockIndent(project);
+            try std.testing.expectEqualStrings(expected, actual.text());
+        }
+    };
+
+    var s = try parse(a, "{}");
+    defer s.deinit(a);
+    try Fixture.expectIndent(LocalPresentation.fromStartup(s), null, "  ");
+    try layer(a, &s, "{\"markdown\":{\"codeBlockIndent\":\"old| \"}}");
+    try t.expect(s.project_markdown_code_indent == null);
+    var active = LocalPresentation.fromStartup(s);
+    const changed = try Fixture.staged("{\"markdown\":{\"codeBlockIndent\":\"next| \"}}");
+    try Fixture.expectIndent(active, null, "old| ");
+    active.commit(changed);
+    try Fixture.expectIndent(active, null, "next| ");
+    for ([_][]const u8{
+        "{\"markdown\":{\"codeBlockIndent\":false}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"\\t\"}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"a\\u001b\"}}",
+        "{\"markdown\":{\"codeBlockIndent\":\"abcdefghijklmnopqrstuvwxy\"}}",
+        "{\"markdown\":false}",
+    }) |malformed| {
+        active.commit(try Fixture.staged(malformed));
+        try Fixture.expectIndent(active, null, "next| ");
+    }
+
+    try layerScoped(a, &s, "{\"markdown\":{\"codeBlockIndent\":\"\"}}", false);
+    try layerScoped(a, &s, "{\"markdown\":{\"codeBlockIndent\":false}}", false);
+    try t.expect(s.project_markdown_code_indent != null);
+    try Fixture.expectIndent(LocalPresentation.fromStartup(s), s.project_markdown_code_indent, "");
+    try Fixture.expectIndent(active, s.project_markdown_code_indent, "");
+    active.commit(try Fixture.staged("{}"));
+    try Fixture.expectIndent(active, null, "  ");
+    try Fixture.expectIndent(active, s.project_markdown_code_indent, "");
 }
 
 test "only an explicit user profile opts into native Mermaid text presentation" {
@@ -1585,6 +1677,47 @@ test "autocomplete preference only accepts a bounded numeric display size" {
         try t.expectEqual(c.wanted, s.autocomplete_max_visible);
     }
     try t.expectError(error.InvalidAutocompleteSize, parse(t.allocator, "{\"autocompleteMaxVisible\":\"six\"}"));
+}
+
+test "local autocomplete reload commits owner bounds and keeps the startup project limit" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    const initial = "{\"autocompleteMaxVisible\":3}";
+    var startup = try parse(a, initial);
+    defer startup.deinit(a);
+    var project = try parse(a, initial);
+    defer project.deinit(a);
+    try layerScoped(a, &project, "{\"autocompleteMaxVisible\":4.9}", false);
+    try t.expectEqual(@as(?usize, null), startup.project_autocomplete_max_visible);
+    try t.expectEqual(@as(?usize, 4), project.project_autocomplete_max_visible);
+    var live = LocalPresentation.fromStartup(startup);
+    try t.expectEqual(@as(usize, 3), live.autocompleteLimit(&startup, true));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const defaulted = try LocalPresentation.stage(a, io, root);
+    try t.expectEqual(@as(usize, 4), defaulted.autocomplete_max_visible);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"autocompleteMaxVisible\":5.9}" });
+    const changed = try LocalPresentation.stage(a, io, root);
+    try t.expectEqual(@as(usize, 3), live.autocompleteLimit(&startup, true));
+    live.commit(changed);
+    try t.expectEqual(@as(usize, 5), live.autocompleteLimit(&startup, true));
+    try t.expectEqual(@as(usize, 3), live.autocompleteLimit(&startup, false));
+    try t.expectEqual(@as(usize, 4), live.autocompleteLimit(&project, true));
+    try t.expectEqual(@as(usize, 4), live.autocompleteLimit(&project, false));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"autocompleteMaxVisible\":true,\"doubleEscapeAction\":\"tree\"}" });
+    try t.expectError(error.InvalidAutocompleteSize, LocalPresentation.stage(a, io, root));
+    try t.expectEqual(@as(usize, 5), live.autocompleteLimit(&startup, true));
+    try t.expectEqual(LocalPresentation.Escape.none, live.double_escape);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"autocompleteMaxVisible\":400}" });
+    try t.expectEqual(@as(usize, 20), (try LocalPresentation.stage(a, io, root)).autocomplete_max_visible);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"autocompleteMaxVisible\":1}" });
+    try t.expectEqual(@as(usize, 3), (try LocalPresentation.stage(a, io, root)).autocomplete_max_visible);
 }
 
 test "HTTP idle time limit is bounded, independent and user-profile only" {
