@@ -197,6 +197,7 @@ const Menu = struct {
     editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
     startup_save: ?StartupSaveGesture = null,
+    tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -637,6 +638,27 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree shortcuts are bound.");
     }
 
+    fn shortcutCopy(self: *const Menu, key: Key) ?usize {
+        const copy = self.tree_copy orelse return null;
+        if (self.count == 0 or !copy.bindings.copiesMessage(key)) return null;
+        copy.selected.* = true;
+        return self.matches[self.pos];
+    }
+
+    fn printTreeCopyKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
+        const copy = self.tree_copy orelse return;
+        var output: Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        for (std.meta.tags(Key)) |key| {
+            if (!copy.bindings.copiesMessage(key)) continue;
+            if (output.written().len > 0) try output.writer.writeAll(" / ");
+            try output.writer.writeAll(@tagName(key));
+        }
+        if (output.written().len == 0) return;
+        try output.writer.writeAll(" copy selected message");
+        try hintLine(io, width, output.written());
+    }
+
     fn shortcutSave(self: *const Menu, key: Key) ?usize {
         const save = self.startup_save orelse return null;
         if (self.count == 0 or !save.bindings.enabled(save.action, key)) return null;
@@ -697,10 +719,21 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No resume toggles are bound.");
     }
 
+    fn hasExtraActionHint(self: *const Menu) bool {
+        if (self.tree_copy) |copy| {
+            for (std.meta.tags(Key)) |key| if (copy.bindings.copiesMessage(key)) return true;
+        }
+        if (self.startup_save) |save| {
+            for (std.meta.tags(Key)) |key| if (save.bindings.enabled(save.action, key)) return true;
+        }
+        return false;
+    }
+
     fn pageFor(self: *const Menu, rows: usize) usize {
         if (rows < 2) return 3;
         const overhead: usize = if (self.tree != null or self.saved != null or self.order != null) 5 else 4;
-        return std.math.clamp(rows -| overhead, 1, 9);
+        const hints: usize = @intFromBool(self.hasExtraActionHint());
+        return std.math.clamp(rows -| (overhead + hints), 1, 9);
     }
 
     fn transcriptPrompt(self: *const Menu, older: bool) usize {
@@ -826,7 +859,10 @@ const Menu = struct {
                     0x15 => .@"ctrl+u",
                     else => Key.control(b),
                 };
-                if (direct) |key| if (self.treeShortcut(key)) continue;
+                if (direct) |key| {
+                    if (self.shortcutCopy(key)) |row| return row;
+                    if (self.treeShortcut(key)) continue;
+                }
             }
             switch (b) {
                 3, 4 => return null,
@@ -858,6 +894,7 @@ const Menu = struct {
                     }
                     if (shortcut) |key| {
                         if (self.shortcutSave(key)) |choice| return choice;
+                        if (self.shortcutCopy(key)) |row| return row;
                         if (self.transcript_moves) |bindings| {
                             if (bindings.get(key)) |movement| {
                                 self.transcriptMotion(movement);
@@ -967,8 +1004,14 @@ pub const StartupSaveGesture = struct {
     selected: *bool,
 };
 
+pub const TreeCopyGesture = struct {
+    bindings: *const keymap.Bindings,
+    selected: *bool,
+};
+
 pub const PickerKeys = struct {
     startup_save: ?StartupSaveGesture = null,
+    tree_copy: ?TreeCopyGesture = null,
     tree: keymap.TreeBindings = .{},
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
@@ -1000,6 +1043,10 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .tree_with_filter => |selection| selection.nodes,
         else => null,
     };
+    if (bindings.tree_copy) |copy| {
+        if (tree == null) return error.InvalidPickerSelection;
+        copy.selected.* = false;
+    }
     if (bindings.editable_tree) |edit| {
         if (tree == null or edit.rows.len != labels.len or @intFromPtr(edit.rows.ptr) != @intFromPtr(labels.ptr)) return error.InvalidPickerTree;
     }
@@ -1070,6 +1117,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .transcript_wheel_accelerate = bindings.transcript_wheel_accelerate,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .startup_save = bindings.startup_save,
+        .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
         .model_items = model_items,
@@ -1091,6 +1139,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     if (tree != null) {
         try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
         try menu.printTreeKeys(a, io, keyboard.columns);
+        try menu.printTreeCopyKeys(a, io, keyboard.columns);
     }
     try menu.printSaveKeys(a, io, keyboard.columns);
     const footer = if (order != null)

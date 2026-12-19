@@ -297,6 +297,7 @@ const Action = enum {
     @"app.model.select",
     @"app.thinking.cycle",
     @"app.tools.expand",
+    @"app.message.copy",
     @"app.session.tree",
     @"app.session.new",
     @"app.session.resume",
@@ -313,6 +314,7 @@ const Action = enum {
             .@"app.model.select" => "/model",
             .@"app.thinking.cycle" => "/thinking next",
             .@"app.tools.expand" => "/tool-output",
+            .@"app.message.copy" => "/copy",
             .@"app.session.tree" => "/tree",
             .@"app.session.new" => "/new",
             .@"app.session.resume" => "/resume",
@@ -684,6 +686,10 @@ pub const Bindings = struct {
         };
     }
 
+    pub fn copiesMessage(self: *const Bindings, key: Key) bool {
+        return self.bindings[@intFromEnum(key)] == .@"app.message.copy";
+    }
+
     pub fn lookup(self: *const Bindings, key: Key) ?[]const u8 {
         const action = self.bindings[@intFromEnum(key)] orelse return null;
         return action.command();
@@ -839,6 +845,10 @@ pub const Bindings = struct {
                 if (item != .string) return error.InvalidKeybindings;
                 const key = try Key.parse(item.string);
                 const index = @intFromEnum(key);
+                if (action == .@"app.message.copy") switch (key) {
+                    .@"ctrl+x", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                    else => return error.UnknownMessageCopyKey,
+                };
                 if (startup_save) |binding| {
                     try result.startup_saves.assign(binding, key);
                     continue;
@@ -964,6 +974,9 @@ pub const Bindings = struct {
             if ((movement != null and (model_save or thinking_save)) or (scope != null and model_save))
                 return error.ConflictingStartupSaveKey;
         }
+        for (keys, picker_assignments, tree_selections) |key, movement, tree_action| {
+            if (result.copiesMessage(key) and (movement != null or tree_action != null)) return error.ConflictingMessageCopyKey;
+        }
         for (picker_assignments, &result.picker_moves.values) |movement, *dest| {
             if (movement) |item| dest.* = item;
         }
@@ -992,6 +1005,22 @@ test "tree label shortcut is isolated to encoded Shift+L or function keys" {
     try t.expect(removed.tree_keys.get(.@"shift+l") == null);
     try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"ctrl+a\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"pi.help\":\"shift+l\"}"));
+}
+
+test "message-copy bindings do not reassign raw cancel, selection or tree actions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults_map: Bindings = .{};
+    try t.expect(!defaults_map.copiesMessage(.@"ctrl+x"));
+    const map = try Bindings.parse(a, "{\"app.message.copy\":[\"f6\",\"ctrl+x\"]}");
+    try t.expect(map.copiesMessage(.f6));
+    try t.expect(map.copiesMessage(.@"ctrl+x"));
+    try t.expectEqualStrings("/copy", map.lookup(.f6).?);
+    try t.expectError(error.UnknownMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"ctrl+p\"}"));
+    try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"f8\",\"tui.select.confirm\":\"f8\"}"));
+    try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"f8\",\"app.message.copy\":\"f8\"}"));
 }
 
 test "startup save bindings are explicit, selector-local, distinct from confirm and cancel" {

@@ -553,9 +553,15 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             .replacements = replacements,
         };
         defer label_state.deinit();
+        var copy_requested = false;
+        const copy: ?picker.TreeCopyGesture = if (ctx.terminal_clipboard)
+            if (ctx.bindings) |bindings| .{ .bindings = bindings, .selected = &copy_requested } else null
+        else
+            null;
         const chosen = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, .{
             .tree = tree_keys,
             .moves = profileMoves(ctx),
+            .tree_copy = copy,
             .editable_tree = if (edit_enabled) .{
                 .context = &label_state,
                 .rows = labels,
@@ -563,7 +569,15 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .apply = TreeLabelState.apply,
             } else null,
         }) orelse return .handled;
-        try store.selectLeaf(ctx.io, entries[view.rows[chosen].index].id);
+        const chosen_entry = &entries[view.rows[chosen].index];
+        if (copy_requested) {
+            const visible_message = chosen_entry.kind == .message and !chosen_entry.hiddenCustom() and
+                !chosen_entry.context_reset and !chosen_entry.is_error and
+                (eq(chosen_entry.role, "user") or eq(chosen_entry.role, "assistant"));
+            try slash.requestTerminalCopy(ctx, if (visible_message) chosen_entry.content else "");
+            return .handled;
+        }
+        try store.selectLeaf(ctx.io, chosen_entry.id);
         try render.printLine(ctx.io, "Branch selected.");
         return .{ .switched = null };
     }

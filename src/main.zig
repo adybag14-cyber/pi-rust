@@ -737,6 +737,13 @@ fn start(init: std.process.Init) !void {
         environ.get("PI_HYPERLINKS"),
     );
     const hardware_cursor = tui.capabilities.hardwareCursor(settings.show_hardware_cursor, environ.get("PI_HARDWARE_CURSOR"));
+    const terminal_clipboard = tui.clipboard.allowed(
+        fullscreen,
+        environ.get("PI_CLIPBOARD_OSC52"),
+        environ.get("TERM"),
+        environ.get("SSH_CONNECTION") != null or environ.get("SSH_CLIENT") != null or
+            environ.get("SSH_TTY") != null or environ.get("TMUX") != null or environ.get("STY") != null,
+    );
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
@@ -805,6 +812,7 @@ fn start(init: std.process.Init) !void {
                 .transcript_wheel = settings.transcript_wheel,
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = settings.collapse_changelog,
+                .terminal_clipboard = terminal_clipboard,
                 .keybindings_source = keybindings_source,
             };
             if (fullscreen) {

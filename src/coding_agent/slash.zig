@@ -41,8 +41,18 @@ pub const SlashContext = struct {
     transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
     transcript_wheel_accelerate: bool = true,
     collapse_changelog: bool = false,
+    terminal_clipboard: bool = false,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
 };
+
+pub fn requestTerminalCopy(ctx: SlashContext, text: []const u8) !void {
+    const sent = ctx.terminal_clipboard and !@import("../tui/input.zig").containsLogin(text) and
+        (try @import("../tui/clipboard.zig").send(ctx.gpa, ctx.io, text));
+    try tui_render.printLine(ctx.io, if (sent)
+        "Clipboard request sent to this terminal."
+    else
+        "No eligible plain text copied.");
+}
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (line.len == 0 or line[0] != '/') return .not_command;
@@ -414,7 +424,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "copy")) {
         if (ctx.sess.lastAssistantText()) |t| {
-            try tui_render.printLine(ctx.io, t);
+            if (ctx.terminal_clipboard) try requestTerminalCopy(ctx, t) else try tui_render.printLine(ctx.io, t);
         } else {
             try tui_render.printLine(ctx.io, "(no assistant message yet)");
         }

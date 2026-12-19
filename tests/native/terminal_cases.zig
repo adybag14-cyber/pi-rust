@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
@@ -1298,6 +1299,54 @@ fn manualProgramStatus(ctx: *Case) !void {
     const multiplexed = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
     try Case.contains(multiplexed, answer);
     try Case.absent(multiplexed, status_prefix);
+}
+
+fn terminalClipboardCopy(ctx: *Case) !void {
+    const archive = "clipboard-branches.jsonl";
+    const source =
+        \\{"type":"header","id":"clipboard-fixture","cwd":".","tipId":"m2","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"local clipboard question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"active text π"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"inactive sibling text"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.write("agent/keybindings.json", "{\"app.message.copy\":\"f6\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    // Native PS/ConPTY need not be allowed to interpret an owned test
+    // clipboard request. Only the capture-only POSIX PTY exercises the
+    // positive delivery bytes; every platform tests redirected refusal.
+    if (comptime builtin.os.tag != .windows) {
+        try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = "f6 copy selected message" }, .keys = "\x1b[17~" },
+                .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/copy\r" },
+                .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/quit\r" },
+            },
+        }));
+        const code = "\x1b]52;c;YWN0aXZlIHRleHQgz4A=\x1b\\";
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, code));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b]52;"));
+        try Case.absent(output, "Branch selected.");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+
+        try ctx.env.put("SSH_CONNECTION", "inert-remote-fixture");
+        const remote = try checkTerm(try terminal.run(ctx, .{ .session = archive, .keys = "/copy\r/quit\r" }));
+        try Case.contains(remote, "active text π");
+        try Case.absent(remote, "\x1b]52;");
+        _ = ctx.env.swapRemove("SSH_CONNECTION");
+    }
+
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    const redirected = try ctx.pi(&.{ "--session", archive, "-i" }, .{ .input = "/copy\n/quit\n" });
+    try Case.contains(redirected.stdout, "active text π");
+    try Case.absent(redirected.stdout, "\x1b]52;");
+    try Case.absent(redirected.stdout, "inactive sibling text");
 }
 
 fn terminalEnvironmentFlags(ctx: *Case) !void {
