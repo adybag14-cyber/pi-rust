@@ -84,6 +84,33 @@ pub fn viewport(io: Io) ?Viewport {
     return Keyboard.viewport(io);
 }
 
+pub const idle_composer_resize = os == .linux or os == .macos;
+
+pub const ComposerWait = union(enum) {
+    input,
+    use_original_read,
+    idle,
+    resized: Viewport,
+};
+
+/// Only the direct fullscreen composer calls this between complete input
+/// units while it still owns raw mode. Neither poll nor the geometry query
+/// consumes input or registers a process signal handler.
+pub fn waitOwnedComposer(reader: *Io.Reader, io: Io, previous: Viewport) ComposerWait {
+    if (comptime !idle_composer_resize) return .use_original_read;
+    if (reader.bufferedLen() != 0) return .input;
+    var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const count = std.posix.poll(&descriptors, 40) catch return .use_original_read;
+    if (count != 0) {
+        if (descriptors[0].revents & std.posix.POLL.IN != 0) return .input;
+        // Let the existing reader handle hangup/error and any final input.
+        return .use_original_read;
+    }
+    const observed = viewport(io) orelse return .idle;
+    if (observed.columns == previous.columns and observed.rows == previous.rows) return .idle;
+    return .{ .resized = observed };
+}
+
 /// Standard file I/O on Windows console handles uses the system code page.
 /// Use UTF-16 only for real console handles, never for a redirected pipe and
 /// never by changing the shared input or output code page.

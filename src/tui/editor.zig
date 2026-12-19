@@ -743,6 +743,25 @@ const Frame = struct {
         try render.writeAll(channel, writer.buffered());
     }
 
+    /// Drop the old physical row accounting after a resize. CRLF establishes
+    /// column one on a fresh relative line of the owned alternate screen;
+    /// zero prior rows means draw can move only within this new frame.
+    fn paintAtIdleResize(self: *Frame, io: Io, buf: *const Buffer, opts: Options) !bool {
+        if (opts.columns < 8 or opts.rows < 2) return false;
+        var fresh: Frame = .{};
+        var storage: [8192]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try writer.writeAll("\r\n");
+        try fresh.draw(&writer, buf, opts, false);
+        if (fresh.height > opts.rows) return false;
+        // Check again after composing, before writing with these dimensions.
+        const measured = @import("terminal.zig").viewport(io) orelse return false;
+        if (measured.columns != opts.columns or measured.rows != opts.rows) return false;
+        try render.writeAll(io, writer.buffered());
+        self.* = fresh;
+        return true;
+    }
+
     fn cancel(self: Frame, io: Io) !void {
         var storage: [128]u8 = undefined;
         var writer = Io.Writer.fixed(&storage);
@@ -957,11 +976,30 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
     var frame: Frame = .{};
     var pending_jump: ?Jump = null;
     if (block or buf.literal or opts.software_caret) try frame.paint(io, &buf, opts, block, false);
+    const terminal = @import("terminal.zig");
     while (true) {
         const was_buffered = reader.bufferedLen() != 0;
+        if (terminal.idle_composer_resize and opts.live_viewport and !was_buffered and !block and !buf.masked)
+            if (io) |channel| if (opts.composer_job) |job| {
+                while (job.ownsIdleResize()) {
+                    switch (terminal.waitOwnedComposer(reader, channel, .{ .columns = opts.columns, .rows = opts.rows })) {
+                        .input, .use_original_read => break,
+                        .idle => {},
+                        .resized => |geometry| {
+                            var resized = opts;
+                            resized.columns = geometry.columns;
+                            resized.rows = geometry.rows;
+                            if (try frame.paintAtIdleResize(channel, &buf, resized)) {
+                                opts = resized;
+                                buf.preferred_column = null;
+                            }
+                        },
+                    }
+                }
+            };
         const raw = try reader.takeByte();
         if (opts.live_viewport and !was_buffered) if (io) |channel| {
-            if (@import("terminal.zig").viewport(channel)) |size| {
+            if (terminal.viewport(channel)) |size| {
                 if (size.columns != opts.columns or size.rows != opts.rows) {
                     // Native terminals can reflow the old physical rows;
                     // anchor the next draft draw instead of clearing using
@@ -981,7 +1019,6 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         edits.typed = 0;
         edits.killing = false;
         const escape_channel = if (raw == 0x1b and opts.escape_timeout_ms != null) io else null;
-        const terminal = @import("terminal.zig");
         if (escape_channel) |channel| {
             if (!try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
                 try frame.paint(io, &buf, opts, block, false);

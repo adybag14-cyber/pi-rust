@@ -88,6 +88,7 @@ pub const cases = .{
     .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
     .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
     .{ "test_fullscreen_literal_draft_reflows_at_real_viewport_changes", draftResizes },
+    .{ "test_posix_fullscreen_idle_composer_repaints_after_width_and_height_resize_without_input", idleComposerResizes },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
@@ -1110,6 +1111,56 @@ fn draftResizes(ctx: *Case) !void {
     // byte 55 keeps the last-row's first column and lands at byte 37.
     // The following move after growing to one row cannot change that row.
     try ctx.expectUsers(archive, &.{expected});
+}
+
+fn idleComposerResizes(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const draft = "abcdefghijklmnopqrstuvwx\u{00e9}";
+    // With the caret on the last grapheme, the existing software-caret
+    // frame saves its position, draws the reverse cell, and restores it.
+    const caret = "\x1b7\x1b[7m\u{00e9}\x1b[27m\x1b8";
+    const edge_caret = "\x1b7\x1b[7m>\x1b[27m\x1b8";
+    const initial = "\r\x1b[2K| abcdefghijklmnopqrstuvwx" ++ caret;
+    // On the fresh relative line, row zero has the first twenty draft
+    // cells; row one owns the remaining four and the unchanged caret.
+    const narrow = "\r\n\r\x1b[2K: abcdefghijklmnopqrst\r\n\r\x1b[2K| uvwx" ++ caret;
+    // At seven rows the existing editor switches to one clipped row.
+    const short = "\r\n\r\x1b[2K| <efghijklmnopqrstuvwx" ++ edge_caret;
+    const archive = "idle-compose.jsonl";
+    const snapshot =
+        \\{"type":"header","id":"idle-size","cwd":".","tipId":"first"}
+        \\{"type":"message","id":"first","role":"user","content":"already saved"}
+        \\
+    ;
+    try ctx.write(archive, snapshot);
+    try ctx.write("agent/settings.json", "{\"editorPaddingX\":0,\"showHardwareCursor\":false}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    var endpoint: Endpoint = undefined;
+    const address = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+
+    const output = try checkTerm(try terminal.runIdleComposer(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "\x1b[200~" ++ draft ++ "\x1b[201~\x1b[D" },
+            .{ .wait_for = .{ .saw = edge_caret }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=idle-size" }, .keys = "/quit\r" },
+        },
+    }, initial, &.{
+        .{ .size = .{ .columns = 25, .rows = 24 }, .repaint = narrow },
+        .{ .size = .{ .columns = 25, .rows = 7 }, .repaint = short },
+    }));
+    try Case.contains(output, "^C");
+    try Case.contains(output, "session id=idle-size");
+    try Case.contains(output, "\x1b[?25h");
+    try Case.contains(output, "\x1b[?2004l");
+    try Case.contains(output, "\x1b[?1049l");
+    try std.testing.expectEqualStrings(snapshot, try ctx.read(archive));
+    try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {

@@ -369,6 +369,8 @@ The fullscreen status distinguishes the active branch (entry count and context) 
 
 Regular mode keeps the terminal's scrollback. `--tui-mode fullscreen` (also `tuiMode` in settings) uses an alternate screen, a model/session status area and a keyboard editor on supported terminals. It temporarily changes input mode during editing and provider waits, restoring the prior mode before local commands and tools. During a provider wait or retry delay, a leading Ctrl+C cancels that request and returns to the editor. Buffered text stays queued; a Ctrl+C behind it belongs to that draft. Cancellation depends on the underlying I/O and cannot undo completed tools or retract a billed request. Redirected sessions never switch screens. With `NO_COLOR` set, output has no color styling. Windows console I/O uses Unicode without changing the user's code page. Regular and unsupported terminals retain line input.
 
+On Linux and macOS, a directly owned fullscreen editor redraws the draft at a new width or height even while waiting for input. The draft text and logical caret stay in place. This does not change resize behavior in the transcript picker, regular input, redirected output or Windows.
+
 In the fullscreen editor, `Ctrl+]` then a character jumps forward to its next match. `Ctrl+Alt+]` searches backward. The search is case-sensitive, skips the current position, crosses lines, and never splits a grapheme. Press the shortcut again to cancel the pending jump.
 
 Tab can complete the slash command immediately before existing arguments while preserving their original text and spacing. Selecting a suggestion edits the command without submitting it.
