@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_posix_explicit_wrapped_transcript_resize_keeps_current_original_and_anchor", wrappedTranscriptLeaseResize },
     .{ "test_branch_summary_requires_local_fullscreen_and_affirmative_choice", localBranchSummaryChoice },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
@@ -549,6 +550,64 @@ fn browseTranscript(ctx: *Case) !void {
     try Case.contains(redirected.stdout, "Transcript browser needs a fullscreen terminal. Use /session history here.");
     try Case.absent(redirected.stdout, "Search active transcript excerpts");
     try std.testing.expectEqualStrings(archive ++ "\n", try ctx.read("browse.jsonl"));
+}
+
+fn wrappedTranscriptLeaseResize(ctx: *Case) !void {
+    // The raw POSIX fixture can witness the complete app-emitted frame.
+    // ConPTY may emit only a diff; that is not a portable cell-frame oracle.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const first = "abcdefghijklmnopqrstu"; // Exactly one row at 25 columns.
+    const narrow = "NARROW-POINT-12345678";
+    const rest = "third-fragment-end";
+    const wide_marker = "WIDE-ACTIVE-TAIL";
+    const wide_end = "WIDE-LAST-ONLY";
+    const archive = "{\"type\":\"header\",\"id\":\"wrap-cur\",\"cwd\":\".\",\"tipId\":\"b\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"role\":\"user\",\"content\":\"historical predecessor\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"other\",\"parentId\":\"a\",\"role\":\"assistant\",\"content\":\"INACTIVE-WRAP-LEASE-MARKER\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"hidden\",\"parentId\":\"a\",\"role\":\"user\",\"content\":\"/login only HIDDEN-WRAP-LEASE-MARKER\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"hidden\",\"role\":\"assistant\",\"content\":\"" ++
+        first ++ narrow ++ rest ++ "\\n" ++ wide_marker ++ "\\n" ++ wide_end ++ "\"}\n";
+    const leaf = "wrapped-lease.jsonl";
+    try ctx.write(leaf, archive);
+    var endpoint: Endpoint = undefined;
+    const address = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+    const narrow_row = "\r\x1b[2K  " ++ narrow;
+    const narrow_end = "\r\x1b[2K  " ++ wide_marker;
+    const header = "\r\x1b[2K  [1/1] Filter: N";
+    const short_end = "\r\x1b[2K> assistant: abcdefghijk";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = leaf,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .resize = .{ .columns = 80, .rows = 12 }, .keys = "/session browse-wrap\r" },
+            .{ .wait_for = .{ .saw = "\r\x1b[2K  " ++ wide_end }, .resize = .{ .columns = 25, .rows = 12 }, .keys = "\x1b[1;3B" },
+            .{ .wait_for = .{ .saw = narrow_end }, .resize = .{ .columns = 25, .rows = 2 }, .keys = "N" },
+            .{ .wait_for = .{ .saw = short_end }, .resize = .{ .columns = 25, .rows = 12 }, .keys = "\x1b[14~" },
+            .{ .wait_for = .{ .saw = narrow_end }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[b] assistant excerpt:" }, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = "session id=wrap-cur" }, .keys = "/quit\r" },
+        },
+    }));
+    // Scope absence to the newly emitted short frame. Earlier excerpts
+    // may legitimately still exist above it in terminal history.
+    const short_start = std.mem.indexOf(u8, output, header) orelse return error.MissingShortTranscriptFrame;
+    const recovered = std.mem.indexOfPos(u8, output, short_start + header.len, header) orelse return error.MissingRecoveredTranscriptFrame;
+    try Case.absent(output[short_start..recovered], "\r\x1b[2K  Excerpt");
+    try Case.absent(output[short_start..recovered], narrow_row);
+    try Case.contains(output[short_start..recovered], short_end);
+    const confirm = std.mem.indexOfPos(u8, output, recovered + header.len, "[b] assistant excerpt:") orelse return error.MissingWrappedTranscriptSelection;
+    try Case.contains(output[recovered..confirm], narrow_row);
+    try Case.contains(output[confirm..], first ++ narrow ++ rest);
+    try Case.contains(output[confirm..], wide_marker);
+    try Case.absent(output, "INACTIVE-WRAP-LEASE-MARKER");
+    try Case.absent(output, "HIDDEN-WRAP-LEASE-MARKER");
+    try Case.absent(output, "Branch selected.");
+    try std.testing.expectEqualStrings(archive, try ctx.read(leaf));
+    try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
 }
 
 fn unicodeClusters(ctx: *Case) !void {

@@ -1212,6 +1212,7 @@ fn start(init: std.process.Init) !void {
                 .collapse_changelog = settings.collapse_changelog,
                 .terminal_clipboard = terminal_clipboard,
                 .local_fullscreen = local_fullscreen_terminal,
+                .local_transcript_viewport = local_fullscreen_terminal and screen_open and paste_enabled,
                 .local_compaction_notice = usage_notices.compaction_costs,
                 .program_status = if (local_fullscreen_terminal) program_status else null,
                 .keybindings_source = keybindings_source,

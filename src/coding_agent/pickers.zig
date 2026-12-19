@@ -145,7 +145,7 @@ fn browsePreview(a: std.mem.Allocator, body: []const u8) ![]const u8 {
     return out.written();
 }
 
-fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool) !Result {
+fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool, wrap_requested: bool) !Result {
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
     const view = try browseSnapshot(scratch.allocator(), ctx.sess);
@@ -160,10 +160,18 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool) !
     const transcript_moves: keymap.TranscriptBindings = if (ctx.bindings) |configured| configured.transcript_moves else .{};
     const user_rows = try scratch.allocator().alloc(bool, view.rows.len);
     for (view.rows, user_rows) |row, *mark| mark.* = row.role == .user;
+    const originals: ?[]const []const u8 = if (wrap_requested and ctx.local_transcript_viewport) originals: {
+        const bodies = try scratch.allocator().alloc([]const u8, view.rows.len);
+        // This table can only contain the same filtered, active entries as
+        // the immutable labels; no body is copied or loaded from storage.
+        for (view.rows, bodies) |row, *body| body.* = row.text.?;
+        break :originals bodies;
+    } else null;
     const index = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, view.labels, 0, .flat, .{
         .moves = profileMoves(ctx),
         .transcript = transcript_moves,
         .transcript_prompts = user_rows,
+        .transcript_originals = originals,
         .transcript_scrollbar = ctx.transcript_scrollbar,
         .transcript_search = search,
         .transcript_wheel = ctx.transcript_wheel,
@@ -495,7 +503,8 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     }
     if (std.mem.startsWith(u8, command, "/session ")) {
         const option = std.mem.trim(u8, command["/session ".len..], " \t");
-        if (eq(option, "browse") or eq(option, "search")) return browseTranscript(ctx, reader, eq(option, "search"));
+        if (eq(option, "browse-wrap")) return browseTranscript(ctx, reader, false, true);
+        if (eq(option, "browse") or eq(option, "search")) return browseTranscript(ctx, reader, eq(option, "search"), false);
     }
     const fork = eq(command, "/fork");
     const tree = eq(command, "/tree");
