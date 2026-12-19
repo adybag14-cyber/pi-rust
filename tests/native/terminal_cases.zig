@@ -1617,8 +1617,8 @@ fn terminalAppearanceThemes(ctx: *Case) !void {
         .{ .hint = "0;15", .setting = "light/dark", .flags = &.{ "--use-theme", "dark" }, .blue = false },
     }) |probe| {
         try ctx.env.put("COLORFGBG", probe.hint);
-        const settings = try std.fmt.allocPrint(ctx.a, "{{\"theme\":\"{s}\"}}", .{probe.setting});
-        try ctx.write("agent/settings.json", settings);
+        const profile_json = try std.fmt.allocPrint(ctx.a, "{{\"theme\":\"{s}\"}}", .{probe.setting});
+        try ctx.write("agent/settings.json", profile_json);
         const output = try checkTerm(try terminal.run(ctx, .{
             .no_session = true,
             .flags = probe.flags,
@@ -1630,7 +1630,7 @@ fn terminalAppearanceThemes(ctx: *Case) !void {
             try Case.contains(output, if (probe.blue) "\x1b[34mpi (pi-zig)" else "\x1b[36mpi (pi-zig)");
             try Case.absent(output, if (probe.blue) "\x1b[36mpi (pi-zig)" else "\x1b[34mpi (pi-zig)");
         }
-        try std.testing.expectEqualStrings(settings, try ctx.read("agent/settings.json"));
+        try std.testing.expectEqualStrings(profile_json, try ctx.read("agent/settings.json"));
     }
     try ctx.env.put("NO_COLOR", "1");
     const plain = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .keys = "/quit\r" }));

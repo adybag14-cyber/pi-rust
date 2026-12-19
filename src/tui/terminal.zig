@@ -361,7 +361,7 @@ pub const Foreground = struct {
     }
     fn poll(raw: *anyopaque) !bool {
         const self: *Foreground = @ptrCast(@alignCast(raw));
-        const bindings = if (self.interrupts) |map| map.* else .{};
+        const bindings: InterruptBindings = if (self.interrupts) |map| map.* else .{};
         if (self.reader.bufferedLen() != 0) return consumeInterrupt(self.reader, bindings);
         return Keyboard.interrupt(self.reader, bindings);
     }
