@@ -250,6 +250,52 @@ fn encode(a: Allocator, shape: Shape, raster: []const u8, color: ColorFields) ![
     return out;
 }
 
+
+/// The clipboard allocator can expose bytes beyond the PNG's actual end.
+/// Admit only one bounded still raster, then rebuild it from pixels so no
+/// appended allocation bytes or text metadata are forwarded to a provider.
+pub fn canonicalClipboardPng(a: Allocator, allocation: []const u8) ![]u8 {
+    if (allocation.len > byte_limit) return error.PngLimitExceeded;
+    if (!std.mem.startsWith(u8, allocation, signature)) return error.InvalidPng;
+    var cursor: usize = signature.len;
+    for (0..65) |_| {
+        const item = try chunk(allocation, &cursor);
+        if (!eq(item.kind, "IEND")) continue;
+        if (item.body.len != 0) return error.InvalidPng;
+        const decoded = try decode(a, allocation[0..cursor]);
+        defer a.free(decoded.raster);
+        for (0..decoded.shape.h) |row| decoded.raster[row * decoded.shape.stride()] = 0;
+        return encode(a, decoded.shape, decoded.raster, decoded.color);
+    }
+    return error.PngLimitExceeded;
+}
+
+test "clipboard PNG rebuild removes allocation tail and text metadata without changing pixels" {
+    const t = std.testing;
+    const a = t.allocator;
+    const shape: Shape = .{ .w = 2, .h = 1, .components = 3 };
+    const raw = try encode(a, shape, &.{ 1, 10, 20, 30, 4, 5, 6 }, .{});
+    defer a.free(raw);
+    var at: usize = signature.len;
+    _ = try chunk(raw, &at);
+    var memory: Io.Writer.Allocating = .init(a);
+    defer memory.deinit();
+    try memory.writer.writeAll(raw[0..at]);
+    try writeChunk(&memory.writer, "tEXt", "fixture-comment\x00ignored source metadata");
+    try memory.writer.writeAll(raw[at..]);
+    try memory.writer.writeAll("\x00unused allocation suffix\xff");
+
+    const canonical = try canonicalClipboardPng(a, memory.written());
+    defer a.free(canonical);
+    try t.expect(std.mem.indexOf(u8, canonical, "fixture-comment") == null);
+    try t.expect(std.mem.indexOf(u8, canonical, "allocation suffix") == null);
+    const restored = try decode(a, canonical);
+    defer a.free(restored.raster);
+    try t.expectEqual(shape, restored.shape);
+    try t.expectEqualSlices(u8, &.{ 0, 10, 20, 30, 14, 25, 36 }, restored.raster);
+    try t.expectError(error.InvalidPng, canonicalClipboardPng(a, raw[0 .. raw.len - 1]));
+}
+
 /// Return null for an already-admitted small raster. This API is never
 /// called automatically by the transport or by a configured project.
 pub fn downscale(a: Allocator, bytes: []const u8, edge: usize) !?Result {
