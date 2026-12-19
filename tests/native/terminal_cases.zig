@@ -37,6 +37,7 @@ pub const cases = .{
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
+    .{ "test_fullscreen_explicit_escape_interrupt_requires_a_complete_key_report", interruptEscape },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
@@ -1805,6 +1806,11 @@ fn cancelStream(ctx: *Case) !void {
 fn interruptAlias(ctx: *Case) !void {
     try ctx.write("agent/keybindings.json", "{\"app.interrupt\":\"f7\"}");
     return cancelStreamWithKey(ctx, "\x1b[18~");
+}
+
+fn interruptEscape(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"app.interrupt\":\"escape\"}");
+    return cancelStreamWithKey(ctx, "\x1b[27u");
 }
 
 fn cancelStreamWithKey(ctx: *Case, cancel_key: []const u8) !void {

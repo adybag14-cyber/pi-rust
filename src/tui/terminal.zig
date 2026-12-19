@@ -304,7 +304,7 @@ const Windows = struct {
             if (consumed == 0 and key.unit == 27) {
                 // A console host may present a VT sequence as character events.
                 // Inspect a complete short prefix without altering the queue.
-                var bytes: [5]u8 = undefined;
+                var bytes: [InterruptBindings.max_sequence_bytes]u8 = undefined;
                 var n: usize = 0;
                 for (pending[i..], i..) |candidate, j| {
                     if (!isInput(candidate)) continue;

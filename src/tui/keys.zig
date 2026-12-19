@@ -84,6 +84,7 @@ pub const Key = enum {
     @"ctrl+]",
     @"ctrl+alt+]",
     @"alt+z",
+    escape,
 
     /// Raw Ctrl+C, Ctrl+D, CR, LF and Tab deliberately have no
     /// configurable identity. Windows ASCII LF is not distinguishable
@@ -646,9 +647,18 @@ pub const TranscriptBindings = struct {
 /// Optional foreground-only cancellation aliases. Raw Ctrl+C is reserved
 /// and always remains available; this map is not an editor or picker action.
 pub const InterruptBindings = struct {
+    const escape_sequences = [_][]const u8{ "\x1b[27u", "\x1b[27;1u", "\x1b[27;1:1u", "\x1b[27;1:2u" };
+    pub const max_sequence_bytes = "\x1b[27;1:2u".len;
+
     functions: [11]bool = @splat(false),
+    explicit_escape: bool = false,
 
     fn assign(self: *InterruptBindings, key: Key) !void {
+        if (key == .escape) {
+            if (self.explicit_escape) return error.DuplicateInterruptKey;
+            self.explicit_escape = true;
+            return;
+        }
         const raw = @intFromEnum(key);
         if (raw < @intFromEnum(Key.f2) or raw > @intFromEnum(Key.f12)) return error.UnknownInterruptKey;
         const entry = &self.functions[raw - @intFromEnum(Key.f2)];
@@ -664,6 +674,13 @@ pub const InterruptBindings = struct {
     /// Partial sequences, a bracketed-paste start and typed text stay intact.
     pub fn prefix(self: InterruptBindings, bytes: []const u8) ?usize {
         if (bytes.len != 0 and bytes[0] == 3) return 1;
+        // Bare ESC is ambiguous with Alt, mouse, paste and function-key
+        // prefixes. This opt-in recognizes complete enhanced Escape events.
+        if (self.explicit_escape) {
+            for (escape_sequences) |event| {
+                if (std.mem.startsWith(u8, bytes, event)) return event.len;
+            }
+        }
         const sequences = [_]struct { u8, []const u8 }{
             .{ 2, "\x1bOQ" },    .{ 3, "\x1bOR" },    .{ 4, "\x1bOS" },
             .{ 2, "\x1b[12~" },  .{ 3, "\x1b[13~" },  .{ 4, "\x1b[14~" },
@@ -809,7 +826,11 @@ pub const Bindings = struct {
                 try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
             }
         }
-        var interrupt_heading = false;
+        var interrupt_heading = self.interrupts.explicit_escape;
+        if (interrupt_heading) {
+            try result.writer.writeAll("\n  Waiting on a model request (Ctrl+C still works):");
+            try result.writer.writeAll("\n    escape -> app.interrupt (complete enhanced key event)");
+        }
         for (2..13) |number| {
             if (!self.interrupts.accepts(@intCast(number))) continue;
             if (!interrupt_heading) {
@@ -1507,6 +1528,31 @@ test "stable editor bindings distinguish physical defaults from named overrides"
     try t.expectEqual(Key.@"ctrl+shift+f", Key.editorSequence("102;6:2u", true).?);
     try t.expect(Key.editorSequence("106;5:3u", true) == null and Key.editorSequence("106;5u", false) == null);
     try t.expect(Key.editorSequence("102;6:3u", true) == null and Key.editorSequence("200~", true) == null);
+}
+
+test "explicit Escape model interruption accepts only complete unmodified key reports" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const parsed = try Bindings.parse(a, "{\"app.interrupt\":[\"escape\",\"f7\"]}");
+    const configured = parsed.interrupts;
+    for (InterruptBindings.escape_sequences) |sequence| {
+        try t.expectEqual(sequence.len, configured.prefix(sequence).?);
+        const followed = try std.mem.concat(a, u8, &.{ sequence, "keep me" });
+        try t.expectEqual(sequence.len, configured.prefix(followed).?);
+        for (0..sequence.len) |end| try t.expect(configured.prefix(sequence[0..end]) == null);
+        const off: InterruptBindings = .{};
+        try t.expect(off.prefix(sequence) == null);
+    }
+    for ([_][]const u8{
+        "\x1b", "\x1bq", "\x1b[27;1:3u", "\x1b[27;2u", "\x1b[200~\x1b[27u\x1b[201~",
+        "already typed\x1b[27u", "\x1b[27;1:3ulater",
+    }) |untouched| try t.expect(configured.prefix(untouched) == null);
+    try t.expectEqual(@as(usize, 5), configured.prefix("\x1b[18~").?);
+    try t.expectEqual(@as(usize, 1), configured.prefix("\x03").?);
+    try t.expectError(error.DuplicateInterruptKey, Bindings.parse(a, "{\"app.interrupt\":[\"escape\",\"escape\"]}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.exit\":\"escape\"}"));
 }
 
 test "explicit follow-up queue chords are distinct from raw Enter and cancellation" {
