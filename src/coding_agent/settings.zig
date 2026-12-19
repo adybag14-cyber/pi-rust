@@ -99,6 +99,29 @@ pub const ProviderRetryPreferences = struct {
     }
 };
 
+pub const ProviderTransport = enum {
+    auto,
+    sse,
+    websocket,
+    @"websocket-cached",
+
+    fn parse(value: std.json.Value) !ProviderTransport {
+        if (value != .string) return error.InvalidProviderTransport;
+        return std.meta.stringToEnum(ProviderTransport, value.string) orelse error.InvalidProviderTransport;
+    }
+
+    // Other native endpoints and explicit overrides retain their current
+    // wire behavior. Do not silently substitute SSE for a requested socket.
+    pub fn useNativeResponsesSse(self: ProviderTransport, canonical_responses: bool, tools_disabled: bool) !bool {
+        if (!canonical_responses or self == .auto) return false;
+        return switch (self) {
+            .auto => false,
+            .sse => if (tools_disabled) true else error.ProviderTransportRequiresNoTools,
+            .websocket, .@"websocket-cached" => error.ProviderWebSocketTransportUnavailable,
+        };
+    }
+};
+
 pub const QuietStartup = enum { full, header, quiet };
 pub const NoticeSettings = @import("notices.zig").Preferences;
 
@@ -340,6 +363,7 @@ pub const Settings = struct {
     retry: @import("../agent/loop.zig").RetryPolicy = .{},
     provider_timeout_ms: ?usize = null,
     provider_retry: ProviderRetryPreferences = .{},
+    provider_transport: ProviderTransport = .auto,
     http_idle_timeout_ms: ?usize = @import("../ai/transport.zig").default_http_idle_timeout_ms,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
@@ -646,6 +670,9 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (v != .integer or v.integer <= 0 or v.integer > 1_000_000_000) return error.InvalidOutputLimit;
         s.max_output_tokens = @intCast(v.integer);
     }
+    if (profile_deadline) if (obj.get("transport")) |transport| {
+        s.provider_transport = try ProviderTransport.parse(transport);
+    };
     if (profile_deadline) if (obj.get("httpIdleTimeoutMs")) |idle| {
         s.http_idle_timeout_ms = switch (idle) {
             .integer => if (idle.integer == 0) null else if (idle.integer > 0 and idle.integer <= @import("../ai/transport.zig").max_http_idle_timeout_ms)
@@ -1587,4 +1614,33 @@ test "fullscreen scrollbar accepts only the three configured modes" {
     try t.expectError(error.InvalidFullscreenScrollbar, layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"never\"}"));
     try layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"hidden\"}");
     try t.expectEqual(@as(@TypeOf(s.transcript_scrollbar), .hidden), s.transcript_scrollbar);
+}
+
+test "provider transport preference layers only from the user profile and refuses unsupported modes" {
+    const t = std.testing;
+    var profile: Settings = .{};
+    defer profile.deinit(t.allocator);
+    try t.expectEqual(ProviderTransport.auto, profile.provider_transport);
+    try t.expect(!try profile.provider_transport.useNativeResponsesSse(true, false));
+    try layer(t.allocator, &profile, "{\"transport\":\"sse\"}");
+    try t.expect(try profile.provider_transport.useNativeResponsesSse(true, true));
+    try t.expect(!try profile.provider_transport.useNativeResponsesSse(false, false));
+    try t.expectError(error.ProviderTransportRequiresNoTools, profile.provider_transport.useNativeResponsesSse(true, false));
+
+    try layerScoped(t.allocator, &profile, "{\"transport\":\"websocket\"}", false);
+    try layerScoped(t.allocator, &profile, "{\"transport\":[\"project-only\"]}", false);
+    try t.expectEqual(ProviderTransport.sse, profile.provider_transport);
+    for ([_][]const u8{ "null", "false", "1", "\"SSE\"", "\"http\"" }) |raw| {
+        const setting = try std.fmt.allocPrint(t.allocator, "{{\"transport\":{s}}}", .{raw});
+        defer t.allocator.free(setting);
+        try t.expectError(error.InvalidProviderTransport, layer(t.allocator, &profile, setting));
+        try t.expectEqual(ProviderTransport.sse, profile.provider_transport);
+    }
+    try layer(t.allocator, &profile, "{\"transport\":\"websocket\"}");
+    try t.expectError(error.ProviderWebSocketTransportUnavailable, profile.provider_transport.useNativeResponsesSse(true, true));
+    try layer(t.allocator, &profile, "{\"transport\":\"websocket-cached\"}");
+    try t.expectError(error.ProviderWebSocketTransportUnavailable, profile.provider_transport.useNativeResponsesSse(true, true));
+    try t.expect(!try profile.provider_transport.useNativeResponsesSse(false, true));
+    try layer(t.allocator, &profile, "{\"transport\":\"auto\"}");
+    try t.expectEqual(ProviderTransport.auto, profile.provider_transport);
 }

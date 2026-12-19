@@ -346,6 +346,10 @@ fn start(init: std.process.Init) !void {
         if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
         return error.UnknownApi;
     } else scoped_responses or (custom_base == null and !provider.scopedTextChat());
+    const prefer_native_responses_sse = try settings.provider_transport.useNativeResponsesSse(
+        provider == .openai and responses_api and !has_custom and custom_base == null and cli.models_file == null,
+        (cli.no_tools or cli.no_builtin_tools) and cli.tools == null and !cli.rpc_shell,
+    );
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
@@ -646,6 +650,7 @@ fn start(init: std.process.Init) !void {
                     .model = model.?,
                     .http_idle_timeout_ms = settings.http_idle_timeout_ms,
                     .first_text_retry = first_text_retry,
+                    .prefer_native_responses_sse = prefer_native_responses_sse,
                 };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;

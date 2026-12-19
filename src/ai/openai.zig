@@ -24,6 +24,7 @@ pub const OpenAIClient = struct {
     // One consumption only. The launcher may configure this on the strictly
     // admitted canonical collected Chat route; all other callers start null.
     first_text_retry: ?ai.transport.ProviderRetryPolicy = null,
+    prefer_native_responses_sse: bool = false,
 
     pub const AntLingOptions = struct {
         api_key: []const u8,
@@ -97,8 +98,39 @@ pub const OpenAIClient = struct {
         };
     }
 
+    fn wireUsesSse(self: *const OpenAIClient, messages: []const ai.ChatMessage, tools_json: []const u8, live_output: bool) !bool {
+        if (!self.prefer_native_responses_sse) return live_output;
+        if (self.api != .responses or self.deepseek_text or self.scoped_text or
+            self.scoped_responses_text or self.scoped_completion_limit or
+            self.scoped_mimo_text or self.scoped_ant_ling_text or
+            !std.mem.eql(u8, self.base_url, ai.providers.defaultBaseUrl(.openai))) return error.ProviderTransportRequiresCanonicalResponses;
+        if (!std.mem.eql(u8, tools_json, "[]")) return error.ProviderTransportRequiresNoTools;
+        try requireTextTranscript(messages, error.ProviderTransportRequiresTextOnly);
+        for (messages) |message| {
+            if (message.continuation != null or message.tool_name != null or message.is_error)
+                return error.ProviderTransportRequiresTextOnly;
+        }
+        return true;
+    }
+
+    fn requestPayload(self: *const OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sse: bool, flavor: ChatFlavor) ![]u8 {
+        return switch (self.api) {
+            .chat => requestBody(gpa, self.model, messages, tools_json, sse, self.max_output_tokens, flavor),
+            .responses => responses.requestBodyLimited(gpa, self.model, messages, tools_json, sse, self.max_output_tokens),
+        };
+    }
+
+    fn streamConfig(self: *const OpenAIClient, sink: ?ai.sse.Sink, flavor: ChatFlavor) ai.sse.Config {
+        return .{
+            .protocol = if (self.api == .chat) .chat else .responses,
+            .sink = sink orelse .{},
+            .chat_terminal_usage_at_eof = flavor == .ant_ling,
+        };
+    }
+
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
-        const options = self.takeRequestOptions(messages, tools_json, sink != null);
+        const wire_sse = try self.wireUsesSse(messages, tools_json, sink != null);
+        const options = self.takeRequestOptions(messages, tools_json, wire_sse);
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
         if (self.scoped_ant_ling_text) try self.checkedAntLing();
@@ -117,10 +149,7 @@ pub const OpenAIClient = struct {
             if (self.scoped_ant_ling_text) .ant_ling else if (self.scoped_mimo_text) .mimo else if (self.scoped_completion_limit) .scoped_completion else .scoped
         else
             .standard;
-        const payload = switch (self.api) {
-            .chat => try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens, flavor),
-            .responses => try responses.requestBodyLimited(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens),
-        };
+        const payload = try self.requestPayload(gpa, messages, tools_json, wire_sse, flavor);
         defer gpa.free(payload);
         try self.input_limits.check(payload.len, messages);
         const path = if (self.api == .chat) "chat/completions" else "responses";
@@ -129,12 +158,8 @@ pub const OpenAIClient = struct {
         const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{self.api_key});
         defer gpa.free(authorization);
         const headers = [_]std.http.Header{.{ .name = "authorization", .value = authorization }};
-        var output = if (sink) |dst|
-            try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, .{
-                .protocol = if (self.api == .chat) .chat else .responses,
-                .sink = dst,
-                .chat_terminal_usage_at_eof = flavor == .ant_ling,
-            }, self.http_idle_timeout_ms)
+        var output = if (wire_sse)
+            try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, self.streamConfig(sink, flavor), self.http_idle_timeout_ms)
         else parsed: {
             const result = try ai.transport.postWithOptions(gpa, self.io, url, payload, &headers, options);
             defer gpa.free(result);
@@ -146,7 +171,8 @@ pub const OpenAIClient = struct {
         errdefer output.deinit(gpa);
         if (output.tool_calls.len != 0) {
             if (self.deepseek_text) return error.DeepSeekUnexpectedToolCall;
-            if (self.scoped_text or self.scoped_responses_text or options.replay_admission == .no_tool_effects)
+            if (self.scoped_text or self.scoped_responses_text or self.prefer_native_responses_sse or
+                options.replay_admission == .no_tool_effects)
                 return error.ProviderUnexpectedToolCall;
         }
         return output;
@@ -201,6 +227,69 @@ test "collected built-in retry budget is consumed only once and rechecks the wir
     client_data.api = .chat;
     client_data.scoped_text = true;
     try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[]", false).replay_admission);
+}
+
+test "native text-only Responses chooses wire SSE independently of collected output" {
+    const t = std.testing;
+    var self: OpenAIClient = .{
+        .gpa = t.allocator,
+        .io = Io.failing,
+        .api_key = "owned-false-secret",
+        .base_url = ai.providers.defaultBaseUrl(.openai),
+        .model = "owned-test",
+        .api = .responses,
+    };
+    const messages: []const ai.ChatMessage = &.{.{ .role = "user", .content = "fictional text" }};
+    try t.expect(!try self.wireUsesSse(messages, "[]", false));
+    try t.expect(try self.wireUsesSse(messages, "[]", true));
+    const json_payload = try self.requestPayload(t.allocator, messages, "[]", false, .standard);
+    defer t.allocator.free(json_payload);
+
+    self.prefer_native_responses_sse = true;
+    const sse_payload = try self.requestPayload(t.allocator, messages, "[]", try self.wireUsesSse(messages, "[]", false), .standard);
+    defer t.allocator.free(sse_payload);
+    const plain = try std.json.parseFromSlice(std.json.Value, t.allocator, json_payload, .{});
+    defer plain.deinit();
+    const streamed = try std.json.parseFromSlice(std.json.Value, t.allocator, sse_payload, .{});
+    defer streamed.deinit();
+    try t.expectEqual(plain.value.object.count(), streamed.value.object.count());
+    try t.expect(!plain.value.object.get("stream").?.bool);
+    try t.expect(streamed.value.object.get("stream").?.bool);
+    try t.expect(!streamed.value.object.get("store").?.bool);
+    try t.expect(streamed.value.object.get("tools") == null);
+    const old_input = try std.json.Stringify.valueAlloc(t.allocator, plain.value.object.get("input").?, .{});
+    defer t.allocator.free(old_input);
+    const new_input = try std.json.Stringify.valueAlloc(t.allocator, streamed.value.object.get("input").?, .{});
+    defer t.allocator.free(new_input);
+    try t.expectEqualStrings(old_input, new_input);
+
+    const cfg = self.streamConfig(null, .standard);
+    try t.expectEqual(ai.sse.Protocol.responses, cfg.protocol);
+    try t.expect(cfg.sink.ptr == null and cfg.sink.emitFn == null);
+    const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"fictional\"}\n\n";
+    const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional result\"}]}]}}\n\n";
+    var full = Io.Reader.fixed(delta ++ terminal);
+    var completed = try ai.sse.read(t.allocator, &full, cfg);
+    defer completed.deinit(t.allocator);
+    try t.expectEqualStrings("fictional result", completed.content);
+    try t.expectEqual(@as(usize, 0), completed.tool_calls.len);
+    var partial = Io.Reader.fixed(delta);
+    try t.expectError(error.IncompleteStream, ai.sse.read(t.allocator, &partial, cfg));
+
+    try t.expectError(error.ProviderTransportRequiresNoTools, self.wireUsesSse(messages, "[{}]", false));
+    try t.expectError(error.ProviderTransportRequiresTextOnly, self.wireUsesSse(
+        &.{.{ .role = "assistant", .content = "not plain", .continuation = "owned-state" }},
+        "[]",
+        false,
+    ));
+    self.base_url = "https://example.invalid";
+    try t.expectError(error.ProviderTransportRequiresCanonicalResponses, self.wireUsesSse(messages, "[]", false));
+    self.base_url = ai.providers.defaultBaseUrl(.openai);
+    self.scoped_responses_text = true;
+    try t.expectError(error.ProviderTransportRequiresCanonicalResponses, self.wireUsesSse(messages, "[]", false));
+    self.scoped_responses_text = false;
+    self.api = .chat;
+    try t.expectError(error.ProviderTransportRequiresCanonicalResponses, self.wireUsesSse(messages, "[]", false));
 }
 
 pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !ai.ModelResponse {
