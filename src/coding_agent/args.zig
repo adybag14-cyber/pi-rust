@@ -63,6 +63,7 @@ pub const Args = struct {
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
     archive_path: ?[]const u8 = null,
+    export_html_stdout: bool = false,
     export_omit_hidden_custom: bool = false,
     migrate_source: ?[]const u8 = null,
     migrate_output: ?[]const u8 = null,
@@ -405,9 +406,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
                     i += 1;
                 }
             }
-        } else if (std.mem.eql(u8, arg, "--export-jsonl") or std.mem.eql(u8, arg, "--convert-tree")) {
+        } else if (std.mem.eql(u8, arg, "--export-jsonl") or std.mem.eql(u8, arg, "--export-html") or std.mem.eql(u8, arg, "--convert-tree")) {
             if (result.archive_path != null) return error.ConflictingExport;
             result.convert_tree = std.mem.eql(u8, arg, "--convert-tree");
+            result.export_html_stdout = std.mem.eql(u8, arg, "--export-html");
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.archive_path = raw_args[i];
@@ -539,11 +541,12 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if ((result.rpc_async or result.rpc_shell or result.rpc_state_events or result.rpc_settled_events or result.rpc_queue_events) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.json_settled_events and (result.mode != .json or result.event_format != .pi or
         result.list_models or result.list_sessions or result.search_sessions != null or result.session_previews or result.resume_session)) return error.ExpectedPiJsonPrompt;
+    if (result.export_html_stdout and !result.archiveStdout()) return error.ExpectedRedirectedHtmlExport;
     if (result.archiveStdout() and (result.command != null or result.migrate_source != null or
         result.list_models or result.list_sessions or result.resume_session or result.prompt_templates.items.len != 0))
         return error.ConflictingExport;
     if (result.export_omit_hidden_custom) {
-        if (result.convert_tree or result.migrate_source != null or result.command != null or
+        if (result.convert_tree or result.export_html_stdout or result.migrate_source != null or result.command != null or
             result.print or result.interactive or result.mode != .text or result.list_models or result.list_sessions or
             result.resume_session or result.prompt_templates.items.len != 0 or
             result.file_args.items.len != 0) return error.ExpectedSingleBranchJsonlExport;
@@ -683,6 +686,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
+        \\  --export-html IN -         Write only offline HTML to redirected stdout
         \\  --export-omit-hidden-custom
         \\                            With --export-jsonl, omit hidden custom rows and their bookmarks
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL

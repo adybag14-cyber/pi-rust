@@ -249,31 +249,70 @@ fn keepToolExchangeStart(branch: []const *const Entry, wanted: usize) usize {
     return start;
 }
 
-fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?*?usize) !void {
+const Plan = struct {
+    branch: []const *const Entry,
+    cut: usize,
+};
+
+pub const Preview = struct {
+    replaced: usize,
+    retained: usize,
+    summary_bytes: usize,
+};
+
+/// Plan the same local projection as compact, without cloning, changing
+/// the tip, writing to a Store, or returning any of the summary text.
+pub fn preview(sess: *const session_mod.Session, opts: CompactOptions) !?Preview {
+    var summary: std.Io.Writer.Allocating = .init(sess.gpa);
+    defer summary.deinit();
+    const plan = (try prepare(sess, opts, &summary)) orelse return null;
+    defer sess.gpa.free(plan.branch);
+    return .{
+        .replaced = plan.cut,
+        .retained = plan.branch.len - plan.cut,
+        .summary_bytes = summary.written().len,
+    };
+}
+
+/// The allocating writer belongs to the caller. Transfer the branch
+/// allocation only on a valid plan, so both paths share the same cutoff,
+/// focus, privacy, byte cap, and no-change decisions.
+fn prepare(sess: *const session_mod.Session, opts: CompactOptions, summary: *std.Io.Writer.Allocating) !?Plan {
     const gpa = sess.gpa;
     const focus = try Focus.parse(opts.focus);
-    if (sess.entries.items.len <= opts.keep_recent) return;
+    if (sess.entries.items.len <= opts.keep_recent) return null;
     const branch = try sess.branchEntries(gpa);
-    defer gpa.free(branch);
-    if (branch.len <= opts.keep_recent) return;
+    var transfer = false;
+    defer if (!transfer) gpa.free(branch);
+    if (branch.len <= opts.keep_recent) return null;
     const cut = keepToolExchangeStart(branch, branch.len - opts.keep_recent);
-    if (cut <= 1) return;
-    var summary: std.Io.Writer.Allocating = .init(gpa);
-    defer summary.deinit();
+    if (cut <= 1) return null;
     // The writer is memory-backed. A failed write here means allocation
     // failed, not a filesystem or provider error.
     const original_layout_fits = writeSummary(&summary.writer, branch, cut, opts, focus) catch return error.OutOfMemory;
     if (!original_layout_fits) {
         summary.clearRetainingCapacity();
         const excerpt_fits = writeTightSummary(&summary.writer, branch[0..cut], opts.max_summary_bytes, focus) catch return error.OutOfMemory;
-        if (!excerpt_fits) return;
+        if (!excerpt_fits) return null;
     }
     if (opts.only_if_smaller) {
         const usage = @import("budget.zig");
         var removed: usize = 0;
         for (branch[0..cut]) |item| removed +|= usage.entryTokens(item);
-        if (usage.pendingTokens(summary.written(), 0) >= removed) return;
+        if (usage.pendingTokens(summary.written(), 0) >= removed) return null;
     }
+    transfer = true;
+    return .{ .branch = branch, .cut = cut };
+}
+
+fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?*?usize) !void {
+    const gpa = sess.gpa;
+    var summary: std.Io.Writer.Allocating = .init(gpa);
+    defer summary.deinit();
+    const plan = (try prepare(sess, opts, &summary)) orelse return;
+    const branch = plan.branch;
+    defer gpa.free(branch);
+    const cut = plan.cut;
     // Build transactionally: allocation failure must not leave a partial branch.
     var staged = try sess.fork(gpa, sess.id);
     errdefer staged.deinit();

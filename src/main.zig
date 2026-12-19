@@ -200,7 +200,9 @@ fn start(init: std.process.Init) !void {
         var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
         if (archive_stdout) {
-            try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
+            if (cli.export_html_stdout) {
+                try coding.export_html.writeStdout(gpa, io, &archived);
+            } else try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
             return;
         }
         if (cli.export_omit_hidden_custom) {

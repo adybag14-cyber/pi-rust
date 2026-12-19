@@ -245,9 +245,57 @@ test "usage evidence command claims only its native option and treats alternate 
     }) |line| try t.expectEqual(UsageEvidenceIntent.syntax_only, usageEvidenceIntent(line).?);
 }
 
+const CompactPreviewIntent = union(enum) {
+    focus: []const u8,
+    syntax_only,
+};
+
+fn compactPreviewIntent(line: []const u8) ?CompactPreviewIntent {
+    const prefix = "/session";
+    const keyword = "compact-preview";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const ws = @import("../agent/command_space.zig");
+    const rest = line[prefix.len..];
+    var start: usize = 0;
+    var native = true;
+    while (start < rest.len) {
+        const width = ws.width(rest[start..]);
+        if (width == 0) break;
+        if (rest[start] != ' ') native = false;
+        start += width;
+    }
+    if (start == 0 or !std.mem.startsWith(u8, rest[start..], keyword)) return null;
+    const argument = rest[start + keyword.len ..];
+    if (argument.len == 0) return if (native) .{ .focus = "" } else .syntax_only;
+    if (ws.width(argument) == 0 and argument[0] != '=') return null;
+    if (!native or argument[0] != ' ') return .syntax_only;
+    return .{ .focus = std.mem.trim(u8, argument, " \t") };
+}
+
+fn showCompactPreview(ctx: SlashContext, focus: []const u8) !void {
+    const result = compaction.preview(ctx.sess, .{ .focus = focus }) catch |err| switch (err) {
+        error.InvalidCompactionFocus => return tui_render.printLine(ctx.io, "Invalid compaction focus. Nothing changed."),
+        error.InvalidSession => return tui_render.printLine(ctx.io, "Invalid session ancestry. Nothing changed."),
+        else => return err,
+    };
+    const plan = result orelse return tui_render.printLine(ctx.io, "Compaction preview: no safe change needed. Nothing changed.");
+    var buf: [256]u8 = undefined;
+    const out = try std.fmt.bufPrint(&buf, "Compaction preview: would replace {d} older active-path entries with a {d}-byte local summary and keep {d} recent entries. Nothing changed.", .{
+        plan.replaced, plan.summary_bytes, plan.retained,
+    });
+    try tui_render.printLine(ctx.io, out);
+}
+
 /// True means a local observer handled the whole command; the launcher
 /// must not persist a session or send a model prompt for this result.
 pub fn handleReadOnly(ctx: SlashContext, line: []const u8) !bool {
+    if (compactPreviewIntent(line)) |plan| {
+        switch (plan) {
+            .focus => |focus| try showCompactPreview(ctx, focus),
+            .syntax_only => try tui_render.printLine(ctx.io, "Usage: /session compact-preview [focus terms]"),
+        }
+        return true;
+    }
     const intent = usageEvidenceIntent(line) orelse return false;
     switch (intent) {
         .show => try showUsageEvidence(ctx, false),
@@ -314,6 +362,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /tree-preview <entry-id> /tree-summary <entry-id> (local fullscreen choice for text)
             \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
+            \\  /session compact-preview [focus terms] (read-only local plan)
         );
         return .handled;
     }
