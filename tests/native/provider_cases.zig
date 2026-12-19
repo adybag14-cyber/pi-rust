@@ -20,6 +20,7 @@ pub const cases = .{
     .{ "test_vercel_gateway_text_route_has_explicit_gateway_key_scope", vercelGatewayTextRoute },
     .{ "test_opencode_console_text_route_has_no_implicit_plan_switch", openCodeConsoleTextRoute },
     .{ "test_xiaomi_mimo_text_route_uses_paygo_wire_and_its_own_key", xiaomiTextRoute },
+    .{ "test_baseten_model_api_preserves_text_model_ids_and_key_scope", basetenTextRoute },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -452,6 +453,13 @@ fn xiaomiTextRoute(ctx: *Case) !void {
     try checkTextRoutes(ctx, &.{
         .{ .provider = "xiaomi", .key = "XIAOMI_API_KEY", .model = "mimo-v2.6-pro", .limit_field = "max_completion_tokens", .disables_thinking = true },
         .{ .provider = "xiaomi", .key = "XIAOMI_API_KEY", .model = "mimo-v2.6-flash", .limit_field = "max_completion_tokens", .disables_thinking = true },
+    });
+}
+
+fn basetenTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "baseten", .key = "BASETEN_API_KEY", .model = "openai/gpt-oss-120b" },
+        .{ .provider = "baseten", .key = "BASETEN_API_KEY", .model = "meta-models/muse-spark-open" },
     });
 }
 

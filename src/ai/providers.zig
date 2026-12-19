@@ -18,6 +18,7 @@ pub const Provider = enum {
     vercel_ai_gateway,
     opencode,
     xiaomi,
+    baseten,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -34,6 +35,7 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "vercel-ai-gateway")) return .vercel_ai_gateway;
         if (std.mem.eql(u8, s, "opencode")) return .opencode;
         if (std.mem.eql(u8, s, "xiaomi")) return .xiaomi;
+        if (std.mem.eql(u8, s, "baseten")) return .baseten;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -54,6 +56,7 @@ pub const Provider = enum {
             .vercel_ai_gateway => "vercel-ai-gateway",
             .opencode => "opencode",
             .xiaomi => "xiaomi",
+            .baseten => "baseten",
             .mock => "mock",
         };
     }
@@ -62,7 +65,7 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten => true,
             else => false,
         };
     }
@@ -117,6 +120,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .opencode, .id = "glm-5.3", .display = "GLM 5.3 (OpenCode Console text route)" },
     .{ .provider = .xiaomi, .id = "mimo-v2.6-pro", .display = "MiMo V2.6 Pro (Xiaomi pay-as-you-go text route)" },
     .{ .provider = .xiaomi, .id = "mimo-v2.6-flash", .display = "MiMo V2.6 Flash (Xiaomi pay-as-you-go text route)" },
+    .{ .provider = .baseten, .id = "openai/gpt-oss-120b", .display = "GPT-OSS 120B (Baseten text route)" },
+    .{ .provider = .baseten, .id = "meta-models/muse-spark-open", .display = "Muse Spark Open (Baseten text route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -140,6 +145,7 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .vercel_ai_gateway => environ.get(config.ENV_AI_GATEWAY_KEY),
         .opencode => environ.get(config.ENV_OPENCODE_KEY),
         .xiaomi => environ.get(config.ENV_XIAOMI_KEY),
+        .baseten => environ.get(config.ENV_BASETEN_KEY),
         .mock => null,
     };
 }
@@ -178,6 +184,7 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .vercel_ai_gateway => "anthropic/claude-sonnet-5",
         .opencode => "glm-5.3",
         .xiaomi => "mimo-v2.6-pro",
+        .baseten => "openai/gpt-oss-120b",
         .mock => "mock",
     };
 }
@@ -198,6 +205,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .vercel_ai_gateway => "https://ai-gateway.vercel.sh/v1",
         .opencode => "https://opencode.ai/inference/openai/v1",
         .xiaomi => "https://api.xiaomimimo.com/v1",
+        .baseten => "https://inference.baseten.co/v1",
         .mock => "",
     };
 }
@@ -344,4 +352,19 @@ test "Xiaomi pay-as-you-go does not select or use a Token Plan credential" {
     try t.expectError(error.XiaomiTokenPlanKeyRequiresOwnRoute, requireXiaomiPaygoKey("tp-inert"));
     try t.expectError(error.XiaomiTokenPlanKeyRequiresOwnRoute, requireXiaomiPaygoKey("ttp-inert"));
     try requireXiaomiPaygoKey("test-key");
+}
+
+test "Baseten Model API accepts only its scoped key and is not selected by an ambient credential" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "unrelated mock value");
+    try env.put(config.ENV_XIAOMI_KEY, "unrelated provider mock value");
+    try t.expect(resolveApiKey(.baseten, null, &env) == null);
+    try env.put(config.ENV_BASETEN_KEY, "NOT-A-KEY");
+    try t.expectEqualStrings("NOT-A-KEY", resolveApiKey(.baseten, null, &env).?);
+    try t.expectEqualStrings("test-key", resolveApiKey(.baseten, "test-key", &env).?);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expect(Provider.baseten.scopedTextChat() and !Provider.baseten.scopedTextResponses());
+    try t.expectEqualStrings("https://inference.baseten.co/v1", defaultBaseUrl(.baseten));
 }
