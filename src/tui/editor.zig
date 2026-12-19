@@ -83,6 +83,7 @@ pub const Options = struct {
     double_escape: DoubleEscapeAction = .none,
     software_caret: bool = false,
     clear_on_shrink: bool = false,
+    escape_timeout_ms: ?u16 = null,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -916,6 +917,18 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         const prior_kill = edits.killing;
         edits.typed = 0;
         edits.killing = false;
+        const escape_channel = if (raw == 0x1b and opts.escape_timeout_ms != null) io else null;
+        const terminal = @import("terminal.zig");
+        if (escape_channel) |channel| {
+            if (!try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
+                try frame.paint(io, &buf, opts, block, false);
+                continue;
+            }
+            // A reserved abort/EOF still belongs to the composer, even if
+            // the byte immediately follows an unpaired Escape.
+            const next_key = try reader.peekByte();
+            if (next_key == 3 or next_key == 4) continue;
+        }
         // Only a standalone double Escape in an empty normal composer
         // opens a picker. Never consume a real CSI/SS3 prefix, or interpret
         // paste, masked input, a literal draft, or a pending jump as commands.
@@ -923,11 +936,23 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             if (opts.double_escape.command()) |command| {
                 if (try reader.peekByte() == 0x1b) {
                     reader.toss(1);
-                    if (reader.bufferedLen() == 0) {
-                        if (io) |channel| try render.printLine(channel, command);
-                        return a.dupe(u8, command);
+                    if (escape_channel) |channel| {
+                        if (!try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
+                            try render.printLine(channel, command);
+                            return a.dupe(u8, command);
+                        }
+                        // The second Escape starts a buffered or genuinely
+                        // arriving terminal sequence. Let the normal parser
+                        // consume its suffix rather than opening a picker.
+                        const next_key = try reader.peekByte();
+                        if (next_key == 3 or next_key == 4) continue;
+                    } else {
+                        if (reader.bufferedLen() == 0) {
+                            if (io) |channel| try render.printLine(channel, command);
+                            return a.dupe(u8, command);
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
         }

@@ -39,6 +39,7 @@ pub const cases = .{
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
+    .{ "test_escape_timeout_does_not_steal_later_printable_or_immediate_alt_key", escapeTimeoutEditor },
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
@@ -1859,6 +1860,32 @@ fn transcriptMotionAliases(ctx: *Case) !void {
     try Case.absent(report, "never show inactive motion marker");
     try Case.absent(report, "DO-NOT-SHOW-MOTION");
     try std.testing.expectEqualStrings(synthetic.written(), try ctx.read(archive));
+}
+
+fn escapeTimeoutEditor(ctx: *Case) !void {
+    // ConPTY can suppress an identical repaint; the raw POSIX fixture
+    // observes the byte boundary without using an arbitrary delay.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+    try ctx.answers(&.{ "lone escape reply", "deliberate alt reply" });
+    const archive = "escape-timeout.jsonl";
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "abc" },
+            .{ .wait_for = .{ .saw = "abc" }, .keys = "\x1b" },
+            // Read the fresh repaint after the lone Escape expired, not an
+            // estimated wall-clock sleep before sending the printable byte.
+            .{ .wait_for = .{ .saw = "abc" }, .keys = "b\r" },
+            .{ .wait_for = .prompt, .keys = "one two\x1bbX\r" },
+            .{ .wait_for = .{ .saw = "deliberate alt reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(out, "lone escape reply");
+    try Case.contains(out, "deliberate alt reply");
+    try ctx.expectUsers(archive, &.{ "abcb", "one Xtwo" });
 }
 
 fn transcriptScrollbar(ctx: *Case) !void {
