@@ -538,6 +538,40 @@ fn start(init: std.process.Init) !void {
     }
     if (cli.retry_delay_ms) |delay| settings.retry.base_delay_ms = delay;
 
+    const first_text_retry: ?ai.transport.ProviderRetryPolicy = retry: {
+        // Only an explicitly named built-in collected Chat route, one
+        // user-supplied text prompt, and no retained session/tool/media state.
+        const eligible = cli.print and !cli.interactive and !cli.stream and !cli.prompt_sequence and
+            cli.mode == .text and cli.event_format == null and cli.no_session and !cli.continue_session and
+            !cli.resume_session and cli.session == null and cli.session_id == null and cli.fork == null and
+            cli.export_path == null and cli.no_tools and cli.no_images and cli.no_context_files and
+            cli.no_prompt_templates and cli.prompt_templates.items.len == 0 and cli.skills.items.len == 0 and
+            cli.file_args.items.len == 0 and pictures.items.items.len == 0 and cli.messages.items.len == 1 and
+            cli.mock_script == null and !cli.offline;
+        const canonical = provider == .openai and !responses_api and !has_custom and custom_base == null and cli.models_file == null and
+            std.mem.eql(u8, cli.provider orelse "", "openai") and std.mem.eql(u8, cli.api orelse "", "openai-completions");
+        if (!eligible or !canonical or max_turns < 2) break :retry null;
+        switch (settings.provider_retry.admit(.{
+            .origin = .explicit_cli_single_text,
+            .route = .exact_builtin_stateless_text,
+            .history = .fresh_no_session,
+            .media = .text_only,
+            .tools = .explicitly_disabled,
+            .agent_retry = if (settings.retry.enabled and settings.retry.max_retries > 0) .active else .disabled,
+            .handling = .before_request,
+        })) {
+            .not_requested, .unsupported_request => break :retry null,
+            .agent_retries_enabled => return error.ProviderRetryRequiresNoAgentRetries,
+            .one_shot => |budget| {
+                if (budget.total_wait_limit_ms != ai.transport.max_provider_retry_wait_ms) break :retry null;
+                break :retry .{
+                    .max_retries = @min(budget.max_retries, max_turns - 1),
+                    .max_retry_delay_ms = budget.server_delay_limit_ms orelse 0,
+                };
+            },
+        }
+    };
+
     // Model client storage (fields remain live so /model can mutate `.model`)
     var mock_storage: ?ai.mock.MockModel = null;
     defer if (mock_storage) |*m| m.deinit(gpa);
@@ -611,6 +645,7 @@ fn start(init: std.process.Init) !void {
                     .base_url = base_url,
                     .model = model.?,
                     .http_idle_timeout_ms = settings.http_idle_timeout_ms,
+                    .first_text_retry = first_text_retry,
                 };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;

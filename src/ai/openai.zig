@@ -21,6 +21,9 @@ pub const OpenAIClient = struct {
     scoped_completion_limit: bool = false,
     scoped_mimo_text: bool = false,
     scoped_ant_ling_text: bool = false,
+    // One consumption only. The launcher may configure this on the strictly
+    // admitted canonical collected Chat route; all other callers start null.
+    first_text_retry: ?ai.transport.ProviderRetryPolicy = null,
 
     pub const AntLingOptions = struct {
         api_key: []const u8,
@@ -70,7 +73,32 @@ pub const OpenAIClient = struct {
         try ant_ling.validateBearer(self.api_key);
     }
 
+    fn takeRequestOptions(self: *OpenAIClient, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool) ai.transport.RequestOptions {
+        const budget = self.first_text_retry;
+        self.first_text_retry = null;
+        const ordinary: ai.transport.RequestOptions = .{ .http_idle_timeout_ms = self.http_idle_timeout_ms };
+        const policy = budget orelse return ordinary;
+        if (!policy.valid() or policy.max_retries == 0 or streaming or self.api != .chat or
+            self.deepseek_text or self.scoped_text or self.scoped_responses_text or self.scoped_completion_limit or
+            self.scoped_mimo_text or self.scoped_ant_ling_text or
+            !std.mem.eql(u8, self.base_url, ai.providers.defaultBaseUrl(.openai)) or
+            !std.mem.eql(u8, tools_json, "[]") or messages.len < 1 or messages.len > 2) return ordinary;
+        for (messages, 0..) |message, index| {
+            const user = index + 1 == messages.len;
+            if (!std.mem.eql(u8, message.role, if (user) "user" else "system") or
+                (user and message.content.len == 0) or message.images.len != 0 or message.is_error or
+                message.tool_call_id != null or message.tool_name != null or message.tool_calls_json != null or
+                message.continuation != null) return ordinary;
+        }
+        return .{
+            .http_idle_timeout_ms = self.http_idle_timeout_ms,
+            .provider_retry = policy,
+            .replay_admission = .no_tool_effects,
+        };
+    }
+
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
+        const options = self.takeRequestOptions(messages, tools_json, sink != null);
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
         if (self.scoped_ant_ling_text) try self.checkedAntLing();
@@ -108,7 +136,7 @@ pub const OpenAIClient = struct {
                 .chat_terminal_usage_at_eof = flavor == .ant_ling,
             }, self.http_idle_timeout_ms)
         else parsed: {
-            const result = try ai.transport.postWithIdleTimeout(gpa, self.io, url, payload, &headers, self.http_idle_timeout_ms);
+            const result = try ai.transport.postWithOptions(gpa, self.io, url, payload, &headers, options);
             defer gpa.free(result);
             break :parsed try switch (self.api) {
                 .chat => parseOpenAIResponse(gpa, result),
@@ -118,11 +146,62 @@ pub const OpenAIClient = struct {
         errdefer output.deinit(gpa);
         if (output.tool_calls.len != 0) {
             if (self.deepseek_text) return error.DeepSeekUnexpectedToolCall;
-            if (self.scoped_text or self.scoped_responses_text) return error.ProviderUnexpectedToolCall;
+            if (self.scoped_text or self.scoped_responses_text or options.replay_admission == .no_tool_effects)
+                return error.ProviderUnexpectedToolCall;
         }
         return output;
     }
 };
+
+test "collected built-in retry budget is consumed only once and rechecks the wire scope" {
+    const t = std.testing;
+    const policy: ai.transport.ProviderRetryPolicy = .{ .max_retries = 2, .max_retry_delay_ms = 80 };
+    var client_data: OpenAIClient = .{
+        .gpa = t.allocator,
+        .io = std.Io.failing,
+        .api_key = "inert-fixture",
+        .base_url = ai.providers.defaultBaseUrl(.openai),
+        .model = "owned-fixture",
+        .first_text_retry = policy,
+        .http_idle_timeout_ms = 900,
+    };
+    const messages: []const ai.ChatMessage = &.{
+        .{ .role = "system", .content = "fictional guidance" },
+        .{ .role = "user", .content = "one offline question" },
+    };
+    const admitted = client_data.takeRequestOptions(messages, "[]", false);
+    const Replay = @TypeOf(admitted.replay_admission);
+    try t.expectEqual(Replay.no_tool_effects, admitted.replay_admission);
+    try t.expectEqual(policy, admitted.provider_retry);
+    try t.expectEqual(@as(?usize, 900), admitted.http_idle_timeout_ms);
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[]", false).replay_admission);
+    try t.expect(client_data.first_text_retry == null);
+
+    client_data.first_text_retry = policy;
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[]", true).replay_admission);
+    client_data.first_text_retry = policy;
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[{}]", false).replay_admission);
+    client_data.first_text_retry = policy;
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(&.{
+        .{ .role = "assistant", .content = "prior visible history" },
+        .{ .role = "user", .content = "not the first" },
+    }, "[]", false).replay_admission);
+    client_data.first_text_retry = policy;
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(&.{
+        .{ .role = "user", .content = "not plain current text", .continuation = "inert prior state" },
+    }, "[]", false).replay_admission);
+    client_data.first_text_retry = policy;
+    client_data.base_url = "https://example.invalid";
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[]", false).replay_admission);
+    client_data.first_text_retry = policy;
+    client_data.base_url = ai.providers.defaultBaseUrl(.openai);
+    client_data.api = .responses;
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[]", false).replay_admission);
+    client_data.first_text_retry = policy;
+    client_data.api = .chat;
+    client_data.scoped_text = true;
+    try t.expectEqual(Replay.deny, client_data.takeRequestOptions(messages, "[]", false).replay_admission);
+}
 
 pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !ai.ModelResponse {
     try ai.wire.checkJson(gpa, response_json);
