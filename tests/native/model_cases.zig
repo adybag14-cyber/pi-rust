@@ -32,7 +32,7 @@ fn aliasLaunchDenied(ctx: *Case) !void {
         .{ .args = policy, .diagnostic = "ModelAliasRequiresExplicitPhysicalModel" },
         .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{"--interactive"} }), .diagnostic = "ModelAliasRequiresForeground" },
         .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--mode", "rpc" } }), .diagnostic = "ModelAliasRequiresForeground" },
-        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--base-url", "https://api.openai.com/v1" } }), .diagnostic = "ModelAliasRequiresCanonicalResponses" },
+        .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--base-url", "http://127.0.0.1:65535/v1" } }), .diagnostic = "ModelAliasRequiresCanonicalResponses" },
         .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--models-file", "not-opened.json" } }), .diagnostic = "ModelAliasRequiresCanonicalResponses" },
         .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--register-model-alias", "second" } }), .diagnostic = "DuplicateModelAlias" },
         .{ .args = try std.mem.concat(ctx.a, []const u8, &.{ explicit, &.{ "--tools", "read" } }), .diagnostic = "ModelAliasRequiresNoTools" },
