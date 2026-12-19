@@ -368,8 +368,7 @@ test "Ant Ling text wire disables reasoning and server search without unsupporte
         try std.testing.expect(b.get(name) == null);
     try std.testing.expectError(error.AntLingTextOutputLimitUnavailable, requestBody(gpa, "Ling-3.2-flash", &messages, "[]", false, 24, .ant_ling));
     try std.testing.expectError(error.ProviderTextRequiresNoTools, requestBody(gpa, "Ling-3.2-flash", &messages, "[{}]", false, null, .ant_ling));
-    try std.testing.expectError(error.ProviderTextOnlyTranscript, requestBody(gpa, "Ling-3.2-flash",
-        &.{.{ .role = "developer", .content = "unsupported local fixture" }}, "[]", false, null, .ant_ling));
+    try std.testing.expectError(error.ProviderTextOnlyTranscript, requestBody(gpa, "Ling-3.2-flash", &.{.{ .role = "developer", .content = "unsupported local fixture" }}, "[]", false, null, .ant_ling));
 }
 
 test "Ant Ling factory and request preflight do not admit another host or mutable generic flavor" {
@@ -444,10 +443,22 @@ test "accepted text Chat families reject restored tool and image context before 
     for (routes) |route| {
         for ([_]bool{ false, true }) |streamed| {
             for (rejected) |message| try t.expectError(error.ProviderTextOnlyTranscript, requestBody(
-                t.allocator, route.model, &.{message}, "[]", streamed, null, route.flavor,
+                t.allocator,
+                route.model,
+                &.{message},
+                "[]",
+                streamed,
+                null,
+                route.flavor,
             ));
             try t.expectError(error.ProviderTextRequiresNoTools, requestBody(
-                t.allocator, route.model, &text, "[{}]", streamed, null, route.flavor,
+                t.allocator,
+                route.model,
+                &text,
+                "[{}]",
+                streamed,
+                null,
+                route.flavor,
             ));
         }
     }

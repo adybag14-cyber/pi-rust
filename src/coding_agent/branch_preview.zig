@@ -202,8 +202,7 @@ fn plainExcerpt(content: []const u8, limit: usize) ?Excerpt {
                 needs_space = out.len > 0;
                 continue;
             },
-            0...8, 11...12, 14...31, 127...159, 0x00ad, 0x061c, 0x180e, 0x200b...0x200f,
-            0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb => return null,
+            0...8, 11...12, 14...31, 127...159, 0x00ad, 0x061c, 0x180e, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb => return null,
             else => {},
         }
         if (needs_space) {
@@ -283,7 +282,6 @@ pub fn reviewSummary(sess: *const session.Session, target_id: []const u8, option
     }
     return review;
 }
-
 
 test "branch summary only reviews the outgoing visible suffix and requires a local text choice" {
     const t = std.testing;

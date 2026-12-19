@@ -597,20 +597,21 @@ fn start(init: std.process.Init) !void {
                     .model = model.?,
                     .http_idle_timeout_ms = settings.http_idle_timeout_ms,
                 })
-            else .{
-                .api = if (responses_api) .responses else .chat,
-                .deepseek_text = deepseek_text,
-                .scoped_text = scoped_text and !scoped_responses,
-                .scoped_responses_text = scoped_responses,
-                .scoped_completion_limit = provider == .cerebras or provider == .minimax,
-                .scoped_mimo_text = provider == .xiaomi,
-                .gpa = gpa,
-                .io = io,
-                .api_key = key,
-                .base_url = base_url,
-                .model = model.?,
-                .http_idle_timeout_ms = settings.http_idle_timeout_ms,
-            };
+            else
+                .{
+                    .api = if (responses_api) .responses else .chat,
+                    .deepseek_text = deepseek_text,
+                    .scoped_text = scoped_text and !scoped_responses,
+                    .scoped_responses_text = scoped_responses,
+                    .scoped_completion_limit = provider == .cerebras or provider == .minimax,
+                    .scoped_mimo_text = provider == .xiaomi,
+                    .gpa = gpa,
+                    .io = io,
+                    .api_key = key,
+                    .base_url = base_url,
+                    .model = model.?,
+                    .http_idle_timeout_ms = settings.http_idle_timeout_ms,
+                };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;
             input_field = &openai_storage.?.input_limits;

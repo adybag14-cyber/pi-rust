@@ -46,7 +46,7 @@ pub fn encodeHint(pid: u32, seconds: u64, token: []const u8, record: Record) !Fr
             if (id.len == 0 or id.len > id_limit or !std.ascii.isAlphanumeric(id[0]) or !safeName(id))
                 return error.InvalidResumeSession;
             const argv = [_][]const u8{
-                "pi", "--session", id, "--no-tools", "--no-extensions",
+                "pi",                 "--session",   id,                      "--no-tools",  "--no-extensions",
                 "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes",
             };
             try sink.writeAll(":argv=");
@@ -95,7 +95,7 @@ test "terminal resume only represents the fixed restricted argv and no raw token
     var items = std.mem.splitScalar(u8, packet_bytes[argv_at..mac_at], ',');
     const decoder = std.base64.standard.Decoder;
     for ([_][]const u8{
-        "pi", "--session", "abc-123", "--no-tools", "--no-extensions",
+        "pi",                 "--session",   "abc-123",               "--no-tools",  "--no-extensions",
         "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes",
     }) |expected| {
         const item = items.next() orelse return error.InvalidResumeFixture;

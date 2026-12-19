@@ -185,12 +185,11 @@ const Transport = struct {
         // Allow the real scheduler, clock and operations on connected
         // sockets. Everything else remains a failing I/O capability.
         inline for (.{
-            "crashHandler", "async", "concurrent", "await", "cancel",
-            "groupAsync", "groupConcurrent", "groupAwait", "groupCancel",
-            "recancel", "swapCancelProtection", "checkCancel",
-            "futexWait", "futexWaitUncancelable", "futexWake",
-            "now", "sleep", "clockResolution",
-            "netRead", "netWrite", "netClose", "netShutdown",
+            "crashHandler",         "async",           "concurrent",      "await",                 "cancel",
+            "groupAsync",           "groupConcurrent", "groupAwait",      "groupCancel",           "recancel",
+            "swapCancelProtection", "checkCancel",     "futexWait",       "futexWaitUncancelable", "futexWake",
+            "now",                  "sleep",           "clockResolution", "netRead",               "netWrite",
+            "netClose",             "netShutdown",
         }) |name| @field(self.table, name) = @field(base.vtable.*, name);
         self.table.netLookup = lookup;
         self.table.netConnectIp = connect;

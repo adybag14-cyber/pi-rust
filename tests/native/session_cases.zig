@@ -173,9 +173,8 @@ fn treeReviewWithoutTerminal(ctx: *Case) !void {
     try ctx.write("tree-preview.md", "foreign template must not shadow preview");
     try ctx.write("tree-summary.md", "foreign template must not shadow summary");
     const output = try ctx.pi(&.{
-        "-i", "--session", fixture, "--no-tools",
-        "--prompt-template", try ctx.path("tree-preview.md"),
-        "--prompt-template", try ctx.path("tree-summary.md"),
+        "-i",                "--session",                     fixture,             "--no-tools",
+        "--prompt-template", try ctx.path("tree-preview.md"), "--prompt-template", try ctx.path("tree-summary.md"),
     }, .{
         .input = "/tree-preview m4\n/tree-preview m1\n/tree-preview m5\n/tree-preview m6\n" ++
             "/tree-preview M5\n/tree-preview\tm4\n/tree-preview\u{a0}m4\n/tree-preview m4\n" ++
@@ -191,9 +190,9 @@ fn treeReviewWithoutTerminal(ctx: *Case) !void {
         "Unknown entry. Use /tree to list entry IDs.",
     }) |line| try Case.contains(output.stdout, line);
     for ([_][]const u8{
-        "hidden-review-type", "hidden-review-body", "hidden-review-label", "inactive review sibling",
-        "independent review branch", "Local outgoing excerpt:", "Show one local excerpt?",
-        "unexpected branch-review model call", "foreign template must not shadow",
+        "hidden-review-type",               "hidden-review-body",      "hidden-review-label",     "inactive review sibling",
+        "independent review branch",        "Local outgoing excerpt:", "Show one local excerpt?", "unexpected branch-review model call",
+        "foreign template must not shadow",
     }) |marker| try Case.absent(output.stdout, marker);
     try std.testing.expectEqualStrings(source, try ctx.read(fixture));
 }

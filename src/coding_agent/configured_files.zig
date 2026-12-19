@@ -477,9 +477,9 @@ test "settings resource filters run before reads and do not grant new discovery"
     @memset(oversized, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = "notes/hidden.md", .data = oversized });
     for ([_][]const u8{
-        "notes/kept.md", "notes/nested/extra.md", "unlisted.md",
-        "palettes/on.json", "palettes/off.json",
-        "skills/review/SKILL.md", "skills/skip/SKILL.md",
+        "notes/kept.md",        "notes/nested/extra.md", "unlisted.md",
+        "palettes/on.json",     "palettes/off.json",     "skills/review/SKILL.md",
+        "skills/skip/SKILL.md",
     }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = name });
     try tmp.dir.writeFile(io, .{
         .sub_path = "settings.json",

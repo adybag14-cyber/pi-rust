@@ -320,8 +320,8 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const profile = @import("profile_display.zig");
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
-        "Current model",                              "Current ordered model cycle",       "Save thinking for the current model",
-        "Reset saved thinking for the current model", "Startup color theme",               "Queue and local compaction policies",
+        "Current model",                              "Current ordered model cycle",      "Save thinking for the current model",
+        "Reset saved thinking for the current model", "Startup color theme",              "Queue and local compaction policies",
         "Image attachment preferences",               "Local branch preview preferences", "Current default thinking guidance",
         "Terminal image preferences",
     }, 0) orelse return .handled;
@@ -444,7 +444,8 @@ fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]co
         return .handled;
     };
     var count_text: [256]u8 = undefined;
-    try render.printLine(ctx.io, try std.fmt.bufPrint(&count_text,
+    try render.printLine(ctx.io, try std.fmt.bufPrint(
+        &count_text,
         "Outgoing branch: {d} user and {d} assistant messages{s}; about {d} tokens{s}. Nothing changed.",
         .{
             review.user_messages,
@@ -465,8 +466,7 @@ fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]co
         try render.printLine(ctx.io, "No eligible local excerpt is available.");
         return .handled;
     }
-    const selection = (try selectFlat(ctx, reader, "Show one local excerpt?",
-        &.{ "No summary", "Show one local excerpt" }, 0)) orelse 0;
+    const selection = (try selectFlat(ctx, reader, "Show one local excerpt?", &.{ "No summary", "Show one local excerpt" }, 0)) orelse 0;
     if (selection != 1) {
         try render.printLine(ctx.io, "No branch excerpt shown.");
         return .handled;
