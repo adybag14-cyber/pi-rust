@@ -1720,6 +1720,10 @@ pub const Store = struct {
         project_only: bool = false,
         fork_source: ?[]const u8 = null,
         persist: bool = true,
+        /// Optional caller-owned copy of the actual input selected by name or
+        /// as latest. It may differ from the write path, or have none.
+        /// Supply a null slot and free the path with the same allocator.
+        selected_input: ?*?[]u8 = null,
     };
 
     pub fn open(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection) !Store {
@@ -1766,7 +1770,10 @@ pub const Store = struct {
             if (path) |p| {
                 defer gpa.free(p);
                 const expected = if (opts.latest or opts.project_only) cwd else null;
-                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id, false, expected)) return state;
+                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id, false, expected)) {
+                    if (opts.selected_input) |out| out.* = try gpa.dupe(u8, p);
+                    return state;
+                }
                 if (opts.require_existing or opts.latest or opts.leaf_id != null) return error.SelectedSessionNotFound;
                 if (opts.persist) state.path = try gpa.dupe(u8, p);
                 return state;

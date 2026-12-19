@@ -63,6 +63,7 @@ pub const Args = struct {
     no_builtin_tools: bool = false,
     export_path: ?[]const u8 = null,
     archive_path: ?[]const u8 = null,
+    export_omit_hidden_custom: bool = false,
     migrate_source: ?[]const u8 = null,
     migrate_output: ?[]const u8 = null,
     convert_tree: bool = false,
@@ -405,6 +406,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             result.archive_path = raw_args[i];
+        } else if (std.mem.eql(u8, arg, "--export-omit-hidden-custom")) {
+            result.export_omit_hidden_custom = true;
         } else if (std.mem.eql(u8, arg, "--export")) {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -528,6 +531,25 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if ((result.rpc_async or result.rpc_shell or result.rpc_state_events or result.rpc_settled_events or result.rpc_queue_events) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.json_settled_events and (result.mode != .json or result.event_format != .pi or
         result.list_models or result.list_sessions or result.search_sessions != null or result.session_previews or result.resume_session)) return error.ExpectedPiJsonPrompt;
+    if (result.export_omit_hidden_custom) {
+        if (result.convert_tree or result.migrate_source != null or result.command != null or
+            result.print or result.interactive or result.mode != .text or result.list_models or result.list_sessions or
+            result.resume_session or result.prompt_templates.items.len != 0 or
+            result.file_args.items.len != 0) return error.ExpectedSingleBranchJsonlExport;
+
+        if (result.archive_path != null) {
+            if (result.export_path != null or result.messages.items.len != 1) return error.ExpectedSingleBranchJsonlExport;
+            if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(result.messages.items[0]), ".jsonl")) return error.ExpectedJsonlPath;
+        } else {
+            const export_arg = result.export_path orelse return error.ExpectedSingleBranchJsonlExport;
+            const selects_saved = result.session != null or result.continue_session;
+            if (result.messages.items.len != @as(usize, if (selects_saved) 0 else 1))
+                return error.ExpectedSingleBranchJsonlExport;
+            const destination = if (selects_saved) export_arg else result.messages.items[0];
+            if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(destination), ".jsonl"))
+                return error.ExpectedSingleBranchJsonlExport;
+        }
+    }
     if (result.convert_tree and (result.session_leaf != null or result.list_models)) return error.ConflictingExport;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.continue_session or result.file_args.items.len != 0 or result.print)) return error.ConflictingExport;
     if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
@@ -649,6 +671,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -nbt, --no-builtin-tools   Disable built-in tools (same as --no-tools)
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
+        \\  --export-omit-hidden-custom
+        \\                            With --export-jsonl, omit hidden custom rows and their bookmarks
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
         \\  --migrate-session IN [--write NEW]
         \\                            Validate Pi JSONL; optionally create a new v3 file

@@ -854,12 +854,32 @@ pub const Server = struct {
         }
         if (eq(cmd, "export_jsonl")) {
             const path = try str(obj, "outputPath");
-            try archive.writeFile(self.live.gpa, io, sess, path);
+            const omit_hidden_custom = if (obj.object.get("omitHiddenCustom")) |value| switch (value) {
+                .bool => value.bool,
+                else => return error.ExpectedBoolean,
+            } else false;
+            if (obj.object.contains("entryId")) {
+                const entry_id = try str(obj, "entryId");
+                if (omit_hidden_custom) {
+                    try archive.writeFileOmittingHiddenCustom(self.live.gpa, io, sess, path, entry_id);
+                } else try archive.writeBranchFile(self.live.gpa, io, sess, path, entry_id);
+                return req.ok(.{ .path = path, .version = @as(usize, 3), .branchOnly = true, .entryId = entry_id });
+            }
+            if (omit_hidden_custom) {
+                try archive.writeFileOmittingHiddenCustom(self.live.gpa, io, sess, path, null);
+            } else try archive.writeFile(self.live.gpa, io, sess, path);
             return req.ok(.{ .path = path, .version = @as(usize, 3), .activeBranchOnly = true });
         }
         if (eq(cmd, "export_html")) {
-            const path = if (obj.object.contains("outputPath")) try str(obj, "outputPath") else "session.html";
-            try html.writeFile(arena, io, sess, self.store.path, path);
+            const requested = if (obj.object.contains("outputPath")) try str(obj, "outputPath") else null;
+            if (obj.object.contains("entryId")) {
+                const entry_id = try str(obj, "entryId");
+                const path = requested orelse return error.BranchExportRequiresOutputPath;
+                try html.writeBranchFile(arena, io, sess, self.store.path, path, entry_id);
+                return req.ok(.{ .path = path });
+            }
+            const path = try html.writeCurrentFile(arena, io, sess, self.store, requested);
+            defer arena.free(path);
             return req.ok(.{ .path = path });
         }
         return error.UnsupportedCommand;

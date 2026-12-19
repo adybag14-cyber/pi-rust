@@ -4,8 +4,142 @@ const session_mod = @import("../agent/session.zig");
 
 /// All output, including metadata and tool arguments, is inert escaped text.
 pub fn writeFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, source: ?[]const u8, path: []const u8) !void {
-    const ext = std.fs.path.extension(path);
-    if (!std.ascii.eqlIgnoreCase(ext, ".html") and !std.ascii.eqlIgnoreCase(ext, ".htm")) return error.ExpectedHtmlPath;
+    return writeFileWithPolicy(gpa, io, sess, source, path, null, true);
+}
+
+/// Export a named ancestry without moving the active tip or touching its store.
+pub fn writeBranchFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    source: ?[]const u8,
+    path: []const u8,
+    entry_id: []const u8,
+) !void {
+    if (sess.entry(entry_id) == null) return error.UnknownEntry;
+    try writeFileWithPolicy(gpa, io, sess, source, path, entry_id, true);
+}
+
+/// A current-session export names an omitted destination after its saved
+/// archive, without assuming that a volatile session has ever been saved.
+/// Only an explicitly requested destination can replace an existing file.
+pub fn writeCurrentFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    store: ?*const session_mod.Store,
+    requested: ?[]const u8,
+) ![]u8 {
+    const source = if (store) |current| current.path else null;
+    const saved_source: ?[]const u8 = if (store) |current| if (current.exists) current.path else null else null;
+    const path = if (requested) |explicit| try gpa.dupe(u8, explicit) else try currentDefaultPath(gpa, saved_source);
+    errdefer gpa.free(path);
+    try writeFileWithPolicy(gpa, io, sess, source, path, null, requested != null);
+    return path;
+}
+
+/// The offline CLI has already opened this archive, but its derived output
+/// is still an inferred destination and must never replace a file.
+pub fn writeArchiveDefaultFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, source: []const u8) ![]u8 {
+    const path = try currentDefaultPath(gpa, source);
+    errdefer gpa.free(path);
+    try writeFileWithPolicy(gpa, io, sess, source, path, null, false);
+    return path;
+}
+
+fn currentDefaultPath(gpa: std.mem.Allocator, saved_source: ?[]const u8) ![]u8 {
+    if (saved_source) |path| {
+        const stem = std.fs.path.stem(path);
+        const prefix = "pi-session-";
+        const extension = ".html";
+        if (stem.len != 0 and stem.len <= 220 and isPrintablePath(stem)) {
+            return std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ prefix, stem, extension });
+        }
+    }
+    return gpa.dupe(u8, "session.html");
+}
+
+/// Allow UTF-8 labels and ordinary path spelling, never terminal controls.
+pub fn isPrintablePath(path: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(path)) return false;
+    for (path, 0..) |byte, i| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+        if (i > 0 and path[i - 1] == 0xc2 and byte >= 0x80 and byte <= 0x9f) return false;
+    }
+    return true;
+}
+
+/// Only the explicit print-and-export route uses this read-only preflight.
+pub fn checkPrintDestination(io: std.Io, path: []const u8) !void {
+    const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+    defer dir.close(io);
+    const current = dir.statFile(io, std.fs.path.basename(path), .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (current.kind == .directory) return error.ExpectedHtmlOutputFile;
+}
+
+/// The print route can have two distinct session paths: the input it
+/// opened, and the slot reserved for its first save.
+pub fn checkPrintSessionDestination(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store: *const session_mod.Store,
+    opened_input: ?[]const u8,
+    path: []const u8,
+) !void {
+    try rejectSessionDestination(gpa, io, opened_input, path);
+    const saved = store.path orelse return;
+    if (store.exists) {
+        if (opened_input) |input| if (std.mem.eql(u8, input, saved)) return;
+        try rejectSessionDestination(gpa, io, saved, path);
+    } else {
+        try rejectPendingSlot(gpa, io, saved, path);
+    }
+}
+
+pub fn writePrintFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store: *const session_mod.Store,
+    opened_input: ?[]const u8,
+    path: []const u8,
+) !void {
+    try checkPrintSessionDestination(gpa, io, store, opened_input, path);
+    try writeFileWithPolicy(gpa, io, &store.session, null, path, null, true);
+}
+
+fn sameNativeSpelling(a: []const u8, b: []const u8) bool {
+    if (@import("builtin").os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(a, b);
+    return std.mem.eql(u8, a, b);
+}
+
+/// There is no file identity yet. Only equal leaf names can denote the same
+/// pending slot, and then the existing parent handles must resolve equally.
+fn rejectPendingSlot(gpa: std.mem.Allocator, io: std.Io, save_path: []const u8, output: []const u8) !void {
+    if (!sameNativeSpelling(std.fs.path.basename(save_path), std.fs.path.basename(output))) return;
+    const cwd = std.Io.Dir.cwd();
+    const save_parent = cwd.openDir(io, std.fs.path.dirname(save_path) orelse ".", .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer save_parent.close(io);
+    const output_parent = try cwd.openDir(io, std.fs.path.dirname(output) orelse ".", .{});
+    defer output_parent.close(io);
+
+    const cap = std.Io.Dir.max_path_bytes;
+    const paths = try gpa.alloc(u8, 2 * cap);
+    defer gpa.free(paths);
+    const left = paths[0..cap];
+    const right = paths[cap..];
+    const a = left[0..try save_parent.realPath(io, left)];
+    const b = right[0..try output_parent.realPath(io, right)];
+    if (sameNativeSpelling(a, b)) return error.ExportWouldOverwriteSession;
+}
+
+/// An opened input need not be the store's eventual write path.
+fn rejectSessionDestination(gpa: std.mem.Allocator, io: std.Io, source: ?[]const u8, path: []const u8) !void {
     if (source) |input| {
         const dir = std.Io.Dir.cwd();
         const output_real = dir.realPathFileAlloc(io, path, gpa) catch |err| switch (err) {
@@ -19,22 +153,69 @@ pub fn writeFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Se
             if (std.ascii.eqlIgnoreCase(input_real, output)) return error.ExportWouldOverwriteSession;
         }
     }
-    const html = try exportHtml(gpa, sess);
+}
+
+fn writeFileWithPolicy(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    source: ?[]const u8,
+    path: []const u8,
+    from: ?[]const u8,
+    replace: bool,
+) !void {
+    const ext = std.fs.path.extension(path);
+    if (!std.ascii.eqlIgnoreCase(ext, ".html") and !std.ascii.eqlIgnoreCase(ext, ".htm")) return error.ExpectedHtmlPath;
+    try rejectSessionDestination(gpa, io, source, path);
+    const html = try exportHtmlWithLimit(gpa, sess, from, max_bytes);
     defer gpa.free(html);
     var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
-        .replace = true,
+        .replace = replace,
         .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
     });
     defer file.deinit(io);
     try file.file.writePositionalAll(io, html, 0);
-    try file.replace(io);
+    if (replace) {
+        try file.replace(io);
+    } else {
+        try file.file.sync(io);
+        try file.link(io);
+    }
 }
 
 const Writer = std.Io.Writer;
 const Entry = session_mod.SessionEntry;
 const max_bytes = 64 * 1024 * 1024;
 
-fn escaped(w: *Writer, text: []const u8) !void {
+// Charge final bytes before growing the buffer, including escaped text,
+// navigation labels, formatted fields and static markup.
+const ExportWriter = struct {
+    output: Writer.Allocating,
+    limit: usize,
+
+    fn requireSpace(self: *ExportWriter, len: usize) !void {
+        const used = self.output.written().len;
+        if (used > self.limit or len > self.limit - used) return error.ExportTooLarge;
+    }
+
+    fn writeAll(self: *ExportWriter, text: []const u8) !void {
+        try self.requireSpace(text.len);
+        try self.output.writer.writeAll(text);
+    }
+
+    fn writeByte(self: *ExportWriter, byte: u8) !void {
+        try self.writeAll(&.{byte});
+    }
+
+    fn print(self: *ExportWriter, comptime format: []const u8, args: anytype) !void {
+        try self.requireSpace(std.fmt.count(format, args));
+        try self.output.writer.print(format, args);
+    }
+};
+
+fn escaped(w: *ExportWriter, text: []const u8) !void {
+    // An escape never reduces length. Do not scan a slice that cannot fit.
+    try w.requireSpace(text.len);
     var start: usize = 0;
     for (text, 0..) |c, i| {
         const replacement: []const u8 = switch (c) {
@@ -57,7 +238,7 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn block(w: *Writer, text: []const u8, code: bool) !void {
+fn block(w: *ExportWriter, text: []const u8, code: bool) !void {
     if (text.len == 0) return;
     try w.writeAll(if (code) "<pre class=\"code\"><code>" else "<pre>");
     try escaped(w, text);
@@ -66,7 +247,7 @@ fn block(w: *Writer, text: []const u8, code: bool) !void {
 
 /// Display code fences without promoting Markdown links, embedded HTML or
 /// language tags to active markup. Leave delimiters intact for copying.
-fn body(w: *Writer, text: []const u8, assistant: bool) !void {
+fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
     if (!assistant or text.len > 256 * 1024) return block(w, text, false);
     var start: usize = 0;
     var marker: u8 = 0;
@@ -120,7 +301,7 @@ const Counts = struct {
         return stats;
     }
 
-    fn write(self: Counts, w: *Writer, total: usize) !void {
+    fn write(self: Counts, w: *ExportWriter, total: usize, explicit_branch: bool) !void {
         try w.print(
             \\<dl class="stats"><div><dt>Context entries</dt><dd>{d}</dd></div>
             \\<div><dt>Assistant replies</dt><dd>{d}</dd></div>
@@ -135,11 +316,13 @@ const Counts = struct {
             if (self.reported < self.assistants) try w.writeAll(" <small>partial</small>");
         }
         try w.writeAll("</dd></div></dl>");
-        try w.print("<small>Active branch only · Usage available for {d} of {d} assistant replies. Summary and replay entries are not new calls.</small>", .{ self.reported, self.assistants });
+        try w.print("<small>{s} branch only · Usage available for {d} of {d} assistant replies. Summary and replay entries are not new calls.</small>", .{
+            if (explicit_branch) "Requested" else "Active", self.reported, self.assistants,
+        });
     }
 };
 
-fn entryHtml(gpa: std.mem.Allocator, w: *Writer, e: *const Entry, i: usize) !void {
+fn entryHtml(gpa: std.mem.Allocator, w: *ExportWriter, e: *const Entry, i: usize) !void {
     const assistant = eq(e.role, "assistant");
     const tool = eq(e.role, "tool");
     const class: []const u8 = if (assistant) "assistant" else if (eq(e.role, "user")) "user" else if (tool) "tool" else "other";
@@ -201,12 +384,16 @@ fn entryHtml(gpa: std.mem.Allocator, w: *Writer, e: *const Entry, i: usize) !voi
 }
 
 pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u8 {
-    const branch = try sess.branchEntries(gpa);
+    return exportHtmlWithLimit(gpa, sess, null, max_bytes);
+}
+
+fn exportHtmlWithLimit(gpa: std.mem.Allocator, sess: *const session_mod.Session, from: ?[]const u8, limit: usize) ![]u8 {
+    const branch = try sess.branchEntriesAt(gpa, from);
     defer gpa.free(branch);
     const stats = Counts.collect(branch);
-    var html = Writer.Allocating.init(gpa);
-    defer html.deinit();
-    const w = &html.writer;
+    var html: ExportWriter = .{ .output = .init(gpa), .limit = limit };
+    defer html.output.deinit();
+    const w = &html;
     try w.writeAll(
         \\<!DOCTYPE html>
         \\<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -223,7 +410,7 @@ pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u
         try escaped(w, sess.id);
         try w.writeAll("</small>");
     }
-    try stats.write(w, branch.len);
+    try stats.write(w, branch.len, from != null);
     if (branch.len != 0) {
         try w.print("<nav aria-label=\"Transcript navigation\"><a href=\"#entry-1\">First entry</a><a href=\"#entry-{d}\">Latest entry</a>", .{branch.len});
         for (branch, 1..) |e, i| {
@@ -244,15 +431,46 @@ pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u
     if (branch.len == 0) try w.writeAll("<p>No messages on this branch.</p>");
     for (branch, 1..) |e, i| {
         try entryHtml(gpa, w, e, i);
-        if (html.written().len > max_bytes) return error.ExportTooLarge;
     }
     try w.writeAll(
         \\</main><footer><a href="#top">Back to top</a> · Offline transcript. Display filters do not remove data from this file.</footer>
         \\</body></html>
         \\
     );
-    if (html.written().len > max_bytes) return error.ExportTooLarge;
-    return html.toOwnedSlice();
+    return html.output.toOwnedSlice();
+}
+
+test "export HTML charges escaped bytes before growing the buffer" {
+    const gpa = std.testing.allocator;
+    var w: ExportWriter = .{ .output = .init(gpa), .limit = 7 };
+    defer w.output.deinit();
+    try escaped(&w, "&xy");
+    try std.testing.expectEqualStrings("&amp;xy", w.output.written());
+    try std.testing.expectError(error.ExportTooLarge, w.print("{d}", .{1}));
+    try std.testing.expectEqualStrings("&amp;xy", w.output.written());
+
+    var short: ExportWriter = .{ .output = .init(gpa), .limit = 4 };
+    defer short.output.deinit();
+    try std.testing.expectError(error.ExportTooLarge, escaped(&short, "&"));
+    try std.testing.expectEqual(@as(usize, 0), short.output.written().len);
+}
+
+test "export HTML applies the same byte quota to the whole document" {
+    const gpa = std.testing.allocator;
+    var s = try session_mod.Session.parseJsonl(gpa,
+        \\{"type":"header","id":"budget","name":"Owned <& title","cwd":".","tipId":"current"}
+        \\{"type":"message","id":"current","parentId":null,"role":"user","content":"Owned <& body"}
+    );
+    defer s.deinit();
+    const normal = try exportHtml(gpa, &s);
+    defer gpa.free(normal);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "Owned &lt;&amp; title") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal, "Owned &lt;&amp; body") != null);
+    const exact = try exportHtmlWithLimit(gpa, &s, null, normal.len);
+    defer gpa.free(exact);
+    try std.testing.expectEqualStrings(normal, exact);
+    try std.testing.expectError(error.ExportTooLarge, exportHtmlWithLimit(gpa, &s, null, normal.len - 1));
+    try std.testing.expectError(error.ExportTooLarge, exportHtmlWithLimit(gpa, &s, null, 0));
 }
 
 test "export html contains messages" {

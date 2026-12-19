@@ -197,7 +197,9 @@ fn start(init: std.process.Init) !void {
         }
         var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
-        try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
+        if (cli.export_omit_hidden_custom) {
+            try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, cli.messages.items[0], null);
+        } else try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
         try tui.render.printLine(io, "Exported active branch in Pi v3 format.");
         return;
     }
@@ -217,16 +219,23 @@ fn start(init: std.process.Init) !void {
                 if (cli.session) |name| break :blk try agent.session.resolvePath(arena, io, dir, name);
                 break :blk try agent.session.mostRecentSessionPathForCwd(arena, io, dir, cwd) orelse return error.NoSession;
             } else ep;
-            const output = if (selector) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else try std.fmt.allocPrint(arena, "pi-session-{s}.html", .{std.fs.path.stem(input)});
+            const requested: ?[]const u8 = if (selector) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else null;
             var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
             defer archived.deinit();
             if (cli.continue_session and !agent.session.sameProject(archived.cwd, cwd)) return error.SessionChanged;
-            if (std.ascii.endsWithIgnoreCase(output, ".jsonl")) {
-                try coding.pi_archive.writeFile(gpa, io, &archived, output);
-            } else try coding.export_html.writeFile(gpa, io, &archived, input, output);
+            const output: []const u8 = if (requested) |path| blk: {
+                if (std.ascii.endsWithIgnoreCase(path, ".jsonl")) {
+                    if (cli.export_omit_hidden_custom) {
+                        try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, path, null);
+                    } else try coding.pi_archive.writeFile(gpa, io, &archived, path);
+                } else try coding.export_html.writeFile(gpa, io, &archived, input, path);
+                break :blk path;
+            } else try coding.export_html.writeArchiveDefaultFile(gpa, io, &archived, input);
+            defer if (requested == null) gpa.free(output);
             try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Exported to: {s}", .{output}));
             return;
         }
+        try coding.export_html.checkPrintDestination(io, ep);
     }
 
     // Noninteractive sessions cannot grant trust on the user's behalf.
@@ -488,6 +497,11 @@ fn start(init: std.process.Init) !void {
 
     if (api_key) |key| if (std.mem.trim(u8, key, " \t\r\n").len == 0) return error.EmptyApiKey;
 
+    // The original input is not necessarily the save path (e.g. --no-session
+    // or a foreign input). Retain it only for explicit print-and-export.
+    var opened_export_input: ?[]u8 = null;
+    defer if (opened_export_input) |path| gpa.free(path);
+
     // Session directory
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
@@ -498,9 +512,13 @@ fn start(init: std.process.Init) !void {
         .require_existing = cli.resume_session,
         .project_only = cli.resume_session,
         .persist = !cli.no_session,
+        .selected_input = if (cli.export_path != null) &opened_export_input else null,
     });
     defer store.deinit();
     const sess = &store.session;
+
+    if (cli.export_path) |ep|
+        try coding.export_html.checkPrintSessionDestination(gpa, io, &store, opened_export_input, ep);
 
     if (cli.name) |n| try sess.setName(n);
 
@@ -801,7 +819,8 @@ fn start(init: std.process.Init) !void {
                 return error.TurnLimit;
             }
         }
-        try coding.export_html.writeFile(gpa, io, sess, store.path, ep);
+        // Recheck both the input and the save slot at publication.
+        try coding.export_html.writePrintFile(gpa, io, &store, opened_export_input, ep);
         try store.save(io);
         return;
     }

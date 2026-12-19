@@ -15,9 +15,15 @@ const num = Case.number;
 pub const cases = .{
     .{ "test_offline_html_reader_links_and_counts_only_the_selected_branch", html },
     .{ "test_export_selects_format_and_uses_saved_profile_without_a_provider", formats },
+    .{ "test_offline_export_default_is_exclusive_and_explicit_html_can_replace", defaultDestination },
     .{ "test_export_input_typos_cannot_trigger_provider_calls", typos },
+    .{ "test_print_html_export_preflights_destination_and_protects_its_loaded_input", printPreflight },
     .{ "test_interactive_session_stats_and_export_auto_format", interactive },
     .{ "test_rpc_exports_recorded_cost_and_model_changes", rpcCost },
+    .{ "test_rpc_html_exports_an_explicit_inactive_branch_without_selecting_it", rpcBranchHtml },
+    .{ "test_rpc_jsonl_exports_inactive_ancestry_and_keeps_metadata_on_its_tip", rpcBranchJsonl },
+    .{ "test_rpc_jsonl_can_omit_hidden_custom_rows_without_breaking_branch_links", rpcJsonlOmitHidden },
+    .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
 };
 
 fn tags(ctx: *Case, source: []const u8) !void {
@@ -135,6 +141,37 @@ fn formats(ctx: *Case) !void {
     try eql(before, try ctx.read(file));
 }
 
+fn defaultDestination(ctx: *Case) !void {
+    const source = "saved branch.jsonl";
+    const target = "pi-session-saved branch.html";
+    const input =
+        \\{"type":"header","id":"export-default","cwd":".","tipId":"chosen"}
+        \\{"type":"message","id":"root","role":"user","content":"owned export question"}
+        \\{"type":"message","id":"sibling","parentId":"root","role":"assistant","content":"off-branch fixture sentinel"}
+        \\{"type":"message","id":"chosen","parentId":"root","role":"assistant","content":"selected owned answer"}
+        \\
+    ;
+    try ctx.write(source, input);
+    const first = try ctx.pi(&.{ "--export", source }, .{ .mock = false });
+    try has(first.stdout, "Exported to: " ++ target);
+    const rendered = try ctx.read(target);
+    try has(rendered, "selected owned answer");
+    try not(rendered, "off-branch fixture sentinel");
+
+    const existing = "existing owned destination must remain unchanged\n";
+    try ctx.write(target, existing);
+    const collision = try ctx.pi(&.{ "--export", source }, .{ .mock = false, .success = false });
+    try expect(collision.term == .exited and collision.term.exited != 0);
+    try has(collision.stderr, "pi:");
+    try not(collision.stdout, "Exported to:");
+    try eql(existing, try ctx.read(target));
+
+    const explicit = try ctx.pi(&.{ "--export", source, target }, .{ .mock = false });
+    try has(explicit.stdout, "Exported to: " ++ target);
+    try eql(rendered, try ctx.read(target));
+    try eql(input, try ctx.read(source));
+}
+
 fn typos(ctx: *Case) !void {
     var fixture: Endpoint = undefined;
     const loopback = try fixture.create(ctx, &.{});
@@ -152,6 +189,67 @@ fn typos(ctx: *Case) !void {
     try expect((try fixture.finish()).len == 0);
     _ = try ctx.pi(&.{ "-p", "intentional", "--no-session", "--export", "run.html" }, .{});
     try has(try ctx.read("run.html"), "intentional");
+}
+
+fn printPreflight(ctx: *Case) !void {
+    // Session content, not the suffix, selects the native loader. Its
+    // on-disk input remains protected even when this run is only in memory.
+    const source =
+        \\{"type":"header","id":"print-source","cwd":".","tipId":"history"}
+        \\{"type":"message","id":"history","role":"user","content":"owned historical prompt"}
+        \\
+    ;
+    try ctx.write("owned.html", source);
+    const input = try ctx.path("owned.html");
+    const pending_input = try ctx.path("future.html");
+    const first_save = try ctx.path("ordinary.jsonl");
+    try ctx.write("not-a-file.html/keep.txt", "owned directory canary");
+    try ctx.write("ready/output.htm", "owned prior destination");
+    try ctx.write("ready/ordinary.htm", "owned distinct destination");
+
+    var fixture: Endpoint = undefined;
+    const loopback = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    for ([_][]const []const u8{
+        &.{ "--no-session", "--export", "absent-parent/output.html" },
+        &.{ "--no-session", "--export", "not-a-file.html" },
+        &.{ "--no-session", "--session", input, "--export", "owned.html" },
+        &.{ "--session", pending_input, "--export", "future.html" },
+    }, 0..) |flags, i| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{
+            &.{ "--provider", "openai", "--base-url", loopback, "--api-key", "dummy", "-p", "not admitted" },
+            flags,
+        });
+        const refused = try ctx.pi(args, .{ .mock = false, .success = false });
+        try expect(refused.term == .exited and refused.term.exited != 0);
+        if (i >= 2) try has(refused.stderr, "ExportWouldOverwriteSession");
+    }
+    try expect((try fixture.finish()).len == 0);
+    try expect(!(try ctx.exists("future.html")));
+    try eql(source, try ctx.read("owned.html"));
+    try eql("owned directory canary", try ctx.read("not-a-file.html/keep.txt"));
+    try eql("owned prior destination", try ctx.read("ready/output.htm"));
+
+    try ctx.answersValue(.{.{ .content = "owned export answer" }});
+    _ = try ctx.pi(&.{ "--no-session", "--session", input, "-p", "owned export question", "--export", "ready/output.htm" }, .{});
+    const rendered = try ctx.read("ready/output.htm");
+    for ([_][]const u8{ "owned historical prompt", "owned export question", "owned export answer" }) |marker| try has(rendered, marker);
+    try not(rendered, "owned prior destination");
+    try eql(source, try ctx.read("owned.html"));
+
+    // An existing, distinct export can be replaced without requiring the
+    // unrelated newly reserved native session file to already exist.
+    try expect(!(try ctx.exists("ordinary.jsonl")));
+    try ctx.answersValue(.{.{ .content = "first saved reply" }});
+    _ = try ctx.pi(&.{ "--session", first_save, "-p", "first saved question", "--export", "ready/ordinary.htm" }, .{});
+    const persisted = try ctx.read("ordinary.jsonl");
+    const exported = try ctx.read("ready/ordinary.htm");
+    for ([_][]const u8{ "first saved question", "first saved reply" }) |marker| {
+        try has(persisted, marker);
+        try has(exported, marker);
+    }
+    try not(exported, "owned distinct destination");
+    try eql(source, try ctx.read("owned.html"));
 }
 
 fn interactive(ctx: *Case) !void {
@@ -195,4 +293,244 @@ fn rpcCost(ctx: *Case) !void {
     try eql("mock", try text(found.items[0], "model"));
     try eql("updated", try text(found.items[1], "model"));
     try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, cost, .{}), try field(try field(found.items[1], "usage"), "cost"));
+}
+
+fn rpcBranchHtml(ctx: *Case) !void {
+    const source = "branch-export.jsonl";
+    const input =
+        \\{"type":"header","id":"branch-export","cwd":".","tipId":"active"}
+        \\{"type":"message","id":"root","role":"user","content":"shared export root"}
+        \\{"type":"message","id":"other","parentId":"root","role":"assistant","content":"left archived marker"}
+        \\{"type":"message","id":"active","parentId":"root","role":"assistant","content":"right selected marker"}
+        \\
+    ;
+    try ctx.write(source, input);
+    try ctx.write("unchanged.html", "leave this owned destination unchanged");
+    const result = try ctx.rpc(
+        \\{"type":"get_entries","id":"before"}
+        \\{"type":"export_html","id":"branch","entryId":"other","outputPath":"branch.html"}
+        \\{"type":"export_html","id":"unknown","entryId":"missing","outputPath":"unchanged.html"}
+        \\{"type":"export_html","id":"missing-path","entryId":"other"}
+        \\{"type":"export_html","id":"bad-type","entryId":null,"outputPath":"invalid.html"}
+        \\{"type":"export_html","id":"legacy","outputPath":"active.html"}
+        \\{"type":"get_entries","id":"after"}
+        \\
+    , &.{ "--session", source });
+    for ([_][]const u8{ "before", "after" }) |id| {
+        const rows = try ctx.pick(result, "id", id);
+        try expect(rows.len == 1);
+        try eql("active", try text(try Case.data(rows[0]), "leafId"));
+    }
+    const branch = try ctx.pick(result, "id", "branch");
+    try expect(branch.len == 1);
+    try eql("branch.html", try text(try Case.data(branch[0]), "path"));
+    const active = try ctx.pick(result, "id", "legacy");
+    try expect(active.len == 1);
+    try eql("active.html", try text(try Case.data(active[0]), "path"));
+    const failures = [_][]const u8{ "unknown", "missing-path", "bad-type" };
+    const reasons = [_][]const u8{ "UnknownEntry", "BranchExportRequiresOutputPath", "ExpectedNonEmptyString" };
+    for (failures, reasons) |id, reason| {
+        const rows = try ctx.pick(result, "id", id);
+        try expect(rows.len == 1);
+        try eql(reason, try text(rows[0], "error"));
+    }
+
+    const branch_html = try ctx.read("branch.html");
+    try has(branch_html, "shared export root");
+    try has(branch_html, "left archived marker");
+    try not(branch_html, "right selected marker");
+    try has(branch_html, "Requested branch only");
+    try not(branch_html, "Active branch only");
+    const active_html = try ctx.read("active.html");
+    try has(active_html, "shared export root");
+    try has(active_html, "right selected marker");
+    try not(active_html, "left archived marker");
+    try has(active_html, "Active branch only");
+    try not(active_html, "Requested branch only");
+    try eql("leave this owned destination unchanged", try ctx.read("unchanged.html"));
+    try expect(!(try ctx.exists("invalid.html")));
+    try expect(!(try ctx.exists("pi-session-branch-export.html")));
+    try eql(input, try ctx.read(source));
+}
+
+fn rpcBranchJsonl(ctx: *Case) !void {
+    const source = "source-branch.jsonl";
+    const input =
+        \\{"type":"header","id":"branch-exchange","name":"Owned title","cwd":".","tipId":"current"}
+        \\{"type":"message","id":"root","role":"user","content":"owned question"}
+        \\{"type":"message","id":"alternate","parentId":"root","role":"assistant","content":"archived answer","piZigLabel":"side bookmark"}
+        \\{"type":"message","id":"current","parentId":"root","role":"assistant","content":"selected answer"}
+        \\
+    ;
+    try ctx.write(source, input);
+    const replies = try ctx.rpc(
+        \\{"id":"branch","type":"export_jsonl","entryId":"alternate","outputPath":"alternate.jsonl"}
+        \\{"id":"bad","type":"export_jsonl","entryId":"missing","outputPath":"unknown.jsonl"}
+        \\{"id":"active","type":"get_entries"}
+        \\
+    , &.{ "--session", source });
+    const branch = try ctx.pick(replies, "id", "branch");
+    try expect(branch.len == 1);
+    try ctx.expectJson(
+        \\{"path":"alternate.jsonl","version":3,"branchOnly":true,"entryId":"alternate"}
+    , try Case.data(branch[0]));
+    const bad = try ctx.pick(replies, "id", "bad");
+    try expect(bad.len == 1);
+    try eql("UnknownEntry", try text(bad[0], "error"));
+    const active = try ctx.pick(replies, "id", "active");
+    try expect(active.len == 1);
+    try eql("current", try text(try Case.data(active[0]), "leafId"));
+
+    const exchange = try ctx.read("alternate.jsonl");
+    try has(exchange, "archived answer");
+    try not(exchange, "selected answer");
+    const rows = try ctx.jsonLines(exchange);
+    try expect(rows.len == 5);
+    try eql("alternate", try text(rows[2], "id"));
+    try eql("label", try text(rows[3], "type"));
+    try eql("alternate", try text(rows[3], "targetId"));
+    try eql("alternate", try text(rows[3], "parentId"));
+    try eql("session_info", try text(rows[4], "type"));
+    try eql(try text(rows[3], "id"), try text(rows[4], "parentId"));
+    try expect(!(try ctx.exists("unknown.jsonl")));
+    try eql(input, try ctx.read(source));
+}
+
+fn rpcJsonlOmitHidden(ctx: *Case) !void {
+    const source = "owned-hidden-branch.jsonl";
+    const input =
+        \\{"type":"header","id":"owned-omit-custom","name":"Owned archive title","cwd":".","tipId":"active"}
+        \\{"type":"message","id":"private-root","role":"custom","display":false,"content":"private-body-root","piZigLabel":"private-bookmark-root"}
+        \\{"type":"message","id":"question","parentId":"private-root","role":"user","content":"ordinary preserved question"}
+        \\{"type":"message","id":"private-hop","parentId":"question","role":"custom","display":false,"content":"private-body-hop","piZigLabel":"private-bookmark-hop"}
+        \\{"type":"message","id":"shown","parentId":"private-hop","role":"custom","display":true,"content":"shown-custom-body","piZigLabel":"shown-bookmark"}
+        \\{"type":"message","id":"private-tip","parentId":"shown","role":"custom","display":false,"content":"private-body-tip","piZigLabel":"private-bookmark-tip"}
+        \\{"type":"message","id":"active","parentId":"question","role":"assistant","content":"other branch remains active"}
+        \\
+    ;
+    try ctx.write(source, input);
+    const replies = try ctx.rpc(
+        \\{"id":"legacy","type":"export_jsonl","entryId":"private-tip","outputPath":"legacy.jsonl"}
+        \\{"id":"false","type":"export_jsonl","entryId":"private-tip","outputPath":"false.jsonl","omitHiddenCustom":false}
+        \\{"id":"filtered","type":"export_jsonl","entryId":"private-tip","outputPath":"selected.jsonl","omitHiddenCustom":true}
+        \\{"id":"active","type":"export_jsonl","outputPath":"current.jsonl","omitHiddenCustom":true}
+        \\{"id":"empty","type":"export_jsonl","entryId":"private-root","outputPath":"empty.jsonl","omitHiddenCustom":true}
+        \\{"id":"bad","type":"export_jsonl","outputPath":"invalid.jsonl","omitHiddenCustom":"true"}
+        \\{"id":"missing","type":"export_jsonl","entryId":"no-such-entry","outputPath":"missing.jsonl","omitHiddenCustom":true}
+        \\{"id":"state","type":"get_entries"}
+        \\
+    , &.{ "--session", source });
+    for ([_][]const u8{ "legacy", "false", "filtered", "active", "empty" }) |id| {
+        const reply = try ctx.pick(replies, "id", id);
+        try expect(reply.len == 1);
+        _ = try Case.data(reply[0]);
+    }
+    const problems = [_][]const u8{ "bad", "missing" };
+    const reasons = [_][]const u8{ "ExpectedBoolean", "UnknownEntry" };
+    for (problems, reasons) |id, reason| {
+        const reply = try ctx.pick(replies, "id", id);
+        try expect(reply.len == 1);
+        try eql(reason, try text(reply[0], "error"));
+    }
+    try expect(!(try ctx.exists("invalid.jsonl")));
+    try expect(!(try ctx.exists("missing.jsonl")));
+    for ([_][]const u8{ "legacy.jsonl", "false.jsonl" }) |path| {
+        const previous = try ctx.read(path);
+        try has(previous, "private-body-tip");
+        try has(previous, "private-bookmark-root");
+    }
+
+    const selected = try ctx.read("selected.jsonl");
+    try not(selected, "private-");
+    try not(selected, "other branch remains active");
+    try has(selected, "ordinary preserved question");
+    try has(selected, "shown-custom-body");
+    try has(selected, "shown-bookmark");
+    const rows = try ctx.jsonLines(selected);
+    try expect(rows.len == 5);
+    try eql("question", try text(rows[1], "id"));
+    try expect((try field(rows[1], "parentId")) == .null);
+    try eql("shown", try text(rows[2], "id"));
+    try eql("question", try text(rows[2], "parentId"));
+    try eql("label", try text(rows[3], "type"));
+    try eql("shown", try text(rows[3], "targetId"));
+    try eql("shown", try text(rows[3], "parentId"));
+    try eql("session_info", try text(rows[4], "type"));
+    try eql(try text(rows[3], "id"), try text(rows[4], "parentId"));
+
+    const current = try ctx.read("current.jsonl");
+    try not(current, "private-");
+    try not(current, "shown-custom-body");
+    try has(current, "other branch remains active");
+    const empty = try ctx.read("empty.jsonl");
+    try not(empty, "private-");
+    const empty_rows = try ctx.jsonLines(empty);
+    try expect(empty_rows.len == 2);
+    try eql("session_info", try text(empty_rows[1], "type"));
+    try expect((try field(empty_rows[1], "parentId")) == .null);
+    const state = try ctx.pick(replies, "id", "state");
+    try expect(state.len == 1);
+    try eql("active", try text(try Case.data(state[0]), "leafId"));
+    try eql(input, try ctx.read(source));
+}
+
+fn cliJsonlOmitHidden(ctx: *Case) !void {
+    const source = "owned CLI archive.jsonl";
+    const input =
+        \\{"type":"header","id":"offline-cli-redact","name":"Owned CLI title","cwd":".","tipId":"active"}
+        \\{"type":"message","id":"initial","role":"user","content":"shared CLI question"}
+        \\{"type":"message","id":"omitted","parentId":"initial","role":"custom","display":false,"content":"hidden CLI custom","piZigLabel":"hidden CLI bookmark"}
+        \\{"type":"message","id":"chosen","parentId":"omitted","role":"assistant","content":"requested CLI branch","piZigLabel":"preserved CLI bookmark"}
+        \\{"type":"message","id":"active","parentId":"initial","role":"assistant","content":"off-branch CLI body"}
+        \\
+    ;
+    try ctx.write(source, input);
+    _ = try ctx.pi(&.{ "--export-jsonl", source, "ordinary.jsonl", "--session-leaf", "chosen" }, .{ .mock = false });
+    const ordinary = try ctx.read("ordinary.jsonl");
+    try has(ordinary, "hidden CLI custom");
+    try has(ordinary, "hidden CLI bookmark");
+    _ = try ctx.pi(&.{ "--export-jsonl", source, "visible.jsonl", "--session-leaf", "chosen", "--export-omit-hidden-custom" }, .{ .mock = false });
+    const filtered = try ctx.read("visible.jsonl");
+    try has(filtered, "requested CLI branch");
+    try has(filtered, "preserved CLI bookmark");
+    try not(filtered, "hidden CLI");
+    try not(filtered, "off-branch CLI body");
+    const rows = try ctx.jsonLines(filtered);
+    try expect(rows.len == 5);
+    try eql("initial", try text(rows[2], "parentId"));
+    try eql("chosen", try text(rows[3], "targetId"));
+
+    // The convenience command accepts the same privacy projection only when
+    // a JSONL destination is explicit, in both existing selection styles.
+    const saved = try ctx.path(source);
+    _ = try ctx.pi(&.{ "--export", source, "visible-by-path.JSONL", "--session-leaf", "chosen", "--export-omit-hidden-custom" }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "--session", saved, "--export", "visible-by-selector.jsonl", "--session-leaf", "chosen", "--export-omit-hidden-custom" }, .{ .mock = false });
+    for ([_][]const u8{ "visible-by-path.JSONL", "visible-by-selector.jsonl" }) |path| {
+        const via_export = try ctx.read(path);
+        for ([_][]const u8{ "requested CLI branch", "preserved CLI bookmark" }) |marker| try has(via_export, marker);
+        for ([_][]const u8{ "hidden CLI", "off-branch CLI body" }) |marker| try not(via_export, marker);
+        const projected = try ctx.jsonLines(via_export);
+        try expect(projected.len == 5);
+        try eql("initial", try text(projected[2], "parentId"));
+        try eql("chosen", try text(projected[3], "targetId"));
+    }
+    const before = try ctx.read("visible-by-selector.jsonl");
+    const held = try ctx.pi(&.{ "--session", saved, "--export", "visible-by-selector.jsonl", "--export-omit-hidden-custom" }, .{ .mock = false, .success = false });
+    try expect(held.term == .exited and held.term.exited != 0);
+    try eql(before, try ctx.read("visible-by-selector.jsonl"));
+    const inferred = try ctx.pi(&.{ "--export", source, "--export-omit-hidden-custom" }, .{ .mock = false, .success = false });
+    const ambiguous = try ctx.pi(&.{ "--session", saved, "--export", "ambiguous.jsonl", "an extra positional", "--export-omit-hidden-custom" }, .{ .mock = false, .success = false });
+    try has(inferred.stderr, "ExpectedSingleBranchJsonlExport");
+    try has(ambiguous.stderr, "ExpectedSingleBranchJsonlExport");
+    try expect(!(try ctx.exists("ambiguous.jsonl")));
+
+    _ = try ctx.pi(&.{ "--export-jsonl", source, "visible.jsonl", "--export-omit-hidden-custom" }, .{ .mock = false, .success = false });
+    try eql(filtered, try ctx.read("visible.jsonl"));
+    const denied_html = try ctx.pi(&.{ "--export", source, "invalid.html", "--export-omit-hidden-custom", "--offline" }, .{ .mock = false, .success = false });
+    const tree = try ctx.pi(&.{ "--convert-tree", source, "invalid-tree.jsonl", "--export-omit-hidden-custom", "--offline" }, .{ .mock = false, .success = false });
+    try has(denied_html.stderr, "ExpectedSingleBranchJsonlExport");
+    try has(tree.stderr, "ExpectedSingleBranchJsonlExport");
+    try expect(!(try ctx.exists("invalid.html")));
+    try expect(!(try ctx.exists("invalid-tree.jsonl")));
+    try eql(input, try ctx.read(source));
 }
