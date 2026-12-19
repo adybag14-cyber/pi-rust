@@ -25,6 +25,64 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
+/// Local branch-summary preview policy. Neither setting is consent to run
+/// a provider, carry content to another branch, or generate a summary.
+pub const BranchSummarySettings = struct {
+    reserve_tokens: usize = 16_384,
+    skip_prompt: bool = false,
+
+    pub fn available(self: BranchSummarySettings, known_window: ?usize) ?usize {
+        const window = known_window orelse return null;
+        if (window <= self.reserve_tokens) return null;
+        return window - self.reserve_tokens;
+    }
+
+    fn layer(self: BranchSummarySettings, value: Value) !BranchSummarySettings {
+        if (value != .object) return error.InvalidBranchSummary;
+        var next = self;
+        if (value.object.get("reserveTokens")) |reserve| {
+            if (reserve != .integer or reserve.integer < 0 or reserve.integer > 1_000_000_000)
+                return error.InvalidBranchSummary;
+            next.reserve_tokens = @intCast(reserve.integer);
+        }
+        if (value.object.get("skipPrompt")) |skip| {
+            if (skip != .bool) return error.InvalidBranchSummary;
+            next.skip_prompt = skip.bool;
+        }
+        return next;
+    }
+};
+
+test "branch summary settings layer independently and invalid pairs do not partially apply" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(BranchSummarySettings{}, s.branch_summary);
+    try t.expect(s.branch_summary.available(null) == null);
+    try t.expect(s.branch_summary.available(16_384) == null);
+    try t.expectEqual(@as(?usize, 1), s.branch_summary.available(16_385));
+
+    try layer(t.allocator, &s, "{\"branchSummary\":{\"reserveTokens\":2,\"skipPrompt\":true}}");
+    try layerScoped(t.allocator, &s, "{\"branchSummary\":{\"reserveTokens\":3}}", false);
+    try t.expectEqual(BranchSummarySettings{ .reserve_tokens = 3, .skip_prompt = true }, s.branch_summary);
+    try t.expectEqual(@as(?usize, 7), s.branch_summary.available(10));
+    try layerScoped(t.allocator, &s, "{\"branchSummary\":{\"skipPrompt\":false}}", false);
+    try t.expectEqual(BranchSummarySettings{ .reserve_tokens = 3 }, s.branch_summary);
+    for ([_][]const u8{
+        "{\"branchSummary\":null}",
+        "{\"branchSummary\":{\"reserveTokens\":-1}}",
+        "{\"branchSummary\":{\"reserveTokens\":1.5}}",
+        "{\"branchSummary\":{\"reserveTokens\":1000000001}}",
+        "{\"branchSummary\":{\"reserveTokens\":4,\"skipPrompt\":1}}",
+    }) |bad| {
+        try t.expectError(error.InvalidBranchSummary, layer(t.allocator, &s, bad));
+        try t.expectEqual(BranchSummarySettings{ .reserve_tokens = 3 }, s.branch_summary);
+    }
+    try layer(t.allocator, &s, "{\"branchSummary\":{\"reserveTokens\":0}}");
+    try t.expectEqual(@as(?usize, 20), s.branch_summary.available(20));
+    try t.expect(s.branch_summary.available(0) == null);
+}
+
 test "an external editor is opt-in and trusted projects cannot select it" {
     const t = std.testing;
     var s: Settings = .{};
@@ -99,6 +157,7 @@ pub const Settings = struct {
     http_idle_timeout_ms: ?usize = @import("../ai/transport.zig").default_http_idle_timeout_ms,
     auto_compaction: bool = false,
     compaction: @import("../agent/budget.zig").Policy = .{},
+    branch_summary: BranchSummarySettings = .{},
     block_images: bool = false,
     resize_explicit_png: bool = false,
 
@@ -457,6 +516,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
             s.block_images = s.block_images or item.bool;
         }
     }
+    if (obj.get("branchSummary")) |value| s.branch_summary = try s.branch_summary.layer(value);
     if (obj.get("compaction")) |v| {
         if (v != .object) return error.InvalidCompaction;
         if (v.object.get("enabled")) |enabled| {
