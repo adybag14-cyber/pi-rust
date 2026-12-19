@@ -836,7 +836,7 @@ test "MCP event parser consumes a single bounded reply and requires matching ide
 test "MCP migration review displays only owned names and inert classifications" {
     const t = std.testing;
     const a = t.allocator;
-    var raw = try a.dupe(u8,
+    const raw = try a.dupe(u8,
         \\{"inputs":[{"id":"never-copy-input-label"}],"servers":{
         \\  "alpha":{"type":"stdio","command":"never-spawn-program","args":["never-copy-argument"],"env":{"PRIVATE":"never-copy-value"}},
         \\  "beta-gamma":{"type":"http","url":"https://fixture.invalid/never-copy-url","headers":{"X-Private":"never-copy-header"},"enabled":false},
@@ -887,7 +887,7 @@ test "MCP migration patterns remain inert and conflicting names fail closed" {
     try t.expectError(error.DuplicateMcpServer, inspectMigration(a, .pi_json,
         \\{"mcpServers":{"a-b":{"command":"invented"},"a_b":{"command":"invented"}}}
     , null));
-    var bigger = try a.alloc(u8, max_bytes + 1);
+    const bigger = try a.alloc(u8, max_bytes + 1);
     defer a.free(bigger);
     @memset(bigger, ' ');
     try t.expectError(error.McpConfigTooLarge, inspectMigration(a, .pi_json, bigger, null));
