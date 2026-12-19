@@ -18,6 +18,21 @@ const Kind = enum { stdio, http, loopback, override };
 const Server = struct { name: []const u8, enabled: bool, kind: Kind, port: ?u16 = null };
 const Probe = struct { name: []const u8, port: u16, protocolVersion: []const u8, tools: []const []const u8 };
 const ResourceSummary = struct { advertised: bool = false, count: usize = 0, pages: usize = 0 };
+
+/// Literal, explicitly admitted SDK loopback target. Config bytes are inert;
+/// no config file, environment, permission or credentials are consulted.
+pub const ResourceTemplateProbe = struct {
+    configuration: []const u8,
+    name: []const u8,
+    port: u16,
+};
+
+/// Cardinality only. No names, values, template expressions or cursor text.
+pub const ResourceTemplateSummary = struct {
+    advertised: bool = false,
+    count: usize = 0,
+    pages: usize = 0,
+};
 const Inventory = struct { tools: []const []const u8, resourceSummary: ?ResourceSummary = null };
 const ProbeResult = struct { report: Probe, resourceSummary: ?ResourceSummary };
 
@@ -461,12 +476,20 @@ fn eventStream(a: Allocator, reader: *Io.Reader, id: usize) !Value {
     return error.McpResponseTooLarge;
 }
 
+fn requireStatelessTemplateResponse(head: std.http.Client.Response.Head) !void {
+    var received = head.iterateHeaders();
+    while (received.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "Mcp-Session-Id")) return error.McpTemplateSessionNotPermitted;
+    }
+}
+
 const Client = struct {
     arena: Allocator,
     io: Io,
     url: []const u8,
     version: ?[]const u8 = null,
     session: ?[]const u8 = null,
+    stateless: bool = false,
 
     fn post(self: *Client, id: ?usize, method: []const u8, params: anytype) !Value {
         const a = self.arena;
@@ -483,7 +506,7 @@ const Client = struct {
             n += 1;
         }
         // Do not initialize proxy variables or ambient credentials. The
-        // destination is compiled from a CLI-confirmed numeric port only.
+        // destination is compiled from an explicitly confirmed numeric port.
         var http = std.http.Client{ .allocator = a, .io = self.io };
         defer http.deinit();
         var req = try http.request(.POST, try std.Uri.parse(self.url), .{
@@ -495,6 +518,7 @@ const Client = struct {
         defer req.deinit();
         try req.sendBodyComplete(payload);
         var res = try req.receiveHead(&.{});
+        if (self.stateless) try requireStatelessTemplateResponse(res.head);
         const status = @intFromEnum(res.head.status);
         if (id == null) {
             if (status != 202 or (res.head.content_length orelse 0) != 0) return error.InvalidMcpNotification;
@@ -502,7 +526,7 @@ const Client = struct {
         }
         if (status != 200 or res.head.content_encoding != .identity) return error.InvalidMcpResponse;
         if ((res.head.content_length orelse 0) > max_bytes) return error.McpResponseTooLarge;
-        if (self.version == null) {
+        if (self.version == null and !self.stateless) {
             var it = res.head.iterateHeaders();
             while (it.next()) |h| {
                 if (!std.ascii.eqlIgnoreCase(h.name, "Mcp-Session-Id")) continue;
@@ -521,17 +545,7 @@ const Client = struct {
     }
 
     fn list(self: *Client, summary: bool) !Inventory {
-        const init = try self.post(1, "initialize", .{
-            .protocolVersion = protocol,
-            .capabilities = struct {}{},
-            .clientInfo = .{ .name = "pi-zig", .version = @import("../config.zig").version },
-        });
-        const ver = try field(init, "protocolVersion");
-        if (ver != .string or !(eq(ver.string, protocol) or eq(ver.string, "2025-06-18") or eq(ver.string, "2025-03-26"))) return error.UnsupportedMcpVersion;
-        self.version = ver.string;
-        const capabilities = try field(init, "capabilities");
-        if (capabilities != .object) return error.InvalidMcpResponse;
-        _ = try self.post(null, "notifications/initialized", struct {}{});
+        const capabilities = try initializeProbeClient(self);
         return .{
             .tools = if (capabilities.object.contains("tools")) try self.listTools() else &.{},
             .resourceSummary = if (summary) try self.resources(capabilities.object.get("resources")) else null,
@@ -595,23 +609,82 @@ const Client = struct {
     }
 };
 
+fn initializeProbeClient(client: anytype) !Value {
+    const init = try client.post(1, "initialize", .{
+        .protocolVersion = protocol,
+        .capabilities = struct {}{},
+        .clientInfo = .{ .name = "pi-zig", .version = @import("../config.zig").version },
+    });
+    const ver = try field(init, "protocolVersion");
+    if (ver != .string or !(eq(ver.string, protocol) or eq(ver.string, "2025-06-18") or eq(ver.string, "2025-03-26"))) return error.UnsupportedMcpVersion;
+    client.version = ver.string;
+    const capabilities = try field(init, "capabilities");
+    if (capabilities != .object) return error.InvalidMcpResponse;
+    _ = try client.post(null, "notifications/initialized", struct {}{});
+    return capabilities;
+}
+
+const first_template_id = 2 + 2 * max_pages;
+
+fn templateInventory(client: anytype) !ResourceTemplateSummary {
+    const capabilities = try initializeProbeClient(client);
+    const resources_capability = capabilities.object.get("resources") orelse return .{};
+    if (resources_capability != .object) return error.InvalidMcpTemplates;
+
+    const a = client.arena;
+    var identities: std.StringHashMapUnmanaged(void) = .empty;
+    var cursors: std.StringHashMapUnmanaged(void) = .empty;
+    var cursor: ?[]const u8 = null;
+    for (0..max_pages) |page| {
+        const result = try client.post(first_template_id + page, "resources/templates/list", .{ .cursor = cursor });
+        const list_value = try field(result, "resourceTemplates");
+        if (list_value != .array or list_value.array.items.len > max_resources - identities.count()) return error.InvalidMcpTemplates;
+        for (list_value.array.items) |item| {
+            const identity = try field(item, "uriTemplate");
+            const name = try field(item, "name");
+            if (identity != .string or identity.string.len == 0 or identity.string.len > 2048 or
+                name != .string or name.string.len == 0 or name.string.len > 512)
+                return error.InvalidMcpTemplates;
+            // Never parse, expand or dereference a template. Its bounded
+            // spelling is only an exact identity during this local report.
+            for (identity.string) |byte| if (byte <= 0x20 or byte >= 0x7f) return error.InvalidMcpTemplates;
+            if ((try identities.getOrPut(a, identity.string)).found_existing) return error.DuplicateMcpTemplate;
+        }
+        if (result.object.get("nextCursor")) |next| {
+            if (next != .string or next.string.len == 0 or next.string.len > 2048 or
+                (try cursors.getOrPut(a, next.string)).found_existing) return error.InvalidMcpCursor;
+            cursor = next.string;
+        } else return .{ .advertised = true, .count = identities.count(), .pages = page + 1 };
+    }
+    return error.TooManyMcpPages;
+}
+
 const Task = struct {
     client: Client,
-    summary: bool,
+    summary: bool = false,
     done: Io.Event = .unset,
+
     fn work(self: *Task) anyerror!Inventory {
         defer self.done.set(self.client.io);
         return self.client.list(self.summary);
     }
+
+    fn workTemplates(self: *Task) anyerror!ResourceTemplateSummary {
+        defer self.done.set(self.client.io);
+        return templateInventory(&self.client);
+    }
 };
 
-fn probe(a: Allocator, io: Io, server: Server, port: u16, summary: bool) !ProbeResult {
-    if (!server.enabled or server.port == null or server.port.? != port) return error.McpProbeNotPermitted;
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port});
-    var task = Task{ .client = .{ .arena = a, .io = io, .url = url }, .summary = summary };
+fn admittedLoopbackUrl(a: Allocator, server: Server, port: u16) ![]const u8 {
+    if (port < 1024 or !server.enabled or server.kind != .loopback or server.port == null or server.port.? != port)
+        return error.McpProbeNotPermitted;
+    return std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port});
+}
+
+fn runProbe(comptime Result: type, io: Io, task: *Task, comptime work: anytype) !Result {
     const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
     const until = timeout.toDeadline(io);
-    var future = try io.concurrent(Task.work, .{&task});
+    var future = try io.concurrent(work, .{task});
     while (!task.done.isSet()) {
         if (until.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) {
             _ = future.cancel(io) catch {};
@@ -625,11 +698,37 @@ fn probe(a: Allocator, io: Io, server: Server, port: u16, summary: bool) !ProbeR
             },
         };
     }
-    const items = try future.await(io);
+    return future.await(io);
+}
+
+fn probe(a: Allocator, io: Io, server: Server, port: u16, summary: bool) !ProbeResult {
+    var task: Task = .{
+        .client = .{ .arena = a, .io = io, .url = try admittedLoopbackUrl(a, server, port) },
+        .summary = summary,
+    };
+    const items = try runProbe(Inventory, io, &task, Task.work);
     return .{
         .report = .{ .name = server.name, .port = port, .protocolVersion = task.client.version.?, .tools = items.tools },
         .resourceSummary = items.resourceSummary,
     };
+}
+
+/// Probe only a stateless numeric-loopback service the SDK host explicitly
+/// authorized. The fixed handshake and template inventory never activate
+/// tools or read a resource. No endpoint, HTTP metadata or text is returned.
+pub fn summarizeResourceTemplates(gpa: Allocator, io: Io, target: ResourceTemplateProbe) !ResourceTemplateSummary {
+    if (!valid(target.name, false) or target.port < 1024) return error.McpProbeNotPermitted;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const servers = try inspect(a, target.configuration);
+    const server = for (servers) |entry| {
+        if (eq(entry.name, target.name)) break entry;
+    } else return error.McpProbeNotPermitted;
+    var task: Task = .{
+        .client = .{ .arena = a, .io = io, .url = try admittedLoopbackUrl(a, server, target.port), .stateless = true },
+    };
+    return runProbe(ResourceTemplateSummary, io, &task, Task.workTemplates);
 }
 
 fn print(a: Allocator, io: Io, json: bool, value: anytype, line: []const u8) !void {
@@ -891,4 +990,199 @@ test "MCP migration patterns remain inert and conflicting names fail closed" {
     defer a.free(bigger);
     @memset(bigger, ' ');
     try t.expectError(error.McpConfigTooLarge, inspectMigration(a, .pi_json, bigger, null));
+}
+
+const TemplateFixtureClient = struct {
+    arena: Allocator,
+    replies: []const Step,
+    version: ?[]const u8 = null,
+    calls: usize = 0,
+
+    const Step = struct {
+        method: []const u8,
+        id: ?usize,
+        cursor: ?[]const u8 = null,
+        raw: []const u8 = "",
+    };
+
+    const ready: Step = .{ .method = "notifications/initialized", .id = null };
+    const boot: Step = .{
+        .method = "initialize",
+        .id = 1,
+        .raw =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"resources":{},"tools":{}},"instructions":"FICTITIOUS INERT WORDS"}}
+        ,
+    };
+
+    fn post(self: *TemplateFixtureClient, id: ?usize, method: []const u8, params: anytype) !Value {
+        if (self.calls == self.replies.len) return error.UnexpectedMcpFixtureRequest;
+        const expected = self.replies[self.calls];
+        self.calls += 1;
+        if (!eq(expected.method, method) or expected.id != id) return error.UnexpectedMcpFixtureRequest;
+        const cursor: ?[]const u8 = if (comptime @hasField(@TypeOf(params), "cursor")) params.cursor else null;
+        if ((expected.cursor == null) != (cursor == null)) return error.UnexpectedMcpFixtureCursor;
+        if (expected.cursor) |wanted| {
+            if (!eq(wanted, cursor.?)) return error.UnexpectedMcpFixtureCursor;
+        }
+        if (id) |request_id| return response(self.arena, expected.raw, request_id);
+        return .null;
+    }
+};
+
+test "SDK MCP templates page only declared metadata and return exact redacted cardinality" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Script = TemplateFixtureClient;
+    var fixture = Script{ .arena = a, .replies = &.{
+        Script.boot,
+        Script.ready,
+        .{
+            .method = "resources/templates/list",
+            .id = first_template_id,
+            .raw =
+            \\{"jsonrpc":"2.0","id":18,"result":{"resourceTemplates":[{"uriTemplate":"file:///OWNED_SYNTHETIC/{key}","name":"private one","description":"never copy me"}],"nextCursor":"owned-next"}}
+            ,
+        },
+        .{
+            .method = "resources/templates/list",
+            .id = first_template_id + 1,
+            .cursor = "owned-next",
+            .raw =
+            \\{"jsonrpc":"2.0","id":19,"result":{"resourceTemplates":[{"uriTemplate":"urn:fixture:OTHER_MARKER/{value}","name":"private two"}]}}
+            ,
+        },
+    } };
+    const report = try templateInventory(&fixture);
+    try t.expectEqualDeep(ResourceTemplateSummary{ .advertised = true, .count = 2, .pages = 2 }, report);
+    try t.expectEqual(fixture.replies.len, fixture.calls);
+    try t.expectEqualStrings(protocol, fixture.version.?);
+    const redacted = try std.json.Stringify.valueAlloc(a, report, .{});
+    try t.expectEqualStrings("{\"advertised\":true,\"count\":2,\"pages\":2}", redacted);
+
+    var absent = Script{ .arena = a, .replies = &.{
+        .{
+            .method = "initialize",
+            .id = 1,
+            .raw = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}",
+        },
+        Script.ready,
+    } };
+    try t.expectEqualDeep(ResourceTemplateSummary{}, try templateInventory(&absent));
+    try t.expectEqual(absent.replies.len, absent.calls);
+}
+
+test "SDK MCP templates reject duplicate identities replayed cursors and invalid RPC IDs" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Script = TemplateFixtureClient;
+    const first: Script.Step = .{
+        .method = "resources/templates/list",
+        .id = first_template_id,
+        .raw = "{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":{\"resourceTemplates\":[{\"uriTemplate\":\"urn:fixture:{x}\",\"name\":\"alias\"}],\"nextCursor\":\"again\"}}",
+    };
+    const cases = [_]struct { reason: anyerror, last: []const u8 }{
+        .{
+            .reason = error.DuplicateMcpTemplate,
+            .last = "{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":{\"resourceTemplates\":[{\"uriTemplate\":\"urn:fixture:{x}\",\"name\":\"different label\"}]}}",
+        },
+        .{
+            .reason = error.InvalidMcpCursor,
+            .last = "{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":{\"resourceTemplates\":[],\"nextCursor\":\"again\"}}",
+        },
+        .{
+            .reason = error.InvalidMcpResponse,
+            .last = "{\"jsonrpc\":\"2.0\",\"id\":18,\"result\":{\"resourceTemplates\":[]}}",
+        },
+        .{
+            .reason = error.InvalidMcpTemplates,
+            .last = "{\"jsonrpc\":\"2.0\",\"id\":19,\"result\":{\"resourceTemplates\":[{\"uriTemplate\":false,\"name\":\"not a template\"}]}}",
+        },
+        .{
+            .reason = error.McpRemoteFailure,
+            .last = "{\"jsonrpc\":\"2.0\",\"id\":19,\"error\":{\"code\":-32601,\"message\":\"do not display\"}}",
+        },
+    };
+    for (cases) |case| {
+        const steps = [_]Script.Step{
+            Script.boot,
+            Script.ready,
+            first,
+            .{ .method = "resources/templates/list", .id = first_template_id + 1, .cursor = "again", .raw = case.last },
+        };
+        var fixture = Script{ .arena = a, .replies = &steps };
+        try t.expectError(case.reason, templateInventory(&fixture));
+        try t.expectEqual(steps.len, fixture.calls);
+    }
+}
+
+test "SDK MCP template limits fail closed without a partial count" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Script = TemplateFixtureClient;
+    var steps: [max_pages + 2]Script.Step = undefined;
+    steps[0] = Script.boot;
+    steps[1] = Script.ready;
+    var cursor: ?[]const u8 = null;
+    for (0..max_pages) |index| {
+        const next = try std.fmt.allocPrint(a, "fixture-{d}", .{index});
+        const id = first_template_id + index;
+        const raw = try std.json.Stringify.valueAlloc(a, .{
+            .jsonrpc = "2.0",
+            .id = id,
+            .result = .{ .resourceTemplates = @as([]const Value, &.{}), .nextCursor = next },
+        }, .{});
+        steps[index + 2] = .{ .method = "resources/templates/list", .id = id, .cursor = cursor, .raw = raw };
+        cursor = next;
+    }
+    var endless = Script{ .arena = a, .replies = &steps };
+    try t.expectError(error.TooManyMcpPages, templateInventory(&endless));
+    try t.expectEqual(steps.len, endless.calls);
+
+    const overflow = [_]?u8{null} ** (max_resources + 1);
+    const raw = try std.json.Stringify.valueAlloc(a, .{
+        .jsonrpc = "2.0",
+        .id = @as(usize, first_template_id),
+        .result = .{ .resourceTemplates = &overflow },
+    }, .{});
+    var oversized = Script{ .arena = a, .replies = &.{
+        Script.boot,
+        Script.ready,
+        .{ .method = "resources/templates/list", .id = first_template_id, .raw = raw },
+    } };
+    try t.expectError(error.InvalidMcpTemplates, templateInventory(&oversized));
+    try t.expectEqual(oversized.replies.len, oversized.calls);
+}
+
+test "SDK MCP template admission fails before I/O for anything except an explicit matching numeric target" {
+    const t = std.testing;
+    const base = "{\"mcpServers\":{\"owned\":{\"url\":\"http://127.0.0.1:8034/mcp\"}}}";
+    const denied = [_]ResourceTemplateProbe{
+        .{ .configuration = base, .name = "wrong", .port = 8034 },
+        .{ .configuration = base, .name = "owned", .port = 8035 },
+        .{ .configuration = base, .name = "owned", .port = 2 },
+        .{ .configuration = "{\"mcpServers\":{\"owned\":{\"url\":\"http://127.0.0.1:8034/mcp\",\"enabled\":false}}}", .name = "owned", .port = 8034 },
+        .{ .configuration = "{\"mcpServers\":{\"owned\":{\"url\":\"http://127.0.0.1:8034/mcp\",\"auth\":\"never sent\"}}}", .name = "owned", .port = 8034 },
+        .{ .configuration = "{\"mcpServers\":{\"owned\":{\"url\":\"http://example.invalid:8034/mcp\"}}}", .name = "owned", .port = 8034 },
+        .{ .configuration = "{\"mcpServers\":{\"owned\":{\"url\":\"http://127.0.0.1:8034/not-mcp\"}}}", .name = "owned", .port = 8034 },
+        .{ .configuration = "{\"mcpServers\":{\"owned\":{\"command\":\"never execute\"}}}", .name = "owned", .port = 8034 },
+    };
+    for (denied) |target| try t.expectError(error.McpProbeNotPermitted, summarizeResourceTemplates(t.allocator, Io.failing, target));
+}
+
+test "SDK MCP stateless template exchanges refuse session metadata in any response" {
+    const t = std.testing;
+    const Head = std.http.Client.Response.Head;
+    try requireStatelessTemplateResponse(try Head.parse("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"));
+    try t.expectError(error.McpTemplateSessionNotPermitted, requireStatelessTemplateResponse(try Head.parse(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: fictional-marker\r\n\r\n",
+    )));
+    try t.expectError(error.McpTemplateSessionNotPermitted, requireStatelessTemplateResponse(try Head.parse(
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nmCp-sEsSiOn-iD: fictional-marker\r\n\r\n",
+    )));
 }

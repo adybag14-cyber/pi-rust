@@ -582,6 +582,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --provider <name>          openai | anthropic | google | deepseek | cerebras | nvidia | openrouter | xai
         \\                             huggingface | fireworks | together
         \\                             vercel-ai-gateway | opencode | xiaomi | baseten | minimax | mock
+        \\                             ant-ling (requires --no-tools --api-key-env ANT_LING_API_KEY)
         \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               [provider/]ID[:thinking]
         \\  --models <patterns>        Ordered comma-separated cycling patterns

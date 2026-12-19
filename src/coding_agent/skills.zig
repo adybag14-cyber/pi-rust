@@ -81,6 +81,19 @@ fn loadMarkdown(gpa: Allocator, io: Io, path: []const u8, flat: bool) !?Skill {
     if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidSkillPath;
     if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
     const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
+    return takeMarkdown(gpa, path, content, flat);
+}
+
+fn scannedMarkdown(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, flat: bool) !?Skill {
+    if (!std.unicode.utf8ValidateSlice(path)) return error.InvalidSkillPath;
+    const content = (@import("configured_files.zig").readOrdinaryChild(gpa, io, dir, std.fs.path.basename(path), 512 * 1024, true) catch |err| switch (err) {
+        error.ExpectedOrdinaryResourceLeaf => return null,
+        else => return err,
+    }) orelse return null;
+    return takeMarkdown(gpa, path, content, flat);
+}
+
+fn takeMarkdown(gpa: Allocator, path: []const u8, content: []u8, flat: bool) !?Skill {
     errdefer gpa.free(content);
     const name = (try markdownSkillName(path, content, flat)) orelse {
         gpa.free(content);
@@ -160,12 +173,11 @@ const Scan = struct {
     fn load(self: *Scan, dir: Io.Dir, io: Io, base: []const u8) !void {
         const skip = std.mem.trimEnd(u8, base, std.fs.path.sep_str).len + 1;
         for ([_][]const u8{ ".gitignore", ".ignore", ".fdignore" }) |file| {
-            const info = dir.statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => continue,
+            const text = (@import("configured_files.zig").readOrdinaryChild(self.arena, io, dir, file, self.rule_bytes, false) catch |err| switch (err) {
+                error.ConfiguredResourceMissing => continue,
+                error.ConfiguredResourceNotOrdinaryFile, error.ConfiguredResourceTooLarge => return error.InvalidSkillIgnoreFile,
                 else => return err,
-            };
-            if (info.kind != .file or info.size > self.rule_bytes) return error.InvalidSkillIgnoreFile;
-            const text = try dir.readFileAlloc(io, file, self.arena, .limited(self.rule_bytes));
+            }) orelse unreachable;
             self.rule_bytes -= text.len;
             var lines = std.mem.splitScalar(u8, text, '\n');
             while (lines.next()) |raw| {
@@ -200,7 +212,12 @@ pub fn scanSkillsDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.Arr
     var storage = std.heap.ArenaAllocator.init(gpa);
     defer storage.deinit();
     var state = Scan{ .arena = storage.allocator() };
-    try scan(gpa, io, dir_path, out, 0, &state);
+    const dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    try scan(gpa, io, dir, dir_path, out, 0, &state);
 }
 
 const Child = struct {
@@ -211,13 +228,7 @@ const Child = struct {
     }
 };
 
-fn scan(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill), depth: usize, state: *Scan) !void {
-    if (depth > 12) return;
-    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound, error.SymLinkLoop => return,
-        else => return err,
-    };
-    defer dir.close(io);
+fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(Skill), depth: usize, state: *Scan) anyerror!void {
     const restore = state.rules.items.len;
     defer state.rules.shrinkRetainingCapacity(restore);
     try state.load(dir, io, dir_path);
@@ -236,7 +247,7 @@ fn scan(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)
         if (try state.ignored(path, is_dir)) continue;
         if (!is_dir and main) {
             if (out.items.len >= 512) return error.TooManySkills;
-            var skill = try loadFile(gpa, io, path);
+            var skill = (try scannedMarkdown(gpa, io, dir, path, false)) orelse continue;
             errdefer skill.deinit(gpa);
             try out.append(gpa, skill);
             return;
@@ -246,10 +257,16 @@ fn scan(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)
     std.mem.sort(Child, children.items, {}, Child.less);
     for (children.items) |child| {
         if (child.dir) {
-            try scan(gpa, io, child.path, out, depth + 1, state);
+            if (depth >= 12) continue;
+            const next = dir.openDir(io, std.fs.path.basename(child.path), .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.SymLinkLoop => continue,
+                else => return err,
+            };
+            defer next.close(io);
+            try scan(gpa, io, next, child.path, out, depth + 1, state);
         } else {
             if (out.items.len >= 512) return error.TooManySkills;
-            var skill = (try loadMarkdown(gpa, io, child.path, true)) orelse continue;
+            var skill = (try scannedMarkdown(gpa, io, dir, child.path, true)) orelse continue;
             errdefer skill.deinit(gpa);
             try out.append(gpa, skill);
         }

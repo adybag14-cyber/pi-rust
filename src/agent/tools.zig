@@ -27,6 +27,14 @@ pub const ToolResult = struct {
     }
 };
 
+/// Lifecycle of one admitted built-in file-read attempt, not a tool grant.
+pub const ReadExecution = enum { started, finished };
+
+pub const ReadExecutionObserver = struct {
+    context: ?*anyopaque = null,
+    receive: *const fn (?*anyopaque, ReadExecution) void,
+};
+
 pub const ToolContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -38,6 +46,7 @@ pub const ToolContext = struct {
     mutation_queue: ?*@import("mutations.zig").Queue = null,
     /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
     fuzzy_edits: bool = false,
+    read_execution: ?ReadExecutionObserver = null,
 };
 
 /// Defense in depth only: a shell running as the current user is not a sandbox.
@@ -73,6 +82,7 @@ pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Envir
         config.ENV_XIAOMI_KEY,
         config.ENV_BASETEN_KEY,
         config.ENV_MINIMAX_KEY,
+        config.ENV_ANT_LING_KEY,
     }) |name| _ = map.swapRemove(name);
     return map;
 }
@@ -226,7 +236,7 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.path) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
     const full = located.full;
     var total: usize = 0;
-    const data = files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, &total) catch |err| switch (err) {
+    const data = readWithObserver(ctx, full, req, &total) catch |err| switch (err) {
         error.OffsetBeyondEndOfFile => return errMsg(ctx.gpa, "read failed: Offset {d} is beyond end of file ({d} lines total)", .{ req.offset, total }),
         error.FileNotFound => return errMsg(ctx.gpa, "read failed: FileNotFound (ENOENT)", .{}),
         else => return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)}),
@@ -237,6 +247,15 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
         .truncated = data.truncation != null,
         .truncation = data.truncation,
     };
+}
+
+fn readWithObserver(ctx: ToolContext, full: []const u8, req: files.Read, total: *usize) !@import("read_window.zig").Result {
+    // Match the reader's argument guard before publishing an execution mark.
+    // A valid attempt may still fail in the reader; neither mark reports why.
+    if (req.offset == 0 or req.limit == 0) return error.ExpectedPositiveLineNumber;
+    if (ctx.read_execution) |observer| observer.receive(observer.context, .started);
+    defer if (ctx.read_execution) |observer| observer.receive(observer.context, .finished);
+    return files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, total);
 }
 
 fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
@@ -525,12 +544,13 @@ test "do not inherit Pi credential variables in CLI shell tools" {
     try env.put(config.ENV_XIAOMI_KEY, "dummy");
     try env.put(config.ENV_BASETEN_KEY, "dummy");
     try env.put(config.ENV_MINIMAX_KEY, "dummy");
+    try env.put(config.ENV_ANT_LING_KEY, "fixture-ant-ling-marker");
     var filtered = try shellEnvironment(gpa, &env);
     defer filtered.deinit();
     try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
     try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
     try std.testing.expect(env.get("PI_API_KEY") != null);
-    for ([_][]const u8{ config.ENV_DEEPSEEK_KEY, config.ENV_CEREBRAS_KEY, config.ENV_NVIDIA_KEY, config.ENV_OPENROUTER_KEY, config.ENV_XAI_KEY, config.ENV_HF_TOKEN, config.ENV_FIREWORKS_KEY, config.ENV_TOGETHER_KEY, config.ENV_AI_GATEWAY_KEY, config.ENV_OPENCODE_KEY, config.ENV_XIAOMI_KEY, config.ENV_BASETEN_KEY, config.ENV_MINIMAX_KEY }) |key| {
+    for ([_][]const u8{ config.ENV_DEEPSEEK_KEY, config.ENV_CEREBRAS_KEY, config.ENV_NVIDIA_KEY, config.ENV_OPENROUTER_KEY, config.ENV_XAI_KEY, config.ENV_HF_TOKEN, config.ENV_FIREWORKS_KEY, config.ENV_TOGETHER_KEY, config.ENV_AI_GATEWAY_KEY, config.ENV_OPENCODE_KEY, config.ENV_XIAOMI_KEY, config.ENV_BASETEN_KEY, config.ENV_MINIMAX_KEY, config.ENV_ANT_LING_KEY }) |key| {
         try std.testing.expect(filtered.get(key) == null and env.get(key) != null);
     }
 }

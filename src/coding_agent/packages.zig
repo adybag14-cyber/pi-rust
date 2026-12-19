@@ -485,6 +485,310 @@ pub fn inspectSelectors(gpa: Allocator, raw: []const u8) !SelectorReview {
     };
 }
 
+/// The declaration shape only. Conventional directories and nonliteral
+/// selectors need real discovery and are never inferred from this preview.
+pub const FileSelectionMode = enum {
+    conventional_default,
+    omitted_category,
+    explicit_empty,
+    explicit_selectors,
+};
+
+pub const FileSelectorDiagnostics = struct {
+    duplicate_literals: usize = 0,
+    indeterminate: usize = 0,
+    unsupported: usize = 0,
+    unsafe: usize = 0,
+    malformed: usize = 0,
+};
+
+pub const FileInventoryReview = struct {
+    mode: FileSelectionMode,
+    supplied_unique: usize,
+    duplicate_supplied: usize,
+    literal_hits: usize,
+    literal_misses: usize,
+    selectors: FileSelectorDiagnostics,
+};
+
+const max_inventory_files = 512;
+const LiteralFiles = struct {
+    mode: FileSelectionMode,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    diagnostics: FileSelectorDiagnostics = .{},
+};
+
+fn boundedManifest(a: Allocator, raw: []const u8) !ParsedManifest {
+    if (raw.len > max_bytes) return error.PackageManifestTooLarge;
+    try @import("../ai/wire.zig").checkJson(a, raw);
+    return decodeManifest(a, raw);
+}
+
+fn literalFiles(a: Allocator, pi: ?Value, category: Category) !LiteralFiles {
+    const object = pi orelse return .{ .mode = .conventional_default };
+    const items = object.object.get(@tagName(category)) orelse return .{ .mode = .omitted_category };
+    if (items != .array or items.array.items.len > 128) return error.BadPackageManifest;
+    if (items.array.items.len == 0) return .{ .mode = .explicit_empty };
+    var out: LiteralFiles = .{ .mode = .explicit_selectors };
+    for (items.array.items) |item| {
+        if (item != .string or item.string.len > 4096) {
+            out.diagnostics.malformed += 1;
+            continue;
+        }
+        switch (selectorClass(item.string, category == .skills)) {
+            .compatible => {
+                // Restrict the preview to the existing exact package resource
+                // key syntax, not directory selectors, globs or aliases.
+                validateResourceKey(item.string) catch {
+                    out.diagnostics.indeterminate += 1;
+                    continue;
+                };
+                const entry = try out.names.getOrPut(a, item.string);
+                if (entry.found_existing) out.diagnostics.duplicate_literals += 1;
+            },
+            .unsupported_pattern => out.diagnostics.unsupported += 1,
+            .unsafe_spelling => out.diagnostics.unsafe += 1,
+            .malformed => out.diagnostics.malformed += 1,
+        }
+    }
+    return out;
+}
+
+/// Compare exact, case-sensitive relative Markdown keys with a finite list
+/// supplied by the caller. A miss means absent from that list, not from disk.
+/// No filesystem, registry, extension, glob expansion or path output.
+pub fn reviewFileInventory(gpa: Allocator, raw: []const u8, category: Category, supplied: []const []const u8) !FileInventoryReview {
+    if (supplied.len > max_inventory_files) return error.PackageInventoryTooLarge;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const manifest_view = try boundedManifest(a, raw);
+    var advertised: std.StringHashMapUnmanaged(void) = .empty;
+    var duplicates: usize = 0;
+    for (supplied) |key| {
+        try validateResourceKey(key);
+        const entry = try advertised.getOrPut(a, key);
+        if (entry.found_existing) duplicates += 1;
+    }
+    const declared = try literalFiles(a, manifest_view.pi, category);
+    var keys = declared.names.iterator();
+    var hits: usize = 0;
+    while (keys.next()) |entry| {
+        if (advertised.contains(entry.key_ptr.*)) hits += 1;
+    }
+    return .{
+        .mode = declared.mode,
+        .supplied_unique = advertised.count(),
+        .duplicate_supplied = duplicates,
+        .literal_hits = hits,
+        .literal_misses = declared.names.count() - hits,
+        .selectors = declared.diagnostics,
+    };
+}
+
+pub const ManifestFieldChange = enum { absent, added, removed, unchanged, changed };
+
+pub const FileSelectorDelta = struct {
+    before_mode: FileSelectionMode,
+    after_mode: FileSelectionMode,
+    added_literals: usize,
+    removed_literals: usize,
+    before_selectors: FileSelectorDiagnostics,
+    after_selectors: FileSelectorDiagnostics,
+};
+
+pub const ManifestChangeReview = struct {
+    identity: ManifestFieldChange,
+    version: ManifestFieldChange,
+    skills: FileSelectorDelta,
+    prompts: FileSelectorDelta,
+    scripts_changed: bool,
+    dependencies_changed: bool,
+    extensions_changed: bool,
+    themes_changed: bool,
+};
+
+fn fieldChange(before: ?[]const u8, after: ?[]const u8) ManifestFieldChange {
+    const previous = before orelse return if (after == null) .absent else .added;
+    const current = after orelse return .removed;
+    return if (eq(previous, current)) .unchanged else .changed;
+}
+
+fn comparedVersion(a: Allocator, root: Value) !?[]const u8 {
+    const value = root.object.get("version") orelse return null;
+    if (value != .string) return error.BadPackageManifest;
+    return manifestLabel(a, value.string);
+}
+
+fn countOnlyIn(left: LiteralFiles, right: LiteralFiles) usize {
+    var keys = left.names.iterator();
+    var count: usize = 0;
+    while (keys.next()) |entry| {
+        if (!right.names.contains(entry.key_ptr.*)) count += 1;
+    }
+    return count;
+}
+
+fn literalDelta(a: Allocator, before: ?Value, after: ?Value, category: Category) !FileSelectorDelta {
+    const old = try literalFiles(a, before, category);
+    const new = try literalFiles(a, after, category);
+    return .{
+        .before_mode = old.mode,
+        .after_mode = new.mode,
+        .added_literals = countOnlyIn(new, old),
+        .removed_literals = countOnlyIn(old, new),
+        .before_selectors = old.diagnostics,
+        .after_selectors = new.diagnostics,
+    };
+}
+
+fn stringMapChanged(before: Value, after: Value, key: []const u8) !bool {
+    const old_count = try stringMapCount(before, key);
+    const new_count = try stringMapCount(after, key);
+    if (old_count != new_count) return true;
+    if (old_count == 0) return false;
+    const old = before.object.get(key).?.object;
+    const new = after.object.get(key).?.object;
+    var entries = old.iterator();
+    while (entries.next()) |entry| {
+        const item = new.get(entry.key_ptr.*) orelse return true;
+        if (!eq(entry.value_ptr.string, item.string)) return true;
+    }
+    return false;
+}
+
+fn declarationChanged(before: ?Value, after: ?Value, key: []const u8) !bool {
+    const old_count = try declarationCount(before, key);
+    const new_count = try declarationCount(after, key);
+    if (old_count != new_count) return true;
+    if (old_count == null) return false;
+    const old = before.?.object.get(key).?.array.items;
+    const new = after.?.object.get(key).?.array.items;
+    for (old, new) |prior, current| if (!eq(prior.string, current.string)) return true;
+    return false;
+}
+
+/// Review two explicit manifests without applying anything. Maps ignore key
+/// order; extension/theme declarations retain order. Only literal Markdown
+/// selectors are set-compared. Unresolved selectors, version changes and
+/// matching declarations say nothing about installed files or safe execution.
+pub fn reviewManifestChange(gpa: Allocator, before: []const u8, after: []const u8) !ManifestChangeReview {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const old = try boundedManifest(a, before);
+    const new = try boundedManifest(a, after);
+    const dependency = try stringMapChanged(old.root, new.root, "dependencies");
+    const optional = try stringMapChanged(old.root, new.root, "optionalDependencies");
+    const peer = try stringMapChanged(old.root, new.root, "peerDependencies");
+    return .{
+        .identity = fieldChange(try manifestLabel(a, old.name), try manifestLabel(a, new.name)),
+        .version = fieldChange(try comparedVersion(a, old.root), try comparedVersion(a, new.root)),
+        .skills = try literalDelta(a, old.pi, new.pi, .skills),
+        .prompts = try literalDelta(a, old.pi, new.pi, .prompts),
+        .scripts_changed = try stringMapChanged(old.root, new.root, "scripts"),
+        .dependencies_changed = dependency or optional or peer,
+        .extensions_changed = try declarationChanged(old.pi, new.pi, "extensions"),
+        .themes_changed = try declarationChanged(old.pi, new.pi, "themes"),
+    };
+}
+
+pub const ManifestSnapshotOptions = struct {
+    category: Category,
+    supplied: []const []const u8 = &.{},
+    /// Proposed manifest bytes only; not a second path or file.
+    proposed: ?[]const u8 = null,
+};
+
+pub const ManifestSnapshot = struct {
+    inventory: FileInventoryReview,
+    proposed_change: ?ManifestChangeReview,
+};
+
+const manifest_leaf = "package.json";
+const manifest_chunk = 32 * 1024;
+
+fn checkManifestStat(metadata: Io.File.Stat) !void {
+    if (metadata.kind != .file) return error.PackageManifestNotRegular;
+    if (metadata.inode == 0 or metadata.nlink != 1) return error.PackageManifestUnstableIdentity;
+    if (metadata.size > max_bytes) return error.PackageManifestTooLarge;
+}
+
+fn sameManifestIdentity(expected: Io.File.Stat, actual: Io.File.Stat) bool {
+    return actual.kind == .file and expected.inode == actual.inode and expected.nlink == actual.nlink and
+        expected.size == actual.size and expected.mtime.toNanoseconds() == actual.mtime.toNanoseconds() and
+        expected.ctime.toNanoseconds() == actual.ctime.toNanoseconds();
+}
+
+fn snapshotManifestBytes(gpa: Allocator, io: Io, directory: Io.Dir) ![]u8 {
+    const named_before = directory.statFile(io, manifest_leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
+        error.IsDir, error.SymLinkLoop => return error.PackageManifestNotRegular,
+        else => return reason,
+    };
+    try checkManifestStat(named_before);
+    const handle = directory.openFile(io, manifest_leaf, .{
+        .mode = .read_only,
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |reason| switch (reason) {
+        error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.PackageManifestChanged,
+        else => return reason,
+    };
+    // Zig 0.16.0 Threaded opens no-follow files asynchronously on Windows
+    // but reports a synchronous File flag. Match only that native backend
+    // and keep the same handle, identity, and read policy.
+    const target = @import("builtin");
+    const file = if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) native: {
+        const threaded = Io.Threaded.global_single_threaded.io().vtable;
+        if (io.vtable.dirOpenFile != threaded.dirOpenFile or io.vtable.fileReadPositional != threaded.fileReadPositional)
+            break :native handle;
+        var adjusted = handle;
+        adjusted.flags.nonblocking = true;
+        break :native adjusted;
+    } else handle;
+    defer file.close(io);
+    if (!sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
+
+    const bytes = try gpa.alloc(u8, @intCast(named_before.size));
+    errdefer gpa.free(bytes);
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const part = bytes[offset..][0..@min(manifest_chunk, bytes.len - offset)];
+        if (try file.readPositionalAll(io, part, @intCast(offset)) != part.len) return error.PackageManifestChanged;
+        offset += part.len;
+        if (!sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
+    }
+    var eof: [1]u8 = undefined;
+    if (try file.readPositionalAll(io, &eof, named_before.size) != 0) return error.PackageManifestChanged;
+    const named_after = directory.statFile(io, manifest_leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
+        error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.PackageManifestChanged,
+        else => return reason,
+    };
+    if (!sameManifestIdentity(named_before, named_after) or
+        !sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
+    return bytes;
+}
+
+/// Snapshot the literal package.json inside a caller-owned directory handle.
+/// The caller closes the directory. This opens no other leaf and never
+/// lists, activates or installs anything. No file bytes or paths are returned.
+/// Symlinks, hard links and unsupported identities fail closed; bounds apply
+/// to bytes (plus one EOF probe), not an I/O deadline. This is not an atomic
+/// filesystem snapshot or a sandbox for a hostile directory or I/O backend.
+pub fn reviewManifestSnapshot(gpa: Allocator, io: Io, directory: Io.Dir, options: ManifestSnapshotOptions) !ManifestSnapshot {
+    if (options.supplied.len > max_inventory_files) return error.PackageInventoryTooLarge;
+    for (options.supplied) |key| try validateResourceKey(key);
+    if (options.proposed) |bytes| if (bytes.len > max_bytes) return error.PackageManifestTooLarge;
+
+    const bytes = try snapshotManifestBytes(gpa, io, directory);
+    defer gpa.free(bytes);
+    return .{
+        .inventory = try reviewFileInventory(gpa, bytes, options.category, options.supplied),
+        .proposed_change = if (options.proposed) |candidate| try reviewManifestChange(gpa, bytes, candidate) else null,
+    };
+}
+
 /// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
 /// paths, URL schemes, symlink components and unsupported glob constructs.
 fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
@@ -861,4 +1165,170 @@ test "package selector review distinguishes absent from explicitly empty categor
     try t.expect(explicit.explicit_pi and explicit.skills == null);
     try t.expectEqualDeep(SelectorCounts{}, explicit.prompts.?);
     try t.expectError(error.BadPackageManifest, inspectSelectors(t.allocator, "{\"pi\":{\"skills\":{}}}"));
+}
+
+test "package inventory preview reports only exact distinct supplied Markdown matches" {
+    const t = std.testing;
+    const a = t.allocator;
+    const manifest_bytes =
+        \\{"pi":{"prompts":["private/yes.md","private/yes.md","private/no.md","private/*.md","private/**/*.md",
+        \\ "../not-admitted.md",7,"private","private//yes.md"]}}
+    ;
+    const result = try reviewFileInventory(a, manifest_bytes, .prompts, &.{
+        "private/yes.md", "private/yes.md", "private/YES.md", "unrelated.md",
+    });
+    try t.expectEqual(.explicit_selectors, result.mode);
+    try t.expectEqual(3, result.supplied_unique);
+    try t.expectEqual(1, result.duplicate_supplied);
+    try t.expectEqual(1, result.literal_hits);
+    try t.expectEqual(1, result.literal_misses);
+    try t.expectEqualDeep(FileSelectorDiagnostics{
+        .duplicate_literals = 1,
+        .indeterminate = 3,
+        .unsupported = 1,
+        .unsafe = 1,
+        .malformed = 1,
+    }, result.selectors);
+    const text = try std.json.Stringify.valueAlloc(a, result, .{});
+    defer a.free(text);
+    try t.expect(std.mem.indexOf(u8, text, "private") == null);
+    try t.expect(std.mem.indexOf(u8, text, "unrelated") == null);
+    const folded = try reviewFileInventory(a, "{\"pi\":{\"prompts\":[\"one.md\"]}}", .prompts, &.{"ONE.md"});
+    try t.expect(folded.literal_hits == 0 and folded.literal_misses == 1);
+}
+
+test "package inventory preview preserves absence and empty declaration modes without discovering defaults" {
+    const t = std.testing;
+    const a = t.allocator;
+    const supplied: []const []const u8 = &.{"skills/known.md"};
+    const cases = [_]struct { bytes: []const u8, mode: FileSelectionMode }{
+        .{ .bytes = "{}", .mode = .conventional_default },
+        .{ .bytes = "{\"pi\":{\"prompts\":[]}}", .mode = .omitted_category },
+        .{ .bytes = "{\"pi\":{\"skills\":[]}}", .mode = .explicit_empty },
+    };
+    for (cases) |case| {
+        const result = try reviewFileInventory(a, case.bytes, .skills, supplied);
+        try t.expectEqual(case.mode, result.mode);
+        try t.expect(result.supplied_unique == 1 and result.literal_hits == 0 and result.literal_misses == 0);
+    }
+    try t.expectError(error.BadPackageManifest, reviewFileInventory(a, "{\"pi\":{\"skills\":{}}}", .skills, supplied));
+    try t.expectError(error.InvalidPackageResourcePath, reviewFileInventory(a, "{}", .skills, &.{"../not-a-key.md"}));
+    const over_limit = [_][]const u8{"valid.md"} ** (max_inventory_files + 1);
+    try t.expectError(error.PackageInventoryTooLarge, reviewFileInventory(a, "{}", .skills, &over_limit));
+}
+
+test "package update preview distinguishes material manifest change without returning private labels" {
+    const t = std.testing;
+    const a = t.allocator;
+    const before =
+        \\{"name":"owned-fixture","version":"1","scripts":{"first":"never-run-old","second":"never-run-same"},
+        \\ "dependencies":{"owned-range":"1"},"pi":{"skills":[],"prompts":["docs/old.md","docs/shared.md"],
+        \\ "extensions":["private-a"],"themes":[]}}
+    ;
+    const after =
+        \\{"name":"owned-fixture","version":"2","scripts":{"second":"never-run-same","first":"never-run-new"},
+        \\ "dependencies":{"owned-range":"1"},"optionalDependencies":{"another-private":"2"},
+        \\ "pi":{"prompts":["docs/shared.md","docs/new.md","docs/new.md","docs/*.md"],
+        \\ "extensions":["private-b"],"themes":[]}}
+    ;
+    const change = try reviewManifestChange(a, before, after);
+    try t.expectEqual(.unchanged, change.identity);
+    try t.expectEqual(.changed, change.version);
+    try t.expectEqual(.explicit_empty, change.skills.before_mode);
+    try t.expectEqual(.omitted_category, change.skills.after_mode);
+    try t.expectEqual(1, change.prompts.added_literals);
+    try t.expectEqual(1, change.prompts.removed_literals);
+    try t.expectEqual(1, change.prompts.after_selectors.duplicate_literals);
+    try t.expectEqual(1, change.prompts.after_selectors.indeterminate);
+    try t.expect(change.scripts_changed and change.dependencies_changed and change.extensions_changed and !change.themes_changed);
+    const report = try std.json.Stringify.valueAlloc(a, change, .{});
+    defer a.free(report);
+    for ([_][]const u8{ "owned-fixture", "never-run", "docs/", "owned-range", "private-a", "another-private" }) |label| {
+        try t.expect(std.mem.indexOf(u8, report, label) == null);
+    }
+    const reorder = try reviewManifestChange(a,
+        \\{"scripts":{"first":"a","second":"b"},"pi":{"prompts":["one.md","two.md"]}}
+    ,
+        \\{"pi":{"prompts":["two.md","one.md"]},"scripts":{"second":"b","first":"a"}}
+    );
+    try t.expect(!reorder.scripts_changed and !reorder.dependencies_changed and
+        reorder.prompts.added_literals == 0 and reorder.prompts.removed_literals == 0);
+    try t.expectError(error.BadPackageManifest, reviewManifestChange(a, "{}", "{\"scripts\":{\"invalid\":false}}"));
+}
+
+test "directory package snapshot reads the exact literal and returns only redacted reviews" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const existing =
+        \\{"name":"private-fixture-name","scripts":{"prepare":"never-run-this"},"pi":{"prompts":["private/a.md"]}}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_leaf, .data = existing });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "unrelated.json", .data = "not a valid manifest" });
+    const before = try tmp.dir.statFile(t.io, manifest_leaf, .{ .follow_symlinks = false });
+    const snapshot = try reviewManifestSnapshot(a, t.io, tmp.dir, .{
+        .category = .prompts,
+        .supplied = &.{"private/a.md"},
+        .proposed = "{\"name\":\"private-fixture-name\",\"pi\":{\"prompts\":[\"private/b.md\"]}}",
+    });
+    try t.expectEqual(.explicit_selectors, snapshot.inventory.mode);
+    try t.expect(snapshot.inventory.literal_hits == 1 and snapshot.inventory.literal_misses == 0);
+    const delta = snapshot.proposed_change orelse return error.MissingChangeReview;
+    try t.expect(delta.scripts_changed and delta.prompts.added_literals == 1 and delta.prompts.removed_literals == 1);
+    const redacted = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    defer a.free(redacted);
+    for ([_][]const u8{ "private/", "private-fixture-name", "never-run", "unrelated.json", manifest_leaf }) |marker| {
+        try t.expect(std.mem.indexOf(u8, redacted, marker) == null);
+    }
+    const without_proposal = try reviewManifestSnapshot(a, t.io, tmp.dir, .{ .category = .prompts });
+    try t.expect(without_proposal.proposed_change == null and without_proposal.inventory.literal_misses == 1);
+    const after = try tmp.dir.statFile(t.io, manifest_leaf, .{ .follow_symlinks = false });
+    try t.expect(sameManifestIdentity(before, after));
+    var changed = after;
+    changed.size += 1;
+    try t.expect(!sameManifestIdentity(before, changed));
+    changed = after;
+    changed.inode = 0;
+    try t.expect(!sameManifestIdentity(before, changed));
+}
+
+test "directory package snapshot refuses absent nonregular and oversized literals" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const options: ManifestSnapshotOptions = .{ .category = .skills };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other.json", .data = "{}" });
+    try t.expectError(error.FileNotFound, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options));
+    try tmp.dir.createDir(t.io, manifest_leaf, .default_dir);
+    try t.expectError(error.PackageManifestNotRegular, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options));
+    try tmp.dir.deleteDir(t.io, manifest_leaf);
+    {
+        const oversized = try tmp.dir.createFile(t.io, manifest_leaf, .{ .exclusive = true });
+        defer oversized.close(t.io);
+        try oversized.setLength(t.io, max_bytes + 1);
+    }
+    try t.expectError(error.PackageManifestTooLarge, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options));
+    const exact = try t.allocator.alloc(u8, max_bytes);
+    defer t.allocator.free(exact);
+    @memset(exact, ' ');
+    @memcpy(exact[0..2], "{}");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_leaf, .data = exact });
+    const boundary = try reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options);
+    try t.expectEqual(.conventional_default, boundary.inventory.mode);
+}
+
+test "directory package snapshot never follows the literal symbolic link" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "owned-target.json", .data = "{}" });
+    tmp.dir.symLink(t.io, "owned-target.json", manifest_leaf, .{}) catch |reason| {
+        // Windows may not grant creation of synthetic symbolic links.
+        if (@import("builtin").os.tag == .windows and
+            (reason == error.AccessDenied or reason == error.PermissionDenied or reason == error.FileSystem))
+            return error.SkipZigTest;
+        return reason;
+    };
+    try t.expectError(error.PackageManifestNotRegular, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, .{ .category = .skills }));
 }

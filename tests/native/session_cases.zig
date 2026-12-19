@@ -8,6 +8,7 @@ pub const cases = .{
     .{ "test_replay_partial_tool_branch_is_inert_and_completes_only_missing_links", partial },
     .{ "test_replay_unmatched_result_stops_before_a_provider_request", unmatched },
     .{ "test_labelled_tree_navigation_keeps_metadata_out_of_provider_context", branchesAndLabels },
+    .{ "test_reserved_tree_reviews_are_read_only_and_never_send_redirected_commands", treeReviewWithoutTerminal },
     .{ "test_label_clear_and_invalid_values_leave_tree_and_leaf_intact", labelClear },
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
@@ -153,6 +154,47 @@ fn timestampShape(ts: []const u8) !void {
     for (format, ts) |tag, byte| {
         try std.testing.expect(if (tag == '0') std.ascii.isDigit(byte) else byte == tag);
     }
+}
+
+fn treeReviewWithoutTerminal(ctx: *Case) !void {
+    const fixture = "tree-review-redirected.jsonl";
+    const source =
+        \\{"type":"header","id":"tree-review-redirected","cwd":".","tipId":"m5"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fixture root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"shared point"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"custom","customType":"hidden-review-type","content":"hidden-review-body","piZigLabel":"hidden-review-label"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"inactive review sibling"}
+        \\{"type":"message","id":"m5","parentId":"m2","role":"user","content":"active-only review marker"}
+        \\{"type":"message","id":"m6","parentId":null,"role":"custom","content":"independent review branch"}
+        \\
+    ;
+    try ctx.write(fixture, source);
+    try ctx.write("answers.json", "[{\"content\":\"unexpected branch-review model call\"}]");
+    try ctx.write("tree-preview.md", "foreign template must not shadow preview");
+    try ctx.write("tree-summary.md", "foreign template must not shadow summary");
+    const output = try ctx.pi(&.{
+        "-i",                "--session",                     fixture,             "--no-tools",
+        "--prompt-template", try ctx.path("tree-preview.md"), "--prompt-template", try ctx.path("tree-summary.md"),
+    }, .{
+        .input = "/tree-preview m4\n/tree-preview m1\n/tree-preview m5\n/tree-preview m6\n" ++
+            "/tree-preview M5\n/tree-preview\tm4\n/tree-preview\u{a0}m4\n/tree-preview m4\n" ++
+            "/tree-summary m4\n/tree-summary\tm4\n/tree-summary\u{3000}m4\n/quit\n",
+    });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output.stdout, "Branch preview: other branch; retain 2, leave 1, enter 2. Nothing changed."));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output.stdout, "Usage: /tree-preview <entry-id>"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output.stdout, "TreeSummaryRequiresLocalFullscreen"));
+    for ([_][]const u8{
+        "Branch preview: earlier point; retain 1, leave 2, enter 0. Nothing changed.",
+        "Branch preview: current tip; retain 3, leave 0, enter 0. Nothing changed.",
+        "Branch preview: separate root; retain 0, leave 3, enter 1. Nothing changed.",
+        "Unknown entry. Use /tree to list entry IDs.",
+    }) |line| try Case.contains(output.stdout, line);
+    for ([_][]const u8{
+        "hidden-review-type",               "hidden-review-body",      "hidden-review-label",     "inactive review sibling",
+        "independent review branch",        "Local outgoing excerpt:", "Show one local excerpt?", "unexpected branch-review model call",
+        "foreign template must not shadow",
+    }) |marker| try Case.absent(output.stdout, marker);
+    try std.testing.expectEqualStrings(source, try ctx.read(fixture));
 }
 
 fn branchesAndLabels(ctx: *Case) !void {

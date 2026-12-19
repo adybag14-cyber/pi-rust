@@ -52,6 +52,12 @@ pub const McpMigrationSource = mcp_config.MigrationSource;
 pub const McpMigrationSnapshot = mcp_config.MigrationSnapshot;
 pub const inspectMcpMigration = mcp_config.inspectMigration;
 
+/// Counts-only SDK observation of a stateless, explicitly allowed local
+/// MCP test service. It never executes a template, reads content or adds tools.
+pub const McpResourceTemplateProbe = mcp_config.ResourceTemplateProbe;
+pub const McpResourceTemplateSummary = mcp_config.ResourceTemplateSummary;
+pub const summarizeMcpResourceTemplates = mcp_config.summarizeResourceTemplates;
+
 /// Inert summary of one caller-supplied package.json. No path or registry.
 const packages = @import("coding_agent/packages.zig");
 pub const PackageManifestSummary = packages.ManifestSummary;
@@ -249,6 +255,9 @@ pub const NativeExtension = struct {
     /// Requires an explicit v2 session-transitions interest. This callback sees
     /// completed structural changes only and cannot veto or amend a session.
     observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void = null,
+    /// Requires the v2 read-execution interest. This synchronous callback
+    /// cannot grant a read; keep context alive and do not reenter the session.
+    observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void = null,
 };
 
 /// Redacted summary of a prompt that entered the engine. No error details,
@@ -258,6 +267,7 @@ pub const NativePromptOutcome = enum { succeeded, aborted, failed };
 /// Ordered structural milestones during one SDK prompt. An entry mark is
 /// not a disk persistence guarantee. No message, token, path, tool name,
 /// argument, identifier, response code, timing or provider material.
+/// The legacy tool_started mark is preflight, not proof a tool ran.
 pub const NativePromptActivity = enum {
     prompt_started,
     user_entry,
@@ -300,6 +310,11 @@ pub const NativeSessionChange = enum {
     compacted,
 };
 
+/// Paired start and return from the existing bounded file reader after
+/// authorization and parameter/path checks. A failed I/O attempt also returns
+/// a finish mark. Arguments, paths, bytes and success/error are not reported.
+pub const NativeReadExecution = agent.tools.ReadExecution;
+
 pub const NativeLifecycleEvent = struct {
     /// Borrowed for this call only. No session identifiers, prompts, paths,
     /// provider details or tools are available through this API.
@@ -307,7 +322,7 @@ pub const NativeLifecycleEvent = struct {
     kind: enum { session_start, shutdown },
 };
 
-const NativeInterest = enum { lifecycle, prompt_outcomes, prompt_activity, session_transitions };
+const NativeInterest = enum { lifecycle, prompt_outcomes, prompt_activity, session_transitions, read_execution };
 const NativeInterests = std.enums.EnumSet(NativeInterest);
 
 fn nativeInterestName(name: []const u8) ?NativeInterest {
@@ -315,6 +330,7 @@ fn nativeInterestName(name: []const u8) ?NativeInterest {
     if (std.mem.eql(u8, name, "prompt-outcomes")) return .prompt_outcomes;
     if (std.mem.eql(u8, name, "prompt-activity")) return .prompt_activity;
     if (std.mem.eql(u8, name, "session-transitions")) return .session_transitions;
+    if (std.mem.eql(u8, name, "read-execution")) return .read_execution;
     return null;
 }
 
@@ -334,7 +350,7 @@ fn manifestInterests(decoded: std.json.Value, version: i64) !NativeInterests {
         },
         2 => {
             const interests = decoded.object.get("capabilities") orelse return error.InvalidNativeExtensionManifest;
-            if (interests != .array or interests.array.items.len == 0 or interests.array.items.len > 4)
+            if (interests != .array or interests.array.items.len == 0 or interests.array.items.len > std.meta.fields(NativeInterest).len)
                 return error.InvalidNativeExtensionManifest;
             for (interests.array.items) |item| {
                 if (item != .string) return error.InvalidNativeExtensionManifest;
@@ -357,6 +373,7 @@ const NativeExtensionLease = struct {
     observe_prompt: ?*const fn (?*anyopaque, NativePromptOutcome) void,
     observe_activity: ?*const fn (?*anyopaque, NativePromptActivity) void,
     observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void,
+    observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -374,7 +391,8 @@ const NativeExtensionLease = struct {
         const flags = try manifestInterests(decoded, version.integer);
         if (flags.contains(.prompt_outcomes) != (extension.observe_prompt != null) or
             flags.contains(.prompt_activity) != (extension.observe_activity != null) or
-            flags.contains(.session_transitions) != (extension.observe_session != null))
+            flags.contains(.session_transitions) != (extension.observe_session != null) or
+            flags.contains(.read_execution) != (extension.observe_read_execution != null))
             return error.NativeExtensionNotAuthorized;
         return .{
             .id = try a.dupe(u8, extension.id),
@@ -383,6 +401,7 @@ const NativeExtensionLease = struct {
             .observe_prompt = extension.observe_prompt,
             .observe_activity = extension.observe_activity,
             .observe_session = extension.observe_session,
+            .observe_read_execution = extension.observe_read_execution,
         };
     }
 
@@ -1054,6 +1073,11 @@ pub const AgentSession = struct {
         var config = self.config;
         config.inbox = &self.queue;
         config.input_images = images;
+        if (self.native_extension) |extension| {
+            if (extension.observe_read_execution) |callback| {
+                config.read_execution = .{ .context = extension.context, .receive = callback };
+            }
+        }
         var delivery = Delivery{ .session = self, .local = listener };
         const activity = if (self.native_extension) |extension| extension.observe_activity != null else false;
         const observing = listener != null or self.observers.items.len != 0 or activity;
@@ -3446,6 +3470,230 @@ test "trusted SDK activity is ordered redacted and cannot enable a tool" {
     try t.expect(tape.lifecycle.exact);
     try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
     try t.expectEqual(.shutdown, tape.lifecycle.sequence[1]);
+}
+
+test "native read execution requires a matching inert v2 interest" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn lifecycle(ctx: ?*anyopaque, _: NativeLifecycleEvent) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+
+        fn execution(_: ?*anyopaque, _: NativeReadExecution) void {}
+    };
+    const manifest = "{\"id\":\"owned.read\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}";
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator, "[]");
+    defer mock.deinit(t.allocator);
+    var calls: usize = 0;
+    var options: Options = .{
+        .client = mock.client(),
+        .native_extension = .{
+            .id = "owned.read",
+            .manifest = manifest,
+            .context = &calls,
+            .receive = Fixture.lifecycle,
+        },
+    };
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(t.allocator, t.io, options));
+    options.native_extension.?.observe_read_execution = Fixture.execution;
+    options.native_extension.?.manifest = "{\"id\":\"owned.read\",\"version\":1,\"capability\":\"lifecycle\"}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(t.allocator, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"owned.read\",\"version\":2,\"capabilities\":[\"read-execution\"]}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(t.allocator, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"owned.read\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\",\"read-execution\"]}";
+    try t.expectError(error.InvalidNativeExtensionManifest, createAgentSession(t.allocator, t.io, options));
+    try t.expectEqual(@as(usize, 0), calls);
+
+    options.native_extension.?.manifest = manifest;
+    {
+        var session = try createAgentSession(t.allocator, t.io, options);
+        defer session.deinit();
+        try t.expectEqual(@as(usize, 1), calls);
+        try t.expectEqual(@as(usize, 0), session.state().active_tools.count());
+    }
+    try t.expectEqual(@as(usize, 2), calls);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "native read execution brackets admitted file attempts but not denial or malformed input" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Tape = struct {
+        want: []const NativeReadExecution,
+        phase: enum { idle, called, settled } = .idle,
+        seen: usize = 0,
+        clean: bool = true,
+        owner: ?*AgentSession = null,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn execution(ctx: ?*anyopaque, kind: NativeReadExecution) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.phase != .called or self.seen >= self.want.len or self.want[self.seen] != kind) {
+                self.clean = false;
+                return;
+            }
+            self.seen += 1;
+            if (self.owner.?.detachNativeExtension()) |_| {
+                self.clean = false;
+            } else |err| {
+                if (err != error.AgentBusy) self.clean = false;
+            }
+        }
+
+        fn event(ctx: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (value.kind) {
+                .tool_call => {
+                    if (self.phase != .idle or self.seen != 0) self.clean = false;
+                    self.phase = .called;
+                },
+                .tool_result => {
+                    if (self.phase != .called or self.seen != self.want.len) self.clean = false;
+                    self.phase = .settled;
+                },
+                else => {},
+            }
+        }
+    };
+    const Case = struct {
+        args: []const u8,
+        last: []const u8,
+        allowed: bool = true,
+        failed: bool = false,
+        observed: bool = false,
+        check_detach: bool = false,
+
+        fn steps(comptime self: @This(), comptime call_id: []const u8) []const u8 {
+            const tools = if (self.allowed) "[\"read\"]" else "[]";
+            const failed = if (self.failed) "true" else "false";
+            return "{\"expect\":{\"tools\":" ++ tools ++
+                "},\"tool_calls\":[{\"id\":\"" ++ call_id ++ "\",\"name\":\"read\",\"arguments\":" ++ self.args ++ "}]}" ++
+                ",{\"content\":\"fixture done\",\"expect\":{\"last_tool_call_id\":\"" ++ call_id ++
+                "\",\"last_contains\":\"" ++ self.last ++ "\",\"last_is_error\":" ++ failed ++ "}}";
+        }
+    };
+    const cases = [_]Case{
+        .{ .args = "{\"path\":\"owned.txt\"}", .last = "fictional fixture bytes", .observed = true, .check_detach = true },
+        .{ .args = "{\"path\":\"owned.txt\"}", .last = "tool disabled: read", .allowed = false, .failed = true },
+        .{ .args = "{\"path\":7}", .last = "invalid parameters", .failed = true },
+        .{ .args = "{\"path\":\"\"}", .last = "missing path", .failed = true },
+        .{ .args = "{\"path\":\"owned.txt\",\"offset\":0}", .last = "ExpectedPositiveLineNumber", .failed = true },
+        .{ .args = "{\"path\":\"owned.txt\",\"limit\":0}", .last = "ExpectedPositiveLineNumber", .failed = true },
+        .{ .args = "{\"path\":\"owned.txt\",\"offset\":9}", .last = "beyond end of file", .failed = true, .observed = true },
+    };
+    var temporary = t.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.writeFile(t.io, .{ .sub_path = "owned.txt", .data = "fictional fixture bytes\n" });
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path[0..try temporary.dir.realPath(t.io, &path)];
+    inline for (cases) |case| {
+        const script = comptime "[" ++ case.steps("read-first") ++
+            (if (case.check_detach) "," ++ case.steps("read-detached") else "") ++ "]";
+        var mock = try ai.mock.MockModel.loadFromJson(a, script);
+        defer mock.deinit(a);
+        var tape: Tape = .{ .want = if (case.observed) &.{ .started, .finished } else &.{} };
+        var session = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .cwd = dir,
+            .tools = if (case.allowed) &.{.read} else &.{},
+            .native_extension = .{
+                .id = "owned.read",
+                .manifest = "{\"id\":\"owned.read\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+                .context = &tape,
+                .receive = Tape.lifecycle,
+                .observe_read_execution = Tape.execution,
+            },
+        });
+        defer session.deinit();
+        tape.owner = &session;
+        const listener: Listener = .{ .context = &tape, .receive = Tape.event };
+        var result = try session.prompt("Read only the owned synthetic fixture", listener);
+        defer result.deinit(a);
+        try t.expectEqualStrings("fixture done", result.final_text);
+        try t.expect(tape.clean and tape.phase == .settled and tape.seen == tape.want.len);
+        try t.expectEqual(case.allowed, session.state().active_tools.contains(.read));
+
+        if (case.check_detach) {
+            try t.expect(try session.detachNativeExtension());
+            tape.want = &.{};
+            tape.phase = .idle;
+            tape.seen = 0;
+            var after = try session.prompt("Read the same fixture after detach", listener);
+            defer after.deinit(a);
+            try t.expectEqualStrings("fixture done", after.final_text);
+            try t.expect(tape.clean and tape.phase == .settled and tape.seen == 0);
+            try t.expect(session.state().active_tools.contains(.read));
+        }
+        try t.expectEqual(@as(usize, if (case.check_detach) 4 else 2), mock.index);
+    }
+}
+
+test "native SDK read execution reports no marks for a granted but aborted call" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Witness = struct {
+        owner: ?*AgentSession = null,
+        calls: usize = 0,
+        results: usize = 0,
+        executions: usize = 0,
+        abort_accepted: bool = false,
+        rejected: bool = false,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn execution(ctx: ?*anyopaque, _: NativeReadExecution) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.executions += 1;
+        }
+
+        fn receive(ctx: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (event.kind) {
+                .tool_call => {
+                    self.calls += 1;
+                    self.abort_accepted = self.owner.?.abort();
+                },
+                .tool_result => {
+                    self.results += 1;
+                    self.rejected = event.is_error and std.mem.eql(u8, event.text, "Aborted before execution");
+                },
+                else => {},
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "owned-abort.txt", .data = "fictional granted read fixture\n" });
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path[0..try tmp.dir.realPath(t.io, &path)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"expect":{"tools":["read"]},"tool_calls":[{"id":"owned-abort","name":"read","arguments":{"path":"owned-abort.txt"}}]}]
+    );
+    defer mock.deinit(a);
+    var witness: Witness = .{};
+    var session = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .cwd = cwd,
+        .tools = &.{.read},
+        .native_extension = .{
+            .id = "owned.read-abort",
+            .manifest = "{\"id\":\"owned.read-abort\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+            .context = &witness,
+            .receive = Witness.lifecycle,
+            .observe_read_execution = Witness.execution,
+        },
+    });
+    defer session.deinit();
+    witness.owner = &session;
+    try t.expectError(error.Aborted, session.prompt("Abort the owned fixture before execution", .{ .context = &witness, .receive = Witness.receive }));
+    try t.expect(witness.abort_accepted and witness.rejected);
+    try t.expectEqual(@as(usize, 1), witness.calls);
+    try t.expectEqual(@as(usize, 1), witness.results);
+    try t.expectEqual(@as(usize, 0), witness.executions);
+    try t.expectEqual(@as(usize, 1), mock.index);
+    try t.expect(session.state().active_tools.contains(.read));
 }
 
 test "native session observation flags are explicit independent and bounded" {

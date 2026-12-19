@@ -91,6 +91,8 @@ pub const AgentConfig = struct {
     mutation_queue: ?*@import("mutations.zig").Queue = null,
     /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
     fuzzy_edits: bool = false,
+    /// Observes an already enabled built-in read only; never changes the filter.
+    read_execution: ?tools.ReadExecutionObserver = null,
     verbose: bool = false,
     stream: bool = false,
     api: ?[]const u8 = null,
@@ -537,7 +539,16 @@ pub fn run(
             };
         }
 
-        const tool_ctx = tools.ToolContext{ .gpa = gpa, .io = io, .cwd = cwd, .shell_env = config.shell_env, .tool_home = config.tool_home, .mutation_queue = config.mutation_queue, .fuzzy_edits = config.fuzzy_edits };
+        const tool_ctx: tools.ToolContext = .{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .shell_env = config.shell_env,
+            .tool_home = config.tool_home,
+            .mutation_queue = config.mutation_queue,
+            .fuzzy_edits = config.fuzzy_edits,
+            .read_execution = config.read_execution,
+        };
         for (response.tool_calls) |tc| {
             emit(on_event, event_ctx, .{ .kind = .tool_call, .name = tc.name, .id = tc.id, .text = tc.arguments });
 

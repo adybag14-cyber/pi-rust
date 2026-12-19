@@ -162,6 +162,20 @@ fn validateMcp(a: std.mem.Allocator) !void {
         result.servers[0].scope != .user) return error.McpConfigScope;
 }
 
+fn validateMcpTemplateAdmission(a: std.mem.Allocator) !void {
+    const data =
+        \\{"mcpServers":{"owned":{"url":"http://127.0.0.1:8034/mcp","headers":{"X-Private":"fictional-not-sent"}}}}
+    ;
+    // A deliberately nonfunctional I/O backend makes the archived negative
+    // witness incapable of connecting, even if the admission gate regresses.
+    const target: sdk.McpResourceTemplateProbe = .{ .configuration = data, .name = "owned", .port = 8034 };
+    if (sdk.summarizeMcpResourceTemplates(a, std.Io.failing, target)) |_| {
+        return error.UnexpectedTemplateAdmission;
+    } else |err| {
+        if (err != error.McpProbeNotPermitted) return err;
+    }
+}
+
 fn validatePackage(a: std.mem.Allocator) !void {
     const fixture = "{\"name\":\"inert\",\"scripts\":{\"install\":\"NEVER-RUN\"},\"pi\":{\"prompts\":[]}}";
     var input = fixture.*;
@@ -244,13 +258,64 @@ const NativeSessionHook = struct {
     }
 };
 
+const NativeReadHook = struct {
+    phase: enum { waiting, active, closed, invalid } = .waiting,
+    marks: usize = 0,
+
+    fn lifecycle(ctx: ?*anyopaque, value: sdk.NativeLifecycleEvent) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (!eq(u8, value.extension_id, "archive.read-hook")) {
+            self.phase = .invalid;
+            return;
+        }
+        self.phase = switch (value.kind) {
+            .session_start => if (self.phase == .waiting) .active else .invalid,
+            .shutdown => if (self.phase == .active) .closed else .invalid,
+        };
+    }
+
+    fn execution(ctx: ?*anyopaque, _: sdk.NativeReadExecution) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.marks += 1;
+    }
+
+    fn verify(init: std.process.Init) !void {
+        var hook: NativeReadHook = .{};
+        var mock = try pi.ai.mock.MockModel.loadFromJson(init.gpa,
+            \\[{"expect":{"tools":[]},"tool_calls":[{"id":"blocked","name":"read","arguments":{"path":"not-read.txt"}}]},
+            \\ {"content":"denied","expect":{"tools":[],"last_is_error":true,"last_contains":"tool disabled: read"}}]
+        );
+        defer mock.deinit(init.gpa);
+        {
+            var session = try sdk.createAgentSession(init.gpa, init.io, .{
+                .client = mock.client(),
+                .native_extension = .{
+                    .id = "archive.read-hook",
+                    .manifest = "{\"id\":\"archive.read-hook\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+                    .context = &hook,
+                    .receive = lifecycle,
+                    .observe_read_execution = execution,
+                },
+            });
+            defer session.deinit();
+            var result = try session.prompt("Owned offline tool-denial fixture", null);
+            defer result.deinit(init.gpa);
+            if (!eq(u8, result.final_text, "denied") or hook.phase != .active or hook.marks != 0)
+                return error.NativeReadObservationGrantedTool;
+        }
+        if (hook.phase != .closed or hook.marks != 0) return error.NativeReadObservationScope;
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
     try validateMigration(init.gpa);
     try validateMcp(init.gpa);
+    try validateMcpTemplateAdmission(init.gpa);
     try validatePassivePreflights(init.gpa);
     try validatePackage(init.gpa);
     try NativeHook.verify(init);
     try NativeSessionHook.verify(init);
+    try NativeReadHook.verify(init);
     try std.Io.File.stdout().writeStreamingAll(init.io, "Independent archive SDK contract passed\n");
 }

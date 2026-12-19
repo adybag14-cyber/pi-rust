@@ -1,6 +1,25 @@
 //! Provider catalog and API key resolution from environment.
 const std = @import("std");
 const config = @import("../config.zig");
+const ant_ling = @import("ant_ling.zig");
+
+pub const AmbientCredentialNames = struct {
+    primary: []const u8,
+    legacy_environment: []const []const u8 = &.{},
+};
+
+pub const CredentialNames = union(enum) {
+    ambient: AmbientCredentialNames,
+    named_environment_only: []const u8,
+    none,
+
+    pub fn profileName(self: CredentialNames) ?[]const u8 {
+        return switch (self) {
+            .ambient => |names| names.primary,
+            .named_environment_only, .none => null,
+        };
+    }
+};
 
 pub const Provider = enum {
     openai,
@@ -20,6 +39,7 @@ pub const Provider = enum {
     xiaomi,
     baseten,
     minimax,
+    ant_ling,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -38,6 +58,7 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "xiaomi")) return .xiaomi;
         if (std.mem.eql(u8, s, "baseten")) return .baseten;
         if (std.mem.eql(u8, s, "minimax")) return .minimax;
+        if (std.mem.eql(u8, s, ant_ling.provider_name)) return .ant_ling;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -60,15 +81,39 @@ pub const Provider = enum {
             .xiaomi => "xiaomi",
             .baseten => "baseten",
             .minimax => "minimax",
+            .ant_ling => ant_ling.provider_name,
             .mock => "mock",
         };
     }
 
-    /// New first-party chat clients must opt in and use only their own
-    /// ambient credential. This does not describe generic custom endpoints.
+    pub fn credentialNames(self: Provider) CredentialNames {
+        return switch (self) {
+            .openai => .{ .ambient = .{ .primary = config.ENV_OPENAI_KEY } },
+            .anthropic => .{ .ambient = .{ .primary = config.ENV_ANTHROPIC_KEY } },
+            .google => .{ .ambient = .{ .primary = config.ENV_GOOGLE_KEY, .legacy_environment = &.{config.ENV_GEMINI_KEY} } },
+            .deepseek => .{ .ambient = .{ .primary = config.ENV_DEEPSEEK_KEY } },
+            .cerebras => .{ .ambient = .{ .primary = config.ENV_CEREBRAS_KEY } },
+            .nvidia => .{ .ambient = .{ .primary = config.ENV_NVIDIA_KEY } },
+            .openrouter => .{ .ambient = .{ .primary = config.ENV_OPENROUTER_KEY } },
+            .xai => .{ .ambient = .{ .primary = config.ENV_XAI_KEY } },
+            .huggingface => .{ .ambient = .{ .primary = config.ENV_HF_TOKEN } },
+            .fireworks => .{ .ambient = .{ .primary = config.ENV_FIREWORKS_KEY } },
+            .together => .{ .ambient = .{ .primary = config.ENV_TOGETHER_KEY } },
+            .vercel_ai_gateway => .{ .ambient = .{ .primary = config.ENV_AI_GATEWAY_KEY } },
+            .opencode => .{ .ambient = .{ .primary = config.ENV_OPENCODE_KEY } },
+            .xiaomi => .{ .ambient = .{ .primary = config.ENV_XIAOMI_KEY } },
+            .baseten => .{ .ambient = .{ .primary = config.ENV_BASETEN_KEY } },
+            .minimax => .{ .ambient = .{ .primary = config.ENV_MINIMAX_KEY } },
+            .ant_ling => .{ .named_environment_only = ant_ling.credential_env },
+            .mock => .none,
+        };
+    }
+
+    /// Text-only first-party routes use their own credential policy.
+    /// This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax, .ant_ling => true,
             else => false,
         };
     }
@@ -86,6 +131,11 @@ pub const ModelInfo = struct {
     provider: Provider,
     id: []const u8,
     display: []const u8,
+};
+
+pub const ant_ling_models = [_]ModelInfo{
+    .{ .provider = .ant_ling, .id = ant_ling.TextModel.ling_3_2_flash.id(), .display = "Ling 3.2 Flash (Ant Ling text route)" },
+    .{ .provider = .ant_ling, .id = ant_ling.TextModel.ling_3_2_air.id(), .display = "Ling 3.2 Air (Ant Ling text route)" },
 };
 
 /// Built-in presets are not a claim of API entitlement. Additional custom IDs
@@ -127,33 +177,30 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .baseten, .id = "meta-models/muse-spark-open", .display = "Muse Spark Open (Baseten text route)" },
     .{ .provider = .minimax, .id = "MiniMax-M4", .display = "MiniMax M4 (Global text route)" },
     .{ .provider = .minimax, .id = "MiniMax-M3.1-Flash", .display = "MiniMax M3.1 Flash (Global text route)" },
-};
+} ++ ant_ling_models;
 
 /// Resolve API key for a provider from explicit key or environment.
 pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const std.process.Environ.Map) ?[]const u8 {
-    if (explicit) |k| return k;
-    // The new first-party route never takes an ambient generic or other
-    // provider's key. Explicit CLI credentials remain explicit.
-    if (!provider.scopedText()) if (environ.get(config.ENV_API_KEY)) |k| return k;
-    return switch (provider) {
-        .openai => environ.get(config.ENV_OPENAI_KEY),
-        .anthropic => environ.get(config.ENV_ANTHROPIC_KEY),
-        .google => environ.get(config.ENV_GOOGLE_KEY) orelse environ.get(config.ENV_GEMINI_KEY),
-        .deepseek => environ.get(config.ENV_DEEPSEEK_KEY),
-        .cerebras => environ.get(config.ENV_CEREBRAS_KEY),
-        .nvidia => environ.get(config.ENV_NVIDIA_KEY),
-        .openrouter => environ.get(config.ENV_OPENROUTER_KEY),
-        .xai => environ.get(config.ENV_XAI_KEY),
-        .huggingface => environ.get(config.ENV_HF_TOKEN),
-        .fireworks => environ.get(config.ENV_FIREWORKS_KEY),
-        .together => environ.get(config.ENV_TOGETHER_KEY),
-        .vercel_ai_gateway => environ.get(config.ENV_AI_GATEWAY_KEY),
-        .opencode => environ.get(config.ENV_OPENCODE_KEY),
-        .xiaomi => environ.get(config.ENV_XIAOMI_KEY),
-        .baseten => environ.get(config.ENV_BASETEN_KEY),
-        .minimax => environ.get(config.ENV_MINIMAX_KEY),
-        .mock => null,
+    if (explicit) |key| return key;
+    const names = provider.credentialNames();
+    switch (names) {
+        .named_environment_only => return null,
+        else => {},
+    }
+    if (!provider.scopedText()) if (environ.get(config.ENV_API_KEY)) |key| return key;
+    return ambientCredential(names, environ);
+}
+
+fn ambientCredential(credential: CredentialNames, environ: *const std.process.Environ.Map) ?[]const u8 {
+    const names = switch (credential) {
+        .ambient => |names| names,
+        .named_environment_only, .none => return null,
     };
+    if (environ.get(names.primary)) |key| return key;
+    for (names.legacy_environment) |name| {
+        if (environ.get(name)) |key| return key;
+    }
+    return null;
 }
 
 pub fn resolveProvider(explicit: ?[]const u8, environ: *const std.process.Environ.Map) Provider {
@@ -161,12 +208,16 @@ pub fn resolveProvider(explicit: ?[]const u8, environ: *const std.process.Enviro
         if (Provider.fromString(p)) |prov| return prov;
     }
     if (environ.get(config.ENV_PROVIDER)) |p| {
-        if (Provider.fromString(p)) |prov| return prov;
+        if (Provider.fromString(p)) |prov| {
+            switch (prov.credentialNames()) {
+                .named_environment_only => {},
+                else => return prov,
+            }
+        }
     }
-    // Prefer whichever key is set
-    if (environ.get(config.ENV_OPENAI_KEY) != null) return .openai;
-    if (environ.get(config.ENV_ANTHROPIC_KEY) != null) return .anthropic;
-    if (environ.get(config.ENV_GOOGLE_KEY) != null or environ.get(config.ENV_GEMINI_KEY) != null) return .google;
+    for ([_]Provider{ .openai, .anthropic, .google }) |candidate| {
+        if (ambientCredential(candidate.credentialNames(), environ) != null) return candidate;
+    }
     return .openai;
 }
 
@@ -192,6 +243,7 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .xiaomi => "mimo-v2.6-pro",
         .baseten => "openai/gpt-oss-120b",
         .minimax => "MiniMax-M4",
+        .ant_ling => ant_ling.TextModel.ling_3_2_flash.id(),
         .mock => "mock",
     };
 }
@@ -214,6 +266,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .xiaomi => "https://api.xiaomimimo.com/v1",
         .baseten => "https://inference.baseten.co/v1",
         .minimax => "https://api.minimax.io/v1",
+        .ant_ling => ant_ling.base_url,
         .mock => "",
     };
 }
@@ -390,4 +443,153 @@ test "MiniMax Global text credentials are not accepted from its other region" {
     try t.expectEqual(Provider.openai, resolveProvider(null, &env));
     try t.expect(Provider.minimax.scopedTextChat() and !Provider.minimax.scopedTextResponses());
     try t.expectEqualStrings("https://api.minimax.io/v1", defaultBaseUrl(.minimax));
+}
+
+test "native Ant Ling never selects or reads its credential from ambient state" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_ANT_LING_KEY, "fixture-ant-ling-marker");
+    try env.put(config.ENV_API_KEY, "fixture-generic");
+    try env.put(config.ENV_OPENAI_KEY, "fixture-openai");
+    try env.put(config.ENV_PROVIDER, "ant-ling");
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expectEqual(Provider.ant_ling, resolveProvider("ant-ling", &env));
+    try t.expect(Provider.fromString("ANT-LING") == null);
+    try t.expect(resolveApiKey(.ant_ling, null, &env) == null);
+    try t.expectEqualStrings("fixture-generic", resolveApiKey(.openai, null, &env).?);
+    try t.expectEqualStrings("Ling-3.2-flash", defaultModel(.ant_ling));
+    try t.expectEqualStrings(ant_ling.base_url, defaultBaseUrl(.ant_ling));
+}
+
+test "provider credential policy table preserves the sixteen established canonical names" {
+    const t = std.testing;
+    const expected = [_]struct {
+        provider: Provider,
+        primary: ?[]const u8,
+        legacy: ?[]const u8 = null,
+        named_only: bool = false,
+    }{
+        .{ .provider = .openai, .primary = "OPENAI_API_KEY" },
+        .{ .provider = .anthropic, .primary = "ANTHROPIC_API_KEY" },
+        .{ .provider = .google, .primary = "GOOGLE_API_KEY", .legacy = "GEMINI_API_KEY" },
+        .{ .provider = .mock, .primary = null },
+        .{ .provider = .deepseek, .primary = "DEEPSEEK_API_KEY" },
+        .{ .provider = .cerebras, .primary = "CEREBRAS_API_KEY" },
+        .{ .provider = .nvidia, .primary = "NVIDIA_API_KEY" },
+        .{ .provider = .openrouter, .primary = "OPENROUTER_API_KEY" },
+        .{ .provider = .xai, .primary = "XAI_API_KEY" },
+        .{ .provider = .huggingface, .primary = "HF_TOKEN" },
+        .{ .provider = .fireworks, .primary = "FIREWORKS_API_KEY" },
+        .{ .provider = .together, .primary = "TOGETHER_API_KEY" },
+        .{ .provider = .vercel_ai_gateway, .primary = "AI_GATEWAY_API_KEY" },
+        .{ .provider = .opencode, .primary = "OPENCODE_API_KEY" },
+        .{ .provider = .xiaomi, .primary = "XIAOMI_API_KEY" },
+        .{ .provider = .baseten, .primary = "BASETEN_API_KEY" },
+        .{ .provider = .minimax, .primary = "MINIMAX_API_KEY" },
+        .{ .provider = .ant_ling, .primary = "ANT_LING_API_KEY", .named_only = true },
+    };
+    try t.expectEqual(std.meta.fields(Provider).len, expected.len);
+    var used: std.StringHashMap(void) = .init(t.allocator);
+    defer used.deinit();
+    for (expected, 0..) |row, i| {
+        for (expected[0..i]) |prior| try t.expect(prior.provider != row.provider);
+        try t.expectEqual(row.provider, Provider.fromString(row.provider.name()).?);
+        const policy = row.provider.credentialNames();
+        const canonical: ?[]const u8 = switch (policy) {
+            .ambient => |names| declared: {
+                try t.expect(!row.named_only);
+                try t.expectEqualStrings(row.primary.?, policy.profileName().?);
+                if (row.legacy) |alias| {
+                    try t.expectEqual(@as(usize, 1), names.legacy_environment.len);
+                    try t.expectEqualStrings(alias, names.legacy_environment[0]);
+                    try t.expect(!(try used.getOrPut(alias)).found_existing);
+                    try t.expect(!std.mem.eql(u8, alias, config.ENV_API_KEY));
+                } else try t.expectEqual(@as(usize, 0), names.legacy_environment.len);
+                var env = std.process.Environ.Map.init(t.allocator);
+                defer env.deinit();
+                try env.put(names.primary, "sentinel-native");
+                try t.expect(std.mem.eql(u8, resolveApiKey(row.provider, null, &env).?, "sentinel-native"));
+                if (row.provider.scopedText()) {
+                    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+                    try env.put(config.ENV_API_KEY, "sentinel-generic");
+                    try t.expect(std.mem.eql(u8, resolveApiKey(row.provider, null, &env).?, "sentinel-native"));
+                    _ = env.swapRemove(names.primary);
+                    try t.expect(resolveApiKey(row.provider, null, &env) == null);
+                }
+                break :declared names.primary;
+            },
+            .named_environment_only => |name| declared: {
+                try t.expect(row.named_only and row.legacy == null);
+                try t.expect(policy.profileName() == null);
+                break :declared name;
+            },
+            .none => declared: {
+                try t.expect(!row.named_only and row.legacy == null);
+                try t.expect(policy.profileName() == null);
+                break :declared null;
+            },
+        };
+        if (row.primary) |expected_name| {
+            try t.expectEqualStrings(expected_name, canonical.?);
+            try t.expect(!(try used.getOrPut(canonical.?)).found_existing);
+            try t.expect(!std.mem.eql(u8, canonical.?, config.ENV_API_KEY));
+        } else try t.expect(canonical == null);
+    }
+}
+
+test "typed registry preserves explicit, generic, empty primary and Google legacy precedence" {
+    const t = std.testing;
+    const eq = std.mem.eql;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("GEMINI_API_KEY", "sentinel-legacy");
+    try t.expect(eq(u8, resolveApiKey(.google, null, &env).?, "sentinel-legacy"));
+    try t.expectEqual(Provider.google, resolveProvider(null, &env));
+    try env.put("GOOGLE_API_KEY", "sentinel-primary");
+    try t.expect(eq(u8, resolveApiKey(.google, null, &env).?, "sentinel-primary"));
+    try env.put("GOOGLE_API_KEY", "");
+    try t.expectEqual(@as(usize, 0), resolveApiKey(.google, null, &env).?.len);
+    try t.expectEqual(Provider.google, resolveProvider(null, &env));
+    try env.put("PI_API_KEY", "sentinel-generic");
+    for ([_]Provider{ .openai, .anthropic, .google, .mock }) |provider| {
+        try t.expect(eq(u8, resolveApiKey(provider, null, &env).?, "sentinel-generic"));
+        try t.expect(eq(u8, resolveApiKey(provider, "sentinel-explicit", &env).?, "sentinel-explicit"));
+    }
+    try t.expectEqual(Provider.google, resolveProvider(null, &env));
+    try env.put("ANTHROPIC_API_KEY", "sentinel-anthropic");
+    try t.expectEqual(Provider.anthropic, resolveProvider(null, &env));
+    try env.put("OPENAI_API_KEY", "");
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try env.put(config.ENV_PROVIDER, "xai");
+    try t.expectEqual(Provider.xai, resolveProvider("unknown-provider-fixture", &env));
+    try t.expectEqual(Provider.google, resolveProvider("gemini", &env));
+    _ = env.swapRemove("PI_API_KEY");
+    try t.expect(resolveApiKey(.mock, null, &env) == null);
+}
+
+test "Ant Ling credential provenance cannot enter ambient lookup or profile mapping" {
+    const t = std.testing;
+    const policy = Provider.ant_ling.credentialNames();
+    const name = switch (policy) {
+        .named_environment_only => |name| name,
+        else => return error.NamedEnvironmentPolicyRequired,
+    };
+    try t.expectEqualStrings("ANT_LING_API_KEY", name);
+    try t.expect(policy.profileName() == null);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(name, "sentinel-ant-ling");
+    try env.put(config.ENV_PROVIDER, "ant-ling");
+    for ([_]Provider{ .openai, .google, .ant_ling }) |provider| try t.expect(resolveApiKey(provider, null, &env) == null);
+    try t.expect(ambientCredential(policy, &env) == null);
+    try env.put(config.ENV_API_KEY, "sentinel-generic");
+    try env.put(config.ENV_ANTHROPIC_KEY, "sentinel-other");
+    try t.expect(resolveApiKey(.ant_ling, null, &env) == null);
+    try t.expectEqual(Provider.anthropic, resolveProvider(null, &env));
+    try t.expectError(error.AntLingRequiresExplicitKeyVariable, ant_ling.explicitKey(&env, null, false));
+    try t.expectError(error.AntLingRequiresExplicitKeyVariable, ant_ling.explicitKey(&env, config.ENV_ANTHROPIC_KEY, false));
+    try t.expectError(error.AntLingRequiresExplicitKeyVariable, ant_ling.explicitKey(&env, null, true));
+    const admitted = try ant_ling.explicitKey(&env, name, false);
+    try t.expect(std.mem.eql(u8, resolveApiKey(.ant_ling, admitted, &env).?, "sentinel-ant-ling"));
 }

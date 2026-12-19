@@ -23,6 +23,8 @@ pub fn links(profile: ?bool, process: ?[]const u8) bool {
 pub const ProgramState = enum {
     idle,
     working,
+    blocked_question,
+    blocked_permission,
     done,
     failed,
     clear,
@@ -31,6 +33,8 @@ pub const ProgramState = enum {
         return switch (self) {
             .idle => "\x1b]7501;state=idle:app=pi\x1b\\",
             .working => "\x1b]7501;state=working:app=pi\x1b\\",
+            .blocked_question => "\x1b]7501;state=blocked:kind=question:app=pi\x1b\\",
+            .blocked_permission => "\x1b]7501;state=blocked:kind=permission:app=pi\x1b\\",
             .done => "\x1b]7501;state=done:app=pi\x1b\\",
             .failed => "\x1b]7501;state=error:app=pi\x1b\\",
             .clear => "\x1b]7501;state=clear:app=pi\x1b\\",
@@ -80,6 +84,8 @@ test "program reports allow only manual non-multiplexed tty and encode no privat
     try t.expect(!ProgramStatus.allowed(true, "1", "tmux-256color", false));
     try t.expect(!ProgramStatus.allowed(true, "1", "xterm-256color", true));
     try t.expectEqualStrings("\x1b]7501;state=error:app=pi\x1b\\", ProgramState.failed.encode());
+    try t.expectEqualStrings("\x1b]7501;state=blocked:kind=question:app=pi\x1b\\", ProgramState.blocked_question.encode());
+    try t.expectEqualStrings("\x1b]7501;state=blocked:kind=permission:app=pi\x1b\\", ProgramState.blocked_permission.encode());
     for (std.meta.tags(ProgramState)) |state| {
         try t.expect(std.mem.startsWith(u8, state.encode(), "\x1b]7501;state="));
         try t.expect(std.mem.endsWith(u8, state.encode(), ":app=pi\x1b\\"));

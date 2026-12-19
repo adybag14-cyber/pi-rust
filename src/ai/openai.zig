@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const ai = @import("root.zig");
 const responses = @import("responses.zig");
+const ant_ling = @import("ant_ling.zig");
 
 pub const OpenAIClient = struct {
     gpa: std.mem.Allocator,
@@ -19,6 +20,30 @@ pub const OpenAIClient = struct {
     scoped_responses_text: bool = false,
     scoped_completion_limit: bool = false,
     scoped_mimo_text: bool = false,
+    scoped_ant_ling_text: bool = false,
+
+    pub const AntLingOptions = struct {
+        api_key: []const u8,
+        model: []const u8,
+        input_limits: ai.transport.InputLimits = .{},
+        http_idle_timeout_ms: ?usize = null,
+    };
+
+    pub fn forAntLing(gpa: std.mem.Allocator, io: Io, options: AntLingOptions) !OpenAIClient {
+        const preset = try ant_ling.validateDestination(ant_ling.base_url, options.model);
+        try ant_ling.validateBearer(options.api_key);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .api_key = options.api_key,
+            .base_url = ant_ling.base_url,
+            .model = preset.id(),
+            .input_limits = options.input_limits,
+            .http_idle_timeout_ms = options.http_idle_timeout_ms,
+            .scoped_text = true,
+            .scoped_ant_ling_text = true,
+        };
+    }
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
@@ -37,9 +62,18 @@ pub const OpenAIClient = struct {
         return self.request(gpa, messages, tools_json, sink);
     }
 
+    fn checkedAntLing(self: *const OpenAIClient) !void {
+        if (!self.scoped_text or self.api != .chat or self.deepseek_text or
+            self.scoped_responses_text or self.scoped_mimo_text or self.scoped_completion_limit)
+            return error.ProviderTextRequiresChatCompletions;
+        _ = try ant_ling.validateDestination(self.base_url, self.model);
+        try ant_ling.validateBearer(self.api_key);
+    }
+
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
+        if (self.scoped_ant_ling_text) try self.checkedAntLing();
         if (self.scoped_mimo_text) {
             if (!self.scoped_text or self.api != .chat) return error.ProviderTextRequiresChatCompletions;
             try ai.providers.requireXiaomiPaygoKey(self.api_key);
@@ -52,7 +86,7 @@ pub const OpenAIClient = struct {
         const flavor: ChatFlavor = if (self.deepseek_text)
             .deepseek
         else if (self.scoped_text)
-            if (self.scoped_mimo_text) .mimo else if (self.scoped_completion_limit) .scoped_completion else .scoped
+            if (self.scoped_ant_ling_text) .ant_ling else if (self.scoped_mimo_text) .mimo else if (self.scoped_completion_limit) .scoped_completion else .scoped
         else
             .standard;
         const payload = switch (self.api) {
@@ -68,7 +102,11 @@ pub const OpenAIClient = struct {
         defer gpa.free(authorization);
         const headers = [_]std.http.Header{.{ .name = "authorization", .value = authorization }};
         var output = if (sink) |dst|
-            try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, .{ .protocol = if (self.api == .chat) .chat else .responses, .sink = dst }, self.http_idle_timeout_ms)
+            try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, .{
+                .protocol = if (self.api == .chat) .chat else .responses,
+                .sink = dst,
+                .chat_terminal_usage_at_eof = flavor == .ant_ling,
+            }, self.http_idle_timeout_ms)
         else parsed: {
             const result = try ai.transport.postWithIdleTimeout(gpa, self.io, url, payload, &headers, self.http_idle_timeout_ms);
             defer gpa.free(result);
@@ -141,7 +179,7 @@ pub fn buildRequestBody(
 ) ![]u8 {
     return requestBody(gpa, model, messages, tools_json, false, null, .standard);
 }
-const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion, mimo };
+const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion, mimo, ant_ling };
 
 fn requireTextTranscript(messages: []const ai.ChatMessage, issue: anyerror) !void {
     for (messages) |msg| {
@@ -155,6 +193,13 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
             return if (flavor == .deepseek) error.DeepSeekTextRequiresNoTools else error.ProviderTextRequiresNoTools;
         try requireTextTranscript(messages, if (flavor == .deepseek) error.DeepSeekTextOnlyTranscript else error.ProviderTextOnlyTranscript);
     }
+    if (flavor == .ant_ling) {
+        if (max_output != null) return error.AntLingTextOutputLimitUnavailable;
+        for (messages) |msg| {
+            if (!std.mem.eql(u8, msg.role, "system") and !std.mem.eql(u8, msg.role, "user") and
+                !std.mem.eql(u8, msg.role, "assistant")) return error.ProviderTextOnlyTranscript;
+        }
+    }
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     var body: std.Io.Writer.Allocating = .init(gpa);
@@ -163,8 +208,9 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
-    if (streaming) try w.writeAll(if (flavor == .scoped or flavor == .scoped_completion or flavor == .mimo) ",\"stream\":true" else ",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    if (flavor == .deepseek or flavor == .mimo) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
+    if (streaming) try w.writeAll(if (flavor == .scoped or flavor == .scoped_completion or flavor == .mimo or flavor == .ant_ling) ",\"stream\":true" else ",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    if (flavor == .deepseek or flavor == .mimo or flavor == .ant_ling) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
+    if (flavor == .ant_ling) try w.writeAll(",\"enable_search\":false");
     if (max_output) |n| {
         if (flavor == .mimo and (n == 0 or n > 131072)) return error.InvalidXiaomiTextOutputLimit;
         if (flavor == .deepseek or flavor == .scoped) {
@@ -304,5 +350,134 @@ test "collected Chat content keeps text and omits declared nonvisible blocks" {
     ));
     try std.testing.expectError(error.InvalidResponse, parseOpenAIResponse(gpa,
         \\{"choices":[{"finish_reason":"stop","message":{"content":[{"type":12,"text":"invalid marker"}]}}]}
+    ));
+}
+
+test "Ant Ling text wire disables reasoning and server search without unsupported output caps" {
+    const gpa = std.testing.allocator;
+    const messages = [_]ai.ChatMessage{ .{ .role = "system", .content = "fictional" }, .{ .role = "user", .content = "inert" } };
+    const raw = try requestBody(gpa, "Ling-3.2-flash", &messages, "[]", true, null, .ant_ling);
+    defer gpa.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+    defer parsed.deinit();
+    const b = parsed.value.object;
+    try std.testing.expect(b.get("stream").?.bool);
+    try std.testing.expect(!b.get("enable_search").?.bool);
+    try std.testing.expectEqualStrings("disabled", b.get("thinking").?.object.get("type").?.string);
+    for ([_][]const u8{ "search_options", "tools", "stream_options", "max_tokens", "max_completion_tokens" }) |name|
+        try std.testing.expect(b.get(name) == null);
+    try std.testing.expectError(error.AntLingTextOutputLimitUnavailable, requestBody(gpa, "Ling-3.2-flash", &messages, "[]", false, 24, .ant_ling));
+    try std.testing.expectError(error.ProviderTextRequiresNoTools, requestBody(gpa, "Ling-3.2-flash", &messages, "[{}]", false, null, .ant_ling));
+    try std.testing.expectError(error.ProviderTextOnlyTranscript, requestBody(gpa, "Ling-3.2-flash", &.{.{ .role = "developer", .content = "unsupported local fixture" }}, "[]", false, null, .ant_ling));
+}
+
+test "Ant Ling factory and request preflight do not admit another host or mutable generic flavor" {
+    const t = std.testing;
+    var client_data = try OpenAIClient.forAntLing(t.allocator, t.io, .{
+        .api_key = "test-key",
+        .model = "Ling-3.2-air",
+        .http_idle_timeout_ms = 2000,
+    });
+    try client_data.checkedAntLing();
+    try t.expectEqualStrings("https://api.ant-ling.com/v1", client_data.base_url);
+    try t.expectEqualStrings("Ling-3.2-air", client_data.model);
+    try t.expectEqual(@as(?usize, 2000), client_data.http_idle_timeout_ms);
+    client_data.base_url = "https://example.invalid/v1";
+    try t.expectError(error.AntLingRequiresCanonicalEndpoint, client_data.checkedAntLing());
+    client_data.base_url = ant_ling.base_url;
+    client_data.model = "unlisted-fixture";
+    try t.expectError(error.UnknownAntLingTextModel, client_data.checkedAntLing());
+    client_data.model = "Ling-3.2-flash";
+    client_data.scoped_mimo_text = true;
+    try t.expectError(error.ProviderTextRequiresChatCompletions, client_data.checkedAntLing());
+    client_data.scoped_mimo_text = false;
+    client_data.api = .responses;
+    try t.expectError(error.ProviderTextRequiresChatCompletions, client_data.checkedAntLing());
+    try t.expectError(error.EmptyApiKey, OpenAIClient.forAntLing(t.allocator, t.io, .{ .api_key = "", .model = "Ling-3.2-air" }));
+}
+
+test "Ant Ling collected and streamed Chat accounting stays token-only and omits reasoning fields" {
+    const t = std.testing;
+    const collected =
+        \\{"choices":[{"message":{"role":"assistant","content":"plain answer","reasoning_content":"inert private fixture"},"finish_reason":"stop"}],"usage":{"prompt_tokens":25,"completion_tokens":9,"total_tokens":34,"prompt_tokens_details":{"cached_tokens":24}}}
+    ;
+    var result = try parseOpenAIResponse(t.allocator, collected);
+    defer result.deinit(t.allocator);
+    const raw = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"inert private fixture\",\"content\":\"plain \"}}]}\r\n\r\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\r\n\r\n" ++
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":9,\"total_tokens\":34,\"prompt_tokens_details\":{\"cached_tokens\":24}}}\r\n\r\n";
+    var bytes = Io.Reader.fixed(raw);
+    var streamed = try ai.sse.read(t.allocator, &bytes, .{ .protocol = .chat, .sink = .{}, .chat_terminal_usage_at_eof = true });
+    defer streamed.deinit(t.allocator);
+    for ([_]ai.ModelResponse{ result, streamed }) |item| {
+        try t.expectEqualStrings("plain answer", item.content);
+        try t.expectEqual(@as(usize, 0), item.tool_calls.len);
+        const usage = item.usage orelse return error.MissingFixtureUsage;
+        try t.expectEqual(@as(u64, 1), usage.input);
+        try t.expectEqual(@as(u64, 24), usage.cacheRead);
+        try t.expectEqual(@as(u64, 9), usage.output);
+        try t.expectEqual(@as(u64, 34), usage.totalTokens);
+        try t.expect(usage.cost == null);
+    }
+}
+
+test {
+    _ = ant_ling;
+}
+
+test "accepted text Chat families reject restored tool and image context before payload creation" {
+    const t = std.testing;
+    const images = [_]ai.images.Image{.{ .format = .png, .data = "inert-not-image" }};
+    const rejected = [_]ai.ChatMessage{
+        .{ .role = "tool", .content = "fictional tool reply", .tool_call_id = "fixture-id" },
+        .{ .role = "assistant", .content = "fictional prior call", .tool_calls_json = "[]" },
+        .{ .role = "user", .content = "fictional image", .images = &images },
+        .{ .role = "user", .content = "fictional mislabel", .tool_call_id = "fixture-id" },
+    };
+    const text = [_]ai.ChatMessage{.{ .role = "user", .content = "plain fictional text" }};
+    const routes = [_]struct { model: []const u8, flavor: ChatFlavor }{
+        .{ .model = "google/gemma-4-31B-it:cerebras", .flavor = .scoped },
+        .{ .model = "MiniMax-M4", .flavor = .scoped_completion },
+        .{ .model = "mimo-v2.6-flash", .flavor = .mimo },
+    };
+    for (routes) |route| {
+        for ([_]bool{ false, true }) |streamed| {
+            for (rejected) |message| try t.expectError(error.ProviderTextOnlyTranscript, requestBody(
+                t.allocator,
+                route.model,
+                &.{message},
+                "[]",
+                streamed,
+                null,
+                route.flavor,
+            ));
+            try t.expectError(error.ProviderTextRequiresNoTools, requestBody(
+                t.allocator,
+                route.model,
+                &text,
+                "[{}]",
+                streamed,
+                null,
+                route.flavor,
+            ));
+        }
+    }
+    try t.expectError(error.InvalidXiaomiTextOutputLimit, requestBody(t.allocator, "mimo-v2.6-flash", &text, "[]", true, 0, .mimo));
+    const bounded = try requestBody(t.allocator, "mimo-v2.6-flash", &text, "[]", false, 131072, .mimo);
+    defer t.allocator.free(bounded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, bounded, .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try t.expectEqual(@as(i64, 131072), fields.get("max_completion_tokens").?.integer);
+    try t.expect(fields.get("max_tokens") == null and fields.get("tools") == null and fields.get("stream_options") == null);
+}
+
+test "collected MiniMax length or reasoning-only endings do not become visible answers" {
+    const t = std.testing;
+    try t.expectError(error.OutputTruncated, parseOpenAIResponse(t.allocator,
+        \\{"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"discarded-fixture"},"finish_reason":"length"}]}
+    ));
+    try t.expectError(error.EmptyResponse, parseOpenAIResponse(t.allocator,
+        \\{"choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"discarded-fixture"},"finish_reason":"stop"}]}
     ));
 }

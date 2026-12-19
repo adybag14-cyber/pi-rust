@@ -275,24 +275,45 @@ fn start(init: std.process.Init) !void {
 
     // Catalogs are opt-in data, not credential or command sources. Only
     // an explicit CLI provider can select a configured custom destination.
+    const native_ant_ling = try ai.ant_ling.explicitProvider(cli.provider);
     const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
     if (cli.provider) |p| cli.provider = catalog.providerName(p) orelse return error.UnknownProvider;
-    if (cli.model) |model_id| {
+    if (native_ant_ling) {
+        if (cli.model) |model_id| cli.model = (try ai.ant_ling.cliModel(model_id)).id();
+    } else if (cli.model) |model_id| {
         const known_full_id = if (cli.provider) |p| catalog.treatsAsLocalId(p, model_id) else false;
         if (!known_full_id) if (catalog.qualified(model_id)) |ref| {
             if (cli.provider) |p| if (!std.mem.eql(u8, p, ref.provider)) return error.ProviderMismatch;
+            if (ai.ant_ling.matchesName(ref.provider) and ai.ant_ling.TextModel.fromId(ref.id) != null)
+                return error.AntLingRequiresExplicitProvider;
             cli.provider = ref.provider;
             cli.model = ref.id;
         };
     }
     const chosen_provider = cli.provider orelse settings.provider orelse environ.get(config.ENV_PROVIDER);
-    const endpoint = if (chosen_provider) |p| catalog.endpointFor(p) else null;
+    const endpoint = if (native_ant_ling) null else if (chosen_provider) |p| catalog.endpointFor(p) else null;
     if (chosen_provider) |p| if (catalog.providerName(p) == null) return error.UnknownProvider;
     if (endpoint != null and cli.provider == null) return error.CustomProviderRequiresExplicitSelection;
-    if (endpoint != null and (cli.base_url != null or cli.api != null)) return error.ConflictingEndpoint;
+    if (endpoint) |ep| {
+        if (ai.ant_ling.matchesName(ep.provider) and
+            std.ascii.eqlIgnoreCase(cli.key_env orelse "", ai.ant_ling.credential_env)) return error.AntLingRequiresCanonicalEndpoint;
+        if (cli.base_url != null or cli.api != null) return error.ConflictingEndpoint;
+    }
     var provider = if (endpoint) |ep| ep.backend else ai.resolveProvider(chosen_provider, environ);
     if (cli.mock_script == null) cli.mock_script = environ.get(config.ENV_MOCK_SCRIPT);
+    if (native_ant_ling) {
+        const gate: ai.ant_ling.Launch = .{
+            .offline = cli.offline or cli.mock_script != null,
+            .endpoint_override = cli.base_url != null,
+            .tools_disabled = cli.no_tools or cli.no_builtin_tools,
+            .tools_requested = cli.tools != null,
+            .rpc_shell = cli.rpc_shell,
+            .output_cap = cli.max_output_tokens != null or settings.max_output_tokens != null,
+        };
+        try gate.validate();
+    }
     if (cli.mock_script != null) provider = .mock;
+    if (provider == .ant_ling and !native_ant_ling) return error.AntLingRequiresExplicitProvider;
     if ((cli.offline or provider == .mock) and cli.mock_script == null) return error.ExpectedMockScript;
     const deepseek_text = provider == .deepseek;
     const scoped_responses = provider.scopedTextResponses();
@@ -304,7 +325,7 @@ fn start(init: std.process.Init) !void {
 
     const vendor = if (provider == .mock) provider.name() else if (endpoint) |ep| ep.provider else provider.name();
     var provider_name: ?[]const u8 = vendor;
-    const available = try catalog.providerModels(arena, vendor);
+    const available = if (native_ant_ling) try coding.models.nativeAntLingModels(arena) else try catalog.providerModels(arena, vendor);
     const has_custom = endpoint != null and provider != .mock;
     const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
     const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
@@ -328,7 +349,7 @@ fn start(init: std.process.Init) !void {
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
-        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax => "openai-completions",
+        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax, .ant_ling => "openai-completions",
         .xai => "openai-responses",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
@@ -350,7 +371,9 @@ fn start(init: std.process.Init) !void {
         choices[0].model.id
     else
         settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
-    const ref = if (coding.models.find(available, selected_id) != null)
+    const ref = if (native_ant_ling)
+        coding.models.Reference{ .id = (try ai.ant_ling.cliModel(selected_id)).id() }
+    else if (coding.models.find(available, selected_id) != null)
         coding.models.Reference{ .id = selected_id }
     else
         coding.models.reference(selected_id);
@@ -384,12 +407,19 @@ fn start(init: std.process.Init) !void {
         if (cli.key_env != null and cli.provider == null) return error.KeyVariableRequiresExplicitProvider;
         if (cli.key_env != null and custom_base != null and !has_custom and cli.base_url == null) return error.KeyVariableRequiresExplicitBase;
     }
-    const explicit_key = if (provider == .mock) null else if (cli.key_env) |name| environ.get(name) orelse return error.MissingKeyVariable else cli.api_key;
+    const explicit_key = if (provider == .mock)
+        null
+    else if (native_ant_ling)
+        try ai.ant_ling.explicitKey(environ, cli.key_env, cli.api_key != null)
+    else if (cli.key_env) |name|
+        environ.get(name) orelse return error.MissingKeyVariable
+    else
+        cli.api_key;
     if (provider != .mock and custom_base != null and explicit_key == null) return error.CustomBaseRequiresExplicitKey;
     var api_key = if (provider == .mock) null else ai.resolveApiKey(provider, explicit_key, environ);
     // credentials file fallback
     if (provider != .mock and api_key == null and agent_dir != null) {
-        const key_name = switch (provider) {
+        const key_name: ?[]const u8 = switch (provider) {
             .openai => "OPENAI_API_KEY",
             .anthropic => "ANTHROPIC_API_KEY",
             .google => "GOOGLE_API_KEY",
@@ -407,10 +437,11 @@ fn start(init: std.process.Init) !void {
             .baseten => config.ENV_BASETEN_KEY,
             .minimax => config.ENV_MINIMAX_KEY,
             .mock => "PI_API_KEY",
+            .ant_ling => null,
         };
-        if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
+        if (key_name) |name| if (try coding.settings.loadCredential(arena, io, agent_dir.?, name)) |k| {
             api_key = k;
-        }
+        };
     }
 
     const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
@@ -560,20 +591,27 @@ fn start(init: std.process.Init) !void {
             input_field = &google_storage.?.input_limits;
             break :blk google_storage.?.client();
         } else if (api_key) |key| {
-            openai_storage = .{
-                .api = if (responses_api) .responses else .chat,
-                .deepseek_text = deepseek_text,
-                .scoped_text = scoped_text and !scoped_responses,
-                .scoped_responses_text = scoped_responses,
-                .scoped_completion_limit = provider == .cerebras or provider == .minimax,
-                .scoped_mimo_text = provider == .xiaomi,
-                .gpa = gpa,
-                .io = io,
-                .api_key = key,
-                .base_url = base_url,
-                .model = model.?,
-                .http_idle_timeout_ms = settings.http_idle_timeout_ms,
-            };
+            openai_storage = if (native_ant_ling)
+                try ai.openai.OpenAIClient.forAntLing(gpa, io, .{
+                    .api_key = key,
+                    .model = model.?,
+                    .http_idle_timeout_ms = settings.http_idle_timeout_ms,
+                })
+            else
+                .{
+                    .api = if (responses_api) .responses else .chat,
+                    .deepseek_text = deepseek_text,
+                    .scoped_text = scoped_text and !scoped_responses,
+                    .scoped_responses_text = scoped_responses,
+                    .scoped_completion_limit = provider == .cerebras or provider == .minimax,
+                    .scoped_mimo_text = provider == .xiaomi,
+                    .gpa = gpa,
+                    .io = io,
+                    .api_key = key,
+                    .base_url = base_url,
+                    .model = model.?,
+                    .http_idle_timeout_ms = settings.http_idle_timeout_ms,
+                };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;
             input_field = &openai_storage.?.input_limits;
@@ -791,15 +829,13 @@ fn start(init: std.process.Init) !void {
     }
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
-    const clear_shrinking_frame = fullscreen and
-        (settings.terminal_clear_on_shrink orelse std.mem.eql(u8, environ.get("PI_CLEAR_ON_SHRINK") orelse "", "1"));
+    var presentation = coding.settings.LocalPresentation.fromStartup(settings);
+    const clear_shrinking_frame_env = std.mem.eql(u8, environ.get("PI_CLEAR_ON_SHRINK") orelse "", "1");
     const local_mac_terminal = @import("builtin").os.tag == .macos and
         environ.get("SSH_CONNECTION") == null and environ.get("SSH_CLIENT") == null;
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
-    const final_diagrams = interactive_terminal and settings.markdown_mermaid_final;
-    const stream_diagrams = interactive_terminal and settings.markdown_mermaid_streaming;
     const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
     const terminal_links = interactive_terminal and tui.capabilities.links(
         if (settings.terminal_links_explicit) settings.terminal_links else null,
@@ -814,13 +850,13 @@ fn start(init: std.process.Init) !void {
             environ.get("SSH_TTY") != null or environ.get("TMUX") != null or environ.get("STY") != null,
     );
 
-    const local_attachment_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
+    const local_fullscreen_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
         environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
         environ.get("TMUX") == null and environ.get("STY") == null;
-    const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_attachment_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
+    const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -856,7 +892,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled } else null }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -921,7 +957,7 @@ fn start(init: std.process.Init) !void {
         if (trimmed.len == 0) continue;
         const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
         if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
-            if (!local_attachment_terminal) {
+            if (!local_fullscreen_terminal) {
                 try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
                 continue;
             }
@@ -954,7 +990,7 @@ fn start(init: std.process.Init) !void {
                 defer attachment.clear(gpa);
                 var with_attachment = agent_cfg;
                 with_attachment.input_images = attachment.view();
-                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                 try store.save(io);
             } else {
                 try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
@@ -969,7 +1005,7 @@ fn start(init: std.process.Init) !void {
                     defer gpa.free(held);
                     // The held text is data; never reparse a slash command
                     // or automatically replay an attempted provider message.
-                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                     try store.save(io);
                     try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
                 } else try tui.render.printLine(io, "No follow-up draft is queued.");
@@ -1000,6 +1036,7 @@ fn start(init: std.process.Init) !void {
                 .trust_project = trust_project,
                 .live = &live,
                 .themes = &themes,
+                .local_presentation = if (local_fullscreen_terminal) &presentation else null,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
                 .transcript_scrollbar = settings.transcript_scrollbar,
@@ -1007,7 +1044,9 @@ fn start(init: std.process.Init) !void {
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = settings.collapse_changelog,
                 .terminal_clipboard = terminal_clipboard,
+                .local_fullscreen = local_fullscreen_terminal,
                 .local_compaction_notice = usage_notices.compaction_costs,
+                .program_status = if (local_fullscreen_terminal) program_status else null,
                 .keybindings_source = keybindings_source,
             };
             if (fullscreen) {
@@ -1050,7 +1089,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         try store.save(io);
     }
 
@@ -1329,12 +1368,15 @@ fn selectSession(
 }
 
 fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
+    const native_ant_ling = try ai.ant_ling.explicitProvider(cli.provider);
     const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    const native_list: ?[]coding.models.Model = if (native_ant_ling) try coding.models.nativeAntLingModels(arena) else null;
     if (cli.explain_model) |reference| {
-        return coding.model_listing.explain(arena, io, catalog.models, reference, cli.provider, cli.mode == .json);
+        const source: []const coding.models.Model = if (native_list) |items| items else catalog.models;
+        return coding.model_listing.explain(arena, io, source, reference, cli.provider, cli.mode == .json);
     }
     const provider = if (cli.provider) |name| catalog.providerName(name) orelse return error.UnknownProvider else null;
-    const list = try catalog.providerModels(arena, provider);
+    const list = native_list orelse try catalog.providerModels(arena, provider);
     const choices = try coding.models.scope(arena, list, cli.models);
     if (cli.model_search) |style| {
         return coding.model_listing.show(arena, io, choices, style, cli.list_models_query orelse "", cli.mode == .json);

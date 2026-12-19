@@ -44,7 +44,7 @@ fn parse(argv: []const []const u8) !Options {
 }
 
 const Status = enum(u8) { ready = 0, not_ready = 1, invalid = 2 };
-const Reason = enum { provider_not_found, credentials_not_configured, invalid_state };
+const Reason = enum { provider_not_found, credentials_not_configured, invalid_state, explicit_key_variable_required };
 const Result = struct {
     status: Status,
     provider: ?Provider,
@@ -105,6 +105,7 @@ fn check(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, dir:
     if (opts.model) |model| provider = (try forModel(arena, model, provider)) orelse return Result.invalid(provider);
     const p = provider orelse return Result.invalid(null);
     if (p == .mock) return .{ .provider = p, .status = .not_ready, .reason = .provider_not_found };
+    if (p == .ant_ling) return .{ .provider = p, .status = .not_ready, .reason = .explicit_key_variable_required };
     // Never advertise an ambient credential as valid for a custom base.
     if (p == .openai and env.get(config.ENV_OPENAI_BASE) != null) return Result.invalid(p);
     if (ai.resolveApiKey(p, null, env)) |key| {
@@ -144,6 +145,7 @@ fn changeProvider(argv: []const []const u8, login: bool) !Provider {
             if (i == argv.len or argv[i].len > 64) return error.InvalidAuthArguments;
             provider = Provider.fromString(argv[i]) orelse return error.UnknownProvider;
             if (provider == .mock) return error.UnknownProvider;
+            if (provider == .ant_ling) return error.AntLingRequiresExplicitKeyVariable;
         } else if (eq(argv[i], "--key-stdin") and login and !piped) {
             piped = true;
         } else return error.InvalidAuthArguments;
@@ -250,4 +252,20 @@ test "auth mutation requires explicit provider and exactly one redirected key" {
         var reader = std.Io.Reader.fixed(raw);
         try t.expectError(error.InvalidCredential, readKey(&reader, &buffer));
     }
+}
+
+test "Ant Ling auth check never treats ambient or stored credentials as ready" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_ANT_LING_KEY, "fixture-ant-ling-marker");
+    try env.put(config.ENV_API_KEY, "fixture-generic");
+    const result = try check(arena.allocator(), std.testing.io, &env, null, .{ .provider = "ant-ling", .model = "Ling-3.2-air" });
+    try t.expectEqual(Provider.ant_ling, result.provider.?);
+    try t.expectEqual(Status.not_ready, result.status);
+    try t.expectEqual(Reason.explicit_key_variable_required, result.reason.?);
+    try t.expectError(error.AntLingRequiresExplicitKeyVariable, changeProvider(&.{ "--provider", "ant-ling", "--key-stdin" }, true));
+    try t.expectError(error.AntLingRequiresExplicitKeyVariable, changeProvider(&.{ "--provider", "ant-ling" }, false));
 }

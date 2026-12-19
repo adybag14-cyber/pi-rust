@@ -39,6 +39,13 @@ fn profileMoves(ctx: slash.SlashContext) PickerMoveBindings {
 }
 
 fn selectFlat(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize) !?usize {
+    return selectFlatWithStatus(ctx, reader, title, labels, initial, .blocked_question);
+}
+
+fn selectFlatWithStatus(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState) !?usize {
+    const status = if (labels.len != 0) ctx.program_status else null;
+    if (status) |active| active.report(state);
+    defer if (status) |active| active.report(.idle);
     return picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) });
 }
 
@@ -296,7 +303,7 @@ fn saveProfileDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator
     const choice_title = try std.fmt.allocPrint(a, "Choose default: {s}", .{details.label});
     const value = try selectFlat(ctx, reader, choice_title, values, try snapshot.currentChoice(a, field)) orelse return .handled;
     const confirm = try std.fmt.allocPrint(a, "Save {s}: {s}?", .{ details.label, values[value] });
-    const approve = try selectFlat(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
+    const approve = try selectFlatWithStatus(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1, .blocked_permission) orelse return .handled;
     if (approve != 0) {
         try render.printLine(ctx.io, "Profile unchanged.");
         return .handled;
@@ -313,9 +320,10 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const profile = @import("profile_display.zig");
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
-        "Current model",                              "Current ordered model cycle",       "Save thinking for the current model",
-        "Reset saved thinking for the current model", "Startup color theme",               "Queue and local compaction policies",
-        "Image attachment preferences",               "Current default thinking guidance",
+        "Current model",                              "Current ordered model cycle",      "Save thinking for the current model",
+        "Reset saved thinking for the current model", "Startup color theme",              "Queue and local compaction policies",
+        "Image attachment preferences",               "Local branch preview preferences", "Current default thinking guidance",
+        "Terminal image preferences",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
@@ -355,7 +363,12 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
         },
         5 => return saveProfileDefaults(ctx, reader, a, profile.conversation_fields, "Conversation defaults (user profile)"),
         6 => return saveProfileDefaults(ctx, reader, a, profile.image_fields, "Image attachment defaults (user profile)"),
-        7 => .{ .thinking = live.thinking orelse "off" },
+        7 => return saveProfileDefaults(ctx, reader, a, profile.branch_preview_fields, "Local branch preview defaults (user profile)"),
+        8 => .{ .thinking = live.thinking orelse "off" },
+        9 => {
+            try render.printLine(ctx.io, "These preferences do not activate terminal graphics.");
+            return saveProfileDefaults(ctx, reader, a, profile.terminal_image_fields, "Terminal image preferences (user profile)");
+        },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
@@ -389,7 +402,7 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
             "Use the default startup color theme?",
     };
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
-    const confirm = try selectFlat(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
+    const confirm = try selectFlatWithStatus(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1, .blocked_permission) orelse return .handled;
     if (confirm != 0) {
         try render.printLine(ctx.io, "Profile unchanged.");
         return .handled;
@@ -406,7 +419,80 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
     return .handled;
 }
 
+fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]const u8) !Result {
+    if (!ctx.local_fullscreen or !(Io.File.stdin().isTty(ctx.io) catch false) or
+        !(Io.File.stdout().isTty(ctx.io) catch false))
+    {
+        try render.printLine(ctx.io, "Branch summaries are available only in a local fullscreen terminal.");
+        return .handled;
+    }
+    const target = id orelse {
+        try render.printLine(ctx.io, "Usage: /tree-summary <entry-id>");
+        return .handled;
+    };
+    const live = ctx.live orelse return error.NoModelState;
+    const user_policy = (live.settings orelse return error.NoRuntimeSettings).branch_summary;
+    const window = live.agent_cfg.compaction.window();
+    const summary = @import("branch_preview.zig");
+    var options: summary.SummaryOptions = .{
+        .policy = user_policy,
+        .context_window = window,
+        .local_terminal = true,
+    };
+    const review = summary.reviewSummary(ctx.sess, target, options) catch |err| {
+        try slash.reportTreeReviewError(ctx.io, err);
+        return .handled;
+    };
+    var count_text: [256]u8 = undefined;
+    try render.printLine(ctx.io, try std.fmt.bufPrint(
+        &count_text,
+        "Outgoing branch: {d} user and {d} assistant messages{s}; about {d} tokens{s}. Nothing changed.",
+        .{
+            review.user_messages,
+            review.assistant_messages,
+            if (review.counts_are_partial) " (partial counts)" else "",
+            review.estimated_tokens,
+            if (review.estimate_is_partial) " (partial estimate)" else "",
+        },
+    ));
+    if (user_policy.skip_prompt) {
+        try render.printLine(ctx.io, "Branch summary skipped by settings.");
+        return .handled;
+    }
+    // The picker is affirmative-only, and there is never a save or send.
+    if (ctx.sess.foreign_source or user_policy.available(window) == null or
+        review.user_messages + review.assistant_messages == 0)
+    {
+        try render.printLine(ctx.io, "No eligible local excerpt is available.");
+        return .handled;
+    }
+    const selection = (try selectFlat(ctx, reader, "Show one local excerpt?", &.{ "No summary", "Show one local excerpt" }, 0)) orelse 0;
+    if (selection != 1) {
+        try render.printLine(ctx.io, "No branch excerpt shown.");
+        return .handled;
+    }
+    options.choice = .show_local_excerpt;
+    const confirmed = summary.reviewSummary(ctx.sess, target, options) catch |err| {
+        try slash.reportTreeReviewError(ctx.io, err);
+        return .handled;
+    };
+    const excerpt = confirmed.excerpt orelse {
+        try render.printLine(ctx.io, "No eligible local excerpt is available.");
+        return .handled;
+    };
+    var excerpt_text: [320]u8 = undefined;
+    try render.printLine(ctx.io, try std.fmt.bufPrint(&excerpt_text, "Local outgoing excerpt: {s}{s}", .{
+        excerpt.text(), if (excerpt.truncated) " (truncated)" else "",
+    }));
+    return .handled;
+}
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
+    if (slash.treeReviewCommand(command)) |request| {
+        if (request.kind == .summary) return showLocalBranchSummary(ctx, reader, request.target);
+        try slash.showTreePreview(ctx, request.target);
+        return .handled;
+    }
     if (std.mem.startsWith(u8, command, "/session ")) {
         const option = std.mem.trim(u8, command["/session ".len..], " \t");
         if (eq(option, "browse") or eq(option, "search")) return browseTranscript(ctx, reader, eq(option, "search"));

@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
+    .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
@@ -164,6 +165,39 @@ fn configuredResourceDirectories(ctx: *Case) !void {
 
     const disabled = try ctx.rpc(commands, &.{ "--no-session", "--approve", "--no-skills", "--no-prompt-templates" });
     try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(disabled[0]), "commands"));
+}
+
+fn configuredResourceFilters(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const user_settings = "{\"prompts\":[\"selected\",\"!selected/*.md\",\"+selected/keep.md\",\"+outside.md\"],\"skills\":[\"training\",\"-training/removed/SKILL.md\"]}";
+    const project_settings = "{\"prompts\":[\"project-selection\",\"!project-selection/blocked.md\",\"-selected/keep.md\"]}";
+    try ctx.write("agent/settings.json", user_settings);
+    try ctx.write("agent/selected/keep.md", "SYNTHETIC KEPT $1");
+    try ctx.write("agent/selected/removed.md", "SYNTHETIC HIDDEN");
+    try ctx.write("agent/outside.md", "NO NEW RESOURCE ROOT");
+    try ctx.write("agent/training/visible/SKILL.md", "---\nname: scoped-visible\n---\nVISIBLE SKILL");
+    try ctx.write("agent/training/removed/SKILL.md", "---\nname: scoped-removed\n---\nHIDDEN SKILL");
+    try ctx.write(".pi/settings.json", project_settings);
+    try ctx.write(".pi/project-selection/project-added.md", "PROJECT KEPT");
+    try ctx.write(".pi/project-selection/blocked.md", "PROJECT EXCLUDED");
+    const local = try ctx.rpc(commands, &.{ "--no-session", "--no-approve" });
+    const before = (try Case.field(try Case.data(local[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 2), before.len);
+    try std.testing.expectEqualStrings("skill:scoped-visible", try Case.text(before[0], "name"));
+    try std.testing.expectEqualStrings("keep", try Case.text(before[1], "name"));
+
+    const approved = try ctx.rpc(commands, &.{ "--no-session", "--approve" });
+    const after = (try Case.field(try Case.data(approved[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 3), after.len);
+    try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(after, "name", "project-added")).len);
+    const kept = try ctx.pick(after, "name", "keep");
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqualStrings("user", try Case.text(try Case.field(kept[0], "sourceInfo"), "scope"));
+    _ = try ctx.pi(&.{ "--approve", "--session", "scoped-resource-filters.jsonl", "-p", "/keep example" }, .{});
+    const saved = try ctx.jsonLines(try ctx.read("scoped-resource-filters.jsonl"));
+    try std.testing.expectEqualStrings("SYNTHETIC KEPT example", try Case.text(saved[1], "content"));
+    try std.testing.expectEqualStrings(user_settings, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(project_settings, try ctx.read(".pi/settings.json"));
 }
 
 fn localAuth(ctx: *Case, argv: []const []const u8, code: u8) ![]const u8 {

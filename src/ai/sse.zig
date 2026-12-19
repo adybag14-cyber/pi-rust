@@ -20,6 +20,7 @@ pub const Config = struct {
     sink: Sink,
     model: []const u8 = "",
     turn: usize = 0,
+    chat_terminal_usage_at_eof: bool = false,
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -48,6 +49,16 @@ fn indexOf(obj: Value, key: []const u8) !usize {
 fn array(v: Value) ![]const Value {
     return if (v == .array) v.array.items else error.InvalidStream;
 }
+fn completeChatUsage(raw: ?Value) bool {
+    const usage = raw orelse return false;
+    const input = get(usage, "prompt_tokens") orelse return false;
+    const output = get(usage, "completion_tokens") orelse return false;
+    const total = get(usage, "total_tokens") orelse return false;
+    if (input != .integer or input.integer < 0 or output != .integer or output.integer < 0 or
+        total != .integer or total.integer < 0) return false;
+    return @as(u64, @intCast(input.integer)) + @as(u64, @intCast(output.integer)) ==
+        @as(u64, @intCast(total.integer));
+}
 
 const Fragment = struct {
     id: []const u8 = "",
@@ -71,6 +82,7 @@ const Decoder = struct {
     refused: bool = false,
     stopped: bool = false,
     finished: bool = false,
+    chat_terminal_usage_seen: bool = false,
     final_response: ?ai.ModelResponse = null,
     message_started: bool = false,
     block: ?enum { visible, tool, other } = null,
@@ -92,9 +104,14 @@ const Decoder = struct {
     }
 
     fn chat(self: *Decoder, obj: Value) !void {
-        if (ai.Usage.parse(get(obj, "usage"), .openai)) |u| self.usage = u;
+        const reported_usage = ai.Usage.parse(get(obj, "usage"), .openai);
+        if (reported_usage) |u| self.usage = u;
         const choices = try array(try field(obj, "choices"));
-        if (choices.len == 0) return; // final usage-only frame
+        if (choices.len == 0) {
+            if (self.cfg.chat_terminal_usage_at_eof and self.stopped)
+                self.chat_terminal_usage_seen = reported_usage != null and completeChatUsage(get(obj, "usage"));
+            return;
+        }
         if (self.stopped or choices.len != 1) return error.InvalidStream;
         const first = choices[0];
         if (get(first, "index") != null and try index(first) != 0) return error.InvalidStreamIndex;
@@ -298,7 +315,9 @@ const Decoder = struct {
     }
 
     fn finish(self: *Decoder) !ai.ModelResponse {
-        if (!self.finished and !(self.cfg.protocol == .google and self.stopped)) return error.IncompleteStream;
+        const usage_terminal = self.cfg.protocol == .chat and self.cfg.chat_terminal_usage_at_eof and self.stopped and
+            self.chat_terminal_usage_seen and self.calls.items.len == 0 and self.out.calls.items.len == 0;
+        if (!self.finished and !usage_terminal and !(self.cfg.protocol == .google and self.stopped)) return error.IncompleteStream;
         if (self.final_response) |v| {
             self.final_response = null;
             return v;
@@ -456,4 +475,89 @@ test "Google stream cannot commit a stopped response with an unfinished empty ev
 
     var incomplete = Io.Reader.fixed(stopped ++ "data\n");
     try std.testing.expectError(error.IncompleteStream, read(std.testing.allocator, &incomplete, .{ .protocol = .google, .sink = .{} }));
+}
+
+test "Ant Ling can finish at EOF only after a stopped text choice and complete usage event" {
+    const gpa = std.testing.allocator;
+    const stopped = "data: {\"choices\":[{\"delta\":{\"content\":\"text finished\"},\"finish_reason\":\"stop\",\"index\":0}]}\n\n";
+    const metered = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":10,\"prompt_tokens\":20,\"total_tokens\":30}}";
+    const cfg: Config = .{ .protocol = .chat, .sink = .{}, .chat_terminal_usage_at_eof = true };
+    var valid = Io.Reader.fixed(stopped ++ metered ++ "\n\n");
+    var result = try read(gpa, &valid, cfg);
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("text finished", result.content);
+    try std.testing.expectEqual(@as(u64, 30), result.usage.?.totalTokens);
+    try std.testing.expectEqual(@as(usize, 0), result.tool_calls.len);
+
+    var generic = Io.Reader.fixed(stopped ++ metered ++ "\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &generic, .{ .protocol = .chat, .sink = .{} }));
+    var no_usage = Io.Reader.fixed(stopped);
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &no_usage, cfg));
+    var partial_usage = Io.Reader.fixed(stopped ++ metered ++ "\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &partial_usage, cfg));
+    var early_usage = Io.Reader.fixed(metered ++ "\n\n" ++ stopped);
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &early_usage, cfg));
+    var wrong_shape = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20}}\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &wrong_shape, cfg));
+
+    var inferred_total = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &inferred_total, cfg));
+    var inconsistent_total = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":29}}\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &inconsistent_total, cfg));
+
+    var standard_marker = Io.Reader.fixed(stopped ++ "data: [DONE]\n\n");
+    var with_marker = try read(gpa, &standard_marker, cfg);
+    defer with_marker.deinit(gpa);
+    try std.testing.expectEqualStrings("text finished", with_marker.content);
+}
+
+test "split MiniMax Chat reasoning is hidden and only a complete visible stream is returned" {
+    const t = std.testing;
+    const Capture = struct {
+        visible: std.ArrayList(u8) = .empty,
+        fn append(raw: ?*anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.visible.appendSlice(std.testing.allocator, text);
+        }
+        fn sink(self: *@This()) Sink {
+            return .{ .ptr = self, .emitFn = append };
+        }
+    };
+    const hidden = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"opaque-fixture\"},\"finish_reason\":null}]}\n\n";
+    const word = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"only visible\"},\"finish_reason\":null}]}\n\n";
+    const stop = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const length = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+    const meter = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":6,\"total_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":5},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n";
+    const done = "data: [DONE]\n\n";
+    var capture: Capture = .{};
+    defer capture.visible.deinit(t.allocator);
+    const cfg: Config = .{ .protocol = .chat, .sink = capture.sink() };
+
+    var good = Io.Reader.fixed(hidden ++ word ++ stop ++ meter ++ done);
+    var result = try read(t.allocator, &good, cfg);
+    defer result.deinit(t.allocator);
+    try t.expectEqualStrings("only visible", result.content);
+    try t.expectEqualStrings(result.content, capture.visible.items);
+    try t.expectEqual(@as(usize, 0), result.tool_calls.len);
+    const usage = result.usage orelse return error.MissingFixtureUsage;
+    try t.expectEqual(@as(u64, 3), usage.input);
+    try t.expectEqual(@as(u64, 5), usage.cacheRead);
+    try t.expectEqual(@as(u64, 6), usage.output);
+    try t.expectEqual(@as(u64, 14), usage.totalTokens);
+    try t.expectEqual(@as(u64, 2), usage.reasoning.?);
+    try t.expect(usage.cost == null);
+
+    capture.visible.clearRetainingCapacity();
+    var incomplete = Io.Reader.fixed(hidden ++ word ++ stop ++ meter);
+    try t.expectError(error.IncompleteStream, read(t.allocator, &incomplete, cfg));
+    try t.expectEqualStrings("only visible", capture.visible.items);
+
+    capture.visible.clearRetainingCapacity();
+    var truncated = Io.Reader.fixed(hidden ++ length ++ done);
+    try t.expectError(error.OutputTruncated, read(t.allocator, &truncated, cfg));
+    try t.expectEqual(@as(usize, 0), capture.visible.items.len);
+
+    var no_text = Io.Reader.fixed(hidden ++ stop ++ meter ++ done);
+    try t.expectError(error.EmptyResponse, read(t.allocator, &no_text, cfg));
+    try t.expectEqual(@as(usize, 0), capture.visible.items.len);
 }

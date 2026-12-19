@@ -176,6 +176,12 @@ pub fn build(b: *std.Build) void {
         .strip = true,
     });
     if (b.graph.host.result.os.tag == .linux) cli_native_mod.linkSystemLibrary("util", .{});
+    // The in-process MCP transport case uses the public SDK, only in the host test runner.
+    cli_native_mod.addImport("pi_zig", b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }));
     cli_native_mod.addAnonymousImport("cli-contract-pin", .{ .root_source_file = b.path("tests/cli-options.json") });
     cli_native_mod.addAnonymousImport("rpc-contract-pin", .{ .root_source_file = b.path("tests/rpc-commands.json") });
     cli_native_mod.addAnonymousImport("sequence-demo", .{ .root_source_file = b.path("examples/offline-sequence.json") });

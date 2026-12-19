@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_picker_reports_only_opted_in_redacted_question_and_permission_states", pickerProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
@@ -29,6 +30,7 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_branch_summary_requires_local_fullscreen_and_affirmative_choice", localBranchSummaryChoice },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
     .{ "test_profile_wheel_scopes_motion_and_restores_transcript_input", scopedTranscriptWheel },
@@ -41,6 +43,7 @@ pub const cases = .{
     .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
     .{ "test_fullscreen_explicit_escape_interrupt_requires_a_complete_key_report", interruptEscape },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
+    .{ "test_local_fullscreen_reload_applies_profile_presentation_only_to_later_turns", reloadLocalPresentation },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
@@ -1399,6 +1402,43 @@ fn terminalProgress(ctx: *Case) !void {
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
 }
 
+fn pickerProgramStatus(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const original = "{\"quietStartup\":false}";
+    try ctx.write("agent/settings.json", original);
+    const question = "\x1b]7501;state=blocked:kind=question:app=pi\x1b\\";
+    const permission = "\x1b]7501;state=blocked:kind=permission:app=pi\x1b\\";
+    const idle = "\x1b]7501;state=idle:app=pi\x1b\\";
+    const stages: []const @import("terminal_drive.zig").Stage = &.{
+        .{ .keys = "/settings\r" },
+        .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+        .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "condensed changelog\r" },
+        .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "on\r" },
+        .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = "\r" },
+        .{ .wait_for = .{ .saw = "Profile unchanged." }, .keys = "/quit\r" },
+    };
+    for ([_]bool{ false, true }) |enabled| {
+        try ctx.env.put("PI_PROGRAM_STATUS", if (enabled) "1" else "0");
+        const output = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .stages = stages }));
+        try Case.contains(output, "Profile unchanged.");
+        try std.testing.expectEqualStrings(original, try ctx.read("agent/settings.json"));
+        if (!enabled) try Case.absent(output, "\x1b]7501;");
+        if (enabled and builtin.os.tag != .windows) {
+            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, question));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, permission));
+            try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, output, idle));
+            const permit = std.mem.indexOf(u8, output, permission) orelse return error.MissingFixture;
+            const reset = std.mem.indexOfPos(u8, output, permit + permission.len, idle) orelse return error.MissingFixture;
+            const unchanged = std.mem.indexOfPos(u8, output, permit + permission.len, "Profile unchanged.") orelse return error.MissingFixture;
+            try std.testing.expect(permit < reset and reset < unchanged);
+            try Case.absent(output, ":msg=");
+            try Case.absent(output, ":title=");
+            try Case.absent(output, "\x1b]7501;?");
+        }
+    }
+}
+
 fn manualProgramStatus(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
@@ -1487,6 +1527,86 @@ fn terminalUsageNotices(ctx: *Case) !void {
     try Case.contains(plain.stdout, "cache same witness");
     try Case.absent(plain.stdout, "Cache usage:");
     try Case.absent(plain.stdout, compacted);
+}
+
+fn localBranchSummaryChoice(ctx: *Case) !void {
+    const archive = "owned-branch-summary.jsonl";
+    const source =
+        \\{"type":"header","id":"owned-branch-summary","cwd":".","tipId":"m3","next_seq":5}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"shared local question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"inactive branch summary marker"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"visible outgoing answer"}
+        \\{"type":"message","id":"m4","parentId":"m2","role":"custom","content":"hidden summary fixture"}
+        \\
+    ;
+    const summary_profile_json = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":false}}";
+    const excerpt = "Local outgoing excerpt: visible outgoing answer";
+    try ctx.write(archive, source);
+    try ctx.write("answers.json", "[{\"content\":\"unexpected terminal summary model call\"}]");
+    try ctx.write("agent/settings.json", summary_profile_json);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const declined = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "No branch excerpt shown." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(declined, "Local outgoing excerpt:");
+
+    const accepted = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\x1b[B\r" },
+            .{ .wait_for = .{ .saw = excerpt }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(accepted, excerpt);
+    try Case.absent(accepted, "inactive branch summary marker");
+    try Case.absent(accepted, "hidden summary fixture");
+
+    const remote = blk: {
+        try ctx.env.put("SSH_CONNECTION", "inert-branch-summary-remote");
+        defer _ = ctx.env.swapRemove("SSH_CONNECTION");
+        break :blk try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = "/tree-summary m2\r" },
+                .{ .wait_for = .{ .saw = "Branch summaries are available only in a local fullscreen terminal." }, .keys = "/quit\r" },
+            },
+        }));
+    };
+    try Case.absent(remote, "Show one local excerpt?");
+    try Case.absent(remote, "Local outgoing excerpt:");
+
+    try ctx.write("agent/settings.json", "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":true}}");
+    const skipped = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "Branch summary skipped by settings." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(skipped, "Show one local excerpt?");
+    try Case.absent(skipped, "Local outgoing excerpt:");
+
+    try ctx.write("agent/settings.json", "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":32768,\"skipPrompt\":false}}");
+    const no_budget = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "No eligible local excerpt is available." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(no_budget, "Show one local excerpt?");
+    try Case.absent(no_budget, "Local outgoing excerpt:");
+    for ([_][]const u8{ declined, accepted, remote, skipped, no_budget }) |output|
+        try Case.absent(output, "unexpected terminal summary model call");
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
 }
 
 fn terminalClipboardCopy(ctx: *Case) !void {
@@ -1898,6 +2018,41 @@ fn reloadAtomic(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "reloaded-custom"));
 }
 
+fn reloadLocalPresentation(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const initial = "{\"markdown\":{\"mermaid\":\"off\"}}";
+    const later = "{\"markdown\":{\"mermaid\":\"final\"}}";
+    try ctx.write("agent/settings.json", initial);
+    const before = "~~~mermaid\nflowchart LR\nA[Before] --> B[Plain]\n~~~\ninitial diagram done";
+    const after = "~~~mermaid\nflowchart LR\nA[After] --> B[Rendered]\n~~~\nlater diagram done";
+    const write = try std.json.Stringify.valueAlloc(ctx.a, .{ .tool_calls = .{
+        .{ .id = "only", .name = "write", .arguments = .{ .path = "agent/settings.json", .content = later } },
+    } }, .{});
+    const reply = [_]Case.Json{
+        try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{ .content = before }, .{})),
+        try ctx.parse(write),
+        try ctx.parse("{\"content\":\"owned fictional profile updated\"}"),
+        try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{ .content = after }, .{})),
+    };
+    try ctx.answersValue(reply);
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--tools", "write" },
+        .stages = &.{
+            .{ .keys = "first diagram\r" },
+            .{ .wait_for = .{ .saw = "initial diagram done" }, .keys = "edit the owned fixture\r" },
+            .{ .wait_for = .{ .saw = "owned fictional profile updated" }, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "last diagram\r" },
+            .{ .wait_for = .{ .saw = "later diagram done" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "A[Before] --> B[Plain]");
+    try Case.contains(output, "[After] --> [Rendered]");
+    try Case.absent(output, "A[After] --> B[Rendered]");
+    try std.testing.expectEqualStrings(later, try ctx.read("agent/settings.json"));
+}
+
 fn configuredTree(ctx: *Case) !void {
     const startup = "{\"treeFilterMode\":\"labeled-only\"}";
     const project = "{\"treeFilterMode\":\"all\"}";
@@ -2269,7 +2424,7 @@ fn confirmedStartupChoice(ctx: *Case) !void {
             .stages = &.{
                 .{ .keys = "/settings\r" },
                 .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
-                .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "Current default thinking guidance\r" },
                 .{ .wait_for = .{ .saw = "Save startup thinking guidance: high?" }, .keys = if (save) "\x1b[A\r" else "\r" },
                 .{ .wait_for = .{ .saw = if (save) "Startup choice saved to your user profile." else "Profile unchanged." }, .keys = "/quit\r" },
             },
