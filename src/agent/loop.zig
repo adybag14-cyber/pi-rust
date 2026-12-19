@@ -709,17 +709,28 @@ test "terminal diagnostics remain local and do not enter replay or the context t
     const u = try sess.appendMessage(null, "user", "fictional admitted prompt", null, null);
     const previous = try sess.appendMessage(u, "assistant", "fictional ordinary reply", null, null);
     const partial = try sess.append(.{
-        .id = "", .parent_id = previous, .role = "assistant",
-        .content = "fictional partial local result", .stop_reason = .aborted, .is_error = true,
+        .id = "",
+        .parent_id = previous,
+        .role = "assistant",
+        .content = "fictional partial local result",
+        .stop_reason = .aborted,
+        .is_error = true,
     });
     const failed = try sess.append(.{
-        .id = "", .parent_id = partial, .role = "assistant",
-        .content = "   ", .stop_reason = .@"error", .is_error = true,
+        .id = "",
+        .parent_id = partial,
+        .role = "assistant",
+        .content = "   ",
+        .stop_reason = .@"error",
+        .is_error = true,
     });
     try t.expectEqualStrings("fictional partial local result", sess.lastAssistantText().?);
     try t.expectError(error.InvalidStopReason, sess.append(.{
-        .id = "", .parent_id = failed, .role = "assistant",
-        .content = "must never replay an unflagged failure", .stop_reason = .@"error",
+        .id = "",
+        .parent_id = failed,
+        .role = "assistant",
+        .content = "must never replay an unflagged failure",
+        .stop_reason = .@"error",
     }));
     try t.expectEqualStrings(failed, sess.lastEntryId().?);
     const media: Attachments = .{ .arena = a, .blocked = true };
