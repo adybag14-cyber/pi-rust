@@ -307,6 +307,55 @@ const NativeReadHook = struct {
     }
 };
 
+fn fillArchiveUsageId(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+    @memset(bytes, 0x42);
+}
+
+fn unexpectedArchiveUsageModel(ctx: *anyopaque, _: std.mem.Allocator, _: []const pi.ai.ChatMessage, _: []const u8) anyerror!pi.ai.ModelResponse {
+    const called: *bool = @ptrCast(@alignCast(ctx));
+    called.* = true;
+    return error.UnexpectedArchiveUsageModel;
+}
+
+fn validateActiveUsage(a: std.mem.Allocator) !void {
+    const archive =
+        \\{"type":"header","id":"archive-usage-fixture","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"retained","parentId":null,"role":"assistant","content":"Synthetic usage receipt","usage":{"input":11,"output":3}}
+    ;
+    // Import needs a generated ID. Supply fixed test bytes for that operation
+    // only; the fixture does not grant any file, network or process I/O.
+    var vtable = std.Io.failing.vtable.*;
+    vtable.randomSecure = fillArchiveUsageId;
+    const io: std.Io = .{ .userdata = null, .vtable = &vtable };
+    var model_called = false;
+    var live = try sdk.createAgentSession(a, io, .{
+        .client = .{ .ptr = &model_called, .completeFn = unexpectedArchiveUsageModel },
+        .id = "archive-usage-empty",
+    });
+    defer live.deinit();
+    try live.importJsonl(archive, .tree);
+
+    const empty: sdk.SessionUsageEvidence = try live.activeUsageEvidence();
+    const retained = try live.usageEvidence();
+    const empty_state = live.state();
+    if (empty_state.session_file != null or empty_state.active_leaf != null or
+        empty.eligible_entries != 0 or empty.usage_entries != 0 or
+        empty.input.subtotal.source != .unavailable or empty.input.subtotal.tokens != null)
+        return error.ArchiveActiveUsageNotEmpty;
+    if (retained.eligible_entries != 1 or retained.usage_entries != 1 or
+        retained.input.subtotal.source != .observed or retained.input.subtotal.tokens != @as(?u64, 11) or
+        retained.output.subtotal.tokens != @as(?u64, 3))
+        return error.ArchiveRetainedUsageMismatch;
+
+    try live.selectLeaf("retained");
+    const selected = try live.activeUsageEvidence();
+    const selected_state = live.state();
+    if (!std.meta.eql(selected, retained) or
+        !eq(u8, selected_state.active_leaf orelse return error.ArchiveSelectedUsageMismatch, "retained"))
+        return error.ArchiveSelectedUsageMismatch;
+    if (model_called or selected_state.session_file != null) return error.ArchiveUsageBoundary;
+}
+
 pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
     try validateMigration(init.gpa);
@@ -317,5 +366,6 @@ pub fn main(init: std.process.Init) !void {
     try NativeHook.verify(init);
     try NativeSessionHook.verify(init);
     try NativeReadHook.verify(init);
+    try validateActiveUsage(init.gpa);
     try std.Io.File.stdout().writeStreamingAll(init.io, "Independent archive SDK contract passed\n");
 }
