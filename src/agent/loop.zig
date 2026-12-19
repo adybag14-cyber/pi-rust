@@ -84,6 +84,7 @@ pub const AgentConfig = struct {
     system_prompt: []const u8 = default_system_prompt,
     context_prompt: []const u8 = "",
     tool_filter: tools.ToolFilter = .{},
+    /// Shell execution needs a caller-owned environment map; the executor makes a scrubbed copy.
     shell_env: ?*const std.process.Environ.Map = null,
     /// Optional tilde expansion for file tools. The SDK never consults the process environment.
     tool_home: ?[]const u8 = null,

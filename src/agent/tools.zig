@@ -39,6 +39,7 @@ pub const ToolContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
     cwd: []const u8,
+    /// A caller-owned source map; null never inherits the parent environment for shell execution.
     shell_env: ?*const std.process.Environ.Map = null,
     /// Optional tilde expansion for file tools. The SDK never consults the process environment.
     tool_home: ?[]const u8 = null,
@@ -379,6 +380,7 @@ test "Windows interpreter is absolute and resolved directly from the OS" {
 }
 
 fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
+    const supplied_env = ctx.shell_env orelse return errMsg(ctx.gpa, "bash: explicit child environment required", .{});
     const req = std.json.parseFromSlice(BashRequest, ctx.gpa, arguments_json, .{}) catch |err| return errMsg(ctx.gpa, "bash: invalid parameters ({s})", .{@errorName(err)});
     defer req.deinit();
     const command = req.value.command;
@@ -386,6 +388,10 @@ fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
         return errMsg(ctx.gpa, "bash: invalid command", .{});
     const timeout = req.value.deadline(ctx.io) catch return errMsg(ctx.gpa, "bash: invalid timeout", .{});
 
+    // Even a low-level library caller must pass this execution boundary.
+    // Keep the source map untouched, and do not rely on CLI prefiltering.
+    var child_env = try shellEnvironment(ctx.gpa, supplied_env);
+    defer child_env.deinit();
     const interpreter: ?[]u8 = if (builtin.os.tag == .windows) WindowsShell.path(ctx.gpa) catch |err|
         return errMsg(ctx.gpa, "bash: system shell unavailable ({s})", .{@errorName(err)}) else null;
     defer if (interpreter) |exe| ctx.gpa.free(exe);
@@ -397,7 +403,7 @@ fn executeBash(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const run_result = std.process.run(ctx.gpa, ctx.io, .{
         .argv = argv,
         .cwd = .{ .path = ctx.cwd },
-        .environ_map = ctx.shell_env,
+        .environ_map = &child_env,
         .create_no_window = true,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
@@ -631,6 +637,16 @@ test "read write edit tools on temp fixture" {
     try std.testing.expectEqualStrings("hello pi", r2.content);
 }
 
+test "shell tool refuses an absent explicit child environment before I/O" {
+    const a = std.testing.allocator;
+    var denied = try execute(.{ .gpa = a, .io = Io.failing, .cwd = "." }, "bash",
+        \\{"command":"fixture only","timeout":1}
+    );
+    defer denied.deinit(a);
+    try std.testing.expect(denied.is_error and denied.exit_code == null);
+    try std.testing.expectEqualStrings("bash: explicit child environment required", denied.content);
+}
+
 test "bash tool echoes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -640,7 +656,16 @@ test "bash tool echoes" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &path_buf);
     const tmp_path = path_buf[0..n];
-    const ctx = ToolContext{ .gpa = gpa, .io = io, .cwd = tmp_path };
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    if (builtin.os.tag == .windows) {
+        const interpreter = try WindowsShell.path(gpa);
+        defer gpa.free(interpreter);
+        const system_dir = std.fs.path.dirname(interpreter) orelse return error.SystemDirectoryUnavailable;
+        const windows_dir = std.fs.path.dirname(system_dir) orelse return error.SystemDirectoryUnavailable;
+        try env.put("SystemRoot", windows_dir);
+    } else try env.put("PATH", "/usr/bin:/bin");
+    const ctx = ToolContext{ .gpa = gpa, .io = io, .cwd = tmp_path, .shell_env = &env };
 
     var b = try execute(ctx, "bash",
         \\{"command":"echo pi-bash-ok"}
