@@ -17,6 +17,7 @@ pub const Provider = enum {
     together,
     vercel_ai_gateway,
     opencode,
+    xiaomi,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -32,6 +33,7 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "together")) return .together;
         if (std.mem.eql(u8, s, "vercel-ai-gateway")) return .vercel_ai_gateway;
         if (std.mem.eql(u8, s, "opencode")) return .opencode;
+        if (std.mem.eql(u8, s, "xiaomi")) return .xiaomi;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -51,6 +53,7 @@ pub const Provider = enum {
             .together => "together",
             .vercel_ai_gateway => "vercel-ai-gateway",
             .opencode => "opencode",
+            .xiaomi => "xiaomi",
             .mock => "mock",
         };
     }
@@ -59,7 +62,7 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi => true,
             else => false,
         };
     }
@@ -112,6 +115,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .huggingface, .id = "google/gemma-4-31B-it:cerebras", .display = "Gemma 4 31B (Hugging Face routed text)" },
     .{ .provider = .vercel_ai_gateway, .id = "anthropic/claude-sonnet-5", .display = "Claude Sonnet 5 (Vercel AI Gateway text route)" },
     .{ .provider = .opencode, .id = "glm-5.3", .display = "GLM 5.3 (OpenCode Console text route)" },
+    .{ .provider = .xiaomi, .id = "mimo-v2.6-pro", .display = "MiMo V2.6 Pro (Xiaomi pay-as-you-go text route)" },
+    .{ .provider = .xiaomi, .id = "mimo-v2.6-flash", .display = "MiMo V2.6 Flash (Xiaomi pay-as-you-go text route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -134,6 +139,7 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .together => environ.get(config.ENV_TOGETHER_KEY),
         .vercel_ai_gateway => environ.get(config.ENV_AI_GATEWAY_KEY),
         .opencode => environ.get(config.ENV_OPENCODE_KEY),
+        .xiaomi => environ.get(config.ENV_XIAOMI_KEY),
         .mock => null,
     };
 }
@@ -152,6 +158,10 @@ pub fn resolveProvider(explicit: ?[]const u8, environ: *const std.process.Enviro
     return .openai;
 }
 
+pub fn requireXiaomiPaygoKey(key: []const u8) !void {
+    if (std.mem.startsWith(u8, key, "tp-") or std.mem.startsWith(u8, key, "ttp-")) return error.XiaomiTokenPlanKeyRequiresOwnRoute;
+}
+
 pub fn defaultModel(provider: Provider) []const u8 {
     return switch (provider) {
         .openai => "gpt-4o-mini",
@@ -167,6 +177,7 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .together => "meta-models/Muse-Glimmer-30B",
         .vercel_ai_gateway => "anthropic/claude-sonnet-5",
         .opencode => "glm-5.3",
+        .xiaomi => "mimo-v2.6-pro",
         .mock => "mock",
     };
 }
@@ -186,6 +197,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .together => "https://api.together.ai/v1",
         .vercel_ai_gateway => "https://ai-gateway.vercel.sh/v1",
         .opencode => "https://opencode.ai/inference/openai/v1",
+        .xiaomi => "https://api.xiaomimimo.com/v1",
         .mock => "",
     };
 }
@@ -313,4 +325,23 @@ test "explicit gateway and Console text routes keep their keys and avoid subscri
     try t.expect(Provider.fromString("opencode-go") == null);
     try t.expectEqualStrings("https://ai-gateway.vercel.sh/v1", defaultBaseUrl(.vercel_ai_gateway));
     try t.expectEqualStrings("https://opencode.ai/inference/openai/v1", defaultBaseUrl(.opencode));
+}
+
+test "Xiaomi pay-as-you-go does not select or use a Token Plan credential" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "unrelated mock value");
+    for ([_][]const u8{ "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY" }) |key| {
+        try env.put(key, "NOT-A-KEY");
+    }
+    try t.expect(resolveApiKey(.xiaomi, null, &env) == null);
+    try env.put(config.ENV_XIAOMI_KEY, "test-key");
+    try t.expectEqualStrings("test-key", resolveApiKey(.xiaomi, null, &env).?);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expect(Provider.xiaomi.scopedTextChat());
+    try t.expectEqualStrings("https://api.xiaomimimo.com/v1", defaultBaseUrl(.xiaomi));
+    try t.expectError(error.XiaomiTokenPlanKeyRequiresOwnRoute, requireXiaomiPaygoKey("tp-inert"));
+    try t.expectError(error.XiaomiTokenPlanKeyRequiresOwnRoute, requireXiaomiPaygoKey("ttp-inert"));
+    try requireXiaomiPaygoKey("test-key");
 }

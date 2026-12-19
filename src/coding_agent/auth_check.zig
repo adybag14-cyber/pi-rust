@@ -109,13 +109,15 @@ fn check(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, dir:
     if (p == .openai and env.get(config.ENV_OPENAI_BASE) != null) return Result.invalid(p);
     if (ai.resolveApiKey(p, null, env)) |key| {
         settings.checkedValue(key) catch return Result.invalid(p);
+        if (p == .xiaomi) ai.providers.requireXiaomiPaygoKey(key) catch return Result.invalid(p);
         return .{ .provider = p, .status = .ready };
     }
     if (dir) |profile| {
         const name = try settings.credentialKey(p.name());
         const value = settings.loadCredential(arena, io, profile, name) catch return Result.invalid(p);
         if (value) |key| {
-            std.crypto.secureZero(u8, key);
+            defer std.crypto.secureZero(u8, key);
+            if (p == .xiaomi) ai.providers.requireXiaomiPaygoKey(key) catch return Result.invalid(p);
             return .{ .provider = p, .status = .ready };
         }
     }

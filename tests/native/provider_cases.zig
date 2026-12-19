@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_together_text_route_preserves_vendor_id_and_key_scope", togetherTextRoute },
     .{ "test_vercel_gateway_text_route_has_explicit_gateway_key_scope", vercelGatewayTextRoute },
     .{ "test_opencode_console_text_route_has_no_implicit_plan_switch", openCodeConsoleTextRoute },
+    .{ "test_xiaomi_mimo_text_route_uses_paygo_wire_and_its_own_key", xiaomiTextRoute },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -405,7 +406,13 @@ fn openAiResponses(ctx: *Case) !void {
     try ctx.expectJson("{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"offline fixture\"}", inputs[inputs.len - 1]);
 }
 
-const NamedTextSpec = struct { provider: []const u8, key: []const u8, model: []const u8, limit_field: []const u8 = "max_tokens" };
+const NamedTextSpec = struct {
+    provider: []const u8,
+    key: []const u8,
+    model: []const u8,
+    limit_field: []const u8 = "max_tokens",
+    disables_thinking: bool = false,
+};
 
 fn hardwareTextRoutes(ctx: *Case) !void {
     return checkTextRoutes(ctx, &.{
@@ -439,6 +446,13 @@ fn vercelGatewayTextRoute(ctx: *Case) !void {
 
 fn openCodeConsoleTextRoute(ctx: *Case) !void {
     try checkTextRoutes(ctx, &.{.{ .provider = "opencode", .key = "OPENCODE_API_KEY", .model = "glm-5.3" }});
+}
+
+fn xiaomiTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "xiaomi", .key = "XIAOMI_API_KEY", .model = "mimo-v2.6-pro", .limit_field = "max_completion_tokens", .disables_thinking = true },
+        .{ .provider = "xiaomi", .key = "XIAOMI_API_KEY", .model = "mimo-v2.6-flash", .limit_field = "max_completion_tokens", .disables_thinking = true },
+    });
 }
 
 fn xaiTextResponses(ctx: *Case) !void {
@@ -562,6 +576,10 @@ fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
             try Case.absent(record.target, "test-key");
             try Case.absent(record.bytes, "test-key");
             try Case.absent(record.bytes, "NOT-A-KEY");
+            if (spec.disables_thinking and index != 3) {
+                try t.expectEqualStrings("disabled", try Case.text(try Case.field(record.body, "thinking"), "type"));
+                try t.expect(record.body.object.get("max_tokens") == null);
+            } else try t.expect(record.body.object.get("thinking") == null);
         }
         try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, spec.limit_field));
         try t.expect(try Case.truth(posts[1].body, "stream"));

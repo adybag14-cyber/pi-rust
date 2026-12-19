@@ -18,6 +18,7 @@ pub const OpenAIClient = struct {
     scoped_text: bool = false,
     scoped_responses_text: bool = false,
     scoped_completion_limit: bool = false,
+    scoped_mimo_text: bool = false,
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
@@ -39,6 +40,10 @@ pub const OpenAIClient = struct {
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
+        if (self.scoped_mimo_text) {
+            if (!self.scoped_text or self.api != .chat) return error.ProviderTextRequiresChatCompletions;
+            try ai.providers.requireXiaomiPaygoKey(self.api_key);
+        }
         if (self.scoped_responses_text) {
             if (self.api != .responses) return error.ProviderTextRequiresResponses;
             if (!std.mem.eql(u8, tools_json, "[]")) return error.ProviderTextRequiresNoTools;
@@ -47,7 +52,7 @@ pub const OpenAIClient = struct {
         const flavor: ChatFlavor = if (self.deepseek_text)
             .deepseek
         else if (self.scoped_text)
-            if (self.scoped_completion_limit) .scoped_completion else .scoped
+            if (self.scoped_mimo_text) .mimo else if (self.scoped_completion_limit) .scoped_completion else .scoped
         else
             .standard;
         const payload = switch (self.api) {
@@ -132,7 +137,7 @@ pub fn buildRequestBody(
 ) ![]u8 {
     return requestBody(gpa, model, messages, tools_json, false, null, .standard);
 }
-const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion };
+const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion, mimo };
 
 fn requireTextTranscript(messages: []const ai.ChatMessage, issue: anyerror) !void {
     for (messages) |msg| {
@@ -154,9 +159,10 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
-    if (streaming) try w.writeAll(if (flavor == .scoped or flavor == .scoped_completion) ",\"stream\":true" else ",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    if (flavor == .deepseek) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
+    if (streaming) try w.writeAll(if (flavor == .scoped or flavor == .scoped_completion or flavor == .mimo) ",\"stream\":true" else ",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    if (flavor == .deepseek or flavor == .mimo) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
     if (max_output) |n| {
+        if (flavor == .mimo and (n == 0 or n > 131072)) return error.InvalidXiaomiTextOutputLimit;
         if (flavor == .deepseek or flavor == .scoped) {
             try w.print(",\"max_tokens\":{d}", .{n});
         } else {
@@ -265,4 +271,19 @@ test "provider parsing is leak-free at each allocation failure" {
             defer resp.deinit(gpa);
         }
     }.exercise, .{});
+}
+
+test "MiMo scoped Chat explicitly disables thinking and uses its documented completion cap" {
+    const t = std.testing;
+    const messages = [_]ai.ChatMessage{.{ .role = "user", .content = "fixture" }};
+    const payload = try requestBody(t.allocator, "mimo-v2.6-pro", &messages, "[]", true, 77, .mimo);
+    defer t.allocator.free(payload);
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, payload, .{});
+    defer parsed.deinit();
+    try t.expectEqual(@as(i64, 77), parsed.value.object.get("max_completion_tokens").?.integer);
+    try t.expectEqualStrings("disabled", parsed.value.object.get("thinking").?.object.get("type").?.string);
+    try t.expect(parsed.value.object.get("stream").?.bool);
+    try t.expect(!parsed.value.object.contains("max_tokens") and !parsed.value.object.contains("tools"));
+    try t.expectError(error.InvalidXiaomiTextOutputLimit, requestBody(t.allocator, "mimo-v2.6-pro", &messages, "[]", true, 131073, .mimo));
+    try t.expectError(error.ProviderTextRequiresNoTools, requestBody(t.allocator, "mimo-v2.6-pro", &messages, "[{}]", true, 77, .mimo));
 }

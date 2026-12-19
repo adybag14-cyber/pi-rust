@@ -328,7 +328,7 @@ fn start(init: std.process.Init) !void {
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
-        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode => "openai-completions",
+        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi => "openai-completions",
         .xai => "openai-responses",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
@@ -403,6 +403,7 @@ fn start(init: std.process.Init) !void {
             .together => config.ENV_TOGETHER_KEY,
             .vercel_ai_gateway => config.ENV_AI_GATEWAY_KEY,
             .opencode => config.ENV_OPENCODE_KEY,
+            .xiaomi => config.ENV_XIAOMI_KEY,
             .mock => "PI_API_KEY",
         };
         if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
@@ -561,6 +562,7 @@ fn start(init: std.process.Init) !void {
                 .scoped_text = scoped_text and !scoped_responses,
                 .scoped_responses_text = scoped_responses,
                 .scoped_completion_limit = provider == .cerebras,
+                .scoped_mimo_text = provider == .xiaomi,
                 .gpa = gpa,
                 .io = io,
                 .api_key = key,
@@ -593,6 +595,8 @@ fn start(init: std.process.Init) !void {
                 "error: set AI_GATEWAY_API_KEY or --api-key to use the explicit Vercel AI Gateway text route."
             else if (provider == .opencode)
                 "error: set OPENCODE_API_KEY or --api-key to use the explicit OpenCode Console pay-as-you-go text route."
+            else if (provider == .xiaomi)
+                "error: set XIAOMI_API_KEY or --api-key to use the explicit Xiaomi MiMo pay-as-you-go text route."
             else
                 "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
             try tui.render.printLine(io, "See `pi --help`.");
