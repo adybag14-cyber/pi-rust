@@ -284,6 +284,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or raw_args[i].len == 0) return error.MissingArg;
             for (raw_args[i]) |ch| if (ch != '_' and !std.ascii.isAlphanumeric(ch)) return error.InvalidKeyVariable;
+            // A terminal-only identifier is not a provider credential source.
+            if (std.ascii.eqlIgnoreCase(raw_args[i], "OSC7577_TOKEN")) return error.InvalidKeyVariable;
             result.key_env = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--model")) {
             i += 1;
@@ -713,6 +715,27 @@ test "parse print and tools" {
     try std.testing.expect(args.tools != null);
     try std.testing.expectEqual(@as(usize, 2), args.tools.?.len);
     try std.testing.expectEqualStrings("hello", args.messages.items[0]);
+}
+
+test "terminal marker name cannot select provider credentials" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "OSC7577_TOKEN", "osc7577_token", "oSc7577_ToKeN" }) |reserved| {
+        try t.expectError(error.InvalidKeyVariable, parseArgs(a, &.{ "pi", "--provider", "openai", "--api-key-env", reserved }));
+    }
+
+    const normal = try parseArgs(a, &.{ "pi", "--provider", "openai", "--api-key-env", "PI_FIXTURE_PROVIDER_KEY" });
+    try t.expect(normal.key_env != null);
+    try t.expectEqualStrings("PI_FIXTURE_PROVIDER_KEY", normal.key_env.?);
+
+    const literal = try parseArgs(a, &.{ "pi", "-p", "--", "--api-key-env", "OSC7577_TOKEN" });
+    try t.expect(literal.key_env == null);
+    try t.expectEqual(@as(usize, 2), literal.messages.items.len);
+    try t.expectEqualStrings("--api-key-env", literal.messages.items[0]);
+    try t.expectEqualStrings("OSC7577_TOKEN", literal.messages.items[1]);
 }
 
 test "agent dir can surround a command, not consume a flag or override literal text" {
