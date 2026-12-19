@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const session_threads = @import("session_threads.zig");
 const session_literal = @import("../agent/session_literal.zig");
 const tty = @import("terminal.zig");
+const transcript_view = @import("transcript_viewport.zig");
 const Keyboard = tty.Keyboard;
 const render = @import("render.zig");
 const model_search = @import("model_search.zig");
@@ -201,6 +202,8 @@ const Menu = struct {
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
+    transcript_originals: ?[]const []const u8 = null,
+    transcript_scroll: transcript_view.Scroll = .{},
     transcript_scrollbar: Scrollbar = .hidden,
     transcript_search: bool = false,
     transcript_wheel: ?@import("wheel.zig").Preference = null,
@@ -807,6 +810,92 @@ const Menu = struct {
         };
     }
 
+    fn selectedTranscript(self: *const Menu) ?usize {
+        if (self.count == 0 or self.pos >= self.count) return null;
+        return self.matches[self.pos];
+    }
+
+    fn editQuery(self: *Menu) void {
+        const selected = if (self.transcript_originals != null) self.selectedTranscript() else null;
+        self.filter();
+        if (selected) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse self.pos;
+    }
+
+    fn selectedTranscriptText(self: *const Menu) ?transcript_view.Original {
+        const originals = self.transcript_originals orelse return null;
+        const row = self.selectedTranscript() orelse return null;
+        return transcript_view.Original.bounded(originals[row]);
+    }
+
+    fn wrappedGeometry(io: Io) ?transcript_view.Geometry {
+        const size = tty.viewport(io) orelse return null;
+        if (size.columns < 5 or size.rows < 2) return null;
+        return .{ .columns = size.columns, .rows = size.rows };
+    }
+
+    fn wrappedLayout(self: *const Menu, size: transcript_view.Geometry) transcript_view.Layout {
+        return transcript_view.Layout.fit(size, self.pageFor(size.rows));
+    }
+
+    fn drawTranscriptPane(writer: *Io.Writer, lease: transcript_view.FrameLease) !void {
+        const layout = lease.layout();
+        if (layout.body == 0) return;
+        const size = lease.size();
+        const width = transcript_view.Layout.textWidth(size);
+        const title: []const u8 = if (lease.excerpt) |excerpt|
+            if (excerpt.page.above or excerpt.page.below or excerpt.original.capped) "Excerpt (partial)" else "Excerpt"
+        else
+            "No fitted excerpt";
+        try writer.writeByte('\n');
+        try line(writer, title, size.columns, false, "");
+        // Every current body slot is present even if the selected excerpt is
+        // shorter than the preceding one. None of those old cells are read.
+        for (0..layout.body) |index| {
+            try writer.writeAll("\n\r\x1b[2K  ");
+            if (lease.excerpt) |excerpt| {
+                if (index < excerpt.page.len) try transcript_view.writeRow(writer, excerpt.original, excerpt.page.rows[index], width);
+            }
+        }
+    }
+
+    fn wrappedPlan(self: *const Menu, size: transcript_view.Geometry, layout: transcript_view.Layout, footprint: transcript_view.Footprint) transcript_view.FramePlan {
+        const originals = self.transcript_originals orelse return .withheld;
+        return footprint.plan(size, layout, originals, self.selectedTranscript(), self.transcript_scroll, self.count, self.pos, self.transcript_search, self.query[0..self.len]);
+    }
+
+    fn formatWrapped(self: Menu, writer: *Io.Writer, lease: transcript_view.FrameLease) !void {
+        if (self.page != lease.layout().list) return error.InvalidPickerSelection;
+        if (lease.forward) try writer.writeAll("\r\n");
+        try self.draw(writer, lease.size().columns);
+        try drawTranscriptPane(writer, lease);
+    }
+
+    fn paintWrapped(self: Menu, channel: Io, size: transcript_view.Geometry, layout: transcript_view.Layout, footprint: *transcript_view.Footprint) !bool {
+        const lease = switch (self.wrappedPlan(size, layout, footprint.*)) {
+            .unchanged => return true,
+            .withheld => return false,
+            .frame => |approved| approved,
+        };
+        var storage: [8192]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try self.formatWrapped(&writer, lease);
+        // Reuse the one existing pre-write geometry check. No readback of
+        // terminal cells, physical origin claim or competing input reader.
+        const ready = lease.verify(writer.buffered(), wrappedGeometry(channel)) orelse return false;
+        try render.writeAll(channel, ready.bytes);
+        footprint.record(ready);
+        return true;
+    }
+
+    fn wrappedExcerptMotion(self: *Menu, key: Key, geometry: ?transcript_view.Geometry) bool {
+        if (self.transcript_originals == null or (key != .@"alt+up" and key != .@"alt+down")) return false;
+        const size = geometry orelse return true;
+        if (self.wrappedLayout(size).body == 0) return true;
+        const source = self.selectedTranscriptText() orelse return true;
+        self.transcript_scroll.step(source, transcript_view.Layout.textWidth(size), key == .@"alt+up");
+        return true;
+    }
+
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
         self.mode = self.initial_mode;
@@ -826,8 +915,28 @@ const Menu = struct {
         }
         var first = true;
         var columns = width;
+        var wrapped_footprint: transcript_view.Footprint = .{};
+        var wrapped_geometry: ?transcript_view.Geometry = null;
+        var wrapped_started = false;
         while (true) {
-            if (io) |channel| {
+            if (self.transcript_originals != null) {
+                self.transcript_scroll.select(self.selectedTranscript());
+                // Retain the only existing reader. Do not create another
+                // wait/read or treat buffered continuations as resize events.
+                if (!wrapped_started or reader.bufferedLen() == 0) if (io) |channel| {
+                    if (!wrapped_started) wrapped_geometry = wrappedGeometry(channel);
+                    wrapped_started = true;
+                    if (wrapped_geometry) |size| {
+                        const layout = self.wrappedLayout(size);
+                        self.page = layout.list;
+                        columns = size.columns;
+                        if (!try self.paintWrapped(channel, size, layout, &wrapped_footprint)) {
+                            wrapped_geometry = null;
+                            wrapped_footprint.invalidate();
+                        }
+                    }
+                };
+            } else if (io) |channel| {
                 var buf: [8192]u8 = undefined;
                 var writer = Io.Writer.fixed(&buf);
                 if (!first) try writer.print("\x1b[{d}A", .{self.page});
@@ -840,7 +949,19 @@ const Menu = struct {
             // fresh relative block rather than erasing earlier output.
             const was_buffered = reader.bufferedLen() != 0;
             const b = try reader.takeByte();
-            if (!was_buffered) if (io) |channel| if (self.terminal_rows) |rows| {
+            if (!was_buffered and self.transcript_originals != null) {
+                if (io) |channel| {
+                    const sampled = wrappedGeometry(channel);
+                    if (sampled) |size| {
+                        if (wrapped_geometry == null or !size.equal(wrapped_geometry.?)) wrapped_footprint.invalidate();
+                        self.page = self.wrappedLayout(size).list;
+                        columns = size.columns;
+                    } else {
+                        wrapped_footprint.invalidate();
+                    }
+                    wrapped_geometry = sampled;
+                }
+            } else if (!was_buffered) if (io) |channel| if (self.terminal_rows) |rows| {
                 if (tty.viewport(channel)) |viewport| {
                     if (viewport.columns != columns or viewport.rows != rows) {
                         try render.writeAll(channel, "\r\n");
@@ -896,11 +1017,11 @@ const Menu = struct {
                 },
                 0x15 => {
                     self.len = 0;
-                    self.filter();
+                    self.editQuery();
                 },
                 8, 127 => {
                     self.len = @import("grapheme.zig").previous(self.query[0..self.len], self.len);
-                    self.filter();
+                    self.editQuery();
                 },
                 0x1b, '\t', 0x10, 0x0e => {
                     var shortcut: ?Key = null;
@@ -943,6 +1064,7 @@ const Menu = struct {
                             else => {},
                         };
                         if (self.pickerMoveShortcut(key)) continue;
+                        if (self.wrappedExcerptMotion(key, wrapped_geometry)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
                         if (self.tree != null and key.isTreeBranchChord()) continue;
@@ -984,7 +1106,7 @@ const Menu = struct {
                     if (self.len + n > self.query.len) continue;
                     @memcpy(self.query[self.len..][0..n], bytes[0..n]);
                     self.len += n;
-                    self.filter();
+                    self.editQuery();
                 },
             }
         }
@@ -1041,6 +1163,7 @@ pub const PickerKeys = struct {
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
+    transcript_originals: ?[]const []const u8 = null,
     transcript_scrollbar: Scrollbar = .auto,
     transcript_search: bool = false,
     transcript_wheel: ?@import("wheel.zig").Preference = null,
@@ -1063,6 +1186,10 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         return error.InvalidPickerSelection;
     if (bindings.transcript_prompts.len != 0 and (bindings.transcript == null or bindings.transcript_prompts.len != labels.len))
         return error.InvalidPickerSelection;
+    if (bindings.transcript_originals) |bodies| {
+        if (bindings.transcript == null or bodies.len != labels.len or bodies.len > 512)
+            return error.InvalidPickerSelection;
+    }
     const tree = switch (layout) {
         .tree => |nodes| nodes,
         .tree_with_filter => |selection| selection.nodes,
@@ -1138,6 +1265,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .picker_moves = bindings.moves,
         .transcript_moves = bindings.transcript,
         .transcript_prompts = bindings.transcript_prompts,
+        .transcript_originals = bindings.transcript_originals,
         .transcript_scrollbar = bindings.transcript_scrollbar,
         .transcript_search = bindings.transcript_search,
         .transcript_wheel = bindings.transcript_wheel,
@@ -1195,6 +1323,70 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     restore = false;
     try render.writeAll(io, "\n");
     return choice;
+}
+
+test "wrapped transcript uses only the selected original and clears every current body slot" {
+    const t = std.testing;
+    const labels = [_][]const u8{ "case A", "case B" };
+    const bodies = [_][]const u8{ "A-current-once\nA-old-second\nA-old-third", "B-only E\u{301}  " };
+    var matches: [2]usize = undefined;
+    var menu: Menu = .{ .labels = &labels, .matches = &matches, .transcript_originals = &bodies };
+    menu.filter();
+    const size: transcript_view.Geometry = .{ .columns = 40, .rows = 12 };
+    const layout = menu.wrappedLayout(size);
+    try t.expectEqual(@as(usize, 3), layout.body);
+    var old_buffer: [1024]u8 = undefined;
+    var old = Io.Writer.fixed(&old_buffer);
+    menu.transcript_scroll.select(menu.selectedTranscript());
+    const before = menu.wrappedPlan(size, layout, .{}).frame;
+    try Menu.drawTranscriptPane(&old, before);
+    try t.expect(std.mem.indexOf(u8, old.buffered(), "A-old-third") != null);
+
+    menu.pos = 1;
+    @memcpy(menu.query[0..4], "case");
+    menu.len = 4;
+    menu.editQuery();
+    try t.expectEqual(@as(?usize, 1), menu.selectedTranscript());
+    menu.transcript_scroll.select(menu.selectedTranscript());
+    var current_buffer: [1024]u8 = undefined;
+    var current = Io.Writer.fixed(&current_buffer);
+    const now = menu.wrappedPlan(size, layout, .{}).frame;
+    try Menu.drawTranscriptPane(&current, now);
+    try t.expectEqualStrings(
+        "\n\r\x1b[2K  Excerpt\n\r\x1b[2K  B-only E\u{301}  \n\r\x1b[2K  \n\r\x1b[2K  ",
+        current.buffered(),
+    );
+    // Prior allowed cells remain historical evidence only. Each unoccupied
+    // row in the new frame is cleared, not mistaken for A's wrapped tail.
+    try t.expect(std.mem.indexOf(u8, old.buffered(), "A-old-third") != null);
+    try t.expect(std.mem.indexOf(u8, current.buffered(), "A-") == null);
+    // Exercise the same typed formatter as the live picker. The bad
+    // verification is deliberately a different rectangle, not an old row
+    // substring taken from an earlier, wider display.
+    var ledger: transcript_view.Footprint = .{};
+    menu.page = layout.list;
+    var composed_storage: [8192]u8 = undefined;
+    var composed = Io.Writer.fixed(&composed_storage);
+    const bound = menu.wrappedPlan(size, layout, ledger).frame;
+    try menu.formatWrapped(&composed, bound);
+    try t.expect(bound.verify(composed.buffered(), .{ .columns = size.columns - 1, .rows = size.rows }) == null);
+    ledger.record(bound.verify(composed.buffered(), size).?);
+    try t.expect(menu.wrappedPlan(size, layout, ledger) == .unchanged);
+    ledger.invalidate(); // No surviving physical origin from a wait/loss.
+    composed.end = 0;
+    const recovered = menu.wrappedPlan(size, layout, ledger).frame;
+    try menu.formatWrapped(&composed, recovered);
+    try t.expect(std.mem.startsWith(u8, composed.buffered(), "\r\n\r\x1b[2K"));
+    try t.expect(recovered.verify(composed.buffered(), size) != null);
+    menu.query[0] = 'z';
+    menu.len = 1;
+    menu.editQuery();
+    menu.transcript_scroll.select(menu.selectedTranscript());
+    current.end = 0;
+    const none = menu.wrappedPlan(size, layout, .{}).frame;
+    try Menu.drawTranscriptPane(&current, none);
+    try t.expect(std.mem.indexOf(u8, current.buffered(), "No fitted excerpt") != null);
+    try t.expect(std.mem.indexOf(u8, current.buffered(), "B-only") == null);
 }
 
 test "native direct tree filters reset folds toggle to default and keep original rows" {
