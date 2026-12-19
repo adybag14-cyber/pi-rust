@@ -30,6 +30,7 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_branch_summary_requires_local_fullscreen_and_affirmative_choice", localBranchSummaryChoice },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
     .{ "test_profile_wheel_scopes_motion_and_restores_transcript_input", scopedTranscriptWheel },
@@ -1524,6 +1525,86 @@ fn terminalUsageNotices(ctx: *Case) !void {
     try Case.contains(plain.stdout, "cache same witness");
     try Case.absent(plain.stdout, "Cache usage:");
     try Case.absent(plain.stdout, compacted);
+}
+
+fn localBranchSummaryChoice(ctx: *Case) !void {
+    const archive = "owned-branch-summary.jsonl";
+    const source =
+        \\{"type":"header","id":"owned-branch-summary","cwd":".","tipId":"m3","next_seq":5}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"shared local question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"inactive branch summary marker"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"visible outgoing answer"}
+        \\{"type":"message","id":"m4","parentId":"m2","role":"custom","content":"hidden summary fixture"}
+        \\
+    ;
+    const settings = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":false}}";
+    const excerpt = "Local outgoing excerpt: visible outgoing answer";
+    try ctx.write(archive, source);
+    try ctx.write("answers.json", "[{\"content\":\"unexpected terminal summary model call\"}]");
+    try ctx.write("agent/settings.json", settings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const declined = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "No branch excerpt shown." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(declined, "Local outgoing excerpt:");
+
+    const accepted = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\x1b[B\r" },
+            .{ .wait_for = .{ .saw = excerpt }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(accepted, excerpt);
+    try Case.absent(accepted, "inactive branch summary marker");
+    try Case.absent(accepted, "hidden summary fixture");
+
+    const remote = blk: {
+        try ctx.env.put("SSH_CONNECTION", "inert-branch-summary-remote");
+        defer _ = ctx.env.swapRemove("SSH_CONNECTION");
+        break :blk try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = "/tree-summary m2\r" },
+                .{ .wait_for = .{ .saw = "Branch summaries are available only in a local fullscreen terminal." }, .keys = "/quit\r" },
+            },
+        }));
+    };
+    try Case.absent(remote, "Show one local excerpt?");
+    try Case.absent(remote, "Local outgoing excerpt:");
+
+    try ctx.write("agent/settings.json", "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":true}}");
+    const skipped = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "Branch summary skipped by settings." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(skipped, "Show one local excerpt?");
+    try Case.absent(skipped, "Local outgoing excerpt:");
+
+    try ctx.write("agent/settings.json", "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":32768,\"skipPrompt\":false}}");
+    const no_budget = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/tree-summary m2\r" },
+            .{ .wait_for = .{ .saw = "No eligible local excerpt is available." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(no_budget, "Show one local excerpt?");
+    try Case.absent(no_budget, "Local outgoing excerpt:");
+    for ([_][]const u8{ declined, accepted, remote, skipped, no_budget }) |output|
+        try Case.absent(output, "unexpected terminal summary model call");
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
 }
 
 fn terminalClipboardCopy(ctx: *Case) !void {

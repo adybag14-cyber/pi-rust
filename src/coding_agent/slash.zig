@@ -62,8 +62,88 @@ pub fn requestTerminalCopy(ctx: SlashContext, text: []const u8) !void {
         "No eligible plain text copied.");
 }
 
+pub const TreeReviewCommand = struct {
+    kind: Kind,
+    target: ?[]const u8,
+
+    pub const Kind = enum { preview, summary };
+};
+
+/// Claim the whole reserved name even with a template-style separator.
+/// Only the native ASCII-space delimiter can grant a review action.
+pub fn treeReviewCommand(line: []const u8) ?TreeReviewCommand {
+    const names = [_]struct { []const u8, TreeReviewCommand.Kind }{
+        .{ "/tree-preview", .preview },
+        .{ "/tree-summary", .summary },
+    };
+    for (names) |spec| {
+        if (!std.mem.startsWith(u8, line, spec[0])) continue;
+        const rest = line[spec[0].len..];
+        if (rest.len != 0 and @import("../agent/command_space.zig").width(rest) == 0) continue;
+        if (rest.len == 0 or rest[0] != ' ') return .{ .kind = spec[1], .target = null };
+        const arg = std.mem.trim(u8, rest[1..], " \t");
+        return .{ .kind = spec[1], .target = if (arg.len == 0) null else arg };
+    }
+    return null;
+}
+
+pub fn reportTreeReviewError(io: Io, problem: anyerror) !void {
+    switch (problem) {
+        error.UnknownEntry => try tui_render.printLine(io, "Unknown entry. Use /tree to list entry IDs."),
+        error.InvalidPreviewTarget => try tui_render.printLine(io, "Invalid branch preview entry ID. Nothing changed."),
+        error.BranchPreviewLimit => try tui_render.printLine(io, "Branch preview is too deep. Nothing changed."),
+        error.InvalidSession => try tui_render.printLine(io, "The local branch cannot be reviewed. Nothing changed."),
+        else => return problem,
+    }
+}
+
+pub fn showTreePreview(ctx: SlashContext, target: ?[]const u8) !void {
+    const id = target orelse {
+        try tui_render.printLine(ctx.io, "Usage: /tree-preview <entry-id>");
+        return;
+    };
+    const result = @import("branch_preview.zig").preview(ctx.sess, id) catch |err| return reportTreeReviewError(ctx.io, err);
+    var buf: [192]u8 = undefined;
+    const output = try std.fmt.bufPrint(&buf, "Branch preview: {s}; retain {d}, leave {d}, enter {d}. Nothing changed.", .{
+        result.relation.label(), result.retained, result.leaving, result.entering,
+    });
+    try tui_render.printLine(ctx.io, output);
+}
+
+test "reserved tree review names claim malformed separators without granting actions" {
+    const t = std.testing;
+    try t.expect(treeReviewCommand("/tree m3") == null);
+    try t.expect(treeReviewCommand("/tree-preview-other m3") == null);
+    try t.expect(treeReviewCommand("/tree-summary-skill") == null);
+    for ([_][]const u8{ "/tree-preview", "/tree-preview\tm3", "/tree-preview\u{a0}m3" }) |line| {
+        const claimed = treeReviewCommand(line).?;
+        try t.expectEqual(.preview, claimed.kind);
+        try t.expect(claimed.target == null);
+    }
+    for ([_][]const u8{ "/tree-summary", "/tree-summary\tm3", "/tree-summary\u{3000}m3" }) |line| {
+        const claimed = treeReviewCommand(line).?;
+        try t.expectEqual(.summary, claimed.kind);
+        try t.expect(claimed.target == null);
+    }
+    try t.expectEqualStrings("m3", treeReviewCommand("/tree-preview m3").?.target.?);
+    try t.expectEqualStrings("m4", treeReviewCommand("/tree-summary  m4\t").?.target.?);
+}
+
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (line.len == 0 or line[0] != '/') return .not_command;
+
+    if (treeReviewCommand(line)) |review| {
+        // Plain or redirected mode cannot display a summary or enter a
+        // support path that might send the reserved command to a model.
+        if (review.kind == .summary) return error.TreeSummaryRequiresLocalFullscreen;
+        // The plain dispatcher saves handled commands; never let a preview
+        // initiate a pending write. A clean Store.save is a no-op.
+        if (ctx.store) |store| {
+            if (store.path != null and store.session.dirty) return error.BranchPreviewRequiresCleanSession;
+        }
+        try showTreePreview(ctx, review.target);
+        return .handled;
+    }
 
     const rest = line[1..];
     const space = std.mem.indexOfScalar(u8, rest, ' ');
@@ -78,6 +158,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /backup <new.jsonl> /import <path> /import-copy <path> /attach [add|send|clear]
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
+            \\  /tree-preview <entry-id> /tree-summary <entry-id> (local fullscreen choice for text)
             \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
         );
         return .handled;
