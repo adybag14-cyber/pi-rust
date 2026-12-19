@@ -291,7 +291,12 @@ pub fn list(gpa: Allocator, io: Io, agent_dir: []const u8) ![]Package {
     return result;
 }
 
-pub const Resource = struct { path: []const u8, file: bool };
+pub const Resource = struct {
+    path: []const u8,
+    file: bool,
+    // Only for a declared member in the new project policy's held root.
+    held_member: ?[]const u8 = null,
+};
 pub const Manifest = struct {
     name: []const u8,
     prompts: []const Resource = &.{},
@@ -1289,22 +1294,22 @@ pub fn literalSkillMember(raw: []const u8) ![]const u8 {
     return literalMarkdownPath(raw) orelse return error.InvalidPackageSkillPath;
 }
 
-fn matchesMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const u8, excluded: []const []const u8) !bool {
+fn matchMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const u8, excluded: []const []const u8) !?[]const u8 {
     const selector = try splitSelector(spec, skill);
     var parts = std.mem.tokenizeScalar(u8, selector.relative, '/');
     while (parts.next()) |part| try checkSelectorSegment(part);
-    if (selector.markdown_glob) return false;
-    const name = literalMarkdownPath(selector.relative) orelse return false;
-    // Use the existing registry member identity, not the profile spelling,
+    if (selector.markdown_glob) return null;
+    const name = literalMarkdownPath(selector.relative) orelse return null;
+    // Use the existing registry member identity, not the settings spelling,
     // so explicitly selecting an excluded member can't cause even a stat.
-    for (excluded) |entry| if (sameResourcePath(entry, name)) return false;
+    for (excluded) |entry| if (sameResourcePath(entry, name)) return null;
     for (allow) |entry| {
-        if (eq(name, literalMarkdownPath(entry) orelse continue)) return true;
+        if (eq(name, literalMarkdownPath(entry) orelse continue)) return name;
     }
-    return false;
+    return null;
 }
 
-fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, members: ?[]const []const u8, excluded: []const []const u8) ![]const Resource {
+fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, members: ?[]const []const u8, excluded: []const []const u8, hold_members: bool) ![]const Resource {
     const key = if (skill) "skills" else "prompts";
     var found: std.ArrayList(Resource) = .empty;
     if (pi) |decl| {
@@ -1313,7 +1318,17 @@ fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, me
         for (paths.array.items) |item| {
             if (item != .string) return error.BadPackageManifest;
             if (members) |allow| {
-                if (!(try matchesMemberDeclaration(item.string, skill, allow, excluded))) continue;
+                const member = (try matchMemberDeclaration(item.string, skill, allow, excluded)) orelse continue;
+                if (hold_members) {
+                    // The absolute spelling is only a display identity.
+                    // Stat/open will occur beneath the held package root.
+                    try found.append(a, .{
+                        .path = try std.fs.path.join(a, &.{ base, member }),
+                        .file = true,
+                        .held_member = member,
+                    });
+                    continue;
+                }
             }
             if (try resource(a, io, base, item.string, skill, false)) |r| {
                 // Even an exact ".md" declaration may be a directory.
@@ -1337,14 +1352,62 @@ pub const MemberFilters = struct {
 };
 
 pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, load_prompts: bool) !Manifest {
-    return manifestWithMembers(a, io, base, null, load_skills, load_prompts, .{}, &.{}, &.{});
+    return manifestWithMembers(a, io, base, null, load_skills, load_prompts, .{}, &.{}, &.{}, null);
 }
 
 pub fn manifestForMembers(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
-    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts));
+    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null);
 }
 
-fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8) !Manifest {
+pub fn openProjectMarkdownRoot(io: Io, pkg: Package) !Io.Dir {
+    // Reuse the canonical registered-root guard, not a settings path.
+    return openPaletteRoot(io, pkg.path) catch |err| return switch (err) {
+        error.InvalidPackagePaletteRoot => error.UnsafeResourcePath,
+        error.PackagePaletteIdentityChanged => error.PackageMarkdownIdentityChanged,
+        else => err,
+    };
+}
+
+pub fn verifyProjectMarkdownRoot(io: Io, root: Io.Dir, pkg: Package) !void {
+    requirePaletteIdentity(io, root, pkg.path) catch |err| return switch (err) {
+        error.PackagePaletteIdentityChanged => error.PackageMarkdownIdentityChanged,
+        else => err,
+    };
+}
+
+/// Walk only the matched declaration's parents, relative to the held
+/// registration. Null means the caller retains its original root handle.
+pub fn openProjectMarkdownParent(io: Io, root: Io.Dir, member: []const u8) !?Io.Dir {
+    if (!FilterMetadata.validRelativeName(member, ".md")) return error.UnsafeResourcePath;
+    var owned: ?Io.Dir = null;
+    errdefer if (owned) |directory| directory.close(io);
+    var rest = member;
+    while (std.mem.indexOfScalar(u8, rest, '/')) |separator| {
+        const parent = owned orelse root;
+        const component = rest[0..separator];
+        const before = try parent.statFile(io, component, .{ .follow_symlinks = false });
+        if (before.kind != .directory) return error.UnsafeResourcePath;
+        const next = try parent.openDir(io, component, .{ .follow_symlinks = false });
+        const after = next.stat(io) catch |err| {
+            next.close(io);
+            return err;
+        };
+        if (after.kind != .directory or after.inode != before.inode) {
+            next.close(io);
+            return error.PackageMarkdownIdentityChanged;
+        }
+        if (owned) |directory| directory.close(io);
+        owned = next;
+        rest = rest[separator + 1 ..];
+    }
+    return owned;
+}
+
+pub fn manifestForHeldProjectMembers(a: Allocator, io: Io, root: Io.Dir, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
+    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), root);
+}
+
+fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8, held_root: ?Io.Dir) !Manifest {
     const prompt_members = if (load_prompts) filters.prompts else null;
     if (prompt_members) |allow| {
         if (allow.len == 0) return error.EmptyPackagePromptFilter;
@@ -1357,10 +1420,18 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
         if (allow.len > max_skill_members) return error.InvalidPackageSkillFilter;
         for (allow) |name| _ = try literalSkillMember(name);
     }
-    if ((try Io.Dir.cwd().statFile(io, base, .{ .follow_symlinks = false })).kind != .directory) return error.PackageNotDirectory;
+    if (held_root == null and (try Io.Dir.cwd().statFile(io, base, .{ .follow_symlinks = false })).kind != .directory)
+        return error.PackageNotDirectory;
     var name = std.fs.path.basename(base);
     var pi: ?Value = null;
-    if (try read(a, io, try std.fs.path.join(a, &.{ base, "package.json" }))) |raw| {
+    const manifest_bytes = if (held_root) |root|
+        @import("configured_files.zig").readOrdinaryChild(a, io, root, "package.json", max_bytes, false) catch |err| switch (err) {
+            error.ConfiguredResourceMissing => null,
+            else => return err,
+        }
+    else
+        try read(a, io, try std.fs.path.join(a, &.{ base, "package.json" }));
+    if (manifest_bytes) |raw| {
         const decoded = try decodeManifest(a, raw);
         name = decoded.name orelse name;
         pi = decoded.pi;
@@ -1368,13 +1439,13 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
     try validate(name);
     // Bind a typed projection before examining any of its selected declarations.
     if (registered_name) |expected| {
-        if ((prompt_members != null or skill_members != null) and !eq(name, expected))
+        if ((held_root != null or prompt_members != null or skill_members != null) and !eq(name, expected))
             return error.PackageNameChanged;
     }
     return .{
         .name = name,
-        .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts) else &.{},
-        .skills = if (load_skills) try resources(a, io, base, pi, true, skill_members, excluded_skills) else &.{},
+        .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts, held_root != null) else &.{},
+        .skills = if (load_skills) try resources(a, io, base, pi, true, skill_members, excluded_skills, held_root != null) else &.{},
     };
 }
 

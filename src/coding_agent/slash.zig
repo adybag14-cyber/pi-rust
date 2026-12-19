@@ -1331,3 +1331,330 @@ test "foreground reload reapplies typed package filters without probing excluded
     try t.expectEqual(@as(usize, 0), Probe.excluded_stats);
     try t.expectEqual(@as(usize, 0), Probe.excluded_opens);
 }
+
+test "foreground project package member policy narrows only trusted registered Markdown across reload" {
+    const t = std.testing;
+    const plain = t.io;
+    const resource_mod = @import("resources.zig");
+    const package_mod = @import("packages.zig");
+    const args = @import("args.zig");
+    const flag = "--project-package-member-filters";
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const trust_only = try args.parseArgs(a, &.{ "pi", "-i", "--approve" });
+    const opted = try args.parseArgs(a, &.{ "pi", "-i", "--approve", flag });
+    const untrusted = try args.parseArgs(a, &.{ "pi", "--interactive", "--no-approve", flag });
+    const literal = try args.parseArgs(a, &.{ "pi", "-i", "--", flag });
+    try t.expect(!trust_only.project_package_member_filters and opted.project_package_member_filters);
+    try t.expect(untrusted.project_package_member_filters and !(untrusted.approve orelse false));
+    try t.expect(!literal.project_package_member_filters);
+    try t.expectEqualStrings(flag, literal.messages.items[0]);
+    try t.expectError(error.ProjectPackageMemberFiltersRequireInteractive, args.parseArgs(a, &.{ "pi", flag }));
+    try t.expectError(error.ProjectPackageMemberFiltersRequireInteractive, args.parseArgs(a, &.{ "pi", "--mode", "rpc", flag }));
+    try t.expectError(error.ProjectPackageMemberFiltersRequireInteractive, args.parseArgs(a, &.{ "pi", "--mode", "json", flag }));
+    try t.expectError(error.ProjectPackageMemberFiltersRequireInteractive, args.parseArgs(a, &.{ "pi", "-p", flag, "offline" }));
+
+    const Fixture = struct {
+        const Row = struct {
+            source: []const u8,
+            skills: ?[]const []const u8 = null,
+            prompts: ?[]const []const u8 = null,
+        };
+        fn config(alloc: std.mem.Allocator, rows: []const Row) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{ .packages = rows }, .{ .emit_null_optional_fields = false });
+        }
+        fn identity(dir: Io.Dir, io: Io, alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
+            const opened = try dir.openDir(io, path, .{ .follow_symlinks = false });
+            defer opened.close(io);
+            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            const used = try opened.realPath(io, &buffer);
+            return alloc.dupe(u8, buffer[0..used]);
+        }
+        fn options(cli: args.Args) resource_mod.Options {
+            return .{
+                .trusted = cli.approve orelse false,
+                .project_package_member_filters = cli.project_package_member_filters,
+                .no_context_files = true,
+                .skill_reader = .read,
+            };
+        }
+        fn command(snap: resource_mod.Snapshot, name: []const u8) ?resource_mod.Command {
+            for (snap.commands) |row| if (std.mem.eql(u8, name, row.name)) return row;
+            return null;
+        }
+        fn twins(snap: resource_mod.Snapshot) !void {
+            const p = command(snap, "project-twin") orelse return error.MissingProjectTwin;
+            const u = command(snap, "personal-twin") orelse return error.MissingPersonalTwin;
+            try t.expectEqualStrings("project", p.sourceInfo.scope);
+            try t.expectEqualStrings("user", u.sourceInfo.scope);
+            try t.expectEqualStrings(p.sourceInfo.source, u.sourceInfo.source);
+        }
+    };
+
+    for ([_][]const u8{ "work/.pi", "profile", "bound-shared/skills", "bound-shared/prompts", "project-copy/prompts", "personal-copy/prompts", "unregistered-control" }) |name|
+        try tmp.dir.createDirPath(plain, name);
+    const cwd = try Fixture.identity(tmp.dir, plain, a, "work");
+    const profile = try Fixture.identity(tmp.dir, plain, a, "profile");
+    const shared = try Fixture.identity(tmp.dir, plain, a, "bound-shared");
+    const project_scope = try Fixture.identity(tmp.dir, plain, a, "work/.pi");
+    const twin_project = try Fixture.identity(tmp.dir, plain, a, "project-copy");
+    const twin_personal = try Fixture.identity(tmp.dir, plain, a, "personal-copy");
+    const unknown = try Fixture.identity(tmp.dir, plain, a, "unregistered-control");
+    const label = try std.fmt.allocPrint(a, "path:{s}", .{shared});
+    const other_label = try std.fmt.allocPrint(a, "path:{s}", .{unknown});
+    const personal_label = try std.fmt.allocPrint(a, "path:{s}", .{twin_personal});
+    const personal_row: package_mod.Package = .{ .name = "shared-fixture", .path = shared };
+    var project_row = personal_row;
+    project_row.excluded_prompts = &.{"prompts/policy-registry-denied.md"};
+    const user_registry = try std.json.Stringify.valueAlloc(a, [_]package_mod.Package{ personal_row, .{ .name = "same-display", .path = twin_personal } }, .{ .emit_null_optional_fields = false });
+    const project_registry = try std.json.Stringify.valueAlloc(a, [_]package_mod.Package{ project_row, .{ .name = "same-display", .path = twin_project } }, .{ .emit_null_optional_fields = false });
+    const settings_path = "work/.pi/settings.json";
+    const manifest_path = "bound-shared/package.json";
+    const manifest = "{\"name\":\"shared-fixture\",\"pi\":{\"skills\":[\"skills/policy-first-skill.md\",\"skills/policy-other-skill.md\"],\"prompts\":[\"prompts/policy-picked.md\",\"prompts/policy-replacement.md\",\"./prompts/policy-registry-denied.md\"]}}";
+    for ([_]struct { sub_path: []const u8, data: []const u8 }{
+        .{ .sub_path = "profile/packages.json", .data = user_registry },
+        .{ .sub_path = "work/.pi/packages.json", .data = project_registry },
+        .{ .sub_path = manifest_path, .data = manifest },
+        .{ .sub_path = "bound-shared/skills/policy-first-skill.md", .data = "---\ndescription: selected fictional skill\n---\nFirst fictional skill." },
+        .{ .sub_path = "bound-shared/skills/policy-other-skill.md", .data = "---\ndescription: second fictional skill\n---\nOther fictional skill." },
+        .{ .sub_path = "bound-shared/prompts/policy-picked.md", .data = "---\ndescription: selected fictional prompt\n---\nFirst fictional prompt $1." },
+        .{ .sub_path = "bound-shared/prompts/policy-replacement.md", .data = "---\ndescription: replacement fictional prompt\n---\nSecond fictional prompt $1." },
+        .{ .sub_path = "bound-shared/prompts/policy-registry-denied.md", .data = "Fixture excluded at the registry." },
+        .{ .sub_path = "bound-shared/prompts/policy-undeclared.md", .data = "Fixture absent from the manifest." },
+        .{ .sub_path = "project-copy/package.json", .data = "{\"name\":\"same-display\"}" },
+        .{ .sub_path = "project-copy/prompts/project-twin.md", .data = "Distinct project package." },
+        .{ .sub_path = "personal-copy/package.json", .data = "{\"name\":\"same-display\"}" },
+        .{ .sub_path = "personal-copy/prompts/personal-twin.md", .data = "Distinct personal package." },
+        .{ .sub_path = "work/policy-picked.md", .data = "Explicit fictional override." },
+        .{ .sub_path = "unregistered-control/package.json", .data = "No registration is allowed to read this." },
+    }) |file| try tmp.dir.writeFile(plain, .{ .sub_path = file.sub_path, .data = file.data });
+
+    const Probe = struct {
+        const Phase = enum { baseline, no_trust, first, missing, replacement, invalid, empty };
+        threadlocal var phase: Phase = .baseline;
+        threadlocal var project: []const u8 = "";
+        threadlocal var package_root: []const u8 = "";
+        threadlocal var skills_dir: []const u8 = "";
+        threadlocal var prompts_dir: []const u8 = "";
+        threadlocal var stats: usize = 0;
+        threadlocal var opens: usize = 0;
+        threadlocal var held_opens: usize = 0;
+
+        fn is(name: []const u8, expected: []const u8) bool {
+            return std.mem.eql(u8, name, expected);
+        }
+        fn inside(dir: Io.Dir, path: []const u8, parent: []const u8) bool {
+            if (std.fs.path.isAbsolute(path)) return is(std.fs.path.dirname(path) orelse "", parent);
+            if (dir.handle == Io.Dir.cwd().handle) return false;
+            var actual: [Io.Dir.max_path_bytes]u8 = undefined;
+            const used = dir.realPath(std.testing.io, &actual) catch return false;
+            return is(actual[0..used], parent);
+        }
+        fn deny(dir: Io.Dir, path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            if (is(leaf, "unregistered-control")) return true;
+            if (phase == .no_trust)
+                return (is(leaf, "settings.json") or is(leaf, "packages.json")) and inside(dir, path, project);
+            if (phase == .baseline) return false;
+            const skill = is(leaf, "policy-first-skill.md") or is(leaf, "policy-other-skill.md");
+            const first_prompt = is(leaf, "policy-picked.md") and phase != .empty;
+            const later_prompt = is(leaf, "policy-replacement.md");
+            const shared_manifest_probe = is(leaf, "package.json") and inside(dir, path, package_root);
+            if (is(leaf, "policy-undeclared.md") or is(leaf, "policy-registry-denied.md")) return true;
+            return switch (phase) {
+                .baseline, .no_trust => unreachable,
+                .first => is(leaf, "policy-other-skill.md") or later_prompt,
+                .missing => first_prompt,
+                .replacement => skill or first_prompt,
+                .invalid => skill or first_prompt or later_prompt,
+                .empty => shared_manifest_probe or is(leaf, "bound-shared") or skill or later_prompt,
+            };
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (deny(dir, path)) {
+                stats += 1;
+                return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (deny(dir, path)) {
+                opens += 1;
+                return error.AccessDenied;
+            }
+            const leaf = std.fs.path.basename(path);
+            if (phase == .first and (is(leaf, "policy-picked.md") or is(leaf, "policy-first-skill.md"))) {
+                const expected = if (is(leaf, "policy-picked.md")) prompts_dir else skills_dir;
+                if (!is(path, leaf) or options.follow_symlinks or !inside(dir, path, expected))
+                    return error.AccessDenied;
+                held_opens += 1;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (deny(dir, path)) {
+                opens += 1;
+                return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    };
+    Probe.project = project_scope;
+    Probe.package_root = shared;
+    Probe.skills_dir = try Fixture.identity(tmp.dir, plain, a, "bound-shared/skills");
+    Probe.prompts_dir = try Fixture.identity(tmp.dir, plain, a, "bound-shared/prompts");
+    Probe.phase = .baseline;
+    Probe.stats = 0;
+    Probe.opens = 0;
+    Probe.held_opens = 0;
+    defer {
+        Probe.project = "";
+        Probe.package_root = "";
+        Probe.skills_dir = "";
+        Probe.prompts_dir = "";
+        Probe.phase = .baseline;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const initial = try Fixture.config(a, &.{
+        .{ .source = label, .skills = &.{"skills/policy-first-skill.md"}, .prompts = &.{ "prompts/policy-picked.md", "prompts/policy-registry-denied.md", "prompts/policy-undeclared.md" } },
+        .{ .source = other_label, .prompts = &.{"prompts/never-load.md"} },
+        .{ .source = personal_label, .prompts = &.{} },
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = initial });
+    var base = try resource_mod.Snapshot.load(t.allocator, io, cwd, profile, Fixture.options(trust_only));
+    defer base.deinit();
+    try t.expectEqual(@as(usize, 6), base.commands.len);
+    try t.expect(Fixture.command(base, "skill:policy-other-skill") != null and Fixture.command(base, "policy-replacement") != null);
+    try Fixture.twins(base);
+
+    Probe.phase = .no_trust;
+    var user = try resource_mod.Snapshot.load(t.allocator, io, cwd, profile, Fixture.options(untrusted));
+    defer user.deinit();
+    try t.expect(Fixture.command(user, "project-twin") == null and Fixture.command(user, "personal-twin") != null);
+    const personal = Fixture.command(user, "policy-registry-denied") orelse return error.MissingPersonalResource;
+    try t.expectEqualStrings("user", personal.sourceInfo.scope);
+
+    Probe.phase = .first;
+    var snap = try resource_mod.Snapshot.load(t.allocator, io, cwd, profile, Fixture.options(opted));
+    defer snap.deinit();
+    try t.expectEqual(@as(usize, 2), Probe.held_opens);
+    try t.expectEqual(@as(usize, 4), snap.commands.len);
+    try Fixture.twins(snap);
+    const picked = Fixture.command(snap, "policy-picked") orelse return error.MissingSelectedProjectPrompt;
+    try t.expectEqualStrings("project", picked.sourceInfo.scope);
+    try t.expectEqualStrings("package", picked.sourceInfo.origin);
+    try t.expectEqualStrings("selected fictional prompt", picked.description);
+    try t.expectEqualStrings("First fictional prompt one.", (try snap.expand(a, "/policy-picked one", "model", "offline")).?);
+
+    Probe.phase = .baseline;
+    var explicit_order = Fixture.options(opted);
+    explicit_order.template_args = &.{"policy-picked.md"};
+    var with_explicit = try resource_mod.Snapshot.load(t.allocator, io, cwd, profile, explicit_order);
+    defer with_explicit.deinit();
+    const winner = Fixture.command(with_explicit, "policy-picked") orelse return error.MissingExplicitWinner;
+    try t.expectEqualStrings("temporary", winner.sourceInfo.scope);
+    try t.expectEqualStrings("Explicit fictional override.", (try with_explicit.expand(a, "/policy-picked", "model", "offline")).?);
+
+    var sess = try session_mod.Session.init(t.allocator, "project-member-fixture", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var system: ?[]u8 = try snap.systemPrompt(t.allocator, null);
+    defer if (system) |bytes| t.allocator.free(bytes);
+    var context: ?[]u8 = null;
+    defer if (context) |bytes| t.allocator.free(bytes);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = system.?, .context_prompt = snap.context_prompt };
+    var live: live_state.LiveState = .{
+        .gpa = t.allocator,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &system,
+        .owned_context = &context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+        .trust_project = true,
+    };
+    const slash: SlashContext = .{
+        .gpa = t.allocator,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .trust_project = true,
+        .live = &live,
+    };
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "<name>policy-first-skill</name>") != null);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "<name>policy-other-skill</name>") == null);
+
+    Probe.phase = .missing;
+    const default_skills = try Fixture.config(a, &.{.{ .source = label, .prompts = &.{"prompts/policy-replacement.md"} }});
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = default_skills });
+    try t.expectEqual(.handled, try handle(slash, "/reload"));
+    try t.expect(Fixture.command(snap, "skill:policy-first-skill") != null and Fixture.command(snap, "skill:policy-other-skill") != null);
+    const changed = Fixture.command(snap, "policy-replacement") orelse return error.MissingReloadedProjectPrompt;
+    try t.expectEqualStrings("project", changed.sourceInfo.scope);
+    try t.expectEqualStrings("replacement fictional prompt", changed.description);
+    try t.expectEqualStrings("Second fictional prompt two.", (try snap.expand(a, "/policy-replacement two", "model", "offline")).?);
+    try t.expect(Fixture.command(snap, "policy-picked") == null);
+
+    Probe.phase = .replacement;
+    const prompts_only = try Fixture.config(a, &.{.{ .source = label, .skills = &.{}, .prompts = &.{"prompts/policy-replacement.md"} }});
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = prompts_only });
+    try t.expectEqual(.handled, try handle(slash, "/reload"));
+    try t.expectEqual(@as(usize, 3), snap.commands.len);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "policy-first-skill") == null);
+    const last_good = snap.commands.ptr;
+    const last_system = try a.dupe(u8, cfg.system_prompt);
+
+    Probe.phase = .invalid;
+    const BadProjectRow = struct { source: []const u8, autoload: bool = false, skills: []const []const u8 = &.{} };
+    const bad = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]BadProjectRow{.{ .source = label }} }, .{});
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = bad });
+    try t.expectError(error.UnsupportedProjectPackageMemberField, handle(slash, "/reload"));
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = prompts_only });
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = "{\"name\":\"changed-fixture\",\"pi\":{\"prompts\":[\"prompts/policy-replacement.md\"]}}" });
+    try t.expectError(error.PackageNameChanged, handle(slash, "/reload"));
+    try t.expect(snap.commands.ptr == last_good);
+    try t.expectEqualStrings(last_system, cfg.system_prompt);
+    try t.expectEqualStrings("Second fictional prompt still.", (try snap.expand(a, "/policy-replacement still", "model", "offline")).?);
+
+    // Both empty lists keep the whole project row as a shadow, but never
+    // reach the mismatched manifest or re-open the matching personal row.
+    Probe.phase = .empty;
+    const neither = try Fixture.config(a, &.{.{ .source = label, .skills = &.{}, .prompts = &.{} }});
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = neither });
+    try t.expectEqual(.handled, try handle(slash, "/reload"));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try Fixture.twins(snap);
+    var flags = Fixture.options(opted);
+    flags.no_skills = true;
+    flags.no_prompt_templates = true;
+    flags.template_args = &.{"policy-picked.md"};
+    var explicit = try resource_mod.Snapshot.load(t.allocator, io, cwd, profile, flags);
+    defer explicit.deinit();
+    try t.expectEqual(@as(usize, 1), explicit.commands.len);
+    try t.expectEqualStrings("temporary", explicit.commands[0].sourceInfo.scope);
+    try t.expectEqualStrings("Explicit fictional override.", (try explicit.expand(a, "/policy-picked", "model", "offline")).?);
+    try t.expectEqual(@as(usize, 0), Probe.stats);
+    try t.expectEqual(@as(usize, 0), Probe.opens);
+    try t.expectEqualStrings(user_registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings(project_registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024)));
+}

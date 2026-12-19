@@ -109,7 +109,7 @@ pub fn discoverSnapshotInputs(
             }
         }
         // The profile's identical conventional append was already collected.
-        if (global_dir == null or !std.mem.eql(u8, cwd, global_dir.?))
+        if (global_dir == null or !isConsumedProfileDirectory(cwd, global_dir.?))
             try appendSystemFile(gpa, io, cwd, discovered_appends);
         const local = try std.fs.path.join(gpa, &.{ cwd, ".pi" });
         defer gpa.free(local);
@@ -122,7 +122,7 @@ pub fn discoverSnapshotInputs(
                 if (global_dir) |gdir| system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
             }
         }
-        if (global_dir == null or !std.mem.eql(u8, local, global_dir.?))
+        if (global_dir == null or !isConsumedProfileDirectory(local, global_dir.?))
             try appendSystemFile(gpa, io, local, discovered_appends);
     }
     const joined = try std.mem.join(gpa, "\n\n", append_parts.items);

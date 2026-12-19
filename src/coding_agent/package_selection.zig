@@ -284,6 +284,64 @@ fn parseMarkdownMembers(a: Allocator, value: std.json.Value, comptime skill: boo
     return copyNames(a, normalized[0..value.array.items.len]);
 }
 
+pub const ProjectMembers = struct {
+    path: []const u8,
+    filters: packages.MemberFilters,
+};
+
+pub fn projectMemberFilters(selected: []const ProjectMembers, canonical: []const u8) ?packages.MemberFilters {
+    for (selected) |entry| {
+        if (std.mem.eql(u8, entry.path, canonical)) return entry.filters;
+    }
+    return null;
+}
+
+/// Called only for the already trusted project, after its registry has been
+/// admitted. This policy owns no roots; a setting is only a registry key.
+/// Results belong to the caller's snapshot arena.
+pub fn loadProjectMembers(a: Allocator, io: std.Io, project: []const u8, registered: []const packages.Package) ![]const ProjectMembers {
+    if (registered.len == 0) return &.{};
+    const directory = std.Io.Dir.cwd().openDir(io, project, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop => return &.{},
+        else => return err,
+    };
+    defer directory.close(io);
+    const bytes = (try grammar.readOrdinaryChild(a, io, directory, "settings.json", max_settings_bytes, true)) orelse return &.{};
+    defer a.free(bytes);
+    const decoded = try decode(a, bytes);
+    defer decoded.deinit();
+    const entries = (try sourceList(decoded.value)) orelse return &.{};
+    var seen: [max_sources][]const u8 = undefined;
+    var matching: std.ArrayList(ProjectMembers) = .empty;
+    for (entries, 0..) |entry, i| {
+        if (entry != .object) return error.UnsupportedProjectPackageMemberSource;
+        const source = entry.object.get("source") orelse return error.UnsupportedProjectPackageMemberSource;
+        const skills = entry.object.get("skills");
+        const prompts = entry.object.get("prompts");
+        const fields = 1 + @as(usize, @intFromBool(skills != null)) + @as(usize, @intFromBool(prompts != null));
+        if (fields == 1 or entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
+        const prefix = "path:";
+        if (source != .string or !std.mem.startsWith(u8, source.string, prefix))
+            return error.UnsupportedProjectPackageMemberSource;
+        const key = source.string[prefix.len..];
+        if (!packages.isLiteralLocalRegistryIdentity(key)) return error.UnsupportedProjectPackageMemberSource;
+        for (seen[0..i]) |prior| {
+            if (std.mem.eql(u8, prior, key)) return error.DuplicateProjectPackageMemberSource;
+        }
+        seen[i] = key;
+        const filters: packages.MemberFilters = .{
+            .skills = if (skills) |list| try parseMarkdownMembers(a, list, true) else null,
+            .prompts = if (prompts) |list| try parseMarkdownMembers(a, list, false) else null,
+        };
+        for (registered) |row| {
+            if (!std.mem.eql(u8, key, row.path)) continue;
+            try matching.append(a, .{ .path = row.path, .filters = filters });
+            break;
+        }
+    }
+    return matching.toOwnedSlice(a);
+}
+
 fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: []const u8) !Policy {
     var picks: std.ArrayList(FilteredSource) = .empty;
     errdefer {

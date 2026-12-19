@@ -13,6 +13,7 @@ pub const cases = .{
     .{ "test_configured_theme_files_respect_project_scope_and_no_themes", configuredThemes },
     .{ "test_no_themes_keeps_explicit_palettes_and_selected_builtin_through_reload", noThemeDiscovery },
     .{ "test_registered_package_palettes_are_opt_in_trust_scoped_and_disabled_before_open", packagePaletteThemes },
+    .{ "test_trusted_project_package_member_filters_reload_without_new_scope", projectPackageMemberFilters },
     .{ "test_invalid_theme_file_never_renders_supplied_escape_sequences", invalidColor },
     .{ "test_model_inspection_json_keeps_unicode_ids_on_one_record", modelUnicode },
     .{ "test_model_explanation_refuses_execution_modes_and_has_bounded_suffixes", explainGuards },
@@ -266,6 +267,129 @@ fn packagePaletteThemes(ctx: *Case) !void {
     try Case.contains(disabled.stdout, "Reloaded:");
     try Case.absent(disabled.stdout, "personal-package-palette");
     try Case.absent(disabled.stdout, "project-package-palette");
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn projectPackageMemberFilters(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    const policy_leaf = ".pi/settings.json";
+    const flag = "--project-package-member-filters";
+    const first = "Owned first winner description";
+    const later = "Owned replacement description";
+    const catalog = "/commands\n/quit\n";
+    const common = [_][]const u8{ "-i", "--no-session", "--no-context-files", "--no-themes", "--no-mcp" };
+    try Case.relative(policy_leaf);
+
+    const files = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = "owned-shared/package.json", .data = "{\"name\":\"shared-source\",\"pi\":{\"prompts\":[\"first/review.md\",\"later/review.md\",\"ordinary/default-only.md\"]}}" },
+        .{ .path = "owned-shared/first/review.md", .data = "---\ndescription: " ++ first ++ "\n---\nFirst owned body $1." },
+        .{ .path = "owned-shared/later/review.md", .data = "---\ndescription: " ++ later ++ "\n---\nReplacement owned body $1." },
+        .{ .path = "owned-shared/ordinary/default-only.md", .data = "Admitted by the registry without this explicit policy." },
+        .{ .path = "owner-project-twin/package.json", .data = "{\"name\":\"same-display\",\"pi\":{\"prompts\":[\"project-twin.md\"]}}" },
+        .{ .path = "owner-project-twin/project-twin.md", .data = "Owned project twin." },
+        .{ .path = "owner-personal-twin/package.json", .data = "{\"name\":\"same-display\",\"pi\":{\"prompts\":[\"personal-twin.md\"]}}" },
+        .{ .path = "unregistered-control/package.json", .data = "Invalid fixture outside the registries; must stay unread." },
+        .{ .path = "owner-personal-twin/personal-twin.md", .data = "Owned personal twin." },
+    };
+    for (files) |file| try ctx.write(file.path, file.data);
+
+    const Row = struct { name: []const u8, path: []const u8 };
+    const shared: Row = .{ .name = "shared-source", .path = try ctx.dir.realPathFileAlloc(ctx.io, "owned-shared", ctx.a) };
+    const local_twin: Row = .{ .name = "same-display", .path = try ctx.dir.realPathFileAlloc(ctx.io, "owner-project-twin", ctx.a) };
+    const personal_twin: Row = .{ .name = "same-display", .path = try ctx.dir.realPathFileAlloc(ctx.io, "owner-personal-twin", ctx.a) };
+    try std.testing.expect(!Case.eql(local_twin.path, personal_twin.path));
+    const project_registry = try std.json.Stringify.valueAlloc(ctx.a, [_]Row{ shared, local_twin }, .{});
+    const owner_registry = try std.json.Stringify.valueAlloc(ctx.a, [_]Row{ shared, personal_twin }, .{});
+    try ctx.write(".pi/packages.json", project_registry);
+    try ctx.write("agent/packages.json", owner_registry);
+    const scope = try std.fmt.allocPrint(ctx.a, "path:{s}", .{shared.path});
+    const personal = try std.fmt.allocPrint(ctx.a, "path:{s}", .{personal_twin.path});
+    const trap = try std.fmt.allocPrint(ctx.a, "path:{s}", .{try ctx.dir.realPathFileAlloc(ctx.io, "unregistered-control", ctx.a)});
+    const Field = struct { source: []const u8, prompts: []const []const u8 };
+    const initial_policy = try std.json.Stringify.valueAlloc(ctx.a, .{ .packages = [_]Field{
+        .{ .source = scope, .prompts = &.{"first/review.md"} },
+        .{ .source = personal, .prompts = &.{} },
+        .{ .source = trap, .prompts = &.{"never-admitted.md"} },
+    } }, .{});
+    const changed_policy = try std.json.Stringify.valueAlloc(ctx.a, .{ .packages = [_]Field{
+        .{ .source = scope, .prompts = &.{"later/review.md"} },
+        .{ .source = personal, .prompts = &.{} },
+        .{ .source = trap, .prompts = &.{"never-admitted.md"} },
+    } }, .{});
+    const BadField = struct { source: []const u8, prompts: bool = false };
+    const invalid_policy = try std.json.Stringify.valueAlloc(ctx.a, .{ .packages = [_]BadField{.{ .source = scope }} }, .{});
+    try ctx.write(policy_leaf, initial_policy);
+
+    try ctx.answers(&.{});
+    const default = try ctx.pi(&(common ++ [_][]const u8{ "--no-tools", "--approve" }), .{ .input = catalog });
+    try Case.contains(default.stdout, "/review [project] " ++ first);
+    try Case.contains(default.stdout, "/default-only [project]");
+    try Case.contains(default.stdout, "/project-twin [project]");
+    try Case.contains(default.stdout, "/personal-twin [user]");
+    try Case.absent(default.stdout, later);
+    try Case.absent(default.stdout, "/review [user]");
+    for ([_][]const []const u8{ &.{flag}, &.{ flag, "--no-approve" } }) |untrusted| {
+        const argv = try std.mem.concat(ctx.a, []const u8, &.{ &common, &.{"--no-tools"}, untrusted });
+        const off = try ctx.pi(argv, .{ .input = catalog });
+        try Case.contains(off.stdout, "/review [user] " ++ first);
+        try Case.contains(off.stdout, "/default-only [user]");
+        try Case.contains(off.stdout, "/personal-twin [user]");
+        try Case.absent(off.stdout, "/project-twin");
+        try Case.absent(off.stdout, "/review [project]");
+    }
+    for ([_][]const []const u8{ &.{ "--mode", "rpc" }, &.{ "--mode", "json" }, &.{ "-p", "No request should run." } }) |not_foreground| {
+        const argv = try std.mem.concat(ctx.a, []const u8, &.{ &.{flag}, not_foreground });
+        const denied = try ctx.pi(argv, .{ .success = false });
+        try Case.contains(denied.stderr, "ProjectPackageMemberFiltersRequireInteractive");
+        try std.testing.expectEqualStrings("", denied.stdout);
+    }
+
+    // Existing offline mock/tool fixture only: update the same owned settings
+    // leaf twice. Neither registration nor a manifest is a writable target.
+    const Write = struct {
+        id: []const u8,
+        name: []const u8 = "write",
+        arguments: struct { path: []const u8 = policy_leaf, content: []const u8 },
+    };
+    const Step = struct {
+        content: ?[]const u8 = null,
+        tool_calls: []const Write = &.{},
+        expect: struct {
+            tools: []const []const u8 = &.{"write"},
+            last_contains: ?[]const u8 = null,
+            last_tool_call_id: ?[]const u8 = null,
+            last_is_error: ?bool = null,
+        } = .{},
+    };
+    try ctx.answersValue([_]Step{
+        .{ .content = "Offline first body confirmed", .expect = .{ .last_contains = "First owned body before." } },
+        .{ .tool_calls = &.{.{ .id = "write-valid-policy-fixture", .arguments = .{ .content = changed_policy } }}, .expect = .{ .last_contains = "Refresh only the owned test policy." } },
+        .{ .content = "Offline valid edit confirmed", .expect = .{ .last_tool_call_id = "write-valid-policy-fixture", .last_is_error = false } },
+        .{ .content = "Offline replacement body confirmed", .expect = .{ .last_contains = "Replacement owned body after." } },
+        .{ .tool_calls = &.{.{ .id = "write-invalid-policy-fixture", .arguments = .{ .content = invalid_policy } }}, .expect = .{ .last_contains = "Refuse the malformed owned test policy." } },
+        .{ .content = "Offline invalid edit confirmed", .expect = .{ .last_tool_call_id = "write-invalid-policy-fixture", .last_is_error = false } },
+        .{ .content = "Offline retained body confirmed", .expect = .{ .last_contains = "Replacement owned body retained." } },
+    });
+    const run = try ctx.pi(&(common ++ [_][]const u8{ "--approve", flag, "--tools", "write" }), .{
+        .input = "/commands\n/review before\nRefresh only the owned test policy.\n/reload\n/commands\n/review after\n" ++
+            "Refuse the malformed owned test policy.\n/reload\n/commands\n/review retained\n/quit\n",
+    });
+    const stdout = run.stdout;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout, "/review [project] " ++ first));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stdout, "/review [project] " ++ later));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, stdout, "/project-twin [project]"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, stdout, "/personal-twin [user]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout, "Reloaded: 0 context file(s), 0 skill(s), 3 template(s)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout, "InvalidPackagePromptFilter"));
+    for ([_][]const u8{ "Offline first body confirmed", "Offline valid edit confirmed", "Offline replacement body confirmed", "Offline invalid edit confirmed", "Offline retained body confirmed" }) |message|
+        try Case.contains(stdout, message);
+    for ([_][]const u8{ "/default-only", "/review [user]", "never-admitted", "MockExhausted", "MockMessageMismatch", "MockToolSetMismatch" }) |message|
+        try Case.absent(stdout, message);
+    try std.testing.expectEqualStrings(invalid_policy, try ctx.read(policy_leaf));
+    try std.testing.expectEqualStrings(project_registry, try ctx.read(".pi/packages.json"));
+    try std.testing.expectEqualStrings(owner_registry, try ctx.read("agent/packages.json"));
+    for (files) |file| try std.testing.expectEqualStrings(file.data, try ctx.read(file.path));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
