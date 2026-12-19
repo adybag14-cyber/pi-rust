@@ -39,6 +39,20 @@ pub const previewRead = @import("agent/read_window.zig").preview;
 pub const SearchResults = agent.discovery.Results;
 pub const SearchDetails = @import("agent/search.zig").Details;
 
+/// Inert inventory of explicitly supplied MCP JSON; never activates tools.
+const mcp_config = @import("coding_agent/mcp.zig");
+pub const McpConfigKind = mcp_config.ConfigKind;
+pub const McpConfigScope = mcp_config.ConfigScope;
+pub const McpConfigServer = mcp_config.ConfigServer;
+pub const McpConfigSnapshot = mcp_config.ConfigSnapshot;
+pub const inspectMcpConfig = mcp_config.inspectConfig;
+
+/// Inert summary of one caller-supplied package.json. No path or registry.
+const packages = @import("coding_agent/packages.zig");
+pub const PackageManifestSummary = packages.ManifestSummary;
+pub const PackageResourceDeclarations = packages.ResourceDeclarations;
+pub const inspectPackageManifest = packages.inspectManifest;
+
 /// Pure caller-supplied metadata. Hit indices reference the original
 /// input, not the active session or a configured provider.
 pub const ModelSearchItem = @import("tui/model_search.zig").Item;
@@ -218,13 +232,47 @@ pub const NativeExtension = struct {
     manifest: []const u8,
     context: ?*anyopaque = null,
     receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
-    /// Explicitly allowed only by the lifecycle-prompt-outcomes manifest capability.
+    /// Explicitly selected by lifecycle-prompt-outcomes or lifecycle-prompt-activity.
     observe_prompt: ?*const fn (?*anyopaque, NativePromptOutcome) void = null,
+    /// Requires lifecycle-prompt-activity and an outcome observer. Synchronous,
+    /// trusted host code; no prompt or tool details and no session handle.
+    observe_activity: ?*const fn (?*anyopaque, NativePromptActivity) void = null,
 };
 
 /// Redacted summary of a prompt that entered the engine. No error details,
 /// session state, message content or extension privileges are provided.
 pub const NativePromptOutcome = enum { succeeded, aborted, failed };
+
+/// Ordered structural milestones during one SDK prompt. An entry mark is
+/// not a disk persistence guarantee. No message, token, path, tool name,
+/// argument, identifier, response code, timing or provider material.
+pub const NativePromptActivity = enum {
+    prompt_started,
+    user_entry,
+    assistant_entry,
+    tool_started,
+    tool_result,
+    retry_started,
+    retry_finished,
+    compaction_started,
+    compaction_finished,
+    turn_limit_reached,
+
+    fn fromEngine(kind: agent.EventKind) ?NativePromptActivity {
+        return switch (kind) {
+            .user => .user_entry,
+            .assistant => .assistant_entry,
+            .tool_call => .tool_started,
+            .tool_result => .tool_result,
+            .auto_retry_start => .retry_started,
+            .auto_retry_end => .retry_finished,
+            .compaction_start => .compaction_started,
+            .compaction_end => .compaction_finished,
+            .turn_limit => .turn_limit_reached,
+            .text_delta, .done => null,
+        };
+    }
+};
 
 pub const NativeLifecycleEvent = struct {
     /// Borrowed for this call only. No session identifiers, prompts, paths,
@@ -238,6 +286,7 @@ const NativeExtensionLease = struct {
     context: ?*anyopaque,
     receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
     observe_prompt: ?*const fn (?*anyopaque, NativePromptOutcome) void,
+    observe_activity: ?*const fn (?*anyopaque, NativePromptActivity) void,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -253,7 +302,14 @@ const NativeExtensionLease = struct {
         const capability = decoded.object.get("capability") orelse return error.InvalidNativeExtensionManifest;
         if (id != .string or version != .integer or version.integer != 1 or capability != .string)
             return error.InvalidNativeExtensionManifest;
-        const required: []const u8 = if (extension.observe_prompt != null) "lifecycle-prompt-outcomes" else "lifecycle";
+        if (extension.observe_activity != null and extension.observe_prompt == null)
+            return error.NativeExtensionNotAuthorized;
+        const required: []const u8 = if (extension.observe_activity != null)
+            "lifecycle-prompt-activity"
+        else if (extension.observe_prompt != null)
+            "lifecycle-prompt-outcomes"
+        else
+            "lifecycle";
         if (!std.mem.eql(u8, extension.id, id.string) or !std.mem.eql(u8, required, capability.string))
             return error.NativeExtensionNotAuthorized;
         return .{
@@ -261,6 +317,7 @@ const NativeExtensionLease = struct {
             .context = extension.context,
             .receive = extension.receive,
             .observe_prompt = extension.observe_prompt,
+            .observe_activity = extension.observe_activity,
         };
     }
 
@@ -393,6 +450,8 @@ const Delivery = struct {
             if (slot.listener) |listener| listener.deliver(event);
         }
         if (delivery.local) |local| local.deliver(event);
+        if (NativePromptActivity.fromEngine(event.kind)) |activity|
+            delivery.session.notifyNativeActivity(activity);
     }
 };
 
@@ -907,6 +966,11 @@ pub const AgentSession = struct {
         return builder.items.items;
     }
 
+    fn notifyNativeActivity(self: *AgentSession, activity: NativePromptActivity) void {
+        const extension = self.native_extension orelse return;
+        if (extension.observe_activity) |callback| callback(extension.context, activity);
+    }
+
     pub fn promptInput(self: *AgentSession, input: Input, listener: ?Listener) !agent.RunResult {
         if (self.running) return error.AgentBusy;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
@@ -926,7 +990,9 @@ pub const AgentSession = struct {
         config.inbox = &self.queue;
         config.input_images = images;
         var delivery = Delivery{ .session = self, .local = listener };
-        const observing = listener != null or self.observers.items.len != 0;
+        const activity = if (self.native_extension) |extension| extension.observe_activity != null else false;
+        const observing = listener != null or self.observers.items.len != 0 or activity;
+        if (activity) self.notifyNativeActivity(.prompt_started);
         const result = agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (observing) Delivery.dispatch else null, if (observing) &delivery else null) catch |err| {
             outcome = if (err == error.Aborted) .aborted else .failed;
             return err;
@@ -3197,4 +3263,92 @@ test "redacted native SDK prompt outcomes are authorized explicitly and delivere
     try t.expect(fixture.lifecycle.exact);
     try t.expectEqual(2, fixture.lifecycle.count);
     try t.expectEqual(.shutdown, fixture.lifecycle.sequence[1]);
+}
+
+test "trusted SDK activity is ordered redacted and cannot enable a tool" {
+    const t = std.testing;
+    const expected = [_]NativePromptActivity{
+        .prompt_started, .user_entry, .assistant_entry, .tool_started, .tool_result, .assistant_entry,
+    };
+    const Tape = struct {
+        lifecycle: NativeLifecycleFixture = .{},
+        marks: [expected.len]NativePromptActivity = undefined,
+        count: usize = 0,
+        chunks: usize = 0,
+        outcome: ?NativePromptOutcome = null,
+        valid: bool = true,
+        owner: ?*AgentSession = null,
+
+        fn lifecycleEvent(ctx: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            NativeLifecycleFixture.record(&self.lifecycle, event);
+        }
+
+        fn activity(ctx: ?*anyopaque, event: NativePromptActivity) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count >= self.marks.len or self.outcome != null) {
+                self.valid = false;
+                return;
+            }
+            self.marks[self.count] = event;
+            self.count += 1;
+            if (self.owner.?.detachNativeExtension()) |_| {
+                self.valid = false;
+            } else |err| {
+                if (err != error.AgentBusy) self.valid = false;
+            }
+        }
+
+        fn final(ctx: ?*anyopaque, result: NativePromptOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.outcome != null or self.count != self.marks.len) self.valid = false;
+            self.outcome = result;
+        }
+
+        fn live(ctx: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (event.kind == .text_delta) self.chunks += 1;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator,
+        \\[{"content":"","tool_calls":[{"id":"sealed","name":"read","arguments":{"path":"never-read-this-file"}}],"expect":{"tools":[]}},
+        \\ {"chunks":["visible"," result"],"expect":{"tools":[],"last_is_error":true,"last_contains":"tool disabled: read"}}]
+    );
+    defer mock.deinit(t.allocator);
+    var tape: Tape = .{};
+    const cap = "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-activity\"}";
+    var opts: Options = .{
+        .client = mock.client(),
+        .native_extension = .{
+            .id = "owned.fixture",
+            .manifest = cap,
+            .context = &tape,
+            .receive = Tape.lifecycleEvent,
+            .observe_activity = Tape.activity,
+        },
+    };
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(t.allocator, t.io, opts));
+    opts.native_extension.?.observe_prompt = Tape.final;
+    opts.native_extension.?.manifest = "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(t.allocator, t.io, opts));
+    try t.expectEqual(@as(usize, 0), tape.lifecycle.count);
+    opts.native_extension.?.manifest = cap;
+    {
+        var session = try createAgentSession(t.allocator, t.io, opts);
+        defer session.deinit();
+        tape.owner = &session;
+        try t.expectError(error.EmptyPrompt, session.prompt(" ", null));
+        try t.expectEqual(@as(usize, 0), tape.count);
+        try t.expectEqual(@as(?NativePromptOutcome, null), tape.outcome);
+        var result = try session.prompt("Synthetic caller text", .{ .context = &tape, .receive = Tape.live });
+        defer result.deinit(t.allocator);
+        try t.expectEqualStrings("visible result", result.final_text);
+        try t.expectEqualSlices(NativePromptActivity, &expected, tape.marks[0..tape.count]);
+        try t.expectEqual(@as(?NativePromptOutcome, .succeeded), tape.outcome);
+        try t.expectEqual(@as(usize, 2), tape.chunks);
+        try t.expect(tape.valid and session.state().active_tools.count() == 0);
+    }
+    try t.expect(tape.lifecycle.exact);
+    try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
+    try t.expectEqual(.shutdown, tape.lifecycle.sequence[1]);
 }

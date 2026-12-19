@@ -91,10 +91,20 @@ fn validateMigration(a: std.mem.Allocator) !void {
 const NativeHook = struct {
     value: u8 = 0,
     outcomes: u8 = 0,
+    activity: u8 = 0,
+
+    fn observe(ctx: ?*anyopaque, event: sdk.NativePromptActivity) void {
+        const self: *NativeHook = @ptrCast(@alignCast(ctx.?));
+        self.activity = switch (event) {
+            .prompt_started => if (self.activity == 0) 1 else 99,
+            .user_entry => if (self.activity == 1) 2 else 99,
+            else => 99,
+        };
+    }
 
     fn outcome(ctx: ?*anyopaque, result: sdk.NativePromptOutcome) void {
         const self: *NativeHook = @ptrCast(@alignCast(ctx.?));
-        self.outcomes = if (result == .failed and self.outcomes == 0) 1 else 99;
+        self.outcomes = if (result == .failed and self.outcomes == 0 and self.activity == 2) 1 else 99;
     }
 
     fn receive(ctx: ?*anyopaque, event: sdk.NativeLifecycleEvent) void {
@@ -120,10 +130,11 @@ const NativeHook = struct {
                 .client = .{ .ptr = &hook, .completeFn = noModel },
                 .native_extension = .{
                     .id = "archive.hook",
-                    .manifest = "{\"id\":\"archive.hook\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}",
+                    .manifest = "{\"id\":\"archive.hook\",\"version\":1,\"capability\":\"lifecycle-prompt-activity\"}",
                     .context = &hook,
                     .receive = receive,
                     .observe_prompt = outcome,
+                    .observe_activity = observe,
                 },
             });
             defer session.deinit();
@@ -140,9 +151,33 @@ const NativeHook = struct {
     }
 };
 
+fn validateMcp(a: std.mem.Allocator) !void {
+    const config = "{\"mcpServers\":{\"owned\":{\"command\":\"NEVER-RUN-ME\"}}}";
+    var input = config.*;
+    var result: sdk.McpConfigSnapshot = try sdk.inspectMcpConfig(a, &input, null);
+    defer result.deinit();
+    @memset(&input, 0);
+    if (result.servers.len != 1 or !eq(u8, result.servers[0].name, "owned") or
+        result.servers[0].kind != .stdio or !result.servers[0].enabled or
+        result.servers[0].scope != .user) return error.McpConfigScope;
+}
+
+fn validatePackage(a: std.mem.Allocator) !void {
+    const fixture = "{\"name\":\"inert\",\"scripts\":{\"install\":\"NEVER-RUN\"},\"pi\":{\"prompts\":[]}}";
+    var input = fixture.*;
+    var report: sdk.PackageManifestSummary = try sdk.inspectPackageManifest(a, &input);
+    defer report.deinit();
+    @memset(&input, 0);
+    if (!eq(u8, report.name orelse return error.NoPackageName, "inert") or report.scripts != 1 or
+        !report.explicit_pi or report.declarations.prompts != @as(?usize, 0) or
+        report.declarations.extensions != null) return error.PackageInspectionScope;
+}
+
 pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
     try validateMigration(init.gpa);
+    try validateMcp(init.gpa);
+    try validatePackage(init.gpa);
     try NativeHook.verify(init);
     try std.Io.File.stdout().writeStreamingAll(init.io, "Independent archive SDK contract passed\n");
 }
