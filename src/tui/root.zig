@@ -12,6 +12,7 @@ pub const ansi = @import("ansi.zig");
 pub const markdown = @import("markdown.zig");
 pub const render = @import("render.zig");
 pub const capabilities = @import("capabilities.zig");
+pub const resume_codec = @import("resume_codec.zig");
 pub const clipboard = @import("clipboard.zig");
 pub const draft_exchange = @import("draft_exchange.zig");
 
