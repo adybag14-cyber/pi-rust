@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const grammar = @import("configured_files.zig");
+const packages = @import("packages.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_sources = 32;
@@ -31,6 +32,39 @@ pub const Policy = union(enum) {
         return false;
     }
 };
+
+/// An arena-owned plan over registered rows only, in existing scope order.
+pub const RegisteredPlan = struct {
+    project: []const packages.Package = &.{},
+    user: []const packages.Package = &.{},
+};
+
+/// The optional project path is supplied only after project trust. Neither
+/// registry selector nor this planner acquires a package-root capability.
+pub fn loadRegistered(a: Allocator, io: std.Io, profile: ?[]const u8, trusted_project: ?[]const u8) !RegisteredPlan {
+    const project: []const packages.Package = if (trusted_project) |dir| try packages.list(a, io, dir) else &.{};
+    const user: []const packages.Package = if (profile) |dir| try packages.list(a, io, dir) else &.{};
+    const policy: Policy = if (user.len == 0) .unchanged else try loadProfile(a, io, profile.?);
+    defer policy.deinit(a);
+    return selectRegistered(a, project, user, policy);
+}
+
+fn selectRegistered(a: Allocator, project: []const packages.Package, user: []const packages.Package, policy: Policy) !RegisteredPlan {
+    var retained: std.ArrayList(packages.Package) = .empty;
+    errdefer retained.deinit(a);
+    personal: for (user) |candidate| {
+        if (!policy.allowsRegistered(candidate.path)) continue;
+        for (project) |winner| {
+            // install persists the resolved local spelling; match it just as
+            // the registry does. No display-name, case or filesystem guesses.
+            if (std.mem.eql(u8, winner.path, candidate.path)) continue :personal;
+        }
+        try retained.append(a, candidate);
+    }
+    // Retain even a project row with both categories disabled: it still
+    // shadows the entire personal row before any manifest can be read.
+    return .{ .project = project, .user = try retained.toOwnedSlice(a) };
+}
 
 fn sameIdentity(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
@@ -132,6 +166,41 @@ test "package settings admissions are exact intersections with registered local 
     const other = try std.fs.path.join(t.allocator, &.{ fixture_base, "sibling", "alpha" });
     defer t.allocator.free(other);
     try t.expect(!picks.allowsRegistered(other));
+}
+
+test "registered local package plan keeps whole project winners and distinct same-name paths" {
+    const t = std.testing;
+    const shared = fixture_base ++ std.fs.path.sep_str ++ "shared";
+    const personal_only = fixture_base ++ std.fs.path.sep_str ++ "personal";
+    const project_only = fixture_base ++ std.fs.path.sep_str ++ "project";
+    const user = [_]packages.Package{
+        .{ .name = "shared fixture", .path = shared },
+        .{ .name = "same display", .path = personal_only },
+    };
+    const project = [_]packages.Package{
+        .{ .name = "shared fixture", .path = shared, .skills_enabled = false, .prompts_enabled = false },
+        .{ .name = "same display", .path = project_only },
+    };
+
+    const plan = try selectRegistered(t.allocator, &project, &user, .unchanged);
+    defer t.allocator.free(plan.user);
+    try t.expectEqual(@as(usize, 2), plan.project.len);
+    try t.expectEqualStrings(shared, plan.project[0].path);
+    try t.expect(!plan.project[0].loads(.skills) and !plan.project[0].loads(.prompts));
+    try t.expectEqualStrings(project_only, plan.project[1].path);
+    try t.expectEqual(@as(usize, 1), plan.user.len);
+    try t.expectEqualStrings(personal_only, plan.user[0].path);
+
+    const withheld = try selectRegistered(t.allocator, &.{}, &user, .{ .only = &.{shared} });
+    defer t.allocator.free(withheld.user);
+    try t.expectEqual(@as(usize, 0), withheld.project.len);
+    try t.expectEqual(@as(usize, 1), withheld.user.len);
+    try t.expect(withheld.user[0].loads(.skills) and withheld.user[0].loads(.prompts));
+
+    const empty = try selectRegistered(t.allocator, &project, &user, .{ .only = &.{} });
+    defer t.allocator.free(empty.user);
+    try t.expectEqual(@as(usize, 2), empty.project.len);
+    try t.expectEqual(@as(usize, 0), empty.user.len);
 }
 
 test "package settings preserve missing versus explicit empty and reject unsupported sources atomically" {

@@ -4002,3 +4002,275 @@ test "trusted session markers follow only committed native changes" {
     try t.expect(tape.lifecycle.exact);
     try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
 }
+
+test "SDK records copied price tiers only above the complete input thresholds" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[
+        \\ {"content":"base edge","usage":{"input":13,"output":5,"cacheRead":3,"cacheWrite":4,"cacheWrite1h":2,"reasoning":2}},
+        \\ {"content":"first tier","usage":{"input":14,"output":5,"cacheRead":3,"cacheWrite":4,"cacheWrite1h":2,"reasoning":2}},
+        \\ {"content":"first tier edge","usage":{"input":33,"output":5,"cacheRead":3,"cacheWrite":4,"cacheWrite1h":2,"reasoning":2}},
+        \\ {"content":"second tier","usage":{"input":34,"output":5,"cacheRead":3,"cacheWrite":4,"cacheWrite1h":2,"reasoning":2}}
+        \\]
+    );
+    defer mock.deinit(a);
+    var tiers = [_]ai.pricing.Tier{
+        .{ .inputTokensAbove = 20, .input = 5, .output = 7, .cacheRead = 2, .cacheWrite = 8 },
+        .{ .inputTokensAbove = 40, .input = 11, .output = 13, .cacheRead = 3, .cacheWrite = 17 },
+    };
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "sdk-price-thresholds",
+        .cost = .{ .input = 2, .output = 4, .cacheRead = 1, .cacheWrite = 3, .tiers = &tiers },
+    });
+    defer live.deinit();
+    tiers[0] = .{ .inputTokensAbove = 19, .input = 99, .output = 99, .cacheRead = 99, .cacheWrite = 99 };
+    tiers[1].output = 99;
+
+    const rows = [_]struct { label: []const u8, input: u64, total: u64, amounts: [5]f64 }{
+        .{ .label = "base edge", .input = 13, .total = 25, .amounts = .{ 26, 20, 3, 14, 63 } },
+        .{ .label = "first tier", .input = 14, .total = 26, .amounts = .{ 70, 35, 6, 36, 147 } },
+        .{ .label = "first tier edge", .input = 33, .total = 45, .amounts = .{ 165, 35, 6, 36, 242 } },
+        .{ .label = "second tier", .input = 34, .total = 46, .amounts = .{ 374, 65, 9, 78, 526 } },
+    };
+    for (rows) |row| {
+        var turn = try live.prompt("fictional tier input", null);
+        defer turn.deinit(a);
+        try t.expectEqual(@as(usize, 1), turn.turns);
+        try t.expectEqualStrings(row.label, turn.final_text);
+    }
+
+    var history = try live.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(rows.len * 2, history.entries.len);
+    for (rows, 0..) |row, i| {
+        const entry = history.entries[i * 2 + 1];
+        try t.expectEqualStrings("assistant", entry.role);
+        const usage = entry.usage orelse return error.MissingFixtureUsage;
+        try t.expectEqual(row.input, usage.input);
+        try t.expectEqual(row.total, usage.totalTokens);
+        try t.expectEqual(@as(?u64, 2), usage.cacheWrite1h);
+        try t.expectEqual(@as(?u64, 2), usage.reasoning);
+        const cost = usage.cost orelse return error.MissingFixtureCost;
+        try t.expect(!cost.totalFromProvider and cost.estimateSource == .local);
+        for ([_]f64{ cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total }, row.amounts) |actual, micro_usd| {
+            try t.expectApproxEqAbs(micro_usd / 1_000_000, actual, 1e-12);
+        }
+    }
+    const stats = try live.stats();
+    try t.expectEqual(@as(u64, 142), stats.tokens.total);
+    try t.expect(stats.usageComplete);
+    try t.expectEqual(rows.len, stats.usageRecords);
+    try t.expectEqual(rows.len, stats.costRecords);
+    try t.expectEqual(@as(usize, 0), stats.providerBilledRecords);
+    try t.expectEqual(.estimated, stats.costBasis);
+    try t.expect(stats.cost == .float);
+    try t.expectApproxEqAbs(@as(f64, 978e-6), stats.cost.float, 1e-12);
+    try t.expectEqual(rows.len, mock.index);
+}
+
+test "SDK distinguishes missing usage and price from typed zero and reported zero" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[
+        \\ {"content":"explicit zero","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cacheWrite1h":0,"reasoning":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":true}}},
+        \\ {"content":"reported zero on use","usage":{"input":2,"output":1,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":true}}},
+        \\ {"content":"missing usage"},
+        \\ {"content":"incomplete usage","usage":{"input":5}},
+        \\ {"content":"unknown cache price","usage":{"input":5,"output":2,"cacheRead":3}},
+        \\ {"content":"unpriced image output","usage":{"input":1,"output":3,"imageOutput":2}}
+        \\]
+    );
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "sdk-price-provenance",
+        .cost = .{ .input = 2, .output = 3 },
+    });
+    defer live.deinit();
+
+    {
+        var turn = try live.prompt("fictional zero receipt", null);
+        defer turn.deinit(a);
+        const zero = try live.usageEvidence();
+        try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 0 }, zero.input.subtotal);
+        try t.expectEqualDeep(zero.input.subtotal, zero.output.subtotal);
+        try t.expectEqualDeep(zero.input.subtotal, zero.reasoning.subtotal);
+        try t.expectEqualDeep(zero.input.subtotal, zero.cache_write_1h.subtotal);
+        try t.expect(zero.input.complete and zero.output.complete and zero.reasoning.complete and zero.cache_write_1h.complete);
+        try t.expectEqualDeep(UsageEvidenceReading{}, zero.cache_read.subtotal);
+        try t.expectEqual(@as(usize, 1), zero.cache_read.ambiguous_zero_entries);
+        try t.expect(!zero.cache_read.complete);
+
+        const stats = try live.stats();
+        try t.expect(stats.usageComplete);
+        try t.expectEqual(@as(usize, 1), stats.costRecords);
+        try t.expectEqual(@as(usize, 1), stats.providerBilledRecords);
+        try t.expectEqual(.reported, stats.costBasis);
+        try t.expect(stats.cost == .float);
+        try t.expectEqual(@as(f64, 0), stats.cost.float);
+    }
+    for (1..6) |_| {
+        var turn = try live.prompt("fictional mixed receipt", null);
+        defer turn.deinit(a);
+    }
+
+    var history = try live.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(@as(usize, 12), history.entries.len);
+    const reported = history.entries[3].usage orelse return error.MissingFixtureUsage;
+    try t.expectEqual(@as(u64, 2), reported.input);
+    const charge = reported.cost orelse return error.MissingFixtureCost;
+    try t.expect(charge.totalFromProvider and charge.estimateSource == null);
+    try t.expectEqual(@as(f64, 0), charge.total);
+    try t.expect(history.entries[5].usage == null and history.entries[7].usage == null);
+    const cache = history.entries[9].usage orelse return error.MissingFixtureUsage;
+    const image = history.entries[11].usage orelse return error.MissingFixtureUsage;
+    try t.expect(cache.cacheRead == 3 and cache.cost == null);
+    try t.expect(image.imageOutput == 2 and image.cost == null);
+
+    const evidence = try live.usageEvidence();
+    try t.expectEqual(@as(usize, 6), evidence.eligible_entries);
+    try t.expectEqual(@as(usize, 4), evidence.usage_entries);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 8 }, evidence.input.subtotal);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 6 }, evidence.output.subtotal);
+    try t.expect(!evidence.input.complete and !evidence.output.complete);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 0 }, evidence.reasoning.subtotal);
+    try t.expectEqual(@as(usize, 1), evidence.reasoning.observed_entries);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 3 }, evidence.cache_read.subtotal);
+    try t.expectEqual(@as(usize, 3), evidence.cache_read.ambiguous_zero_entries);
+    const stats = try live.stats();
+    try t.expectEqual(@as(u64, 17), stats.tokens.total);
+    try t.expectEqual(@as(usize, 4), stats.usageRecords);
+    try t.expectEqual(@as(usize, 2), stats.costRecords);
+    try t.expectEqual(@as(usize, 2), stats.providerBilledRecords);
+    try t.expect(!stats.usageComplete and stats.cost == .null and stats.costBasis == .unknown);
+    try t.expectEqual(@as(usize, 6), mock.index);
+}
+
+test "SDK reopens and switches recorded prices without repricing or duplicating branches" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = buf[0..try tmp.dir.realPath(io, &buf)];
+    const id = "sdk-price-branches";
+    var scripted = try ai.mock.MockModel.loadFromJson(a,
+        \\[
+        \\ {"content":"priced","usage":{"input":6,"output":4},"expect":{"message_count":2,"roles":["system","user"],"tools":[]}},
+        \\ {"content":"unpriced","usage":{"input":9,"output":1},"expect":{"message_count":2,"roles":["system","user"],"tools":[]}}
+        \\]
+    );
+    defer scripted.deinit(a);
+    const retained = blk: {
+        var live = try createAgentSession(a, io, .{
+            .client = scripted.client(),
+            .directory = directory,
+            .id = id,
+            .provider = "fixture-a",
+            .api = "mock",
+            .model = "same-name",
+            .cost = .{ .input = 2, .output = 3 },
+        });
+        defer live.deinit();
+        var first = try live.prompt("first branch", null);
+        defer first.deinit(a);
+        var first_path = try live.getMessages(a);
+        defer first_path.deinit();
+        try t.expectEqual(@as(usize, 2), first_path.entries.len);
+        const original = first_path.entries[1].usage.?.cost.?;
+        try t.expectApproxEqAbs(@as(f64, 24e-6), original.total, 1e-12);
+        var root = try live.navigateTree(a, first_path.entries[0].id);
+        defer root.deinit();
+        try t.expect(root.new_leaf == null);
+        try t.expectEqualStrings("first branch", root.editor_text.?);
+        try t.expectEqual(@as(usize, 0), (try live.activeUsageEvidence()).eligible_entries);
+        try t.expectEqual(@as(usize, 1), (try live.usageEvidence()).usage_entries);
+        try live.setModel(.{ .client = scripted.client(), .provider = "fixture-b", .api = "mock", .model = "same-name" });
+        var second = try live.prompt("second branch", null);
+        defer second.deinit(a);
+        try t.expectEqualStrings("unpriced", second.final_text);
+        try t.expectEqual(@as(?u64, 9), (try live.activeUsageEvidence()).input.subtotal.tokens);
+        try t.expectEqual(@as(usize, 2), scripted.index);
+        break :blk try live.usageEvidence();
+    };
+    try t.expectEqual(@as(usize, 2), retained.eligible_entries);
+    try t.expectEqual(@as(usize, 2), retained.usage_entries);
+    try t.expectEqual(@as(?u64, 15), retained.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 5), retained.output.subtotal.tokens);
+
+    var unused = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"unexpected model invocation"}]
+    );
+    defer unused.deinit(a);
+    var reopened = try createAgentSession(a, io, .{
+        .client = unused.client(),
+        .directory = directory,
+        .id = id,
+        .provider = "fixture-b",
+        .api = "mock",
+        .model = "same-name",
+        .cost = .{ .input = 100, .output = 200 },
+    });
+    defer reopened.deinit();
+    try t.expectEqualDeep(retained, try reopened.usageEvidence());
+    const recent = try reopened.activeUsageEvidence();
+    try t.expectEqual(@as(usize, 1), recent.eligible_entries);
+    try t.expectEqual(@as(?u64, 9), recent.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 1), recent.output.subtotal.tokens);
+    try reopened.setModel(.{
+        .client = unused.client(),
+        .provider = "fixture-a",
+        .api = "mock",
+        .model = "same-name",
+        .cost = .{ .input = 700, .output = 800 },
+    });
+    try reopened.switchSession(id);
+    try t.expectEqualDeep(recent, try reopened.activeUsageEvidence());
+
+    var history = try reopened.getEntries(a);
+    defer history.deinit();
+    try t.expectEqual(@as(usize, 4), history.entries.len);
+    try t.expectEqualStrings("fixture-a", history.entries[1].provider.?);
+    try t.expectEqualStrings("fixture-b", history.entries[3].provider.?);
+    try t.expectEqualStrings("same-name", history.entries[1].model.?);
+    try t.expectEqualStrings("same-name", history.entries[3].model.?);
+    const original = history.entries[1].usage.?.cost.?;
+    try t.expect(!original.totalFromProvider and original.estimateSource == .local);
+    try t.expectApproxEqAbs(@as(f64, 24e-6), original.total, 1e-12);
+    try t.expect(history.entries[3].usage.?.cost == null);
+    try reopened.selectLeaf(history.entries[1].id);
+    const selected = try reopened.activeUsageEvidence();
+    try t.expectEqual(@as(usize, 1), selected.eligible_entries);
+    try t.expectEqual(@as(?u64, 6), selected.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 4), selected.output.subtotal.tokens);
+    try t.expectEqualDeep(retained, try reopened.usageEvidence());
+
+    const stats = try reopened.stats();
+    try t.expectEqual(@as(usize, 2), stats.assistantMessages);
+    try t.expectEqual(@as(u64, 20), stats.tokens.total);
+    try t.expectEqual(@as(usize, 2), stats.usageRecords);
+    try t.expectEqual(@as(usize, 1), stats.costRecords);
+    try t.expectEqual(@as(usize, 0), stats.providerBilledRecords);
+    try t.expect(stats.usageComplete and stats.cost == .null and stats.costBasis == .unknown);
+    var groups = try reopened.modelStats(a);
+    defer groups.deinit();
+    try t.expectEqual(@as(usize, 2), groups.groups.len);
+    for (groups.groups, [_][]const u8{ "fixture-a", "fixture-b" }) |group, name| {
+        try t.expectEqualStrings(name, group.provider.?);
+        try t.expectEqualStrings("mock", group.api.?);
+        try t.expectEqualStrings("same-name", group.model.?);
+        try t.expectEqual(@as(usize, 1), group.totals.usageRecords);
+    }
+    const priced = groups.groups[0].totals;
+    const unpriced = groups.groups[1].totals;
+    try t.expect(priced.cost == .float and priced.costBasis == .estimated and priced.costRecords == 1);
+    try t.expectApproxEqAbs(@as(f64, 24e-6), priced.cost.float, 1e-12);
+    try t.expect(unpriced.cost == .null and unpriced.costBasis == .unknown and unpriced.costRecords == 0);
+    try t.expectEqual(@as(usize, 0), unused.index);
+    try t.expectEqual(@as(usize, 2), scripted.index);
+}
