@@ -25,6 +25,46 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
+/// Preferences for a future explicitly owned local image view. They do not
+/// control provider attachments, detect a terminal, or authorize escape bytes.
+pub const TerminalImageSettings = struct {
+    pub const Protocol = enum { disabled, auto, kitty, iterm2 };
+    pub const Destination = enum { owned_local_view, regular_text, redirected, jsonl, rpc };
+    pub const Capability = enum { unverified, kitty_direct_rgba };
+
+    pub const max_width_cells = 160;
+    show_images: bool = false,
+    protocol: Protocol = .auto,
+    width_cells: usize = 60,
+
+    pub fn kittyColumns(self: TerminalImageSettings, destination: Destination, capability: Capability, available: usize) ?usize {
+        if (!self.show_images or self.protocol != .kitty or destination != .owned_local_view or
+            capability != .kitty_direct_rgba or available == 0 or
+            self.width_cells == 0 or self.width_cells > max_width_cells) return null;
+        return @min(self.width_cells, available);
+    }
+
+    fn layer(self: TerminalImageSettings, terminal: std.json.ObjectMap) !TerminalImageSettings {
+        var result = self;
+        if (terminal.get("showImages")) |value| {
+            if (value != .bool) return error.InvalidTerminalShowImages;
+            result.show_images = value.bool;
+        }
+        if (terminal.get("images")) |value| {
+            result.protocol = switch (value) {
+                .bool => if (!value.bool) .disabled else return error.InvalidTerminalImageProtocol,
+                .string => if (std.mem.eql(u8, value.string, "auto")) .auto else if (std.mem.eql(u8, value.string, "kitty")) .kitty else if (std.mem.eql(u8, value.string, "iterm2")) .iterm2 else return error.InvalidTerminalImageProtocol,
+                else => return error.InvalidTerminalImageProtocol,
+            };
+        }
+        if (terminal.get("imageWidthCells")) |value| {
+            if (value != .integer or value.integer < 1 or value.integer > max_width_cells) return error.InvalidTerminalImageWidth;
+            result.width_cells = @intCast(value.integer);
+        }
+        return result;
+    }
+};
+
 /// Local branch-summary preview policy. Neither setting is consent to run
 /// a provider, carry content to another branch, or generate a summary.
 pub const BranchSummarySettings = struct {
@@ -120,6 +160,7 @@ pub const Settings = struct {
     external_editor: ?[]const u8 = null,
     true_color: ?bool = null,
     terminal_progress: bool = false,
+    terminal_images: TerminalImageSettings = .{},
     notices: NoticeSettings = .{},
     // Only a user's profile may explicitly opt into terminal link targets.
     terminal_links: bool = false,
@@ -326,6 +367,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     }
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
+            if (profile_deadline) s.terminal_images = try s.terminal_images.layer(terminal.object);
             if (profile_deadline) if (terminal.object.get("clearOnShrink")) |value| {
                 if (value != .bool) return error.InvalidTerminalClearOnShrink;
                 s.terminal_clear_on_shrink = value.bool;
@@ -623,6 +665,47 @@ test "only an explicit user profile opts into native Mermaid text presentation" 
     try t.expect(settings.markdown_mermaid_streaming);
     try layer(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"off\"}}");
     try t.expect(!settings.markdown_mermaid_final and !settings.markdown_mermaid_streaming);
+}
+
+test "terminal image preferences are profile only and never infer capability" {
+    const t = std.testing;
+    const p = TerminalImageSettings;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(p{}, s.terminal_images);
+    try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
+    try layerScoped(t.allocator, &s, "{\"terminal\":{\"showImages\":true,\"images\":\"kitty\",\"imageWidthCells\":33}}", false);
+    try t.expectEqual(p{}, s.terminal_images);
+    try layer(t.allocator, &s, "{\"terminal\":{\"showImages\":true,\"images\":\"kitty\",\"imageWidthCells\":33}}");
+    try t.expectEqual(p{ .show_images = true, .protocol = .kitty, .width_cells = 33 }, s.terminal_images);
+    try t.expectEqual(@as(?usize, 33), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
+    try t.expectEqual(@as(?usize, 4), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 4));
+    try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .unverified, 80));
+    try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 0));
+    for ([_]p.Destination{ .regular_text, .redirected, .jsonl, .rpc }) |destination| {
+        try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(destination, .kitty_direct_rgba, 80));
+    }
+    try layerScoped(t.allocator, &s, "{\"terminal\":{\"showImages\":false,\"images\":null,\"imageWidthCells\":0}}", false);
+    try t.expectEqual(p{ .show_images = true, .protocol = .kitty, .width_cells = 33 }, s.terminal_images);
+
+    try t.expectError(error.InvalidTerminalShowImages, layer(t.allocator, &s, "{\"terminal\":{\"showImages\":\"true\"}}"));
+    try t.expectError(error.InvalidTerminalImageProtocol, layer(t.allocator, &s, "{\"terminal\":{\"showImages\":false,\"images\":true}}"));
+    try t.expectError(error.InvalidTerminalImageWidth, layer(t.allocator, &s, "{\"terminal\":{\"images\":false,\"imageWidthCells\":0}}"));
+    try t.expectError(error.InvalidTerminalImageWidth, layer(t.allocator, &s, "{\"terminal\":{\"imageWidthCells\":161}}"));
+    try t.expectError(error.InvalidTerminalImageWidth, layer(t.allocator, &s, "{\"terminal\":{\"imageWidthCells\":1.5}}"));
+    try t.expectEqual(p{ .show_images = true, .protocol = .kitty, .width_cells = 33 }, s.terminal_images);
+
+    try layer(t.allocator, &s, "{\"terminal\":{\"imageWidthCells\":160}}");
+    try t.expectEqual(@as(?usize, 160), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 200));
+    try layer(t.allocator, &s, "{\"terminal\":{\"images\":\"iterm2\"}}");
+    try t.expectEqual(p.Protocol.iterm2, s.terminal_images.protocol);
+    try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
+    try layer(t.allocator, &s, "{\"terminal\":{\"images\":\"auto\"}}");
+    try t.expectEqual(p.Protocol.auto, s.terminal_images.protocol);
+    try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
+    try layer(t.allocator, &s, "{\"terminal\":{\"images\":false}}");
+    try t.expectEqual(p.Protocol.disabled, s.terminal_images.protocol);
+    try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
 }
 
 test "terminal hyperlinks require a deliberate boolean profile value" {
