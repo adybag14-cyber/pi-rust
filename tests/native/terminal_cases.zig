@@ -22,6 +22,7 @@ pub const cases = .{
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
     .{ "test_profile_wheel_scopes_motion_and_restores_transcript_input", scopedTranscriptWheel },
+    .{ "test_fullscreen_uses_only_the_user_profile_keymap_unless_an_explicit_file_wins", profileKeymap },
     .{ "test_transcript_browser_motion_aliases_remain_in_active_visible_history", transcriptMotionAliases },
     .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
@@ -1820,6 +1821,30 @@ fn stableEditorRebind(ctx: *Case) !void {
     try Case.contains(output, "second chord fixture reply");
     try Case.contains(output, "third chord fixture reply");
     try ctx.expectUsers(archive, &.{ "!first second", "abX!", "onetwo" });
+}
+
+fn profileKeymap(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"tui.editor.cursorLeft\":[]}");
+    try ctx.write(".pi/keybindings.json", "{\"tui.editor.cursorLeft\":\"right\"}");
+    try ctx.write("explicit-keymap.json", "{}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]struct { archive: []const u8, flags: []const []const u8, expected: []const u8 }{
+        .{ .archive = "profile-keys.jsonl", .flags = &.{"--approve"}, .expected = "ab!" },
+        .{ .archive = "explicit-keys.jsonl", .flags = &.{ "--approve", "--keybindings", "explicit-keymap.json" }, .expected = "a!b" },
+    }) |item| {
+        try ctx.answers(&.{"keymap profile fixture reply"});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = item.archive,
+            .flags = item.flags,
+            .stages = &.{
+                .{ .keys = "ab\x1b[D!\r" },
+                .{ .wait_for = .{ .saw = "keymap profile fixture reply" }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, "keymap profile fixture reply");
+        try ctx.expectUsers(item.archive, &.{item.expected});
+    }
 }
 
 fn scopedTranscriptWheel(ctx: *Case) !void {

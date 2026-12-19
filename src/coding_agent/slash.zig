@@ -41,7 +41,7 @@ pub const SlashContext = struct {
     transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
     transcript_wheel_accelerate: bool = true,
     collapse_changelog: bool = false,
-    keybindings_path: ?[]const u8 = null,
+    keybindings_source: @import("../tui/keys.zig").Source = .none,
 };
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
@@ -337,8 +337,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         if (ctx.live) |live| {
             // Stage every resource before changing the live prompt, palette
             // or keymap. A bad file leaves the last good snapshot intact.
-            const keys = @import("../tui/keys.zig");
-            const bindings = if (ctx.bindings != null) try keys.Bindings.load(ctx.gpa, ctx.io, ctx.keybindings_path) else null;
+            const bindings = if (ctx.bindings != null) try ctx.keybindings_source.load(ctx.gpa, ctx.io) else null;
             var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
             defer if (replacement) |*fresh| fresh.deinit();
             const msg = try live_state.applyReload(live);

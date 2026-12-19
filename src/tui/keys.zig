@@ -602,6 +602,28 @@ pub const TranscriptBindings = struct {
     }
 };
 
+/// The implicit keymap belongs only to the selected user profile.
+pub const Source = union(enum) {
+    none,
+    explicit: []const u8,
+    profile: []const u8,
+
+    pub fn choose(a: Allocator, explicit: ?[]const u8, agent_dir: ?[]const u8, fullscreen: bool) !Source {
+        if (explicit) |path| return .{ .explicit = path };
+        if (!fullscreen) return .none;
+        const dir = agent_dir orelse return .none;
+        return .{ .profile = try std.fs.path.join(a, &.{ dir, "keybindings.json" }) };
+    }
+
+    pub fn load(self: Source, gpa: Allocator, io: Io) !Bindings {
+        return switch (self) {
+            .none => .{},
+            .explicit => |path| Bindings.readFile(gpa, io, path, false),
+            .profile => |path| Bindings.readFile(gpa, io, path, true),
+        };
+    }
+};
+
 pub const Bindings = struct {
     bindings: Map = defaults,
     editing: [keys.len]?Edit = @splat(null),
@@ -655,13 +677,49 @@ pub const Bindings = struct {
     }
 
     pub fn load(gpa: Allocator, io: Io, path: ?[]const u8) !Bindings {
-        const file = path orelse return .{};
+        return readFile(gpa, io, path orelse return .{}, false);
+    }
+
+    fn readFile(gpa: Allocator, io: Io, path: []const u8, profile: bool) !Bindings {
+        const max_bytes = 32 * 1024;
+        const dir = Io.Dir.cwd();
+        const named = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => if (profile) return .{} else return err,
+            else => return err,
+        };
+        if (named.kind != .file or named.size > max_bytes) return error.InvalidKeybindings;
+        const handle = try dir.openFile(io, path, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false });
+        // Match the existing native no-follow file reader on Zig 0.16.
+        const target = @import("builtin");
+        const zig_ver = target.zig_version;
+        const file = if (comptime target.os.tag == .windows and zig_ver.major == 0 and zig_ver.minor == 16 and zig_ver.patch == 0) mode: {
+            var adjusted = handle;
+            adjusted.flags.nonblocking = true;
+            break :mode adjusted;
+        } else handle;
+        defer file.close(io);
+        const opened = try file.stat(io);
+        if (opened.kind != .file or opened.inode != named.inode or opened.size != named.size) return error.InvalidKeybindings;
         var store = std.heap.ArenaAllocator.init(gpa);
         defer store.deinit();
         const a = store.allocator();
-        const dir = Io.Dir.cwd();
-        if ((try dir.statFile(io, file, .{ .follow_symlinks = false })).kind != .file) return error.InvalidKeybindings;
-        return parse(a, try dir.readFileAlloc(io, file, a, .limited(32 * 1024)));
+        var bytes: std.ArrayList(u8) = .empty;
+        var buffer: [4096]u8 = undefined;
+        var reader: Io.File.Reader = .init(file, io, &buffer);
+        while (true) {
+            const b = reader.interface.takeByte() catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (bytes.items.len == max_bytes) return error.InvalidKeybindings;
+            try bytes.append(a, b);
+        }
+        const latest = try dir.statFile(io, path, .{ .follow_symlinks = false });
+        if (latest.kind != .file or latest.inode != opened.inode or latest.size != opened.size or latest.size != bytes.items.len)
+            return error.InvalidKeybindings;
+        var result = try parse(a, bytes.items);
+        if (profile) result.stable_editor_profile = true;
+        return result;
     }
 
     pub fn parse(a: Allocator, bytes: []const u8) !Bindings {

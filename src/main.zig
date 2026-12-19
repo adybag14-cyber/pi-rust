@@ -227,6 +227,7 @@ fn start(init: std.process.Init) !void {
     const interactive_terminal = input_terminal and output_terminal and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
     const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
+    const keybindings_source = try tui.keys.Source.choose(arena, cli.keybindings, agent_dir, fullscreen);
     var console_buffer: [4096]u8 = undefined;
     var wide_console = tui.input.consoleReader(&console_buffer);
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
@@ -259,7 +260,7 @@ fn start(init: std.process.Init) !void {
             if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
             return;
         }
-        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, cli.keybindings) orelse return;
+        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, keybindings_source) orelse return;
     } else if (redirected == .output_only) {
         // A pipeline such as pi "question" > answer.txt is one-shot. Never
         // read or consume a user's terminal just because stdout is redirected.
@@ -684,7 +685,7 @@ fn start(init: std.process.Init) !void {
     }
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
-    var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
+    var keymap = try keybindings_source.load(gpa, io);
     const exit_screen = "\x1b[?1049l";
     var paste_enabled = false;
     if (interactive_terminal) {
@@ -788,7 +789,7 @@ fn start(init: std.process.Init) !void {
                 .transcript_wheel = settings.transcript_wheel,
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = settings.collapse_changelog,
-                .keybindings_path = cli.keybindings,
+                .keybindings_source = keybindings_source,
             };
             if (fullscreen) {
                 const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
@@ -1057,10 +1058,10 @@ fn selectSession(
     parent_hints: *const agent.session.PickerParentHints,
     arena: std.mem.Allocator,
     fullscreen: bool,
-    keybindings_path: ?[]const u8,
+    keybindings_source: tui.keys.Source,
 ) !?[]const u8 {
     if (fullscreen and sessions.len <= 20000) select: {
-        const keys = try tui.keys.Bindings.load(gpa, io, keybindings_path);
+        const keys = try keybindings_source.load(gpa, io);
         try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
         defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
         const choice = coding.pickers.savedSessionWithMoves(gpa, io, reader, sessions, parent_hints, keys.resume_keys, keys.picker_moves) catch |err| switch (err) {
