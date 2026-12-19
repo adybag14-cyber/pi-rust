@@ -36,6 +36,7 @@ pub const Settings = struct {
     terminal_links: bool = false,
     terminal_links_explicit: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
+    markdown_mermaid_final: bool = false,
     output_pad: bool = false,
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
@@ -266,6 +267,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     }
     if (obj.get("markdown")) |markdown| {
         if (markdown == .object) {
+            if (profile_deadline) if (markdown.object.get("mermaid")) |value| {
+                // "streaming" has no native projection yet; it is intentionally plain.
+                s.markdown_mermaid_final = value == .string and std.mem.eql(u8, value.string, "final");
+            };
             if (markdown.object.get("codeBlockIndent")) |value| {
                 if (value == .string) {
                     // A malformed display hint must not affect a working profile.
@@ -482,6 +487,21 @@ test "code block indent starts at two spaces and layers only validated data" {
     }
     try layer(a, &settings, "{\"markdown\":{\"codeBlockIndent\":\"\"}}");
     try std.testing.expectEqualStrings("", settings.markdown_code_indent.text());
+}
+
+test "only an explicit user profile opts into native final Mermaid text" {
+    const t = std.testing;
+    var settings: Settings = .{};
+    defer settings.deinit(t.allocator);
+    try t.expect(!settings.markdown_mermaid_final);
+    try layerScoped(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"final\"}}", false);
+    try t.expect(!settings.markdown_mermaid_final);
+    try layer(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"final\"}}");
+    try t.expect(settings.markdown_mermaid_final);
+    try layerScoped(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"off\"}}", false);
+    try t.expect(settings.markdown_mermaid_final);
+    try layer(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"streaming\"}}");
+    try t.expect(!settings.markdown_mermaid_final);
 }
 
 test "terminal hyperlinks require a deliberate boolean profile value" {

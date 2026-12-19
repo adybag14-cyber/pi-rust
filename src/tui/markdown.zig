@@ -4,6 +4,7 @@ const std = @import("std");
 const ansi = @import("ansi.zig");
 const Palette = @import("theme.zig").Palette;
 const safeText = @import("render.zig").safeText;
+pub const mermaid = @import("mermaid.zig");
 
 const Syntax = enum { plain, c_like, python, json, shell };
 const Fence = struct { marker: u8, width: usize, syntax: Syntax };
@@ -231,6 +232,10 @@ fn prose(line: *Line, p: Palette, text: []const u8, links: bool) void {
 pub const Formatter = struct {
     links: bool = false,
     fence: ?Fence = null,
+
+    pub fn outsideCode(self: *const Formatter) bool {
+        return self.fence == null;
+    }
 
     pub fn classify(self: *Formatter, line: *Line, p: Palette, text: []const u8) void {
         line.used = 0;
