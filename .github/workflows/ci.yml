@@ -90,6 +90,9 @@ jobs:
             --test-filter 'SDK original live usage keeps raw active tail out of explicit forks and does not recover persisted lineage' \
             --test-filter 'SDK original live usage marks normalized zeros and lost lineage without inventing amounts' \
             --test-filter 'SDK original live usage keeps bounded missing receipts separate from exact older anchors' \
+            --test-filter 'session allocation failures leave reusable state and release partial clones' \
+            --test-filter 'original usage append and fork allocation failures leave the selected branch intact' \
+            --test-filter 'original usage projection allocation failures preserve the admitted active frontier' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version

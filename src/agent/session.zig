@@ -590,8 +590,9 @@ pub const Session = struct {
         errdefer self.gpa.free(id);
         var record = source;
         record.id = id;
+        const receipt = try self.prepareOriginalAppend(&record);
         try self.addEntry(record);
-        self.captureOriginalAppend(self.entries.items.len - 1);
+        self.commitOriginalAppend(self.entries.items.len - 1, receipt);
         self.next_seq += 1;
         if (self.tip_id) |t| self.gpa.free(t);
         self.tip_id = id;
@@ -1026,11 +1027,7 @@ pub const Session = struct {
         s.next_seq = self.next_seq;
         for (self.entries.items) |e| try s.addEntry(e);
         if (self.tip_id) |t| try s.setTip(t);
-        if (self.original_usage.copied(gpa)) |ledger| {
-            s.original_usage = ledger;
-        } else |_| {
-            s.noteMissingOriginalHistory();
-        }
+        s.original_usage = try self.original_usage.copied(gpa);
         return s;
     }
 
@@ -1073,8 +1070,10 @@ pub const Session = struct {
         }
         if (tip) |t| {
             try s.setTip(t);
-            self.transferForkOriginalUsage(&s, chain.items, t, view == .active) catch
-                s.noteMissingOriginalHistory();
+            self.transferForkOriginalUsage(&s, chain.items, t, view == .active) catch |err| switch (err) {
+                error.UnprovenOriginalAncestry => s.noteMissingOriginalHistory(),
+                error.OutOfMemory, error.InvalidSession => return err,
+            };
         }
         return s;
     }
@@ -1336,46 +1335,62 @@ pub const Session = struct {
         return self.original_usage.selectedAt(tip);
     }
 
-    fn captureOriginalAppend(self: *Session, at: usize) void {
-        const row = &self.entries.items[at];
+    const OriginalAppend = struct {
+        prior: ?OriginalUsageCursor = null,
+        receipt: ?accounting.OwnedUsageReceipt = null,
+        adopted_selection: bool = false,
+    };
+
+    fn prepareOriginalAppend(self: *Session, row: *const SessionEntry) !OriginalAppend {
         const selected = self.continuationSelection(row.parent_id);
         const kind = originalCandidate(row);
         const fresh_root = row.kind == .message and row.parent_id == null and self.original_usage.detached;
-        if (kind != null or selected != null or fresh_root) {
-            const prior = selected orelse (self.originalCursor(row.parent_id) catch live_usage.Cursor{ .complete = false });
-            const next = if (kind) |source| self.original_usage.append(self.gpa, prior, .{
-                .source = source,
-                // No raw scalar presence is carried by an ordinary normalized
-                // response. Its zero can never stand in for a measured zero.
-                .sample = if (row.usage) |u| usage_evidence.Original.fromUsage(u, .{}) else null,
-            }) else prior;
-            self.original_usage.bind(self.gpa, at, next);
+        if (kind == null and selected == null and !fresh_root) return .{};
+
+        const prior = selected orelse try self.originalCursor(row.parent_id);
+        const receipt: ?accounting.OwnedUsageReceipt = if (kind) |source| .{
+            .source = source,
+            // A normalized response does not prove scalar-zero presence.
+            .sample = if (row.usage) |u| usage_evidence.Original.fromUsage(u, .{}) else null,
+        } else null;
+        if (receipt != null) try self.original_usage.reserveReceipt(self.gpa);
+        try self.original_usage.reserveAnchor(self.gpa, self.entries.items.len);
+        return .{ .prior = prior, .receipt = receipt, .adopted_selection = selected != null };
+    }
+
+    fn commitOriginalAppend(self: *Session, ordinal: usize, planned: OriginalAppend) void {
+        if (planned.prior) |prior| {
+            const next = if (planned.receipt) |receipt| self.original_usage.appendReserved(prior, receipt) else prior;
+            self.original_usage.bindReserved(ordinal, next);
         }
+        const row = &self.entries.items[ordinal];
         const rejectable = row.kind == .message and std.mem.eql(u8, row.role, "user");
-        self.original_usage.onAppend(at, selected != null, rejectable);
+        self.original_usage.onAppend(ordinal, planned.adopted_selection, rejectable);
     }
 
     /// Internal projection step: the two anchors are siblings/copies of
     /// originals already present in the same staged tree, never file IDs.
-    pub fn bindOriginalProjection(self: *Session, projected: []const u8, original: []const u8) void {
+    pub fn bindOriginalProjection(self: *Session, projected: []const u8, original: []const u8) !void {
         const at = self.index.get(projected) orelse return;
         const prior = self.index.get(original) orelse return;
         if (prior >= at or self.entries.items[at].kind == .message) return;
-        const cursor = self.originalCursor(original) catch live_usage.Cursor{ .complete = false };
-        self.original_usage.bind(self.gpa, at, cursor);
+        const cursor = try self.originalCursor(original);
+        try self.original_usage.bind(self.gpa, at, cursor);
     }
 
     /// Internal read-only Pi admission, while the selected raw row is still
     /// owned and before its accounting-only metadata is discarded.
-    pub fn capturePiOriginal(self: *Session, prior: OriginalUsageCursor, row: std.json.Value, kind: []const u8) OriginalUsageCursor {
-        const admitted = accounting.piOriginalUsageReceipt(row, kind) catch
-            return .{ .tail = prior.tail, .complete = false };
-        return if (admitted) |receipt| self.original_usage.append(self.gpa, prior, receipt) else prior;
+    pub fn capturePiOriginal(self: *Session, prior: OriginalUsageCursor, row: std.json.Value, kind: []const u8) !OriginalUsageCursor {
+        const admitted = accounting.piOriginalUsageReceipt(row, kind) catch |err| switch (err) {
+            error.InvalidSession => return .{ .tail = prior.tail, .complete = false },
+            else => return err,
+        };
+        return if (admitted) |receipt| try self.original_usage.append(self.gpa, prior, receipt) else prior;
     }
 
-    pub fn bindPiOriginal(self: *Session, id: []const u8, cursor: OriginalUsageCursor) void {
+    pub fn bindPiOriginal(self: *Session, id: []const u8, cursor: OriginalUsageCursor) std.mem.Allocator.Error!void {
         const at = self.index.get(id) orelse return;
-        self.original_usage.bind(self.gpa, at, cursor);
+        try self.original_usage.bind(self.gpa, at, cursor);
     }
 
     pub fn noteMissingOriginalHistory(self: *Session) void {
@@ -2656,6 +2671,100 @@ test "session allocation failures leave reusable state and release partial clone
             defer branch.deinit();
         }
     }.exercise, .{});
+}
+
+test "original usage append and fork allocation failures leave the selected branch intact" {
+    const t = std.testing;
+    const Exercise = struct {
+        fn unchanged(owner: *const Session, expected: Session.OriginalUsageEvidence, rows: usize, sequence: u64, tip: []const u8, dirty: bool) !void {
+            try t.expectEqual(rows, owner.entries.items.len);
+            try t.expectEqual(sequence, owner.next_seq);
+            try t.expectEqual(dirty, owner.dirty);
+            try t.expectEqualStrings(tip, owner.lastEntryId().?);
+            try t.expectEqualDeep(expected, try owner.originalActiveUsageEvidence());
+        }
+
+        fn run(gpa: std.mem.Allocator) !void {
+            var owner = try Session.init(gpa, "allocation-owner", ".");
+            defer owner.deinit();
+            _ = try owner.appendMessage(null, "user", "owned root", null, null);
+            owner.dirty = false;
+            const empty = try owner.originalActiveUsageEvidence();
+            const answer = owner.append(.{
+                .id = "",
+                .parent_id = "m1",
+                .role = "assistant",
+                .content = "admitted assistant",
+                .usage = .{ .input = 9, .output = 1 },
+            }) catch |err| {
+                if (err == error.OutOfMemory) {
+                    try unchanged(&owner, empty, 1, 2, "m1", false);
+                    try t.expect(owner.entry("m2") == null and owner.original_usage.nodes.items.len == 0);
+                    try t.expectEqual(@as(usize, 0), owner.original_usage.anchors.count());
+                }
+                return err;
+            };
+            try t.expectEqualStrings("m2", answer);
+            const receipt = try owner.originalActiveUsageEvidence();
+            try t.expect(receipt.lineage_complete and receipt.by_kind.assistant == 1);
+            try t.expectEqual(@as(?u64, 9), receipt.recorded.input.subtotal.tokens);
+            try t.expectEqual(@as(usize, 1), owner.original_usage.nodes.items.len);
+            try t.expectEqual(@as(usize, 1), owner.original_usage.anchors.count());
+
+            var whole = owner.fork(gpa, "whole-child") catch |err| {
+                if (err == error.OutOfMemory) try unchanged(&owner, receipt, 2, 3, "m2", true);
+                return err;
+            };
+            defer whole.deinit();
+            var narrow = owner.forkThrough(gpa, "narrow-child", "m2") catch |err| {
+                if (err == error.OutOfMemory) try unchanged(&owner, receipt, 2, 3, "m2", true);
+                return err;
+            };
+            defer narrow.deinit();
+            try t.expectEqualDeep(receipt, try whole.originalActiveUsageEvidence());
+            try t.expectEqualDeep(receipt, try narrow.originalActiveUsageEvidence());
+            try unchanged(&owner, receipt, 2, 3, "m2", true);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Exercise.run, .{});
+}
+
+test "original usage projection allocation failures preserve the admitted active frontier" {
+    const t = std.testing;
+    const Exercise = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const raw =
+                \\{"type":"session","version":3,"id":"staged-allocation","cwd":"."}
+                \\{"type":"message","id":"u0","parentId":null,"message":{"role":"user","content":"first"}}
+                \\{"type":"message","id":"u1","parentId":"u0","message":{"role":"user","content":"second"}}
+                \\{"type":"message","id":"answer","parentId":"u1","message":{"role":"assistant","content":"answer","usage":{"input":9,"output":1}}}
+                \\{"type":"usage","id":"tail","parentId":"answer","usage":{"input":7,"output":0}}
+            ;
+            var owner = try Session.parseArchive(gpa, raw, .{ .leaf = "tail" });
+            defer owner.deinit();
+            const prior = try owner.originalActiveUsageEvidence();
+            const answer = try owner.originalBranchUsageEvidence(.{ .entry = "answer" });
+            try t.expect(prior.lineage_complete and prior.by_kind.usage == 1);
+            try t.expectEqual(@as(?u64, 16), prior.recorded.input.subtotal.tokens);
+            try t.expectEqual(@as(?u64, 9), answer.recorded.input.subtotal.tokens);
+            const sequence = owner.next_seq;
+            const projected = @import("compaction.zig").compactWithResult(&owner, .{ .keep_recent = 1 }, 16) catch |err| {
+                if (err == error.OutOfMemory) {
+                    try t.expect(!owner.dirty);
+                    try t.expectEqual(@as(usize, 3), owner.entries.items.len);
+                    try t.expectEqual(sequence, owner.next_seq);
+                    try t.expectEqualStrings("answer", owner.lastEntryId().?);
+                    try t.expectEqualDeep(prior, try owner.originalActiveUsageEvidence());
+                    try t.expectEqualDeep(answer, try owner.originalBranchUsageEvidence(.{ .entry = "answer" }));
+                }
+                return err;
+            };
+            try t.expect(projected != null);
+            try t.expectEqualDeep(prior, try owner.originalActiveUsageEvidence());
+            try t.expectEqualDeep(answer, try owner.originalBranchUsageEvidence(.{ .entry = "answer" }));
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Exercise.run, .{});
 }
 
 test "parent-session metadata survives local save and compaction, invalid updates are atomic" {

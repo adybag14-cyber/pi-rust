@@ -357,7 +357,7 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
     if (context) |dest| {
         try record(dest, &session, branch.items, start, last_compaction, &edits, &index);
     } else if (!tree) {
-        captureSelectedUsage(&session, branch.items);
+        try captureSelectedUsage(&session, branch.items);
     } else if (branch.items.len != 0) {
         session.noteMissingOriginalHistory();
     }
@@ -365,7 +365,7 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
     return session;
 }
 
-fn captureSelectedUsage(session: *Session, branch: []const Row) void {
+fn captureSelectedUsage(session: *Session, branch: []const Row) !void {
     if (branch.len == 0) return;
     if (branch.len > Session.max_original_import_rows or session.lastEntryId() == null) {
         session.noteMissingOriginalHistory();
@@ -373,8 +373,8 @@ fn captureSelectedUsage(session: *Session, branch: []const Row) void {
     }
     var cursor: Session.OriginalUsageCursor = .{};
     for (branch) |row| {
-        cursor = session.capturePiOriginal(cursor, row.data, row.kind);
-        session.bindPiOriginal(row.id, cursor);
+        cursor = try session.capturePiOriginal(cursor, row.data, row.kind);
+        try session.bindPiOriginal(row.id, cursor);
     }
     session.retainOriginalActiveCursor(cursor);
 }

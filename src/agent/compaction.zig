@@ -336,9 +336,9 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
     errdefer staged.deinit();
     staged.saved_hash = sess.saved_hash;
     staged.foreign_source = sess.foreign_source;
-    const original_active = staged.originalActiveCursor() catch session_mod.Session.OriginalUsageCursor{ .complete = false };
+    const original_active = try staged.originalActiveCursor();
     var parent = try staged.append(.{ .id = "", .parent_id = null, .role = "user", .content = summary.written(), .kind = .summary });
-    staged.bindOriginalProjection(parent, branch[cut - 1].id);
+    try staged.bindOriginalProjection(parent, branch[cut - 1].id);
     for (branch[cut..]) |e| {
         var kept = e.*;
         kept.parent_id = parent;
@@ -349,7 +349,7 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
         kept.label_stamp = null;
         if (kept.kind == .message) kept.kind = .replay;
         parent = try staged.append(kept);
-        staged.bindOriginalProjection(parent, e.id);
+        try staged.bindOriginalProjection(parent, e.id);
     }
     staged.retainOriginalActiveCursor(original_active);
     // All fallible report work precedes the transaction boundary. Never

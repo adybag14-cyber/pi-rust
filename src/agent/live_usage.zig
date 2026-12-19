@@ -121,29 +121,39 @@ pub const Ledger = struct {
         return prefix;
     }
 
-    pub fn append(self: *Ledger, a: Allocator, prior: Cursor, receipt: Receipt) Cursor {
-        var next = prior;
-        if (self.nodes.items.len >= numeric.max_entries) {
-            next.complete = false;
-            return next;
-        }
-        const index = self.nodes.items.len;
-        self.nodes.append(a, .{ .previous = prior.tail, .receipt = receipt }) catch {
-            next.complete = false;
-            return next;
-        };
-        next.tail = index;
-        return next;
+    pub fn reserveReceipt(self: *Ledger, a: Allocator) Allocator.Error!void {
+        if (self.nodes.items.len < numeric.max_entries) try self.nodes.ensureUnusedCapacity(a, 1);
     }
 
-    pub fn bind(self: *Ledger, a: Allocator, ordinal: usize, cursor: Cursor) void {
+    pub fn appendReserved(self: *Ledger, prior: Cursor, receipt: Receipt) Cursor {
+        if (self.nodes.items.len >= numeric.max_entries) return .{ .tail = prior.tail, .complete = false };
+        const index = self.nodes.items.len;
+        self.nodes.appendAssumeCapacity(.{ .previous = prior.tail, .receipt = receipt });
+        return .{ .tail = index, .complete = prior.complete };
+    }
+
+    pub fn append(self: *Ledger, a: Allocator, prior: Cursor, receipt: Receipt) Allocator.Error!Cursor {
+        try self.reserveReceipt(a);
+        return self.appendReserved(prior, receipt);
+    }
+
+    pub fn reserveAnchor(self: *Ledger, a: Allocator, ordinal: usize) Allocator.Error!void {
+        if (!self.anchors.contains(ordinal) and self.anchors.count() < max_anchors)
+            try self.anchors.ensureTotalCapacity(a, self.anchors.count() + 1);
+    }
+
+    pub fn bindReserved(self: *Ledger, ordinal: usize, cursor: Cursor) void {
         if (self.anchors.contains(ordinal)) return;
-        if (self.anchors.count() < max_anchors) {
-            self.anchors.put(a, ordinal, cursor) catch {
-                self.noteUnbound(ordinal);
-                return;
-            };
-        } else self.noteUnbound(ordinal);
+        if (self.anchors.count() >= max_anchors) {
+            self.noteUnbound(ordinal);
+            return;
+        }
+        self.anchors.putAssumeCapacityNoClobber(ordinal, cursor);
+    }
+
+    pub fn bind(self: *Ledger, a: Allocator, ordinal: usize, cursor: Cursor) Allocator.Error!void {
+        try self.reserveAnchor(a, ordinal);
+        self.bindReserved(ordinal, cursor);
     }
 
     fn noteUnbound(self: *Ledger, ordinal: usize) void {
