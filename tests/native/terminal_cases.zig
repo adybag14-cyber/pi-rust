@@ -2061,15 +2061,90 @@ fn reloadCollectedOutputPad(ctx: *Case) !void {
     }
 }
 
-fn expectCollectedReportEnding(output: []const u8, prefix: []const u8, row: []const u8, suffix: []const u8) !void {
+const CollectedReportWitness = struct {
+    const Scenario = enum { profile_default, owner_pad, project_zero, streaming, pipe };
+    const Row = enum { branching, active, active_input, stored, stored_input, compact, summary, excerpt, error_line, pipe_refusal };
+
+    scenario: Scenario,
+    row: Row,
+};
+
+const CollectedReportBoundary = enum { unavailable, edge, space, cr, lf, escape, printable, other };
+
+fn collectedReportBoundary(bytes: []const u8, at: usize) CollectedReportBoundary {
+    if (at >= bytes.len) return .edge;
+    return switch (bytes[at]) {
+        ' ' => .space,
+        '\r' => .cr,
+        '\n' => .lf,
+        '\x1b' => .escape,
+        '!'...'~' => .printable,
+        else => .other,
+    };
+}
+
+fn reportCollectedReportEndingMismatch(
+    output: []const u8,
+    prefix: []const u8,
+    row: []const u8,
+    suffix: []const u8,
+    witness: CollectedReportWitness,
+) void {
+    const Body = enum { absent, unique, multiple };
+    var body: Body = .absent;
+    var left_matches = false;
+    var suffix_matches = false;
+    var before: CollectedReportBoundary = .unavailable;
+    var after_first: CollectedReportBoundary = .unavailable;
+    var after_second: CollectedReportBoundary = .unavailable;
+    if (row.len != 0) {
+        if (std.mem.indexOf(u8, output, row)) |at| {
+            if (std.mem.indexOf(u8, output[at + 1 ..], row) != null) {
+                body = .multiple;
+            } else {
+                body = .unique;
+                const left = output[0..at];
+                const right = output[at + row.len ..];
+                left_matches = std.mem.endsWith(u8, left, prefix);
+                suffix_matches = std.mem.startsWith(u8, right, suffix);
+                before = if (at == 0) .edge else collectedReportBoundary(left, at - 1);
+                // When the expected suffix is present, classify the next bytes
+                // after it; otherwise classify the immediate boundary.
+                const suffix_skip = if (suffix_matches) suffix.len else 0;
+                const ending = right[suffix_skip..];
+                after_first = collectedReportBoundary(ending, 0);
+                after_second = collectedReportBoundary(ending, 1);
+            }
+        }
+    }
+    // The matching predicate already failed for both LF and CRLF. Never
+    // include retained text, key bytes, paths, cursor offsets or raw controls.
+    std.debug.print(
+        "report-pad-ending scenario={d} row={d} lf=0 crlf=0 body={d} left={} suffix={} before={d} after0={d} after1={d}\n",
+        .{
+            @intFromEnum(witness.scenario), @intFromEnum(witness.row), @intFromEnum(body),
+            left_matches, suffix_matches, @intFromEnum(before), @intFromEnum(after_first), @intFromEnum(after_second),
+        },
+    );
+}
+
+fn expectCollectedReportEnding(
+    output: []const u8,
+    prefix: []const u8,
+    row: []const u8,
+    suffix: []const u8,
+    witness: CollectedReportWitness,
+) !void {
     var plain_buf: [256]u8 = undefined;
     var crlf_buf: [256]u8 = undefined;
     const lf = try std.fmt.bufPrint(&plain_buf, "{s}{s}{s}\n", .{ prefix, row, suffix });
     const crlf = try std.fmt.bufPrint(&crlf_buf, "{s}{s}{s}\r\n", .{ prefix, row, suffix });
-    try std.testing.expect(std.mem.indexOf(u8, output, lf) != null or std.mem.indexOf(u8, output, crlf) != null);
+    const matches = std.mem.indexOf(u8, output, lf) != null or std.mem.indexOf(u8, output, crlf) != null;
+    if (!matches) reportCollectedReportEndingMismatch(output, prefix, row, suffix, witness);
+    try std.testing.expect(matches);
 }
 
-fn expectCollectedReportRow(output: []const u8, row: []const u8, padded: bool) !void {
+fn expectCollectedReportRow(output: []const u8, row: []const u8, padded: bool, witness: CollectedReportWitness) !void {
     // ConPTY emits screen deltas and can elide trailing cells or split
     // long rows. Prove the visible leading text there, not raw row endings.
     const head = row[0..@min(row.len, 85)];
@@ -2083,7 +2158,7 @@ fn expectCollectedReportRow(output: []const u8, row: []const u8, padded: bool) !
     }
     if (comptime builtin.os.tag != .windows) {
         const pad = if (padded) " " else "";
-        try expectCollectedReportEnding(output, pad, row, pad);
+        try expectCollectedReportEnding(output, pad, row, pad, witness);
         if (padded) {
             var duplicate_buf: [96]u8 = undefined;
             try Case.absent(output, try std.fmt.bufPrint(&duplicate_buf, "  {s}", .{head}));
@@ -2148,7 +2223,10 @@ fn collectedReportPadding(ctx: *Case) !void {
         .{ .owner = enabled, .project_value = project_zero },
         .{ .owner = enabled, .stream = true },
     };
-    for (scenarios) |scenario| {
+    // Four terminal scenarios with nine exact endings each on POSIX,
+    // plus five headline and two continuation endings on the forced pipe.
+    const scenario_tags: [scenarios.len]CollectedReportWitness.Scenario = .{ .profile_default, .owner_pad, .project_zero, .streaming };
+    for (scenarios, scenario_tags) |scenario, scenario_tag| {
         try ctx.write(profile, scenario.owner);
         try ctx.write(project, scenario.project_value);
         const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
@@ -2157,11 +2235,13 @@ fn collectedReportPadding(ctx: *Case) !void {
             .timeout_ms = 12000,
             .stages = stages,
         })));
-        for ([_][]const u8{ branching, active, active_input, stored, stored_input, compact, summary }) |report_row| {
-            try expectCollectedReportRow(output, report_row, scenario.pad);
+        const report_rows = [_][]const u8{ branching, active, active_input, stored, stored_input, compact, summary };
+        const report_tags: [report_rows.len]CollectedReportWitness.Row = .{ .branching, .active, .active_input, .stored, .stored_input, .compact, .summary };
+        for (report_rows, report_tags) |report_row, row_tag| {
+            try expectCollectedReportRow(output, report_row, scenario.pad, .{ .scenario = scenario_tag, .row = row_tag });
         }
-        try expectCollectedReportRow(output, excerpt, false);
-        try expectCollectedReportRow(output, error_line, false);
+        try expectCollectedReportRow(output, excerpt, false, .{ .scenario = scenario_tag, .row = .excerpt });
+        try expectCollectedReportRow(output, error_line, false, .{ .scenario = scenario_tag, .row = .error_line });
         try Case.absent(output, "padding inactive branch must stay private");
         try Case.absent(output, "padding hidden row must stay private");
         try Case.absent(output, unexpected);
@@ -2174,13 +2254,17 @@ fn collectedReportPadding(ctx: *Case) !void {
         .input = "/tree-preview m9\n/session usage active\n/session usage\n/session compact-preview\n/tree-summary m9\n/quit\n",
     });
     // The pipe retains the inherited prompt on the first report row only.
-    for ([_][]const u8{ branching, active, stored, compact, "TreeSummaryRequiresLocalFullscreen" }) |headline| {
-        try expectCollectedReportEnding(pipe.stdout, "> ", headline, "");
+    const headlines = [_][]const u8{ branching, active, stored, compact, "TreeSummaryRequiresLocalFullscreen" };
+    const headline_tags: [headlines.len]CollectedReportWitness.Row = .{ .branching, .active, .stored, .compact, .pipe_refusal };
+    for (headlines, headline_tags) |headline, row_tag| {
+        try expectCollectedReportEnding(pipe.stdout, "> ", headline, "", .{ .scenario = .pipe, .row = row_tag });
         var frame: [256]u8 = undefined;
         try Case.absent(pipe.stdout, try std.fmt.bufPrint(&frame, ">  {s}", .{headline}));
     }
-    for ([_][]const u8{ active_input, stored_input }) |continuation| {
-        try expectCollectedReportEnding(pipe.stdout, "\n", continuation, "");
+    const continuations = [_][]const u8{ active_input, stored_input };
+    const continuation_tags: [continuations.len]CollectedReportWitness.Row = .{ .active_input, .stored_input };
+    for (continuations, continuation_tags) |continuation, row_tag| {
+        try expectCollectedReportEnding(pipe.stdout, "\n", continuation, "", .{ .scenario = .pipe, .row = row_tag });
         var frame: [96]u8 = undefined;
         try Case.absent(pipe.stdout, try std.fmt.bufPrint(&frame, "\n {s}", .{continuation}));
     }
