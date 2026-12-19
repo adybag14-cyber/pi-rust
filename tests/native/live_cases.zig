@@ -20,6 +20,7 @@ pub const cases = .{
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
     .{ "test_live_canceling_only_retry_reports_settlement_without_prompt_abort", retrySettlement },
     .{ "test_live_retry_attempt_events_distinguish_backoff_abort_and_queue_drain", observedRetryStopAndQueue },
+    .{ "test_live_later_queue_retry_distinguishes_reentry_cancel_and_abort", observedLaterQueueRetry },
 };
 
 fn steering(ctx: *Case) !void {
@@ -421,6 +422,116 @@ fn stopObservedRetry(ctx: *Case, abort_prompt: bool) !void {
         if (Case.eql(kind, "auto_retry_end")) settled_after_retry = true;
         if (Case.eql(kind, "agent_settled")) try expect(settled_after_retry);
     }
+}
+
+const LaterQueueOutcome = enum { recovered, cancel_retry, abort_prompt };
+
+fn observedLaterQueueRetry(ctx: *Case) !void {
+    for ([_]LaterQueueOutcome{ .recovered, .cancel_retry, .abort_prompt }) |outcome|
+        try runObservedLaterQueueRetry(ctx, outcome);
+}
+
+fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome) !void {
+    const lead = "data: {\"choices\":[{\"delta\":{\"content\":\"owned first\"}}]}\n\n";
+    const tail = "data: {\"choices\":[{\"delta\":{\"content\":\" answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    const queued = "data: {\"choices\":[{\"delta\":{\"content\":\"owned queued answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    var gate: Endpoint.Gate = .{};
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &.{
+        .{ .content_type = "text/event-stream", .body = lead, .wait_gate = &gate, .gate_ms = 8000, .after_gate = tail },
+        .{ .status = 429, .body = "{}" },
+        complete(queued),
+    });
+    defer endpoint.destroy();
+    var live: Live = undefined;
+    try start(&live, ctx, url, &.{
+        "--stream", "--no-session", "--no-tools", "--retries", "1",
+        "--retry-delay-ms", if (outcome == .recovered) "10" else "10000",
+        "--pi-wire-deltas", "--rpc-settled-events", "--pi-retry-attempt-events", "--pi-all-request-retry-events",
+    });
+    defer live.release();
+    defer gate.release();
+    try live.send("{\"type\":\"prompt\",\"id\":\"queue-root\",\"message\":\"owned root input\",\"settleRequestId\":true}\n");
+    try eql("started", try text(try Case.data(try response(&live, "prompt")), "disposition"));
+    _ = try live.through("type", "message_update");
+    try send(&live, "follow_up", ",\"message\":\"owned queued input\"");
+    try eql("queued", try text(try Case.data(try response(&live, "follow_up")), "disposition"));
+    try send(&live, "get_state", null);
+    const pending = try Case.data(try response(&live, "get_state"));
+    try expect(try num(pending, "pendingMessageCount") == 1);
+    try expect(!(try truth(pending, "isRetrying")));
+    gate.release();
+
+    const admission = try live.through("type", "auto_retry_start");
+    try eql("ProviderRateLimited", try text(admission, "errorMessage"));
+    try expect(try num(admission, "attempt") == 1);
+    if (outcome != .recovered) {
+        try send(&live, "get_state", null);
+        const backoff = try Case.data(try response(&live, "get_state"));
+        try expect(try num(backoff, "pendingMessageCount") == 0);
+        try expect(try truth(backoff, "isRetrying"));
+        try live.send("{\"type\":\"prompt\",\"id\":\"queue-refused\",\"message\":\"never send\",\"streamingBehavior\":\"steer\",\"settleRequestId\":true}\n");
+        const refusal = try response(&live, "prompt");
+        try eql("queue-refused", try text(refusal, "id"));
+        try eql("SettlementRequiresStartedPrompt", try text(refusal, "error"));
+        const cancel = if (outcome == .abort_prompt) "abort" else "abort_retry";
+        try send(&live, cancel, null);
+        const canceled = try Case.data(try response(&live, cancel));
+        try expect(try truth(canceled, if (outcome == .abort_prompt) "abortRequested" else "cancelled"));
+    }
+    const settlement = try live.through("type", "agent_settled");
+    try eql("queue-root", try text(settlement, "requestId"));
+    try expect((try truth(settlement, "aborted")) == (outcome == .abort_prompt));
+    try expect(settlement == .object and settlement.object.count() == 3);
+
+    try send(&live, "quit", null);
+    _ = try response(&live, "quit");
+    const result = try live.finish();
+    try expect(result.term == .exited and result.term.exited == 0);
+    try eql("", result.stderr);
+    try expect(!gate.expired.load(.acquire));
+
+    const requests = try endpoint.finish();
+    try expect(requests.len == @as(usize, if (outcome == .recovered) 3 else 2));
+    const request_messages = try field(requests[1].body, "messages");
+    try expect(request_messages == .array and request_messages.array.items.len >= 3);
+    const last = request_messages.array.items.len - 1;
+    try eql("owned queued input", try text(request_messages.array.items[last], "content"));
+    if (outcome == .recovered) {
+        try expect(Case.jsonEqual(request_messages, try field(requests[2].body, "messages")));
+    }
+
+    const rows = try ctx.jsonLines(result.stdout);
+    const stream = @import("stream_cases.zig");
+    const prefix = [_][]const u8{
+        "agent_start", "turn_start", "turn_end", "turn_start", "turn_end", "agent_end", "auto_retry_start",
+    };
+    if (outcome == .recovered) {
+        try stream.expectRetryLifecycle(rows, &(prefix ++ [_][]const u8{
+            "agent_start", "turn_start", "auto_retry_end", "turn_end", "agent_end", "agent_settled",
+        }));
+        const agent_ends = try ctx.pick(rows, "type", "agent_end");
+        try expect(!(try truth(agent_ends[1], "willRetry")));
+        const later = try field(agent_ends[1], "messages");
+        try expect(later == .array and later.array.items.len == 1);
+        const content = try field(later.array.items[0], "content");
+        try eql("owned queued answer", try text(try Case.at(content, 0), "text"));
+    } else {
+        try stream.expectRetryLifecycle(rows, &(prefix ++ [_][]const u8{ "auto_retry_end", "error", "agent_settled" }));
+        const failure = if (outcome == .abort_prompt) "Aborted" else "RetryCancelled";
+        const retries = try ctx.pick(rows, "type", "auto_retry_end");
+        try expect(!(try truth(retries[0], "success")));
+        try eql(failure, try text(retries[0], "finalError"));
+        const errors = try ctx.pick(rows, "type", "error");
+        try eql(failure, try text(errors[0], "error"));
+    }
+    const agent_ends = try ctx.pick(rows, "type", "agent_end");
+    try expect(try truth(agent_ends[0], "willRetry"));
+    const before_retry = try field(agent_ends[0], "messages");
+    try expect(before_retry == .array and before_retry.array.items.len == 3);
+    const queued_input = try field(before_retry.array.items[2], "content");
+    try eql("owned queued input", try text(try Case.at(queued_input, 0), "text"));
+    try expect(!(try ctx.exists("sessions")));
 }
 
 fn stopRetry(ctx: *Case) !void {

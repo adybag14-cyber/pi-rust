@@ -93,6 +93,7 @@ pub const Args = struct {
     tool_call_deltas: bool = false,
     pi_wire_deltas: bool = false,
     pi_retry_attempt_events: bool = false,
+    pi_all_request_retry_events: bool = false,
     rpc_async: bool = false,
     rpc_shell: bool = false,
     rpc_state_events: bool = false,
@@ -502,6 +503,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.pi_wire_deltas = true;
         } else if (std.mem.eql(u8, arg, "--pi-retry-attempt-events")) {
             result.pi_retry_attempt_events = true;
+        } else if (std.mem.eql(u8, arg, "--pi-all-request-retry-events")) {
+            result.pi_all_request_retry_events = true;
         } else if (std.mem.eql(u8, arg, "--stream")) {
             result.stream = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
@@ -558,6 +561,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         result.list_models or result.list_sessions or result.search_sessions != null or result.session_previews or result.resume_session)) return error.ExpectedPiJsonPrompt;
     if (result.pi_retry_attempt_events and (!result.pi_wire_deltas or
         !(if (result.mode == .rpc) result.rpc_settled_events else result.event_format == .pi and result.json_settled_events)))
+        return error.ExpectedPiRetryAttemptStream;
+    if (result.pi_all_request_retry_events and !result.pi_retry_attempt_events)
         return error.ExpectedPiRetryAttemptStream;
     if (result.export_html_stdout and !result.archiveStdout()) return error.ExpectedRedirectedHtmlExport;
     if (result.export_archive_stdin and (!result.archiveStdout() or !std.mem.eql(u8, result.archive_path orelse "", "-")))
@@ -747,6 +752,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --pi-wire-deltas           Omit cumulative message snapshots from RPC/Pi stream updates
         \\  --pi-retry-attempt-events  Observe admitted first-request retries (Pi wire and settlement required)
+        \\  --pi-all-request-retry-events
+        \\                            Also observe later admitted retries; requires --pi-retry-attempt-events
         \\  --rpc-shell                Allow direct local RPC shell requests (off by default)
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
         \\  --rpc-state-events         Emit effective thinking-level changes before RPC responses
