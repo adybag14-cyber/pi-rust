@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_typed_json_lifecycle_and_streamed_message", lifecycle },
     .{ "test_pi_json_settles_each_started_prompt_after_its_agent_end", jsonSettled },
     .{ "test_pi_json_settles_a_started_failure_but_never_a_rejected_prompt", jsonSettledFailure },
+    .{ "test_pi_wire_final_failure_reports_no_retry_in_rpc_and_json", finalFailureRetryShape },
     .{ "test_chat_stream_releases_text_before_server_finishes", releasesEarly },
 };
 
@@ -388,6 +389,41 @@ fn jsonSettledFailure(ctx: *Case) !void {
         const rejected = try ctx.pi(args, .{ .success = false });
         try eql("", rejected.stdout);
     }
+}
+
+fn expectFinalFailureRetryShape(ctx: *Case, rows: []const Json, wire_deltas: bool) !void {
+    try expect((try ctx.pick(rows, "type", "agent_start")).len == 1);
+    try expect((try ctx.pick(rows, "type", "agent_end")).len == 1);
+    try expect((try ctx.pick(rows, "type", "agent_settled")).len == 1);
+    try expect(rows.len >= 3);
+    try ctx.expectJson("{\"type\":\"error\",\"error\":\"ProviderUnavailable\"}", rows[rows.len - 3]);
+    const final = if (wire_deltas)
+        "{\"type\":\"agent_end\",\"messages\":[],\"error\":\"ProviderUnavailable\",\"willRetry\":false}"
+    else
+        "{\"type\":\"agent_end\",\"messages\":[],\"error\":\"ProviderUnavailable\"}";
+    try ctx.expectJson(final, rows[rows.len - 2]);
+    try expectSettled(rows[rows.len - 1]);
+}
+
+fn finalFailureRetryShape(ctx: *Case) !void {
+    try ctx.answersValue(.{
+        .{ .chunks = .{"fictional partial reply"}, .failure = "unavailable" },
+    });
+    const common = &[_][]const u8{ "--no-session", "--no-tools", "--stream", "--retries", "0" };
+    for ([_]bool{ false, true }) |wire_deltas| {
+        const delta: []const []const u8 = if (wire_deltas) &.{"--pi-wire-deltas"} else &.{};
+        const rpc_args = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{"--rpc-settled-events"}, delta });
+        try expectFinalFailureRetryShape(ctx, try ctx.rpc(request, rpc_args), wire_deltas);
+        const json_args = try std.mem.concat(ctx.a, []const u8, &.{
+            &.{ "--mode", "json", "--event-format", "pi", "--json-settled-events" },
+            common,
+            delta,
+            &.{"fictional request"},
+        });
+        const cli = try ctx.pi(json_args, .{ .success = false });
+        try expectFinalFailureRetryShape(ctx, try ctx.jsonLines(cli.stdout), wire_deltas);
+    }
+    try expect(!(try ctx.exists("sessions")));
 }
 
 fn epochMillis(stamp: []const u8) !i64 {

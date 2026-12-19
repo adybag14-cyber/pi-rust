@@ -1138,6 +1138,10 @@ pub const Session = struct {
     };
 
     pub fn branchUsageEvidence(self: *const Session, anchor: UsageBranchAnchor) !usage_evidence.Recorded {
+        return self.projectUsageAncestry(try self.usageBranchStart(anchor));
+    }
+
+    fn usageBranchStart(self: *const Session, anchor: UsageBranchAnchor) !?[]const u8 {
         const selected: ?[]const u8 = switch (anchor) {
             .empty_root => null,
             .entry => |id| blk: {
@@ -1145,26 +1149,65 @@ pub const Session = struct {
                 break :blk id;
             },
         };
-        return self.projectUsageAncestry(selected);
+        return selected;
+    }
+
+    const UsageAncestry = struct {
+        session: *const Session,
+        upper_bound: usize,
+        current_id: ?[]const u8,
+
+        fn next(self: *UsageAncestry) !?*const SessionEntry {
+            const id = self.current_id orelse return null;
+            const position = self.session.index.get(id) orelse return error.InvalidSession;
+            // addEntry writes parents first. Require that invariant before
+            // indexing, so a corrupt link cannot loop or count a row twice.
+            if (position >= self.upper_bound) return error.InvalidSession;
+            const usage_row = &self.session.entries.items[position];
+            if (!std.mem.eql(u8, usage_row.id, id)) return error.InvalidSession;
+            self.upper_bound = position;
+            self.current_id = usage_row.parent_id;
+            return usage_row;
+        }
+    };
+
+    fn usageAncestry(self: *const Session, start: ?[]const u8) !UsageAncestry {
+        if (self.entries.items.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
+        return .{ .session = self, .upper_bound = self.entries.items.len, .current_id = start };
     }
 
     fn projectUsageAncestry(self: *const Session, start: ?[]const u8) !usage_evidence.Recorded {
-        if (self.entries.items.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
         var evidence: usage_evidence.Builder = .{};
-        var upper_bound = self.entries.items.len;
-        var current_id = start;
-        while (current_id) |id| {
-            const position = self.index.get(id) orelse return error.InvalidSession;
-            // addEntry writes parents first. Require that invariant before
-            // indexing, so a corrupt link cannot loop or count a row twice.
-            if (position >= upper_bound) return error.InvalidSession;
-            const usage_row = &self.entries.items[position];
-            if (!std.mem.eql(u8, usage_row.id, id)) return error.InvalidSession;
-            if (usage_row.usageSource() != null) try evidence.add(usage_row.usage);
-            upper_bound = position;
-            current_id = usage_row.parent_id;
+        var entries = try self.usageAncestry(start);
+        while (try entries.next()) |row| {
+            if (row.usageSource() != null) try evidence.add(row.usage);
         }
         return evidence.finish();
+    }
+
+    /// Group original receipts on an explicitly selected stored ancestry.
+    pub fn branchModelStats(self: *const Session, a: std.mem.Allocator, anchor: UsageBranchAnchor) !accounting.Models {
+        const AccountedRow = struct {
+            entry: *const SessionEntry,
+            source: accounting.Source,
+        };
+        var entries = try self.usageAncestry(try self.usageBranchStart(anchor));
+        var newest_first: std.ArrayList(AccountedRow) = .empty;
+        defer newest_first.deinit(a);
+        while (try entries.next()) |row| {
+            if (row.usageSource()) |source| try newest_first.append(a, .{ .entry = row, .source = source });
+        }
+
+        var builder = accounting.Builder.init(a);
+        errdefer builder.memory.deinit();
+        var remaining = newest_first.items.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const item = newest_first.items[remaining];
+            const row = item.entry;
+            try builder.add(item.source, row.usage, row.provider, row.api, row.model);
+        }
+        return builder.finish();
     }
 
     /// Same message scope as stats(), grouped only by identity explicitly

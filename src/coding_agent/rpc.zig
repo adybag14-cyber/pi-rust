@@ -320,8 +320,45 @@ const DirectShell = struct {
     }
 };
 
+const SettlementRequestId = union(enum) {
+    text: []const u8,
+    integer: i64,
+
+    fn parse(req: Request, obj: Value, enabled: bool, running: bool) !?SettlementRequestId {
+        const opt = obj.object.get("settleRequestId") orelse return null;
+        if (opt != .bool) return error.InvalidSettlementRequestIdOption;
+        if (!opt.bool) return null;
+        if (!enabled) return error.SettlementEventsDisabled;
+        if (running) return error.SettlementRequiresStartedPrompt;
+        const id = req.id orelse return error.SettlementRequestIdRequired;
+        switch (id) {
+            .string => |s| {
+                if (s.len > 128) return error.SettlementRequestIdTooLong;
+                return SettlementRequestId{ .text = s };
+            },
+            .integer => |v| return SettlementRequestId{ .integer = v },
+            else => return error.InvalidSettlementRequestId,
+        }
+    }
+
+    fn clone(self: SettlementRequestId, arena: Allocator) !SettlementRequestId {
+        return switch (self) {
+            .text => |s| .{ .text = try arena.dupe(u8, s) },
+            .integer => self,
+        };
+    }
+
+    fn jsonValue(self: SettlementRequestId) Value {
+        return switch (self) {
+            .text => |s| .{ .string = s },
+            .integer => |v| .{ .integer = v },
+        };
+    }
+};
+
 const Running = struct {
     shell: ?DirectShell = null,
+    settlement_id: ?SettlementRequestId = null,
     storage: std.heap.ArenaAllocator,
     prompt: []const u8,
     images: []const ai.images.Image,
@@ -409,11 +446,11 @@ pub const Server = struct {
                 const aborted = started and (self.queue.aborted() or err == error.Aborted);
                 if (started) self.queue.finish();
                 try send(io, .{ .type = "error", .@"error" = @errorName(err) });
-                try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
-                if (started) try self.emitSettled(aborted);
+                try self.emitFailedEnd(err);
+                if (started) try self.emitSettled(aborted, null);
                 return err;
             };
-            if (started) try self.emitSettled(self.queue.aborted());
+            if (started) try self.emitSettled(self.queue.aborted(), null);
             self.live.agent_cfg.max_turns -|= used;
         }
     }
@@ -444,19 +481,28 @@ pub const Server = struct {
                 return shell.req.fail(@errorName(err));
             };
         }
-        try self.executePrompt(scratch.allocator(), self.current.?.prompt, self.current.?.images);
+        try self.executePrompt(scratch.allocator(), self.current.?.prompt, self.current.?.images, self.current.?.settlement_id);
     }
-    fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
+    fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, settlement_id: ?SettlementRequestId) !void {
         const io = self.live.io;
-        _ = self.runPrompt(arena, prompt, images, null) catch |err| {
+        var published_start = false;
+        const observe_start: ?*bool = if (settlement_id != null) &published_start else null;
+        _ = self.runPrompt(arena, prompt, images, observe_start) catch |err| {
             const aborted = self.queue.aborted() or err == error.Aborted;
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
             try self.publishQueue();
-            try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
-            return self.emitSettled(aborted);
+            try self.emitFailedEnd(err);
+            return self.emitSettled(aborted, if (published_start) settlement_id else null);
         };
-        return self.emitSettled(self.queue.aborted());
+        return self.emitSettled(self.queue.aborted(), if (published_start) settlement_id else null);
+    }
+
+    fn emitFailedEnd(self: *Server, cause: anyerror) !void {
+        if (self.wire_deltas) {
+            return send(self.live.io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(cause), .willRetry = false });
+        }
+        return send(self.live.io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(cause) });
     }
 
     fn publishQueue(self: *Server) !void {
@@ -465,8 +511,11 @@ pub const Server = struct {
 
     /// Only after the terminal prompt lifecycle; never for control commands,
     /// local shell, default clients, or an incomplete automatic turn.
-    fn emitSettled(self: *Server, aborted: bool) !void {
+    fn emitSettled(self: *Server, aborted: bool, settlement_id: ?SettlementRequestId) !void {
         if (!self.settled_events) return;
+        if (settlement_id) |id| {
+            return send(self.live.io, .{ .type = "agent_settled", .aborted = aborted, .requestId = id.jsonValue() });
+        }
         try send(self.live.io, .{ .type = "agent_settled", .aborted = aborted });
     }
 
@@ -522,7 +571,7 @@ pub const Server = struct {
         return true;
     }
 
-    fn start(self: *Server, req: Request, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, shell: ?DirectShell) !void {
+    fn start(self: *Server, req: Request, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, shell: ?DirectShell, settlement_id: ?SettlementRequestId) !void {
         const sess = &self.store.session;
         try self.store.ensureCurrent(self.live.io);
         self.queue.begin((try sess.branchEntries(arena)).len);
@@ -534,8 +583,9 @@ pub const Server = struct {
                 return self.runDirectShell(arena, direct, prompt);
             }
             try req.ok(.{ .disposition = "started" });
-            return self.executePrompt(arena, prompt, images);
+            return self.executePrompt(arena, prompt, images, settlement_id);
         }
+        var owned_settlement: ?SettlementRequestId = null;
         // Preflight may fail, so do not acknowledge until a worker exists. Its
         // gate orders the response before the first emitted agent event.
         {
@@ -546,6 +596,7 @@ pub const Server = struct {
             const a = storage.allocator();
             const owned = try a.dupe(u8, prompt);
             const owned_images = try ai.images.clone(a, images);
+            if (settlement_id) |receipt| owned_settlement = try receipt.clone(a);
             const id = try a.dupe(u8, sess.id);
             const name = try a.dupe(u8, sess.name);
             const path = if (self.store.path) |p| try a.dupe(u8, p) else null;
@@ -561,6 +612,9 @@ pub const Server = struct {
             _ = self.queue.abort();
             return err;
         };
+        // The background worker still waits on ready. Arm correlation only
+        // after the response has reached the wire, never on its failure path.
+        if (owned_settlement) |receipt| self.current.?.settlement_id = receipt;
     }
 
     fn model(self: *Server) Model {
@@ -695,6 +749,8 @@ pub const Server = struct {
             return req.ok({});
         }
         if (eq(cmd, "prompt") or eq(cmd, "steer") or eq(cmd, "follow_up")) {
+            const is_prompt = eq(cmd, "prompt");
+            const settlement_id = if (is_prompt) try SettlementRequestId.parse(req, obj, self.settled_events, running) else null;
             const images = if (obj.object.get("images")) |value|
                 try ai.images.fromRpc(arena, value, self.live.agent_cfg.block_images or self.live.agent_cfg.model_blocks_images)
             else
@@ -703,12 +759,11 @@ pub const Server = struct {
             if (text != .string) return error.ExpectedNonEmptyString;
             const prompt = try live_state.expand(self.live, arena, text.string, self.provider);
             if (images.len == 0 and std.mem.trim(u8, prompt, " \t\r\n").len == 0) return error.EmptyPrompt;
-            const is_prompt = eq(cmd, "prompt");
             const behavior = if (obj.object.contains("streamingBehavior"))
                 std.meta.stringToEnum(agent.inbox.Kind, try str(obj, "streamingBehavior")) orelse return error.InvalidQueueBehavior
             else
                 null;
-            if (is_prompt and !running) return self.start(req, arena, prompt, images, null);
+            if (is_prompt and !running) return self.start(req, arena, prompt, images, null, settlement_id);
             const kind: agent.inbox.Kind = if (is_prompt) behavior orelse return error.AlreadyStreaming else if (eq(cmd, "steer")) .steer else .followUp;
             try self.queue.pushInput(kind, prompt, images, is_prompt);
             try self.publishQueue();
@@ -724,7 +779,7 @@ pub const Server = struct {
             if (command.len > 8192 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
             const exclude = obj.object.get("excludeFromContext") orelse Value{ .bool = true };
             if (exclude != .bool) return error.ExpectedBoolean;
-            return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool });
+            return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool }, null);
         }
         if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "set_leaf") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model") or eq(cmd, "set_scoped_models") or eq(cmd, "reset_scoped_models"))) return error.PendingMessages;
         const sess = &self.store.session;

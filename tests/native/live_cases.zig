@@ -16,6 +16,7 @@ pub const cases = .{
     .{ "test_rpc_closeout_clear_running_queues_before_reply", clearRunningQueue },
     .{ "test_live_rpc_cooperative_abort", abort },
     .{ "test_live_rpc_settled_marks_complete_queue_or_abort_only_once", settlement },
+    .{ "test_rpc_settlement_correlates_only_started_opt_in_prompt_ids", settlementRequestId },
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
     .{ "test_live_canceling_only_retry_reports_settlement_without_prompt_abort", retrySettlement },
 };
@@ -33,6 +34,132 @@ fn settlement(ctx: *Case) !void {
     // therefore qualify a different settlement from the same clean state.
     try run(ctx, true, true);
     try run(ctx, false, true);
+}
+
+fn settlementRequestId(ctx: *Case) !void {
+    try ctx.answers(&.{ "integer answer", "ordinary answer", "explicit false answer" });
+    const disabled = try ctx.rpc(
+        \\{"id":"disabled","type":"prompt","message":"must not start","settleRequestId":true}
+        \\
+    , &.{ "--no-session", "--no-tools" });
+    try expect(disabled.len == 1 and !(try truth(disabled[0], "success")));
+    try eql("SettlementEventsDisabled", try text(disabled[0], "error"));
+
+    const refused =
+        \\{"id":"invalid","type":"prompt","message":"must not start","settleRequestId":"true"}
+        \\{"type":"prompt","message":"must not start","settleRequestId":true}
+        \\
+    ;
+    const too_long = "{\"type\":\"prompt\",\"id\":\"" ++ ("\\u00e9" ** 64) ++ "a\",\"message\":\"must not start\",\"settleRequestId\":true}\n";
+    const accepted =
+        \\{"id":-17,"type":"prompt","message":"integer case","settleRequestId":true}
+        \\{"id":"ordinary","type":"prompt","message":"ordinary case"}
+        \\{"id":"off","type":"prompt","message":"explicit false case","settleRequestId":false}
+        \\{"id":"expected-failure","type":"prompt","message":"exhaust the owned mock","settleRequestId":true}
+        \\
+    ;
+    const input = try std.mem.concat(ctx.a, u8, &.{ refused, too_long, accepted });
+    const frames = try ctx.rpc(input, &.{ "--no-session", "--no-tools", "--rpc-settled-events" });
+    const replies = try ctx.pick(frames, "type", "response");
+    try expect(replies.len == 7);
+    for ([_][]const u8{ "InvalidSettlementRequestIdOption", "SettlementRequestIdRequired", "SettlementRequestIdTooLong" }, 0..) |want, i| {
+        try expect(!(try truth(replies[i], "success")));
+        try eql(want, try text(replies[i], "error"));
+    }
+    for (replies[3..]) |reply| {
+        try expect(try truth(reply, "success"));
+        try eql("started", try text(try Case.data(reply), "disposition"));
+    }
+    const started = try ctx.pick(frames, "type", "agent_start");
+    const ended = try ctx.pick(frames, "type", "agent_end");
+    const settled = try ctx.pick(frames, "type", "agent_settled");
+    try expect(started.len == 4 and ended.len == 4 and settled.len == 4);
+    for (frames, 0..) |row, i| {
+        const kind = try text(row, "type");
+        if (Case.eql(kind, "agent_start")) {
+            try expect(i != 0);
+            try eql("response", try text(frames[i - 1], "type"));
+        } else if (Case.eql(kind, "agent_settled")) {
+            try expect(i != 0);
+            try eql("agent_end", try text(frames[i - 1], "type"));
+        }
+    }
+    try ctx.expectJson("{\"type\":\"agent_settled\",\"aborted\":false,\"requestId\":-17}", settled[0]);
+    for (settled[1..3]) |plain| try ctx.expectJson("{\"type\":\"agent_settled\",\"aborted\":false}", plain);
+    try eql("MockExhausted", try text(ended[3], "error"));
+    try ctx.expectJson("{\"type\":\"agent_settled\",\"aborted\":false,\"requestId\":\"expected-failure\"}", settled[3]);
+
+    // The owned streaming stub holds the worker after it has consumed the
+    // request. Subsequent control lines have different IDs and scratch arenas.
+    const leader = "data: {\"choices\":[{\"delta\":{\"content\":\"held fixture text\"}}]}\n\n";
+    const tail = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    var gate: Endpoint.Gate = .{};
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &.{
+        .{ .content_type = "text/event-stream", .body = leader, .wait_gate = &gate, .gate_ms = 8000, .after_gate = "", .extra_length = tail.len },
+    });
+    defer endpoint.destroy();
+    var live: Live = undefined;
+    try start(&live, ctx, url, &.{ "--stream", "--no-session", "--no-tools", "--rpc-settled-events" });
+    defer live.release();
+    defer gate.release();
+    try live.send(
+        \\{"type":"prompt","id":"owned-start-id","message":"start this fixture","settleRequestId":true}
+        \\
+    );
+    const ack = (try live.row()) orelse return error.ResponseMissing;
+    try ctx.expectJson("{\"type\":\"response\",\"command\":\"prompt\",\"id\":\"owned-start-id\",\"success\":true,\"data\":{\"disposition\":\"started\"}}", ack);
+    try eql("agent_start", try text((try live.row()) orelse return error.EventMissing, "type"));
+    _ = try live.through("type", "message_update");
+    _ = try live.through("type", "message_update");
+    try live.send(
+        \\{"type":"prompt","id":"queued-only","message":"do not queue","streamingBehavior":"steer","settleRequestId":true}
+        \\{"type":"get_state","id":"state-only"}
+        \\
+    );
+    const queued = try response(&live, "prompt");
+    try eql("queued-only", try text(queued, "id"));
+    try expect(!(try truth(queued, "success")));
+    try eql("SettlementRequiresStartedPrompt", try text(queued, "error"));
+    const state = try response(&live, "get_state");
+    try eql("state-only", try text(state, "id"));
+    const active = try Case.data(state);
+    try expect(try truth(active, "isStreaming") and try num(active, "pendingMessageCount") == 0);
+    try expect(!gate.expired.load(.acquire));
+
+    try send(&live, "abort", null);
+    var saw_abort = false;
+    var saw_end = false;
+    var saw_settlement = false;
+    while (!saw_abort or !saw_settlement) {
+        const row = (try live.row()) orelse return error.EventMissing;
+        const kind = try text(row, "type");
+        if (Case.eql(kind, "response")) {
+            try expect(!saw_abort);
+            try eql("abort", try text(row, "command"));
+            try expect(try truth(try Case.data(row), "abortRequested"));
+            saw_abort = true;
+        } else if (Case.eql(kind, "agent_end")) {
+            try expect(!saw_end);
+            try eql("Aborted", try text(row, "error"));
+            saw_end = true;
+        } else if (Case.eql(kind, "agent_settled")) {
+            try expect(saw_end and !saw_settlement);
+            try ctx.expectJson("{\"type\":\"agent_settled\",\"aborted\":true,\"requestId\":\"owned-start-id\"}", row);
+            saw_settlement = true;
+        }
+    }
+    try expect(!gate.expired.load(.acquire));
+    gate.release();
+    try send(&live, "quit", null);
+    const quit = (try live.row()) orelse return error.ResponseMissing;
+    try eql("response", try text(quit, "type"));
+    try eql("quit", try text(quit, "command"));
+    try expect((try live.row()) == null);
+    const run_result = try live.finish();
+    try expect(run_result.term == .exited and run_result.term.exited == 0);
+    try eql("", run_result.stderr);
+    try expect((try endpoint.finish()).len == 1);
 }
 
 fn response(live: *Live, command: []const u8) !Json {
