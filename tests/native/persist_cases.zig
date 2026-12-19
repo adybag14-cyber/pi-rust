@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
     .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
+    .{ "test_local_export_literal_paths_and_distinct_safe_defaults", localExportPaths },
     .{ "test_session_fork_project_native_copy_uses_current_directory", forkProject },
     .{ "test_session_fork_project_foreign_copy_remains_read_only_at_source", forkForeignProject },
     .{ "test_session_fork_project_exact_id_does_not_cross_projects", exactProjectIdentity },
@@ -730,6 +731,80 @@ fn lifecycleTitles(ctx: *Case) !void {
     try expect(Case.jsonEqual(start, try Case.data(reply[20])));
     try eql(source_bytes, try ctx.read(source));
     try eql(other_bytes, try ctx.read(other));
+}
+
+fn localExportPaths(ctx: *Case) !void {
+    const first = "owned-first.jsonl";
+    const second = "owned-second.jsonl";
+    const source_a =
+        \\{"type":"header","id":"export-a","cwd":".","tipId":"a"}
+        \\{"type":"message","id":"a","parentId":null,"role":"user","content":"Visible local export A"}
+        \\{"type":"message","id":"sibling","parentId":null,"role":"user","content":"Hidden local export sibling"}
+        \\
+    ;
+    const source_b =
+        \\{"type":"header","id":"export-b","cwd":".","tipId":"b"}
+        \\{"type":"message","id":"b","parentId":null,"role":"user","content":"Visible local export B"}
+        \\
+    ;
+    try ctx.write(first, source_a);
+    try ctx.write(second, source_b);
+    try ctx.write("session.html", "unrelated local file");
+    try ctx.answers(&.{});
+    const result = try ctx.pi(&.{ "-i", "--session", first }, .{
+        .input =
+        \\/export
+        \\/export "quoted report.html"
+        \\/export unquoted report.html
+        \\/export 'quoted ancestry.jsonl'
+        \\/export-jsonl "second archive.jsonl"
+        \\/export "bad report.html" extra
+        \\/export "unclosed report.html
+        \\/export-jsonl ""
+        \\/session
+        \\/quit
+        \\
+        ,
+    });
+    try has(result.stdout, "Exported to pi-session-owned-first.html");
+    try has(result.stdout, "InvalidExportPath");
+    try has(result.stdout, "session id=export-a");
+    for ([_][]const u8{ "pi-session-owned-first.html", "quoted report.html", "unquoted report.html", "quoted ancestry.jsonl", "second archive.jsonl" }) |path| {
+        const exported = try ctx.read(path);
+        try has(exported, "Visible local export A");
+        try not(exported, "Hidden local export sibling");
+    }
+    try expect(!try ctx.exists("bad report.html"));
+    try expect(!try ctx.exists("unclosed report.html"));
+
+    const replies = try responses(ctx,
+        \\{"type":"export_html","id":"default"}
+        \\{"type":"export_html","id":"repeat"}
+        \\{"type":"export_html","id":"explicit","outputPath":"rpc report.html"}
+        \\
+    , &.{ "--session", second }, 3);
+    try expect(try truth(replies[0], "success"));
+    try eql("pi-session-owned-second.html", try text(try Case.data(replies[0]), "path"));
+    try expect(!try truth(replies[1], "success"));
+    try expect(try truth(replies[2], "success"));
+    try eql("rpc report.html", try text(try Case.data(replies[2]), "path"));
+    try has(try ctx.read("pi-session-owned-second.html"), "Visible local export B");
+    try has(try ctx.read("rpc report.html"), "Visible local export B");
+    try ctx.write("pi-session-owned-second.html", "do not replace this default destination");
+    const existing = try responses(ctx, "{\"type\":\"export_html\"}\n", &.{ "--session", second }, 1);
+    try expect(!try truth(existing[0], "success"));
+    try eql("do not replace this default destination", try ctx.read("pi-session-owned-second.html"));
+
+    const volatile_existing = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "/export\n/quit\n" });
+    try has(volatile_existing.stdout, "PathAlreadyExists");
+    try not(volatile_existing.stdout, "Exported to session.html");
+    try eql("unrelated local file", try ctx.read("session.html"));
+    try ctx.makeDir("volatile");
+    const volatile_new = try ctx.pi(&.{ "-i", "--no-session" }, .{ .cwd = "volatile", .input = "/export\n/quit\n" });
+    try has(volatile_new.stdout, "Exported to session.html");
+    try has(try ctx.read("volatile/session.html"), "Offline transcript.");
+    try eql(source_a, try ctx.read(first));
+    try eql(source_b, try ctx.read(second));
 }
 
 fn typed(ctx: *Case) !void {

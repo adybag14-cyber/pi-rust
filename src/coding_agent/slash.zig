@@ -257,6 +257,32 @@ pub fn handleReadOnly(ctx: SlashContext, line: []const u8) !bool {
     return true;
 }
 
+/// Keep ordinary paths literal, including existing unquoted space spellings.
+/// A leading quote must delimit the whole path; malformed syntax never
+/// falls back to the default destination.
+fn exportPathArgument(arg: []const u8) !?[]const u8 {
+    if (arg.len == 0) return null;
+    const path = if (arg[0] == '"' or arg[0] == '\'') blk: {
+        const close = std.mem.indexOfScalarPos(u8, arg, 1, arg[0]) orelse return error.InvalidExportPath;
+        if (std.mem.trim(u8, arg[close + 1 ..], " \t").len != 0) return error.InvalidExportPath;
+        break :blk arg[1..close];
+    } else arg;
+    if (path.len == 0 or path.len >= Io.Dir.max_path_bytes or !export_html.isPrintablePath(path)) return error.InvalidExportPath;
+    return path;
+}
+
+test "local export consumes one literal path and refuses ambiguous syntax" {
+    const t = std.testing;
+    try t.expect((try exportPathArgument("")) == null);
+    try t.expectEqualStrings("old space.html", (try exportPathArgument("old space.html")).?);
+    try t.expectEqualStrings("with spaces.jsonl", (try exportPathArgument("\"with spaces.jsonl\"")).?);
+    try t.expectEqualStrings("résumé.html", (try exportPathArgument("'résumé.html'")).?);
+    try t.expectEqualStrings("neither~nor*.html", (try exportPathArgument("neither~nor*.html")).?);
+    for ([_][]const u8{ "\"\"", "\"bad.html", "'bad.html' extra", "unsafe\x1b.html", "unsafe\u{009b}.html", "unsafe\xff.html" }) |raw| {
+        try t.expectError(error.InvalidExportPath, exportPathArgument(raw));
+    }
+}
+
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (line.len == 0 or line[0] != '/') return .not_command;
 
@@ -441,18 +467,20 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         if (changed and ctx.local_compaction_notice) try tui_render.printLine(ctx.io, @import("notices.zig").compaction_note);
         return .handled;
     }
-    if (std.mem.eql(u8, cmd, "export-jsonl") or (std.mem.eql(u8, cmd, "export") and std.ascii.endsWithIgnoreCase(arg, ".jsonl"))) {
-        if (arg.len == 0) return error.MissingOutputPath;
-        try @import("pi_archive.zig").writeFile(ctx.gpa, ctx.io, ctx.sess, arg);
-        try tui_render.printLine(ctx.io, "Exported active branch in Pi v3 format.");
-        return .handled;
-    }
-    if (std.mem.eql(u8, cmd, "export")) {
-        const path = if (arg.len > 0) arg else "session.html";
-        export_html.writeFile(ctx.gpa, ctx.io, ctx.sess, if (ctx.store) |store| store.path else null, path) catch |err| {
+    const export_jsonl = std.mem.eql(u8, cmd, "export-jsonl");
+    if (export_jsonl or std.mem.eql(u8, cmd, "export")) {
+        const requested = try exportPathArgument(arg);
+        if (export_jsonl or (requested != null and std.ascii.endsWithIgnoreCase(requested.?, ".jsonl"))) {
+            const target = requested orelse return error.MissingOutputPath;
+            try @import("pi_archive.zig").writeFile(ctx.gpa, ctx.io, ctx.sess, target);
+            try tui_render.printLine(ctx.io, "Exported active branch in Pi v3 format.");
+            return .handled;
+        }
+        const path = export_html.writeCurrentFile(ctx.gpa, ctx.io, ctx.sess, ctx.store, requested) catch |err| {
             try tui_render.printLine(ctx.io, @errorName(err));
             return .handled;
         };
+        defer ctx.gpa.free(path);
         const msg = try std.fmt.allocPrint(ctx.gpa, "Exported to {s}", .{path});
         defer ctx.gpa.free(msg);
         try tui_render.printLine(ctx.io, msg);

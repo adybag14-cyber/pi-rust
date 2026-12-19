@@ -121,10 +121,42 @@ test "owned RPC message survives replacement and never copies a continuation" {
 
 pub const iso = session.iso;
 
+const max_archive_bytes = 32 * 1024 * 1024;
+
 fn line(out: *Io.Writer.Allocating, value: anytype) !void {
-    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
+    try lineWithLimit(out, value, max_archive_bytes);
+}
+
+fn lineWithLimit(out: *Io.Writer.Allocating, value: anytype, limit: usize) !void {
+    const used = out.written().len;
+    if (used >= limit) return error.SessionTooLarge;
+
+    // These archive records are already formed. Count their exact escaped
+    // representation without growing the output, including the final LF.
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    var counting: Io.Writer.Discarding = .init(&.{});
+    try std.json.Stringify.value(value, options, &counting.writer);
+    if (counting.fullCount() >= @as(u64, @intCast(limit - used))) return error.SessionTooLarge;
+
+    try std.json.Stringify.value(value, options, &out.writer);
     try out.writer.writeByte('\n');
-    if (out.written().len > 32 * 1024 * 1024) return error.SessionTooLarge;
+}
+
+test "archive JSON line reserves the exact escaped bytes and newline before writing" {
+    const t = std.testing;
+    const value: []const u8 = "a\"\n";
+    const expected = "\"a\\\"\\n\"\n";
+    var output: Io.Writer.Allocating = .init(t.allocator);
+    defer output.deinit();
+
+    const prefix = "prefix";
+    try output.writer.writeAll(prefix);
+    try t.expectError(error.SessionTooLarge, lineWithLimit(&output, value, prefix.len + expected.len - 1));
+    try t.expectEqualStrings(prefix, output.written());
+    try lineWithLimit(&output, value, prefix.len + expected.len);
+    try t.expectEqualStrings(prefix ++ expected, output.written());
+    try t.expectError(error.SessionTooLarge, lineWithLimit(&output, value, prefix.len + expected.len));
+    try t.expectEqualStrings(prefix ++ expected, output.written());
 }
 
 fn nullable(id: ?[]const u8) Value {
@@ -132,9 +164,14 @@ fn nullable(id: ?[]const u8) Value {
 }
 
 pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
-    const active = try sess.branchEntries(gpa);
+    return renderAt(gpa, sess, now, null, false);
+}
+
+fn renderAt(gpa: Allocator, sess: *const session.Session, now: i64, from: ?[]const u8, omit_hidden_custom: bool) ![]u8 {
+    const active = try sess.branchEntriesAt(gpa, from);
     defer gpa.free(active);
-    return renderEntries(gpa, sess, now, active, false);
+    const exported_tip: ?[]const u8 = if (active.len == 0) null else active[active.len - 1].id;
+    return renderEntries(gpa, sess, now, active, exported_tip, false, omit_hidden_custom);
 }
 
 /// All native branches, including private inactive messages. Never use for
@@ -151,20 +188,32 @@ pub fn renderTree(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 
         if (entry.kind != .message) return error.TreeRequiresProjection;
         dest.* = entry;
     }
-    return renderEntries(gpa, sess, now, all, true);
+    return renderEntries(gpa, sess, now, all, sess.lastEntryId(), true, false);
 }
 
-fn renderEntries(gpa: Allocator, sess: *const session.Session, now: i64, active: []const *const session.SessionEntry, tree: bool) ![]u8 {
+fn renderEntries(
+    gpa: Allocator,
+    sess: *const session.Session,
+    now: i64,
+    active: []const *const session.SessionEntry,
+    exported_tip: ?[]const u8,
+    tree: bool,
+    omit_hidden_custom: bool,
+) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    const start = if (active.len == 0) now else active[0].timestamp_ms orelse now;
+    const start = for (active) |entry| {
+        if (!omit_hidden_custom or !entry.hiddenCustom()) break entry.timestamp_ms orelse now;
+    } else now;
     const stamp = try iso(gpa, start);
     defer gpa.free(stamp);
     try line(&out, .{ .type = "session", .version = @as(usize, 3), .id = sess.id, .cwd = sess.cwd, .timestamp = stamp });
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
+    var retained_tip: ?[]const u8 = null;
     for (active) |entry| {
+        if (omit_hidden_custom and entry.hiddenCustom()) continue;
         defer _ = scratch.reset(.retain_capacity);
         var message = try Message.from(a, entry);
         if (message.timestamp == null) {
@@ -192,16 +241,18 @@ fn renderEntries(gpa: Allocator, sess: *const session.Session, now: i64, active:
         try line(&out, .{
             .type = "message",
             .id = entry.id,
-            .parentId = nullable(entry.parent_id),
+            .parentId = nullable(if (omit_hidden_custom) retained_tip else entry.parent_id),
             .timestamp = if (entry.source_stamp) |*stamp_value| stamp_value[0..] else try iso(a, message.timestamp.?),
             .message = message,
         });
+        if (omit_hidden_custom) retained_tip = entry.id;
     }
-    // Metadata follows the projected messages so original message parent IDs
-    // stay intact. Only include labels on the explicitly selected entries.
-    var parent = sess.lastEntryId();
+    // Metadata follows the retained tip. Never emit a label for an omitted
+    // entry, and do not leave a message or metadata parent pointing to it.
+    var parent = if (omit_hidden_custom) retained_tip else exported_tip;
     var label_counter: usize = 0;
     for (active) |entry| {
+        if (omit_hidden_custom and entry.hiddenCustom()) continue;
         const label = entry.label orelse continue;
         const id = while (true) {
             const candidate = try std.fmt.allocPrint(gpa, "pi-zig-label-{d}", .{label_counter});
@@ -236,8 +287,24 @@ fn renderEntries(gpa: Allocator, sess: *const session.Session, now: i64, active:
 }
 
 pub fn writeFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8) !void {
+    try writeFileAt(gpa, io, sess, path, null, false);
+}
+
+/// Project the named ancestry, including its own labels, without selecting it
+/// or replacing an existing file.
+pub fn writeBranchFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, entry_id: []const u8) !void {
+    try writeFileAt(gpa, io, sess, path, entry_id, false);
+}
+
+/// Omit hidden custom entries and their labels from one ancestry only.
+/// Ordinary messages, tool details and session metadata are not redacted.
+pub fn writeFileOmittingHiddenCustom(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, from: ?[]const u8) !void {
+    try writeFileAt(gpa, io, sess, path, from, true);
+}
+
+fn writeFileAt(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, from: ?[]const u8, omit_hidden_custom: bool) !void {
     if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".jsonl")) return error.ExpectedJsonlPath;
-    const bytes = try render(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()));
+    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), from, omit_hidden_custom);
     defer gpa.free(bytes);
     try publish(io, path, bytes);
 }
