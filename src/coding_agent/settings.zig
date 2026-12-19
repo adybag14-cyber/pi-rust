@@ -25,7 +25,6 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
-
 test "an external editor is opt-in and trusted projects cannot select it" {
     const t = std.testing;
     var s: Settings = .{};

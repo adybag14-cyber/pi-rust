@@ -158,7 +158,6 @@ pub fn readBlock(opening: []const u8, text: []const u8, remainder: *std.mem.Spli
     return null;
 }
 
-
 /// An optional terminal presentation filter. Stream prose immediately, keep
 /// other fenced code literal, and retain only one bounded possible diagram.
 pub const Stream = struct {
@@ -301,7 +300,7 @@ pub const Stream = struct {
                 },
                 .prose, .literal, .diagram => {
                     const newline = std.mem.indexOfScalar(u8, rest, '\n');
-                    const part = rest[0 .. if (newline) |i| i + 1 else rest.len];
+                    const part = rest[0..if (newline) |i| i + 1 else rest.len];
                     if (self.state == .diagram and part.len > self.body.len - self.body_len) {
                         try out.writeAll(self.body[0..self.body_len]);
                         self.body_len = 0;
@@ -414,9 +413,8 @@ test "bounded Mermaid text layout supports labelled native flowchart edges only"
     try down.draw(&out, true);
     try t.expectEqualStrings(" [A] \n   | \n   v \n [B] \n", out.buffered());
     for ([_][]const u8{
-        "sequenceDiagram\nA --> B", "flowchart RL\nA --> B", "flowchart LR\nA", "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
-        "flowchart LR\nA[X] --> B\nA[Y] --> C", "flowchart LR\nA --> B\nclick A \"example\"",
-        "flowchart LR\nA --> B[<b>unsafe</b>]", "flowchart LR\nA[\x1b] --> B", "flowchart LR\nA[\u{202e}x] --> B",
+        "sequenceDiagram\nA --> B",                       "flowchart RL\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
+        "flowchart LR\nA[X] --> B\nA[Y] --> C",           "flowchart LR\nA --> B\nclick A \"example\"", "flowchart LR\nA --> B[<b>unsafe</b>]", "flowchart LR\nA[\x1b] --> B", "flowchart LR\nA[\u{202e}x] --> B",
         "flowchart LR\nA --> B\n" ++ (" " ** max_source),
     }) |unsupported| try t.expect(parse(unsupported) == null);
 }

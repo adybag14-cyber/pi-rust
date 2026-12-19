@@ -134,8 +134,8 @@ pub fn run(a: Allocator, io: Io, profile: []const u8, program: []const u8, origi
     var child_env = std.process.Environ.Map.init(a);
     defer child_env.deinit();
     for ([_][]const u8{
-        "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR",
-        "TERM", "COLORTERM", "LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+        "SystemRoot", "WINDIR",    "HOME", "USERPROFILE", "TEMP",    "TMP",             "TMPDIR",
+        "TERM",       "COLORTERM", "LANG", "LC_ALL",      "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
     }) |name| if (env.get(name)) |value| try child_env.put(name, value);
     var child = try std.process.spawn(io, .{
         .argv = &.{ program, leaf },

@@ -782,8 +782,14 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
         .@"tui.input.copy" => .copy_selection,
-        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit",
-        .@"app.message.followUp", .@"app.message.dequeue", .@"app.suspend", .@"app.editor.external",
+        .@"tui.input.tab",
+        .@"tui.input.submit",
+        .@"app.clear",
+        .@"app.exit",
+        .@"app.message.followUp",
+        .@"app.message.dequeue",
+        .@"app.suspend",
+        .@"app.editor.external",
         => .ignore, // Routed through physical key paths only when in scope.
     };
 }

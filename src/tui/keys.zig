@@ -1408,8 +1408,15 @@ test "keymap editing changes only named non-executable actions and cannot mask c
 
 fn isScopedComposerGesture(action: Edit) bool {
     return switch (action) {
-        .@"tui.input.tab", .@"tui.input.submit", .@"tui.input.copy", .@"app.clear", .@"app.exit",
-        .@"app.message.followUp", .@"app.message.dequeue", .@"app.suspend", .@"app.editor.external",
+        .@"tui.input.tab",
+        .@"tui.input.submit",
+        .@"tui.input.copy",
+        .@"app.clear",
+        .@"app.exit",
+        .@"app.message.followUp",
+        .@"app.message.dequeue",
+        .@"app.suspend",
+        .@"app.editor.external",
         => true,
         else => false,
     };

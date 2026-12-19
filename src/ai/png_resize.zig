@@ -77,9 +77,7 @@ const ColorFields = struct {
     }
 
     fn write(self: ColorFields, writer: *Io.Writer) !void {
-        for ([_]*const [4]u8{ "cHRM", "gAMA", "sRGB", "pHYs" },
-            [_]?[]const u8{ self.chromaticity, self.gamma, self.srgb, self.density }) |tag, field|
-        {
+        for ([_]*const [4]u8{ "cHRM", "gAMA", "sRGB", "pHYs" }, [_]?[]const u8{ self.chromaticity, self.gamma, self.srgb, self.density }) |tag, field| {
             if (field) |value| try writeChunk(writer, tag, value);
         }
     }
@@ -332,7 +330,7 @@ test "owned RGBA raster reduces proportionally; alpha and exact sampled pixels s
     const shape: Shape = .{ .w = 4, .h = 2, .components = 4 };
     const rows = [_]u8{
         0, 9, 10, 11, 12, 40, 41, 42, 43, 50, 51, 52, 53, 70, 71, 72, 73,
-        0, 2,  3,  4,  5, 90, 91, 92, 93, 99, 98, 97, 96,  6,  6,  8,  9,
+        0, 2, 3,  4,  5,  90, 91, 92, 93, 99, 98, 97, 96, 6,  6,  8,  9,
     };
     const input = try encode(a, shape, &rows, .{});
     defer a.free(input);
