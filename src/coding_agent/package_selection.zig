@@ -578,8 +578,9 @@ test "project relative member keys use only literal CWD and ordinary portable se
     try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, ".", "./local-package"));
     try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, fixture_base ++ std.fs.path.sep_str, "./local-package"));
     for ([_][]const u8{
-        "./", "../local-package", "./vendor/../local-package", "./vendor//local-package",
-        "./vendor\\local-package", "./vendor/local-package/", "./.hidden", "./vendor/NUL.md", "https://invalid.example",
+        "./",                      "../local-package",        "./vendor/../local-package", "./vendor//local-package",
+        "./vendor\\local-package", "./vendor/local-package/", "./.hidden",                 "./vendor/NUL.md",
+        "https://invalid.example",
     }) |spelling| try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, fixture_base, spelling));
 }
 
