@@ -288,9 +288,9 @@ fn saveDisplayDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator
     const details = profile.spec(field);
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
     const values = try a.alloc([]const u8, details.choices.len);
-    for (values, details.choices) |*label, choice| label.* = choice.label;
+    for (values, details.choices) |*label, choice| label.* = try profile.choiceLabel(a, choice);
     const choice_title = try std.fmt.allocPrint(a, "Choose default: {s}", .{details.label});
-    const value = try selectFlat(ctx, reader, choice_title, values, 0) orelse return .handled;
+    const value = try selectFlat(ctx, reader, choice_title, values, try snapshot.currentChoice(a, field)) orelse return .handled;
     const confirm = try std.fmt.allocPrint(a, "Save {s}: {s}?", .{ details.label, values[value] });
     const approve = try selectFlat(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
     if (approve != 0) {

@@ -22,6 +22,12 @@ pub const Field = enum {
     completion_rows,
     editor_padding,
     double_escape,
+    tree_initial_filter,
+    collected_padding,
+    hyperlink_targets,
+    code_indent,
+    cache_notice,
+    compaction_notice,
     collapse_changelog,
 };
 
@@ -33,7 +39,7 @@ pub const Choice = struct {
 const Spec = struct {
     label: []const u8,
     key: []const u8,
-    terminal: bool = false,
+    section: ?[]const u8 = null,
     choices: []const Choice,
 };
 
@@ -53,20 +59,45 @@ fn number(comptime label: []const u8, value: i64) Choice {
 
 const inherit: Choice = .{ .label = "Use defaults", .value = null };
 
+fn choiceRange(comptime first: usize, comptime count: usize, comptime prefix: []const Choice) [prefix.len + count]Choice {
+    var result: [prefix.len + count]Choice = undefined;
+    @memcpy(result[0..prefix.len], prefix);
+    for (result[prefix.len..], first..) |*option, n| option.* = .{ .label = "", .value = .{ .integer = @intCast(n) } };
+    return result;
+}
+
+const wheel_choices = choiceRange(1, 100, &.{ inherit, text("Automatic", "auto") });
+const completion_choices = choiceRange(3, 18, &.{inherit});
+
+pub fn choiceLabel(a: Allocator, value: Choice) ![]const u8 {
+    if (value.label.len != 0) return value.label;
+    return std.fmt.allocPrint(a, "{d} rows", .{value.value.?.integer});
+}
+
 pub fn spec(field: Field) Spec {
     return switch (field) {
         .quiet_startup => .{ .label = "Startup detail", .key = "quietStartup", .choices = &.{ .{ .label = "Full", .value = .{ .bool = false } }, text("Header only", "header"), .{ .label = "Quiet", .value = .{ .bool = true } }, inherit } },
         .terminal_mode => .{ .label = "Startup terminal mode", .key = "tuiMode", .choices = &.{ text("Regular", "regular"), text("Fullscreen", "fullscreen"), inherit } },
         .hardware_cursor => .{ .label = "Terminal cursor", .key = "showHardwareCursor", .choices = &.{ .{ .label = "Software caret", .value = .{ .bool = false } }, .{ .label = "Hardware cursor", .value = .{ .bool = true } }, inherit } },
         .scrollbar => .{ .label = "Transcript scrollbar", .key = "fullscreenScrollbar", .choices = &.{ text("Automatic", "auto"), text("Always", "always"), text("Hidden", "hidden"), inherit } },
-        .wheel => .{ .label = "Transcript mouse wheel", .key = "fullscreenWheelScrollLines", .choices = &.{ inherit, text("Automatic", "auto"), number("One row", 1), number("Three rows", 3), number("Six rows", 6) } },
-        .clear_tail => .{ .label = "Clear shrinking fullscreen drafts", .key = "clearOnShrink", .terminal = true, .choices = &on_off },
-        .color => .{ .label = "Terminal true color", .key = "trueColor", .terminal = true, .choices = &.{ inherit, .{ .label = "Enable", .value = .{ .bool = true } }, .{ .label = "Disable", .value = .{ .bool = false } } } },
-        .progress => .{ .label = "Terminal progress indication", .key = "showTerminalProgress", .terminal = true, .choices = &on_off },
+        .wheel => .{ .label = "Transcript mouse wheel", .key = "fullscreenWheelScrollLines", .choices = &wheel_choices },
+        .clear_tail => .{ .label = "Clear shrinking fullscreen drafts", .key = "clearOnShrink", .section = "terminal", .choices = &on_off },
+        .color => .{ .label = "Terminal true color", .key = "trueColor", .section = "terminal", .choices = &.{ inherit, .{ .label = "Enable", .value = .{ .bool = true } }, .{ .label = "Disable", .value = .{ .bool = false } } } },
+        .progress => .{ .label = "Terminal progress indication", .key = "showTerminalProgress", .section = "terminal", .choices = &on_off },
         .exit_output => .{ .label = "Fullscreen exit output", .key = "fullscreenExitOutput", .choices = &.{ inherit, text("Resume hint", "resume-hint"), text("Print active transcript to normal scrollback", "transcript") } },
-        .completion_rows => .{ .label = "Completion list rows", .key = "autocompleteMaxVisible", .choices = &.{ inherit, number("Four", 4), number("Six", 6), number("Eight", 8) } },
+        .completion_rows => .{ .label = "Completion list rows", .key = "autocompleteMaxVisible", .choices = &completion_choices },
         .editor_padding => .{ .label = "Editor horizontal padding", .key = "editorPaddingX", .choices = &.{ inherit, number("None", 0), number("One column", 1), number("Two columns", 2), number("Three columns", 3) } },
         .double_escape => .{ .label = "Empty draft, double Escape", .key = "doubleEscapeAction", .choices = &.{ inherit, text("None", "none"), text("Session tree", "tree"), text("Fork picker", "fork") } },
+        .tree_initial_filter => .{ .label = "Session tree initial filter", .key = "treeFilterMode", .choices = &.{
+            inherit, text("Default view", "default"), text("Without tools", "no-tools"), text("User turns only", "user-only"), text("Labeled only", "labeled-only"), text("All visible rows", "all"),
+        } },
+        .collected_padding => .{ .label = "Collected output padding", .key = "outputPad", .choices = &.{ inherit, number("No padding", 0), number("One column", 1) } },
+        .hyperlink_targets => .{ .label = "Visible terminal links", .key = "hyperlinks", .section = "terminal", .choices = &on_off },
+        .code_indent => .{ .label = "Markdown code indentation", .key = "codeBlockIndent", .section = "markdown", .choices = &.{
+            inherit, text("No indentation", ""), text("Two spaces", "  "), text("Four spaces", "    "), text("Vertical bar", "| "),
+        } },
+        .cache_notice => .{ .label = "Reported cache-drop notices", .key = "cacheMisses", .section = "notices", .choices = &on_off },
+        .compaction_notice => .{ .label = "Local compaction notices", .key = "compactionCosts", .section = "notices", .choices = &on_off },
         .collapse_changelog => .{ .label = "Condensed changelog", .key = "collapseChangelog", .choices = &on_off },
     };
 }
@@ -86,6 +117,23 @@ pub const Snapshot = struct {
         return .{ .path = path, .original = try read(a, io, path) };
     }
 
+    pub fn currentChoice(self: Snapshot, a: Allocator, field: Field) !usize {
+        const details = spec(field);
+        const document = try parse(a, self.original orelse "{}");
+        const current: ?Value = if (details.section) |section| value: {
+            const node = document.object.get(section) orelse break :value null;
+            if (node != .object) return error.InvalidProfileDisplaySection;
+            break :value node.object.get(details.key);
+        } else document.object.get(details.key);
+        var fallback: usize = 0;
+        for (details.choices, 0..) |choice, index| {
+            if (choice.value) |proposed| {
+                if (current) |prior| if (equal(prior, proposed)) return index;
+            } else fallback = index;
+        }
+        return fallback;
+    }
+
     /// The caller supplies an explicit confirmed choice. Do not overwrite a
     /// profile if it changed since the menu opened, or if it has an invalid shape.
     pub fn save(self: Snapshot, a: Allocator, io: Io, field: Field, selection: usize) !bool {
@@ -94,13 +142,13 @@ pub const Snapshot = struct {
         const value = details.choices[selection].value;
         var document = try parse(a, self.original orelse "{}");
         var object = &document.object;
-        if (details.terminal) {
-            if (object.getPtr("terminal")) |node| {
+        if (details.section) |section| {
+            if (object.getPtr(section)) |node| {
                 if (node.* != .object) return error.InvalidProfileDisplaySection;
                 object = &node.object;
             } else {
                 if (value == null) return false;
-                const entry = try object.getOrPut(a, "terminal");
+                const entry = try object.getOrPut(a, section);
                 entry.value_ptr.* = .{ .object = .empty };
                 object = &entry.value_ptr.object;
             }
@@ -321,12 +369,12 @@ test "confirmed display choices round trip through the actual startup settings r
         .{ .terminal_mode, 1 },
         .{ .hardware_cursor, 0 },
         .{ .scrollbar, 1 },
-        .{ .wheel, 4 },
+        .{ .wheel, 7 },
         .{ .clear_tail, 1 },
         .{ .color, 1 },
         .{ .progress, 1 },
         .{ .exit_output, 2 },
-        .{ .completion_rows, 3 },
+        .{ .completion_rows, 6 },
         .{ .editor_padding, 4 },
         .{ .double_escape, 2 },
         .{ .collapse_changelog, 1 },
@@ -350,6 +398,58 @@ test "confirmed display choices round trip through the actual startup settings r
     try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
     try t.expect(settings.double_escape == .tree);
     try t.expect(settings.collapse_changelog);
+}
+
+test "profile presets support full numeric ranges and reflect the saved value without changing inherited keys" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"fullscreenWheelScrollLines\":6,\"terminal\":{\"keep\":\"original\"}}" });
+    const original = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 102), spec(.wheel).choices.len);
+    try t.expectEqual(@as(usize, 19), spec(.completion_rows).choices.len);
+    try t.expectEqual(@as(usize, 7), try original.currentChoice(a, .wheel));
+    try t.expectEqualStrings("100 rows", try choiceLabel(a, spec(.wheel).choices[101]));
+    try t.expectEqualStrings("3 rows", try choiceLabel(a, spec(.completion_rows).choices[1]));
+    try t.expectError(error.InvalidProfileDisplayChoice, original.save(a, io, .wheel, 102));
+    for ([_]struct { Field, usize }{
+        .{ .wheel, 101 },
+        .{ .completion_rows, 18 },
+        .{ .tree_initial_filter, 4 },
+        .{ .collected_padding, 2 },
+        .{ .hyperlink_targets, 1 },
+        .{ .code_indent, 4 },
+        .{ .cache_notice, 1 },
+        .{ .compaction_notice, 1 },
+    }) |entry| {
+        const before = try Snapshot.open(a, io, root);
+        try t.expect(try before.save(a, io, entry[0], entry[1]));
+        const after = try Snapshot.open(a, io, root);
+        try t.expectEqual(entry[1], try after.currentChoice(a, entry[0]));
+    }
+    const persisted = (try Snapshot.open(a, io, root)).original.?;
+    var settings = try config.parse(a, persisted);
+    defer settings.deinit(a);
+    try t.expectEqual(@as(u8, 100), settings.transcript_wheel.?.lines);
+    try t.expectEqual(@as(usize, 20), settings.autocomplete_max_visible);
+    try t.expect(settings.tree_filter.? == .labeled);
+    try t.expect(settings.output_pad and settings.terminal_links and settings.terminal_links_explicit);
+    try t.expectEqualStrings("| ", settings.markdown_code_indent.text());
+    try t.expect(settings.notices.cache_misses and settings.notices.compaction_costs);
+    try t.expectEqualStrings("original", (try parse(a, persisted)).object.get("terminal").?.object.get("keep").?.string);
+    const current = try Snapshot.open(a, io, root);
+    try t.expect(!(try current.save(a, io, .wheel, 101)));
+    try t.expect(try current.save(a, io, .wheel, 0));
+    const cleared = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 0), try cleared.currentChoice(a, .wheel));
+    try t.expect((try parse(a, cleared.original.?)).object.get("fullscreenWheelScrollLines") == null);
 }
 
 test "startup choices store an exact ordered scope without changing the provider or settings boundaries" {

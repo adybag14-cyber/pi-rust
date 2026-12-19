@@ -48,6 +48,7 @@ pub const cases = .{
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
+    .{ "test_fullscreen_profile_display_defaults_select_and_retain_an_exact_wheel_range_value", displayExactRange },
     .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
@@ -2066,7 +2067,7 @@ fn confirmedDisplayPolicy(ctx: *Case) !void {
                 .{ .keys = "/settings\r" },
                 .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
                 .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "\x1b[A\r" },
-                .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[B\r" },
+                .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[A\r" },
                 .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = if (save) "\x1b[A\r" else "\r" },
                 .{ .wait_for = .{ .saw = if (save) "Saved to your user profile for future starts." else "Profile unchanged." }, .keys = "/quit\r" },
             },
@@ -2083,6 +2084,28 @@ fn confirmedDisplayPolicy(ctx: *Case) !void {
             try std.testing.expectEqualStrings("auto", snapshot.object.get("terminal").?.object.get("trueColor").?.string);
         }
     }
+}
+
+fn displayExactRange(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"fullscreenWheelScrollLines\":6,\"untouched\":\"kept\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "transcript mouse wheel\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Transcript mouse wheel" }, .keys = "100 rows\r" },
+            .{ .wait_for = .{ .saw = "Save Transcript mouse wheel: 100 rows?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "Saved to your user profile for future starts.");
+    const data = try ctx.read("agent/settings.json");
+    const profile = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, data, .{});
+    try std.testing.expectEqual(@as(i64, 100), profile.object.get("fullscreenWheelScrollLines").?.integer);
+    try std.testing.expectEqualStrings("kept", profile.object.get("untouched").?.string);
 }
 
 fn confirmedStartupChoice(ctx: *Case) !void {
