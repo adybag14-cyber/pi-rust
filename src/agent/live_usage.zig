@@ -1,0 +1,228 @@
+//! In-memory numeric provenance. No transcript, identities or costs.
+const std = @import("std");
+const numeric = @import("usage_evidence.zig");
+const Receipt = @import("accounting.zig").OwnedUsageReceipt;
+const Allocator = std.mem.Allocator;
+
+pub const Counts = struct {
+    assistant: usize = 0,
+    toolResult: usize = 0,
+    usage: usize = 0,
+    compaction: usize = 0,
+    branch_summary: usize = 0,
+};
+
+pub const Report = struct {
+    lineage_complete: bool,
+    by_kind: Counts,
+    recorded: numeric.Recorded,
+};
+
+pub const Cursor = struct {
+    tail: ?usize = null,
+    complete: bool = true,
+};
+
+const Selection = struct {
+    anchor: ?usize,
+    cursor: Cursor,
+    adopted_by: ?usize = null,
+};
+
+const Node = struct {
+    previous: ?usize,
+    receipt: Receipt,
+};
+
+pub const Prefix = struct {
+    source_ordinals: std.ArrayList(usize) = .empty,
+    owned: Ledger = .{},
+
+    pub fn deinit(self: *Prefix, a: Allocator) void {
+        self.source_ordinals.deinit(a);
+        self.owned.deinit(a);
+    }
+
+    pub fn takeLedger(self: *Prefix) Ledger {
+        const owned = self.owned;
+        self.owned = .{};
+        return owned;
+    }
+
+    pub fn remap(self: *const Prefix, original: Cursor) ?Cursor {
+        const source = original.tail orelse return original;
+        const ordered = self.source_ordinals.items;
+        var lo: usize = 0;
+        var hi = ordered.len;
+        while (lo < hi) {
+            const middle = lo + (hi - lo) / 2;
+            if (ordered[middle] < source) lo = middle + 1 else hi = middle;
+        }
+        if (lo == ordered.len or ordered[lo] != source) return null;
+        return .{ .tail = lo, .complete = original.complete };
+    }
+
+    pub fn bindAnchor(self: *Prefix, ordinal: usize, original: Cursor) void {
+        const admitted = self.remap(original) orelse Cursor{ .complete = false };
+        self.owned.anchors.putAssumeCapacityNoClobber(ordinal, admitted);
+    }
+};
+
+pub const Ledger = struct {
+    pub const max_anchors = 2 * numeric.max_entries;
+
+    nodes: std.ArrayList(Node) = .empty,
+    anchors: std.AutoHashMapUnmanaged(usize, Cursor) = .empty,
+    selected: ?Selection = null,
+    first_unbound: ?usize = null,
+    detached: bool = false,
+
+    pub fn deinit(self: *Ledger, a: Allocator) void {
+        self.nodes.deinit(a);
+        self.anchors.deinit(a);
+    }
+
+    pub fn copied(self: *const Ledger, a: Allocator) !Ledger {
+        var copy: Ledger = .{
+            .selected = self.selected,
+            .first_unbound = self.first_unbound,
+            .detached = self.detached,
+        };
+        errdefer copy.deinit(a);
+        try copy.nodes.appendSlice(a, self.nodes.items);
+        try copy.anchors.ensureTotalCapacity(a, self.anchors.count());
+        var iter = self.anchors.iterator();
+        while (iter.next()) |entry| copy.anchors.putAssumeCapacityNoClobber(entry.key_ptr.*, entry.value_ptr.*);
+        return copy;
+    }
+
+    pub fn copySelectedPrefix(self: *const Ledger, a: Allocator, selected: Cursor, rows: usize) !Prefix {
+        if (!selected.complete or rows == 0 or rows > max_anchors) return error.UnprovenOriginalAncestry;
+
+        var prefix: Prefix = .{};
+        errdefer prefix.deinit(a);
+        var before = self.nodes.items.len;
+        var current = selected.tail;
+        while (current) |at| {
+            if (at >= before or prefix.source_ordinals.items.len >= numeric.max_entries) return error.InvalidSession;
+            try prefix.source_ordinals.append(a, at);
+            before = at;
+            current = self.nodes.items[at].previous;
+        }
+        std.mem.reverse(usize, prefix.source_ordinals.items);
+        try prefix.owned.nodes.ensureTotalCapacity(a, prefix.source_ordinals.items.len);
+        try prefix.owned.anchors.ensureTotalCapacity(a, @intCast(rows));
+        for (prefix.source_ordinals.items, 0..) |at, index| {
+            prefix.owned.nodes.appendAssumeCapacity(.{
+                .previous = if (index == 0) null else index - 1,
+                .receipt = self.nodes.items[at].receipt,
+            });
+        }
+        return prefix;
+    }
+
+    pub fn append(self: *Ledger, a: Allocator, prior: Cursor, receipt: Receipt) Cursor {
+        var next = prior;
+        if (self.nodes.items.len >= numeric.max_entries) {
+            next.complete = false;
+            return next;
+        }
+        const index = self.nodes.items.len;
+        self.nodes.append(a, .{ .previous = prior.tail, .receipt = receipt }) catch {
+            next.complete = false;
+            return next;
+        };
+        next.tail = index;
+        return next;
+    }
+
+    pub fn bind(self: *Ledger, a: Allocator, ordinal: usize, cursor: Cursor) void {
+        if (self.anchors.contains(ordinal)) return;
+        if (self.anchors.count() < max_anchors) {
+            self.anchors.put(a, ordinal, cursor) catch {
+                self.noteUnbound(ordinal);
+                return;
+            };
+        } else self.noteUnbound(ordinal);
+    }
+
+    fn noteUnbound(self: *Ledger, ordinal: usize) void {
+        self.first_unbound = @min(self.first_unbound orelse ordinal, ordinal);
+    }
+
+    pub fn isUnbound(self: *const Ledger, ordinal: usize) bool {
+        return if (self.first_unbound) |first| ordinal >= first else false;
+    }
+
+    pub fn at(self: *const Ledger, ordinal: usize) ?Cursor {
+        return self.anchors.get(ordinal);
+    }
+
+    pub fn clearSelected(self: *Ledger) void {
+        self.selected = null;
+    }
+
+    pub fn retainSelected(self: *Ledger, tip: ?usize, cursor: Cursor) void {
+        const admitted: Cursor = if (cursor.tail) |tail|
+            if (tail < self.nodes.items.len) cursor else .{ .complete = false }
+        else
+            cursor;
+        self.selected = .{ .anchor = tip, .cursor = admitted };
+    }
+
+    pub fn selectedAt(self: *const Ledger, tip: ?usize) ?Cursor {
+        const selected = self.selected orelse return null;
+        return if (selected.adopted_by == null and tip == selected.anchor) selected.cursor else null;
+    }
+
+    pub fn onAppend(self: *Ledger, ordinal: usize, adopted: bool, rejectable: bool) void {
+        const selected = self.selected orelse return;
+        if (adopted and rejectable) {
+            self.selected.?.adopted_by = ordinal;
+        } else if (selected.adopted_by == null or !rejectable) {
+            self.clearSelected();
+        }
+    }
+
+    pub fn discardUsers(self: *Ledger, first: usize, end: usize, restored: ?usize) void {
+        for (first..end) |ordinal| _ = self.anchors.remove(ordinal);
+        if (self.first_unbound) |lost| {
+            if (lost >= first) self.first_unbound = null;
+        }
+        const selected = self.selected orelse return;
+        if (selected.adopted_by) |child| {
+            if (child < first) return;
+            if (child == first and selected.anchor == restored) {
+                self.selected.?.adopted_by = null;
+                return;
+            }
+            self.clearSelected();
+        } else if (selected.anchor != restored) {
+            self.clearSelected();
+        }
+    }
+
+    pub fn report(self: *const Ledger, cursor: Cursor) !Report {
+        var totals: numeric.Builder = .{};
+        var kinds: Counts = .{};
+        var tip = cursor.tail;
+        var before = self.nodes.items.len;
+        while (tip) |index| {
+            if (index >= before) return error.InvalidSession;
+            before = index;
+            const node = self.nodes.items[index];
+            switch (node.receipt.source) {
+                inline else => |source| @field(kinds, @tagName(source)) += 1,
+            }
+            try totals.addOriginal(node.receipt.sample);
+            tip = node.previous;
+        }
+        var values = totals.finish();
+        if (!cursor.complete) {
+            inline for (.{ "input", "output", "cache_read", "cache_write", "reasoning", "image_output", "cache_write_1h" }) |name| {
+                @field(values, name).complete = false;
+            }
+        }
+        return .{ .lineage_complete = cursor.complete, .by_kind = kinds, .recorded = values };
+    }
+};

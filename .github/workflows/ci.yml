@@ -62,11 +62,11 @@ jobs:
           source tests/native/no_node_ci.sh
           guard_node_aliases "$PWD" check
           zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
-          for source in src/agent/accounting.zig src/agent/inbox.zig src/agent/session.zig src/sdk.zig; do
+          for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig; do
             git cat-file blob "HEAD:$source" | cmp -s - "$source"
           done
           printf '%s\n' 'SDK source matches canonical Git blobs'
-          zig fmt --check src/agent/accounting.zig src/agent/inbox.zig src/agent/session.zig src/sdk.zig
+          zig fmt --check src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig
           printf '%s\n' 'SDK source format accepted'
           zig test -OReleaseSafe -j2 src/root.zig \
             --test-filter 'SDK moves idle pending drafts in FIFO order without copying payloads or losing them on failure' \
@@ -82,6 +82,14 @@ jobs:
             --test-filter 'numeric usage evidence distinguishes typed zeros absent subsets and normalized cache zeros' \
             --test-filter 'usage preserves optional Pi costs and reasoning subtotals' \
             --test-filter 'declared image pricing accepts explicit zero but refuses unknown and ambiguous splits' \
+            --test-filter 'SDK original live usage follows exact compacted frontiers without counting replay' \
+            --test-filter 'SDK original live usage admits standalone and summary receipts only on their selected source' \
+            --test-filter 'SDK original live usage separates a trailing receipt from the selected physical row' \
+            --test-filter 'SDK original live usage retains exact cursors across reordered projections and unbound roots' \
+            --test-filter 'SDK original live usage forks only the owned compacted ancestry and keeps cap losses incomplete' \
+            --test-filter 'SDK original live usage keeps raw active tail out of explicit forks and does not recover persisted lineage' \
+            --test-filter 'SDK original live usage marks normalized zeros and lost lineage without inventing amounts' \
+            --test-filter 'SDK original live usage keeps bounded missing receipts separate from exact older anchors' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version

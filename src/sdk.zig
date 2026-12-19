@@ -38,6 +38,7 @@ pub const UsageEvidenceReading = usage_evidence.Reading;
 pub const UsageEvidenceMetric = usage_evidence.Metric;
 pub const SessionUsageEvidence = usage_evidence.Recorded;
 pub const UsageBranchAnchor = agent.session.Session.UsageBranchAnchor;
+pub const OriginalUsageEvidence = agent.session.Session.OriginalUsageEvidence;
 
 pub const ContextUsageEvidence = struct {
     observed_anchor: UsageEvidenceReading = .{},
@@ -1613,6 +1614,20 @@ pub const AgentSession = struct {
     pub fn branchUsageEvidence(self: *const AgentSession, anchor: UsageBranchAnchor) !SessionUsageEvidence {
         if (self.running) return error.AgentBusy;
         return self.store.session.branchUsageEvidence(anchor);
+    }
+
+    /// Original receipts on the selected live ancestry. In-memory lineage
+    /// may outlive compaction, but is never reconstructed from replay rows.
+    pub fn originalActiveUsageEvidence(self: *const AgentSession) !OriginalUsageEvidence {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.originalActiveUsageEvidence();
+    }
+
+    /// Read one exact held anchor without selecting it, or an explicit
+    /// empty root. This is not a context-size or billing observation.
+    pub fn originalBranchUsageEvidence(self: *const AgentSession, anchor: UsageBranchAnchor) !OriginalUsageEvidence {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.originalBranchUsageEvidence(anchor);
     }
 
     /// Stats strings borrow the session through its next mutation.
@@ -5332,6 +5347,436 @@ test "SDK archive usage evidence is bounded and does not expose source payloads"
         \\{"type":"message","id":"c","parentId":"b","role":"assistant","usage":{"input":2,"output":0}}
     ;
     try t.expectError(error.UsageEvidenceOverflow, inspectArchiveUsageEvidence(a, overflow, .{ .scope = .whole_file }));
+}
+
+test "SDK original live usage follows exact compacted frontiers without counting replay" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "live-original-usage" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const root = try stored.appendMessage(null, "user", "first synthetic question", null, null);
+    const first = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "earlier original", .usage = .{ .input = 7, .output = 2, .cacheRead = 1 } });
+    const sibling = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "unselected original", .usage = .{ .input = 80, .output = 1 } });
+    const kept = try stored.appendMessage(first, "user", "kept synthetic question", null, null);
+    const second = try stored.append(.{ .id = "", .parent_id = kept, .role = "assistant", .content = "later original", .usage = .{ .input = 11, .output = 3 } });
+    const sibling_anchor = try a.dupe(u8, sibling);
+    defer a.free(sibling_anchor);
+    const second_anchor = try a.dupe(u8, second);
+    defer a.free(second_anchor);
+    const baseline = try live.originalActiveUsageEvidence();
+    try t.expect(baseline.lineage_complete);
+    try t.expectEqual(@as(?u64, 18), baseline.recorded.input.subtotal.tokens);
+    const index = stored.entries.items.len;
+    try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+    try t.expectEqualDeep(baseline, try live.originalActiveUsageEvidence());
+    try t.expectEqual(@as(usize, 0), (try live.activeUsageEvidence()).eligible_entries);
+    const summary = stored.entries.items[index];
+    const replay_user = stored.entries.items[index + 1];
+    try t.expect(summary.kind == .summary and replay_user.kind == .replay);
+    try t.expectEqual(@as(?u64, 7), (try live.originalBranchUsageEvidence(.{ .entry = summary.id })).recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 7), (try live.originalBranchUsageEvidence(.{ .entry = replay_user.id })).recorded.input.subtotal.tokens);
+
+    _ = try stored.append(.{ .id = "", .parent_id = stored.lastEntryId(), .role = "assistant", .content = "fresh original", .usage = .{ .input = 5, .output = 1 } });
+    try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+    const repeated = try live.originalActiveUsageEvidence();
+    try t.expect(repeated.lineage_complete);
+    try t.expectEqual(@as(usize, 3), repeated.by_kind.assistant);
+    try t.expectEqual(@as(usize, 0), repeated.by_kind.compaction);
+    try t.expectEqual(@as(?u64, 23), repeated.recorded.input.subtotal.tokens);
+    try t.expectEqualDeep(baseline, try live.originalBranchUsageEvidence(.{ .entry = second_anchor }));
+    try t.expectEqual(@as(?u64, 80), (try live.originalBranchUsageEvidence(.{ .entry = sibling_anchor })).recorded.input.subtotal.tokens);
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.originalActiveUsageEvidence());
+        try t.expectError(error.AgentBusy, live.originalBranchUsageEvidence(.empty_root));
+    }
+    try t.expectEqualDeep(repeated, try live.originalActiveUsageEvidence());
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original live usage admits standalone and summary receipts only on their selected source" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "imported-original-usage" });
+    defer live.deinit();
+    const raw =
+        \\{"type":"session","version":3,"id":"private-session-sentinel","cwd":"private-path-sentinel"}
+        \\{"type":"message","id":"question","parentId":null,"message":{"role":"user","content":"private-question-sentinel"}}
+        \\{"type":"message","id":"shared","parentId":"question","message":{"role":"assistant","content":"shared","usage":{"input":2,"output":1}}}
+        \\{"type":"branch_summary","id":"sibling","parentId":"shared","summary":"not selected","usage":{"input":90,"output":20}}
+        \\{"type":"branch_summary","id":"selected","parentId":"shared","summary":"private-summary-sentinel","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":1,"reasoning":0}}
+        \\{"type":"usage","id":"standalone","parentId":"selected","usage":{"input":4,"output":7,"cacheRead":0,"cacheWrite":0}}
+        \\{"type":"custom","id":"opaque","parentId":"standalone","usage":{"input":700,"output":20}}
+        \\{"type":"message","id":"kept","parentId":"opaque","message":{"role":"user","content":"kept"}}
+        \\{"type":"compaction","id":"checkpoint","parentId":"kept","firstKeptEntryId":"question","summary":"old checkpoint","usage":{"input":6,"output":2}}
+        \\{"type":"message","id":"answer","parentId":"checkpoint","message":{"role":"assistant","content":"answer","usage":{"input":3,"output":1}}}
+        \\{"type":"usage","id":"tail","parentId":"answer","usage":{"input":1,"output":0}}
+    ;
+    try live.importJsonl(raw, .{ .leaf = "tail" });
+    const original = try live.originalActiveUsageEvidence();
+    try t.expect(original.lineage_complete);
+    try t.expectEqual(@as(usize, 6), original.recorded.eligible_entries);
+    try t.expectEqual(@as(usize, 2), original.by_kind.assistant);
+    try t.expectEqual(@as(usize, 2), original.by_kind.usage);
+    try t.expectEqual(@as(usize, 1), original.by_kind.branch_summary);
+    try t.expectEqual(@as(usize, 1), original.by_kind.compaction);
+    try t.expectEqual(@as(?u64, 16), original.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 11), original.recorded.output.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 0), original.recorded.cache_read.subtotal.tokens);
+    try t.expectEqual(@as(usize, 2), original.recorded.cache_read.observed_entries);
+    const selected = try live.originalBranchUsageEvidence(.{ .entry = "selected" });
+    try t.expectEqual(@as(?u64, 2), selected.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 1), selected.by_kind.branch_summary);
+    try t.expectEqual(@as(usize, 0), selected.by_kind.usage);
+    try t.expectError(error.UnknownEntry, live.originalBranchUsageEvidence(.{ .entry = "sibling" }));
+    try t.expectError(error.UnknownEntry, live.originalBranchUsageEvidence(.{ .entry = "standalone" }));
+    try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+    try t.expectEqualDeep(original, try live.originalActiveUsageEvidence());
+    const json = try std.json.Stringify.valueAlloc(a, original, .{});
+    defer a.free(json);
+    try t.expect(std.mem.indexOf(u8, json, "sentinel") == null);
+    try t.expect(std.mem.indexOf(u8, json, "cost") == null);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original live usage separates a trailing receipt from the selected physical row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "active-frontier-receipts" });
+    defer live.deinit();
+    const raw =
+        \\{"type":"session","version":3,"id":"raw-owned","cwd":"inert-cwd"}
+        \\{"type":"message","id":"q0","parentId":null,"message":{"role":"user","content":"first question"}}
+        \\{"type":"message","id":"a0","parentId":"q0","message":{"role":"assistant","content":"first answer","usage":{"input":3,"output":2}}}
+        \\{"type":"message","id":"q1","parentId":"a0","message":{"role":"user","content":"keep question"}}
+        \\{"type":"message","id":"a1","parentId":"q1","message":{"role":"assistant","content":"keep answer","usage":{"input":5,"output":1}}}
+        \\{"type":"usage","id":"later","parentId":"a1","usage":{"input":7,"output":0}}
+        \\{"type":"message","id":"sibling","parentId":"q1","message":{"role":"assistant","content":"at another leaf","usage":{"input":99,"output":1}}}
+    ;
+    try live.importJsonl(raw, .{ .leaf = "later" });
+    const stored = &live.store.session;
+    try t.expectEqualStrings("a1", stored.lastEntryId().?);
+    const active = try live.originalActiveUsageEvidence();
+    const exact = try live.originalBranchUsageEvidence(.{ .entry = "a1" });
+    try t.expect(active.lineage_complete and exact.lineage_complete);
+    try t.expectEqual(@as(?u64, 15), active.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 8), exact.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 1), active.by_kind.usage);
+    try t.expectEqual(@as(usize, 0), exact.by_kind.usage);
+    try t.expectEqual(@as(?u64, 8), (try live.activeUsageEvidence()).input.subtotal.tokens);
+    try t.expectError(error.UnknownEntry, live.originalBranchUsageEvidence(.{ .entry = "later" }));
+    try t.expectError(error.UnknownEntry, live.selectLeaf("sibling"));
+    try t.expectError(error.InvalidSession, stored.appendMessage("unowned", "user", "invalid", null, null));
+    try t.expectEqualDeep(active, try live.originalActiveUsageEvidence());
+
+    const pending = stored.beforeInput();
+    const user = try stored.appendMessage(stored.lastEntryId(), "user", "transient first prompt", null, null);
+    _ = try stored.appendMessage(user, "user", "transient second prompt", null, null);
+    try t.expectEqualDeep(active, try live.originalBranchUsageEvidence(.{ .entry = user }));
+    try t.expectEqualDeep(active, try live.originalActiveUsageEvidence());
+    stored.discardRejectedInput(pending);
+    try t.expectEqualStrings("a1", stored.lastEntryId().?);
+    try t.expectEqualDeep(active, try live.originalActiveUsageEvidence());
+    try t.expectEqualDeep(exact, try live.originalBranchUsageEvidence(.{ .entry = "a1" }));
+
+    try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+    try t.expectEqualDeep(active, try live.originalActiveUsageEvidence());
+    try t.expectEqualDeep(exact, try live.originalBranchUsageEvidence(.{ .entry = stored.lastEntryId().? }));
+    {
+        var explicit = try stored.fork(a, "explicit-physical-leaf");
+        defer explicit.deinit();
+        try t.expectEqualDeep(active, try explicit.originalActiveUsageEvidence());
+        try explicit.setTip(explicit.lastEntryId().?);
+        try t.expectEqualDeep(exact, try explicit.originalActiveUsageEvidence());
+    }
+    const appended = try stored.appendMessage(stored.lastEntryId(), "user", "owned continuation", null, null);
+    try t.expectEqualDeep(active, try live.originalBranchUsageEvidence(.{ .entry = appended }));
+    _ = try stored.append(.{ .id = "", .parent_id = appended, .role = "assistant", .content = "fresh receipt", .usage = .{ .input = 11, .output = 2 } });
+    const after = try live.originalActiveUsageEvidence();
+    try t.expect(after.lineage_complete);
+    try t.expectEqual(@as(?u64, 26), after.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 3), after.by_kind.assistant);
+    try t.expectEqual(@as(usize, 1), after.by_kind.usage);
+    try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+    try t.expectEqualDeep(after, try live.originalActiveUsageEvidence());
+
+    try live.selectLeaf("a1");
+    try t.expectEqualDeep(exact, try live.originalActiveUsageEvidence());
+    var root = try live.navigateTree(a, "q0");
+    defer root.deinit();
+    const empty = try live.originalBranchUsageEvidence(.empty_root);
+    try t.expect(root.new_leaf == null and empty.lineage_complete and empty.recorded.eligible_entries == 0);
+    try t.expectEqualDeep(empty, try live.originalActiveUsageEvidence());
+    _ = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "independent root", .usage = .{ .input = 13, .output = 1 } });
+    const independent = try live.originalActiveUsageEvidence();
+    try t.expect(independent.lineage_complete and independent.by_kind.usage == 0);
+    try t.expectEqual(@as(?u64, 13), independent.recorded.input.subtotal.tokens);
+    try t.expectEqualDeep(exact, try live.originalBranchUsageEvidence(.{ .entry = "a1" }));
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original live usage retains exact cursors across reordered projections and unbound roots" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "reordered-origin-receipts" });
+    defer live.deinit();
+    const raw =
+        \\{"type":"session","version":3,"id":"raw-reordered","cwd":"inert-cwd"}
+        \\{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"kept question"}}
+        \\{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","content":"kept answer","usage":{"input":3,"output":1}}}
+        \\{"type":"compaction","id":"checkpoint","parentId":"a","firstKeptEntryId":"q","summary":"visible summary","usage":{"input":7,"output":1}}
+        \\{"type":"usage","id":"tail","parentId":"checkpoint","usage":{"input":11,"output":0}}
+    ;
+    try live.importJsonl(raw, .{ .leaf = "tail" });
+    const stored = &live.store.session;
+    try t.expectEqualStrings("checkpoint", stored.entries.items[0].id);
+    try t.expectEqualStrings("a", stored.lastEntryId().?);
+    const active = try live.originalActiveUsageEvidence();
+    const message = try live.originalBranchUsageEvidence(.{ .entry = "a" });
+    const checkpoint = try live.originalBranchUsageEvidence(.{ .entry = "checkpoint" });
+    try t.expect(active.lineage_complete and message.lineage_complete and checkpoint.lineage_complete);
+    try t.expectEqual(@as(?u64, 3), message.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 10), checkpoint.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 21), active.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 0), message.by_kind.compaction);
+    try t.expectEqual(@as(usize, 1), checkpoint.by_kind.compaction);
+    try t.expectEqual(@as(usize, 0), checkpoint.by_kind.usage);
+    try t.expectEqual(@as(usize, 1), active.by_kind.usage);
+    try live.selectLeaf("a");
+    try t.expectEqualDeep(message, try live.originalActiveUsageEvidence());
+
+    const unanchored =
+        \\{"type":"session","version":3,"id":"unanchored-raw","cwd":"inert-cwd"}
+        \\{"type":"usage","id":"only","parentId":null,"usage":{"input":91,"output":0}}
+    ;
+    try live.importJsonl(unanchored, .{ .leaf = "only" });
+    try t.expect(stored.lastEntryId() == null);
+    const held = try live.originalActiveUsageEvidence();
+    try t.expect(!held.lineage_complete and held.recorded.eligible_entries == 0);
+    const exact_empty = try live.originalBranchUsageEvidence(.empty_root);
+    try t.expect(exact_empty.lineage_complete and exact_empty.recorded.eligible_entries == 0);
+    _ = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "owned but incomplete", .usage = .{ .input = 2, .output = 1 } });
+    const cautious = try live.originalActiveUsageEvidence();
+    try t.expect(!cautious.lineage_complete and !cautious.recorded.input.complete and cautious.by_kind.usage == 0);
+    try t.expectEqual(@as(?u64, 2), cautious.recorded.input.subtotal.tokens);
+    try live.store.resetLeaf(t.io);
+    try t.expectEqualDeep(exact_empty, try live.originalActiveUsageEvidence());
+    _ = try stored.appendMessage(null, "user", "known empty independent branch", null, null);
+    try t.expectEqualDeep(exact_empty, try live.originalActiveUsageEvidence());
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original live usage forks only the owned compacted ancestry and keeps cap losses incomplete" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "forked-original-receipts" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const root = try stored.appendMessage(null, "user", "start", null, null);
+    const first = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "first", .usage = .{ .input = 2, .output = 1, .reasoning = 0 } });
+    const other = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "sibling", .usage = .{ .input = 80, .output = 1 } });
+    const other_id = try a.dupe(u8, other);
+    defer a.free(other_id);
+    const kept = try stored.appendMessage(first, "user", "kept draft", null, null);
+    _ = try stored.append(.{ .id = "", .parent_id = kept, .role = "assistant", .content = "second", .usage = .{ .input = 3, .output = 1 } });
+    const expected = try live.originalActiveUsageEvidence();
+    try t.expect(expected.lineage_complete and expected.by_kind.assistant == 2);
+    try t.expectEqual(@as(?u64, 5), expected.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 0), expected.recorded.reasoning.subtotal.tokens);
+    try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+
+    const tip = stored.lastEntryId().?;
+    var branch = try stored.forkThrough(a, "exact-lineage", tip);
+    defer branch.deinit();
+    try t.expectEqualDeep(expected, try branch.originalActiveUsageEvidence());
+    try t.expectEqual(@as(usize, 3), branch.entries.items.len);
+    try t.expect(branch.entries.items[0].kind == .summary and branch.entries.items[1].kind == .message and branch.entries.items[2].kind == .message);
+    try t.expectEqualStrings(tip, branch.lastEntryId().?);
+    try t.expectEqualStrings(branch.entries.items[1].id, branch.entries.items[2].parent_id.?);
+    try t.expectError(error.UnknownEntry, branch.originalBranchUsageEvidence(.{ .entry = other_id }));
+    try t.expectEqual(@as(?u64, 80), (try live.originalBranchUsageEvidence(.{ .entry = other_id })).recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 2), (try branch.originalBranchUsageEvidence(.{ .entry = branch.entries.items[0].id })).recorded.input.subtotal.tokens);
+    _ = try branch.append(.{ .id = "", .parent_id = branch.lastEntryId(), .role = "assistant", .content = "child only", .usage = .{ .input = 7, .output = 1 } });
+    const child = try branch.originalActiveUsageEvidence();
+    try t.expect(child.lineage_complete and child.by_kind.assistant == 3);
+    try t.expectEqual(@as(?u64, 12), child.recorded.input.subtotal.tokens);
+    try t.expectEqualDeep(expected, try live.originalActiveUsageEvidence());
+
+    const replay_user = stored.entry(stored.entry(tip).?.parent_id.?).?;
+    const draft = try live.forkBefore(a, replay_user.id);
+    defer a.free(draft);
+    try t.expectEqualStrings("kept draft", draft);
+    const before_draft = try live.originalActiveUsageEvidence();
+    try t.expect(before_draft.lineage_complete and before_draft.by_kind.assistant == 1);
+    try t.expectEqual(@as(?u64, 2), before_draft.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 12), (try branch.originalActiveUsageEvidence()).recorded.input.subtotal.tokens);
+
+    var capped = try agent.Session.init(a, "fork-receipt-cap", ".");
+    defer capped.deinit();
+    var sample: agent.SessionEntry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "owned", .usage = .{ .input = 1, .output = 1 } };
+    const proven = try capped.append(sample);
+    for (1..usage_evidence.max_entries) |_| _ = try capped.append(sample);
+    sample.parent_id = proven;
+    const missing = try capped.append(sample);
+    try t.expect(!(try capped.originalActiveUsageEvidence()).lineage_complete);
+    var lost = try capped.forkThrough(a, "incomplete-copy", missing);
+    defer lost.deinit();
+    try t.expectEqual(@as(usize, 2), lost.entries.items.len);
+    const incomplete = try lost.originalActiveUsageEvidence();
+    try t.expect(!incomplete.lineage_complete and incomplete.recorded.eligible_entries == 0);
+    var known = try capped.forkThrough(a, "earlier-owned-copy", proven);
+    defer known.deinit();
+    const smaller = try known.originalActiveUsageEvidence();
+    try t.expect(smaller.lineage_complete and smaller.by_kind.assistant == 1);
+    try t.expectEqual(@as(?u64, 1), smaller.recorded.input.subtotal.tokens);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original live usage keeps raw active tail out of explicit forks and does not recover persisted lineage" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "forked-raw-active-lineage" });
+    defer live.deinit();
+    const raw =
+        \\{"type":"session","version":3,"id":"branch-copy-raw","cwd":"inert-cwd"}
+        \\{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"kept question"}}
+        \\{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","content":"kept answer","usage":{"input":3,"output":1}}}
+        \\{"type":"compaction","id":"later-checkpoint","parentId":"a","firstKeptEntryId":"q","summary":"visible summary","usage":{"input":7,"output":1}}
+        \\{"type":"usage","id":"tail","parentId":"later-checkpoint","usage":{"input":11,"output":0,"cacheRead":0}}
+    ;
+    try live.importJsonl(raw, .{ .leaf = "tail" });
+    const stored = &live.store.session;
+    try t.expectEqualStrings("a", stored.lastEntryId().?);
+    const source_active = try live.originalActiveUsageEvidence();
+    const source_row = try live.originalBranchUsageEvidence(.{ .entry = "a" });
+    const source_checkpoint = try live.originalBranchUsageEvidence(.{ .entry = "later-checkpoint" });
+    try t.expect(source_active.lineage_complete and source_row.lineage_complete and source_checkpoint.lineage_complete);
+    try t.expectEqual(@as(?u64, 21), source_active.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 0), source_active.recorded.cache_read.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 3), source_row.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 10), source_checkpoint.recorded.input.subtotal.tokens);
+
+    var explicit = try stored.forkThrough(a, "raw-physical-only", "a");
+    defer explicit.deinit();
+    try t.expectEqualDeep(source_row, try explicit.originalActiveUsageEvidence());
+    try t.expectEqualStrings("later-checkpoint", explicit.entries.items[0].id);
+    const excluded = try explicit.originalBranchUsageEvidence(.{ .entry = "later-checkpoint" });
+    try t.expect(!excluded.lineage_complete and excluded.recorded.eligible_entries == 0);
+    try t.expectEqualDeep(source_active, try live.originalActiveUsageEvidence());
+
+    try live.store.switchTo(t.io, .clone_active);
+    try t.expectEqualDeep(source_active, try live.originalActiveUsageEvidence());
+    try t.expectEqualDeep(source_row, try live.originalBranchUsageEvidence(.{ .entry = "a" }));
+    try t.expectEqualDeep(source_checkpoint, try live.originalBranchUsageEvidence(.{ .entry = "later-checkpoint" }));
+    try live.selectLeaf("a");
+    try t.expectEqualDeep(source_row, try live.originalActiveUsageEvidence());
+    try t.expectEqualDeep(source_row, try explicit.originalActiveUsageEvidence());
+
+    const bodyless =
+        \\{"type":"session","version":3,"id":"raw-with-detached-usage","cwd":"inert-cwd"}
+        \\{"type":"message","id":"question","parentId":null,"message":{"role":"user","content":"owned question"}}
+        \\{"type":"usage","id":"trailing","parentId":"question","usage":{"input":19,"output":1}}
+    ;
+    try live.importJsonl(bodyless, .{ .leaf = "trailing" });
+    try t.expectEqual(@as(?u64, 19), (try live.originalActiveUsageEvidence()).recorded.input.subtotal.tokens);
+    const native_bytes = try stored.toJsonl(a);
+    defer a.free(native_bytes);
+    var reopened = try agent.Session.parseJsonl(a, native_bytes);
+    defer reopened.deinit();
+    try t.expectEqual(@as(usize, 1), reopened.entries.items.len);
+    try t.expectEqualStrings("question", reopened.lastEntryId().?);
+    try t.expect(!(try reopened.originalActiveUsageEvidence()).lineage_complete);
+    var cold_child = try reopened.forkThrough(a, "native-reload-fork", "question");
+    defer cold_child.deinit();
+    const cold = try cold_child.originalActiveUsageEvidence();
+    try t.expect(!cold.lineage_complete and cold.recorded.eligible_entries == 0);
+    var root_child = try reopened.forkThrough(a, "independent-empty-root", null);
+    defer root_child.deinit();
+    const empty = try root_child.originalActiveUsageEvidence();
+    try t.expect(empty.lineage_complete and empty.recorded.eligible_entries == 0);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original live usage marks normalized zeros and lost lineage without inventing amounts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "uncertain-original-usage" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const entered = try stored.appendMessage(null, "user", "synthetic", null, null);
+    const known_fields = try stored.append(.{ .id = "", .parent_id = entered, .role = "assistant", .content = "no scalar presence witnesses", .usage = .{ .reasoning = 0, .cacheRead = 0, .cost = .{ .total = 1.25, .totalFromProvider = true } } });
+    const missing = try stored.appendMessage(known_fields, "assistant", "no receipt", null, null);
+    const before = try live.originalActiveUsageEvidence();
+    try t.expect(before.lineage_complete);
+    try t.expectEqual(@as(usize, 2), before.recorded.eligible_entries);
+    try t.expectEqual(@as(usize, 1), before.recorded.usage_entries);
+    try t.expectEqual(@as(usize, 1), before.recorded.input.ambiguous_zero_entries);
+    try t.expectEqual(@as(usize, 1), before.recorded.cache_read.ambiguous_zero_entries);
+    try t.expect(before.recorded.input.subtotal.tokens == null and !before.recorded.input.complete);
+    try t.expectEqual(@as(?u64, 0), before.recorded.reasoning.subtotal.tokens);
+    const serialized = try stored.toJsonl(a);
+    defer a.free(serialized);
+    var old = try agent.Session.parseJsonl(a, serialized);
+    defer old.deinit();
+    const historical = try old.originalActiveUsageEvidence();
+    try t.expect(!historical.lineage_complete);
+    try t.expectEqual(@as(usize, 0), historical.recorded.eligible_entries);
+    try t.expectEqual(@as(usize, 2), (try old.activeUsageEvidence()).eligible_entries);
+    const copy = try old.append(.{ .id = "", .parent_id = missing, .kind = .replay, .role = "assistant", .content = "unattributed copy", .usage = .{ .input = 99 } });
+    _ = try old.append(.{ .id = "", .parent_id = copy, .role = "assistant", .content = "fresh owned receipt", .usage = .{ .input = 6, .output = 1 } });
+    const incomplete = try old.originalActiveUsageEvidence();
+    try t.expect(!incomplete.lineage_complete and !incomplete.recorded.input.complete);
+    try t.expectEqual(@as(usize, 1), incomplete.recorded.eligible_entries);
+    try t.expectEqual(@as(?u64, 6), incomplete.recorded.input.subtotal.tokens);
+    const empty = try old.originalBranchUsageEvidence(.empty_root);
+    try t.expect(empty.lineage_complete and empty.recorded.eligible_entries == 0);
+    try t.expectError(error.UnknownEntry, old.originalBranchUsageEvidence(.{ .entry = "" }));
+    try t.expect(mock.index == 0);
+}
+
+test "SDK original live usage keeps bounded missing receipts separate from exact older anchors" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "bounded-original-usage" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const row: agent.SessionEntry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "synthetic", .usage = .{ .input = 1 } };
+    const retained = try stored.append(row);
+    for (1..usage_evidence.max_entries) |_| _ = try stored.append(row);
+    const selected = try live.originalActiveUsageEvidence();
+    try t.expect(selected.lineage_complete and selected.recorded.eligible_entries == 1);
+    _ = try stored.append(row);
+    const exceeded = try live.originalActiveUsageEvidence();
+    try t.expect(!exceeded.lineage_complete and exceeded.recorded.eligible_entries == 0);
+    try t.expectEqualDeep(selected, try live.originalBranchUsageEvidence(.{ .entry = retained }));
+    var invalid = row;
+    invalid.parent_id = "unowned";
+    try t.expectError(error.InvalidSession, stored.append(invalid));
+    try t.expectEqualDeep(exceeded, try live.originalActiveUsageEvidence());
+    try t.expect(mock.index == 0 and live.store.path == null);
 }
 
 test "SDK reads an inactive branch's original usage without switching its live session" {

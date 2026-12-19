@@ -48,8 +48,8 @@ const Counter = struct {
         self.observed += 1;
     }
 
-    fn addCache(self: *Counter, value: u64) !void {
-        if (value == 0) {
+    fn addCounter(self: *Counter, value: u64, known_zero: bool) !void {
+        if (value == 0 and !known_zero) {
             self.ambiguous_zero += 1;
             return;
         }
@@ -76,6 +76,40 @@ const Counter = struct {
     }
 };
 
+/// Zero only becomes an observation with an explicit admission witness.
+pub const KnownZeros = struct {
+    input: bool = false,
+    output: bool = false,
+    cache_read: bool = false,
+    cache_write: bool = false,
+};
+
+/// Cost-free numbers copied at original admission, never a model/context
+/// size estimate. Optional subsets retain their original presence.
+pub const Original = struct {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: ?u64,
+    image_output: ?u64,
+    cache_write_1h: ?u64,
+    zero: KnownZeros,
+
+    pub fn fromUsage(usage: Usage, zero: KnownZeros) Original {
+        return .{
+            .input = usage.input,
+            .output = usage.output,
+            .cache_read = usage.cacheRead,
+            .cache_write = usage.cacheWrite,
+            .reasoning = usage.reasoning,
+            .image_output = usage.imageOutput,
+            .cache_write_1h = usage.cacheWrite1h,
+            .zero = zero,
+        };
+    }
+};
+
 /// Created by a caller that already knows which entries are eligible. On
 /// overflow the entire projection is refused, never a partially summed result.
 pub const Builder = struct {
@@ -90,20 +124,24 @@ pub const Builder = struct {
     cache_write_1h: Counter = .{},
 
     pub fn add(self: *Builder, usage: ?Usage) !void {
+        // Preserve the existing normalized SDK interpretation of input
+        // and output. The original-provenance path uses explicit witnesses.
+        return self.addOriginal(if (usage) |u| Original.fromUsage(u, .{ .input = true, .output = true }) else null);
+    }
+
+    pub fn addOriginal(self: *Builder, sample: ?Original) !void {
         if (self.eligible >= max_entries) return error.UsageEvidenceTooManyEntries;
         var next = self.*;
         next.eligible += 1;
-        if (usage) |u| {
+        if (sample) |u| {
             next.with_usage += 1;
-            // Input and output are normalized fields of the typed receipt,
-            // not independent assertions about fields on a provider wire.
-            try next.input.add(u.input);
-            try next.output.add(u.output);
-            try next.cache_read.addCache(u.cacheRead);
-            try next.cache_write.addCache(u.cacheWrite);
+            try next.input.addCounter(u.input, u.zero.input);
+            try next.output.addCounter(u.output, u.zero.output);
+            try next.cache_read.addCounter(u.cache_read, u.zero.cache_read);
+            try next.cache_write.addCounter(u.cache_write, u.zero.cache_write);
             try next.reasoning.addSubset(u.reasoning, u.output);
-            try next.image_output.addSubset(u.imageOutput, u.output);
-            try next.cache_write_1h.addSubset(u.cacheWrite1h, u.cacheWrite);
+            try next.image_output.addSubset(u.image_output, u.output);
+            try next.cache_write_1h.addSubset(u.cache_write_1h, u.cache_write);
         }
         self.* = next;
     }

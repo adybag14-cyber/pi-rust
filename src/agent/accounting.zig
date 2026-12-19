@@ -282,6 +282,26 @@ pub const ArchiveEvidenceBuilder = struct {
     }
 };
 
+/// One original admitted receipt, with no price or source identifiers.
+pub const OwnedUsageReceipt = struct {
+    source: Source,
+    sample: ?numeric_evidence.Original = null,
+};
+
+const ReceiptSinks = struct {
+    groups: ?*Builder = null,
+    evidence: ?*ArchiveEvidenceBuilder = null,
+    owned: ?*?OwnedUsageReceipt = null,
+};
+
+/// Reuse the raw Pi receipt classifier on an already admitted source row.
+pub fn piOriginalUsageReceipt(row: Value, kind: []const u8) !?OwnedUsageReceipt {
+    var receipt: ?OwnedUsageReceipt = null;
+    var accounting: File = .{ .format = .pi };
+    try accounting.recordRow(row, kind, .{ .owned = &receipt });
+    return receipt;
+}
+
 pub const File = struct {
     format: enum { native, pi } = .native,
     scope: enum { whole_file, ancestry } = .whole_file,
@@ -299,6 +319,10 @@ pub const File = struct {
     }
 
     pub fn recordWithEvidence(self: *File, row: Value, kind: []const u8, groups: ?*Builder, evidence: ?*ArchiveEvidenceBuilder) !void {
+        return self.recordRow(row, kind, .{ .groups = groups, .evidence = evidence });
+    }
+
+    fn recordRow(self: *File, row: Value, kind: []const u8, sinks: ReceiptSinks) !void {
         self.entries += 1;
         if (self.format == .native) {
             if (!std.mem.eql(u8, kind, "message")) return error.UnsupportedSession;
@@ -306,13 +330,13 @@ pub const File = struct {
                 self.projectionEntries += 1;
                 return;
             }
-            return self.message(groups, evidence, row, null);
+            return self.message(sinks, row, null);
         }
-        if (std.mem.eql(u8, kind, "message")) return self.message(groups, evidence, row.object.get("message") orelse return error.InvalidSession, row);
-        if (std.mem.eql(u8, kind, "usage")) return self.add(groups, evidence, .usage, row, null);
+        if (std.mem.eql(u8, kind, "message")) return self.message(sinks, row.object.get("message") orelse return error.InvalidSession, row);
+        if (std.mem.eql(u8, kind, "usage")) return self.add(sinks, .usage, row, null);
         if (!hasUsage(row)) return;
-        if (std.mem.eql(u8, kind, "compaction")) return self.add(groups, evidence, .compaction, row, null);
-        if (std.mem.eql(u8, kind, "branch_summary")) return self.add(groups, evidence, .branch_summary, row, null);
+        if (std.mem.eql(u8, kind, "compaction")) return self.add(sinks, .compaction, row, null);
+        if (std.mem.eql(u8, kind, "branch_summary")) return self.add(sinks, .branch_summary, row, null);
         // Extensions are not authoritative accounting rows.
     }
 
@@ -327,15 +351,15 @@ pub const File = struct {
         return (row.object.get("usage") orelse Value.null) != .null;
     }
 
-    fn message(self: *File, groups: ?*Builder, evidence: ?*ArchiveEvidenceBuilder, row: Value, outer: ?Value) !void {
+    fn message(self: *File, sinks: ReceiptSinks, row: Value, outer: ?Value) !void {
         if (row != .object) return error.InvalidSession;
         const role = row.object.get("role") orelse return error.InvalidSession;
         if (role != .string) return error.InvalidSession;
-        if (std.mem.eql(u8, role.string, "assistant")) return self.add(groups, evidence, .assistant, row, outer);
-        if (std.mem.eql(u8, role.string, if (self.format == .native) "tool" else "toolResult") and hasUsage(row)) return self.add(groups, evidence, .toolResult, row, outer);
+        if (std.mem.eql(u8, role.string, "assistant")) return self.add(sinks, .assistant, row, outer);
+        if (std.mem.eql(u8, role.string, if (self.format == .native) "tool" else "toolResult") and hasUsage(row)) return self.add(sinks, .toolResult, row, outer);
     }
 
-    fn add(self: *File, groups: ?*Builder, evidence: ?*ArchiveEvidenceBuilder, comptime source: Source, row: Value, outer: ?Value) !void {
+    fn add(self: *File, sinks: ReceiptSinks, comptime source: Source, row: Value, outer: ?Value) !void {
         @field(self.byKind, @tagName(source)) += 1;
         const known = row.object.get("piZigUsageKnown") orelse Value{ .bool = true };
         const priced = row.object.get("piZigCostKnown") orelse Value{ .bool = true };
@@ -346,15 +370,30 @@ pub const File = struct {
             v.cost = null;
         };
         self.totals.add(u);
-        if (groups) |collector| try collector.add(source, u, fromRow(row, "provider"), fromRow(row, "api"), fromRow(row, "model"));
-        if (evidence) |observer| {
-            if (self.format == .pi) {
-                if (try isProjection(row)) return;
-                if (outer) |wrapper| {
-                    if (try isProjection(wrapper)) return;
-                }
+        if (sinks.groups) |collector| try collector.add(source, u, fromRow(row, "provider"), fromRow(row, "api"), fromRow(row, "model"));
+        if (sinks.evidence == null and sinks.owned == null) return;
+        if (self.format == .pi) {
+            if (try isProjection(row)) return;
+            if (outer) |wrapper| {
+                if (try isProjection(wrapper)) return;
             }
-            try observer.add(source, u, raw orelse Value.null, row, outer);
+        }
+        const fields = raw orelse Value.null;
+        if (sinks.evidence) |observer| try observer.add(source, u, fields, row, outer);
+        if (sinks.owned) |owned| {
+            // These dedicated Pi record types carry their own numeric
+            // object. Message counters can be a normalized Zig export.
+            const zero: numeric_evidence.KnownZeros = if (outer == null and
+                (source == .usage or source == .compaction or source == .branch_summary) and !hasZigMarker(row))
+                .{
+                    .input = literalZero(fields, "input"),
+                    .output = literalZero(fields, "output"),
+                    .cache_read = literalZero(fields, "cacheRead"),
+                    .cache_write = literalZero(fields, "cacheWrite"),
+                }
+            else
+                .{};
+            owned.* = .{ .source = source, .sample = if (u) |usage| numeric_evidence.Original.fromUsage(usage, zero) else null };
         }
     }
 };
