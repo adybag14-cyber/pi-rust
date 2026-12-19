@@ -40,11 +40,14 @@ pub const Field = enum {
     compaction_context,
     resize_png,
     block_images,
+    branch_summary_reserve,
+    branch_summary_prompt,
 };
 
 pub const display_fields = std.meta.tags(Field)[0..@intFromEnum(Field.steer_policy)];
 pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..@intFromEnum(Field.resize_png)];
-pub const image_fields = std.meta.tags(Field)[@intFromEnum(Field.resize_png)..];
+pub const image_fields = std.meta.tags(Field)[@intFromEnum(Field.resize_png)..@intFromEnum(Field.branch_summary_reserve)];
+pub const branch_preview_fields = std.meta.tags(Field)[@intFromEnum(Field.branch_summary_reserve)..];
 
 pub const Choice = struct {
     label: []const u8,
@@ -147,6 +150,14 @@ fn fieldSpec(comptime field: Field) Spec {
         } },
         .resize_png => .{ .label = "Resize explicit PNG attachments", .key = "autoResize", .section = "images", .choices = &on_off },
         .block_images => .{ .label = "Block outgoing image attachments", .key = "blockImages", .section = "images", .choices = &on_off },
+        .branch_summary_reserve => .{ .label = "Local branch preview reserve", .key = "reserveTokens", .section = "branchSummary", .choices = &.{
+            inherit, number("No reserve", 0), number("8,192 tokens", 8192), number("16,384 tokens", 16384), number("32,768 tokens", 32768),
+        } },
+        .branch_summary_prompt => .{ .label = "Branch preview confirmation", .key = "skipPrompt", .section = "branchSummary", .choices = &.{
+            inherit,
+            .{ .label = "Ask before showing an excerpt", .value = .{ .bool = false } },
+            .{ .label = "Skip the excerpt prompt and show no excerpt", .value = .{ .bool = true } },
+        } },
     };
 }
 
@@ -494,6 +505,35 @@ test "confirmed display choices round trip through the actual startup settings r
     try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
     try t.expect(settings.double_escape == .tree);
     try t.expect(settings.collapse_changelog);
+}
+
+test "local branch preview preferences are saved as individual confirmed policy fields" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"branchSummary\":{\"other\":31},\"compaction\":{\"reserveTokens\":40}}",
+    });
+    var profile = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 0), try profile.currentChoice(a, .branch_summary_reserve));
+    try t.expect(try profile.save(a, io, .branch_summary_reserve, 2));
+    profile = try Snapshot.open(a, io, root);
+    try t.expect(try profile.save(a, io, .branch_summary_prompt, 2));
+    profile = try Snapshot.open(a, io, root);
+    var configured = try config.parse(a, profile.original.?);
+    defer configured.deinit(a);
+    try t.expectEqual(@as(usize, 8_192), configured.branch_summary.reserve_tokens);
+    try t.expect(configured.branch_summary.skip_prompt);
+    try t.expectEqual(@as(usize, 40), configured.compaction.reserve_tokens);
+    try t.expectEqual(@as(i64, 31), (try parse(a, profile.original.?)).object.get("branchSummary").?.object.get("other").?.integer);
 }
 
 test "confirmed Mermaid and image preferences preserve sibling leaves independently" {

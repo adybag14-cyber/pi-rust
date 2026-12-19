@@ -322,7 +322,7 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
         "Current model",                              "Current ordered model cycle",       "Save thinking for the current model",
         "Reset saved thinking for the current model", "Startup color theme",               "Queue and local compaction policies",
-        "Image attachment preferences",               "Current default thinking guidance",
+        "Image attachment preferences",               "Local branch preview preferences", "Current default thinking guidance",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
@@ -362,7 +362,8 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
         },
         5 => return saveProfileDefaults(ctx, reader, a, profile.conversation_fields, "Conversation defaults (user profile)"),
         6 => return saveProfileDefaults(ctx, reader, a, profile.image_fields, "Image attachment defaults (user profile)"),
-        7 => .{ .thinking = live.thinking orelse "off" },
+        7 => return saveProfileDefaults(ctx, reader, a, profile.branch_preview_fields, "Local branch preview defaults (user profile)"),
+        8 => .{ .thinking = live.thinking orelse "off" },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
