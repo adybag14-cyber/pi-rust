@@ -309,12 +309,28 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const profile = @import("profile_display.zig");
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
-        "Current model", "Current ordered model cycle", "Current thinking guidance",
+        "Current model", "Current ordered model cycle", "Save thinking for the current model",
+        "Reset saved thinking for the current model", "Startup color theme", "Current default thinking guidance",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
         1 => .{ .scope = try live_state.scopeEntries(live, a) },
-        2 => .{ .thinking = live.thinking orelse "off" },
+        2, 3 => .{ .model_thinking = .{
+            .id = live.model_display.* orelse return error.UnknownModel,
+            .level = if (choice == 2) live.thinking orelse "off" else null,
+        } },
+        4 => choose_theme: {
+            const value = try selectFlat(ctx, reader, "Choose a startup color theme", &.{
+                "Use defaults", "Dark", "Light",
+            }, 0) orelse return .handled;
+            break :choose_theme .{ .theme = switch (value) {
+                0 => null,
+                1 => "dark",
+                2 => "light",
+                else => unreachable,
+            } };
+        },
+        5 => .{ .thinking = live.thinking orelse "off" },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
@@ -338,6 +354,14 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
         .model => |id| try std.fmt.allocPrint(a, "Save model {s}/{s} as a startup default?", .{ provider, id }),
         .scope => |items| try std.fmt.allocPrint(a, "Save an ordered startup cycle of {d} {s} models?", .{ items.len, provider }),
         .thinking => |level| try std.fmt.allocPrint(a, "Save startup thinking guidance: {s}?", .{level}),
+        .model_thinking => |item| if (item.level) |level|
+            try std.fmt.allocPrint(a, "Save thinking {s} for {s}/{s}?", .{ level, provider, item.id })
+        else
+            try std.fmt.allocPrint(a, "Reset saved thinking for {s}/{s}?", .{ provider, item.id }),
+        .theme => |name| if (name) |theme|
+            try std.fmt.allocPrint(a, "Save startup theme: {s}?", .{theme})
+        else
+            "Use the default startup color theme?",
     };
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
     const confirm = try selectFlat(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;

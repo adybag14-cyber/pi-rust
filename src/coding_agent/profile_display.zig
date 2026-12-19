@@ -106,6 +106,8 @@ pub const StartupChoice = union(enum) {
     model: []const u8,
     scope: []const ScopeEntry,
     thinking: []const u8,
+    model_thinking: struct { id: []const u8, level: ?[]const u8 },
+    theme: ?[]const u8,
 };
 
 pub const Snapshot = struct {
@@ -168,17 +170,51 @@ pub const Snapshot = struct {
     pub fn saveStartup(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, choice: StartupChoice) !bool {
         var document = try parse(a, self.original orelse "{}");
         const object = &document.object;
-        const key: []const u8 = switch (choice) {
-            .model => "defaultModel",
-            .scope => "enabledModels",
-            .thinking => "defaultThinkingLevel",
-        };
-        if (choice != .thinking) {
+        if (choice == .model or choice == .scope or choice == .model_thinking) {
             const pinned = object.get("defaultProvider") orelse object.get("provider") orelse return error.ProfileProviderNotPinned;
             if (pinned != .string or !std.mem.eql(u8, pinned.string, provider))
                 return error.ProfileProviderNotPinned;
         }
+        if (choice == .model_thinking) {
+            const selected = choice.model_thinking;
+            try checkModel(available, provider, selected.id);
+            const name = try std.fmt.allocPrint(a, "{s}/{s}", .{ provider, selected.id });
+            const existing = object.getPtr("modelThinkingLevels");
+            const level = selected.level orelse {
+                const node = existing orelse return false;
+                if (node.* != .object) return error.InvalidProfileDisplaySection;
+                if (!node.object.orderedRemove(name)) return false;
+                return self.writeDocument(io, a, document);
+            };
+            const replacement: Value = .{ .string = try resources.thinkingLevel(level) };
+            const node = existing orelse try sectionObject(a, object, "modelThinkingLevels");
+            if (node.* != .object) return error.InvalidProfileDisplaySection;
+            if (node.object.get(name)) |old| {
+                if (equal(old, replacement)) return false;
+            } else if (node.object.count() >= @import("settings.zig").max_model_preferences)
+                return error.ProfileModelPreferenceLimit;
+            try node.object.put(a, name, replacement);
+            return self.writeDocument(io, a, document);
+        }
+        if (choice == .theme and choice.theme == null) {
+            if (!object.orderedRemove("theme")) return false;
+            return self.writeDocument(io, a, document);
+        }
+        const key: []const u8 = switch (choice) {
+            .model => "defaultModel",
+            .scope => "enabledModels",
+            .thinking => "defaultThinkingLevel",
+            .theme => "theme",
+            .model_thinking => unreachable,
+        };
         const replacement: Value = switch (choice) {
+            .model_thinking => unreachable,
+            .theme => |maybe| value: {
+                const name = maybe orelse unreachable;
+                if (!std.mem.eql(u8, name, "dark") and !std.mem.eql(u8, name, "light"))
+                    return error.UnavailableStartupTheme;
+                break :value .{ .string = name };
+            },
             .model => |id| value: {
                 try checkModel(available, provider, id);
                 break :value .{ .string = id };
@@ -241,6 +277,12 @@ pub const Snapshot = struct {
         return true;
     }
 };
+
+fn sectionObject(a: Allocator, parent: *std.json.ObjectMap, section: []const u8) !*Value {
+    const entry = try parent.getOrPut(a, section);
+    if (!entry.found_existing) entry.value_ptr.* = .{ .object = .empty };
+    return entry.value_ptr;
+}
 
 fn checkModel(available: []const models.Model, provider: []const u8, id: []const u8) !void {
     try models.validateId(id);
@@ -450,6 +492,51 @@ test "profile presets support full numeric ranges and reflect the saved value wi
     const cleared = try Snapshot.open(a, io, root);
     try t.expectEqual(@as(usize, 0), try cleared.currentChoice(a, .wheel));
     try t.expect((try parse(a, cleared.original.?)).object.get("fullscreenWheelScrollLines") == null);
+}
+
+test "model-specific thinking and built-in startup theme save and reset independently" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const catalog: []const models.Model = &.{
+        .{ .provider = "mock", .id = "a", .name = "A" },
+        .{ .provider = "mock", .id = "b", .name = "B" },
+    };
+    const initial = "{\"defaultProvider\":\"mock\",\"defaultThinkingLevel\":\"medium\",\"modelThinkingLevels\":{\"mock/b\":\"low\",\"elsewhere/a\":\"off\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = initial });
+    const before = try Snapshot.open(a, io, root);
+    try t.expectError(error.UnavailableStartupTheme, before.saveStartup(a, io, "", &.{}, .{ .theme = "../external" }));
+    try t.expectError(error.InvalidThinkingLevel, before.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = "bogus" } }));
+    try t.expectError(error.ProfileProviderNotPinned, before.saveStartup(a, io, "other", catalog, .{ .model_thinking = .{ .id = "a", .level = "off" } }));
+    try t.expectEqualStrings(initial, (try Snapshot.open(a, io, root)).original.?);
+    try t.expect(try before.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = "high" } }));
+    const chosen = try Snapshot.open(a, io, root);
+    try t.expect(!(try chosen.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = "high" } })));
+    try t.expect(try chosen.saveStartup(a, io, "", &.{}, .{ .theme = "light" }));
+    const saved = try Snapshot.open(a, io, root);
+    var s = try config.parse(a, saved.original.?);
+    defer s.deinit(a);
+    try t.expectEqualStrings("high", s.preference("mock", "a").thinking.?);
+    try t.expectEqualStrings("low", s.preference("mock", "b").thinking.?);
+    try t.expectEqualStrings("off", s.preference("elsewhere", "a").thinking.?);
+    try t.expectEqualStrings("medium", s.thinking.?);
+    try t.expectEqualStrings("light", s.theme.?);
+    try t.expect(try saved.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = null } }));
+    const reset = try Snapshot.open(a, io, root);
+    try t.expect(try reset.saveStartup(a, io, "", &.{}, .{ .theme = null }));
+    var final = try config.parse(a, (try Snapshot.open(a, io, root)).original.?);
+    defer final.deinit(a);
+    try t.expect(final.preference("mock", "a").thinking == null);
+    try t.expect(final.theme == null);
+    try t.expectEqualStrings("low", final.preference("mock", "b").thinking.?);
+    try t.expectEqualStrings("medium", final.thinking.?);
 }
 
 test "startup choices store an exact ordered scope without changing the provider or settings boundaries" {

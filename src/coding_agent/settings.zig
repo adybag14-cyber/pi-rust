@@ -18,7 +18,7 @@ pub const ModelPreference = struct {
     keep_recent_tokens: ?usize = null,
 };
 
-const max_model_preferences = 512;
+pub const max_model_preferences = 512;
 
 pub const QuietStartup = enum { full, header, quiet };
 pub const NoticeSettings = @import("notices.zig").Preferences;

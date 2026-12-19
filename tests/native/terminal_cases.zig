@@ -50,6 +50,7 @@ pub const cases = .{
     .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
     .{ "test_fullscreen_profile_display_defaults_select_and_retain_an_exact_wheel_range_value", displayExactRange },
     .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
+    .{ "test_startup_profile_persists_independent_per_model_thinking_and_theme", modelThinkingAndTheme },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
@@ -2137,6 +2138,44 @@ fn confirmedStartupChoice(ctx: *Case) !void {
             try std.testing.expect(file.object.get("untouched").?.bool);
         }
     }
+}
+
+fn modelThinkingAndTheme(ctx: *Case) !void {
+    const initial = "{\"defaultProvider\":\"openai\",\"defaultThinkingLevel\":\"medium\",\"modelThinkingLevels\":{\"openai/gpt-4o-mini\":\"minimal\"}}";
+    try ctx.write("agent/settings.json", initial);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const Loopback = @import("loopback.zig");
+    var fixture: Loopback = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .fixture_url = endpoint,
+        .no_session = true,
+        .flags = &.{ "--model", "gpt-4o", "--thinking", "high" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "save thinking for the current model\r" },
+            .{ .wait_for = .{ .saw = "Save thinking high for openai/gpt-4o?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "startup color theme\r" },
+            .{ .wait_for = .{ .saw = "Choose a startup color theme" }, .keys = "light\r" },
+            .{ .wait_for = .{ .saw = "Save startup theme: light?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "Startup choice saved to your user profile."));
+    try std.testing.expectEqual(@as(usize, 0), (try fixture.finish()).len);
+    const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    try std.testing.expectEqualStrings("openai", file.object.get("defaultProvider").?.string);
+    try std.testing.expectEqualStrings("light", file.object.get("theme").?.string);
+    try std.testing.expectEqualStrings("medium", file.object.get("defaultThinkingLevel").?.string);
+    const levels = file.object.get("modelThinkingLevels").?.object;
+    try std.testing.expectEqualStrings("high", levels.get("openai/gpt-4o").?.string);
+    try std.testing.expectEqualStrings("minimal", levels.get("openai/gpt-4o-mini").?.string);
 }
 
 fn modelStartupSaveKeys(ctx: *Case) !void {
