@@ -127,7 +127,7 @@ pub const Package = struct {
     /// untyped or unexpected request must still take the existing loader.
     pub fn mayContribute(self: Package, category: Category, selected: ?[]const []const u8) bool {
         const members = selected orelse return true;
-        const limit = if (category == .skills) max_skill_members else max_prompt_members;
+        const limit: usize = if (category == .skills) max_skill_members else max_prompt_members;
         if (members.len > limit) return true;
         const excluded = self.exclusions(category);
         for (members) |entry| {

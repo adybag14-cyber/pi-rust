@@ -401,9 +401,9 @@ pub fn load(gpa: Allocator, io: Io, base: []const u8, kind: Kind, budget: usize)
     return scope.files(gpa, kind, budget);
 }
 
-fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, value: std.json.Value) ![]File {
-    if (value != .object) return error.InvalidSettings;
-    const list = value.object.get(kind.key()) orelse return &.{};
+fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, settings_value: std.json.Value) ![]File {
+    if (settings_value != .object) return error.InvalidSettings;
+    const list = settings_value.object.get(kind.key()) orelse return &.{};
     if (list != .array or list.array.items.len > max_configured) return kind.invalidList();
 
     var rules: [max_configured]Rule = undefined;
