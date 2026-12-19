@@ -76,6 +76,73 @@ fn pathValid(path: []const u8, suffix: []const u8) bool {
     return true;
 }
 
+const Rule = struct {
+    action: enum { allow_exact, deny_exact, deny_pattern },
+    path: []const u8,
+};
+
+fn sameName(left: []const u8, right: []const u8) bool {
+    return if (@import("builtin").os.tag == .windows)
+        std.ascii.eqlIgnoreCase(left, right)
+    else
+        std.mem.eql(u8, left, right);
+}
+
+/// Only one final-name wildcard component, with at most one star. Matching
+/// never enumerates new roots, descends directories or invokes a shell.
+fn filterPatternValid(pattern: []const u8) bool {
+    if (pattern.len == 0 or pattern.len > 384) return false;
+    const cut = std.mem.lastIndexOfScalar(u8, pattern, '/');
+    if (cut) |end| if (!pathValid(pattern[0..end], "")) return false;
+    const leaf = if (cut) |end| pattern[end + 1 ..] else pattern;
+    if (leaf.len == 0 or leaf.len > 96 or leaf[leaf.len - 1] == '.') return false;
+    if (!std.ascii.isAlphanumeric(leaf[0]) and leaf[0] != '*' and leaf[0] != '?') return false;
+    if (std.mem.count(u8, leaf, "*") > 1) return false;
+    for (leaf) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.*?", byte) == null) return false;
+    }
+    return true;
+}
+
+fn matchFixed(pattern: []const u8, name: []const u8) bool {
+    if (pattern.len != name.len) return false;
+    for (pattern, name) |rule, byte| {
+        if (rule == '?') continue;
+        if (rule != byte and (@import("builtin").os.tag != .windows or std.ascii.toLower(rule) != std.ascii.toLower(byte))) return false;
+    }
+    return true;
+}
+
+fn filterMatches(pattern: []const u8, path: []const u8) bool {
+    const plan_end = if (std.mem.lastIndexOfScalar(u8, pattern, '/')) |index| index + 1 else 0;
+    const path_end = if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| index + 1 else 0;
+    if (!sameName(pattern[0..plan_end], path[0..path_end])) return false;
+    const plan = pattern[plan_end..];
+    const leaf = path[path_end..];
+    if (std.mem.indexOfScalar(u8, plan, '*')) |star| {
+        const suffix = plan[star + 1 ..];
+        if (leaf.len < star + suffix.len) return false;
+        return matchFixed(plan[0..star], leaf[0..star]) and matchFixed(suffix, leaf[leaf.len - suffix.len ..]);
+    }
+    return matchFixed(plan, leaf);
+}
+
+fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool {
+    var listed: ?bool = null;
+    var pattern_excluded = false;
+    for (rules) |rule| switch (rule.action) {
+        .allow_exact, .deny_exact => {
+            if (sameName(rule.path, canonical_relative_file)) listed = rule.action == .allow_exact;
+        },
+        .deny_pattern => {
+            pattern_excluded = pattern_excluded or filterMatches(rule.path, canonical_relative_file);
+        },
+    };
+    // The last exact decision outranks exclusions, but cannot add a new
+    // candidate: this helper is called only for an already declared file.
+    return listed orelse !pattern_excluded;
+}
+
 /// Open the same ordinary file that is read. Neither directory hops nor
 /// the leaf are followed, and a descriptor is checked before reading.
 fn readConfigured(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {
@@ -106,6 +173,7 @@ const Collector = struct {
     kind: Kind,
     limit: usize,
     remaining: usize = 2 * 1024 * 1024,
+    rules: []const Rule = &.{},
     files: std.ArrayList(File) = .empty,
 
     fn discard(self: *Collector) void {
@@ -116,7 +184,8 @@ const Collector = struct {
         self.files.deinit(self.gpa);
     }
 
-    fn append(self: *Collector, dir: Io.Dir, base: []const u8, leaf: []const u8, optional: bool) !void {
+    fn append(self: *Collector, dir: Io.Dir, base: []const u8, leaf: []const u8, logical: []const u8, optional: bool) !void {
+        if (!allowedByRules(self.rules, logical)) return;
         const full = try std.fs.path.join(self.gpa, &.{ base, leaf });
         errdefer self.gpa.free(full);
         for (self.files.items) |file| {
@@ -141,13 +210,13 @@ const Collector = struct {
         self.remaining -= bytes.len;
     }
 
-    fn declared(self: *Collector, dir: Io.Dir, base: []const u8, relative: []const u8) anyerror!void {
+    fn declared(self: *Collector, dir: Io.Dir, base: []const u8, relative: []const u8, logical: []const u8) anyerror!void {
         if (std.mem.indexOfScalar(u8, relative, '/')) |cut| {
             const next = try dir.openDir(self.io, relative[0..cut], .{ .follow_symlinks = false });
             defer next.close(self.io);
             const full = try std.fs.path.join(self.gpa, &.{ base, relative[0..cut] });
             defer self.gpa.free(full);
-            return self.declared(next, full, relative[cut + 1 ..]);
+            return self.declared(next, full, relative[cut + 1 ..], logical);
         }
         const entry = dir.statFile(self.io, relative, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return error.ConfiguredResourceMissing,
@@ -156,14 +225,14 @@ const Collector = struct {
         switch (entry.kind) {
             .file => {
                 if (!std.mem.endsWith(u8, relative, self.kind.extension())) return self.kind.invalidPath();
-                try self.append(dir, base, relative, false);
+                try self.append(dir, base, relative, logical, false);
             },
             .directory => {
                 var children = try dir.openDir(self.io, relative, .{ .follow_symlinks = false, .iterate = true });
                 defer children.close(self.io);
                 const full = try std.fs.path.join(self.gpa, &.{ base, relative });
                 defer self.gpa.free(full);
-                try self.scan(children, full);
+                try self.scan(children, full, logical);
             },
             else => return error.ConfiguredResourceNotOrdinaryFile,
         }
@@ -178,7 +247,7 @@ const Collector = struct {
         }
     };
 
-    fn scan(self: *Collector, directory: Io.Dir, base: []const u8) !void {
+    fn scan(self: *Collector, directory: Io.Dir, base: []const u8, logical_base: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -196,21 +265,24 @@ const Collector = struct {
         std.mem.sortUnstable(Candidate, candidates.items, {}, Candidate.less);
         for (candidates.items) |child| {
             if (child.directory) {
+                const logical = if (self.rules.len == 0) "" else try std.fmt.allocPrint(a, "{s}/{s}/SKILL.md", .{ logical_base, child.name });
+                if (!allowedByRules(self.rules, logical)) continue;
                 const next = try directory.openDir(self.io, child.name, .{ .follow_symlinks = false });
                 defer next.close(self.io);
                 const full = try std.fs.path.join(a, &.{ base, child.name });
                 // Only the conventional leaf is inspected. No recursion,
                 // links, executable manifests, or Markdown side files.
-                try self.append(next, full, "SKILL.md", true);
+                try self.append(next, full, "SKILL.md", logical, true);
             } else {
-                try self.append(directory, base, child.name, false);
+                const logical = if (self.rules.len == 0) "" else try std.fmt.allocPrint(a, "{s}/{s}", .{ logical_base, child.name });
+                try self.append(directory, base, child.name, logical, false);
             }
         }
     }
 };
 
-/// A bounded list of ordinary files and explicitly named subdirectories
-/// inside one verified settings directory. No globs or external roots.
+/// Ordinary files and explicitly named subdirectories in one settings scope.
+/// Filters affect only that scope's already-declared ordinary candidates.
 pub fn load(gpa: Allocator, io: Io, base: []const u8, kind: Kind, budget: usize) ![]File {
     const dir = Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.SymLinkLoop => return &.{},
@@ -225,14 +297,48 @@ pub fn load(gpa: Allocator, io: Io, base: []const u8, kind: Kind, budget: usize)
     defer cfg.deinit();
     if (cfg.value != .object) return error.InvalidSettings;
     const list = cfg.value.object.get(kind.key()) orelse return &.{};
-    if (list != .array or list.array.items.len > @min(max_configured, budget)) return kind.invalidList();
+    if (list != .array or list.array.items.len > max_configured) return kind.invalidList();
 
-    var collector: Collector = .{ .gpa = gpa, .io = io, .kind = kind, .limit = @min(max_configured, budget) };
-    errdefer collector.discard();
+    var rules: [max_configured]Rule = undefined;
+    var roots: [max_configured][]const u8 = undefined;
+    var total: usize = 0;
+    var declared_roots: usize = 0;
+    // Validate the whole lexical plan before opening any declared resource.
     for (list.array.items) |item| {
-        if (item != .string or !pathValid(item.string, "")) return kind.invalidPath();
-        try collector.declared(dir, base, item.string);
+        if (item != .string or item.string.len == 0) return kind.invalidPath();
+        const value = item.string;
+        switch (value[0]) {
+            '!', '+', '-' => {
+                const path = value[1..];
+                switch (value[0]) {
+                    '!' => if (!filterPatternValid(path)) return kind.invalidPath(),
+                    '+', '-' => if (!pathValid(path, kind.extension())) return kind.invalidPath(),
+                    else => unreachable,
+                }
+                rules[total] = .{
+                    .action = switch (value[0]) {
+                        '!' => .deny_pattern,
+                        '+' => .allow_exact,
+                        '-' => .deny_exact,
+                        else => unreachable,
+                    },
+                    .path = path,
+                };
+                total += 1;
+            },
+            else => {
+                if (!pathValid(value, "")) return kind.invalidPath();
+                roots[declared_roots] = value;
+                declared_roots += 1;
+            },
+        }
     }
+    const limit = @min(max_configured, budget);
+    if (declared_roots > limit) return kind.invalidList();
+    var collector: Collector = .{ .gpa = gpa, .io = io, .kind = kind, .limit = limit, .rules = rules[0..total] };
+    errdefer collector.discard();
+    for (roots[0..declared_roots]) |root| try collector.declared(dir, base, root, root);
+
     return collector.files.toOwnedSlice(gpa);
 }
 
@@ -282,6 +388,77 @@ test "declared resource directories are bounded, nonrecursive and deterministic"
     try t.expectError(error.InvalidConfiguredThemeList, load(t.allocator, io, root, .theme, 1));
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"themes\":[\"palette/bad.md\"]}" });
     try t.expectError(error.InvalidConfiguredThemePath, load(t.allocator, io, root, .theme, 4));
+}
+
+test "resource filters cannot cross relative components or expand declared roots" {
+    const t = std.testing;
+    for ([_][]const u8{ "notes/*.md", "notes/rev?ew*.md", "skills/review/SKILL.md", "*.json" }) |pattern| {
+        try t.expect(filterPatternValid(pattern));
+    }
+    for ([_][]const u8{ "", "/notes/*.md", "./notes/*.md", "../*.md", "notes/**/*.md", "notes/*/a.md", "a//*.md", "x\\*.md", "?.md.", "a[bc].md", "a{b,c}.md", "a**.md" }) |pattern| {
+        try t.expect(!filterPatternValid(pattern));
+    }
+    try t.expect(filterMatches("notes/rev?e*.md", "notes/review.md"));
+    try t.expect(filterMatches("notes/*.md", "notes/a.md"));
+    try t.expect(!filterMatches("notes/*.md", "notes/nested/a.md"));
+    try t.expect(!filterMatches("notes/*.md", "a.md"));
+    try t.expect(!filterMatches("note?.md", "note.md"));
+    try t.expect(!filterMatches("notes/a*.md", "notes/other.md"));
+
+    const plan: []const Rule = &.{
+        .{ .action = .allow_exact, .path = "notes/a.md" },
+        .{ .action = .deny_pattern, .path = "notes/*.md" },
+        .{ .action = .deny_exact, .path = "notes/b.md" },
+    };
+    try t.expect(allowedByRules(plan, "notes/a.md"));
+    try t.expect(!allowedByRules(plan, "notes/b.md"));
+    try t.expect(!allowedByRules(plan, "notes/c.md"));
+    try t.expect(allowedByRules(plan, "separate/c.md"));
+    try t.expect(!allowedByRules(&.{
+        .{ .action = .allow_exact, .path = "notes/a.md" },
+        .{ .action = .deny_exact, .path = "notes/a.md" },
+    }, "notes/a.md"));
+}
+
+test "settings resource filters run before reads and do not grant new discovery" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.createDirPath(io, "notes/nested");
+    try tmp.dir.createDirPath(io, "palettes");
+    try tmp.dir.createDirPath(io, "skills/review");
+    try tmp.dir.createDirPath(io, "skills/skip");
+    const oversized = try t.allocator.alloc(u8, Kind.prompt.fileLimit() + 1);
+    defer t.allocator.free(oversized);
+    @memset(oversized, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes/hidden.md", .data = oversized });
+    for ([_][]const u8{
+        "notes/kept.md", "notes/nested/extra.md", "unlisted.md",
+        "palettes/on.json", "palettes/off.json",
+        "skills/review/SKILL.md", "skills/skip/SKILL.md",
+    }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = name });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"prompts\":[\"notes\",\"!notes/*.md\",\"+notes/kept.md\",\"+notes/nested/extra.md\",\"+unlisted.md\"]," ++
+            "\"themes\":[\"palettes\",\"-palettes/off.json\"],\"skills\":[\"skills\",\"!skills/skip/*.md\"]}",
+    });
+    const prompts = try load(t.allocator, io, root, .prompt, 1);
+    defer deinit(t.allocator, prompts);
+    try t.expectEqual(@as(usize, 1), prompts.len);
+    try t.expectEqualStrings("notes/kept.md", prompts[0].bytes);
+    const themes = try load(t.allocator, io, root, .theme, 1);
+    defer deinit(t.allocator, themes);
+    try t.expectEqual(@as(usize, 1), themes.len);
+    try t.expectEqualStrings("palettes/on.json", themes[0].bytes);
+    const skills = try load(t.allocator, io, root, .skill, 1);
+    defer deinit(t.allocator, skills);
+    try t.expectEqual(@as(usize, 1), skills.len);
+    try t.expectEqualStrings("skills/review/SKILL.md", skills[0].bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"prompts\":[\"notes\",\"!notes/*/*\"]}" });
+    try t.expectError(error.InvalidConfiguredPromptPath, load(t.allocator, io, root, .prompt, 4));
 }
 
 test "configured theme paths use exact JSON files and no patterns" {
