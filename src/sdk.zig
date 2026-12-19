@@ -209,12 +209,46 @@ pub const ModelIdentity = struct {
     }
 };
 
+const ScopeStamp = enum(u64) { _ };
+
+const ScopeStampIssuer = struct {
+    next: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+
+    fn issue(self: *ScopeStampIssuer) ?ScopeStamp {
+        const limit = std.math.maxInt(u64);
+        var number = self.next.load(.monotonic);
+        while (number < limit) {
+            if (self.next.cmpxchgStrong(number, number + 1, .monotonic, .monotonic)) |observed| {
+                number = observed;
+                continue;
+            }
+            return @enumFromInt(number);
+        }
+        return null;
+    }
+};
+
+var scope_stamp_issuer: ScopeStampIssuer = .{};
+
+/// Display rows remain owned after scope replacement; old rows cannot bind a model.
+pub const ScopedModelSnapshot = struct {
+    rows: []const ModelIdentity,
+    stamp: ScopeStamp,
+    memory: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *ScopedModelSnapshot) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const CycleDirection = enum { next, previous };
 
 const Scope = struct {
     memory: std.heap.ArenaAllocator,
     models: []const Model,
     ids: []const ModelIdentity,
+    stamp: ?ScopeStamp = null,
 
     fn init(a: Allocator, requested: []const Model) !Scope {
         if (requested.len > 64) return error.TooManyModels;
@@ -1500,6 +1534,20 @@ pub const AgentSession = struct {
         return self.queue.discardPendingLane(kind);
     }
 
+    /// Move only pending drafts to the other lane's tail between turns. No
+    /// text or attachments are copied out or returned.
+    pub fn movePendingLane(self: *AgentSession, from: QueueKind, to: QueueKind) !usize {
+        if (self.running) return error.AgentBusy;
+        return self.queue.movePendingLane(from, to);
+    }
+
+    /// Take only the selected lane's first draft while idle. Null means empty;
+    /// an attachment-bearing head is never skipped. Free text with allocator.
+    pub fn takeFrontPendingTextDraft(self: *AgentSession, allocator: Allocator, kind: QueueKind) !?[]u8 {
+        if (self.running) return error.AgentBusy;
+        return self.queue.takeFrontTextDraft(allocator, kind);
+    }
+
     pub fn abort(self: *AgentSession) bool {
         return self.queue.abort();
     }
@@ -1864,7 +1912,8 @@ pub const AgentSession = struct {
     /// keeps the clients alive; all descriptors and rate tiers are copied.
     pub fn setScopedModels(self: *AgentSession, models: []const Model) !void {
         try self.ensureSwitchable();
-        const next = if (models.len == 0) null else try Scope.init(self.gpa, models);
+        var next: ?Scope = if (models.len == 0) null else try Scope.init(self.gpa, models);
+        if (next) |*scope| scope.stamp = scope_stamp_issuer.issue();
         if (self.scope) |*old| old.memory.deinit();
         self.scope = next;
     }
@@ -1872,6 +1921,26 @@ pub const AgentSession = struct {
     /// Borrowed until scope replacement or deinit. Never exposes callbacks.
     pub fn getScopedModels(self: *const AgentSession) []const ModelIdentity {
         return if (self.scope) |scope| scope.ids else &.{};
+    }
+
+    /// Copy the registered public identities only, with no client or pricing data.
+    /// Capture and selection both use the usual single owner of this session.
+    pub fn snapshotScopedModels(self: *const AgentSession, allocator: Allocator) !ScopedModelSnapshot {
+        if (self.running) return error.AgentBusy;
+        const scope = self.scope orelse return error.NoScopedModels;
+        const stamp = scope.stamp orelse return error.ScopedModelSnapshotsExhausted;
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const rows = try a.alloc(ModelIdentity, scope.ids.len);
+        for (rows, scope.ids) |*row, source| {
+            row.* = .{
+                .provider = try a.dupe(u8, source.provider),
+                .model = try a.dupe(u8, source.model),
+                .api = try a.dupe(u8, source.api),
+            };
+        }
+        return .{ .rows = rows, .stamp = stamp, .memory = memory };
     }
 
     pub fn currentModel(self: *const AgentSession) ?ModelIdentity {
@@ -1893,6 +1962,18 @@ pub const AgentSession = struct {
             return self.currentModel().?;
         }
         return error.UnknownScopedModel;
+    }
+
+    /// Resolve one captured row only while the same owner scope is current.
+    pub fn selectScopedModelFromSnapshot(self: *AgentSession, snapshot: *const ScopedModelSnapshot, index: usize) !ModelIdentity {
+        try self.ensureSwitchable();
+        const scope = self.scope orelse return error.StaleScopedModelSnapshot;
+        const stamp = scope.stamp orelse return error.StaleScopedModelSnapshot;
+        if (stamp != snapshot.stamp) return error.StaleScopedModelSnapshot;
+        if (index >= snapshot.rows.len or index >= scope.ids.len) return error.InvalidScopedModelRow;
+        const requested = scope.ids[index];
+        if (!requested.eql(snapshot.rows[index])) return error.StaleScopedModelSnapshot;
+        return self.selectScopedModel(requested);
     }
 
     /// Switch only to a client explicitly supplied by the owner. Returns
@@ -3089,6 +3170,196 @@ test "SDK discards one pending lane without revoking an already claimed batch" {
     try t.expect(live.store.path == null);
 }
 
+test "SDK moves idle pending drafts in FIFO order without copying payloads or losing them on failure" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var failures = t.FailingAllocator.init(a, .{});
+    var live = try createAgentSession(failures.allocator(), t.io, .{
+        .client = mock.client(),
+        .id = "fictional-lane-move",
+        .allow_images = true,
+    });
+    defer live.deinit();
+
+    live.setQueueMode(.steer, .@"one-at-a-time");
+    live.setQueueMode(.followUp, .all);
+    var claimed: ?agent.inbox.Batch = null;
+    defer if (claimed) |batch| batch.deinit();
+    var destination_count: usize = undefined;
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        live.queue.begin(1);
+        defer live.queue.finish();
+        const image = "GIF89a0000";
+        try live.queueInput(.steer, .{ .text = "claimed fixture", .images = &.{image} });
+        claimed = (try live.queue.pop(false)) orelse return error.MissingClaimedFixture;
+        try live.followUp("destination first");
+        try live.followUp("destination second");
+        destination_count = live.queue.follow.pending.capacity;
+        if (destination_count < 2 or destination_count > 62) return error.UnexpectedFixtureCapacity;
+        while (live.queue.follow.pending.items.len < destination_count) try live.followUp("destination tail");
+
+        try live.steer("moved plain");
+        try live.queueInput(.steer, .{ .text = "moved image", .images = &.{image} });
+        while (live.pending() < 64) try live.steer("moved tail");
+        try t.expectError(error.QueueFull, live.followUp("outside the shared admission cap"));
+        const while_running = live.inspectPendingQueue(null).?;
+        try t.expectError(error.AgentBusy, live.movePendingLane(.steer, .followUp));
+        try t.expect(live.inspectPendingQueue(while_running.revision) == null);
+    }
+    const delivery = claimed orelse return error.MissingClaimedFixture;
+    const delivery_images = delivery.items[0].images.ptr;
+    const before = live.inspectPendingQueue(null).?;
+    const before_bytes = live.queue.bytes;
+    const destination_ptr = live.queue.follow.pending.items.ptr;
+    const destination_first = live.queue.follow.pending.items[0].text.ptr;
+    const plain = live.queue.steering.pending.items[0].text.ptr;
+    const pictured = live.queue.steering.pending.items[1];
+    const moved_count = 64 - destination_count;
+    try t.expectEqual(@as(usize, 64), live.pending());
+    try t.expectEqual(destination_count, before.follow_up.text_only);
+    try t.expectEqual(@as(usize, 1), before.steering.with_attachments);
+    try t.expect(!live.state().running and !live.queue.busy());
+
+    try t.expectError(error.SameQueueLane, live.movePendingLane(.steer, .steer));
+    {
+        const reset_alloc = failures.fail_index;
+        const reset_resize = failures.resize_fail_index;
+        failures.fail_index = failures.alloc_index;
+        failures.resize_fail_index = failures.resize_index;
+        defer {
+            failures.fail_index = reset_alloc;
+            failures.resize_fail_index = reset_resize;
+        }
+        try t.expectError(error.OutOfMemory, live.movePendingLane(.steer, .followUp));
+    }
+    try t.expect(failures.has_induced_failure);
+    try t.expect(live.inspectPendingQueue(before.revision) == null);
+    try t.expect(live.queue.follow.pending.items.ptr == destination_ptr);
+    try t.expect(live.queue.steering.pending.items[1].images.ptr == pictured.images.ptr);
+    try t.expectEqual(before_bytes, live.queue.bytes);
+
+    try t.expectEqual(moved_count, try live.movePendingLane(.steer, .followUp));
+    const after = live.inspectPendingQueue(before.revision).?;
+    try t.expectEqual(before.revision + 1, after.revision);
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 0, .with_attachments = 0 }, after.steering);
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 63, .with_attachments = 1 }, after.follow_up);
+    try t.expectEqual(@as(usize, 64), live.pending());
+    try t.expectEqual(before_bytes, live.queue.bytes);
+    const received = live.queue.follow.pending.items;
+    try t.expect(received[0].text.ptr == destination_first);
+    try t.expectEqualStrings("destination first", received[0].text);
+    try t.expectEqualStrings("destination second", received[1].text);
+    for (received[2..destination_count]) |item| try t.expectEqualStrings("destination tail", item.text);
+    try t.expect(received[destination_count].text.ptr == plain);
+    try t.expectEqualStrings("moved plain", received[destination_count].text);
+    try t.expectEqualStrings("moved image", received[destination_count + 1].text);
+    try t.expect(received[destination_count + 1].images.ptr == pictured.images.ptr);
+    for (received[destination_count + 2 ..]) |item| try t.expectEqualStrings("moved tail", item.text);
+    try t.expectEqualStrings("claimed fixture", delivery.items[0].text);
+    try t.expect(delivery.items[0].images.ptr == delivery_images);
+    try t.expectEqual(@as(usize, 1), delivery.items[0].images.len);
+    try t.expectEqual(.@"one-at-a-time", live.queueMode(.steer));
+    try t.expectEqual(.all, live.queueMode(.followUp));
+    try t.expect(!live.queue.aborted() and !live.isRetrying());
+
+    try t.expectEqual(@as(usize, 0), try live.movePendingLane(.steer, .followUp));
+    try t.expect(live.inspectPendingQueue(after.revision) == null);
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expect(live.store.path == null);
+}
+
+test "SDK takes only the idle plaintext head and refuses to bypass an attachment or failed copy" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-front-take",
+        .allow_images = true,
+    });
+    defer live.deinit();
+    live.setQueueMode(.steer, .@"one-at-a-time");
+    live.setQueueMode(.followUp, .all);
+
+    var claim: ?agent.inbox.Batch = null;
+    defer if (claim) |batch| batch.deinit();
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        live.queue.begin(1);
+        defer live.queue.finish();
+        const image = "GIF89a0000";
+        try live.queueInput(.steer, .{ .text = "claimed fixture", .images = &.{image} });
+        claim = (try live.queue.pop(false)) orelse return error.MissingClaimedFixture;
+        try live.steer("first editable");
+        try live.queueInput(.steer, .{ .text = "picture stays first later", .images = &.{image} });
+        try live.steer("later text");
+        try live.followUp("other lane");
+        const active = live.inspectPendingQueue(null).?;
+        try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraft(a, .steer));
+        try t.expect(live.inspectPendingQueue(active.revision) == null);
+    }
+
+    const held = claim orelse return error.MissingClaimedFixture;
+    const held_images = held.items[0].images.ptr;
+    const before = live.inspectPendingQueue(null).?;
+    const bytes_before = live.queue.bytes;
+    const source_text = live.queue.steering.pending.items[0].text.ptr;
+    const picture_images = live.queue.steering.pending.items[1].images.ptr;
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 2, .with_attachments = 1 }, before.steering);
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 1, .with_attachments = 0 }, before.follow_up);
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, live.takeFrontPendingTextDraft(failing.allocator(), .steer));
+    try t.expect(failing.has_induced_failure);
+    try t.expect(live.inspectPendingQueue(before.revision) == null);
+    try t.expectEqual(bytes_before, live.queue.bytes);
+    try t.expect(live.queue.steering.pending.items[0].text.ptr == source_text);
+
+    const first = (try live.takeFrontPendingTextDraft(a, .steer)) orelse return error.MissingTextDraft;
+    defer a.free(first);
+    try t.expectEqualStrings("first editable", first);
+    try t.expect(first.ptr != source_text);
+    const after_first = live.inspectPendingQueue(before.revision).?;
+    try t.expectEqual(before.revision + 1, after_first.revision);
+    try t.expectEqual(bytes_before - first.len, live.queue.bytes);
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 1, .with_attachments = 1 }, after_first.steering);
+    try t.expectEqualDeep(before.follow_up, after_first.follow_up);
+
+    try t.expectError(error.PendingDraftHasAttachments, live.takeFrontPendingTextDraft(failing.allocator(), .steer));
+    try t.expect(live.inspectPendingQueue(after_first.revision) == null);
+    try t.expectEqual(bytes_before - first.len, live.queue.bytes);
+    try t.expectEqualStrings("picture stays first later", live.queue.steering.pending.items[0].text);
+    try t.expect(live.queue.steering.pending.items[0].images.ptr == picture_images);
+    try t.expectEqualStrings("later text", live.queue.steering.pending.items[1].text);
+
+    const other = (try live.takeFrontPendingTextDraft(a, .followUp)) orelse return error.MissingTextDraft;
+    defer a.free(other);
+    try t.expectEqualStrings("other lane", other);
+    const after_other = live.inspectPendingQueue(after_first.revision).?;
+    try t.expectEqual(after_first.revision + 1, after_other.revision);
+    try t.expectEqualDeep(after_first.steering, after_other.steering);
+    try t.expectEqual(bytes_before - first.len - other.len, live.queue.bytes);
+    try t.expect(try live.takeFrontPendingTextDraft(failing.allocator(), .followUp) == null);
+    try t.expect(live.inspectPendingQueue(after_other.revision) == null);
+    try t.expectEqualStrings("first editable", first);
+    try t.expectEqualStrings("claimed fixture", held.items[0].text);
+    try t.expect(held.items[0].images.ptr == held_images);
+    try t.expectEqual(.@"one-at-a-time", live.queueMode(.steer));
+    try t.expectEqual(.all, live.queueMode(.followUp));
+    try t.expect(!live.queue.busy() and !live.queue.aborted() and !live.isRetrying());
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expect(live.store.path == null);
+}
+
 test "SDK queue inventory reports lane and attachment counts without taking drafts" {
     const t = std.testing;
     const Fixture = struct {
@@ -4058,6 +4329,122 @@ test "SDK scoped clients are copied atomically and cycle without requests or wid
     try t.expectEqualStrings("right", report.groups[1].model.?);
     try t.expect(!report.groups[0].totals.usageComplete);
     try t.expect(report.groups[1].totals.cost == .null);
+}
+
+test "SDK owned model choices refuse stale and foreign scope generations" {
+    const t = std.testing;
+    const a = t.allocator;
+    var original = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer original.deinit(a);
+    var replacement = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer replacement.deinit(a);
+
+    var live = try createAgentSession(a, t.io, .{
+        .client = original.client(),
+        .id = "fixture-scope-choice-live",
+        .tools = &.{ .ls, .read },
+    });
+    defer live.deinit();
+    try live.setActiveTools(&.{.ls});
+    var other = try createAgentSession(a, t.io, .{
+        .client = replacement.client(),
+        .id = "fixture-scope-choice-other",
+    });
+    defer other.deinit();
+
+    const first: Model = .{
+        .client = original.client(),
+        .provider = "fictional",
+        .model = "shared",
+        .api = "mock-scope",
+        .model_window = 4096,
+        .thinking_level = "low",
+    };
+    const neighbor: Model = .{
+        .client = original.client(),
+        .provider = "fictional",
+        .model = "neighbor",
+        .api = "mock-scope",
+    };
+    var revised = first;
+    revised.client = replacement.client();
+    revised.model_window = 8192;
+    revised.thinking_level = "high";
+
+    try t.expectError(error.NoScopedModels, live.snapshotScopedModels(a));
+    try live.setScopedModels(&.{ neighbor, first });
+    try other.setScopedModels(&.{ neighbor, first });
+    var captured = try live.snapshotScopedModels(a);
+    defer captured.deinit();
+    try t.expectEqual(@as(usize, 2), captured.rows.len);
+    try t.expect(neighbor.identity().eql(captured.rows[0]));
+    try t.expect(first.identity().eql(captured.rows[1]));
+    try t.expect(captured.rows[1].model.ptr != live.getScopedModels()[1].model.ptr);
+
+    try t.expectError(error.StaleScopedModelSnapshot, other.selectScopedModelFromSnapshot(&captured, 1));
+    try t.expect(other.client.ptr == replacement.client().ptr);
+    try t.expectError(error.DuplicateModel, live.setScopedModels(&.{ revised, revised }));
+    try t.expect(first.identity().eql(try live.selectScopedModelFromSnapshot(&captured, 1)));
+    try t.expect(live.client.ptr == original.client().ptr);
+    try t.expectEqualStrings("low", live.state().thinking_level);
+
+    const stored = &live.store.session;
+    const tip = try stored.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "",
+        .continuation = "fictional owned marker",
+    });
+    const marker = stored.entry(tip).?.continuation.?.ptr;
+    stored.dirty = false;
+    try live.setScopedModels(&.{ neighbor, revised });
+    try t.expect(first.identity().eql(captured.rows[1]));
+    try t.expectError(error.StaleScopedModelSnapshot, live.selectScopedModelFromSnapshot(&captured, 1));
+    try t.expect(live.client.ptr == original.client().ptr);
+    try t.expect(stored.entry(tip).?.continuation.?.ptr == marker);
+
+    var current = try live.snapshotScopedModels(a);
+    defer current.deinit();
+    try t.expectError(error.InvalidScopedModelRow, live.selectScopedModelFromSnapshot(&current, current.rows.len));
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        try t.expectError(error.AgentBusy, live.snapshotScopedModels(a));
+        try t.expectError(error.AgentBusy, live.selectScopedModelFromSnapshot(&current, 1));
+    }
+    try live.queue.push(.followUp, "fictional pending", false);
+    try t.expectError(error.PendingMessages, live.selectScopedModelFromSnapshot(&current, 1));
+    try t.expectEqual(@as(usize, 1), live.pending());
+    try live.clearQueue();
+    try t.expect(stored.entry(tip).?.continuation.?.ptr == marker);
+
+    try t.expect(revised.identity().eql(try live.selectScopedModelFromSnapshot(&current, 1)));
+    try t.expect(live.client.ptr == replacement.client().ptr);
+    try t.expectEqualStrings("high", live.state().thinking_level);
+    try t.expectEqual(@as(?usize, 8192), live.config.compaction.model_window);
+    try t.expect(stored.entry(tip).?.continuation == null);
+    try t.expectEqualStrings(tip, live.state().active_leaf.?);
+    try t.expect(live.store.path == null and !stored.dirty);
+    try t.expectEqual(@as(usize, 2), live.getGrantedTools().count());
+    try t.expectEqual(@as(usize, 1), live.getActiveTools().count());
+    try t.expect(live.getActiveTools().contains(.ls));
+
+    try live.setScopedModels(&.{});
+    try t.expectError(error.NoScopedModels, live.snapshotScopedModels(a));
+    try t.expectError(error.StaleScopedModelSnapshot, live.selectScopedModelFromSnapshot(&current, 1));
+    try live.setScopedModels(&.{ neighbor, revised });
+    try t.expectError(error.StaleScopedModelSnapshot, live.selectScopedModelFromSnapshot(&current, 1));
+    try t.expectEqual(@as(usize, 0), original.index);
+    try t.expectEqual(@as(usize, 0), replacement.index);
+
+    const last = std.math.maxInt(u64) - 1;
+    var near: ScopeStampIssuer = .{ .next = std.atomic.Value(u64).init(last) };
+    try t.expectEqual(@as(u64, last), @intFromEnum(near.issue().?));
+    try t.expect(near.issue() == null);
+    try t.expect(near.issue() == null);
 }
 
 test "SDK selects the exact registered client tuple without widening model or tool scope" {
