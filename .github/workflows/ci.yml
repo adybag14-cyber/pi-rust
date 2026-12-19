@@ -59,13 +59,16 @@ jobs:
             [[ -s "$guard/python-invocation" ]]
             mv "$guard/python-invocation" "$guard/control-$name"
           done
-          zig build check -Doptimize=ReleaseSafe -j2 --summary all
+          source tests/native/no_node_ci.sh
+          guard_node_aliases "$PWD" check
+          zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version
           shopt -s nullglob dotglob
           install=(zig-out/bin/*)
           [[ "${#install[@]}" == 1 && "${install[0]}" == "zig-out/bin/pi$ext" ]]
           printf '%s\n' 'Python aliases blocked; no invocation during check; only Pi installed'
+          assert_node_not_invoked 'standard build, test and Pi invocation'
 
       - name: Verify the Python-free source archive and consumer
         shell: bash
@@ -75,7 +78,10 @@ jobs:
           directory="$(mktemp -d "$PWD/.zig-cache/source-archive.XXXXXX")"
           git log -1 --format='Qualified source archive: %H'
           git archive --format=tar HEAD | tar -xf - -C "$directory"
+          source "$directory/tests/native/no_node_ci.sh"
+          guard_node_aliases "$directory" consumer
           (
             cd "$directory/examples/consumer"
-            zig build -Doptimize=ReleaseSafe -j2 --summary all
+            zig build -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
           )
+          assert_node_not_invoked 'both source archive consumers'
