@@ -745,7 +745,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !settings.show_hardware_cursor }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -779,6 +779,7 @@ fn start(init: std.process.Init) !void {
                 .themes = &themes,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
+                .transcript_scrollbar = settings.transcript_scrollbar,
                 .keybindings_path = cli.keybindings,
             };
             if (fullscreen) {

@@ -14,10 +14,16 @@ pub const cases = .{
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
+    .{ "test_native_composer_drawn_caret_remains_presentation_only", drawnCaret },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
+    .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
+    .{ "test_transcript_browser_motion_aliases_remain_in_active_visible_history", transcriptMotionAliases },
+    .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
+    .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
@@ -29,6 +35,7 @@ pub const cases = .{
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
+    .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -1662,4 +1669,222 @@ fn submitAlias(ctx: *Case) !void {
     try Case.contains(output, "explicit F8 reply");
     try Case.contains(output, "literal Enter reply");
     try ctx.expectUsers(archive, &.{ "ordinary draft λ", "literal λ!" });
+}
+
+fn draftClearExitAliases(ctx: *Case) !void {
+    try ctx.write("draft-control-keys.json", "{\"app.clear\":\"f9\",\"app.exit\":\"f10\"}");
+    try ctx.answers(&.{ "ordinary edited reply", "literal protected reply" });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const archive = "draft-local-controls.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "draft-control-keys.json" },
+        .stages = &.{
+            .{ .keys = "discard this before send\x1b[20~" },
+            .{ .wait_for = .prompt, .keys = "stay open\x1b[21~ then submit\r" },
+            .{ .wait_for = .{ .saw = "ordinary edited reply" }, .keys = "\x1b[200~literal λ\x1b[201~\x1b[20~\x1b[21~!\r" },
+            .{ .wait_for = .{ .saw = "literal protected reply" }, .keys = "\x1b[21~" },
+        },
+    }));
+    try Case.contains(output, "ordinary edited reply");
+    try Case.contains(output, "literal protected reply");
+    try ctx.expectUsers(archive, &.{ "stay open then submit", "literal λ!" });
+}
+
+fn transcriptMotionAliases(ctx: *Case) !void {
+    const keys =
+        \\{"tui.altScreen.pageUp":"f2","tui.altScreen.pageDown":"f3","tui.altScreen.halfPageUp":"f4","tui.altScreen.halfPageDown":"f5","tui.altScreen.lineUp":"f6","tui.altScreen.lineDown":"f7","tui.altScreen.top":"f8","tui.altScreen.bottom":"f9","pi.help":"f8"}
+    ;
+    try ctx.write("transcript-motion.json", keys);
+    var synthetic: std.Io.Writer.Allocating = .init(ctx.a);
+    defer synthetic.deinit();
+    const w = &synthetic.writer;
+    try w.writeAll(
+        \\{"type":"header","id":"transcript-motion-fixture","cwd":".","tipId":"hidden","next_seq":40}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"oldest visible row"}
+        \\{"type":"message","id":"other","parentId":"m1","role":"assistant","content":"never show inactive motion marker"}
+        \\
+    );
+    for (2..17) |i| try w.print("{{\"type\":\"message\",\"id\":\"m{d}\",\"parentId\":\"m{d}\",\"role\":\"assistant\",\"content\":\"visible row {d}\"}}\n", .{ i, i - 1, i });
+    try w.writeAll("{\"type\":\"message\",\"id\":\"hidden\",\"parentId\":\"m16\",\"role\":\"user\",\"content\":\"/login mock DO-NOT-SHOW-MOTION\"}\n");
+    const archive = "transcript-motion-archive.jsonl";
+    try ctx.write(archive, synthetic.written());
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const report = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "transcript-motion.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .resize = .{ .columns = 85, .rows = 12 }, .confirm_windows_resize = true, .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = "[1/16] Filter:" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "[9/16] Filter:" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[13/16] Filter:" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "[12/16] Filter:" }, .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "[4/16] Filter:" }, .keys = "\x1b[18~" },
+            .{ .wait_for = .{ .saw = "[5/16] Filter:" }, .keys = "\x1b[14~" },
+            .{ .wait_for = .{ .saw = "[1/16] Filter:" }, .keys = "\x1b[20~" },
+            .{ .wait_for = .{ .saw = "[16/16] Filter:" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "[1/16] Filter:" }, .keys = "\x1b[20~" },
+            .{ .wait_for = .{ .saw = "[16/16] Filter:" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[m1] user excerpt:" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "/session [models|history|browse]" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(report, "oldest visible row");
+    try Case.contains(report, "# assistant: visible row");
+    try Case.contains(report, "| assistant: visible row");
+    try Case.absent(report, "never show inactive motion marker");
+    try Case.absent(report, "DO-NOT-SHOW-MOTION");
+    try std.testing.expectEqualStrings(synthetic.written(), try ctx.read(archive));
+}
+
+fn transcriptScrollbar(ctx: *Case) !void {
+    const source =
+        \\{"type":"header","id":"scrollbar-small","cwd":".","tipId":"m2","next_seq":3}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"user rail fixture"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"assistant rail fixture"}
+        \\
+    ;
+    const archive = "scrollbar-small.jsonl";
+    try ctx.write(archive, source);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]struct { []const u8, bool }{
+        .{ "{\"fullscreenScrollbar\":\"always\"}", true },
+        .{ "{\"fullscreenScrollbar\":\"hidden\"}", false },
+        .{ "{\"fullscreenScrollbar\":\"auto\"}", false },
+    }) |item| {
+        try ctx.write("agent/settings.json", item[0]);
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = "/session browse\r" },
+                .{ .wait_for = .{ .saw = "assistant rail fixture" }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "[m2] assistant excerpt:" }, .keys = "/quit\r" },
+            },
+        }));
+        if (item[1]) try Case.contains(output, "# assistant: assistant rail fixture") else try Case.absent(output, "# assistant: assistant rail fixture");
+        try Case.absent(output, "| assistant: assistant rail fixture");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    }
+}
+
+fn drawnCaret(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"showHardwareCursor\":false}");
+    try ctx.answers(&.{"visible caret reply"});
+    const soft = try checkTerm(try terminal.run(ctx, .{
+        .session = "drawn-caret.jsonl",
+        .stages = &.{
+            // A complete software caret ends after the restored cursor, not a bare prompt.
+            .{ .wait_for = if (builtin.os.tag == .windows) .initial else .{ .saw = "\x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = "abλ\x1b[D" },
+            .{ .wait_for = .{ .saw = "λ" }, .keys = "X\r" },
+            .{ .wait_for = .{ .saw = "visible caret reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(soft, "\x1b[?25l");
+    try Case.contains(soft, "\x1b[?25h");
+    try ctx.expectUsers("drawn-caret.jsonl", &.{"abXλ"});
+    try ctx.answers(&.{"piped caret reply"});
+    const piped = try ctx.pi(&.{"--no-session"}, .{ .input = "piped plain input\n" });
+    try Case.contains(piped.stdout, "piped caret reply");
+    try Case.absent(piped.stdout, "\x1b[?25l");
+}
+
+fn stableEditorRebind(ctx: *Case) !void {
+    const config =
+        \\{"$schema":"https://pi.dev/schemas/keybindings.schema.json",
+        \\"tui.editor.cursorLineStart":"ctrl+w","tui.editor.cursorLeft":[],
+        \\"tui.editor.deleteCharBackward":[],"tui.input.newLine":[]}
+    ;
+    try ctx.write("stable-editor-keymap.json", config);
+    try ctx.answers(&.{ "first chord fixture reply", "second chord fixture reply", "third chord fixture reply" });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const archive = "stable-editor.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "stable-editor-keymap.json" },
+        .stages = &.{
+            .{ .keys = "first second\x17!\r" },
+            .{ .wait_for = .{ .saw = "first chord fixture reply" }, .keys = "ab\x1b[DX\x7f!\r" },
+            .{ .wait_for = .{ .saw = "second chord fixture reply" }, .keys = "one\x1b[106;5utwo\r" },
+            .{ .wait_for = .{ .saw = "third chord fixture reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "first chord fixture reply");
+    try Case.contains(output, "second chord fixture reply");
+    try Case.contains(output, "third chord fixture reply");
+    try ctx.expectUsers(archive, &.{ "!first second", "abX!", "onetwo" });
+}
+
+fn transcriptSearchEntry(ctx: *Case) !void {
+    const archive = "active-search-hotkey.jsonl";
+    const history =
+        \\{"type":"header","id":"search-entry","cwd":".","tipId":"m3","next_seq":5}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"launch base"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"needle active receipt"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"latest active user"}
+        \\{"type":"message","id":"m4","parentId":"m1","role":"assistant","content":"needle excluded branch"}
+        \\
+    ;
+    try ctx.write(archive, history);
+    try ctx.write("active-search-keymap.json", "{\"tui.altScreen.search\":\"f2\",\"tui.altScreen.searchClose\":\"f3\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "active-search-keymap.json" },
+        .stages = &.{
+            .{ .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "[1/3] Search:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[1/1] Search: needle" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "[2/3] Filter:" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[m2] assistant excerpt:" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "needle active receipt");
+    try Case.absent(output, "needle excluded branch");
+    try std.testing.expectEqualStrings(history, try ctx.read(archive));
+}
+
+fn transcriptPromptSearch(ctx: *Case) !void {
+    const history =
+        \\{"type":"header","id":"prompt-search","cwd":".","tipId":"m5","next_seq":6}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"first active pin"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"unmatched reply"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"middle active pin"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"quoted pin response"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"user","content":"latest active"}
+        \\
+    ;
+    const keys =
+        \\{"tui.altScreen.previousPrompt":"f2","tui.altScreen.nextPrompt":"f3","tui.altScreen.searchNext":"f4","tui.altScreen.searchPrevious":"f5","tui.altScreen.searchClose":"f6"}
+    ;
+    const archive = "prompt-search.jsonl";
+    try ctx.write(archive, history);
+    try ctx.write("prompt-search-keys.json", keys);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "prompt-search-keys.json" },
+        .stages = &.{
+            .{ .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = "[1/5] Filter:" }, .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "[3/5] Filter:" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "[1/5] Filter:" }, .keys = "pin" },
+            .{ .wait_for = .{ .saw = "[1/3] Filter: pin" }, .keys = "\x1b[14~" },
+            .{ .wait_for = .{ .saw = "[2/3] Filter: pin" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[1/3] Filter: pin" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "[2/5] Filter:" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[m4] assistant excerpt:" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "quoted pin response");
+    try Case.absent(output, "[m5] user excerpt:");
+    try std.testing.expectEqualStrings(history, try ctx.read(archive));
 }

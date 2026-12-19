@@ -37,9 +37,11 @@ pub const Settings = struct {
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
+    transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
+    show_hardware_cursor: bool = true,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
     steering_mode: QueueMode = .@"one-at-a-time",
@@ -180,6 +182,14 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (value != .string) return error.InvalidDoubleEscapeAction;
         s.double_escape = std.meta.stringToEnum(@TypeOf(s.double_escape), value.string) orelse return error.InvalidDoubleEscapeAction;
     };
+    if (obj.get("fullscreenScrollbar")) |visibility| {
+        if (visibility != .string) return error.InvalidFullscreenScrollbar;
+        s.transcript_scrollbar = std.meta.stringToEnum(@TypeOf(s.transcript_scrollbar), visibility.string) orelse return error.InvalidFullscreenScrollbar;
+    }
+    if (obj.get("showHardwareCursor")) |value| {
+        if (value != .bool) return error.InvalidHardwareCursorSetting;
+        s.show_hardware_cursor = value.bool;
+    }
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
             if (terminal.object.get("showTerminalProgress")) |value| {
@@ -972,4 +982,17 @@ test "standalone double Escape is explicitly controlled by the user profile" {
     try t.expectEqual(@as(@TypeOf(s.double_escape), .fork), s.double_escape);
     try layer(t.allocator, &s, "{\"doubleEscapeAction\":\"none\"}");
     try t.expectEqual(@as(@TypeOf(s.double_escape), .none), s.double_escape);
+}
+
+test "fullscreen scrollbar accepts only the three configured modes" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expectEqual(@as(@TypeOf(s.transcript_scrollbar), .auto), s.transcript_scrollbar);
+    try layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"always\"}");
+    try t.expectEqual(@as(@TypeOf(s.transcript_scrollbar), .always), s.transcript_scrollbar);
+    try t.expectError(error.InvalidFullscreenScrollbar, layer(t.allocator, &s, "{\"fullscreenScrollbar\":true}"));
+    try t.expectError(error.InvalidFullscreenScrollbar, layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"never\"}"));
+    try layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"hidden\"}");
+    try t.expectEqual(@as(@TypeOf(s.transcript_scrollbar), .hidden), s.transcript_scrollbar);
 }
