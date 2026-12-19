@@ -755,6 +755,18 @@ pub const Bindings = struct {
         return action.command();
     }
 
+    fn describeView(out: *Io.Writer, heading: []const u8, map: anytype) Io.Writer.Error!void {
+        var opened = false;
+        for (keys) |key| {
+            const action = map.get(key) orelse continue;
+            if (!opened) {
+                try out.print("\n  {s}:", .{heading});
+                opened = true;
+            }
+            try out.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+        }
+    }
+
     pub fn describe(self: *const Bindings, a: Allocator) ![]u8 {
         var result: Io.Writer.Allocating = .init(a);
         defer result.deinit();
@@ -779,6 +791,21 @@ pub const Bindings = struct {
             try result.writer.writeAll("\n  Transcript shortcuts:");
             for (keys) |key| {
                 const action = self.transcript_moves.get(key) orelse continue;
+                try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+            }
+        }
+        try describeView(&result.writer, "List picker movement and extra confirm/cancel keys", self.picker_moves);
+        try describeView(&result.writer, "Resume picker view", self.resume_keys);
+        try describeView(&result.writer, "Session tree view", self.tree_keys);
+        try describeView(&result.writer, "Scoped model picker view", self.scope_keys);
+        var save_heading = false;
+        for (std.meta.tags(StartupSave)) |action| {
+            for (keys) |key| {
+                if (!self.startup_saves.enabled(action, key)) continue;
+                if (!save_heading) {
+                    try result.writer.writeAll("\n  Profile-save shortcuts (confirmation still required):");
+                    save_heading = true;
+                }
                 try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
             }
         }
