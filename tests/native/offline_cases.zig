@@ -385,7 +385,7 @@ fn effectiveMenuHotkeys(ctx: *Case) !void {
     );
     try ctx.write(".pi/keybindings.json", "{\"app.session.togglePath\":\"f12\"}");
     try ctx.answers(&.{});
-    const out = try ctx.pi(&.{ "-i", "--no-session" }, .{
+    const out = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "agent/keybindings.json" }, .{
         .input = "/hotkeys\n/quit\n",
     });
     for ([_][]const u8{

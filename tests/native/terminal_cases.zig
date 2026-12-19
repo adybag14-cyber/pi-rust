@@ -2499,7 +2499,7 @@ fn mermaidFinal(ctx: *Case) !void {
     const answer = "before diagram\n~~~mermaid\nflowchart LR\nA[Start] --> B[Done]\n~~~\nafter diagram";
     const archive = "mermaid-final.jsonl";
     try ctx.write("agent/settings.json", "{\"markdown\":{\"mermaid\":\"final\"}}");
-    try ctx.answers(&.{answer});
+    try ctx.answersValue(.{.{ .content = answer, .expect = .{ .streaming = false } }});
     const rendered = try checkTerm(try terminal.run(ctx, .{
         .session = archive,
         .stages = &.{
@@ -2517,10 +2517,11 @@ fn mermaidFinal(ctx: *Case) !void {
 
     const piped = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "show a diagram\n/quit\n" });
     try Case.contains(piped.stdout, "A[Start] --> B[Done]");
+    try ctx.answersValue(.{.{ .content = answer, .expect = .{ .streaming = true } }});
     const live = try checkTerm(try terminal.run(ctx, .{
         .keys = "show a diagram\r/quit\r",
         .no_session = true,
-        .force_stream = true,
+        .flags = &.{"--stream"},
     }));
     try Case.contains(live, "A[Start] --> B[Done]");
 
@@ -2536,10 +2537,13 @@ fn mermaidStreaming(ctx: *Case) !void {
     const answer = "before native stream\n~~~mermaid\nflowchart LR\nA[Start] --> B[Done]\n~~~\nafter native stream";
     const archive = "mermaid-streaming.jsonl";
     try ctx.write("agent/settings.json", "{\"markdown\":{\"mermaid\":\"streaming\"}}");
-    try ctx.answers(&.{answer});
+    try ctx.answersValue(.{.{
+        .chunks = &.{ "before native stream\n~~~mer", "maid\nflowchart LR\nA[Start]", " --> B[Done]\n~~", "~\nafter native stream" },
+        .expect = .{ .streaming = true },
+    }});
     const rendered = try checkTerm(try terminal.run(ctx, .{
         .session = archive,
-        .force_stream = true,
+        .flags = &.{"--stream"},
         .stages = &.{
             .{ .keys = "diagram please\r" },
             .{ .wait_for = .{ .saw = "after native stream" }, .keys = "/quit\r" },
@@ -2557,12 +2561,13 @@ fn mermaidStreaming(ctx: *Case) !void {
     try Case.contains(piped.stdout, "A[Start] --> B[Done]");
     try Case.absent(piped.stdout, "[Start] --> [Done]");
 
-    try ctx.answers(&.{
-        "~~~mermaid\nsequenceDiagram\nC --> D\n~~~\n~~~mermaid\nflowchart TD\nE --> F\nstill unclosed",
-    });
+    try ctx.answersValue(.{.{
+        .content = "~~~mermaid\nsequenceDiagram\nC --> D\n~~~\n~~~mermaid\nflowchart TD\nE --> F\nstill unclosed",
+        .expect = .{ .streaming = true },
+    }});
     const literal = try checkTerm(try terminal.run(ctx, .{
         .no_session = true,
-        .force_stream = true,
+        .flags = &.{"--stream"},
         .stages = &.{
             .{ .keys = "diagram please\r" },
             .{ .wait_for = .{ .saw = "still unclosed" }, .keys = "/quit\r" },
@@ -2646,8 +2651,8 @@ fn explicitTerminalAttachment(ctx: *Case) !void {
     try decoder.decode(bytes, b64);
     try ctx.write("tile 1.png", bytes);
     const replies = [_]Endpoint.Reply{
-        .{ .body = "{\"choices\":[{\"message\":{\"content\":\"owned picture accepted\"},\"finish_reason\":\"stop\"}]}" },
-        .{ .body = "{\"choices\":[{\"message\":{\"content\":\"ordinary reply\"},\"finish_reason\":\"stop\"}]}" },
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"owned picture accepted\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" },
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"ordinary reply\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" },
     };
     var server: Endpoint = undefined;
     const url = try server.create(ctx, &replies);
@@ -2659,6 +2664,7 @@ fn explicitTerminalAttachment(ctx: *Case) !void {
         .session = archive,
         .fixture_url = url,
         .flags = &.{ "--model", "gpt-4o", "--no-tools" },
+        .force_stream = true,
         .timeout_ms = 18000,
         .stages = &.{
             .{ .keys = "/attach add ../private.png\r" },
