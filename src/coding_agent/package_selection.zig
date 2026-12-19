@@ -9,9 +9,42 @@ const Allocator = std.mem.Allocator;
 pub const max_sources = 32;
 pub const max_settings_bytes = 1024 * 1024;
 
+const FilteredSource = struct {
+    path: []const u8,
+    members: ?[]const []const u8,
+    prompt_members: ?[]const []const u8 = null,
+    skill_members: ?[]const []const u8 = null,
+    exact_registry_path: bool = false,
+
+    fn matchesRegistered(self: FilteredSource, canonical: []const u8) bool {
+        // Compare path: to the exact stored spelling. Never resolve the setting.
+        return if (self.exact_registry_path) std.mem.eql(u8, self.path, canonical) else sameIdentity(self.path, canonical);
+    }
+
+    fn deinitMembers(self: FilteredSource, a: Allocator) void {
+        if (self.members) |names| freeNames(a, names);
+        if (self.prompt_members) |names| freeNames(a, names);
+        if (self.skill_members) |names| freeNames(a, names);
+    }
+
+    fn cloneMembers(self: FilteredSource, a: Allocator, registered: []const u8) !FilteredSource {
+        var owned = FilteredSource{
+            .path = registered,
+            .members = null,
+            .exact_registry_path = self.exact_registry_path,
+        };
+        errdefer owned.deinitMembers(a);
+        if (self.members) |names| owned.members = try copyNames(a, names);
+        if (self.prompt_members) |names| owned.prompt_members = try copyNames(a, names);
+        if (self.skill_members) |names| owned.skill_members = try copyNames(a, names);
+        return owned;
+    }
+};
+
 pub const Policy = union(enum) {
     unchanged,
     only: []const []const u8,
+    only_with_members: []const FilteredSource,
 
     pub fn deinit(self: Policy, a: Allocator) void {
         switch (self) {
@@ -20,16 +53,36 @@ pub const Policy = union(enum) {
                 for (paths) |path| a.free(path);
                 a.free(paths);
             },
+            .only_with_members => |entries| {
+                for (entries) |entry| {
+                    a.free(entry.path);
+                    entry.deinitMembers(a);
+                }
+                a.free(entries);
+            },
         }
     }
 
     pub fn allowsRegistered(self: Policy, canonical_registry_path: []const u8) bool {
-        const selection = switch (self) {
+        switch (self) {
             .unchanged => return true,
-            .only => |paths| paths,
-        };
-        for (selection) |path| if (sameIdentity(path, canonical_registry_path)) return true;
+            .only => |paths| for (paths) |path| {
+                if (sameIdentity(path, canonical_registry_path)) return true;
+            },
+            .only_with_members => |entries| for (entries) |entry| {
+                if (entry.matchesRegistered(canonical_registry_path)) return true;
+            },
+        }
         return false;
+    }
+
+    fn filters(self: Policy, canonical_path: []const u8) ?FilteredSource {
+        const entries = switch (self) {
+            .only_with_members => |list| list,
+            else => return null,
+        };
+        for (entries) |entry| if (entry.matchesRegistered(canonical_path)) return entry;
+        return null;
     }
 };
 
@@ -37,6 +90,27 @@ pub const Policy = union(enum) {
 pub const RegisteredPlan = struct {
     project: []const packages.Package = &.{},
     user: []const packages.Package = &.{},
+    personal_filters: []const FilteredSource = &.{},
+
+    fn personalFilter(self: RegisteredPlan, canonical_path: []const u8) ?FilteredSource {
+        for (self.personal_filters) |entry| {
+            if (entry.matchesRegistered(canonical_path)) return entry;
+        }
+        return null;
+    }
+
+    /// Profile filters narrow only retained personal registrations.
+    pub fn personalPaletteMembers(self: RegisteredPlan, canonical_path: []const u8) ?[]const []const u8 {
+        return if (self.personalFilter(canonical_path)) |entry| entry.members else null;
+    }
+
+    pub fn personalPromptMembers(self: RegisteredPlan, canonical_path: []const u8) ?[]const []const u8 {
+        return if (self.personalFilter(canonical_path)) |entry| entry.prompt_members else null;
+    }
+
+    pub fn personalSkillMembers(self: RegisteredPlan, canonical_path: []const u8) ?[]const []const u8 {
+        return if (self.personalFilter(canonical_path)) |entry| entry.skill_members else null;
+    }
 };
 
 /// The optional project path is supplied only after project trust. Neither
@@ -52,6 +126,11 @@ pub fn loadRegistered(a: Allocator, io: std.Io, profile: ?[]const u8, trusted_pr
 fn selectRegistered(a: Allocator, project: []const packages.Package, user: []const packages.Package, policy: Policy) !RegisteredPlan {
     var retained: std.ArrayList(packages.Package) = .empty;
     errdefer retained.deinit(a);
+    var filters: std.ArrayList(FilteredSource) = .empty;
+    errdefer {
+        for (filters.items) |entry| entry.deinitMembers(a);
+        filters.deinit(a);
+    }
     personal: for (user) |candidate| {
         if (!policy.allowsRegistered(candidate.path)) continue;
         for (project) |winner| {
@@ -60,10 +139,23 @@ fn selectRegistered(a: Allocator, project: []const packages.Package, user: []con
             if (std.mem.eql(u8, winner.path, candidate.path)) continue :personal;
         }
         try retained.append(a, candidate);
+        if (policy.filters(candidate.path)) |entry| {
+            if (entry.members != null or entry.prompt_members != null or entry.skill_members != null) {
+                const owned = try entry.cloneMembers(a, candidate.path);
+                errdefer owned.deinitMembers(a);
+                try filters.append(a, owned);
+            }
+        }
     }
     // Retain even a project row with both categories disabled: it still
     // shadows the entire personal row before any manifest can be read.
-    return .{ .project = project, .user = try retained.toOwnedSlice(a) };
+    const user_rows = try retained.toOwnedSlice(a);
+    errdefer a.free(user_rows);
+    return .{
+        .project = project,
+        .user = user_rows,
+        .personal_filters = try filters.toOwnedSlice(a),
+    };
 }
 
 fn sameIdentity(a: []const u8, b: []const u8) bool {
@@ -121,6 +213,7 @@ pub fn loadProfile(a: Allocator, io: std.Io, profile: []const u8) !Policy {
 
 fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8) !Policy {
     if (declared.len != 0 and !std.fs.path.isAbsolute(canonical_profile_path)) return error.InvalidPackageSelectionBase;
+    for (declared) |source| if (source == .object) return parseWithMembers(a, declared, canonical_profile_path);
     // Validate the complete profile list before it can represent a policy.
     for (declared) |source| {
         if (source != .string or !std.mem.startsWith(u8, source.string, "./") or
@@ -141,6 +234,110 @@ fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_p
         transferred = true;
     }
     return .{ .only = try selected.toOwnedSlice(a) };
+}
+
+fn freeNames(a: Allocator, names: []const []const u8) void {
+    for (names) |name| a.free(name);
+    a.free(names);
+}
+
+fn copyNames(a: Allocator, names: []const []const u8) ![]const []const u8 {
+    const copied = try a.alloc([]const u8, names.len);
+    var n: usize = 0;
+    errdefer {
+        for (copied[0..n]) |name| a.free(name);
+        a.free(copied);
+    }
+    for (names) |name| {
+        copied[n] = try a.dupe(u8, name);
+        n += 1;
+    }
+    return copied;
+}
+
+fn parsePaletteMembers(a: Allocator, value: std.json.Value) ![]const []const u8 {
+    if (value != .array or value.array.items.len > packages.max_palette_declarations) return error.InvalidPackagePaletteFilter;
+    var normalized: [packages.max_palette_declarations][]const u8 = undefined;
+    for (value.array.items, 0..) |item, i| {
+        if (item != .string) return error.InvalidPackagePaletteFilter;
+        normalized[i] = try packages.literalPaletteMember(item.string);
+        for (normalized[0..i]) |prior| {
+            if (packages.samePaletteMember(prior, normalized[i])) return error.DuplicatePackagePalettePath;
+        }
+    }
+    return copyNames(a, normalized[0..value.array.items.len]);
+}
+
+fn parseMarkdownMembers(a: Allocator, value: std.json.Value, comptime skill: bool) ![]const []const u8 {
+    const max = if (skill) packages.max_skill_members else packages.max_prompt_members;
+    const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
+    const duplicate = if (skill) error.DuplicatePackageSkillPath else error.DuplicatePackagePromptPath;
+    if (value != .array or value.array.items.len > max) return invalid;
+    var normalized: [max][]const u8 = undefined;
+    for (value.array.items, 0..) |item, i| {
+        if (item != .string) return invalid;
+        normalized[i] = if (skill) try packages.literalSkillMember(item.string) else try packages.literalPromptMember(item.string);
+        for (normalized[0..i]) |prior| {
+            if (std.mem.eql(u8, prior, normalized[i])) return duplicate;
+        }
+    }
+    return copyNames(a, normalized[0..value.array.items.len]);
+}
+
+fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: []const u8) !Policy {
+    var picks: std.ArrayList(FilteredSource) = .empty;
+    errdefer {
+        for (picks.items) |item| {
+            a.free(item.path);
+            item.deinitMembers(a);
+        }
+        picks.deinit(a);
+    }
+    selection: for (declared) |entry| {
+        const obj = entry == .object;
+        const source = if (obj) (entry.object.get("source") orelse return error.UnsupportedPackageSelectionSource) else entry;
+        const raw_palettes = if (obj) entry.object.get("themes") else null;
+        const raw_prompts = if (obj) entry.object.get("prompts") else null;
+        const raw_skills = if (obj) entry.object.get("skills") else null;
+        const fields = 1 + @as(usize, @intFromBool(raw_palettes != null)) +
+            @as(usize, @intFromBool(raw_prompts != null)) + @as(usize, @intFromBool(raw_skills != null));
+        if (obj and entry.object.count() != fields) return error.UnsupportedPackageSelectionField;
+        if (source != .string) return error.UnsupportedPackageSelectionSource;
+        const identity_prefix = "path:";
+        const exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, identity_prefix);
+        const path = blk: {
+            if (exact) {
+                const identity = source.string[identity_prefix.len..];
+                if (!packages.isLiteralLocalRegistryIdentity(identity)) return error.UnsupportedPackageSelectionSource;
+                break :blk try a.dupe(u8, identity);
+            }
+            if (!std.mem.startsWith(u8, source.string, "./") or !grammar.isPortableRelativePath(source.string[2..]))
+                return error.UnsupportedPackageSelectionSource;
+            break :blk try std.fs.path.join(a, &.{ profile, source.string[2..] });
+        };
+        errdefer a.free(path);
+        for (picks.items) |prior| {
+            // A profile-relative row can match separators on Windows; an
+            // exact identity may not overlap that row's selection either.
+            const duplicate = if (exact and prior.exact_registry_path)
+                std.mem.eql(u8, path, prior.path)
+            else
+                sameIdentity(path, prior.path);
+            if (!duplicate) continue;
+            if (raw_palettes != null or raw_prompts != null or raw_skills != null or
+                prior.members != null or prior.prompt_members != null or prior.skill_members != null)
+                return error.DuplicateFilteredPackageSelection;
+            a.free(path);
+            continue :selection;
+        }
+        var owned = FilteredSource{ .path = path, .members = null, .exact_registry_path = exact };
+        errdefer owned.deinitMembers(a);
+        if (raw_palettes) |value| owned.members = try parsePaletteMembers(a, value);
+        if (raw_prompts) |value| owned.prompt_members = try parseMarkdownMembers(a, value, false);
+        if (raw_skills) |value| owned.skill_members = try parseMarkdownMembers(a, value, true);
+        try picks.append(a, owned);
+    }
+    return .{ .only_with_members = try picks.toOwnedSlice(a) };
 }
 
 const fixture_base = if (builtin.os.tag == .windows) "C:\\Owned\\agent" else "/Owned/agent";
@@ -226,7 +423,7 @@ test "package settings preserve missing versus explicit empty and reject unsuppo
         "\"./directory\\\\child\"",
         "\"C:\\\\unowned\"",
         "null",
-        "{\"source\":\"./alpha\"}",
+        "{\"source\":\"./../alpha\"}",
     }) |unsupported| {
         const bytes = try std.fmt.allocPrint(t.allocator, "{{\"packages\":[\"./alpha\",{s}]}}", .{unsupported});
         defer t.allocator.free(bytes);

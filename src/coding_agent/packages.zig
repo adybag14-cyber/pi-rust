@@ -806,7 +806,7 @@ test "package filter preview narrows the declared caller inventory and counts fo
     ;
     const prompts = try previewResourceFilter(t.allocator, fixture_manifest, .prompts, &.{
         "notes/start.md", "notes/nested/real.md", "notes/private/kept.md", "notes/private/no.md",
-        "notes/drop.md", "foreign/inert.md", "notes/start.md",
+        "notes/drop.md",  "foreign/inert.md",     "notes/start.md",
     }, &.{ "notes/*.md", "!notes/start.md", "+notes/private/kept.md", "+foreign/inert.md" });
     try t.expectEqualDeep(ResourceFilterPreview{
         .mode = .explicit_selectors,
@@ -1011,10 +1011,10 @@ pub const ManifestSnapshot = struct {
 const manifest_leaf = "package.json";
 const manifest_chunk = 32 * 1024;
 
-fn checkManifestStat(metadata: Io.File.Stat) !void {
+fn checkManifestStat(metadata: Io.File.Stat, limit: usize) !void {
     if (metadata.kind != .file) return error.PackageManifestNotRegular;
     if (metadata.inode == 0 or metadata.nlink != 1) return error.PackageManifestUnstableIdentity;
-    if (metadata.size > max_bytes) return error.PackageManifestTooLarge;
+    if (metadata.size > limit) return error.PackageManifestTooLarge;
 }
 
 fn sameManifestIdentity(expected: Io.File.Stat, actual: Io.File.Stat) bool {
@@ -1024,12 +1024,16 @@ fn sameManifestIdentity(expected: Io.File.Stat, actual: Io.File.Stat) bool {
 }
 
 fn snapshotManifestBytes(gpa: Allocator, io: Io, directory: Io.Dir) ![]u8 {
-    const named_before = directory.statFile(io, manifest_leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
+    return snapshotPackageFile(gpa, io, directory, manifest_leaf, max_bytes);
+}
+
+fn snapshotPackageFile(gpa: Allocator, io: Io, directory: Io.Dir, leaf: []const u8, limit: usize) ![]u8 {
+    const named_before = directory.statFile(io, leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
         error.IsDir, error.SymLinkLoop => return error.PackageManifestNotRegular,
         else => return reason,
     };
-    try checkManifestStat(named_before);
-    const handle = directory.openFile(io, manifest_leaf, .{
+    try checkManifestStat(named_before, limit);
+    const handle = directory.openFile(io, leaf, .{
         .mode = .read_only,
         .allow_directory = false,
         .follow_symlinks = false,
@@ -1064,7 +1068,7 @@ fn snapshotManifestBytes(gpa: Allocator, io: Io, directory: Io.Dir) ![]u8 {
     }
     var eof: [1]u8 = undefined;
     if (try file.readPositionalAll(io, &eof, named_before.size) != 0) return error.PackageManifestChanged;
-    const named_after = directory.statFile(io, manifest_leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
+    const named_after = directory.statFile(io, leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
         error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.PackageManifestChanged,
         else => return reason,
     };
@@ -1092,6 +1096,160 @@ pub fn reviewManifestSnapshot(gpa: Allocator, io: Io, directory: Io.Dir, options
     };
 }
 
+pub const max_palette_declarations = 32;
+const max_palette_size = 64 * 1024;
+
+/// Read only literal palette leaves from a package already selected by the
+/// local registration planner. An opted-out row is a whole-identity denial.
+/// The returned JSON is arena-owned data, not an executable resource.
+pub fn declaredPaletteFiles(a: Allocator, gpa: Allocator, io: Io, pkg: Package, remaining: usize) ![]const []const u8 {
+    return declaredPaletteFilesFiltered(a, gpa, io, pkg, remaining, null);
+}
+
+/// Only names already admitted by the manifest can become palette reads.
+pub fn declaredPaletteFilesFiltered(a: Allocator, gpa: Allocator, io: Io, pkg: Package, remaining: usize, allow: ?[]const []const u8) ![]const []const u8 {
+    if (!pkg.loads(.skills) and !pkg.loads(.prompts)) return &.{};
+    if (allow) |members| {
+        if (members.len == 0) return &.{};
+        if (members.len > max_palette_declarations) return error.TooManyPackagePalettes;
+        for (members) |name| _ = try literalPaletteMember(name);
+    }
+    const root = try openPaletteRoot(io, pkg.path);
+    defer root.close(io);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const work = scratch.allocator();
+    const bytes = snapshotManifestBytes(work, io, root) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    const view = try decodeManifest(work, bytes);
+    if (!eq(view.name orelse std.fs.path.basename(pkg.path), pkg.name)) return error.PackagePaletteIdentityChanged;
+    const names = try declaredPaletteNames(work, view.pi, if (allow == null) remaining else max_palette_declarations);
+    var selected: [max_palette_declarations][]const u8 = undefined;
+    var n: usize = 0;
+    for (names) |name| {
+        if (allow) |members| {
+            for (members) |member| {
+                if (samePaletteMember(name, try literalPaletteMember(member))) break;
+            } else continue;
+        }
+        selected[n] = name;
+        n += 1;
+    }
+    if (n > remaining) return error.TooManyPackagePalettes;
+    const result = try a.alloc([]const u8, n);
+    for (selected[0..n], result) |name, *json| json.* = try readPaletteLeaf(a, io, root, name);
+    try requirePaletteIdentity(io, root, pkg.path);
+    return result;
+}
+
+pub fn literalPaletteMember(raw: []const u8) ![]const u8 {
+    const name = if (std.mem.startsWith(u8, raw, "./")) raw[2..] else raw;
+    if (!FilterMetadata.validRelativeName(name, ".json")) return error.InvalidPackagePalettePath;
+    return name;
+}
+
+pub fn samePaletteMember(left: []const u8, right: []const u8) bool {
+    return FilterMetadata.sameRelativeName(left, right);
+}
+
+fn declaredPaletteNames(a: Allocator, pi: ?Value, remaining: usize) ![]const []const u8 {
+    const declaration = pi orelse return &.{};
+    const field = declaration.object.get("themes") orelse return &.{};
+    if (field != .array) return error.BadPackageManifest;
+    if (field.array.items.len > @min(max_palette_declarations, remaining)) return error.TooManyPackagePalettes;
+    const paths = try a.alloc([]const u8, field.array.items.len);
+    for (field.array.items, 0..) |entry, i| {
+        if (entry != .string) return error.BadPackageManifest;
+        const name = try literalPaletteMember(entry.string);
+        for (paths[0..i]) |old| if (samePaletteMember(old, name)) return error.DuplicatePackagePalettePath;
+        paths[i] = name;
+    }
+    return paths;
+}
+
+/// Validate the stored canonical spelling before opening even its first hop.
+/// Drive-relative/UNC, namespace aliases and traversals cannot name a base.
+fn paletteRootPrefix(path: []const u8) !usize {
+    if (path.len > Io.Dir.max_path_bytes or !std.unicode.utf8ValidateSlice(path) or !std.fs.path.isAbsolute(path))
+        return error.InvalidPackagePaletteRoot;
+    const windows = @import("builtin").os.tag == .windows;
+    const prefix: usize = if (windows) 3 else 1;
+    if (path.len <= prefix or (windows and (!std.ascii.isAlphabetic(path[0]) or path[1] != ':' or !resourceSep(path[2]))))
+        return error.InvalidPackagePaletteRoot;
+    var parts = std.mem.splitAny(u8, path[prefix..], if (windows) "/\\" else "/");
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        count += 1;
+        if (count > 64 or part.len == 0 or eq(part, ".") or eq(part, "..")) return error.InvalidPackagePaletteRoot;
+        if (part[0] == ' ' or part[part.len - 1] == ' ' or part[part.len - 1] == '.') return error.InvalidPackagePaletteRoot;
+        for (part) |c| if (c < 32 or c == 127 or std.mem.indexOfScalar(u8, "\\:*?\"<>|", c) != null)
+            return error.InvalidPackagePaletteRoot;
+        if (windows) {
+            const stem = part[0 .. std.mem.indexOfScalar(u8, part, '.') orelse part.len];
+            for ([_][]const u8{ "con", "prn", "aux", "nul", "conin$", "conout$" }) |device|
+                if (std.ascii.eqlIgnoreCase(stem, device)) return error.InvalidPackagePaletteRoot;
+            if (stem.len == 4 and (std.ascii.eqlIgnoreCase(stem[0..3], "com") or
+                std.ascii.eqlIgnoreCase(stem[0..3], "lpt")) and std.ascii.isDigit(stem[3])) return error.InvalidPackagePaletteRoot;
+        }
+    }
+    return prefix;
+}
+
+/// A syntax gate for comparison with an existing registry identity, not a
+/// canonicalizer or a grant to open a setting's value.
+pub fn isLiteralLocalRegistryIdentity(path: []const u8) bool {
+    _ = paletteRootPrefix(path) catch return false;
+    return true;
+}
+
+fn requirePaletteIdentity(io: Io, root: Io.Dir, expected: []const u8) !void {
+    var canonical: [Io.Dir.max_path_bytes]u8 = undefined;
+    const used = try root.realPath(io, &canonical);
+    if (!eq(expected, canonical[0..used])) return error.PackagePaletteIdentityChanged;
+}
+
+fn openPaletteRoot(io: Io, canonical: []const u8) !Io.Dir {
+    const prefix = try paletteRootPrefix(canonical);
+    var opened = try Io.Dir.cwd().openDir(io, canonical[0..prefix], .{ .follow_symlinks = false });
+    errdefer opened.close(io);
+    var parts = std.mem.splitAny(u8, canonical[prefix..], if (@import("builtin").os.tag == .windows) "/\\" else "/");
+    while (parts.next()) |part| {
+        if ((try opened.statFile(io, part, .{ .follow_symlinks = false })).kind != .directory)
+            return error.InvalidPackagePaletteRoot;
+        const child = try opened.openDir(io, part, .{ .follow_symlinks = false });
+        opened.close(io);
+        opened = child;
+    }
+    try requirePaletteIdentity(io, opened, canonical);
+    return opened;
+}
+
+fn readPaletteLeaf(a: Allocator, io: Io, root: Io.Dir, name: []const u8) ![]const u8 {
+    var dir = root;
+    var own = false;
+    defer if (own) dir.close(io);
+    var rest = name;
+    while (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+        const segment = rest[0..slash];
+        if ((try dir.statFile(io, segment, .{ .follow_symlinks = false })).kind != .directory)
+            return error.InvalidPackagePalettePath;
+        const next = try dir.openDir(io, segment, .{ .follow_symlinks = false });
+        if (own) dir.close(io);
+        dir = next;
+        own = true;
+        rest = rest[slash + 1 ..];
+    }
+    return snapshotPackageFile(a, io, dir, rest, max_palette_size) catch |err| return switch (err) {
+        error.PackageManifestNotRegular => error.PackagePaletteNotRegular,
+        error.PackageManifestUnstableIdentity => error.PackagePaletteUnstableIdentity,
+        error.PackageManifestTooLarge => error.PackagePaletteTooLarge,
+        error.PackageManifestChanged => error.PackagePaletteChanged,
+        else => err,
+    };
+}
+
 /// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
 /// paths, URL schemes, symlink components and unsupported glob constructs.
 fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
@@ -1115,7 +1273,38 @@ fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: boo
     return .{ .path = current, .file = kind == .file };
 }
 
-fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool) ![]const Resource {
+pub const max_prompt_members = 32;
+pub const max_skill_members = 32;
+
+fn literalMarkdownPath(raw: []const u8) ?[]const u8 {
+    const name = if (std.mem.startsWith(u8, raw, "./")) raw[2..] else raw;
+    return if (FilterMetadata.validRelativeName(name, ".md")) name else null;
+}
+
+pub fn literalPromptMember(raw: []const u8) ![]const u8 {
+    return literalMarkdownPath(raw) orelse return error.InvalidPackagePromptPath;
+}
+
+pub fn literalSkillMember(raw: []const u8) ![]const u8 {
+    return literalMarkdownPath(raw) orelse return error.InvalidPackageSkillPath;
+}
+
+fn matchesMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const u8, excluded: []const []const u8) !bool {
+    const selector = try splitSelector(spec, skill);
+    var parts = std.mem.tokenizeScalar(u8, selector.relative, '/');
+    while (parts.next()) |part| try checkSelectorSegment(part);
+    if (selector.markdown_glob) return false;
+    const name = literalMarkdownPath(selector.relative) orelse return false;
+    // Use the existing registry member identity, not the profile spelling,
+    // so explicitly selecting an excluded member can't cause even a stat.
+    for (excluded) |entry| if (sameResourcePath(entry, name)) return false;
+    for (allow) |entry| {
+        if (eq(name, literalMarkdownPath(entry) orelse continue)) return true;
+    }
+    return false;
+}
+
+fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, members: ?[]const []const u8, excluded: []const []const u8) ![]const Resource {
     const key = if (skill) "skills" else "prompts";
     var found: std.ArrayList(Resource) = .empty;
     if (pi) |decl| {
@@ -1123,9 +1312,17 @@ fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool) ![
         if (paths != .array or paths.array.items.len > 128) return error.BadPackageManifest;
         for (paths.array.items) |item| {
             if (item != .string) return error.BadPackageManifest;
-            if (try resource(a, io, base, item.string, skill, false)) |r| try found.append(a, r);
+            if (members) |allow| {
+                if (!(try matchesMemberDeclaration(item.string, skill, allow, excluded))) continue;
+            }
+            if (try resource(a, io, base, item.string, skill, false)) |r| {
+                // Even an exact ".md" declaration may be a directory.
+                if (members == null or r.file) try found.append(a, r);
+            }
         }
-    } else if (try resource(a, io, base, key, skill, true)) |r| try found.append(a, r);
+    } else if (members == null) {
+        if (try resource(a, io, base, key, skill, true)) |r| try found.append(a, r);
+    }
     return found.items;
 }
 
@@ -1134,7 +1331,32 @@ pub fn manifest(a: Allocator, io: Io, base: []const u8) !Manifest {
     return manifestFor(a, io, base, true, true);
 }
 
+pub const MemberFilters = struct {
+    skills: ?[]const []const u8 = null,
+    prompts: ?[]const []const u8 = null,
+};
+
 pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, load_prompts: bool) !Manifest {
+    return manifestWithMembers(a, io, base, null, load_skills, load_prompts, .{}, &.{}, &.{});
+}
+
+pub fn manifestForMembers(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
+    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts));
+}
+
+fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8) !Manifest {
+    const prompt_members = if (load_prompts) filters.prompts else null;
+    if (prompt_members) |allow| {
+        if (allow.len == 0) return error.EmptyPackagePromptFilter;
+        if (allow.len > max_prompt_members) return error.InvalidPackagePromptFilter;
+        for (allow) |name| _ = try literalPromptMember(name);
+    }
+    const skill_members = if (load_skills) filters.skills else null;
+    if (skill_members) |allow| {
+        if (allow.len == 0) return error.EmptyPackageSkillFilter;
+        if (allow.len > max_skill_members) return error.InvalidPackageSkillFilter;
+        for (allow) |name| _ = try literalSkillMember(name);
+    }
     if ((try Io.Dir.cwd().statFile(io, base, .{ .follow_symlinks = false })).kind != .directory) return error.PackageNotDirectory;
     var name = std.fs.path.basename(base);
     var pi: ?Value = null;
@@ -1144,10 +1366,15 @@ pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, lo
         pi = decoded.pi;
     }
     try validate(name);
+    // Bind a typed projection before examining any of its selected declarations.
+    if (registered_name) |expected| {
+        if ((prompt_members != null or skill_members != null) and !eq(name, expected))
+            return error.PackageNameChanged;
+    }
     return .{
         .name = name,
-        .prompts = if (load_prompts) try resources(a, io, base, pi, false) else &.{},
-        .skills = if (load_skills) try resources(a, io, base, pi, true) else &.{},
+        .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts) else &.{},
+        .skills = if (load_skills) try resources(a, io, base, pi, true, skill_members, excluded_skills) else &.{},
     };
 }
 
@@ -1327,6 +1554,39 @@ pub fn packageSkillDirs(gpa: Allocator, packages: []const Package) ![]const []co
     try out.ensureTotalCapacity(gpa, packages.len);
     for (packages) |pkg| if (pkg.loads(.skills)) out.appendAssumeCapacity(try std.fs.path.join(gpa, &.{ pkg.path, "skills" }));
     return out.toOwnedSlice(gpa);
+}
+
+test "registered palette declarations accept bounded literal JSON only before any member read" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const absent = try decodeManifest(a, "{\"name\":\"owned\"}");
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteNames(a, absent.pi, 4)).len);
+    const empty = try decodeManifest(a, "{\"pi\":{\"themes\":[]}}");
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteNames(a, empty.pi, 0)).len);
+    const literal = try decodeManifest(a, "{\"pi\":{\"themes\":[\"./themes/one.json\",\"two.json\"]}}");
+    const names = try declaredPaletteNames(a, literal.pi, 2);
+    try t.expectEqualStrings("themes/one.json", names[0]);
+    try t.expectEqualStrings("two.json", names[1]);
+    try t.expectError(error.TooManyPackagePalettes, declaredPaletteNames(a, literal.pi, 1));
+
+    for ([_][]const u8{
+        "{\"pi\":{\"themes\":[\"../escape.json\"]}}",
+        "{\"pi\":{\"themes\":[\"http://invalid.example/theme.json\"]}}",
+        "{\"pi\":{\"themes\":[\"themes/*.json\"]}}",
+        "{\"pi\":{\"themes\":[\"themes/CON.json\"]}}",
+        "{\"pi\":{\"themes\":[\"themes/one.json:extra\"]}}",
+        "{\"pi\":{\"themes\":[\"/themes/one.json\"]}}",
+    }) |raw| {
+        const bad = try decodeManifest(a, raw);
+        try t.expectError(error.InvalidPackagePalettePath, declaredPaletteNames(a, bad.pi, 4));
+    }
+    const same = try decodeManifest(a, "{\"pi\":{\"themes\":[\"themes/one.json\",\"./themes/one.json\"]}}");
+    try t.expectError(error.DuplicatePackagePalettePath, declaredPaletteNames(a, same.pi, 4));
+    const malformed = try decodeManifest(a, "{\"pi\":{\"themes\":[3]}}");
+    try t.expectError(error.BadPackageManifest, declaredPaletteNames(a, malformed.pi, 4));
+    try t.expectError(error.InvalidPackagePaletteRoot, paletteRootPrefix("./not-registered"));
 }
 
 test "owned package manifest summary counts inert declarations without resolving them" {

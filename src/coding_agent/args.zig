@@ -32,6 +32,7 @@ pub const Args = struct {
     base_url: ?[]const u8 = null,
     system_prompt: ?[]const u8 = null,
     append_system_prompt: std.ArrayList([]const u8) = .empty,
+    no_default_append_system_prompt: bool = false,
     thinking: ?[]const u8 = null,
     continue_session: bool = false,
     resume_session: bool = false,
@@ -75,6 +76,7 @@ pub const Args = struct {
     themes: std.ArrayList([]const u8) = .empty,
     use_theme: ?[]const u8 = null,
     no_themes: bool = false,
+    package_themes: bool = false,
     keybindings: ?[]const u8 = null,
     no_mcp: bool = false,
     tui_mode: ?TuiMode = null,
@@ -319,6 +321,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
             try result.append_system_prompt.append(arena, raw_args[i]);
+        } else if (std.mem.eql(u8, arg, "--no-default-append-system-prompt")) {
+            result.no_default_append_system_prompt = true;
         } else if (std.mem.eql(u8, arg, "--name") or std.mem.eql(u8, arg, "-n")) {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -443,6 +447,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.keybindings = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--no-themes")) {
             result.no_themes = true;
+        } else if (std.mem.eql(u8, arg, "--package-themes")) {
+            result.package_themes = true;
         } else if (std.mem.eql(u8, arg, "--prompt-template")) {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -570,6 +576,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
+    if (result.no_default_append_system_prompt and result.mode != .text) return error.ConflictingModes;
     if (result.session_relevance and !result.selector_query) return error.ExpectedSelectorQuery;
     if (result.named_only and result.search_sessions == null and !result.session_previews) return error.ExpectedSearchQuery;
     if (result.search_sessions != null or result.session_previews) {
@@ -644,6 +651,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --base-url <url>           Custom URL requires an explicit key or key env
         \\  --system-prompt <text>     Replace system prompt (text or @path)
         \\  --append-system-prompt <t> Append text or @path; repeatable
+        \\  --no-default-append-system-prompt  Skip automatic APPEND_SYSTEM.md (foreground text)
         \\  --mode text|json|rpc       Output mode
         \\  --event-format pi|compact  JSON mode: Pi-style lifecycle or native events
         \\  -p, --print                One-shot (automatic with piped stdin)
@@ -701,7 +709,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --use-theme <name>          Select an interactive color scheme
         \\  --no-mcp                    Disable interactive MCP inspection
         \\  --no-extensions, -ne        Disable MCP; executable -e/--extension unavailable
-        \\  --no-themes                 Do not read theme files
+        \\  --no-themes                 Disable automatic theme discovery, not --theme
+        \\  --package-themes            Opt into literal JSON from admitted local packages
         \\  --keybindings <file>       Interactive named-action keys (JSON)
         \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path
@@ -755,6 +764,37 @@ test "parse print and tools" {
     try std.testing.expect(args.tools != null);
     try std.testing.expectEqual(@as(usize, 2), args.tools.?.len);
     try std.testing.expectEqualStrings("hello", args.messages.items[0]);
+}
+
+test "conventional append opt-out is a foreground text flag" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const flag = "--no-default-append-system-prompt";
+
+    const ordinary = try parseArgs(alloc, &.{"pi"});
+    try t.expect(!ordinary.no_default_append_system_prompt);
+    const alone = try parseArgs(alloc, &.{ "pi", flag });
+    try t.expect(alone.no_default_append_system_prompt);
+    try t.expectEqual(@as(usize, 0), alone.append_system_prompt.items.len);
+
+    const selected = try parseArgs(alloc, &.{
+        "pi", "--append-system-prompt", "first", flag, "--append-system-prompt", "@second.md", "--append-system-prompt", "@@third",
+    });
+    try t.expect(selected.no_default_append_system_prompt);
+    try t.expectEqual(@as(usize, 3), selected.append_system_prompt.items.len);
+    try t.expectEqualStrings("first", selected.append_system_prompt.items[0]);
+    try t.expectEqualStrings("@second.md", selected.append_system_prompt.items[1]);
+    try t.expectEqualStrings("@@third", selected.append_system_prompt.items[2]);
+    for ([_][]const u8{ "json", "rpc" }) |mode|
+        try t.expectError(error.ConflictingModes, parseArgs(alloc, &.{ "pi", flag, "--mode", mode }));
+    try t.expectError(error.UnknownOption, parseArgs(alloc, &.{ "pi", "--no-default-append-system-prompt=false" }));
+    try t.expectError(error.MissingArg, parseArgs(alloc, &.{ "pi", "--append-system-prompt", flag }));
+
+    const literal = try parseArgs(alloc, &.{ "pi", "--", flag });
+    try t.expect(!literal.no_default_append_system_prompt);
+    try t.expectEqualStrings(flag, literal.messages.items[0]);
 }
 
 test "terminal marker name cannot select provider credentials" {
