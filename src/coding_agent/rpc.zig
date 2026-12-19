@@ -293,11 +293,17 @@ pub const Server = struct {
             defer scratch.deinit();
             self.queue.begin(if (i == 0) active.len else (try sess.branchEntries(scratch.allocator())).len);
             defer self.queue.finish();
-            const used = self.runPrompt(scratch.allocator(), prompt, if (i == 0) self.live.agent_cfg.input_images else &.{}) catch |err| {
+            var started = false;
+            const images: []const ai.images.Image = if (i == 0) self.live.agent_cfg.input_images else &.{};
+            const used = self.runPrompt(scratch.allocator(), prompt, images, if (self.settled_events) &started else null) catch |err| {
+                const aborted = started and (self.queue.aborted() or err == error.Aborted);
+                if (started) self.queue.finish();
                 try send(io, .{ .type = "error", .@"error" = @errorName(err) });
                 try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
+                if (started) try self.emitSettled(aborted);
                 return err;
             };
+            if (started) try self.emitSettled(self.queue.aborted());
             self.live.agent_cfg.max_turns -|= used;
         }
     }
@@ -332,7 +338,7 @@ pub const Server = struct {
     }
     fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !void {
         const io = self.live.io;
-        _ = self.runPrompt(arena, prompt, images) catch |err| {
+        _ = self.runPrompt(arena, prompt, images, null) catch |err| {
             const aborted = self.queue.aborted() or err == error.Aborted;
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
@@ -880,7 +886,7 @@ pub const Server = struct {
         if (!eq(before, level)) try send(self.live.io, .{ .type = "thinking_level_changed", .level = level });
     }
 
-    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image) !usize {
+    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, published_start: ?*bool) !usize {
         const io = self.live.io;
         var events = Events{
             .stream_enabled = self.live.agent_cfg.stream,
@@ -897,6 +903,7 @@ pub const Server = struct {
         };
         defer events.partial.deinit(events.queue.gpa);
         try send(io, .{ .type = "agent_start" });
+        if (published_start) |started| started.* = true;
         try send(io, .{ .type = "turn_start" });
         var cfg = self.live.agent_cfg.*;
         cfg.inbox = &self.queue;
