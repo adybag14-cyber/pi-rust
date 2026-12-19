@@ -17,6 +17,11 @@ fn string(obj: Value, key: []const u8) ![]const u8 {
     return if (val == .string) val.string else error.InvalidSession;
 }
 
+fn replacementContent(replacement: Value) !Value {
+    const content = try field(replacement, "content");
+    return if (content == .array or content == .string) content else error.InvalidSession;
+}
+
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -258,15 +263,25 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
     }
     // Only edits in the retained context apply; latest edit for a target wins.
     var edits: Edits = .empty;
+    var earlier: ?std.DynamicBitSetUnmanaged = null;
     var reset_at = last_compaction;
     for (branch.items[start..], start..) |row, i| {
         if (eq(row.kind, "context_edit")) {
+            if (earlier == null) {
+                // The compacted prefix still counts as ancestry, not output.
+                var seen = try std.DynamicBitSetUnmanaged.initEmpty(arena, rows.items.len);
+                for (branch.items[0..i]) |ancestor| seen.set(index.get(ancestor.id).?);
+                earlier = seen;
+            }
+            const target = try string(row.data, "targetId");
+            const target_index = index.get(target) orelse return error.InvalidSession;
+            if (!earlier.?.isSet(target_index)) return error.InvalidSession;
+            const replacement = try field(row.data, "replacement");
+            if (replacement != .null) _ = try replacementContent(replacement);
             reset_at = i;
-            try edits.put(arena, try string(row.data, "targetId"), .{
-                .id = row.id,
-                .replacement = try field(row.data, "replacement"),
-            });
+            try edits.put(arena, target, .{ .id = row.id, .replacement = replacement });
         }
+        if (earlier) |*seen| seen.set(index.get(row.id).?);
     }
     if (last_compaction) |i| {
         const checkpoint = branch.items[i];
@@ -318,9 +333,7 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
         }
         const content = if (edits.get(row.id)) |edit| editing: {
             if (edit.replacement == .null) continue;
-            const value = try field(edit.replacement, "content");
-            if (value != .array and value != .string) return error.InvalidSession;
-            break :editing value;
+            break :editing try replacementContent(edit.replacement);
         } else message.object.get("content") orelse Value.null;
         const reset = message.object.get("piZigContextReset") orelse Value{ .bool = false };
         if (reset != .bool) return error.InvalidSession;

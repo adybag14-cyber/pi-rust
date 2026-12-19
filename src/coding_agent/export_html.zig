@@ -10,7 +10,16 @@ pub fn writeFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Se
 /// The CLI has already selected the exact branch and refused a terminal.
 /// Render and enforce the existing HTML byte cap before writing to the pipe.
 pub fn writeStdout(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session) !void {
-    const bytes = try exportHtml(gpa, sess);
+    return writeStdoutWithPolicy(gpa, io, sess, false);
+}
+
+/// Omit hidden custom rows entirely, including their identifiers and labels.
+pub fn writeStdoutOmittingHiddenCustom(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session) !void {
+    return writeStdoutWithPolicy(gpa, io, sess, true);
+}
+
+fn writeStdoutWithPolicy(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, omit_hidden: bool) !void {
+    const bytes = try exportHtmlWithPolicy(gpa, sess, null, max_bytes, omit_hidden);
     defer gpa.free(bytes);
     try std.Io.File.stdout().writeStreamingAll(io, bytes);
 }
@@ -396,9 +405,14 @@ pub fn exportHtml(gpa: std.mem.Allocator, sess: *const session_mod.Session) ![]u
 }
 
 fn exportHtmlWithLimit(gpa: std.mem.Allocator, sess: *const session_mod.Session, from: ?[]const u8, limit: usize) ![]u8 {
+    return exportHtmlWithPolicy(gpa, sess, from, limit, false);
+}
+
+fn exportHtmlWithPolicy(gpa: std.mem.Allocator, sess: *const session_mod.Session, from: ?[]const u8, limit: usize, omit_hidden: bool) ![]u8 {
     const branch = try sess.branchEntriesAt(gpa, from);
     defer gpa.free(branch);
     const stats = Counts.collect(branch);
+    const visible_len = if (omit_hidden) countRetainedEntries(branch) else branch.len;
     var html: ExportWriter = .{ .output = .init(gpa), .limit = limit };
     defer html.output.deinit();
     const w = &html;
@@ -418,12 +432,15 @@ fn exportHtmlWithLimit(gpa: std.mem.Allocator, sess: *const session_mod.Session,
         try escaped(w, sess.id);
         try w.writeAll("</small>");
     }
-    try stats.write(w, branch.len, from != null);
-    if (branch.len != 0) {
-        try w.print("<nav aria-label=\"Transcript navigation\"><a href=\"#entry-1\">First entry</a><a href=\"#entry-{d}\">Latest entry</a>", .{branch.len});
-        for (branch, 1..) |e, i| {
+    try stats.write(w, visible_len, from != null);
+    if (visible_len != 0) {
+        try w.print("<nav aria-label=\"Transcript navigation\"><a href=\"#entry-1\">First entry</a><a href=\"#entry-{d}\">Latest entry</a>", .{visible_len});
+        var row: usize = 0;
+        for (branch) |e| {
+            if (omit_hidden and e.hiddenCustom()) continue;
+            row += 1;
             if (e.label) |label| {
-                try w.print("<a href=\"#entry-{d}\">", .{i});
+                try w.print("<a href=\"#entry-{d}\">", .{row});
                 try escaped(w, label);
                 try w.writeAll("</a>");
             }
@@ -436,9 +453,12 @@ fn exportHtmlWithLimit(gpa: std.mem.Allocator, sess: *const session_mod.Session,
         \\<input id="hideMeta" type="checkbox"><label for="hideMeta">Hide metadata</label>
         \\<main>
     );
-    if (branch.len == 0) try w.writeAll("<p>No messages on this branch.</p>");
-    for (branch, 1..) |e, i| {
-        try entryHtml(gpa, w, e, i);
+    if (visible_len == 0) try w.writeAll("<p>No messages on this branch.</p>");
+    var row: usize = 0;
+    for (branch) |e| {
+        if (omit_hidden and e.hiddenCustom()) continue;
+        row += 1;
+        try entryHtml(gpa, w, e, row);
     }
     try w.writeAll(
         \\</main><footer><a href="#top">Back to top</a> · Offline transcript. Display filters do not remove data from this file.</footer>
@@ -446,6 +466,14 @@ fn exportHtmlWithLimit(gpa: std.mem.Allocator, sess: *const session_mod.Session,
         \\
     );
     return html.output.toOwnedSlice();
+}
+
+fn countRetainedEntries(branch: []const *const Entry) usize {
+    var count: usize = 0;
+    for (branch) |e| {
+        if (!e.hiddenCustom()) count += 1;
+    }
+    return count;
 }
 
 test "export HTML charges escaped bytes before growing the buffer" {
