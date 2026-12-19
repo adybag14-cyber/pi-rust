@@ -357,22 +357,53 @@ const Collector = struct {
     }
 };
 
+/// One ordinary settings generation and its already admitted directory.
+/// Keep both until all configured resources have been copied into the snapshot.
+pub const ScopeSettings = struct {
+    io: Io,
+    dir: Io.Dir,
+    base: []const u8,
+    raw: []u8,
+    parsed: std.json.Parsed(std.json.Value),
+
+    pub fn open(gpa: Allocator, io: Io, base: []const u8) !?ScopeSettings {
+        const dir = Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.SymLinkLoop => return null,
+            else => return err,
+        };
+        var retained = false;
+        defer if (!retained) dir.close(io);
+        const raw = (try readConfigured(gpa, io, dir, "settings.json", 1024 * 1024, true)) orelse return null;
+        errdefer gpa.free(raw);
+        const bom = "\xef\xbb\xbf";
+        const source = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, source, .{});
+        retained = true;
+        return .{ .io = io, .dir = dir, .base = base, .raw = raw, .parsed = parsed };
+    }
+
+    pub fn deinit(self: ScopeSettings, gpa: Allocator) void {
+        self.parsed.deinit();
+        gpa.free(self.raw);
+        self.dir.close(self.io);
+    }
+
+    pub fn files(self: *const ScopeSettings, gpa: Allocator, kind: Kind, budget: usize) ![]File {
+        return loadScopeFiles(gpa, self.io, self.dir, self.base, kind, budget, self.parsed.value);
+    }
+};
+
 /// Ordinary files and explicitly named subdirectories in one settings scope.
 /// Filters affect only that scope's already-declared ordinary candidates.
 pub fn load(gpa: Allocator, io: Io, base: []const u8, kind: Kind, budget: usize) ![]File {
-    const dir = Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound, error.SymLinkLoop => return &.{},
-        else => return err,
-    };
-    defer dir.close(io);
-    const raw = (try readConfigured(gpa, io, dir, "settings.json", 1024 * 1024, true)) orelse return &.{};
-    defer gpa.free(raw);
-    const bom = "\xef\xbb\xbf";
-    const source = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
-    var cfg = try std.json.parseFromSlice(std.json.Value, gpa, source, .{});
-    defer cfg.deinit();
-    if (cfg.value != .object) return error.InvalidSettings;
-    const list = cfg.value.object.get(kind.key()) orelse return &.{};
+    const scope = (try ScopeSettings.open(gpa, io, base)) orelse return &.{};
+    defer scope.deinit(gpa);
+    return scope.files(gpa, kind, budget);
+}
+
+fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, value: std.json.Value) ![]File {
+    if (value != .object) return error.InvalidSettings;
+    const list = value.object.get(kind.key()) orelse return &.{};
     if (list != .array or list.array.items.len > max_configured) return kind.invalidList();
 
     var rules: [max_configured]Rule = undefined;

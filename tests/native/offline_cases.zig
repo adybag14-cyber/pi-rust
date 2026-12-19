@@ -14,6 +14,7 @@ pub const cases = .{
     .{ "test_no_themes_keeps_explicit_palettes_and_selected_builtin_through_reload", noThemeDiscovery },
     .{ "test_registered_package_palettes_are_opt_in_trust_scoped_and_disabled_before_open", packagePaletteThemes },
     .{ "test_trusted_project_package_member_filters_reload_without_new_scope", projectPackageMemberFilters },
+    .{ "test_configured_resource_precedence_is_foreground_and_keeps_explicit_paths", configuredResourcePrecedence },
     .{ "test_invalid_theme_file_never_renders_supplied_escape_sequences", invalidColor },
     .{ "test_model_inspection_json_keeps_unicode_ids_on_one_record", modelUnicode },
     .{ "test_model_explanation_refuses_execution_modes_and_has_bounded_suffixes", explainGuards },
@@ -390,6 +391,59 @@ fn projectPackageMemberFilters(ctx: *Case) !void {
     try std.testing.expectEqualStrings(project_registry, try ctx.read(".pi/packages.json"));
     try std.testing.expectEqualStrings(owner_registry, try ctx.read("agent/packages.json"));
     for (files) |file| try std.testing.expectEqualStrings(file.data, try ctx.read(file.path));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn configuredResourcePrecedence(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{});
+    const flag = "--prefer-configured-resources";
+    const config = "{\"skills\":[\"config/skill-rank.md\"],\"prompts\":[\"config/rank.md\"]}";
+    try ctx.write(".pi/settings.json", config);
+    try ctx.write("agent/settings.json", config);
+    const scopes = [_]struct { skill: []const u8, prompt: []const u8, label: []const u8 }{
+        .{ .skill = ".pi/skills/rank.md", .prompt = ".pi/prompts/rank.md", .label = "Project conventional" },
+        .{ .skill = ".pi/config/skill-rank.md", .prompt = ".pi/config/rank.md", .label = "Project configured" },
+        .{ .skill = "agent/skills/rank.md", .prompt = "agent/prompts/rank.md", .label = "Profile conventional" },
+        .{ .skill = "agent/config/skill-rank.md", .prompt = "agent/config/rank.md", .label = "Profile configured" },
+        .{ .skill = "explicit/skill-rank.md", .prompt = "explicit/rank.md", .label = "Explicit resource" },
+    };
+    for (scopes) |item| {
+        try ctx.write(item.skill, try std.fmt.allocPrint(ctx.a, "---\nname: rank\ndescription: {s} skill\n---\nFictional skill.", .{item.label}));
+        try ctx.write(item.prompt, try std.fmt.allocPrint(ctx.a, "---\ndescription: {s} prompt\n---\nFictional template.", .{item.label}));
+    }
+    const common = [_][]const u8{
+        "-i", "--no-session", "--no-tools", "--no-context-files", "--no-themes", "--no-mcp",
+        "--no-default-append-system-prompt", "--system-prompt", "Fictional system",
+    };
+    const variants = [_]struct { options: []const []const u8, scope: []const u8, label: []const u8 }{
+        .{ .options = &.{"--approve"}, .scope = "project", .label = "Project conventional" },
+        .{ .options = &.{ flag, "--approve" }, .scope = "project", .label = "Project configured" },
+        .{ .options = &.{ flag, "--no-approve" }, .scope = "user", .label = "Profile configured" },
+        .{
+            .options = &.{ flag, "--approve", "--skill", "./explicit/skill-rank.md", "--prompt-template", "./explicit/rank.md" },
+            .scope = "temporary",
+            .label = "Explicit resource",
+        },
+    };
+    for (variants) |variant| {
+        const argv = try append(ctx, &common, variant.options);
+        const result = try ctx.pi(argv, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+        const skill = try std.fmt.allocPrint(ctx.a, "/skill:rank [{s}] {s} skill", .{ variant.scope, variant.label });
+        const prompt = try std.fmt.allocPrint(ctx.a, "/rank [{s}] {s} prompt", .{ variant.scope, variant.label });
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.stdout, skill));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.stdout, prompt));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.stdout, "/skill:rank ["));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.stdout, "/rank ["));
+        try Case.contains(result.stdout, "Reloaded: 0 context file(s), 1 skill(s), 1 template(s)");
+        try Case.absent(result.stdout, "MockExhausted");
+    }
+    const denied = try ctx.pi(&.{ flag, "--mode", "rpc" }, .{ .success = false });
+    try Case.contains(denied.stderr, "ConfiguredResourcePrecedenceRequiresInteractive");
+    try std.testing.expectEqualStrings("", denied.stdout);
+    try std.testing.expectEqualStrings(config, try ctx.read(".pi/settings.json"));
+    try std.testing.expectEqualStrings(config, try ctx.read("agent/settings.json"));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 

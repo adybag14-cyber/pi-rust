@@ -3,7 +3,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const markdown = @import("markdown.zig");
-const MemberGate = @import("configured_files.zig").MemberGate;
+const configured = @import("configured_files.zig");
+const MemberGate = configured.MemberGate;
 
 pub const Skill = struct {
     name: []const u8,
@@ -126,8 +127,14 @@ fn markdownSkillName(path: []const u8, content: []const u8, flat: bool) !?[]cons
 /// Skills in the scope's exact settings list are commands for the user,
 /// not automatically advertised resources for a model.
 pub fn loadConfigured(gpa: Allocator, io: Io, base: []const u8) ![]Skill {
-    const configured = @import("configured_files.zig");
-    const files = try configured.load(gpa, io, base, .skill, std.math.maxInt(usize));
+    return takeConfiguredFiles(gpa, try configured.load(gpa, io, base, .skill, std.math.maxInt(usize)));
+}
+
+pub fn loadConfiguredFromSettings(gpa: Allocator, scope: *const configured.ScopeSettings) ![]Skill {
+    return takeConfiguredFiles(gpa, try scope.files(gpa, .skill, std.math.maxInt(usize)));
+}
+
+fn takeConfiguredFiles(gpa: Allocator, files: []configured.File) ![]Skill {
     errdefer configured.deinit(gpa, files);
     const out = try gpa.alloc(Skill, files.len);
     var count: usize = 0;

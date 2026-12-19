@@ -3,7 +3,8 @@ const std = @import("std");
 const Io = std.Io;
 const markdown = @import("markdown.zig");
 const Allocator = std.mem.Allocator;
-const MemberGate = @import("configured_files.zig").MemberGate;
+const configured = @import("configured_files.zig");
+const MemberGate = configured.MemberGate;
 
 pub const PromptTemplate = struct {
     name: []const u8,
@@ -103,8 +104,14 @@ fn templateFromBytes(gpa: Allocator, path: []const u8, content: []const u8) !Pro
 }
 
 pub fn loadConfigured(gpa: Allocator, io: Io, base: []const u8) ![]PromptTemplate {
-    const configured = @import("configured_files.zig");
-    const files = try configured.load(gpa, io, base, .prompt, std.math.maxInt(usize));
+    return takeConfiguredFiles(gpa, try configured.load(gpa, io, base, .prompt, std.math.maxInt(usize)));
+}
+
+pub fn loadConfiguredFromSettings(gpa: Allocator, scope: *const configured.ScopeSettings) ![]PromptTemplate {
+    return takeConfiguredFiles(gpa, try scope.files(gpa, .prompt, std.math.maxInt(usize)));
+}
+
+fn takeConfiguredFiles(gpa: Allocator, files: []configured.File) ![]PromptTemplate {
     errdefer configured.deinit(gpa, files);
     const out = try gpa.alloc(PromptTemplate, files.len);
     var count: usize = 0;

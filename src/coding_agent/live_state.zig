@@ -763,6 +763,925 @@ test "foreground reload bounds combined configured system and append input bytes
     try t.expect(std.mem.indexOfAny(u8, smaller.base, "PCL") == null);
 }
 
+test "configured local resource precedence is coherent across startup and transactional reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        const allocator = std.mem.Allocator;
+
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn pair(dir: Io.Dir, alloc: allocator, skill: []const u8, prompt: []const u8, marker: []const u8) !void {
+            try write(dir, skill, try std.fmt.allocPrint(alloc, "---\nname: rank\ndescription: {s} skill description\n---\n{s} skill body", .{ marker, marker }));
+            try write(dir, prompt, try std.fmt.allocPrint(alloc, "---\ndescription: {s} prompt description\n---\n{s} prompt body $1", .{ marker, marker }));
+        }
+
+        fn position(snapshot: *const resources.Snapshot, wanted: []const u8) !usize {
+            for (snapshot.commands, 0..) |command, index| {
+                if (std.mem.eql(u8, command.name, wanted)) return index;
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn expectPair(snapshot: *const resources.Snapshot, alloc: allocator, marker: []const u8, scope: []const u8, manual: bool) !void {
+            const sc = snapshot.commands[try position(snapshot, "skill:rank")];
+            const pc = snapshot.commands[try position(snapshot, "rank")];
+            try t.expectEqualStrings(scope, sc.sourceInfo.scope);
+            try t.expectEqualStrings(scope, pc.sourceInfo.scope);
+            try t.expectEqualStrings("skill", sc.source);
+            try t.expectEqualStrings("prompt", pc.source);
+            try t.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s} skill description", .{marker}), sc.description);
+            try t.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s} prompt description", .{marker}), pc.description);
+            for (snapshot.found) |skill_item| {
+                if (!std.mem.eql(u8, skill_item.name, "rank")) continue;
+                try t.expectEqualStrings(skill_item.path, sc.sourceInfo.path);
+                try t.expectEqual(manual, skill_item.explicit_only);
+                break;
+            } else return error.TestUnexpectedResult;
+            for (snapshot.templates) |template| {
+                if (!std.mem.eql(u8, template.name, "rank")) continue;
+                try t.expectEqualStrings(template.path, pc.sourceInfo.path);
+                break;
+            } else return error.TestUnexpectedResult;
+
+            const prompt = (try snapshot.expand(alloc, "/rank sample", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            const skill = (try snapshot.expand(alloc, "/skill:rank sample", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s} prompt body sample", .{marker}), prompt);
+            try t.expect(std.mem.indexOf(u8, skill, try std.fmt.allocPrint(alloc, "{s} skill body", .{marker})) != null);
+            try t.expectEqual(!manual, std.mem.indexOf(u8, snapshot.base, sc.description) != null);
+            try t.expect(std.mem.indexOf(u8, snapshot.base, "skill body") == null);
+        }
+    };
+    try Fixture.pair(tmp.dir, a, "work/.pi/skills/rank.md", "work/.pi/prompts/rank.md", "project-conventional");
+    try Fixture.pair(tmp.dir, a, "work/.pi/config/skill-rank.md", "work/.pi/config/rank.md", "project-configured");
+    try Fixture.write(tmp.dir, "work/.agents/skills/rank.md", "---\ndescription: secondary project convention\n---\nsecondary project skill");
+    try Fixture.write(tmp.dir, "work/.pi/skills/same.md", "---\ndescription: same-path convention\n---\nsame-path skill");
+    try Fixture.write(tmp.dir, "work/.pi/prompts/same.md", "Same independent conventional prompt.");
+    try Fixture.pair(tmp.dir, a, "profile/skills/rank.md", "profile/prompts/rank.md", "profile-conventional");
+    try Fixture.pair(tmp.dir, a, "profile/config/skill-rank.md", "profile/config/rank.md", "profile-configured");
+    try Fixture.pair(tmp.dir, a, "project-package/skills/rank.md", "project-package/prompts/rank.md", "project-package");
+    try Fixture.write(tmp.dir, "project-package/prompts/ambient.md", "---\ndescription: package ambient choice\n---\npackage ambient body");
+    try Fixture.write(tmp.dir, "profile/prompts/ambient.md", "---\ndescription: ordinary profile ambient choice\n---\nprofile ambient body");
+    try Fixture.write(tmp.dir, "project-package/prompts/package-pick.md", "project package tie");
+    try Fixture.write(tmp.dir, "personal-package/prompts/package-pick.md", "personal package tie");
+    try Fixture.pair(tmp.dir, a, "work/explicit/skill-rank.md", "work/explicit/rank.md", "explicit-first");
+    try Fixture.write(tmp.dir, "unregistered-fixture/package.json", "Must not reach this unregistered manifest.");
+
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project_pkg = try tmp.dir.realPathFileAlloc(plain, "project-package", a);
+    const personal_pkg = try tmp.dir.realPathFileAlloc(plain, "personal-package", a);
+    try Fixture.write(
+        tmp.dir,
+        "project-package/package.json",
+        "{\"name\":\"same-display\",\"pi\":{\"skills\":[\"skills/rank.md\"],\"prompts\":[\"prompts/rank.md\",\"prompts/ambient.md\",\"prompts/package-pick.md\",\"prompts/never-stat-precedence.md\"]}}",
+    );
+    try Fixture.write(tmp.dir, "personal-package/package.json", "{\"name\":\"same-display\",\"pi\":{\"prompts\":[\"prompts/package-pick.md\"]}}");
+    const Record = struct { name: []const u8 = "same-display", path: []const u8 };
+    const project_registry = try std.json.Stringify.valueAlloc(a, [_]Record{.{ .path = project_pkg }}, .{});
+    const personal_registry = try std.json.Stringify.valueAlloc(a, [_]Record{.{ .path = personal_pkg }}, .{});
+    const settings_path = "work/.pi/settings.json";
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", project_registry);
+    try Fixture.write(tmp.dir, "profile/packages.json", personal_registry);
+    try Fixture.write(tmp.dir, "profile/settings.json", "{\"skills\":[\"config/skill-rank.md\"],\"prompts\":[\"config/rank.md\"]}");
+
+    const Filters = struct {
+        source: []const u8,
+        skills: []const []const u8 = &.{"skills/rank.md"},
+        prompts: []const []const u8 = &.{ "prompts/rank.md", "prompts/ambient.md", "prompts/package-pick.md" },
+    };
+    const filter_rows = [_]Filters{
+        .{ .source = try std.fmt.allocPrint(a, "path:{s}", .{project_pkg}) },
+        .{ .source = try std.fmt.allocPrint(a, "path:{s}", .{try tmp.dir.realPathFileAlloc(plain, "unregistered-fixture", a)}) },
+    };
+    const initial = try std.json.Stringify.valueAlloc(a, .{
+        .skills = [_][]const u8{ "config/skill-rank.md", "skills/same.md" },
+        .prompts = [_][]const u8{"config/rank.md"},
+        .packages = filter_rows,
+    }, .{});
+    try Fixture.write(tmp.dir, settings_path, initial);
+
+    const Probe = struct {
+        threadlocal var project: []const u8 = "";
+        threadlocal var refuse_project = false;
+        threadlocal var forbidden: usize = 0;
+
+        fn reject(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            return std.mem.eql(u8, leaf, "never-stat-precedence.md") or
+                std.mem.eql(u8, leaf, "unregistered-fixture") or
+                (refuse_project and path.len > project.len and std.mem.startsWith(u8, path, project) and std.fs.path.isSep(path[project.len]));
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (reject(path)) {
+                forbidden += 1;
+                return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (reject(path)) {
+                forbidden += 1;
+                return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    };
+    Probe.project = cwd;
+    Probe.refuse_project = false;
+    Probe.forbidden = 0;
+    defer Probe.project = "";
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fixed fictional system prompt",
+        .skill_reader = .read,
+    };
+    var legacy = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer legacy.deinit();
+    try Fixture.expectPair(&legacy, a, "project-conventional", "project", false);
+    const ambient = try Fixture.position(&legacy, "ambient");
+    try t.expectEqualStrings("package ambient choice", legacy.commands[ambient].description);
+    const rank = try Fixture.position(&legacy, "rank");
+    const skill_rank = try Fixture.position(&legacy, "skill:rank");
+
+    opts.prefer_configured_resources = true;
+    var current = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer current.deinit();
+    try Fixture.expectPair(&current, a, "project-configured", "project", true);
+    try t.expectEqual(rank, try Fixture.position(&current, "rank"));
+    try t.expectEqual(skill_rank, try Fixture.position(&current, "skill:rank"));
+    try t.expectEqual(ambient, try Fixture.position(&current, "ambient"));
+    try t.expectEqualStrings("ordinary profile ambient choice", current.commands[ambient].description);
+    try t.expectEqualStrings("top-level", current.commands[ambient].sourceInfo.origin);
+    try t.expect(std.mem.indexOf(u8, current.base, "project-conventional skill description") == null);
+    try t.expect(std.mem.indexOf(u8, current.base, "same-path convention") != null);
+    const pkg_pick = current.commands[try Fixture.position(&current, "package-pick")];
+    try t.expectEqualStrings("project", pkg_pick.sourceInfo.scope);
+    try t.expectEqualStrings("package", pkg_pick.sourceInfo.origin);
+    try t.expectEqualStrings("same-display", pkg_pick.sourceInfo.source);
+
+    var explicit = opts;
+    explicit.skill_args = &.{"./explicit/skill-rank.md"};
+    explicit.template_args = &.{"./explicit/rank.md"};
+    {
+        var with_explicit = try resources.Snapshot.load(gpa, io, cwd, profile, explicit);
+        defer with_explicit.deinit();
+        try Fixture.expectPair(&with_explicit, a, "explicit-first", "temporary", false);
+    }
+
+    var untrusted = opts;
+    untrusted.trusted = false;
+    {
+        Probe.refuse_project = true;
+        defer Probe.refuse_project = false;
+        var personal = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted);
+        defer personal.deinit();
+        try Fixture.expectPair(&personal, a, "profile-configured", "user", true);
+        try t.expectEqualStrings("user", personal.commands[try Fixture.position(&personal, "package-pick")].sourceInfo.scope);
+    }
+
+    var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, current.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &current,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    // Remove the configured priority without touching the registry. The
+    // staged conventional winner, metadata and granted-reader summary agree.
+    try Fixture.write(tmp.dir, settings_path, try std.json.Stringify.valueAlloc(a, .{ .packages = filter_rows }, .{}));
+    const status = try applyReload(&live);
+    defer gpa.free(status);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 2 skill(s), 4 template(s)", status);
+    try Fixture.expectPair(&current, a, "project-conventional", "project", false);
+    try t.expectEqualStrings(current.base, cfg.system_prompt);
+    try t.expect(current.opts.prefer_configured_resources);
+    try t.expectEqual(rank, try Fixture.position(&current, "rank"));
+    try t.expectEqual(skill_rank, try Fixture.position(&current, "skill:rank"));
+    try t.expectEqualStrings("ordinary profile ambient choice", current.commands[ambient].description);
+    const saved_commands = current.commands.ptr;
+    const saved_system = cfg.system_prompt.ptr;
+    const saved_context = cfg.context_prompt.ptr;
+
+    // Selecting the valid configured skill first does not commit it when
+    // the same staged generation has a malformed prompt declaration.
+    try Fixture.write(tmp.dir, settings_path, "{\"skills\":[\"config/skill-rank.md\"],\"prompts\":[\"../never-stat-precedence.md\"]}");
+    try t.expectError(error.InvalidConfiguredPromptPath, applyReload(&live));
+    try t.expect(current.commands.ptr == saved_commands);
+    try t.expect(cfg.system_prompt.ptr == saved_system and cfg.context_prompt.ptr == saved_context);
+    try Fixture.expectPair(&current, a, "project-conventional", "project", false);
+
+    explicit.no_skills = true;
+    explicit.no_prompt_templates = true;
+    var only_explicit = try resources.Snapshot.load(gpa, io, cwd, profile, explicit);
+    defer only_explicit.deinit();
+    try t.expectEqual(@as(usize, 2), only_explicit.commands.len);
+    try Fixture.expectPair(&only_explicit, a, "explicit-first", "temporary", false);
+    try t.expectEqual(@as(usize, 0), Probe.forbidden);
+    try t.expectEqualStrings(project_registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(4096)));
+    try t.expectEqualStrings(personal_registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(4096)));
+}
+
+test "trusted project resource reload consumes one settings generation or keeps the last good snapshot" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn generation(alloc: std.mem.Allocator, key: []const u8, suffix: []const u8) ![]const u8 {
+            const Pair = struct { source: []const u8, prompts: []const []const u8 };
+            const folder = try std.fmt.allocPrint(alloc, "gen-{s}", .{suffix});
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .skills = [_][]const u8{try std.fmt.allocPrint(alloc, "{s}/inspect.md", .{folder})},
+                .prompts = [_][]const u8{try std.fmt.allocPrint(alloc, "{s}/choice.md", .{folder})},
+                .packages = [_]Pair{.{
+                    .source = key,
+                    .prompts = &.{try std.fmt.allocPrint(alloc, "{s}/package-choice.md", .{folder})},
+                }},
+            }, .{});
+        }
+
+        fn expectGeneration(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, suffix: []const u8) !void {
+            try t.expectEqual(@as(usize, 3), snapshot.commands.len);
+            for ([_]struct { command: []const u8, desc: []const u8, origin: []const u8 }{
+                .{ .command = "skill:inspect", .desc = "Configured skill ", .origin = "top-level" },
+                .{ .command = "choice", .desc = "Configured prompt ", .origin = "top-level" },
+                .{ .command = "package-choice", .desc = "Selected package ", .origin = "package" },
+            }) |witness| {
+                const row = for (snapshot.commands) |command| {
+                    if (std.mem.eql(u8, command.name, witness.command)) break command;
+                } else return error.TestUnexpectedResult;
+                try t.expectEqualStrings("project", row.sourceInfo.scope);
+                try t.expectEqualStrings(witness.origin, row.sourceInfo.origin);
+                try t.expectEqualStrings(try std.mem.concat(alloc, u8, &.{ witness.desc, suffix }), row.description);
+                const invocation = try std.fmt.allocPrint(alloc, "/{s}", .{witness.command});
+                const expanded = (try snapshot.expand(alloc, invocation, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+                try t.expect(std.mem.indexOf(u8, expanded, try std.mem.concat(alloc, u8, &.{ "body-", suffix })) != null);
+            }
+        }
+    };
+
+    const Swap = struct {
+        // Test-only interleaving: if discovery asks for a second settings
+        // read, atomically switch only this owned leaf before the named stat.
+        threadlocal var exact_dir: []const u8 = "";
+        threadlocal var second_generation: ?[]const u8 = null;
+        threadlocal var reads: usize = 0;
+        threadlocal var replaced: bool = false;
+        threadlocal var forbidden: usize = 0;
+
+        fn replaceSettings(dir: Io.Dir, bytes: []const u8) !void {
+            var output = try dir.createFileAtomic(t.io, "settings.json", .{ .replace = true });
+            defer output.deinit(t.io);
+            try output.file.writePositionalAll(t.io, bytes, 0);
+            try output.file.sync(t.io);
+            try output.replace(t.io);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (std.mem.eql(u8, std.fs.path.basename(path), "generation-excluded.md")) {
+                forbidden += 1;
+                return error.AccessDenied;
+            }
+            if (!options.follow_symlinks and dir.handle != Io.Dir.cwd().handle and std.mem.eql(u8, path, "settings.json")) {
+                var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+                const len = dir.realPath(t.io, &buffer) catch return error.AccessDenied;
+                if (std.mem.eql(u8, buffer[0..len], exact_dir)) {
+                    reads += 1;
+                    if (reads == 2) {
+                        const bytes = second_generation orelse return error.AccessDenied;
+                        replaceSettings(dir, bytes) catch return error.AccessDenied;
+                        replaced = true;
+                    }
+                }
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn begin(other: ?[]const u8) void {
+            reads = 0;
+            replaced = false;
+            second_generation = other;
+        }
+
+        fn one() !void {
+            try t.expectEqual(@as(usize, 1), reads);
+            try t.expect(!replaced);
+            try t.expectEqual(@as(usize, 0), forbidden);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "bound-package");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work/.pi", a);
+    const pkg = try tmp.dir.realPathFileAlloc(plain, "bound-package", a);
+    const selector = try std.fmt.allocPrint(a, "path:{s}", .{pkg});
+    const Record = struct { name: []const u8 = "generation-fixture", path: []const u8 };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]Record{.{ .path = pkg }}, .{});
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", registry);
+    try Fixture.write(
+        tmp.dir,
+        "bound-package/package.json",
+        "{\"name\":\"generation-fixture\",\"pi\":{\"prompts\":[\"gen-a/package-choice.md\",\"gen-b/package-choice.md\",\"generation-excluded.md\"]}}",
+    );
+    for ([_][]const u8{ "a", "b" }) |suffix| {
+        try Fixture.write(
+            tmp.dir,
+            try std.fmt.allocPrint(a, "work/.pi/gen-{s}/inspect.md", .{suffix}),
+            try std.fmt.allocPrint(a, "---\ndescription: Configured skill {s}\n---\nbody-{s}", .{ suffix, suffix }),
+        );
+        try Fixture.write(
+            tmp.dir,
+            try std.fmt.allocPrint(a, "work/.pi/gen-{s}/choice.md", .{suffix}),
+            try std.fmt.allocPrint(a, "---\ndescription: Configured prompt {s}\n---\nbody-{s}", .{ suffix, suffix }),
+        );
+        try Fixture.write(
+            tmp.dir,
+            try std.fmt.allocPrint(a, "bound-package/gen-{s}/package-choice.md", .{suffix}),
+            try std.fmt.allocPrint(a, "---\ndescription: Selected package {s}\n---\nbody-{s}", .{ suffix, suffix }),
+        );
+    }
+    const first = try Fixture.generation(a, selector, "a");
+    const next = try Fixture.generation(a, selector, "b");
+    const Bad = struct { source: []const u8, prompts: bool = false };
+    const malformed = try std.json.Stringify.valueAlloc(a, .{
+        .skills = [_][]const u8{"gen-a/inspect.md"},
+        .prompts = [_][]const u8{"gen-a/choice.md"},
+        .packages = [_]Bad{.{ .source = selector }},
+    }, .{});
+    const leaf = "work/.pi/settings.json";
+    try Fixture.write(tmp.dir, leaf, first);
+
+    Swap.exact_dir = project;
+    Swap.forbidden = 0;
+    defer {
+        Swap.exact_dir = "";
+        Swap.begin(null);
+        Swap.forbidden = 0;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Swap.stat;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .system_prompt = "one synthetic settings generation",
+        .no_default_append_system_prompt = true,
+    };
+    Swap.begin(next);
+    var current = try resources.Snapshot.load(gpa, guarded, cwd, null, opts);
+    defer current.deinit();
+    try Swap.one();
+    try Fixture.expectGeneration(a, &current, "a");
+
+    var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, current.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = guarded,
+        .cwd = cwd,
+        .agent_dir = null,
+        .trust_project = true,
+        .snapshot = &current,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try Fixture.write(tmp.dir, leaf, next);
+    Swap.begin(first);
+    const message = try applyReload(&live);
+    defer gpa.free(message);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 1 skill(s), 2 template(s)", message);
+    try Swap.one();
+    try Fixture.expectGeneration(a, &current, "b");
+
+    const commands = current.commands.ptr;
+    const system_prompt = cfg.system_prompt.ptr;
+    const context_prompt = cfg.context_prompt.ptr;
+    try Fixture.write(tmp.dir, leaf, malformed);
+    Swap.begin(next);
+    try t.expectError(error.InvalidPackagePromptFilter, applyReload(&live));
+    try Swap.one();
+    try t.expect(commands == current.commands.ptr);
+    try t.expect(system_prompt == cfg.system_prompt.ptr and context_prompt == cfg.context_prompt.ptr);
+    try Fixture.expectGeneration(a, &current, "b");
+
+    var suppressed = opts;
+    suppressed.no_skills = true;
+    suppressed.no_prompt_templates = true;
+    Swap.begin(null);
+    var none = try resources.Snapshot.load(gpa, guarded, cwd, null, suppressed);
+    defer none.deinit();
+    try t.expectEqual(@as(usize, 0), none.commands.len);
+    try t.expectEqual(@as(usize, 0), Swap.reads);
+    try t.expectEqual(@as(usize, 0), Swap.forbidden);
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(4096)));
+}
+
+test "foreground reload skips a fully denied typed package before any root or manifest probe" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const package_mod = @import("packages.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Probe = struct {
+        const Entity = enum { root, manifest, denied_member, viable_member };
+        const Operation = enum { stat, open_dir, open_file };
+        threadlocal var bound: []const u8 = "";
+        threadlocal var permit_root = false;
+        threadlocal var permit_member = false;
+        threadlocal var hits: [4][3]usize = .{.{ 0, 0, 0 }} ** 4;
+
+        fn classify(dir: Io.Dir, path: []const u8) ?Entity {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "owned-viability-shared")) return .root;
+            if (std.mem.eql(u8, leaf, "deny-viability-skill.md") or std.mem.eql(u8, leaf, "deny-viability-prompt.md")) return .denied_member;
+            if (std.mem.eql(u8, leaf, "viable-keep.md")) return .viable_member;
+            if (!std.mem.eql(u8, leaf, "package.json")) return null;
+            if (std.fs.path.isAbsolute(path)) {
+                return if (std.mem.eql(u8, std.fs.path.dirname(path) orelse "", bound)) .manifest else null;
+            }
+            if (dir.handle == Io.Dir.cwd().handle) return null;
+            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            const used = dir.realPath(t.io, &buffer) catch return null;
+            return if (std.mem.eql(u8, buffer[0..used], bound)) .manifest else null;
+        }
+
+        fn note(dir: Io.Dir, path: []const u8, operation: Operation) bool {
+            const subject = classify(dir, path) orelse return true;
+            hits[@intFromEnum(subject)][@intFromEnum(operation)] += 1;
+            return switch (subject) {
+                .root, .manifest => permit_root,
+                .denied_member => false,
+                .viable_member => permit_member,
+            };
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!note(dir, path, .stat)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (!note(dir, path, .open_dir)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!note(dir, path, .open_file)) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+
+        fn begin(root_allowed: bool, member_allowed: bool) void {
+            hits = .{.{ 0, 0, 0 }} ** 4;
+            permit_root = root_allowed;
+            permit_member = member_allowed;
+        }
+
+        fn expect(checked_root: bool, checked_member: bool) !void {
+            const root: [3]usize = if (checked_root) .{ 1, 1, 0 } else .{ 0, 0, 0 };
+            const manifest: [3]usize = if (checked_root) .{ 1, 0, 1 } else .{ 0, 0, 0 };
+            const member: [3]usize = if (checked_member) .{ 2, 0, 1 } else .{ 0, 0, 0 };
+            try t.expectEqualSlices(usize, &root, &hits[@intFromEnum(Entity.root)]);
+            try t.expectEqualSlices(usize, &manifest, &hits[@intFromEnum(Entity.manifest)]);
+            try t.expectEqualSlices(usize, &.{ 0, 0, 0 }, &hits[@intFromEnum(Entity.denied_member)]);
+            try t.expectEqualSlices(usize, &member, &hits[@intFromEnum(Entity.viable_member)]);
+        }
+    };
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, sub_path: []const u8, data: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(sub_path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = sub_path, .data = data });
+        }
+
+        fn policy(alloc: std.mem.Allocator, key: []const u8, skill_list: []const []const u8, prompt_list: ?[]const []const u8) ![]const u8 {
+            const Filter = struct {
+                source: []const u8,
+                skills: []const []const u8,
+                prompts: ?[]const []const u8,
+            };
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .packages = [_]Filter{.{ .source = key, .skills = skill_list, .prompts = prompt_list }},
+            }, .{ .emit_null_optional_fields = false });
+        }
+
+        fn expectControl(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, expected: []const u8, count: usize) !void {
+            try t.expectEqual(count, snapshot.commands.len);
+            try t.expectEqual(@as(usize, 0), snapshot.found.len);
+            const body = (try snapshot.expand(alloc, "/control", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(expected, body);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work/.pi/prompts");
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, "owned-viability-shared/prompts");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const shared = try tmp.dir.realPathFileAlloc(plain, "owned-viability-shared", a);
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{shared});
+
+    const personal: package_mod.Package = .{ .name = "viability-fixture", .path = shared };
+    var project = personal;
+    project.excluded_skills = &.{"skills/deny-viability-skill.md"};
+    project.excluded_prompts = &.{"prompts/deny-viability-prompt.md"};
+    const project_registry = try std.json.Stringify.valueAlloc(a, [_]package_mod.Package{project}, .{ .emit_null_optional_fields = false });
+    const profile_registry = try std.json.Stringify.valueAlloc(a, [_]package_mod.Package{personal}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", project_registry);
+    try Fixture.write(tmp.dir, "profile/packages.json", profile_registry);
+    const settings = "work/.pi/settings.json";
+    const manifest = "owned-viability-shared/package.json";
+    const controlled = "work/.pi/prompts/control.md";
+    const corrupt_manifest = "{\"name\":\"viability-fixture\",\"pi\":false}";
+    const wrong_name = "{\"name\":\"different-owner\",\"pi\":{\"prompts\":[\"prompts/viable-keep.md\"]}}";
+    const good_manifest = "{\"name\":\"viability-fixture\",\"pi\":{\"skills\":[\"./skills/deny-viability-skill.md\"],\"prompts\":[\"prompts/deny-viability-prompt.md\",\"prompts/viable-keep.md\"]}}";
+    const denied_skills: []const []const u8 = &.{"./skills/deny-viability-skill.md"};
+    const denied_prompts: []const []const u8 = &.{"./prompts/deny-viability-prompt.md"};
+    const surviving = try Fixture.policy(a, source, denied_skills, &.{ "prompts/deny-viability-prompt.md", "prompts/viable-keep.md" });
+    try Fixture.write(tmp.dir, settings, try Fixture.policy(a, source, denied_skills, denied_prompts));
+    try Fixture.write(tmp.dir, manifest, corrupt_manifest);
+    try Fixture.write(tmp.dir, controlled, "original independent control");
+    try Fixture.write(tmp.dir, "owned-viability-shared/prompts/viable-keep.md", "one admitted fictional package prompt");
+
+    Probe.bound = shared;
+    Probe.begin(false, false);
+    defer {
+        Probe.bound = "";
+        Probe.begin(false, false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.openFile;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "one fictional fixed system",
+    };
+    var snapshot = try resources.Snapshot.load(gpa, guarded, cwd, profile, opts);
+    defer snapshot.deinit();
+    try Probe.expect(false, false);
+    try Fixture.expectControl(a, &snapshot, "original independent control", 1);
+
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = guarded,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    try Fixture.write(tmp.dir, settings, try Fixture.policy(a, source, &.{}, denied_prompts));
+    try Fixture.write(tmp.dir, controlled, "refreshed independent control");
+    Probe.begin(false, false);
+    const ignored = try applyReload(&live);
+    defer gpa.free(ignored);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 1 template(s)", ignored);
+    try Probe.expect(false, false);
+    try Fixture.expectControl(a, &snapshot, "refreshed independent control", 1);
+    const commands = snapshot.commands.ptr;
+    const system_prompt = cfg.system_prompt.ptr;
+    const context_prompt = cfg.context_prompt.ptr;
+
+    const attempts = [_]struct { policy_bytes: []const u8, manifest_bytes: []const u8, reason: anyerror }{
+        .{ .policy_bytes = surviving, .manifest_bytes = corrupt_manifest, .reason = error.BadPackageManifest },
+        .{ .policy_bytes = try Fixture.policy(a, source, denied_skills, null), .manifest_bytes = corrupt_manifest, .reason = error.BadPackageManifest },
+        .{ .policy_bytes = surviving, .manifest_bytes = wrong_name, .reason = error.PackageNameChanged },
+    };
+    for (attempts) |attempt| {
+        try Fixture.write(tmp.dir, settings, attempt.policy_bytes);
+        try Fixture.write(tmp.dir, manifest, attempt.manifest_bytes);
+        Probe.begin(true, false);
+        try t.expectError(attempt.reason, applyReload(&live));
+        try Probe.expect(true, false);
+        try t.expect(snapshot.commands.ptr == commands);
+        try t.expect(cfg.system_prompt.ptr == system_prompt and cfg.context_prompt.ptr == context_prompt);
+        try Fixture.expectControl(a, &snapshot, "refreshed independent control", 1);
+    }
+
+    try Fixture.write(tmp.dir, settings, surviving);
+    try Fixture.write(tmp.dir, manifest, good_manifest);
+    Probe.begin(true, true);
+    const committed = try applyReload(&live);
+    defer gpa.free(committed);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 2 template(s)", committed);
+    try Probe.expect(true, true);
+    try Fixture.expectControl(a, &snapshot, "refreshed independent control", 2);
+    const selected = for (snapshot.commands) |command| {
+        if (std.mem.eql(u8, command.name, "viable-keep")) break command;
+    } else return error.TestUnexpectedResult;
+    try t.expectEqualStrings("project", selected.sourceInfo.scope);
+    try t.expectEqualStrings("package", selected.sourceInfo.origin);
+    const body = (try snapshot.expand(a, "/viable-keep", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("one admitted fictional package prompt", body);
+    try t.expectEqualStrings(project_registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(4096)));
+    try t.expectEqualStrings(profile_registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(4096)));
+}
+
+test "personal Markdown reload uses one profile settings generation and preserves package absence semantics" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, sub_path: []const u8, data: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(sub_path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = sub_path, .data = data });
+        }
+
+        fn generation(alloc: std.mem.Allocator, suffix: []const u8) ![]const u8 {
+            const Members = struct { source: []const u8 = "./registered", prompts: []const []const u8 };
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .skills = [_][]const u8{try std.fmt.allocPrint(alloc, "gen-{s}/inspect.md", .{suffix})},
+                .prompts = [_][]const u8{try std.fmt.allocPrint(alloc, "gen-{s}/choice.md", .{suffix})},
+                .packages = [_]Members{.{
+                    .prompts = &.{try std.fmt.allocPrint(alloc, "gen-{s}/package-pick.md", .{suffix})},
+                }},
+            }, .{});
+        }
+
+        fn body(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, raw: []const u8, expected: []const u8) !void {
+            const expansion = (try snapshot.expand(alloc, raw, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(expected, expansion);
+        }
+
+        fn expectGeneration(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, suffix: []const u8) !void {
+            try t.expectEqual(@as(usize, 3), snapshot.commands.len);
+            for ([_]struct { name: []const u8, marker: []const u8, origin: []const u8 }{
+                .{ .name = "skill:inspect", .marker = "Profile skill ", .origin = "top-level" },
+                .{ .name = "choice", .marker = "Profile prompt ", .origin = "top-level" },
+                .{ .name = "package-pick", .marker = "Personal package ", .origin = "package" },
+            }) |expected| {
+                const row = for (snapshot.commands) |command| {
+                    if (std.mem.eql(u8, command.name, expected.name)) break command;
+                } else return error.TestUnexpectedResult;
+                try t.expectEqualStrings("user", row.sourceInfo.scope);
+                try t.expectEqualStrings(expected.origin, row.sourceInfo.origin);
+                try t.expectEqualStrings(try std.mem.concat(alloc, u8, &.{ expected.marker, suffix }), row.description);
+            }
+            try body(alloc, snapshot, "/choice", try std.mem.concat(alloc, u8, &.{ "profile-body-", suffix }));
+            try body(alloc, snapshot, "/package-pick", try std.mem.concat(alloc, u8, &.{ "package-body-", suffix }));
+            const skill = (try snapshot.expand(alloc, "/skill:inspect", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, skill, try std.mem.concat(alloc, u8, &.{ "skill-body-", suffix })) != null);
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var exact_profile: []const u8 = "";
+        threadlocal var package_leaf_abs: []const u8 = "";
+        threadlocal var on_second: ?[]const u8 = null;
+        threadlocal var settings_stats: usize = 0;
+        threadlocal var manifest_stats: usize = 0;
+        threadlocal var swapped = false;
+
+        fn replaceSettings(dir: Io.Dir, bytes: []const u8) !void {
+            var file = try dir.createFileAtomic(t.io, "settings.json", .{ .replace = true });
+            defer file.deinit(t.io);
+            try file.file.writePositionalAll(t.io, bytes, 0);
+            try file.file.sync(t.io);
+            try file.replace(t.io);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (std.mem.eql(u8, path, package_leaf_abs)) manifest_stats += 1;
+            if (!options.follow_symlinks and dir.handle != Io.Dir.cwd().handle and std.mem.eql(u8, path, "settings.json")) {
+                var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+                const used = dir.realPath(t.io, &buffer) catch return error.AccessDenied;
+                if (std.mem.eql(u8, buffer[0..used], exact_profile)) {
+                    settings_stats += 1;
+                    if (settings_stats == 2) {
+                        const other = on_second orelse return error.AccessDenied;
+                        replaceSettings(dir, other) catch return error.AccessDenied;
+                        swapped = true;
+                    }
+                }
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn begin(other: ?[]const u8) void {
+            settings_stats = 0;
+            manifest_stats = 0;
+            swapped = false;
+            on_second = other;
+        }
+
+        fn expect(manifest_count: usize) !void {
+            try t.expectEqual(@as(usize, 1), settings_stats);
+            try t.expect(!swapped);
+            try t.expectEqual(manifest_count, manifest_stats);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work");
+    try tmp.dir.createDirPath(plain, "profile/registered");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const package_root = try tmp.dir.realPathFileAlloc(plain, "profile/registered", a);
+    const Row = struct { name: []const u8 = "personal-generation", path: []const u8 };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]Row{.{ .path = package_root }}, .{});
+    try Fixture.write(tmp.dir, "profile/packages.json", registry);
+    try Fixture.write(
+        tmp.dir,
+        "profile/registered/package.json",
+        "{\"name\":\"personal-generation\",\"pi\":{\"prompts\":[\"gen-a/package-pick.md\",\"gen-b/package-pick.md\",\"default-only.md\"]}}",
+    );
+    try Fixture.write(tmp.dir, "profile/registered/default-only.md", "legacy registered default");
+    for ([_][]const u8{ "a", "b" }) |suffix| {
+        try Fixture.write(
+            tmp.dir,
+            try std.fmt.allocPrint(a, "profile/gen-{s}/inspect.md", .{suffix}),
+            try std.fmt.allocPrint(a, "---\ndescription: Profile skill {s}\n---\nskill-body-{s}", .{ suffix, suffix }),
+        );
+        try Fixture.write(
+            tmp.dir,
+            try std.fmt.allocPrint(a, "profile/gen-{s}/choice.md", .{suffix}),
+            try std.fmt.allocPrint(a, "---\ndescription: Profile prompt {s}\n---\nprofile-body-{s}", .{ suffix, suffix }),
+        );
+        try Fixture.write(
+            tmp.dir,
+            try std.fmt.allocPrint(a, "profile/registered/gen-{s}/package-pick.md", .{suffix}),
+            try std.fmt.allocPrint(a, "---\ndescription: Personal package {s}\n---\npackage-body-{s}", .{ suffix, suffix }),
+        );
+    }
+
+    const first = try Fixture.generation(a, "a");
+    const replacement = try Fixture.generation(a, "b");
+    const settings_leaf = "profile/settings.json";
+    try Fixture.write(tmp.dir, settings_leaf, first);
+    Probe.exact_profile = profile;
+    Probe.package_leaf_abs = try std.fs.path.join(a, &.{ package_root, "package.json" });
+    defer {
+        Probe.exact_profile = "";
+        Probe.package_leaf_abs = "";
+        Probe.begin(null);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "one fictional profile snapshot",
+    };
+
+    // Under the old per-consumer reads the probe would atomically replace
+    // this fixture's one ordinary settings leaf on the second named read.
+    Probe.begin(replacement);
+    var snapshot = try resources.Snapshot.load(gpa, guarded, cwd, profile, opts);
+    defer snapshot.deinit();
+    try Probe.expect(1);
+    try Fixture.expectGeneration(a, &snapshot, "a");
+
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = guarded,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    try Fixture.write(tmp.dir, settings_leaf, replacement);
+    Probe.begin(first);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(1);
+    try Fixture.expectGeneration(a, &snapshot, "b");
+    const commands = snapshot.commands.ptr;
+    const system_prompt = cfg.system_prompt.ptr;
+    const context_prompt = cfg.context_prompt.ptr;
+
+    try Fixture.write(
+        tmp.dir,
+        settings_leaf,
+        "{\"skills\":[\"gen-a/inspect.md\"],\"prompts\":[\"gen-a/choice.md\"],\"packages\":[{\"source\":\"./registered\",\"prompts\":false}]}",
+    );
+    Probe.begin(null);
+    try t.expectError(error.InvalidPackagePromptFilter, applyReload(&live));
+    try Probe.expect(0);
+    try t.expect(snapshot.commands.ptr == commands);
+    try t.expect(cfg.system_prompt.ptr == system_prompt and cfg.context_prompt.ptr == context_prompt);
+    try Fixture.expectGeneration(a, &snapshot, "b");
+
+    try Fixture.write(tmp.dir, settings_leaf, "{\"skills\":[\"gen-b/inspect.md\"],\"prompts\":[\"gen-b/choice.md\"],\"packages\":[]}");
+    Probe.begin(null);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(0);
+    try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+    try Fixture.body(a, &snapshot, "/choice", "profile-body-b");
+    try t.expect((try snapshot.expand(a, "/package-pick", "offline", "fixture")) == null);
+
+    try Fixture.write(tmp.dir, settings_leaf, "{\"skills\":[\"gen-a/inspect.md\"],\"prompts\":[\"gen-a/choice.md\"]}");
+    Probe.begin(null);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(1);
+    try t.expectEqual(@as(usize, 4), snapshot.commands.len);
+    try Fixture.body(a, &snapshot, "/choice", "profile-body-a");
+    try Fixture.body(a, &snapshot, "/package-pick", "package-body-a");
+    try Fixture.body(a, &snapshot, "/default-only", "legacy registered default");
+
+    // A missing settings leaf, like an absent packages key, keeps the
+    // personal registrations but contributes no configured Markdown.
+    try tmp.dir.deleteFile(plain, settings_leaf);
+    Probe.begin(null);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(1);
+    try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+    try t.expect((try snapshot.expand(a, "/choice", "offline", "fixture")) == null);
+    try Fixture.body(a, &snapshot, "/package-pick", "package-body-a");
+    try Fixture.body(a, &snapshot, "/default-only", "legacy registered default");
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(4096)));
+}
+
 test "owned explicit resource directories keep the first names across reload" {
     const t = std.testing;
     const gpa = t.allocator;
