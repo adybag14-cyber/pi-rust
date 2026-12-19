@@ -1089,6 +1089,7 @@ fn start(init: std.process.Init) !void {
                 .program_status = if (local_fullscreen_terminal) program_status else null,
                 .keybindings_source = keybindings_source,
             };
+            if (try coding.slash.handleReadOnly(slash_ctx, trimmed)) continue;
             if (fullscreen) {
                 const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
                     // Do not interpret trailing bytes of a malformed or oversized

@@ -1108,6 +1108,28 @@ pub const Session = struct {
         return result.finish();
     }
 
+    /// Numeric usage evidence on the current stored ancestry only. An
+    /// explicitly empty root stays empty; detached originals are not
+    /// recovered from a compaction's summary or replay copies.
+    pub fn activeUsageEvidence(self: *const Session) !usage_evidence.Recorded {
+        if (self.entries.items.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
+        var evidence: usage_evidence.Builder = .{};
+        var upper_bound = self.entries.items.len;
+        var current_id = self.lastEntryId();
+        while (current_id) |id| {
+            const position = self.index.get(id) orelse return error.InvalidSession;
+            // addEntry writes parents first. Require that invariant before
+            // indexing, so a corrupt link cannot loop or count a row twice.
+            if (position >= upper_bound) return error.InvalidSession;
+            const usage_row = &self.entries.items[position];
+            if (!std.mem.eql(u8, usage_row.id, id)) return error.InvalidSession;
+            if (usage_row.usageSource() != null) try evidence.add(usage_row.usage);
+            upper_bound = position;
+            current_id = usage_row.parent_id;
+        }
+        return evidence.finish();
+    }
+
     /// Same message scope as stats(), grouped only by identity explicitly
     /// recorded on each row. Tool traffic is not guessed from its parent.
     pub fn modelStats(self: *const Session, a: std.mem.Allocator) !accounting.Models {
@@ -2480,4 +2502,159 @@ test "session numeric usage evidence keeps original receipts and refuses an over
     defer t.allocator.free(excessive);
     // The extent is rejected before reading any entry.
     try t.expectError(error.UsageEvidenceTooManyEntries, Session.projectUsageEvidence(excessive));
+}
+
+test "active usage evidence follows only the selected stored ancestry" {
+    const t = std.testing;
+    const a = t.allocator;
+    var stored = try Session.init(a, "active-evidence", ".");
+    defer stored.deinit();
+    const shared = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 2, .output = 3, .reasoning = 0 } });
+    const missing = try stored.appendMessage(shared, "assistant", "", null, null);
+    const chosen = try stored.append(.{ .id = "", .parent_id = missing, .role = "tool", .content = "", .usage = .{ .input = 5, .output = 1, .cacheWrite = 3, .cacheWrite1h = 2 } });
+    const sibling = try stored.append(.{ .id = "", .parent_id = shared, .role = "assistant", .content = "", .usage = .{ .input = 31 } });
+    try stored.setTip(chosen);
+    stored.dirty = false;
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+    const original_next = stored.next_seq;
+
+    const selected = try stored.activeUsageEvidence();
+    try t.expectEqual(@as(usize, 3), selected.eligible_entries);
+    try t.expectEqual(@as(usize, 2), selected.usage_entries);
+    try t.expectEqual(@as(?u64, 7), selected.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 4), selected.output.subtotal.tokens);
+    try t.expectEqualDeep(usage_evidence.Reading{ .source = .observed, .tokens = 0 }, selected.reasoning.subtotal);
+    try t.expectEqual(@as(?u64, 2), selected.cache_write_1h.subtotal.tokens);
+    try t.expect(!selected.input.complete and !stored.dirty);
+    try t.expectEqual(original_next, stored.next_seq);
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+
+    const all = try stored.usageEvidence();
+    try t.expectEqual(@as(usize, 4), all.eligible_entries);
+    try t.expectEqual(@as(?u64, 38), all.input.subtotal.tokens);
+    try stored.setTip(sibling);
+    try t.expectEqual(@as(?u64, 33), (try stored.activeUsageEvidence()).input.subtotal.tokens);
+    try t.expectEqualDeep(all, try stored.usageEvidence());
+}
+
+test "active usage evidence respects an explicit empty root over retained receipts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var empty = try Session.init(a, "new-evidence", ".");
+    defer empty.deinit();
+    const no_usage = try empty.activeUsageEvidence();
+    try t.expectEqual(@as(usize, 0), no_usage.eligible_entries);
+    try t.expectEqual(.unavailable, no_usage.input.subtotal.source);
+    const raw =
+        \\{"type":"header","id":"fixture-empty-usage","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"old","parentId":null,"role":"assistant","content":"","usage":{"input":9,"output":2}}
+    ;
+    var retained = try Session.parseJsonl(a, raw);
+    defer retained.deinit();
+    try t.expect(retained.lastEntryId() == null and retained.entry("old") != null and !retained.dirty);
+    try t.expectEqualDeep(no_usage, try retained.activeUsageEvidence());
+    try t.expectEqual(@as(?u64, 9), (try retained.usageEvidence()).input.subtotal.tokens);
+    try t.expect(retained.lastEntryId() == null and !retained.dirty);
+    try retained.setTip("old");
+    try t.expectEqual(@as(?u64, 9), (try retained.activeUsageEvidence()).input.subtotal.tokens);
+}
+
+test "active usage evidence excludes real compacted summaries and replay copies" {
+    const t = std.testing;
+    const a = t.allocator;
+    var stored = try Session.init(a, "compact-evidence", ".");
+    defer stored.deinit();
+    const first = try stored.appendMessage(null, "user", "first", null, null);
+    const earlier = try stored.append(.{ .id = "", .parent_id = first, .role = "assistant", .content = "earlier", .usage = .{ .input = 7 } });
+    const second = try stored.appendMessage(earlier, "user", "second", null, null);
+    _ = try stored.append(.{ .id = "", .parent_id = second, .role = "assistant", .content = "later", .usage = .{ .input = 9 } });
+    const historical_tip = try a.dupe(u8, stored.lastEntryId().?);
+    defer a.free(historical_tip);
+    try @import("compaction.zig").compact(&stored, .{ .keep_recent = 2 });
+    {
+        const branch = try stored.branchEntries(a);
+        defer a.free(branch);
+        try t.expectEqual(@as(usize, 3), branch.len);
+        try t.expectEqual(.summary, branch[0].kind);
+        try t.expectEqual(.replay, branch[1].kind);
+        try t.expectEqual(.replay, branch[2].kind);
+        try t.expect(branch[2].usage == null);
+    }
+    // Even a stale typed value attached to this in-memory replay is not
+    // an original receipt. The native compactor actually clears that value.
+    stored.entries.items[stored.entries.items.len - 1].usage = .{ .input = 99 };
+    try t.expectEqual(@as(usize, 0), (try stored.activeUsageEvidence()).eligible_entries);
+    _ = try stored.append(.{ .id = "", .parent_id = stored.lastEntryId(), .role = "assistant", .content = "fresh", .usage = .{ .input = 3 } });
+    const projected = try stored.activeUsageEvidence();
+    try t.expectEqual(@as(usize, 1), projected.eligible_entries);
+    try t.expectEqual(@as(?u64, 3), projected.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 19), (try stored.usageEvidence()).input.subtotal.tokens);
+    try stored.setTip(historical_tip);
+    try t.expectEqual(@as(?u64, 16), (try stored.activeUsageEvidence()).input.subtotal.tokens);
+}
+
+test "active usage evidence refuses corrupt links and overflow without changing state" {
+    const t = std.testing;
+    const a = t.allocator;
+    var stored = try Session.init(a, "refuse-active-usage", ".");
+    defer stored.deinit();
+    const root = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 1 } });
+    const large = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "", .usage = .{ .input = std.math.maxInt(u64) } });
+    const small = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "", .usage = .{ .input = 2 } });
+    try t.expectEqual(@as(?u64, 3), (try stored.activeUsageEvidence()).input.subtotal.tokens);
+    try t.expectError(error.UsageEvidenceOverflow, stored.usageEvidence());
+    {
+        const row = &stored.entries.items[2];
+        const original_parent = row.parent_id;
+        defer {
+            row.parent_id = original_parent;
+        }
+        row.parent_id = "missing";
+        try t.expectError(error.InvalidSession, stored.activeUsageEvidence());
+        row.parent_id = row.id;
+        try t.expectError(error.InvalidSession, stored.activeUsageEvidence());
+    }
+    {
+        const map_slot = stored.index.getPtr(small).?;
+        const original_slot = map_slot.*;
+        defer {
+            map_slot.* = original_slot;
+        }
+        map_slot.* = stored.entries.items.len;
+        try t.expectError(error.InvalidSession, stored.activeUsageEvidence());
+        map_slot.* = 0;
+        try t.expectError(error.InvalidSession, stored.activeUsageEvidence());
+    }
+    try t.expectEqualStrings(small, stored.lastEntryId().?);
+    try t.expectEqual(@as(?u64, 3), (try stored.activeUsageEvidence()).input.subtotal.tokens);
+    try stored.setTip(large);
+    stored.dirty = false;
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+    const original_next = stored.next_seq;
+    try t.expectError(error.UsageEvidenceOverflow, stored.activeUsageEvidence());
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expect(!stored.dirty and stored.next_seq == original_next);
+}
+
+test "active usage evidence keeps the loaded row bound even on a short selection" {
+    const t = std.testing;
+    var stored = try Session.init(t.allocator, "active-evidence-bound", ".");
+    defer stored.deinit();
+    const chosen = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 5 } });
+    for (1..usage_evidence.max_entries) |_| _ = try stored.appendMessage(null, "user", "", null, null);
+    try stored.setTip(chosen);
+    try t.expectEqual(@as(usize, usage_evidence.max_entries), stored.entries.items.len);
+    try t.expectEqual(@as(?u64, 5), (try stored.activeUsageEvidence()).input.subtotal.tokens);
+    _ = try stored.appendMessage(null, "user", "", null, null);
+    try stored.setTip(chosen);
+    stored.dirty = false;
+    try t.expectError(error.UsageEvidenceTooManyEntries, stored.activeUsageEvidence());
+    try t.expectEqualStrings(chosen, stored.lastEntryId().?);
+    try t.expect(!stored.dirty);
 }

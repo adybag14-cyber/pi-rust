@@ -2241,7 +2241,7 @@ fn transcriptMotionAliases(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = "[1/16] Filter:" }, .keys = "\x1b[20~" },
             .{ .wait_for = .{ .saw = "[16/16] Filter:" }, .keys = "\r" },
             .{ .wait_for = .{ .saw = "[m1] user excerpt:" }, .keys = "\x1b[19~" },
-            .{ .wait_for = .{ .saw = "/session [models|history|browse]" }, .keys = "/quit\r" },
+            .{ .wait_for = .{ .saw = "/session [models|history|browse|usage]" }, .keys = "/quit\r" },
         },
     }));
     try Case.contains(report, "oldest visible row");

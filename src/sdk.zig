@@ -1211,6 +1211,13 @@ pub const AgentSession = struct {
         return self.store.session.usageEvidence();
     }
 
+    /// Owned numeric evidence from the selected stored ancestry only.
+    /// This is neither a context estimate nor an account of all stored work.
+    pub fn activeUsageEvidence(self: *const AgentSession) !SessionUsageEvidence {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.activeUsageEvidence();
+    }
+
     /// Stats strings borrow the session through its next mutation.
     pub fn stats(self: *AgentSession) !agent.Session.Stats {
         if (self.running) return error.AgentBusy;
@@ -3271,6 +3278,39 @@ test "context usage evidence never upgrades estimates or stale anchors" {
     const local = projectContextUsageEvidence(reset);
     try t.expect(local.context_window == null and local.observed_anchor.tokens == null);
     try t.expectEqual(.estimated, local.planning_estimate.source);
+}
+
+test "SDK active usage evidence is idle-only and does not dispatch or save" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "active-evidence-sdk" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const chosen = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 6 } });
+    _ = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 7 } });
+    try stored.setTip(chosen);
+    stored.dirty = false;
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        try t.expectError(error.AgentBusy, live.activeUsageEvidence());
+    }
+    const selected = try live.activeUsageEvidence();
+    try t.expectEqual(@as(usize, 1), selected.eligible_entries);
+    try t.expectEqual(@as(?u64, 6), selected.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 13), (try live.usageEvidence()).input.subtotal.tokens);
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expect(live.store.path == null and !stored.dirty);
 }
 
 test "SDK model context budgets are explicit, bounded, and not sticky" {
