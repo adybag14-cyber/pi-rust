@@ -202,6 +202,11 @@ pub fn runJobControl(ctx: *Case, options: Options) !Result {
 }
 
 fn runMode(ctx: *Case, options: Options, job: bool) !Result {
+    // XNU revokes the controlling tty when our session-leader supervisor
+    // exits. The supervisor checks the exact saved settings while the tty is
+    // still live, both at the real stop and after reaping Pi. Keep the outer
+    // comparison for non-job fixtures and for Linux.
+    const revokes_slave = job and builtin.os.tag == .macos;
     const pty = try Pty.open();
     defer pty.close(ctx.io);
     const initial = try settings(pty.slave.handle);
@@ -230,7 +235,7 @@ fn runMode(ctx: *Case, options: Options, job: bool) !Result {
         if (try proc.reap(&child, ctx.io)) |term| {
             try tail.drain(ctx, &output, reader);
             if (!drive.complete()) return error.PtyExitedBeforeInput;
-            if (!std.meta.eql(initial, try settings(pty.slave.handle))) return error.PtySettingsNotRestored;
+            if (!revokes_slave and !std.meta.eql(initial, try settings(pty.slave.handle))) return error.PtySettingsNotRestored;
             return .{ .output = output.items, .term = term };
         }
         var buf: [4096]u8 = undefined;
@@ -239,7 +244,15 @@ fn runMode(ctx: *Case, options: Options, job: bool) !Result {
             if (n > output_cap - output.items.len) return error.PtyTailLimit;
             try output.appendSlice(ctx.a, buf[0..n]);
         }
-        const raw = try isRaw(pty.slave.handle);
+        // The raw witness is required only when opening a prompt stage.
+        // On Darwin the owned job can finish and revoke the tty between
+        // the reap poll above and a redundant query after the last write.
+        const needs_raw = !drive.complete() and (options.stages.len == 0 or
+            switch (options.stages[drive.index].wait_for) {
+                .initial, .prompt => true,
+                .saw => false,
+            });
+        const raw = if (!revokes_slave or needs_raw) try isRaw(pty.slave.handle) else false;
         const ready = drive.next(ctx.io, output.items, raw, false) catch |reason| {
             if (job and reason == error.PtyStepTimeout) {
                 // Report only fixed markers from the owned fake session, not
