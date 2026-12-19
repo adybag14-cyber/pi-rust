@@ -151,6 +151,29 @@ const Running = struct {
     path: ?[]const u8,
     parent: ?[]const u8,
 };
+/// Serialize notices from the input and agent threads without holding an
+/// inbox lock during stdout I/O. Intermediate rapid changes may coalesce;
+/// once a new state is emitted, an older revision can never follow it.
+const QueueReporter = struct {
+    lock: Io.Mutex = .init,
+    last: u64 = 0,
+
+    fn publish(self: *QueueReporter, queue: *agent.inbox.Inbox) !void {
+        const io = queue.io;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        var scratch = std.heap.ArenaAllocator.init(queue.gpa);
+        defer scratch.deinit();
+        const current = (try queue.snapshotSince(scratch.allocator(), self.last)) orelse return;
+        try send(io, .{
+            .type = "queue_update",
+            .steering = current.pending.steering,
+            .followUp = current.pending.followUp,
+        });
+        self.last = current.revision;
+    }
+};
+
 pub const Server = struct {
     live: *live_state.LiveState,
     store: *session.Store,
@@ -162,6 +185,8 @@ pub const Server = struct {
     allow_shell: bool = false,
     state_events: bool = false,
     settled_events: bool = false,
+    queue_events: bool = false,
+    queue_reporter: QueueReporter = .{},
     tool_call_deltas: bool = false,
     wire_deltas: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
@@ -239,10 +264,15 @@ pub const Server = struct {
             const aborted = self.queue.aborted() or err == error.Aborted;
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
+            try self.publishQueue();
             try send(io, .{ .type = "agent_end", .messages = [_]Message{}, .@"error" = @errorName(err) });
             return self.emitSettled(aborted);
         };
         return self.emitSettled(self.queue.aborted());
+    }
+
+    fn publishQueue(self: *Server) !void {
+        if (self.queue_events) try self.queue_reporter.publish(&self.queue);
     }
 
     /// Only after the terminal prompt lifecycle; never for control commands,
@@ -459,11 +489,16 @@ pub const Server = struct {
                 .pendingMessageCount = self.queue.count(),
             });
         }
-        if (eq(cmd, "clear_queue")) return req.ok(try self.queue.snapshot(arena, true));
+        if (eq(cmd, "clear_queue")) {
+            const removed = try self.queue.snapshot(arena, true);
+            try self.publishQueue();
+            return req.ok(removed);
+        }
         if (eq(cmd, "get_queue")) return req.ok(try self.queue.snapshot(arena, false));
         if (eq(cmd, "abort_retry")) return req.ok(.{ .cancelled = self.queue.abortRetry() });
         if (eq(cmd, "abort")) {
             const requested = self.queue.abort();
+            try self.publishQueue();
             return req.ok(.{ .abortRequested = requested, .mode = "cooperative" });
         }
         if (eq(cmd, "set_steering_mode") or eq(cmd, "set_follow_up_mode")) {
@@ -488,6 +523,7 @@ pub const Server = struct {
             if (is_prompt and !running) return self.start(req, arena, prompt, images, null);
             const kind: agent.inbox.Kind = if (is_prompt) behavior orelse return error.AlreadyStreaming else if (eq(cmd, "steer")) .steer else .followUp;
             try self.queue.pushInput(kind, prompt, images, is_prompt);
+            try self.publishQueue();
             return req.ok(.{ .disposition = "queued" });
         }
         // No other handler may access the mutable session/client while the
@@ -740,6 +776,7 @@ pub const Server = struct {
             .arena = arena,
             .io = io,
             .queue = &self.queue,
+            .queue_reporter = if (self.queue_events) &self.queue_reporter else null,
             .api = self.live.agent_cfg.api orelse "unknown",
             .provider = self.live.agent_cfg.provider orelse self.provider,
             .model = self.live.agent_cfg.model orelse "unknown",
@@ -761,13 +798,21 @@ pub const Server = struct {
         try events.endTurn();
         if (result.hit_turn_limit) return error.TurnLimit;
         self.queue.finish();
-        try send(io, .{ .type = "agent_end", .messages = events.messages.items });
+        try self.publishQueue();
+        if (self.wire_deltas) {
+            // runStored has already completed any native automatic retry or
+            // queued turns at this boundary. This is not a retry promise.
+            try send(io, .{ .type = "agent_end", .messages = events.messages.items, .willRetry = false });
+        } else {
+            try send(io, .{ .type = "agent_end", .messages = events.messages.items });
+        }
         return result.turns;
     }
 };
 
 const Events = struct {
     queue: *agent.inbox.Inbox,
+    queue_reporter: ?*QueueReporter = null,
     arena: Allocator,
     io: Io,
     err: ?anyerror = null,
@@ -916,6 +961,10 @@ const Events = struct {
     fn beforeRequest(ctx: ?*anyopaque) !void {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
         if (self.err) |err| return err;
+        if (self.queue_reporter) |reporter| reporter.publish(self.queue) catch |err| {
+            self.err = err;
+            return err;
+        };
         self.nextTurn() catch |err| {
             self.err = err;
             return err;
