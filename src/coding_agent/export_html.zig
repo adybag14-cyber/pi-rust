@@ -7,6 +7,14 @@ pub fn writeFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Se
     return writeFileWithPolicy(gpa, io, sess, source, path, null, true);
 }
 
+/// The CLI has already selected the exact branch and refused a terminal.
+/// Render and enforce the existing HTML byte cap before writing to the pipe.
+pub fn writeStdout(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session) !void {
+    const bytes = try exportHtml(gpa, sess);
+    defer gpa.free(bytes);
+    try std.Io.File.stdout().writeStreamingAll(io, bytes);
+}
+
 /// Export a named ancestry without moving the active tip or touching its store.
 pub fn writeBranchFile(
     gpa: std.mem.Allocator,

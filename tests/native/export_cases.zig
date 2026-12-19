@@ -25,6 +25,7 @@ pub const cases = .{
     .{ "test_rpc_jsonl_can_omit_hidden_custom_rows_without_breaking_branch_links", rpcJsonlOmitHidden },
     .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
     .{ "test_cli_jsonl_export_stdout_is_only_the_selected_branch", cliJsonlStdout },
+    .{ "test_cli_html_export_stdout_matches_the_selected_offline_document", cliHtmlStdout },
 };
 
 fn tags(ctx: *Case, source: []const u8) !void {
@@ -472,6 +473,47 @@ fn rpcJsonlOmitHidden(ctx: *Case) !void {
     const state = try ctx.pick(replies, "id", "state");
     try expect(state.len == 1);
     try eql("active", try text(try Case.data(state[0]), "leafId"));
+    try eql(input, try ctx.read(source));
+}
+
+fn cliHtmlStdout(ctx: *Case) !void {
+    const source = "html-pipe-source.jsonl";
+    const input =
+        \\{"type":"header","id":"html-pipe-source","cwd":".","tipId":"other"}
+        \\{"type":"message","id":"q","role":"user","content":"shared HTML question"}
+        \\{"type":"message","id":"hidden","parentId":"q","role":"custom","display":false,"content":"HIDDEN-HTML-PIPE-FIXTURE"}
+        \\{"type":"message","id":"chosen","parentId":"hidden","role":"assistant","content":"selected HTML <script>payload</script>"}
+        \\{"type":"message","id":"other","parentId":"q","role":"assistant","content":"OTHER-HTML-PIPE-FIXTURE"}
+        \\
+    ;
+    try ctx.write(source, input);
+    _ = try ctx.pi(&.{ "--export", source, "control.htm", "--session-leaf", "chosen", "--offline" }, .{ .mock = false });
+    const data = try ctx.pi(&.{ "--export-html", source, "-", "--session-leaf", "chosen", "--offline" }, .{ .mock = false });
+    try eql("", data.stderr);
+    try eql(try ctx.read("control.htm"), data.stdout);
+    try expect(std.mem.startsWith(u8, data.stdout, "<!DOCTYPE html>"));
+    try has(data.stdout, "Content-Security-Policy");
+    try has(data.stdout, "selected HTML");
+    try has(data.stdout, "&lt;script&gt;");
+    try has(data.stdout, "[hidden custom message]");
+    try not(data.stdout, "<script>");
+    try not(data.stdout, "HIDDEN-HTML-PIPE-FIXTURE");
+    try not(data.stdout, "OTHER-HTML-PIPE-FIXTURE");
+    try not(data.stdout, "Exported to:");
+
+    for ([_][]const []const u8{
+        &.{ "--export-html", source },
+        &.{ "--export-html", source, "not-created.html" },
+        &.{ "--export-html", source, "-", "--session-leaf", "missing" },
+        &.{ "--export-html", source, "-", "--export-omit-hidden-custom" },
+        &.{ "--export-html", source, "-", "--mode", "rpc" },
+        &.{ "--export-html", source, "-", "-p" },
+    }) |arguments| {
+        const refused = try ctx.pi(arguments, .{ .mock = false, .success = false });
+        try eql("", refused.stdout);
+    }
+    try expect(!(try ctx.exists("not-created.html")));
+    try expect(!(try ctx.exists("-")));
     try eql(input, try ctx.read(source));
 }
 

@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_context_usage_observed_not_lifetime_and_invalid_budget_settings", liveUsage },
     .{ "test_compaction_never_inflates_usage_messages_or_fork_choices", accounting },
     .{ "test_custom_compaction_is_local_and_preserves_utf8_keywords", custom },
+    .{ "test_session_compact_preview_matches_the_local_cut_without_mutation", previewCut },
     .{ "test_explicit_bad_attachment_does_not_send_incomplete_prompt", badAttachment },
 };
 
@@ -288,6 +289,59 @@ fn custom(ctx: *Case) !void {
     const good = try tagged(ctx, result, "ok");
     try Case.contains(try Case.text(good, "summary"), "rocket-path ★");
     try std.testing.expectEqualStrings("local-keyword-extractive", try Case.text(good, "strategy"));
+}
+
+fn previewCut(ctx: *Case) !void {
+    const source = "compact-plan.jsonl";
+    const archive =
+        \\{ "type":"header", "id":"compact-plan", "cwd":".", "tipId":"a12" }
+        \\{"type":"message","id":"a1","role":"user","content":"ORBITAL visible fixture ★"}
+        \\{"type":"message","id":"a2","parentId":"a1","role":"custom","display":false,"content":"ORBITAL HIDDEN-COMPACT-PLAN-FIXTURE"}
+        \\{"type":"message","id":"a3","parentId":"a2","role":"assistant","content":"first answer"}
+        \\{"type":"message","id":"a4","parentId":"a3","role":"user","content":"next question"}
+        \\{"type":"message","id":"a5","parentId":"a4","role":"assistant","content":"","toolCalls":[{"id":"left","type":"function","function":{"name":"read","arguments":"{}"}},{"id":"right","type":"function","function":{"name":"read","arguments":"{}"}}]}
+        \\{"type":"message","id":"a6","parentId":"a5","role":"tool","toolCallId":"left","toolName":"read","content":"first fixture result"}
+        \\{"type":"message","id":"a7","parentId":"a6","role":"system","content":"inert legacy fixture"}
+        \\{"type":"message","id":"a8","parentId":"a7","role":"tool","toolCallId":"right","toolName":"read","content":"second fixture result"}
+        \\{"type":"message","id":"a9","parentId":"a8","role":"user","content":"more"}
+        \\{"type":"message","id":"a10","parentId":"a9","role":"assistant","content":"another answer"}
+        \\{"type":"message","id":"a11","parentId":"a10","role":"user","content":"last question"}
+        \\{"type":"message","id":"a12","parentId":"a11","role":"assistant","content":"last answer"}
+        \\{"type":"message","id":"side","parentId":"a1","role":"assistant","content":"ORBITAL SIBLING-COMPACT-PLAN-FIXTURE"}
+        \\
+    ;
+    try ctx.write(source, archive);
+    try ctx.answers(&.{});
+    const result = try ctx.pi(&.{ "--session", source, "-i" }, .{
+        .input = "/session compact-preview orbital\n/session\tcompact-preview orbital\n/session compact-preview " ++
+            "x" ** 1025 ++ "\n/quit\n",
+    });
+    try Case.contains(result.stdout, "Usage: /session compact-preview [focus terms]");
+    try Case.contains(result.stdout, "Invalid compaction focus. Nothing changed.");
+    try Case.absent(result.stdout, "ORBITAL visible fixture");
+    try Case.absent(result.stdout, "HIDDEN-COMPACT-PLAN-FIXTURE");
+    try Case.absent(result.stdout, "SIBLING-COMPACT-PLAN-FIXTURE");
+    try std.testing.expectEqualStrings(archive, try ctx.read(source));
+
+    const short = try ctx.pi(&.{ "--session", source, "--session-leaf", "side", "--no-session", "-i" }, .{
+        .input = "/session compact-preview orbital\n/quit\n",
+    });
+    try Case.contains(short.stdout, "Compaction preview: no safe change needed. Nothing changed.");
+    try std.testing.expectEqualStrings(archive, try ctx.read(source));
+
+    const applied = try ctx.pi(&.{ "--session", source, "-i" }, .{ .input = "/compact orbital\n/quit\n" });
+    try Case.contains(applied.stdout, "Session compacted with local keyword focus.");
+    const rows = try ctx.jsonLines(try ctx.read(source));
+    const summary = try Case.text(try firstOrOnly(try ctx.pick(rows, "piZigEntryKind", "summary")), "content");
+    try Case.contains(summary, "ORBITAL visible fixture ★");
+    try Case.absent(summary, "HIDDEN-COMPACT-PLAN-FIXTURE");
+    try Case.absent(summary, "SIBLING-COMPACT-PLAN-FIXTURE");
+    try Case.contains(result.stdout, try std.fmt.allocPrint(
+        ctx.a,
+        "Compaction preview: would replace 4 older active-path entries with a {d}-byte local summary and keep 8 recent entries. Nothing changed.",
+        .{summary.len},
+    ));
+    try std.testing.expectEqual(@as(usize, 8), (try ctx.pick(rows, "piZigEntryKind", "replay")).len);
 }
 
 fn badAttachment(ctx: *Case) !void {
