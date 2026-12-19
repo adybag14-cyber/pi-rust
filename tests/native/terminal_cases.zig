@@ -9,6 +9,7 @@ const Endpoint = @import("loopback.zig");
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
+    .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
@@ -1599,6 +1600,40 @@ fn themeDepth(ctx: *Case) !void {
             try std.testing.expectEqualStrings(json, try ctx.read("agent/settings.json"));
         }
     }
+}
+
+fn terminalAppearanceThemes(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    _ = ctx.env.orderedRemove("NO_COLOR");
+    const Probe = struct { hint: []const u8, setting: []const u8, flags: []const []const u8 = &.{}, blue: bool };
+    for ([_]Probe{
+        .{ .hint = "0;7", .setting = "system", .blue = true },
+        .{ .hint = "0;8", .setting = "system", .blue = false },
+        .{ .hint = "0;15", .setting = "light/dark", .blue = true },
+        .{ .hint = "0;default", .setting = "light/dark", .blue = false },
+        .{ .hint = "0;15", .setting = "light/dark", .flags = &.{ "--use-theme", "dark" }, .blue = false },
+    }) |probe| {
+        try ctx.env.put("COLORFGBG", probe.hint);
+        const settings = try std.fmt.allocPrint(ctx.a, "{{\"theme\":\"{s}\"}}", .{probe.setting});
+        try ctx.write("agent/settings.json", settings);
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = probe.flags,
+            .keys = "/quit\r",
+        }));
+        try Case.contains(try stripSgr(ctx, output), "pi (pi-zig)");
+        // ConPTY can translate the exact SGR; native unit tests cover both palette values there.
+        if (comptime builtin.os.tag != .windows) {
+            try Case.contains(output, if (probe.blue) "\x1b[34mpi (pi-zig)" else "\x1b[36mpi (pi-zig)");
+            try Case.absent(output, if (probe.blue) "\x1b[36mpi (pi-zig)" else "\x1b[34mpi (pi-zig)");
+        }
+        try std.testing.expectEqualStrings(settings, try ctx.read("agent/settings.json"));
+    }
+    try ctx.env.put("NO_COLOR", "1");
+    const plain = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .keys = "/quit\r" }));
+    try Case.contains(try stripSgr(ctx, plain), "pi (pi-zig)");
+    try Case.absent(plain, "\x1b[34mpi (pi-zig)");
+    try Case.absent(plain, "\x1b[36mpi (pi-zig)");
 }
 
 fn truecolor(ctx: *Case) !void {

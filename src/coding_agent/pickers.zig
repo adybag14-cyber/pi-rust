@@ -321,12 +321,14 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
         } },
         4 => choose_theme: {
             const value = try selectFlat(ctx, reader, "Choose a startup color theme", &.{
-                "Use defaults", "Dark", "Light",
+                "Use defaults", "Dark", "Light", "System (terminal hint)", "Light or dark (terminal hint)",
             }, 0) orelse return .handled;
             break :choose_theme .{ .theme = switch (value) {
                 0 => null,
                 1 => "dark",
                 2 => "light",
+                3 => "system",
+                4 => "light/dark",
                 else => unreachable,
             } };
         },

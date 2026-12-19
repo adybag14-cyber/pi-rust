@@ -211,7 +211,8 @@ pub const Snapshot = struct {
             .model_thinking => unreachable,
             .theme => |maybe| value: {
                 const name = maybe orelse unreachable;
-                if (!std.mem.eql(u8, name, "dark") and !std.mem.eql(u8, name, "light"))
+                if (!std.mem.eql(u8, name, "dark") and !std.mem.eql(u8, name, "light") and
+                    !std.mem.eql(u8, name, "system") and !std.mem.eql(u8, name, "light/dark"))
                     return error.UnavailableStartupTheme;
                 break :value .{ .string = name };
             },
@@ -529,6 +530,13 @@ test "model-specific thinking and built-in startup theme save and reset independ
     try t.expectEqualStrings("medium", s.thinking.?);
     try t.expectEqualStrings("light", s.theme.?);
     try t.expect(try saved.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = null } }));
+    for ([_][]const u8{ "system", "light/dark" }) |theme| {
+        const previous = try Snapshot.open(a, io, root);
+        try t.expect(try previous.saveStartup(a, io, "", &.{}, .{ .theme = theme }));
+        const updated = try Snapshot.open(a, io, root);
+        try t.expectEqualStrings(theme, (try parse(a, updated.original.?)).object.get("theme").?.string);
+        try t.expect(!(try updated.saveStartup(a, io, "", &.{}, .{ .theme = theme })));
+    }
     const reset = try Snapshot.open(a, io, root);
     try t.expect(try reset.saveStartup(a, io, "", &.{}, .{ .theme = null }));
     var final = try config.parse(a, (try Snapshot.open(a, io, root)).original.?);

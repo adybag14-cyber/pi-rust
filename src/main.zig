@@ -714,6 +714,7 @@ fn start(init: std.process.Init) !void {
         .paths = cli.themes.items,
         .disabled = cli.no_themes,
         .rgb_enabled = tui.theme.trueColor(environ, settings.true_color),
+        .appearance = tui.theme.terminalAppearance(if (interactive_terminal) environ.get("COLORFGBG") else null),
     });
     defer themes.deinit();
     if (cli.use_theme) |name| {
