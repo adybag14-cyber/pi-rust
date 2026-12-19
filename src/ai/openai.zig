@@ -425,3 +425,48 @@ test "Ant Ling collected and streamed Chat accounting stays token-only and omits
 test {
     _ = ant_ling;
 }
+
+test "accepted text Chat families reject restored tool and image context before payload creation" {
+    const t = std.testing;
+    const images = [_]ai.images.Image{.{ .format = .png, .data = "inert-not-image" }};
+    const rejected = [_]ai.ChatMessage{
+        .{ .role = "tool", .content = "fictional tool reply", .tool_call_id = "fixture-id" },
+        .{ .role = "assistant", .content = "fictional prior call", .tool_calls_json = "[]" },
+        .{ .role = "user", .content = "fictional image", .images = &images },
+        .{ .role = "user", .content = "fictional mislabel", .tool_call_id = "fixture-id" },
+    };
+    const text = [_]ai.ChatMessage{.{ .role = "user", .content = "plain fictional text" }};
+    const routes = [_]struct { model: []const u8, flavor: ChatFlavor }{
+        .{ .model = "google/gemma-4-31B-it:cerebras", .flavor = .scoped },
+        .{ .model = "MiniMax-M4", .flavor = .scoped_completion },
+        .{ .model = "mimo-v2.6-flash", .flavor = .mimo },
+    };
+    for (routes) |route| {
+        for ([_]bool{ false, true }) |streamed| {
+            for (rejected) |message| try t.expectError(error.ProviderTextOnlyTranscript, requestBody(
+                t.allocator, route.model, &.{message}, "[]", streamed, null, route.flavor,
+            ));
+            try t.expectError(error.ProviderTextRequiresNoTools, requestBody(
+                t.allocator, route.model, &text, "[{}]", streamed, null, route.flavor,
+            ));
+        }
+    }
+    try t.expectError(error.InvalidXiaomiTextOutputLimit, requestBody(t.allocator, "mimo-v2.6-flash", &text, "[]", true, 0, .mimo));
+    const bounded = try requestBody(t.allocator, "mimo-v2.6-flash", &text, "[]", false, 131072, .mimo);
+    defer t.allocator.free(bounded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, bounded, .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try t.expectEqual(@as(i64, 131072), fields.get("max_completion_tokens").?.integer);
+    try t.expect(fields.get("max_tokens") == null and fields.get("tools") == null and fields.get("stream_options") == null);
+}
+
+test "collected MiniMax length or reasoning-only endings do not become visible answers" {
+    const t = std.testing;
+    try t.expectError(error.OutputTruncated, parseOpenAIResponse(t.allocator,
+        \\{"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"discarded-fixture"},"finish_reason":"length"}]}
+    ));
+    try t.expectError(error.EmptyResponse, parseOpenAIResponse(t.allocator,
+        \\{"choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"discarded-fixture"},"finish_reason":"stop"}]}
+    ));
+}

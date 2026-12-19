@@ -510,3 +510,54 @@ test "Ant Ling can finish at EOF only after a stopped text choice and complete u
     defer with_marker.deinit(gpa);
     try std.testing.expectEqualStrings("text finished", with_marker.content);
 }
+
+test "split MiniMax Chat reasoning is hidden and only a complete visible stream is returned" {
+    const t = std.testing;
+    const Capture = struct {
+        visible: std.ArrayList(u8) = .empty,
+        fn append(raw: ?*anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.visible.appendSlice(std.testing.allocator, text);
+        }
+        fn sink(self: *@This()) Sink {
+            return .{ .ptr = self, .emitFn = append };
+        }
+    };
+    const hidden = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"opaque-fixture\"},\"finish_reason\":null}]}\n\n";
+    const word = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"only visible\"},\"finish_reason\":null}]}\n\n";
+    const stop = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const length = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+    const meter = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":6,\"total_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":5},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n";
+    const done = "data: [DONE]\n\n";
+    var capture: Capture = .{};
+    defer capture.visible.deinit(t.allocator);
+    const cfg: Config = .{ .protocol = .chat, .sink = capture.sink() };
+
+    var good = Io.Reader.fixed(hidden ++ word ++ stop ++ meter ++ done);
+    var result = try read(t.allocator, &good, cfg);
+    defer result.deinit(t.allocator);
+    try t.expectEqualStrings("only visible", result.content);
+    try t.expectEqualStrings(result.content, capture.visible.items);
+    try t.expectEqual(@as(usize, 0), result.tool_calls.len);
+    const usage = result.usage orelse return error.MissingFixtureUsage;
+    try t.expectEqual(@as(u64, 3), usage.input);
+    try t.expectEqual(@as(u64, 5), usage.cacheRead);
+    try t.expectEqual(@as(u64, 6), usage.output);
+    try t.expectEqual(@as(u64, 14), usage.totalTokens);
+    try t.expectEqual(@as(u64, 2), usage.reasoning.?);
+    try t.expect(usage.cost == null);
+
+    capture.visible.clearRetainingCapacity();
+    var incomplete = Io.Reader.fixed(hidden ++ word ++ stop ++ meter);
+    try t.expectError(error.IncompleteStream, read(t.allocator, &incomplete, cfg));
+    try t.expectEqualStrings("only visible", capture.visible.items);
+
+    capture.visible.clearRetainingCapacity();
+    var truncated = Io.Reader.fixed(hidden ++ length ++ done);
+    try t.expectError(error.OutputTruncated, read(t.allocator, &truncated, cfg));
+    try t.expectEqual(@as(usize, 0), capture.visible.items.len);
+
+    var no_text = Io.Reader.fixed(hidden ++ stop ++ meter ++ done);
+    try t.expectError(error.EmptyResponse, read(t.allocator, &no_text, cfg));
+    try t.expectEqual(@as(usize, 0), capture.visible.items.len);
+}

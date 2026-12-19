@@ -549,3 +549,49 @@ test "model scopes preserve exact literal thinking-shaped IDs before suffix synt
     try std.testing.expectEqualStrings("vendor/sky:high", gateway[0].model.id);
     try std.testing.expect(gateway[0].thinking == null);
 }
+
+test "the eight scoped text routes keep exact qualified vendor IDs and canonical metadata" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const catalog = try Catalog.parse(a, null);
+    const expected = [_]struct { provider: ai.Provider, id: []const u8, credential_name: []const u8, base: []const u8 }{
+        .{ .provider = .vercel_ai_gateway, .id = "anthropic/claude-sonnet-5", .credential_name = "AI_GATEWAY_API_KEY", .base = "https://ai-gateway.vercel.sh/v1" },
+        .{ .provider = .opencode, .id = "glm-5.3", .credential_name = "OPENCODE_API_KEY", .base = "https://opencode.ai/inference/openai/v1" },
+        .{ .provider = .huggingface, .id = "google/gemma-4-31B-it:cerebras", .credential_name = "HF_TOKEN", .base = "https://router.huggingface.co/v1" },
+        .{ .provider = .fireworks, .id = "accounts/fireworks/models/glm-5p3-flash", .credential_name = "FIREWORKS_API_KEY", .base = "https://api.fireworks.ai/inference/v1" },
+        .{ .provider = .together, .id = "meta-models/Muse-Glimmer-30B", .credential_name = "TOGETHER_API_KEY", .base = "https://api.together.ai/v1" },
+        .{ .provider = .baseten, .id = "openai/gpt-oss-120b", .credential_name = "BASETEN_API_KEY", .base = "https://inference.baseten.co/v1" },
+        .{ .provider = .minimax, .id = "MiniMax-M4", .credential_name = "MINIMAX_API_KEY", .base = "https://api.minimax.io/v1" },
+        .{ .provider = .xiaomi, .id = "mimo-v2.6-flash", .credential_name = "XIAOMI_API_KEY", .base = "https://api.xiaomimimo.com/v1" },
+    };
+    for (expected) |row| {
+        const vendor = row.provider.name();
+        try t.expect(row.provider.scopedTextChat() and !row.provider.scopedTextResponses());
+        try t.expectEqualStrings(row.credential_name, row.provider.credentialNames().profileName().?);
+        try t.expectEqualStrings(row.base, ai.providers.defaultBaseUrl(row.provider));
+        try t.expect(catalog.endpointFor(vendor) == null);
+        try t.expect(catalog.treatsAsLocalId(vendor, row.id));
+        const qualified_id = try std.fmt.allocPrint(a, "{s}/{s}", .{ vendor, row.id });
+        const ref = catalog.qualified(qualified_id) orelse return error.MissingQualifiedFixtureModel;
+        try t.expectEqualStrings(vendor, ref.provider);
+        try t.expectEqualStrings(row.id, ref.id);
+        const available = try catalog.providerModels(a, vendor);
+        const scoped = try scope(a, available, &.{qualified_id});
+        try t.expectEqual(@as(usize, 1), scoped.len);
+        try t.expectEqualStrings(row.id, scoped[0].model.id);
+        try t.expect(scoped[0].thinking == null);
+        try t.expectEqualStrings("openai-completions", scoped[0].model.api.?);
+        try t.expectEqual(@as(usize, 1), scoped[0].model.input.?.len);
+        try t.expectEqualStrings("text", scoped[0].model.input.?[0]);
+        try t.expectEqual(false, scoped[0].model.reasoning.?);
+    }
+    const routed = "google/gemma-4-31B-it:cerebras";
+    try t.expectEqualStrings(routed, reference(routed).id);
+    try t.expect(reference(routed).thinking == null);
+    try t.expectEqualStrings(routed, reference(routed ++ ":off").id);
+    try t.expectEqualStrings("off", reference(routed ++ ":off").thinking.?);
+    try t.expect(!catalog.treatsAsLocalId("huggingface", "google/gemma-4-31B-it:preferred"));
+    try t.expect(!catalog.treatsAsLocalId("google", routed));
+}
