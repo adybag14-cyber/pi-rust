@@ -1364,12 +1364,16 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.input.newLine", "\x1b\r" },
         .{ .@"tui.input.tab", "\t" },
         .{ .@"tui.input.submit", "\r" },
+        .{ .@"tui.input.copy", "\x1bOR" }, // Legacy inert F3: no terminal clipboard.
         .{ .@"app.clear", "\x03" },
         .{ .@"app.exit", "\x04" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
+    var covered: std.enums.EnumSet(keys.Edit) = .initEmpty();
     for (translations) |entry| {
         const binding, const original = entry;
+        try t.expect(!covered.contains(binding));
+        covered.insert(binding);
         var modified = opts;
         modified.bindings.editing[@intFromEnum(keys.Key.f2)] = binding;
         const start: []const u8 = switch (binding) {
@@ -1379,6 +1383,7 @@ test "mapped editing gestures match native draft, history and literal operations
             .@"tui.editor.pageUp" => "one\x1b\rtwo\x1b\rthree",
             .@"tui.editor.pageDown" => "one\x1b\rtwo\x1b\rthree\x1b[1;5H",
             .@"tui.input.tab" => "/de",
+            .@"tui.input.copy" => "abπz\x1b[D\x1b[1;2D",
             .@"app.exit" => "",
             else => "e\u{301}X 👩‍💻 X!\x1b[D\x1b[D\x1b[D",
         };
@@ -1399,6 +1404,7 @@ test "mapped editing gestures match native draft, history and literal operations
         const got = try edit(&key_reader, a, null, modified, 512, false);
         defer a.free(got);
         try t.expectEqualStrings(want, got);
+        if (binding == .@"tui.input.copy") try t.expectEqualStrings("abX+z", got);
     }
 }
 
