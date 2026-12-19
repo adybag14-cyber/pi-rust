@@ -12,6 +12,9 @@ pub const cases = .{
     .{ "test_request_deadline_does_not_retry_or_save_an_incomplete_turn", deadline },
     .{ "test_profile_provider_attempt_deadline_precedes_project_but_not_cli", profileDeadline },
     .{ "test_explicit_deepseek_text_route_confines_credentials_and_keeps_custom_catalogs", deepseekText },
+    .{ "test_cerebras_and_nvidia_nim_routes_preserve_explicit_text_only_scope", hardwareTextRoutes },
+    .{ "test_openrouter_scopes_credentials_and_preserves_full_vendor_model_id", openRouterTextRoute },
+    .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
@@ -395,4 +398,146 @@ fn openAiResponses(ctx: *Case) !void {
     try std.testing.expect(inputs.len >= 2);
     try std.testing.expectEqualStrings("function_call", try Case.text(inputs[inputs.len - 2], "type"));
     try ctx.expectJson("{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"offline fixture\"}", inputs[inputs.len - 1]);
+}
+
+const NamedTextSpec = struct { provider: []const u8, key: []const u8, model: []const u8, limit_field: []const u8 = "max_tokens" };
+
+fn hardwareTextRoutes(ctx: *Case) !void {
+    return checkTextRoutes(ctx, &.{
+        .{ .provider = "cerebras", .key = "CEREBRAS_API_KEY", .model = "gpt-oss-120b", .limit_field = "max_completion_tokens" },
+        .{ .provider = "nvidia", .key = "NVIDIA_API_KEY", .model = "meta/llama-3.1-8b-instruct" },
+    });
+}
+
+fn openRouterTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "openrouter", .key = "OPENROUTER_API_KEY", .model = "openai/gpt-oss-20b" }});
+}
+
+fn xaiTextResponses(ctx: *Case) !void {
+    const t = std.testing;
+    const model = "grok-4.7";
+    try ctx.env.put("PI_API_KEY", "dummy-value-not-a-credential");
+    try ctx.env.put("OPENAI_API_KEY", "dummy");
+    const auth = &.{ "auth", "check", "--provider", "xai", "--model", model, "--json" };
+    const offline = try ctx.pi(auth, .{ .mock = false, .success = false });
+    try Case.contains(offline.stdout, "credentials_not_configured");
+    try ctx.env.put("XAI_API_KEY", "NOT-A-KEY");
+    defer _ = ctx.env.swapRemove("XAI_API_KEY");
+    const ready = try ctx.pi(auth, .{ .mock = false });
+    try Case.contains(ready.stdout, "\"status\":\"ready\"");
+    try Case.absent(ready.stdout, "NOT-A-KEY");
+    try Case.absent(ready.stderr, "NOT-A-KEY");
+
+    const reply = "{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"plain fixture answer\"}]}";
+    const final = "{\"status\":\"completed\",\"output\":[" ++ reply ++ "]}";
+    const unsolicited = "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"reply-fixture\",\"status\":\"completed\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"xai-no-effect.txt\\\",\\\"content\\\":\\\"fixture\\\"}\"}]}";
+    const wire = @import("wire_stream_cases.zig");
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{
+        .{ .body = final },
+        try wire.stream(ctx, &.{
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"plain \"}",
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"fixture answer\"}",
+            "{\"type\":\"response.completed\",\"response\":" ++ final ++ "}",
+        }),
+        .{ .body = unsolicited },
+        try wire.stream(ctx, &.{"{\"type\":\"response.completed\",\"response\":" ++ unsolicited ++ "}"}),
+    });
+    defer server.destroy();
+    const common: []const []const u8 = &.{ "--provider", "xai", "--model", model, "--base-url", url, "--no-tools", "--no-session" };
+    const no_key = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "ambient rejected" } }), .{ .mock = false, .success = false });
+    try Case.contains(no_key.stderr, "CustomBaseRequiresExplicitKey");
+    const safe = try concat(ctx, &.{ common, &.{ "--api-key", "test-key" } });
+    const bad_api = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--api", "openai-completions", "-p", "wrong wire" } }), .{ .mock = false, .success = false });
+    try Case.contains(bad_api.stderr, "ProviderTextRequiresResponses");
+    const bad_reasoning = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--thinking", "high", "-p", "out of scope" } }), .{ .mock = false, .success = false });
+    try Case.contains(bad_reasoning.stderr, "ProviderTextRequiresThinkingOff");
+    const collected = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--max-output-tokens", "77", "-p", "collect" } }), .{ .mock = false });
+    const streamed = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--stream", "-p", "stream" } }), .{ .mock = false });
+    try Case.contains(collected.stdout, "plain fixture answer");
+    try Case.contains(streamed.stdout, "plain fixture answer");
+    for ([_][]const []const u8{ &.{ "-p", "inert" }, &.{ "--stream", "-p", "inert" } }) |mode| {
+        const denied = try ctx.pi(try concat(ctx, &.{ safe, mode }), .{ .mock = false, .success = false });
+        try Case.contains(denied.stderr, "ProviderUnexpectedToolCall");
+        try Case.absent(denied.stdout, "test-key");
+        try t.expect(!(try ctx.exists("xai-no-effect.txt")));
+    }
+    const posts = try server.finish();
+    try t.expectEqual(@as(usize, 4), posts.len);
+    for (posts) |post| {
+        try t.expectEqualStrings("/responses", post.target);
+        try t.expectEqualStrings("Bearer test-key", post.header("authorization") orelse return error.MissingHeader);
+        try t.expectEqualStrings(model, try Case.text(post.body, "model"));
+        try t.expect(!(try Case.truth(post.body, "store")));
+        try t.expect(post.body.object.get("previous_response_id") == null);
+        try t.expect(post.body.object.get("tools") == null);
+        try Case.absent(post.bytes, "NOT-A-KEY");
+        try Case.absent(post.bytes, "dummy-value-not-a-credential");
+    }
+    try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, "max_output_tokens"));
+    try t.expect(try Case.truth(posts[1].body, "stream"));
+}
+
+fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
+    const t = std.testing;
+    try ctx.env.put("PI_API_KEY", "dummy-value-not-a-credential");
+    try ctx.env.put("OPENAI_API_KEY", "dummy");
+    const success: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"collected scoped reply\"},\"finish_reason\":\"stop\"}]}" };
+    const streamed = try @import("wire_stream_cases.zig").stream(ctx, &.{
+        "{\"choices\":[{\"delta\":{\"content\":\"streamed scoped reply\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]",
+    });
+    const emitted: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"one\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"not-written.txt\\\",\\\"content\\\":\\\"synthetic\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}" };
+    for (specs) |spec| {
+        const auth = &.{ "auth", "check", "--provider", spec.provider, "--model", spec.model, "--json" };
+        const missing = try ctx.pi(auth, .{ .mock = false, .success = false });
+        try Case.contains(missing.stdout, "credentials_not_configured");
+        try Case.absent(missing.stdout, "dummy");
+        try ctx.env.put(spec.key, "NOT-A-KEY");
+        const present = try ctx.pi(auth, .{ .mock = false });
+        try Case.contains(present.stdout, "\"status\":\"ready\"");
+        try Case.absent(present.stdout, "NOT-A-KEY");
+        try Case.absent(present.stderr, "NOT-A-KEY");
+
+        var fixture: Endpoint = undefined;
+        const url = try fixture.create(ctx, &.{ success, streamed, emitted, success });
+        defer fixture.destroy();
+        const common: []const []const u8 = &.{ "--provider", spec.provider, "--model", spec.model, "--base-url", url, "--no-session", "--no-tools" };
+        const implicit = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "no ambient custom key" } }), .{ .mock = false, .success = false });
+        try Case.contains(implicit.stderr, "CustomBaseRequiresExplicitKey");
+        const valid = try concat(ctx, &.{ common, &.{ "--api-key", "test-key" } });
+        const rejected_api = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--api", "openai-responses", "-p", "bad api" } }), .{ .mock = false, .success = false });
+        try Case.contains(rejected_api.stderr, "ProviderTextRequiresChatCompletions");
+        const rejected_thinking = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--thinking", "high", "-p", "bad thinking" } }), .{ .mock = false, .success = false });
+        try Case.contains(rejected_thinking.stderr, "ProviderTextRequiresThinkingOff");
+        const a = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--max-output-tokens", "77", "-p", "plain" } }), .{ .mock = false });
+        const b = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--stream", "-p", "stream" } }), .{ .mock = false });
+        const c = try ctx.pi(try concat(ctx, &.{ valid, &.{ "-p", "inert tool" } }), .{ .mock = false, .success = false });
+        try Case.contains(a.stdout, "collected scoped reply");
+        try Case.contains(b.stdout, "streamed scoped reply");
+        try Case.contains(c.stderr, "ProviderUnexpectedToolCall");
+        try t.expect(!(try ctx.exists("not-written.txt")));
+
+        // A custom descriptor previously named after this provider is not
+        // shadowed or silently upgraded into a first-party credential path.
+        const descriptor = try std.fmt.allocPrint(ctx.a, "{{\"providers\":{{\"{s}\":{{\"baseUrl\":\"{s}\",\"api\":\"openai-completions\",\"models\":[{{\"id\":\"custom-fixture\"}}]}}}}}}", .{ spec.provider, url });
+        try ctx.write("text-route-existing.json", descriptor);
+        const legacy = try ctx.pi(&.{ "--provider", spec.provider, "--models-file", "text-route-existing.json", "--model", "custom-fixture", "--api-key", "test-key", "--no-tools", "--no-session", "-p", "custom" }, .{ .mock = false });
+        try Case.contains(legacy.stdout, "collected scoped reply");
+
+        const posts = try fixture.finish();
+        try t.expectEqual(@as(usize, 4), posts.len);
+        for (posts, 0..) |record, index| {
+            try t.expectEqualStrings("/chat/completions", record.target);
+            try t.expectEqualStrings("Bearer test-key", record.header("authorization") orelse return error.MissingHeader);
+            try t.expectEqualStrings(if (index == 3) "custom-fixture" else spec.model, try Case.text(record.body, "model"));
+            try Case.absent(record.target, "test-key");
+            try Case.absent(record.bytes, "test-key");
+            try Case.absent(record.bytes, "NOT-A-KEY");
+        }
+        try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, spec.limit_field));
+        try t.expect(try Case.truth(posts[1].body, "stream"));
+        try t.expect(posts[1].body.object.get("stream_options") == null and posts[1].body.object.get("tools") == null);
+        _ = ctx.env.swapRemove(spec.key);
+    }
 }

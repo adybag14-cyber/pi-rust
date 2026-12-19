@@ -298,6 +298,113 @@ pub const Manifest = struct {
     skills: []const Resource = &.{},
 };
 
+const ParsedManifest = struct { root: Value, name: ?[]const u8, pi: ?Value };
+
+fn decodeManifest(a: Allocator, raw: []const u8) !ParsedManifest {
+    const root = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
+    if (root != .object) return error.BadPackageManifest;
+    const name = if (root.object.get("name")) |n| blk: {
+        if (n != .string) return error.BadPackageManifest;
+        break :blk n.string;
+    } else null;
+    const pi = root.object.get("pi");
+    if (pi) |item| if (item != .object) return error.BadPackageManifest;
+    return .{ .root = root, .name = name, .pi = pi };
+}
+
+/// Counts declarations, not discovered files. Null means the section
+/// was absent; zero means an explicitly empty declaration array.
+pub const ResourceDeclarations = struct {
+    extensions: ?usize = null,
+    skills: ?usize = null,
+    prompts: ?usize = null,
+    themes: ?usize = null,
+};
+
+pub const ManifestSummary = struct {
+    memory: std.heap.ArenaAllocator,
+    name: ?[]const u8,
+    version: ?[]const u8,
+    explicit_pi: bool,
+    declarations: ResourceDeclarations,
+    scripts: usize,
+    dependencies: usize,
+    optional_dependencies: usize,
+    peer_dependencies: usize,
+
+    pub fn deinit(self: *ManifestSummary) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+fn declarationCount(pi: ?Value, key: []const u8) !?usize {
+    const object = pi orelse return null;
+    const items = object.object.get(key) orelse return null;
+    if (items != .array or items.array.items.len > 128) return error.BadPackageManifest;
+    for (items.array.items) |item| {
+        if (item != .string or item.string.len > 4096) return error.BadPackageManifest;
+        validate(item.string) catch return error.BadPackageManifest;
+    }
+    return items.array.items.len;
+}
+
+fn stringMapCount(root: Value, key: []const u8) !usize {
+    const items = root.object.get(key) orelse return 0;
+    if (items != .object or items.object.count() > 256) return error.BadPackageManifest;
+    var each = items.object.iterator();
+    while (each.next()) |item| if (item.value_ptr.* != .string) return error.BadPackageManifest;
+    return items.object.count();
+}
+
+fn manifestLabel(a: Allocator, value: ?[]const u8) !?[]const u8 {
+    const text = value orelse return null;
+    if (text.len > 256) return error.BadPackageManifest;
+    validate(text) catch return error.BadPackageManifest;
+    return try a.dupe(u8, text);
+}
+
+/// Inspect one explicit package.json byte slice without I/O. The owned
+/// result never contains filter strings, locations, script commands or
+/// dependency names/ranges. It discovers and grants nothing; even a valid
+/// summary cannot certify installation or make an executable extension safe.
+pub fn inspectManifest(gpa: Allocator, raw: []const u8) !ManifestSummary {
+    if (raw.len > max_bytes) return error.PackageManifestTooLarge;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try @import("../ai/wire.zig").checkJson(a, raw);
+    const decoded = try decodeManifest(a, raw);
+    const version = if (decoded.root.object.get("version")) |v| blk: {
+        if (v != .string) return error.BadPackageManifest;
+        break :blk v.string;
+    } else null;
+    const declarations: ResourceDeclarations = .{
+        .extensions = try declarationCount(decoded.pi, "extensions"),
+        .skills = try declarationCount(decoded.pi, "skills"),
+        .prompts = try declarationCount(decoded.pi, "prompts"),
+        .themes = try declarationCount(decoded.pi, "themes"),
+    };
+    const scripts = try stringMapCount(decoded.root, "scripts");
+    const dependencies = try stringMapCount(decoded.root, "dependencies");
+    const optional = try stringMapCount(decoded.root, "optionalDependencies");
+    const peer = try stringMapCount(decoded.root, "peerDependencies");
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    errdefer memory.deinit();
+    const name = try manifestLabel(memory.allocator(), decoded.name);
+    return .{
+        .memory = memory,
+        .name = name,
+        .version = try manifestLabel(memory.allocator(), version),
+        .explicit_pi = decoded.pi != null,
+        .declarations = declarations,
+        .scripts = scripts,
+        .dependencies = dependencies,
+        .optional_dependencies = optional,
+        .peer_dependencies = peer,
+    };
+}
+
 /// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
 /// paths, URL schemes, symlink components and unsupported glob constructs.
 fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
@@ -348,16 +455,9 @@ pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, lo
     var name = std.fs.path.basename(base);
     var pi: ?Value = null;
     if (try read(a, io, try std.fs.path.join(a, &.{ base, "package.json" }))) |raw| {
-        const root = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
-        if (root != .object) return error.BadPackageManifest;
-        if (root.object.get("name")) |n| {
-            if (n != .string) return error.BadPackageManifest;
-            name = n.string;
-        }
-        if (root.object.get("pi")) |item| {
-            if (item != .object) return error.BadPackageManifest;
-            pi = item;
-        }
+        const decoded = try decodeManifest(a, raw);
+        name = decoded.name orelse name;
+        pi = decoded.pi;
     }
     try validate(name);
     return .{
@@ -543,6 +643,50 @@ pub fn packageSkillDirs(gpa: Allocator, packages: []const Package) ![]const []co
     try out.ensureTotalCapacity(gpa, packages.len);
     for (packages) |pkg| if (pkg.loads(.skills)) out.appendAssumeCapacity(try std.fs.path.join(gpa, &.{ pkg.path, "skills" }));
     return out.toOwnedSlice(gpa);
+}
+
+test "owned package manifest summary counts inert declarations without resolving them" {
+    const t = std.testing;
+    const fixture = try t.allocator.dupe(u8,
+        \\{"name":"@fixture/metadata","version":"1.2.3","scripts":{"install":"NEVER RUN"},
+        \\"dependencies":{"fixture-a":"file:unread"},"optionalDependencies":{"fixture-b":"*"},"peerDependencies":{"fixture-peer":"*"},
+        \\"pi":{"extensions":["never-import.ts"],"skills":[],"themes":["themes/*.json","!themes/private.json"]}}
+    );
+    defer t.allocator.free(fixture);
+    var summary = try inspectManifest(t.allocator, fixture);
+    defer summary.deinit();
+    @memset(fixture, 0);
+    try t.expectEqualStrings("@fixture/metadata", summary.name.?);
+    try t.expectEqualStrings("1.2.3", summary.version.?);
+    try t.expect(summary.explicit_pi);
+    try t.expectEqual(@as(?usize, 1), summary.declarations.extensions);
+    try t.expectEqual(@as(?usize, 0), summary.declarations.skills);
+    try t.expectEqual(@as(?usize, null), summary.declarations.prompts);
+    try t.expectEqual(@as(?usize, 2), summary.declarations.themes);
+    for ([_]usize{ summary.scripts, summary.dependencies, summary.optional_dependencies, summary.peer_dependencies }) |count|
+        try t.expectEqual(@as(usize, 1), count);
+
+    var conventional = try inspectManifest(t.allocator, "{}");
+    defer conventional.deinit();
+    try t.expect(conventional.name == null and conventional.version == null and !conventional.explicit_pi and
+        conventional.declarations.skills == null and conventional.scripts == 0);
+}
+
+test "inert package manifest summary validates bounded structure before returning" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "{\"pi\":[]}",
+        "{\"pi\":{\"extensions\":[null]}}",
+        "{\"pi\":{\"themes\":\"not-an-array\"}}",
+        "{\"scripts\":[\"nothing\"]}",
+        "{\"dependencies\":{\"x\":false}}",
+        "{\"version\":17}",
+        "{\"name\":\"line\\ncontrol\"}",
+    }) |input| try t.expectError(error.BadPackageManifest, inspectManifest(t.allocator, input));
+    const large = try t.allocator.alloc(u8, max_bytes + 1);
+    defer t.allocator.free(large);
+    @memset(large, ' ');
+    try t.expectError(error.PackageManifestTooLarge, inspectManifest(t.allocator, large));
 }
 
 test "package config parses only named category operations" {

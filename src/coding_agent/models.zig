@@ -224,10 +224,10 @@ pub fn validateBase(url: []const u8) !void {
 
 fn parseEndpoint(provider: []const u8, obj: Value) !Endpoint {
     if (provider.len == 0 or provider.len > 64) return error.InvalidCustomProvider;
-    // Honor a user's previously valid, explicitly selected local descriptor
-    // named "deepseek". That descriptor still has the custom endpoint rules.
+    // A descriptor whose name predates a new first-party route remains
+    // a custom endpoint, never a destination for ambient provider keys.
     if (ai.Provider.fromString(provider)) |built_in| {
-        if (built_in != .deepseek) return error.InvalidCustomProvider;
+        if (!built_in.scopedText()) return error.InvalidCustomProvider;
     }
     for (provider) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidCustomProvider;
     const base = try field(obj, "baseUrl");
@@ -290,7 +290,7 @@ pub const Catalog = struct {
                 const provider = item.key_ptr.*;
                 const obj = item.value_ptr.*;
                 const endpoint = try parseEndpoint(provider, obj);
-                if (eq(provider, "deepseek")) {
+                if (ai.Provider.fromString(provider) != null) {
                     var index: usize = 0;
                     while (index < list.items.len) {
                         if (eq(list.items[index].provider, provider)) {
@@ -327,6 +327,17 @@ pub const Catalog = struct {
         if (ai.Provider.fromString(name)) |backend| return backend.name();
         if (self.endpointFor(name)) |endpoint| return endpoint.provider;
         return null;
+    }
+
+    pub fn includesModel(self: Catalog, provider: []const u8, id: []const u8) bool {
+        for (self.models) |model| if (eq(provider, model.provider) and eq(id, model.id)) return true;
+        return false;
+    }
+
+    pub fn treatsAsLocalId(self: Catalog, provider: []const u8, model: []const u8) bool {
+        if (self.includesModel(provider, model)) return true;
+        const parsed = reference(model);
+        return parsed.thinking != null and self.includesModel(provider, parsed.id);
     }
 
     /// An embedded slash is a provider prefix only if that provider exists.
@@ -434,6 +445,26 @@ test "catalog endpoints exclude ambient credentials, cleartext WAN and duplicate
     try std.testing.expectError(error.DuplicateModel, Catalog.parse(arena,
         \\{"providers":{"alt":{"baseUrl":"https://example.org","api":"openai-completions","models":[{"id":"A"},{"id":"a"}]}}}
     ));
+}
+
+test "scoped native routes preserve vendor slashes and independent custom catalogs" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const catalog = try Catalog.parse(a, null);
+    try t.expect(catalog.treatsAsLocalId("openrouter", "openai/gpt-oss-20b"));
+    try t.expect(catalog.treatsAsLocalId("openrouter", "openai/gpt-oss-20b:off"));
+    try t.expect(!catalog.treatsAsLocalId("xai", "openai/gpt-oss-20b:off"));
+    const qualified_id = catalog.qualified("openrouter/openai/gpt-oss-20b").?;
+    try t.expectEqualStrings("openrouter", qualified_id.provider);
+    try t.expectEqualStrings("openai/gpt-oss-20b", qualified_id.id);
+    const custom = try Catalog.parse(a,
+        \\{"providers":{"xai":{"baseUrl":"http://127.0.0.1:1819","api":"openai-completions","models":[{"id":"literal:off"}]}}}
+    );
+    try t.expect(custom.treatsAsLocalId("xai", "literal:off"));
+    try t.expect(!custom.includesModel("xai", "grok-4.7"));
+    try t.expectEqual(ai.Provider.openai, custom.endpointFor("xai").?.backend);
 }
 
 test "catalog pins all published chat IDs and preserves native defaults" {

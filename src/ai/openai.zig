@@ -15,6 +15,9 @@ pub const OpenAIClient = struct {
     http_idle_timeout_ms: ?usize = null,
     api: enum { chat, responses } = .chat,
     deepseek_text: bool = false,
+    scoped_text: bool = false,
+    scoped_responses_text: bool = false,
+    scoped_completion_limit: bool = false,
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
@@ -35,8 +38,20 @@ pub const OpenAIClient = struct {
 
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
+        if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
+        if (self.scoped_responses_text) {
+            if (self.api != .responses) return error.ProviderTextRequiresResponses;
+            if (!std.mem.eql(u8, tools_json, "[]")) return error.ProviderTextRequiresNoTools;
+            try requireTextTranscript(messages, error.ProviderTextOnlyTranscript);
+        }
+        const flavor: ChatFlavor = if (self.deepseek_text)
+            .deepseek
+        else if (self.scoped_text)
+            if (self.scoped_completion_limit) .scoped_completion else .scoped
+        else
+            .standard;
         const payload = switch (self.api) {
-            .chat => try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens, self.deepseek_text),
+            .chat => try requestBody(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens, flavor),
             .responses => try responses.requestBodyLimited(gpa, self.model, messages, tools_json, sink != null, self.max_output_tokens),
         };
         defer gpa.free(payload);
@@ -58,7 +73,10 @@ pub const OpenAIClient = struct {
             };
         };
         errdefer output.deinit(gpa);
-        if (self.deepseek_text and output.tool_calls.len != 0) return error.DeepSeekUnexpectedToolCall;
+        if (output.tool_calls.len != 0) {
+            if (self.deepseek_text) return error.DeepSeekUnexpectedToolCall;
+            if (self.scoped_text or self.scoped_responses_text) return error.ProviderUnexpectedToolCall;
+        }
         return output;
     }
 };
@@ -112,15 +130,21 @@ pub fn buildRequestBody(
     messages: []const ai.ChatMessage,
     tools_json: []const u8,
 ) ![]u8 {
-    return requestBody(gpa, model, messages, tools_json, false, null, false);
+    return requestBody(gpa, model, messages, tools_json, false, null, .standard);
 }
-fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize, deepseek_text: bool) ![]u8 {
-    if (deepseek_text) {
-        if (tools_json.len > 2) return error.DeepSeekTextRequiresNoTools;
-        for (messages) |msg| {
-            if (msg.images.len != 0 or msg.tool_call_id != null or msg.tool_calls_json != null or std.mem.eql(u8, msg.role, "tool"))
-                return error.DeepSeekTextOnlyTranscript;
-        }
+const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion };
+
+fn requireTextTranscript(messages: []const ai.ChatMessage, issue: anyerror) !void {
+    for (messages) |msg| {
+        if (msg.images.len != 0 or msg.tool_call_id != null or msg.tool_calls_json != null or std.mem.eql(u8, msg.role, "tool")) return issue;
+    }
+}
+
+fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize, flavor: ChatFlavor) ![]u8 {
+    if (flavor != .standard) {
+        if (!std.mem.eql(u8, tools_json, "[]"))
+            return if (flavor == .deepseek) error.DeepSeekTextRequiresNoTools else error.ProviderTextRequiresNoTools;
+        try requireTextTranscript(messages, if (flavor == .deepseek) error.DeepSeekTextOnlyTranscript else error.ProviderTextOnlyTranscript);
     }
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
@@ -130,10 +154,10 @@ fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.C
 
     try w.writeAll("{\"model\":");
     try std.json.Stringify.value(model, .{}, w);
-    if (streaming) try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    if (deepseek_text) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
+    if (streaming) try w.writeAll(if (flavor == .scoped or flavor == .scoped_completion) ",\"stream\":true" else ",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    if (flavor == .deepseek) try w.writeAll(",\"thinking\":{\"type\":\"disabled\"}");
     if (max_output) |n| {
-        if (deepseek_text) {
+        if (flavor == .deepseek or flavor == .scoped) {
             try w.print(",\"max_tokens\":{d}", .{n});
         } else {
             try w.print(",\"max_completion_tokens\":{d}", .{n});

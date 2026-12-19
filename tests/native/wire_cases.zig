@@ -6,7 +6,109 @@ const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ pi
 pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
+    .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
 };
+
+fn visibleEntries(ctx: *Case) !void {
+    const fixture = "visible-projection.jsonl";
+    const source =
+        \\{"type":"header","id":"visible-projection","cwd":".","tipId":"m4"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"root prompt"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"custom","customType":"displayed-note","display":true,"content":"visible context fixture","piZigEntryTimestamp":"2026-05-01T00:00:02.000Z","piZigLabel":"visible label","piZigLabelTimestamp":"2026-05-01T00:00:03.000Z"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"custom","customType":"omitted-type-fixture","display":false,"content":"omitted-context-fixture","piZigEntryTimestamp":"2026-05-01T00:00:04.000Z","piZigLabel":"omitted-label-fixture","piZigLabelTimestamp":"2026-05-01T00:00:05.000Z"}
+        \\{"type":"message","id":"m4","parentId":"m2","role":"assistant","content":"last visible answer","stopReason":"stop"}
+        \\
+    ;
+    try ctx.write(fixture, source);
+    const requests =
+        \\{"type":"get_entries","id":"default"}
+        \\{"type":"get_entries","entryFormat":"native","id":"explicit-native"}
+        \\{"type":"get_entries","entryFormat":"visible","id":"visible"}
+        \\{"type":"get_tree","entryFormat":"visible","id":"visible-tree"}
+        \\{"type":"get_tree","id":"legacy-tree"}
+        \\{"type":"get_entries","entryFormat":"visible","since":"m3","id":"cursor"}
+        \\{"type":"get_entries","entryFormat":"unknown","id":"bad-format"}
+        \\{"type":"get_tree","entryFormat":true,"id":"bad-tree-format"}
+        \\{"type":"get_entries","entryFormat":"visible","since":"missing","id":"missing"}
+        \\{"type":"get_messages","id":"messages"}
+        \\{"type":"get_last_assistant_text","id":"last"}
+        \\
+    ;
+    const r = try ctx.rpc(requests, &.{ "--session", fixture, "--no-session" });
+    try std.testing.expectEqual(@as(usize, 11), r.len);
+    for (r, 0..) |row, i| {
+        try std.testing.expectEqualStrings("response", try Case.text(row, "type"));
+        try std.testing.expectEqual(i < 6 or i > 8, try Case.truth(row, "success"));
+    }
+    try std.testing.expect(Case.jsonEqual(try Case.data(r[0]), try Case.data(r[1])));
+    const known = try Case.field(try Case.data(r[0]), "entries");
+    const projected = try Case.data(r[2]);
+    const entries = try Case.field(projected, "entries");
+    try std.testing.expectEqual(@as(usize, 4), try Case.count(projected, "entries"));
+    try std.testing.expectEqualStrings("m4", try Case.text(projected, "leafId"));
+    try std.testing.expect(Case.jsonEqual(try Case.at(known, 0), try Case.at(entries, 0)));
+    try std.testing.expect(Case.jsonEqual(try Case.at(known, 3), try Case.at(entries, 3)));
+
+    const shown = try Case.at(entries, 1);
+    try std.testing.expectEqualStrings("custom_message", try Case.text(shown, "type"));
+    try std.testing.expectEqualStrings("m2", try Case.text(shown, "id"));
+    try std.testing.expectEqualStrings("m1", try Case.text(shown, "parentId"));
+    try std.testing.expectEqualStrings("2026-05-01T00:00:02.000Z", try Case.text(shown, "timestamp"));
+    try std.testing.expectEqualStrings("displayed-note", try Case.text(shown, "customType"));
+    try std.testing.expectEqualStrings("visible context fixture", try Case.text(shown, "content"));
+    try std.testing.expect(try Case.truth(shown, "display"));
+    try std.testing.expect(!shown.object.contains("message"));
+
+    const hidden = try Case.at(entries, 2);
+    try std.testing.expectEqualStrings("custom_message", try Case.text(hidden, "type"));
+    try std.testing.expectEqualStrings("m3", try Case.text(hidden, "id"));
+    try std.testing.expectEqualStrings("m1", try Case.text(hidden, "parentId"));
+    try std.testing.expectEqualStrings("2026-05-01T00:00:04.000Z", try Case.text(hidden, "timestamp"));
+    try std.testing.expectEqualStrings("pi-zig:hidden", try Case.text(hidden, "customType"));
+    try std.testing.expectEqualStrings("", try Case.text(hidden, "content"));
+    try std.testing.expect(!try Case.truth(hidden, "display"));
+    try std.testing.expect(!hidden.object.contains("message"));
+    const native_hidden = try Case.at(known, 2);
+    try std.testing.expectEqualStrings("message", try Case.text(native_hidden, "type"));
+    try std.testing.expectEqualStrings("omitted-type-fixture", try Case.text(try Case.field(native_hidden, "message"), "customType"));
+
+    const tree = try Case.data(r[3]);
+    const root = try Case.at(try Case.field(tree, "tree"), 0);
+    const siblings = try Case.field(root, "children");
+    const first = try Case.at(siblings, 0);
+    const second = try Case.at(siblings, 1);
+    try std.testing.expectEqualStrings("m4", try Case.text(tree, "leafId"));
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(tree, "tree"));
+    try std.testing.expectEqual(@as(usize, 2), try Case.count(root, "children"));
+    try std.testing.expect(Case.jsonEqual(shown, try Case.field(first, "entry")));
+    try std.testing.expect(Case.jsonEqual(hidden, try Case.field(second, "entry")));
+    try std.testing.expectEqualStrings("visible label", try Case.text(first, "label"));
+    try std.testing.expectEqualStrings("2026-05-01T00:00:03.000Z", try Case.text(first, "labelTimestamp"));
+    try std.testing.expect(!second.object.contains("label") and !second.object.contains("labelTimestamp"));
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(first, "children"));
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(second, "children"));
+    const active_tip = try Case.at(try Case.field(first, "children"), 0);
+    try std.testing.expect(Case.jsonEqual(try Case.at(entries, 3), try Case.field(active_tip, "entry")));
+    const plain_root = try Case.at(try Case.field(try Case.data(r[4]), "tree"), 0);
+    const plain_hidden = try Case.at(try Case.field(plain_root, "children"), 1);
+    try std.testing.expectEqualStrings("omitted-label-fixture", try Case.text(plain_hidden, "label"));
+    try std.testing.expect(Case.jsonEqual(native_hidden, try Case.field(plain_hidden, "entry")));
+    for ([_]Case.Json{ projected, tree }) |view| {
+        const wire = try std.json.Stringify.valueAlloc(ctx.a, view, .{});
+        for ([_][]const u8{ "omitted-context-fixture", "omitted-type-fixture", "omitted-label-fixture" }) |marker| try Case.absent(wire, marker);
+    }
+
+    const cursor = try Case.data(r[5]);
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(cursor, "entries"));
+    try std.testing.expect(Case.jsonEqual(try Case.at(entries, 3), try Case.at(try Case.field(cursor, "entries"), 0)));
+    for (r[6..8]) |rejected| try std.testing.expectEqualStrings("InvalidEntryFormat", try Case.text(rejected, "error"));
+    try std.testing.expectEqualStrings("UnknownEntry", try Case.text(r[8], "error"));
+    const messages = try Case.data(r[9]);
+    try std.testing.expectEqual(@as(usize, 3), try Case.count(messages, "messages"));
+    try std.testing.expectEqualStrings("last visible answer", try Case.text(try Case.data(r[10]), "text"));
+    try std.testing.expectEqualStrings(source, try ctx.read(fixture));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
 
 fn matches(ctx: *Case, value: Case.Json, kind: []const u8) anyerror!bool {
     if (std.mem.endsWith(u8, kind, " | null"))

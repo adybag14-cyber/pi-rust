@@ -13,6 +13,8 @@ pub const cases = .{
     .{ "test_mcp_inventory_is_redacted_and_never_auto_connects_or_executes", inventory },
     .{ "test_mcp_project_preview_is_redacted_explicit_and_never_probes", projectPreview },
     .{ "test_mcp_explicit_loopback_handshake_and_paginated_read_only_inventory", handshake },
+    .{ "test_mcp_resource_summary_is_explicit_bounded_and_redacted", countedResources },
+    .{ "test_mcp_resource_summary_rejects_duplicate_items_without_partial_stdout", duplicateResources },
     .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
 };
 
@@ -175,6 +177,87 @@ fn handshake(ctx: *Case) !void {
     const notification = receipts[1].body;
     try expect(notification == .object and notification.object.get("id") == null);
     try eql("cursor-a", try text(try field(receipts[3].body, "params"), "cursor"));
+}
+
+const resourceInit = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"resources\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}";
+
+fn countedResources(ctx: *Case) !void {
+    const notify: Endpoint.Reply = .{ .status = 202, .body = "" };
+    const boot: Endpoint.Reply = .{ .body = resourceInit };
+    const no_resource: Endpoint.Reply = .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}" };
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{
+        boot,
+        notify,
+        boot,
+        notify,
+        .{ .content_type = "text/event-stream", .body = "data: {\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"resources\":[{\"uri\":\"file:///SYNTHETIC_PRIVATE_PATH\",\"name\":\"HIDDEN_NAME\",\"description\":\"DO-NOT-DISPLAY\"}],\"nextCursor\":\"CURSOR-MARKER\"}}\r\n\r\n" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[{\"uri\":\"urn:fixture:OPAQUE_ID\",\"name\":\"ANOTHER_HIDDEN_NAME\"}]}}" },
+        no_resource,
+        notify,
+    });
+    defer endpoint.destroy();
+    try request(ctx, "counted.json", base);
+    try ctx.env.put("PI_API_KEY", "NO_AMBIENT_AUTH");
+    const common = &[_][]const u8{ "mcp", "list", "--config", "counted.json", "--probe", "demo", "--port", try number(base), "--json" };
+    const report_args = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{"--resource-summary"} });
+    const improper = try ctx.pi(&.{ "mcp", "list", "--config", "counted.json", "--resource-summary" }, .{ .mock = false, .success = false });
+    try has(improper.stderr, "InvalidMcpArguments");
+    const offline = try ctx.pi(try std.mem.concat(ctx.a, []const u8, &.{ report_args, &.{"--offline"} }), .{ .mock = false, .success = false });
+    try has(offline.stderr, "McpProbeDisabled");
+    const original = try ctx.pi(common, .{ .mock = false });
+    const parsed = try ctx.parse(original.stdout);
+    try expect(parsed == .object and parsed.object.get("resourceSummary") == null);
+    const out = try ctx.pi(report_args, .{ .mock = false });
+    const summary = try field(try ctx.parse(out.stdout), "resourceSummary");
+    try expect(try Case.truth(summary, "advertised"));
+    try expect((try Case.number(summary, "count")) == 2 and (try Case.number(summary, "pages")) == 2);
+    for ([_][]const u8{ "SYNTHETIC_PRIVATE_PATH", "HIDDEN_NAME", "DO-NOT-DISPLAY", "CURSOR-MARKER", "OPAQUE_ID", "NO_AMBIENT_AUTH" }) |marker| try hide(out, marker);
+    const absent = try ctx.pi(report_args, .{ .mock = false });
+    const empty = try field(try ctx.parse(absent.stdout), "resourceSummary");
+    try expect(!try Case.truth(empty, "advertised"));
+    try expect((try Case.number(empty, "count")) == 0 and (try Case.number(empty, "pages")) == 0);
+    const receipts = try endpoint.finish();
+    try expect(receipts.len == 8);
+    for (receipts, [_][]const u8{
+        "initialize",     "notifications/initialized",
+        "initialize",     "notifications/initialized",
+        "resources/list", "resources/list",
+        "initialize",     "notifications/initialized",
+    }, 0..) |receipt, method, i| {
+        try eql(method, try text(receipt.body, "method"));
+        try eql("/mcp", receipt.target);
+        try expect(receipt.header("Authorization") == null);
+        try not(receipt.bytes, "NO_AMBIENT_AUTH");
+        if (i == 4) {
+            const params = try field(receipt.body, "params");
+            try expect(params == .object and params.object.get("cursor") == null);
+            try expect((try Case.number(receipt.body, "id")) == 10);
+        }
+        if (i == 5) {
+            try eql("CURSOR-MARKER", try text(try field(receipt.body, "params"), "cursor"));
+            try expect((try Case.number(receipt.body, "id")) == 11);
+        }
+    }
+}
+
+fn duplicateResources(ctx: *Case) !void {
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{
+        .{ .body = resourceInit },
+        .{ .status = 202, .body = "" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"resources\":[{\"uri\":\"file:///NO-PREVIEW\",\"name\":\"hidden\"}],\"nextCursor\":\"next\"}}" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[{\"uri\":\"file:///NO-PREVIEW\",\"name\":\"other\"}]}}" },
+    });
+    defer endpoint.destroy();
+    try request(ctx, "duplicated.json", base);
+    const out = try ctx.pi(&.{
+        "mcp", "list", "--config", "duplicated.json", "--probe", "demo", "--port", try number(base), "--json", "--resource-summary",
+    }, .{ .mock = false, .success = false });
+    try has(out.stderr, "DuplicateMcpResource");
+    try eql("", out.stdout);
+    try hide(out, "NO-PREVIEW");
+    try expect((try endpoint.finish()).len == 4);
 }
 
 fn refused(ctx: *Case) !void {

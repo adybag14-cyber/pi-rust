@@ -570,7 +570,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  pi auth logout --provider NAME [--agent-dir DIR]
         \\  pi auth check --model [provider/]ID [--json]  (local status only; no secrets)
         \\  pi install path:./local-pkg [--local]
-        \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N]
+        \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N [--resource-summary]]
         \\  pi list [--local]
         \\  pi update [name] [--local] (local path validation only)
         \\  pi config [--local] [<name> (--enable|--disable) (skills|prompts)]
@@ -579,7 +579,7 @@ pub fn printHelp(writer: anytype) !void {
         \\Options:
         \\  -h, --help                 Show help
         \\  -v, --version              Show version
-        \\  --provider <name>          openai | anthropic | google | mock
+        \\  --provider <name>          openai | anthropic | google | deepseek | cerebras | nvidia | openrouter | xai | mock
         \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               [provider/]ID[:thinking]
         \\  --models <patterns>        Ordered comma-separated cycling patterns

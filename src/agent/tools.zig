@@ -55,8 +55,16 @@ pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Envir
     const telemetry = "POWERSHELL_TELEMETRY_OPTOUT";
     if (builtin.os.tag == .windows and map.get(telemetry) == null) try map.put(telemetry, "1");
     for ([_][]const u8{
-        config.ENV_API_KEY,    config.ENV_OPENAI_KEY, config.ENV_ANTHROPIC_KEY,
-        config.ENV_GOOGLE_KEY, config.ENV_GEMINI_KEY,
+        config.ENV_API_KEY,
+        config.ENV_OPENAI_KEY,
+        config.ENV_ANTHROPIC_KEY,
+        config.ENV_GOOGLE_KEY,
+        config.ENV_GEMINI_KEY,
+        config.ENV_DEEPSEEK_KEY,
+        config.ENV_CEREBRAS_KEY,
+        config.ENV_NVIDIA_KEY,
+        config.ENV_OPENROUTER_KEY,
+        config.ENV_XAI_KEY,
     }) |name| _ = map.swapRemove(name);
     return map;
 }
@@ -496,11 +504,19 @@ test "do not inherit Pi credential variables in CLI shell tools" {
     try env.put("PATH", "fixture");
     try env.put("PI_API_KEY", "dummy");
     try env.put("GEMINI_API_KEY", "dummy");
+    try env.put(config.ENV_DEEPSEEK_KEY, "dummy");
+    try env.put(config.ENV_CEREBRAS_KEY, "dummy");
+    try env.put(config.ENV_NVIDIA_KEY, "dummy");
+    try env.put(config.ENV_OPENROUTER_KEY, "dummy");
+    try env.put(config.ENV_XAI_KEY, "dummy");
     var filtered = try shellEnvironment(gpa, &env);
     defer filtered.deinit();
     try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
     try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
     try std.testing.expect(env.get("PI_API_KEY") != null);
+    for ([_][]const u8{ config.ENV_DEEPSEEK_KEY, config.ENV_CEREBRAS_KEY, config.ENV_NVIDIA_KEY, config.ENV_OPENROUTER_KEY, config.ENV_XAI_KEY }) |key| {
+        try std.testing.expect(filtered.get(key) == null and env.get(key) != null);
+    }
 }
 
 test "child process markers replace stale values without propagating the terminal resume token" {
