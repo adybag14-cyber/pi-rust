@@ -236,6 +236,18 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         self.discard();
     }
+    pub fn discardPendingLane(self: *Inbox, kind: Kind) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const lane = self.channel(kind);
+        const discarded = lane.pending.items.len;
+        if (discarded == 0) return 0;
+        for (lane.pending.items) |item| self.bytes -= item.size();
+        lane.discard(self.gpa);
+        self.revision +|= 1;
+        return discarded;
+    }
+
     pub fn snapshot(self: *Inbox, arena: Allocator, discard_after_copy: bool) !Snapshot {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
