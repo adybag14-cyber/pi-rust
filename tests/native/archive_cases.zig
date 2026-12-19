@@ -17,6 +17,7 @@ pub const cases = .{
     .{ "test_pi_projection_missing_content_null_edits_and_compaction_positions", projection },
     .{ "test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append", cursors },
     .{ "test_read_only_legacy_pi_session_migrations", legacy },
+    .{ "test_explicit_archive_migration_validates_references_before_publishing", migrateReferences },
     .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
     .{ "test_importing_context_edits_and_compaction_keeps_accounting_but_resets_measurements", barrierUsage },
     .{ "test_native_model_usage_matches_repl_and_rpc_after_compaction", compactedUsage },
@@ -147,6 +148,40 @@ fn cursors(ctx: *Case) !void {
         try expect(!(try ctx.exists("bad.html")));
     }
     try eql(source, try ctx.read("rows.jsonl"));
+}
+
+fn migrateReferences(ctx: *Case) !void {
+    const root =
+        "{\"type\":\"session\",\"version\":3,\"id\":\"portable-fixture\",\"cwd\":\".\"}\r\n" ++
+        "{\"type\":\"message\",\"id\":\"base\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"original start\"}}\r\n" ++
+        "{\"type\":\"message\",\"id\":\"side\",\"parentId\":\"base\",\"message\":{\"role\":\"user\",\"content\":\"inactive note\"}}\r\n";
+    const active = "{\"type\":\"message\",\"id\":\"active\",\"parentId\":\"base\",\"message\":{\"role\":\"user\",\"content\":\"selected note\"}}\r\n";
+    const valid = root ++ active ++
+        "{\"type\":\"context_edit\",\"id\":\"edit\",\"parentId\":\"active\",\"targetId\":\"active\",\"replacement\":{\"content\":\"selected revision\"}}\r\n" ++
+        "{\"type\":\"label\",\"id\":\"bookmark\",\"parentId\":\"edit\",\"targetId\":\"side\",\"label\":\"alternate label\"}\r\n" ++
+        "{\"type\":\"branch_summary\",\"id\":\"summary\",\"parentId\":\"bookmark\",\"fromId\":\"outside-this-copy\",\"summary\":\"abandoned source path\"}\r\n";
+    try ctx.write("portable-valid.jsonl", valid);
+    const copied = try ctx.pi(&.{ "--migrate-session", "portable-valid.jsonl", "--write", "copy.jsonl" }, .{ .mock = false });
+    try has(copied.stdout, "Pi session v3 -> v3: 6 entries; wrote new copy");
+    try not(copied.stdout, "selected revision");
+    try eql(valid, try ctx.read("portable-valid.jsonl"));
+    try eql(valid, try ctx.read("copy.jsonl"));
+
+    // Selected projection can ignore the other branch. Explicit migration
+    // checks that branch too before publishing any bytes.
+    const invalid = root ++
+        "{\"type\":\"context_edit\",\"id\":\"invalid\",\"parentId\":\"side\",\"targetId\":\"missing\",\"replacement\":null}\r\n" ++ active;
+    try ctx.write("portable-invalid.jsonl", invalid);
+    _ = try ctx.pi(&.{ "--export-jsonl", "portable-invalid.jsonl", "selected.jsonl" }, .{ .mock = false });
+    try has(try ctx.read("selected.jsonl"), "selected note");
+    try not(try ctx.read("selected.jsonl"), "inactive note");
+    const refused = try ctx.pi(&.{ "--migrate-session", "portable-invalid.jsonl", "--write", "refused.jsonl" }, .{ .mock = false, .success = false });
+    try eql("", refused.stdout);
+    try has(refused.stderr, "InvalidSession");
+    try not(refused.stderr, "inactive note");
+    try expect(!(try ctx.exists("refused.jsonl")));
+    try eql(invalid, try ctx.read("portable-invalid.jsonl"));
+    try eql(valid, try ctx.read("copy.jsonl"));
 }
 
 fn legacy(ctx: *Case) !void {

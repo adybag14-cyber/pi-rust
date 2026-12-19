@@ -27,9 +27,14 @@ fn eq(left: []const u8, right: []const u8) bool {
     return std.mem.eql(u8, left, right);
 }
 
-fn string(v: Value, key: []const u8) ![]const u8 {
+fn fieldValue(v: Value, key: []const u8) !Value {
     if (v != .object) return error.InvalidSession;
     const item = v.object.get(key) orelse return error.InvalidSession;
+    return item;
+}
+
+fn string(v: Value, key: []const u8) ![]const u8 {
+    const item = try fieldValue(v, key);
     if (item != .string or item.string.len == 0) return error.InvalidSession;
     return item.string;
 }
@@ -86,6 +91,41 @@ const Tree = struct {
         return cursor == target;
     }
 
+    fn priorId(self: *const Tree, id: []const u8) !u32 {
+        const target = self.by_id.get(id) orelse return error.InvalidSession;
+        return target;
+    }
+
+    fn validateRecordLinks(self: *const Tree, row: Value, kind: []const u8, parent: u32, version: u8) !void {
+        if (eq(kind, "context_edit")) {
+            // An earlier row in the file need not be an ancestor. Validate
+            // the whole copy, including edits on inactive paths.
+            if (version == 1) return error.AmbiguousLegacyTree;
+            const target = try self.priorId(try string(row, "targetId"));
+            if (!self.ancestor(parent, target)) return error.InvalidSession;
+            const replacement = try fieldValue(row, "replacement");
+            switch (replacement) {
+                .null => {},
+                .object => |obj| {
+                    const content = obj.get("content") orelse return error.InvalidSession;
+                    if (content != .string and content != .array) return error.InvalidSession;
+                },
+                else => return error.InvalidSession,
+            }
+        } else if (eq(kind, "label")) {
+            if (version == 1) return error.AmbiguousLegacyTree;
+            // A bookmark can intentionally point to an earlier sibling.
+            _ = try self.priorId(try string(row, "targetId"));
+            if (row.object.get("label")) |label| {
+                if (label != .null and label != .string) return error.InvalidSession;
+            }
+        } else if (eq(kind, "branch_summary")) {
+            // A branched copy can omit the abandoned path. This field is
+            // descriptive, not a parent edge; keep any supplied descriptor.
+            if (row.object.contains("fromId")) _ = try string(row, "fromId");
+        }
+    }
+
     fn accept(self: *Tree, scratch: Allocator, row: *Value, kind: []const u8, version: u8) !void {
         const count = self.nodes.items.len;
         if (count >= record_limit) return error.SessionTooLarge;
@@ -130,6 +170,7 @@ const Tree = struct {
                 message.object.getPtr("role").?.* = .{ .string = "custom" };
             }
         }
+        try self.validateRecordLinks(row.*, kind, parent, version);
         try self.push(id, parent);
     }
 };
@@ -293,6 +334,64 @@ test "retain-none compaction preserves the exact boundary in Pi v1 v2 and v3" {
         }
     }
     try t.expectError(error.InvalidSession, migrate(a, "{\"type\":\"session\",\"id\":\"s\",\"cwd\":\".\"}\n{\"type\":\"compaction\",\"firstKeptEntryIndex\":2}"));
+}
+
+test "whole-file migration validates edit ancestry without treating bookmarks or summaries as edits" {
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix = "{\"type\":\"session\",\"version\":3,\"id\":\"reference-fixture\",\"cwd\":\".\"}\r\n";
+    const roots =
+        "{\"type\":\"message\",\"id\":\"root\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"start\"}}\r\n" ++
+        "{\"type\":\"message\",\"id\":\"left\",\"parentId\":\"root\",\"message\":{\"role\":\"user\",\"content\":\"stale text\"}}\r\n" ++
+        "{\"type\":\"message\",\"id\":\"right\",\"parentId\":\"root\",\"message\":{\"role\":\"assistant\",\"content\":\"other branch\"}}\r\n";
+    const records =
+        "{\"type\":\"branch_summary\",\"id\":\"summary\",\"parentId\":\"left\",\"fromId\":\"right\",\"summary\":\"historical description\"}\r\n" ++
+        "{\"type\":\"label\",\"id\":\"bookmark\",\"parentId\":\"summary\",\"targetId\":\"right\",\"label\":\"right note\"}\r\n" ++
+        "{\"type\":\"context_edit\",\"id\":\"edit\",\"parentId\":\"bookmark\",\"targetId\":\"left\",\"replacement\":{\"content\":\"edited text\"}}\r\n" ++
+        "{\"type\":\"custom\",\"id\":\"metadata\",\"parentId\":\"edit\",\"customType\":\"opaque\",\"data\":{\"targetId\":\"future-metadata\",\"amount\":123456789012345.000002100}}\r\n" ++
+        "{\"type\":\"branch_summary\",\"id\":\"detached\",\"parentId\":\"metadata\",\"fromId\":\"outside-this-copy\",\"summary\":\"abandoned source path\"}\r\n";
+    const complete = prefix ++ roots ++ records;
+    var checked = try migrate(a, complete);
+    defer checked.deinit();
+    try t.expectEqualStrings(complete, checked.bytes);
+    try t.expectEqual(@as(usize, 8), checked.entries);
+
+    var left = try Session.parseArchive(a, checked.bytes, .{ .leaf = "edit" });
+    defer left.deinit();
+    try t.expectEqualStrings("edited text", left.entries.items[1].content);
+    var right = try Session.parseArchive(a, checked.bytes, .{ .leaf = "right" });
+    defer right.deinit();
+    try t.expectEqualStrings("other branch", right.entries.items[1].content);
+    try t.expectEqualStrings("right note", right.entries.items[1].label.?);
+
+    const bad = [_][]const u8{
+        "{\"type\":\"context_edit\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"right\",\"replacement\":null}",
+        "{\"type\":\"context_edit\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"bad\",\"replacement\":null}",
+        "{\"type\":\"context_edit\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"missing\",\"replacement\":null}",
+        "{\"type\":\"context_edit\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"left\",\"replacement\":{\"content\":7}}",
+        "{\"type\":\"context_edit\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"left\"}",
+        "{\"type\":\"label\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"missing\"}",
+        "{\"type\":\"label\",\"id\":\"bad\",\"parentId\":\"left\",\"targetId\":\"right\",\"label\":true}",
+        "{\"type\":\"branch_summary\",\"id\":\"bad\",\"parentId\":\"left\",\"fromId\":true,\"summary\":\"inert\"}",
+    };
+    for (bad) |row| {
+        const candidate = try std.mem.concat(a, u8, &.{ prefix, roots, row, "\n" });
+        defer a.free(candidate);
+        try t.expectError(error.InvalidSession, migrate(a, candidate));
+    }
+    const ambiguous = "{\"type\":\"session\",\"id\":\"legacy-reference\",\"cwd\":\".\"}\n" ++
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"before\"}}\n" ++
+        "{\"type\":\"context_edit\",\"targetId\":\"legacy-1\",\"replacement\":null}\n";
+    try t.expectError(error.AmbiguousLegacyTree, migrate(a, ambiguous));
+
+    const old_tree = "{\"type\":\"session\",\"version\":2,\"id\":\"old-tree\",\"cwd\":\".\"}\n" ++ roots ++ records;
+    var upgraded = try migrate(a, old_tree);
+    defer upgraded.deinit();
+    try t.expectEqual(@as(u8, 2), upgraded.original_version);
+    try t.expect(std.mem.indexOf(u8, upgraded.bytes, "123456789012345.000002100") != null);
+    var again = try migrate(a, upgraded.bytes);
+    defer again.deinit();
+    try t.expectEqualStrings(upgraded.bytes, again.bytes);
 }
 
 test "migration refuses ambiguous trees, future schema and unrelated compaction targets" {
