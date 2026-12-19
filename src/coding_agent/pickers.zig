@@ -273,6 +273,37 @@ const TreeLabelState = struct {
     }
 };
 
+fn saveDisplayDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) !Result {
+    const profile = @import("profile_display.zig");
+    const dir = ctx.agent_dir orelse {
+        try render.printLine(ctx.io, "No user profile is selected; nothing saved.");
+        return .handled;
+    };
+    const fields = std.meta.tags(profile.Field);
+    var labels: [fields.len][]const u8 = undefined;
+    for (fields, &labels) |field, *label| label.* = profile.spec(field).label;
+    const chosen = try selectFlat(ctx, reader, "Display defaults (user profile)", &labels, 0) orelse return .handled;
+    const field = fields[chosen];
+    const details = profile.spec(field);
+    const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
+    const values = try a.alloc([]const u8, details.choices.len);
+    for (values, details.choices) |*label, choice| label.* = choice.label;
+    const choice_title = try std.fmt.allocPrint(a, "Choose default: {s}", .{details.label});
+    const value = try selectFlat(ctx, reader, choice_title, values, 0) orelse return .handled;
+    const confirm = try std.fmt.allocPrint(a, "Save {s}: {s}?", .{ details.label, values[value] });
+    const approve = try selectFlat(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
+    if (approve != 0) {
+        try render.printLine(ctx.io, "Profile unchanged.");
+        return .handled;
+    }
+    const changed = try snapshot.save(a, ctx.io, field, value);
+    try render.printLine(ctx.io, if (changed)
+        "Saved to your user profile for future starts."
+    else
+        "Profile unchanged.");
+    return .handled;
+}
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
     if (std.mem.startsWith(u8, command, "/session ")) {
         const option = std.mem.trim(u8, command["/session ".len..], " \t");
@@ -298,6 +329,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             try std.fmt.allocPrint(a, "Theme: {s}", .{theme}),
             if (cfg.stream) "Streaming: on" else "Streaming: off",
             if (cfg.verbose) "Tool output: expanded" else "Tool output: collapsed",
+            "Save display defaults to your profile",
         };
         const which = try selectFlat(ctx, reader, "Runtime settings (this process only)", &labels, 0) orelse return .handled;
         switch (which) {
@@ -317,6 +349,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 _ = try slash.handle(ctx, if (selected == 1) "/tool-output on" else "/tool-output off");
                 return .handled;
             },
+            7 => return saveDisplayDefaults(ctx, reader, a),
             else => unreachable,
         }
     }

@@ -377,6 +377,8 @@ zig build test-normalization "-Dnormalization-cases=/path/to/ucd/NormalizationTe
 
 In fullscreen mode, `/session browse` searches bounded previews of your **active** conversation, newest first. Search is ASCII case-insensitive and uses each entry's first 256 bytes without splitting a UTF-8 character. Enter shows up to 4 KiB of the selected entry; Ctrl+C closes the picker. Nothing is sent, selected as context or persisted. It shares `/session history` omissions and skips large entries, with at most 512 previews from the latest 1,024 active records and 4 MiB of entry data. This is a transcript view, not the entire terminal scrollback. Use `/session history` for the ordinary full text view. `/session search` or the configured `tui.altScreen.search` shortcut opens this same view directly from an empty fullscreen editor.
 
+Use the fullscreen `/settings` “Save display defaults to your profile” menu to explicitly save a presentation setting for future starts. It does not persist model, credential, tool or trust choices.
+
 The user profile can opt into wheel motion in the active transcript picker with `fullscreenWheelScrollLines` (`"auto"` or 1–100); Alt+wheel jumps five times as far. Mouse capture ends when the picker closes. `terminal.clearOnShrink` clears stale rows below the fullscreen draft, and `collapseChangelog` condenses the local `/changelog` output.
 
 In fullscreen, Pi reads `keybindings.json` from the selected user profile if no command-line file is given. The explicit `--keybindings` file wins; a project keymap is not loaded. The profile file uses Pi-style replacement without needing a schema marker, and `/reload` rereads this same source.

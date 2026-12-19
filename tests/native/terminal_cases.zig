@@ -42,6 +42,7 @@ pub const cases = .{
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
+    .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
@@ -1821,6 +1822,37 @@ fn stableEditorRebind(ctx: *Case) !void {
     try Case.contains(output, "second chord fixture reply");
     try Case.contains(output, "third chord fixture reply");
     try ctx.expectUsers(archive, &.{ "!first second", "abX!", "onetwo" });
+}
+
+fn confirmedDisplayPolicy(ctx: *Case) !void {
+    const original = "{\"preserve\":{\"n\":9007199254740993},\"terminal\":{\"trueColor\":\"auto\"}}";
+    try ctx.write("agent/settings.json", original);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]bool{ false, true }) |save| {
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .stages = &.{
+                .{ .keys = "/settings\r" },
+                .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[B\r" },
+                .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = if (save) "\x1b[A\r" else "\r" },
+                .{ .wait_for = .{ .saw = if (save) "Saved to your user profile for future starts." else "Profile unchanged." }, .keys = "/quit\r" },
+            },
+        }));
+        const persisted = try ctx.read("agent/settings.json");
+        if (!save) {
+            try Case.contains(output, "Profile unchanged.");
+            try std.testing.expectEqualStrings(original, persisted);
+        } else {
+            try Case.contains(output, "Saved to your user profile for future starts.");
+            const snapshot = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, persisted, .{ .parse_numbers = false });
+            try std.testing.expect(snapshot.object.get("collapseChangelog").?.bool);
+            try std.testing.expectEqualStrings("9007199254740993", snapshot.object.get("preserve").?.object.get("n").?.number_string);
+            try std.testing.expectEqualStrings("auto", snapshot.object.get("terminal").?.object.get("trueColor").?.string);
+        }
+    }
 }
 
 fn profileKeymap(ctx: *Case) !void {
