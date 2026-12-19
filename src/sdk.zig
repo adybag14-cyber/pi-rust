@@ -237,6 +237,22 @@ const ScopeStampIssuer = struct {
 
 var scope_stamp_issuer: ScopeStampIssuer = .{};
 
+const HistorySelectionStamp = enum(u64) { _ };
+var history_selection_issuer: ScopeStampIssuer = .{};
+
+fn issueHistorySelectionStamp() ?HistorySelectionStamp {
+    const next = history_selection_issuer.issue() orelse return null;
+    return @enumFromInt(@intFromEnum(next));
+}
+
+/// Process-local consistency checkpoint, not an authorization credential.
+/// It borrows no session strings and cannot be persisted across owners.
+pub const ActiveHistoryCheckpoint = struct {
+    stamp: HistorySelectionStamp,
+    ordinal: ?usize,
+    rows_before: usize,
+};
+
 /// Display rows remain owned after scope replacement; old rows cannot bind a model.
 pub const ScopedModelSnapshot = struct {
     rows: []const ModelIdentity,
@@ -721,6 +737,67 @@ fn copied(a: Allocator, text: ?[]const u8) !?[]const u8 {
     return if (text) |v| try a.dupe(u8, v) else null;
 }
 
+/// A review of the existing structural navigation action. The history
+/// checkpoint is a consistency fence, not a grant or numeric usage view.
+pub const PreparedTreeNavigation = struct {
+    preview: TreeNavigation,
+    origin: ActiveHistoryCheckpoint,
+    origin_sequence: u64,
+    target_ordinal: usize,
+
+    pub fn deinit(self: *PreparedTreeNavigation) void {
+        self.preview.deinit();
+        self.* = undefined;
+    }
+};
+
+const PreparedTreeInputs = struct {
+    const max_rows = 4096;
+    const max_identifier_bytes = 256 * 1024;
+    const max_draft_bytes = 8 * 1024 * 1024;
+
+    active: ?usize,
+    target: usize,
+
+    const Scan = struct {
+        remaining_rows: usize = PreparedTreeInputs.max_rows,
+        remaining_bytes: usize = PreparedTreeInputs.max_identifier_bytes,
+
+        fn verify(self: *Scan, session: *const agent.Session, first: ?[]const u8, explicit: bool) !?usize {
+            var current = first;
+            var before = session.entries.items.len;
+            var origin: ?usize = null;
+            while (current) |id| {
+                if (self.remaining_rows == 0 or id.len > self.remaining_bytes)
+                    return error.PreparedTreeNavigationLimit;
+                const position = session.index.get(id) orelse
+                    return if (origin == null and explicit) error.UnknownEntry else error.InvalidSession;
+                if (position >= before) return error.InvalidSession;
+                const row = &session.entries.items[position];
+                if (!std.mem.eql(u8, row.id, id)) return error.InvalidSession;
+                if (origin == null) origin = position;
+                self.remaining_rows -= 1;
+                self.remaining_bytes -= id.len;
+                before = position;
+                current = row.parent_id;
+            }
+            return origin;
+        }
+    };
+
+    fn inspect(session: *const agent.Session, target_id: []const u8) !PreparedTreeInputs {
+        var scan: Scan = .{};
+        const target = (try scan.verify(session, target_id, true)) orelse return error.UnknownEntry;
+        const chosen = &session.entries.items[target];
+        if (TreeNavigation.editsInput(chosen) and chosen.content.len > max_draft_bytes)
+            return error.PreparedTreeNavigationLimit;
+        return .{
+            .active = try scan.verify(session, session.lastEntryId(), false),
+            .target = target,
+        };
+    }
+};
+
 /// Owned result of previewTreeNavigation or navigateTree. Leaving IDs are
 /// chronological, from the first excluded ancestor to the old leaf. Hidden
 /// custom text is private even when its presentation flag is false.
@@ -739,12 +816,35 @@ pub const TreeNavigation = struct {
         self.* = undefined;
     }
 
-    fn plan(gpa: Allocator, session: *const agent.session.Session, target: []const u8) !TreeNavigation {
-        const e = session.entry(target) orelse return error.UnknownEntry;
+    fn editsInput(row: *const agent.SessionEntry) bool {
         // A synthetic summary is not a prompt even though the model sees
         // it at user authority. A replayed user turn remains editable.
+        return row.kind != .summary and (std.mem.eql(u8, row.role, "custom") or std.mem.eql(u8, row.role, "user"));
+    }
+
+    fn sameOptionalText(left: ?[]const u8, right: ?[]const u8) bool {
+        if (left) |present| return std.mem.eql(u8, present, right orelse return false);
+        return right == null;
+    }
+
+    fn matchesReview(actual: *const TreeNavigation, reviewed: *const TreeNavigation) bool {
+        if (!std.mem.eql(u8, actual.target_id, reviewed.target_id) or
+            !sameOptionalText(actual.previous_leaf, reviewed.previous_leaf) or
+            !sameOptionalText(actual.new_leaf, reviewed.new_leaf) or
+            !sameOptionalText(actual.common_ancestor, reviewed.common_ancestor) or
+            !sameOptionalText(actual.editor_text, reviewed.editor_text) or
+            actual.custom_display != reviewed.custom_display or actual.leaving_ids.len != reviewed.leaving_ids.len)
+            return false;
+        for (actual.leaving_ids, reviewed.leaving_ids) |left, right| {
+            if (!std.mem.eql(u8, left, right)) return false;
+        }
+        return true;
+    }
+
+    fn plan(gpa: Allocator, session: *const agent.session.Session, target: []const u8) !TreeNavigation {
+        const e = session.entry(target) orelse return error.UnknownEntry;
         const custom = std.mem.eql(u8, e.role, "custom");
-        const edit = e.kind != .summary and (custom or std.mem.eql(u8, e.role, "user"));
+        const edit = editsInput(e);
         const next: ?[]const u8 = if (edit) e.parent_id else e.id;
         const old_path = try session.branchEntries(gpa);
         defer gpa.free(old_path);
@@ -770,6 +870,52 @@ pub const TreeNavigation = struct {
         };
     }
 };
+
+pub const BranchCopySelection = union(enum) {
+    active,
+    inclusive_entry: []const u8,
+    empty_root,
+};
+
+const max_branch_copy_rows = 4096;
+const max_branch_copy_bytes = 8 * 1024 * 1024;
+
+fn boundBranchCopy(owner: *const agent.Session, tip: ?[]const u8) !void {
+    var bytes = owner.cwd.len +| owner.name.len;
+    if (owner.parent_session) |parent| bytes +|= parent.len;
+    if (bytes > max_branch_copy_bytes) return error.BranchCopyLimit;
+    var current = tip;
+    var before = owner.entries.items.len;
+    var count: usize = 0;
+    while (current) |id| {
+        if (count == max_branch_copy_rows or id.len > max_branch_copy_bytes)
+            return error.BranchCopyLimit;
+        const position = owner.index.get(id) orelse
+            return if (count == 0) error.UnknownEntry else error.InvalidSession;
+        if (position >= before) return error.InvalidSession;
+        const entry = &owner.entries.items[position];
+        if (entry.id.len == 0 or !std.mem.eql(u8, entry.id, id)) return error.InvalidSession;
+        bytes +|= entry.id.len +| entry.role.len +| entry.content.len;
+        for ([_]?[]const u8{
+            entry.parent_id,
+            entry.tool_call_id,
+            entry.tool_calls_json,
+            entry.tool_name,
+            entry.custom_type,
+            entry.label,
+            entry.api,
+            entry.provider,
+            entry.model,
+            entry.continuation,
+        }) |field| {
+            if (field) |value| bytes +|= value.len;
+        }
+        if (bytes > max_branch_copy_bytes) return error.BranchCopyLimit;
+        count += 1;
+        before = position;
+        current = entry.parent_id;
+    }
+}
 
 fn validate(text: []const u8) !void {
     if (text.len > 8 * 1024 * 1024) return error.PromptTooLarge;
@@ -952,6 +1098,7 @@ pub const History = struct {
         after: ?[]const u8,
         branch: ?[]const u8,
         children: ?[]const u8,
+        active_suffix: usize,
     };
 
     fn snapshot(gpa: Allocator, session: *const agent.Session, selection: Selection) !History {
@@ -970,6 +1117,20 @@ pub const History = struct {
                 defer gpa.free(branch);
                 const rows = try a.alloc(Entry, branch.len);
                 for (rows, branch) |*row, e| row.* = try Entry.from(a, e);
+                break :result rows;
+            },
+            .active_suffix => |count| result: {
+                // Admission has checked this exact suffix on the same
+                // single-owner session before copying even one payload.
+                const rows = try a.alloc(Entry, count);
+                var tip = session.lastEntryId();
+                var remaining = count;
+                while (remaining != 0) {
+                    const row = session.entry(tip orelse return error.InvalidSession) orelse return error.InvalidSession;
+                    remaining -= 1;
+                    rows[remaining] = try Entry.from(a, row);
+                    tip = row.parent_id;
+                }
                 break :result rows;
             },
             .children => |parent| result: {
@@ -1312,6 +1473,7 @@ pub const AgentSession = struct {
     running: bool = false,
     observers: std.ArrayList(ObserverSlot) = .empty,
     native_extension: ?NativeExtensionLease = null,
+    history_selection_stamp: ?HistorySelectionStamp = null,
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
@@ -1722,6 +1884,64 @@ pub const AgentSession = struct {
         return History.snapshot(allocator, &self.store.session, .{ .after = since });
     }
 
+    /// Capture the selected boundary, including an explicitly empty root.
+    /// This does not allocate, copy transcript data or change selection.
+    pub fn checkpointActiveHistory(self: *AgentSession) !ActiveHistoryCheckpoint {
+        if (self.running) return error.AgentBusy;
+        const session = &self.store.session;
+        const ordinal: ?usize = if (session.lastEntryId()) |id| blk: {
+            const at = session.index.get(id) orelse return error.InvalidSession;
+            if (at >= session.entries.items.len or !std.mem.eql(u8, session.entries.items[at].id, id)) return error.InvalidSession;
+            break :blk at;
+        } else null;
+        const stamp = self.history_selection_stamp orelse
+            issueHistorySelectionStamp() orelse return error.HistoryCheckpointsExhausted;
+        self.history_selection_stamp = stamp;
+        return .{ .stamp = stamp, .ordinal = ordinal, .rows_before = session.entries.items.len };
+    }
+
+    pub const max_active_history_checkpoint_rows = 4096;
+
+    fn activeHistorySuffixCount(session: *const agent.Session, checkpoint: ActiveHistoryCheckpoint) !usize {
+        if (checkpoint.rows_before > session.entries.items.len) return error.StaleActiveHistoryCheckpoint;
+        if (checkpoint.ordinal) |ordinal| {
+            if (ordinal >= checkpoint.rows_before) return error.StaleActiveHistoryCheckpoint;
+        }
+        var count: usize = 0;
+        var before = session.entries.items.len;
+        var tip = session.lastEntryId();
+        while (tip) |id| {
+            const at = session.index.get(id) orelse return error.InvalidSession;
+            if (at >= before) return error.InvalidSession;
+            const row = &session.entries.items[at];
+            if (!std.mem.eql(u8, row.id, id)) return error.InvalidSession;
+            if (checkpoint.ordinal) |anchor| {
+                if (at == anchor) return count;
+            } else if (row.kind != .message) return error.StaleActiveHistoryCheckpoint;
+            // A new suffix cannot include a row that predated capture.
+            // With an empty checkpoint this also rejects projected roots.
+            if (at < checkpoint.rows_before) return error.StaleActiveHistoryCheckpoint;
+            if (count >= max_active_history_checkpoint_rows) return error.ActiveHistoryCheckpointTooManyRows;
+            count += 1;
+            before = at;
+            tip = row.parent_id;
+        }
+        if (checkpoint.ordinal != null) return error.StaleActiveHistoryCheckpoint;
+        return count;
+    }
+
+    /// Exclusive selected-branch suffix in ancestry order. Stale/foreign
+    /// stamps and missing ancestry are refused before copying any entry.
+    /// The legacy file-order cursor is deliberately separate.
+    pub fn getActiveEntriesSinceCheckpoint(self: *const AgentSession, allocator: Allocator, checkpoint: ActiveHistoryCheckpoint) !History {
+        if (self.running) return error.AgentBusy;
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        if (stamp != checkpoint.stamp) return error.StaleActiveHistoryCheckpoint;
+        const session = &self.store.session;
+        const count = try activeHistorySuffixCount(session, checkpoint);
+        return History.snapshot(allocator, session, .{ .active_suffix = count });
+    }
+
     /// Caller owns the result. Only active ancestry, in context order. Does
     /// not include system prompts or transport-only replay repairs.
     pub fn getMessages(self: *AgentSession, allocator: Allocator) !History {
@@ -1791,6 +2011,10 @@ pub const AgentSession = struct {
     }
 
     fn observeCommitted(self: *AgentSession, change: NativeSessionChange) void {
+        switch (change) {
+            .created, .cloned, .forked, .switched, .imported, .compacted, .tree_moved => self.history_selection_stamp = null,
+            else => {},
+        }
         const extension = self.native_extension orelse return;
         const callback = extension.observe_session orelse return;
         // Trusted observers may observe, not nest session-mutating operations.
@@ -2067,6 +2291,48 @@ pub const AgentSession = struct {
         return TreeNavigation.plan(allocator, &self.store.session, entry_id);
     }
 
+    /// Prepare the existing navigation preview, bound to the exact
+    /// structural selection and owner. Ordinary preview stays unbound.
+    pub fn prepareTreeNavigation(self: *AgentSession, allocator: Allocator, entry_id: []const u8) !PreparedTreeNavigation {
+        try self.ensureSwitchable();
+        const session = &self.store.session;
+        const inputs = try PreparedTreeInputs.inspect(session, entry_id);
+        var review = try TreeNavigation.plan(allocator, session, entry_id);
+        errdefer review.deinit();
+        const origin = try self.checkpointActiveHistory();
+        return .{
+            .preview = review,
+            .origin = origin,
+            .origin_sequence = session.next_seq,
+            .target_ordinal = inputs.target,
+        };
+    }
+
+    /// Apply only the exact reviewed structural action. Stale views and
+    /// altered review fields are refused; no draft is submitted.
+    pub fn commitPreparedTreeNavigation(self: *AgentSession, prepared: *const PreparedTreeNavigation) !void {
+        try self.ensureSwitchable();
+        const stamp = self.history_selection_stamp orelse return error.StalePreparedTreeNavigation;
+        if (stamp != prepared.origin.stamp) return error.StalePreparedTreeNavigation;
+
+        const session = &self.store.session;
+        if (session.entries.items.len != prepared.origin.rows_before or session.next_seq != prepared.origin_sequence or
+            prepared.target_ordinal >= session.entries.items.len)
+            return error.StalePreparedTreeNavigation;
+        const physical = &session.entries.items[prepared.target_ordinal];
+        if (prepared.preview.target_id.len > PreparedTreeInputs.max_identifier_bytes or
+            !std.mem.eql(u8, physical.id, prepared.preview.target_id))
+            return error.StalePreparedTreeNavigation;
+        const inputs = try PreparedTreeInputs.inspect(session, physical.id);
+        if (inputs.active != prepared.origin.ordinal or inputs.target != prepared.target_ordinal)
+            return error.StalePreparedTreeNavigation;
+
+        var canonical = try TreeNavigation.plan(self.gpa, session, physical.id);
+        defer canonical.deinit();
+        if (!canonical.matchesReview(&prepared.preview)) return error.StalePreparedTreeNavigation;
+        try self.applyTreeNavigation(&canonical);
+    }
+
     /// Recompute the plan and persist the new branch position. A user
     /// or custom target becomes an unsent draft, *not* model input.
     /// No model call or branch summary. Only an explicitly declared trusted
@@ -2074,9 +2340,14 @@ pub const AgentSession = struct {
     pub fn navigateTree(self: *AgentSession, allocator: Allocator, entry_id: []const u8) !TreeNavigation {
         var move = try self.previewTreeNavigation(allocator, entry_id);
         errdefer move.deinit();
+        try self.applyTreeNavigation(&move);
+        return move;
+    }
+
+    fn applyTreeNavigation(self: *AgentSession, move: *const TreeNavigation) !void {
         const changed = if (move.new_leaf) |next| blk: {
             const different = if (move.previous_leaf) |old| !std.mem.eql(u8, old, next) else true;
-            if (move.editor_text == null and !different) return move;
+            if (move.editor_text == null and !different) return;
             try self.store.selectLeaf(self.io, next);
             break :blk different;
         } else blk: {
@@ -2084,7 +2355,6 @@ pub const AgentSession = struct {
             break :blk move.previous_leaf != null;
         };
         if (changed) self.observeCommitted(.tree_moved);
-        return move;
     }
 
     /// Start a new tree with a generated ID. The client, working directory
@@ -2100,6 +2370,33 @@ pub const AgentSession = struct {
         try self.ensureSwitchable();
         try self.store.switchTo(self.io, .clone);
         self.observeCommitted(.cloned);
+    }
+
+    /// Select a new copy of only one owned ancestry. The active branch and
+    /// an exact entry even at the current physical tip are distinct choices.
+    /// Empty is explicit. Existing storage settings and the client stay.
+    pub fn copyBranch(self: *AgentSession, selection: BranchCopySelection) !void {
+        try self.ensureSwitchable();
+        const plan: struct {
+            tip: ?[]const u8,
+            destination: agent.session.Store.Destination,
+            event: NativeSessionChange,
+        } = switch (selection) {
+            .active => .{
+                .tip = self.store.session.lastEntryId() orelse return error.EmptySession,
+                .destination = .clone_active,
+                .event = .cloned,
+            },
+            .inclusive_entry => |id| .{
+                .tip = id,
+                .destination = .{ .branch = id },
+                .event = .forked,
+            },
+            .empty_root => .{ .tip = null, .destination = .{ .branch = null }, .event = .forked },
+        };
+        try boundBranchCopy(&self.store.session, plan.tip);
+        try self.store.switchTo(self.io, plan.destination);
+        self.observeCommitted(plan.event);
     }
 
     /// Copy ancestors up to (but not including) the selected user message.
@@ -2147,7 +2444,12 @@ pub const AgentSession = struct {
         const changed = !std.mem.eql(u8, self.store.session.id, next.session.id);
         self.store.deinit();
         self.store = next;
-        if (changed) self.observeCommitted(.switched);
+        if (changed) {
+            self.observeCommitted(.switched);
+        } else {
+            // A same-ID reopen still replaced the owned tree.
+            self.history_selection_stamp = null;
+        }
     }
 
     /// Switch to a copy with a generated ID. This never calls the model
@@ -2860,6 +3162,149 @@ test "typed history outlives compact, fork, clone and session replacement withou
     try std.testing.expectEqualStrings("draft", before.entries[2].label.?);
     try std.testing.expectEqualStrings("testing", before.entries[1].model.?);
     try std.testing.expectEqualStrings("m2", before.entries[2].parent_id.?);
+}
+
+test "SDK bounded branch copy keeps active, inclusive non-user and explicit root selections distinct" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Tape = struct {
+        events: [8]NativeSessionChange = undefined,
+        count: usize = 0,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn committed(raw: ?*anyopaque, event: NativeSessionChange) void {
+            const tape: *@This() = @ptrCast(@alignCast(raw.?));
+            if (tape.count < tape.events.len) tape.events[tape.count] = event;
+            tape.count += 1;
+        }
+
+        fn seed(owner: *AgentSession) !void {
+            const tree = &owner.store.session;
+            const root_id = try tree.appendMessage(null, "user", "shared", null, null);
+            const left_id = try tree.appendMessage(root_id, "assistant", "left answer", null, null);
+            _ = try tree.appendMessage(root_id, "assistant", "right sibling", null, null);
+            _ = try tree.appendMessage(left_id, "user", "later left draft", null, null);
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var events: Tape = .{};
+    const options: Options = .{
+        .client = mock.client(),
+        .id = "owned-selected-copy",
+        .native_extension = .{
+            .id = "copy.fixture",
+            .manifest = "{\"id\":\"copy.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = &events,
+            .receive = Tape.lifecycle,
+            .observe_session = Tape.committed,
+        },
+    };
+    var active = try createAgentSession(a, t.io, options);
+    defer active.deinit();
+    try Tape.seed(&active);
+    var prior = try active.getEntries(a);
+    defer prior.deinit();
+    try active.copyBranch(.active);
+    var current = try active.getMessages(a);
+    defer current.deinit();
+    try t.expectEqual(@as(usize, 3), current.entries.len);
+    try t.expectEqualStrings("m4", current.leaf.?);
+    try t.expectEqualStrings("m1", current.entries[1].parent_id.?);
+    try t.expectEqualStrings("m2", current.entries[2].parent_id.?);
+    try t.expect(active.store.session.entry("m3") == null);
+    try t.expectEqualStrings("right sibling", prior.entries[2].content);
+
+    var explicit = try createAgentSession(a, t.io, options);
+    defer explicit.deinit();
+    try Tape.seed(&explicit);
+    try explicit.copyBranch(.{ .inclusive_entry = "m3" });
+    var copied_branch = try explicit.getMessages(a);
+    defer copied_branch.deinit();
+    try t.expectEqual(@as(usize, 2), copied_branch.entries.len);
+    try t.expectEqualStrings("m3", copied_branch.leaf.?);
+    try t.expectEqualStrings("right sibling", copied_branch.entries[1].content);
+    try t.expectEqualStrings("m1", copied_branch.entries[1].parent_id.?);
+    try t.expect(explicit.store.session.entry("m2") == null and explicit.store.session.entry("m4") == null);
+
+    var legacy = try createAgentSession(a, t.io, options);
+    defer legacy.deinit();
+    try Tape.seed(&legacy);
+    try legacy.cloneSession();
+    try t.expectEqual(@as(usize, 4), try legacy.getEntryCount());
+    try t.expect(legacy.store.session.entry("m3") != null);
+    try t.expectError(error.NotUserMessage, legacy.forkBefore(a, "m3"));
+    const draft = try legacy.forkBefore(a, "m4");
+    defer a.free(draft);
+    try t.expectEqualStrings("later left draft", draft);
+    try t.expectEqualStrings("m2", legacy.state().active_leaf.?);
+    var move = try legacy.navigateTree(a, "m1");
+    defer move.deinit();
+    try t.expect(move.new_leaf == null and (try legacy.getEntryCount()) == 2);
+    try t.expectError(error.EmptySession, legacy.copyBranch(.active));
+    try legacy.copyBranch(.empty_root);
+    try t.expect(legacy.state().active_leaf == null);
+    try t.expectEqual(@as(usize, 0), try legacy.getEntryCount());
+    try t.expectEqual(@as(usize, 6), events.count);
+    try t.expectEqualSlices(NativeSessionChange, &.{ .cloned, .forked, .cloned, .forked, .tree_moved, .forked }, events.events[0..events.count]);
+    try t.expect(mock.index == 0 and active.store.path == null and explicit.store.path == null and legacy.store.path == null);
+}
+
+test "SDK bounded branch copy refuses unknown, busy, queued and unallocatable copies before replacing the owner" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var failures = t.FailingAllocator.init(a, .{});
+    var owner = try createAgentSession(failures.allocator(), t.io, .{ .client = mock.client(), .id = "copy-refusal-owner" });
+    defer owner.deinit();
+    const stored = &owner.store.session;
+    _ = try stored.appendMessage(null, "user", "original root", null, null);
+    _ = try stored.appendMessage("m1", "assistant", "inclusive answer", null, null);
+    _ = try stored.appendMessage("m1", "assistant", "separate sibling", null, null);
+    _ = try stored.appendMessage("m2", "user", "tip remains", null, null);
+
+    const original = try stored.toJsonl(a);
+    defer a.free(original);
+    try t.expectError(error.UnknownEntry, owner.copyBranch(.{ .inclusive_entry = "" }));
+    try t.expectError(error.UnknownEntry, owner.copyBranch(.{ .inclusive_entry = "../not-an-owned-entry" }));
+    {
+        owner.running = true;
+        defer owner.running = false;
+        owner.queue.begin(3);
+        defer owner.queue.finish();
+        try owner.followUp("pending");
+        try t.expectError(error.AgentBusy, owner.copyBranch(.{ .inclusive_entry = "m2" }));
+    }
+    try t.expectEqual(@as(usize, 1), owner.pending());
+    try t.expectError(error.PendingMessages, owner.copyBranch(.{ .inclusive_entry = "m2" }));
+    try owner.clearQueue();
+    {
+        const fail_index = failures.fail_index;
+        failures.fail_index = failures.alloc_index;
+        defer failures.fail_index = fail_index;
+        try t.expectError(error.OutOfMemory, owner.copyBranch(.{ .inclusive_entry = "m2" }));
+    }
+    try t.expect(failures.has_induced_failure);
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(original, after);
+    try t.expectEqualStrings("m4", owner.state().active_leaf.?);
+    try t.expectEqualStrings("separate sibling", stored.entry("m3").?.content);
+
+    const oversize = try a.alloc(u8, max_branch_copy_bytes + 1);
+    defer a.free(oversize);
+    @memset(oversize, 'x');
+    _ = try stored.appendMessage(null, "user", oversize, null, null);
+    try t.expectError(error.BranchCopyLimit, owner.copyBranch(.active));
+    try t.expectEqualStrings("m5", owner.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 5), try owner.getEntryCount());
+    try owner.copyBranch(.{ .inclusive_entry = "m2" });
+    try t.expectEqualStrings("m2", owner.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 2), try owner.getEntryCount());
+    try t.expect(stored.entry("m3") == null and stored.entry("m5") == null);
+    try t.expect(mock.index == 0 and owner.store.path == null);
 }
 
 test "embedded lifecycle blocks reentrancy and crossing queues" {
@@ -5008,6 +5453,167 @@ test "Pi tree navigation keeps inactive branches, returns owned drafts and isola
     try t.expectEqual(7, try reopened.getEntryCount());
 }
 
+test "SDK prepared navigation keeps true noops and failed reviews from moving sibling branches" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Events = struct {
+        moves: usize = 0,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn changed(raw: ?*anyopaque, event: NativeSessionChange) void {
+            const marks: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event == .tree_moved) marks.moves += 1;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var marked: Events = .{};
+    var failures = t.FailingAllocator.init(a, .{});
+    var owner = try createAgentSession(failures.allocator(), t.io, .{
+        .client = mock.client(),
+        .id = "prepared-current-noop",
+        .native_extension = .{
+            .id = "tree.fixture",
+            .manifest = "{\"id\":\"tree.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = &marked,
+            .receive = Events.lifecycle,
+            .observe_session = Events.changed,
+        },
+    });
+    defer owner.deinit();
+    const stored = &owner.store.session;
+    _ = try stored.appendMessage(null, "user", "shared", null, null);
+    _ = try stored.appendMessage("m1", "assistant", "left", null, null);
+    _ = try stored.appendMessage("m1", "assistant", "right", null, null);
+    _ = try stored.appendMessage("m2", "user", "inactive left draft", null, null);
+    try owner.selectLeaf("m2");
+    marked.moves = 0;
+
+    var no_change = try owner.prepareTreeNavigation(a, "m2");
+    defer no_change.deinit();
+    const checkpoint = try owner.checkpointActiveHistory();
+    try t.expectEqualDeep(checkpoint, no_change.origin);
+    try t.expect(no_change.preview.editor_text == null and no_change.preview.leaving_ids.len == 0);
+    try owner.selectLeaf("m2");
+    try t.expectError(error.UnknownEntry, owner.prepareTreeNavigation(a, "missing"));
+    try t.expectError(error.UnknownEntry, owner.selectLeaf("missing"));
+    const too_long = try a.alloc(u8, PreparedTreeInputs.max_identifier_bytes + 1);
+    defer a.free(too_long);
+    @memset(too_long, 'x');
+    try t.expectError(error.PreparedTreeNavigationLimit, owner.prepareTreeNavigation(a, too_long));
+    stored.dirty = false;
+    try owner.commitPreparedTreeNavigation(&no_change);
+    try owner.commitPreparedTreeNavigation(&no_change);
+    try t.expect(!stored.dirty and marked.moves == 0);
+    var legacy = try owner.navigateTree(a, "m2");
+    defer legacy.deinit();
+    try t.expect(!stored.dirty and marked.moves == 0);
+    try t.expect(legacy.matchesReview(&no_change.preview));
+
+    var choice = try owner.prepareTreeNavigation(a, "m3");
+    defer choice.deinit();
+    try t.expectEqual(@as(usize, 1), choice.preview.leaving_ids.len);
+    try t.expectEqualStrings("m2", choice.preview.leaving_ids[0]);
+    const original_json = try stored.toJsonl(a);
+    defer a.free(original_json);
+    {
+        const actual_destination = choice.preview.new_leaf;
+        choice.preview.new_leaf = "m4";
+        defer choice.preview.new_leaf = actual_destination;
+        try t.expectError(error.StalePreparedTreeNavigation, owner.commitPreparedTreeNavigation(&choice));
+    }
+    {
+        const failure_after = failures.fail_index;
+        failures.fail_index = failures.alloc_index;
+        defer failures.fail_index = failure_after;
+        try t.expectError(error.OutOfMemory, owner.commitPreparedTreeNavigation(&choice));
+    }
+    try t.expect(failures.has_induced_failure and marked.moves == 0 and !stored.dirty);
+    const after_failure = try stored.toJsonl(a);
+    defer a.free(after_failure);
+    try t.expectEqualStrings(original_json, after_failure);
+    try t.expectEqualStrings("m2", owner.state().active_leaf.?);
+
+    try owner.commitPreparedTreeNavigation(&choice);
+    try t.expectEqualStrings("m3", owner.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 1), marked.moves);
+    try t.expectEqual(@as(usize, 4), try owner.getEntryCount());
+    try t.expectEqualStrings("inactive left draft", stored.entry("m4").?.content);
+    try t.expectError(error.StalePreparedTreeNavigation, owner.commitPreparedTreeNavigation(&choice));
+    try t.expect(mock.index == 0 and owner.store.path == null);
+}
+
+test "SDK prepared navigation refuses foreign, reselected and replaced trees using the existing history owner" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Seed = struct {
+        fn branch(owner: *AgentSession, original_root: []const u8) !void {
+            const stored = &owner.store.session;
+            _ = try stored.appendMessage(null, "user", original_root, null, null);
+            _ = try stored.appendMessage("m1", "assistant", "common left", null, null);
+            _ = try stored.appendMessage("m1", "assistant", "right sibling", null, null);
+            try owner.selectLeaf("m2");
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var failures = t.FailingAllocator.init(a, .{});
+    var first = try createAgentSession(failures.allocator(), t.io, .{ .client = mock.client(), .id = "same-prepared-owner-label" });
+    defer first.deinit();
+    var foreign = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-prepared-owner-label" });
+    defer foreign.deinit();
+    try Seed.branch(&first, "owned root draft");
+    try Seed.branch(&foreign, "another owner's draft");
+    _ = try foreign.checkpointActiveHistory();
+    var stale = try first.prepareTreeNavigation(a, "m1");
+    defer stale.deinit();
+    try t.expectEqualStrings("owned root draft", stale.preview.editor_text.?);
+    try t.expect(stale.preview.new_leaf == null);
+    try t.expectError(error.StalePreparedTreeNavigation, foreign.commitPreparedTreeNavigation(&stale));
+    try t.expectEqualStrings("m2", foreign.state().active_leaf.?);
+
+    try first.selectLeaf("m3");
+    try first.selectLeaf("m2");
+    {
+        const failure_after = failures.fail_index;
+        failures.fail_index = failures.alloc_index;
+        defer failures.fail_index = failure_after;
+        try t.expectError(error.StalePreparedTreeNavigation, first.commitPreparedTreeNavigation(&stale));
+    }
+    try t.expect(!failures.has_induced_failure);
+    var before_swap = try first.prepareTreeNavigation(a, "m1");
+    defer before_swap.deinit();
+    try first.cloneSession();
+    try t.expectEqual(@as(usize, 3), try first.getEntryCount());
+    try t.expectEqualStrings("m2", first.state().active_leaf.?);
+    try t.expectError(error.StalePreparedTreeNavigation, first.commitPreparedTreeNavigation(&before_swap));
+
+    var before_retry = try first.prepareTreeNavigation(a, "m1");
+    defer before_retry.deinit();
+    const stored = &first.store.session;
+    const pending = stored.beforeInput();
+    _ = try stored.appendMessage(stored.lastEntryId(), "user", "unaccepted input", null, null);
+    stored.discardRejectedInput(pending);
+    try t.expectEqual(before_retry.origin.rows_before, stored.entries.items.len);
+    try t.expectEqual(before_retry.origin.stamp, (try first.checkpointActiveHistory()).stamp);
+    try t.expectError(error.StalePreparedTreeNavigation, first.commitPreparedTreeNavigation(&before_retry));
+
+    var before_copy = try first.prepareTreeNavigation(a, "m1");
+    defer before_copy.deinit();
+    try first.copyBranch(.active);
+    try t.expectEqualStrings("m2", first.state().active_leaf.?);
+    try t.expect(stored.entry("m3") == null);
+    try t.expectError(error.StalePreparedTreeNavigation, first.commitPreparedTreeNavigation(&before_copy));
+    var root = try first.prepareTreeNavigation(a, "m1");
+    defer root.deinit();
+    try first.commitPreparedTreeNavigation(&root);
+    try t.expect(first.state().active_leaf == null);
+    try t.expectEqual(@as(usize, 2), try first.getEntryCount());
+    try t.expectEqualStrings("owned root draft", root.preview.editor_text.?);
+    try t.expect(mock.index == 0 and first.store.path == null and foreign.store.path == null);
+}
+
 test "tree plans distinguish compacted context from drafts on allocation failure" {
     const Exercise = struct {
         fn run(a: Allocator) !void {
@@ -5776,6 +6382,107 @@ test "SDK original live usage keeps bounded missing receipts separate from exact
     invalid.parent_id = "unowned";
     try t.expectError(error.InvalidSession, stored.append(invalid));
     try t.expectEqualDeep(exceeded, try live.originalActiveUsageEvidence());
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK active history checkpoint rejects foreign and reselected branches before copying" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-checkpoint-id" });
+    defer live.deinit();
+    var other = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-checkpoint-id" });
+    defer other.deinit();
+    const root = try live.store.session.appendMessage(null, "user", "common", null, null);
+    const other_root = try other.store.session.appendMessage(null, "user", "different owner", null, null);
+    try t.expectEqualStrings(root, other_root);
+    _ = try other.checkpointActiveHistory();
+
+    const hidden = try live.store.session.appendMessage(root, "assistant", "inactive payload", null, null);
+    try live.selectLeaf(root);
+    const origin = try live.checkpointActiveHistory();
+    const chosen = try live.store.session.appendMessage(root, "assistant", "selected payload", null, null);
+    const next = try live.store.session.appendMessage(chosen, "user", "new selected input", null, null);
+    const before = try live.store.session.toJsonl(a);
+    defer a.free(before);
+    var selected = try live.getActiveEntriesSinceCheckpoint(a, origin);
+    defer selected.deinit();
+    try t.expectEqual(@as(usize, 2), selected.entries.len);
+    try t.expectEqualStrings(chosen, selected.entries[0].id);
+    try t.expectEqualStrings(root, selected.entries[0].parent_id.?);
+    try t.expectEqualStrings("selected payload", selected.entries[0].content);
+    try t.expectEqualStrings(next, selected.entries[1].id);
+    try t.expectEqualStrings(chosen, selected.entries[1].parent_id.?);
+    var legacy = try live.getEntriesSince(a, root);
+    defer legacy.deinit();
+    try t.expectEqual(@as(usize, 3), legacy.entries.len);
+    try t.expectEqualStrings("inactive payload", legacy.entries[0].content);
+    const after = try live.store.session.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+
+    var refuse_all = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.StaleActiveHistoryCheckpoint, other.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), origin));
+    const current = try live.checkpointActiveHistory();
+    try live.selectLeaf(next);
+    try t.expectError(error.UnknownEntry, live.selectLeaf("missing"));
+    var same = try live.getActiveEntriesSinceCheckpoint(a, current);
+    defer same.deinit();
+    try t.expectEqual(@as(usize, 0), same.entries.len);
+    try live.selectLeaf(hidden);
+    // The old root is also an ancestor of this sibling. Exact lineage
+    // generation, not the shared ordinal, refuses the checkpoint.
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), origin));
+    try live.selectLeaf(next);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), current));
+    try t.expectEqualStrings("selected payload", selected.entries[0].content);
+    try t.expect(mock.index == 0 and live.store.path == null and other.store.path == null);
+}
+
+test "SDK active history checkpoint rejects projected roots and never treats replacement as continuation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "projection-checkpoint" });
+    defer live.deinit();
+
+    const empty = try live.checkpointActiveHistory();
+    var cursor: ?[]const u8 = null;
+    for ([_][]const u8{ "one", "two", "three", "four" }) |content| {
+        cursor = try live.store.session.appendMessage(cursor, "user", content, null, null);
+    }
+    var filled = try live.getActiveEntriesSinceCheckpoint(a, empty);
+    defer filled.deinit();
+    try t.expectEqual(@as(usize, 4), filled.entries.len);
+    try t.expectEqualStrings("one", filled.entries[0].content);
+    const before_compaction = try live.checkpointActiveHistory();
+    // The engine may compact internally without the SDK transition hook.
+    try agent.compaction.compact(&live.store.session, .{ .keep_recent = 2 });
+    var refuse_all = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), empty));
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), before_compaction));
+    const fresh = try live.checkpointActiveHistory();
+    _ = try live.store.session.appendMessage(live.store.session.lastEntryId(), "assistant", "new clean suffix", null, null);
+    var resumed = try live.getActiveEntriesSinceCheckpoint(a, fresh);
+    defer resumed.deinit();
+    try t.expectEqual(@as(usize, 1), resumed.entries.len);
+    try t.expectEqualStrings("new clean suffix", resumed.entries[0].content);
+    try live.newSession();
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), fresh));
+    const new_root = try live.checkpointActiveHistory();
+    cursor = null;
+    for (0..AgentSession.max_active_history_checkpoint_rows + 1) |_| {
+        cursor = try live.store.session.appendMessage(cursor, "user", "x", null, null);
+    }
+    try t.expectError(error.ActiveHistoryCheckpointTooManyRows, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), new_root));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.checkpointActiveHistory());
+        try t.expectError(error.AgentBusy, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), new_root));
+    }
     try t.expect(mock.index == 0 and live.store.path == null);
 }
 
