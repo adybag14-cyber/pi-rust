@@ -8,12 +8,16 @@ pub const Provider = enum {
     google,
     mock,
     deepseek,
+    mistral,
+    groq,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
         if (std.mem.eql(u8, s, "anthropic")) return .anthropic;
         if (std.mem.eql(u8, s, "google") or std.mem.eql(u8, s, "gemini")) return .google;
         if (std.mem.eql(u8, s, "deepseek")) return .deepseek;
+        if (std.mem.eql(u8, s, "mistral")) return .mistral;
+        if (std.mem.eql(u8, s, "groq")) return .groq;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -24,8 +28,16 @@ pub const Provider = enum {
             .anthropic => "anthropic",
             .google => "google",
             .deepseek => "deepseek",
+            .mistral => "mistral",
+            .groq => "groq",
             .mock => "mock",
         };
+    }
+
+    /// New first-party chat clients must opt in and use only their own
+    /// ambient credential. This does not describe generic custom endpoints.
+    pub fn scopedTextChat(self: Provider) bool {
+        return self == .deepseek or self == .mistral or self == .groq;
     }
 };
 
@@ -58,6 +70,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .mock, .id = "mock", .display = "Mock (scripted)" },
     .{ .provider = .deepseek, .id = "deepseek-flash", .display = "DeepSeek Flash" },
     .{ .provider = .deepseek, .id = "deepseek-v4-pro", .display = "DeepSeek V4 Pro" },
+    .{ .provider = .mistral, .id = "mistral-small-latest", .display = "Mistral Small (text route)" },
+    .{ .provider = .groq, .id = "openai/gpt-oss-20b", .display = "GPT-OSS 20B (Groq text route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -65,12 +79,14 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
     if (explicit) |k| return k;
     // The new first-party route never takes an ambient generic or other
     // provider's key. Explicit CLI credentials remain explicit.
-    if (provider != .deepseek) if (environ.get(config.ENV_API_KEY)) |k| return k;
+    if (!provider.scopedTextChat()) if (environ.get(config.ENV_API_KEY)) |k| return k;
     return switch (provider) {
         .openai => environ.get(config.ENV_OPENAI_KEY),
         .anthropic => environ.get(config.ENV_ANTHROPIC_KEY),
         .google => environ.get(config.ENV_GOOGLE_KEY) orelse environ.get(config.ENV_GEMINI_KEY),
         .deepseek => environ.get(config.ENV_DEEPSEEK_KEY),
+        .mistral => environ.get(config.ENV_MISTRAL_KEY),
+        .groq => environ.get(config.ENV_GROQ_KEY),
         .mock => null,
     };
 }
@@ -95,6 +111,8 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .anthropic => "claude-sonnet-4-20250514",
         .google => "gemini-2.0-flash",
         .deepseek => "deepseek-flash",
+        .mistral => "mistral-small-latest",
+        .groq => "openai/gpt-oss-20b",
         .mock => "mock",
     };
 }
@@ -105,6 +123,8 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .anthropic => "https://api.anthropic.com",
         .google => "https://generativelanguage.googleapis.com/v1beta",
         .deepseek => "https://api.deepseek.com",
+        .mistral => "https://api.mistral.ai/openai/v1",
+        .groq => "https://api.groq.com/openai/v1",
         .mock => "",
     };
 }
@@ -138,4 +158,22 @@ test "resolveApiKey prefers explicit" {
     defer env.deinit();
     const k = resolveApiKey(.openai, "sk-test", &env);
     try std.testing.expectEqualStrings("sk-test", k.?);
+}
+
+test "scoped Mistral and Groq text routes use only their corresponding ambient key" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "dummy");
+    try env.put(config.ENV_OPENAI_KEY, "NOT-A-KEY");
+    try t.expect(resolveApiKey(.mistral, null, &env) == null);
+    try t.expect(resolveApiKey(.groq, null, &env) == null);
+    try env.put(config.ENV_MISTRAL_KEY, "test-key");
+    try t.expectEqualStrings("test-key", resolveApiKey(.mistral, null, &env).?);
+    try t.expect(resolveApiKey(.groq, null, &env) == null);
+    try env.put(config.ENV_GROQ_KEY, "does-not-leak");
+    try t.expectEqualStrings("does-not-leak", resolveApiKey(.groq, null, &env).?);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expectEqualStrings("https://api.mistral.ai/openai/v1", defaultBaseUrl(.mistral));
+    try t.expectEqualStrings("https://api.groq.com/openai/v1", defaultBaseUrl(.groq));
 }

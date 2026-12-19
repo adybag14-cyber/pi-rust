@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_request_deadline_does_not_retry_or_save_an_incomplete_turn", deadline },
     .{ "test_profile_provider_attempt_deadline_precedes_project_but_not_cli", profileDeadline },
     .{ "test_explicit_deepseek_text_route_confines_credentials_and_keeps_custom_catalogs", deepseekText },
+    .{ "test_named_mistral_and_groq_text_routes_isolate_auth_and_preserve_model_ids", scopedTextRoutes },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
@@ -395,4 +396,71 @@ fn openAiResponses(ctx: *Case) !void {
     try std.testing.expect(inputs.len >= 2);
     try std.testing.expectEqualStrings("function_call", try Case.text(inputs[inputs.len - 2], "type"));
     try ctx.expectJson("{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"offline fixture\"}", inputs[inputs.len - 1]);
+}
+
+fn scopedTextRoutes(ctx: *Case) !void {
+    const t = std.testing;
+    try ctx.env.put("PI_API_KEY", "dummy-value-not-a-credential");
+    try ctx.env.put("OPENAI_API_KEY", "dummy");
+    const success: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"collected scoped reply\"},\"finish_reason\":\"stop\"}]}" };
+    const streamed = try @import("wire_stream_cases.zig").stream(ctx, &.{
+        "{\"choices\":[{\"delta\":{\"content\":\"streamed scoped reply\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]",
+    });
+    const emitted: Endpoint.Reply = .{ .body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"one\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"not-written.txt\\\",\\\"content\\\":\\\"synthetic\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}" };
+    for ([_]struct { provider: []const u8, key: []const u8, model: []const u8 }{
+        .{ .provider = "mistral", .key = "MISTRAL_API_KEY", .model = "mistral-small-latest" },
+        .{ .provider = "groq", .key = "GROQ_API_KEY", .model = "openai/gpt-oss-20b" },
+    }) |spec| {
+        const auth = &.{ "auth", "check", "--provider", spec.provider, "--model", spec.model, "--json" };
+        const missing = try ctx.pi(auth, .{ .mock = false, .success = false });
+        try Case.contains(missing.stdout, "credentials_not_configured");
+        try Case.absent(missing.stdout, "dummy");
+        try ctx.env.put(spec.key, "NOT-A-KEY");
+        const present = try ctx.pi(auth, .{ .mock = false });
+        try Case.contains(present.stdout, "\"status\":\"ready\"");
+        try Case.absent(present.stdout, "NOT-A-KEY");
+        try Case.absent(present.stderr, "NOT-A-KEY");
+
+        var fixture: Endpoint = undefined;
+        const url = try fixture.create(ctx, &.{ success, streamed, emitted, success });
+        defer fixture.destroy();
+        const common: []const []const u8 = &.{ "--provider", spec.provider, "--model", spec.model, "--base-url", url, "--no-session", "--no-tools" };
+        const implicit = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "no ambient custom key" } }), .{ .mock = false, .success = false });
+        try Case.contains(implicit.stderr, "CustomBaseRequiresExplicitKey");
+        const valid = try concat(ctx, &.{ common, &.{ "--api-key", "test-key" } });
+        const rejected_api = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--api", "openai-responses", "-p", "bad api" } }), .{ .mock = false, .success = false });
+        try Case.contains(rejected_api.stderr, "ProviderTextRequiresChatCompletions");
+        const rejected_thinking = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--thinking", "high", "-p", "bad thinking" } }), .{ .mock = false, .success = false });
+        try Case.contains(rejected_thinking.stderr, "ProviderTextRequiresThinkingOff");
+        const a = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--max-output-tokens", "77", "-p", "plain" } }), .{ .mock = false });
+        const b = try ctx.pi(try concat(ctx, &.{ valid, &.{ "--stream", "-p", "stream" } }), .{ .mock = false });
+        const c = try ctx.pi(try concat(ctx, &.{ valid, &.{ "-p", "inert tool" } }), .{ .mock = false, .success = false });
+        try Case.contains(a.stdout, "collected scoped reply");
+        try Case.contains(b.stdout, "streamed scoped reply");
+        try Case.contains(c.stderr, "ProviderUnexpectedToolCall");
+        try t.expect(!(try ctx.exists("not-written.txt")));
+
+        // A custom descriptor previously named after this provider is not
+        // shadowed or silently upgraded into a first-party credential path.
+        const descriptor = try std.fmt.allocPrint(ctx.a, "{{\"providers\":{{\"{s}\":{{\"baseUrl\":\"{s}\",\"api\":\"openai-completions\",\"models\":[{{\"id\":\"custom-fixture\"}}]}}}}}}", .{ spec.provider, url });
+        try ctx.write("text-route-existing.json", descriptor);
+        const legacy = try ctx.pi(&.{ "--provider", spec.provider, "--models-file", "text-route-existing.json", "--model", "custom-fixture", "--api-key", "test-key", "--no-tools", "--no-session", "-p", "custom" }, .{ .mock = false });
+        try Case.contains(legacy.stdout, "collected scoped reply");
+
+        const posts = try fixture.finish();
+        try t.expectEqual(@as(usize, 4), posts.len);
+        for (posts, 0..) |record, index| {
+            try t.expectEqualStrings("/chat/completions", record.target);
+            try t.expectEqualStrings("Bearer test-key", record.header("authorization") orelse return error.MissingHeader);
+            try t.expectEqualStrings(if (index == 3) "custom-fixture" else spec.model, try Case.text(record.body, "model"));
+            try Case.absent(record.target, "test-key");
+            try Case.absent(record.bytes, "test-key");
+            try Case.absent(record.bytes, "NOT-A-KEY");
+        }
+        try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, "max_tokens"));
+        try t.expect(try Case.truth(posts[1].body, "stream"));
+        try t.expect(posts[1].body.object.get("stream_options") == null and posts[1].body.object.get("tools") == null);
+        _ = ctx.env.swapRemove(spec.key);
+    }
 }

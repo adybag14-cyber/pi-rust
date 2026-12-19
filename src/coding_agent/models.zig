@@ -224,10 +224,10 @@ pub fn validateBase(url: []const u8) !void {
 
 fn parseEndpoint(provider: []const u8, obj: Value) !Endpoint {
     if (provider.len == 0 or provider.len > 64) return error.InvalidCustomProvider;
-    // Honor a user's previously valid, explicitly selected local descriptor
-    // named "deepseek". That descriptor still has the custom endpoint rules.
+    // Preserve pre-existing custom descriptors with these first-party
+    // names. They still require explicit selection and a dedicated key.
     if (ai.Provider.fromString(provider)) |built_in| {
-        if (built_in != .deepseek) return error.InvalidCustomProvider;
+        if (!built_in.scopedTextChat()) return error.InvalidCustomProvider;
     }
     for (provider) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidCustomProvider;
     const base = try field(obj, "baseUrl");
@@ -261,8 +261,8 @@ pub const Catalog = struct {
             .provider = model.provider.name(),
             .id = model.id,
             .name = model.display,
-            .input = if (model.provider == .deepseek) &.{"text"} else null,
-            .reasoning = if (model.provider == .deepseek) false else null,
+            .input = if (model.provider.scopedTextChat()) &.{"text"} else null,
+            .reasoning = if (model.provider.scopedTextChat()) false else null,
         });
         // Preserve the native preset order and older explicit defaults,
         // then append all additional chat IDs from the pinned Pi release.
@@ -290,7 +290,8 @@ pub const Catalog = struct {
                 const provider = item.key_ptr.*;
                 const obj = item.value_ptr.*;
                 const endpoint = try parseEndpoint(provider, obj);
-                if (eq(provider, "deepseek")) {
+                const registered = ai.Provider.fromString(provider);
+                if (registered != null and registered.?.scopedTextChat()) {
                     var index: usize = 0;
                     while (index < list.items.len) {
                         if (eq(list.items[index].provider, provider)) {
@@ -327,6 +328,13 @@ pub const Catalog = struct {
         if (ai.Provider.fromString(name)) |backend| return backend.name();
         if (self.endpointFor(name)) |endpoint| return endpoint.provider;
         return null;
+    }
+
+    /// With an explicit provider, a known full model identifier (which may
+    /// itself have a slash) wins over an apparent provider prefix.
+    pub fn includesModel(self: Catalog, provider: []const u8, full_id: []const u8) bool {
+        for (self.models) |m| if (eq(m.provider, provider) and eq(m.id, full_id)) return true;
+        return false;
     }
 
     /// An embedded slash is a provider prefix only if that provider exists.

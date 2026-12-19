@@ -574,7 +574,7 @@ pub fn printHelp(writer: anytype) !void {
         \\Options:
         \\  -h, --help                 Show help
         \\  -v, --version              Show version
-        \\  --provider <name>          openai | anthropic | google | mock
+        \\  --provider <name>          openai | anthropic | google | deepseek | mistral | groq | mock
         \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               [provider/]ID[:thinking]
         \\  --models <patterns>        Ordered comma-separated cycling patterns
