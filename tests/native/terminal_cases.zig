@@ -17,6 +17,7 @@ pub const cases = .{
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
+    .{ "test_local_fullscreen_markdown_code_indent_reloads_for_later_collected_replies", reloadMarkdownCodeIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
     .{ "test_profile_mermaid_and_explicit_png_defaults_require_confirmation", profileMermaidAndImages },
@@ -24,6 +25,7 @@ pub const cases = .{
     .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_local_fullscreen_output_padding_reload_preserves_last_good_and_project_override", reloadCollectedOutputPad },
+    .{ "test_local_fullscreen_output_padding_decorates_only_eligible_collected_reports", collectedReportPadding },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_native_composer_drawn_caret_remains_presentation_only", drawnCaret },
@@ -65,6 +67,7 @@ pub const cases = .{
     .{ "test_explicit_pi_follow_up_chords_require_literal_review_before_sending", compatibleFollowUpChords },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
+    .{ "test_local_fullscreen_reload_applies_only_later_autocomplete_row_limits", reloadAutocompleteLimit },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
@@ -2058,6 +2061,140 @@ fn reloadCollectedOutputPad(ctx: *Case) !void {
     }
 }
 
+fn expectCollectedReportEnding(output: []const u8, prefix: []const u8, row: []const u8, suffix: []const u8) !void {
+    var plain_buf: [256]u8 = undefined;
+    var crlf_buf: [256]u8 = undefined;
+    const lf = try std.fmt.bufPrint(&plain_buf, "{s}{s}{s}\n", .{ prefix, row, suffix });
+    const crlf = try std.fmt.bufPrint(&crlf_buf, "{s}{s}{s}\r\n", .{ prefix, row, suffix });
+    try std.testing.expect(std.mem.indexOf(u8, output, lf) != null or std.mem.indexOf(u8, output, crlf) != null);
+}
+
+fn expectCollectedReportRow(output: []const u8, row: []const u8, padded: bool) !void {
+    // ConPTY emits screen deltas and can elide trailing cells or split
+    // long rows. Prove the visible leading text there, not raw row endings.
+    const head = row[0..@min(row.len, 85)];
+    var lead_buf: [96]u8 = undefined;
+    const leading = try std.fmt.bufPrint(&lead_buf, " {s}", .{head});
+    if (padded) {
+        try Case.contains(output, leading);
+    } else {
+        try Case.contains(output, head);
+        try Case.absent(output, leading);
+    }
+    if (comptime builtin.os.tag != .windows) {
+        const pad = if (padded) " " else "";
+        try expectCollectedReportEnding(output, pad, row, pad);
+        if (padded) {
+            var duplicate_buf: [96]u8 = undefined;
+            try Case.absent(output, try std.fmt.bufPrint(&duplicate_buf, "  {s}", .{head}));
+        }
+    }
+}
+
+fn collectedReportPadding(ctx: *Case) !void {
+    const archive = "padding-report-owned.jsonl";
+    const source =
+        \\{"type":"header","id":"padding-report-owned","cwd":".","tipId":"m8","next_seq":11}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"first"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"second"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"third"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"fourth"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"user","content":"fifth"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"assistant","content":"sixth"}
+        \\{"type":"message","id":"m7","parentId":"m6","role":"user","content":"seventh"}
+        \\{"type":"message","id":"m8","parentId":"m7","role":"assistant","content":"warm active tail"}
+        \\{"type":"message","id":"m9","parentId":"m7","role":"assistant","content":"padding inactive branch must stay private"}
+        \\{"type":"message","id":"m10","parentId":"m9","role":"custom","content":"padding hidden row must stay private"}
+        \\
+    ;
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const choices = "\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":false}";
+    const no_preference = "{" ++ choices ++ "}";
+    const enabled = "{\"outputPad\":1," ++ choices ++ "}";
+    const project_zero = "{\"outputPad\":0}";
+    const branching = "Branch preview: other branch; retain 7, leave 1, enter 1. Nothing changed.";
+    const active = "Active branch usage evidence: 0/4 eligible rows report usage. Not a bill or a context estimate.";
+    const active_input = "input: unavailable (0/4 observed; 0 ambiguous zeros; 0 invalid subsets)";
+    const stored = "Stored usage evidence: 0/5 eligible rows report usage. Not a bill or a context estimate.";
+    const stored_input = "input: unavailable (0/5 observed; 0 ambiguous zeros; 0 invalid subsets)";
+    const compact = "Compaction preview: would replace 2 older active-path entries with a 106-byte local summary and keep 6 recent entries. Nothing changed.";
+    const summary = "Outgoing branch: 0 user and 1 assistant messages; about 4 tokens. Nothing changed.";
+    const excerpt = "Local outgoing excerpt: warm active tail";
+    const error_line = "Unknown entry. Use /tree to list entry IDs.";
+    const unexpected = "unexpected collected report model request";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(archive, source);
+    try ctx.answers(&.{unexpected});
+    const stages: []const @import("terminal_drive.zig").Stage = &.{
+        .{ .keys = "/tree-preview m9\r" },
+        .{ .wait_for = .{ .saw = "Branch preview: other branch" }, .keys = "/session usage active\r" },
+        .{ .wait_for = .{ .saw = active_input }, .keys = "/session usage\r" },
+        .{ .wait_for = .{ .saw = stored_input }, .keys = "/session compact-preview\r" },
+        .{ .wait_for = .{ .saw = "Compaction preview: would replace 2" }, .keys = "/tree-summary m9\r" },
+        .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\x1b[B\r" },
+        .{ .wait_for = .{ .saw = excerpt }, .keys = "/tree-preview missing\r" },
+        .{ .wait_for = .{ .saw = error_line }, .keys = "/quit\r" },
+    };
+    const scenarios = [_]struct {
+        owner: []const u8,
+        project_value: []const u8 = "{}",
+        stream: bool = false,
+        pad: bool = false,
+    }{
+        .{ .owner = no_preference },
+        .{ .owner = enabled, .pad = true },
+        .{ .owner = enabled, .project_value = project_zero },
+        .{ .owner = enabled, .stream = true },
+    };
+    for (scenarios) |scenario| {
+        try ctx.write(profile, scenario.owner);
+        try ctx.write(project, scenario.project_value);
+        const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .flags = if (scenario.stream) &.{ "--approve", "--no-tools", "--stream" } else &.{ "--approve", "--no-tools" },
+            .timeout_ms = 12000,
+            .stages = stages,
+        })));
+        for ([_][]const u8{ branching, active, active_input, stored, stored_input, compact, summary }) |report_row| {
+            try expectCollectedReportRow(output, report_row, scenario.pad);
+        }
+        try expectCollectedReportRow(output, excerpt, false);
+        try expectCollectedReportRow(output, error_line, false);
+        try Case.absent(output, "padding inactive branch must stay private");
+        try Case.absent(output, "padding hidden row must stay private");
+        try Case.absent(output, unexpected);
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqualStrings(scenario.owner, try ctx.read(profile));
+        try std.testing.expectEqualStrings(scenario.project_value, try ctx.read(project));
+    }
+
+    const pipe = try ctx.pi(&.{ "--session", archive, "-i", "--tui-mode", "fullscreen", "--approve", "--no-tools" }, .{
+        .input = "/tree-preview m9\n/session usage active\n/session usage\n/session compact-preview\n/tree-summary m9\n/quit\n",
+    });
+    // The pipe retains the inherited prompt on the first report row only.
+    for ([_][]const u8{ branching, active, stored, compact, "TreeSummaryRequiresLocalFullscreen" }) |headline| {
+        try expectCollectedReportEnding(pipe.stdout, "> ", headline, "");
+        var frame: [256]u8 = undefined;
+        try Case.absent(pipe.stdout, try std.fmt.bufPrint(&frame, ">  {s}", .{headline}));
+    }
+    for ([_][]const u8{ active_input, stored_input }) |continuation| {
+        try expectCollectedReportEnding(pipe.stdout, "\n", continuation, "");
+        var frame: [96]u8 = undefined;
+        try Case.absent(pipe.stdout, try std.fmt.bufPrint(&frame, "\n {s}", .{continuation}));
+    }
+    try Case.absent(pipe.stdout, "Show one local excerpt?");
+    try Case.absent(pipe.stdout, excerpt);
+    try Case.absent(pipe.stdout, "padding inactive branch must stay private");
+    try Case.absent(pipe.stdout, "padding hidden row must stay private");
+    try Case.absent(pipe.stdout, unexpected);
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try std.testing.expectEqualStrings(enabled, try ctx.read(profile));
+    try std.testing.expectEqualStrings("{}", try ctx.read(project));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
 fn assistantVisibleLinks(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
@@ -2136,6 +2273,111 @@ fn markdownIndent(ctx: *Case) !void {
     try Case.contains(plain.stdout, response);
     try Case.absent(plain.stdout, "|>");
     try std.testing.expectEqualStrings(configured, try ctx.read(path));
+}
+
+fn reloadMarkdownCodeIndent(ctx: *Case) !void {
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const initial = "{\"markdown\":{\"codeBlockIndent\":\"old| \"}}";
+    const changed = "{\"markdown\":{\"codeBlockIndent\":\"next| \"}}";
+    const malformed = "{\"markdown\":{\"codeBlockIndent\":false}}";
+    const empty = "{\"markdown\":{\"codeBlockIndent\":\"\"}}";
+    const before = "indent body initial";
+    const pending = "indent body pending";
+    const after = "indent body committed";
+    const retained = "indent body retained";
+    const wrote_valid = "owned indent value written";
+    const wrote_bad = "owned malformed indent written";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const Fixture = struct {
+        fn reply(c: *Case, content: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .content = content }, .{}));
+        }
+
+        fn fenced(c: *Case, content: []const u8) !Case.Json {
+            return reply(c, try std.fmt.allocPrint(c.a, "indent fixture prose\n~~~~\n{s}\n~~~~\nend fixture prose", .{content}));
+        }
+
+        fn writeProfile(c: *Case, value: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } },
+            } }, .{}));
+        }
+    };
+
+    for ([_]bool{ false, true }) |project_masks| {
+        const project_value = if (project_masks) empty else "{}";
+        try ctx.write(project, project_value);
+        try ctx.write(profile, initial);
+        try ctx.answersValue([_]Case.Json{
+            try Fixture.fenced(ctx, before),
+            try Fixture.writeProfile(ctx, changed, "owner-indent-next"),
+            try Fixture.reply(ctx, wrote_valid),
+            try Fixture.fenced(ctx, pending),
+            try Fixture.fenced(ctx, after),
+            try Fixture.writeProfile(ctx, malformed, "owner-indent-bad"),
+            try Fixture.reply(ctx, wrote_bad),
+            try Fixture.fenced(ctx, retained),
+        });
+        const out = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--approve", "--tools", "write" },
+            .timeout_ms = 19000,
+            .stages = &.{
+                .{ .keys = "show original indentation\r" },
+                .{ .wait_for = .{ .saw = before }, .keys = "write updated indentation\r" },
+                .{ .wait_for = .{ .saw = wrote_valid }, .keys = "show pending indentation\r" },
+                .{ .wait_for = .{ .saw = pending }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show committed indentation\r" },
+                .{ .wait_for = .{ .saw = after }, .keys = "write malformed indentation\r" },
+                .{ .wait_for = .{ .saw = wrote_bad }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show last good indentation\r" },
+                .{ .wait_for = .{ .saw = retained }, .keys = "/quit\r" },
+            },
+        })));
+        for ([_][]const u8{ before, pending, after, retained }, 0..) |body, index| {
+            try Case.contains(out, body);
+            for ([_][]const u8{ "old| ", "next| " }, 0..) |prefix, which| {
+                const decorated = try std.fmt.allocPrint(ctx.a, "{s}{s}", .{ prefix, body });
+                if (!project_masks and which == @as(usize, @intFromBool(index >= 2)))
+                    try Case.contains(out, decorated)
+                else
+                    try Case.absent(out, decorated);
+            }
+        }
+        try Case.contains(out, "indent fixture prose");
+        try Case.contains(out, "end fixture prose");
+        try Case.contains(out, "~~~~");
+        try Case.absent(out, "old| indent fixture prose");
+        try Case.absent(out, "next| indent fixture prose");
+        try Case.absent(out, "old| end fixture prose");
+        try Case.absent(out, "next| end fixture prose");
+        try Case.absent(out, "old| ~~~~");
+        try Case.absent(out, "next| ~~~~");
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "Reloaded:"));
+        try std.testing.expectEqualStrings(malformed, try ctx.read(profile));
+        try std.testing.expectEqualStrings(project_value, try ctx.read(project));
+    }
+
+    try ctx.write(project, "{}");
+    try ctx.write(profile, changed);
+    const piped_reply = "piped indent prose\n~~~~\npiped indent body\n~~~~\npiped indent after";
+    try ctx.answers(&.{piped_reply});
+    const plain = try ctx.pi(&.{ "--no-session", "-i", "--tui-mode", "fullscreen", "--no-tools" }, .{
+        .input = "/reload\nshow redirected indentation\n/quit\n",
+    });
+    const lf = "> " ++ piped_reply ++ "\n";
+    const crlf = "> piped indent prose\r\n~~~~\r\npiped indent body\r\n~~~~\r\npiped indent after\r\n";
+    try std.testing.expect(std.mem.indexOf(u8, plain.stdout, lf) != null or
+        std.mem.indexOf(u8, plain.stdout, crlf) != null);
+    try Case.contains(plain.stdout, "Reloaded:");
+    try Case.absent(plain.stdout, "next| ");
+    try Case.absent(plain.stdout, "\x1b[?1049h");
+    try std.testing.expectEqualStrings(changed, try ctx.read(profile));
+    try std.testing.expectEqualStrings("{}", try ctx.read(project));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn themeDepth(ctx: *Case) !void {
@@ -2476,6 +2718,91 @@ fn viewportLimits(ctx: *Case) !void {
     try Case.contains(expanded, "/picker-e");
     try Case.absent(expanded, "/picker-f");
     try Case.absent(expanded, "not dispatched by typing or cancelling");
+}
+
+fn reloadAutocompleteLimit(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const initial = "{\"autocompleteMaxVisible\":3}";
+    const changed = "{\"autocompleteMaxVisible\":5.9}";
+    const malformed = "{\"autocompleteMaxVisible\":true}";
+    const prefixes = [_][]const u8{ "rows-start", "rows-pending", "rows-reloaded", "rows-retained" };
+    for (prefixes) |prefix| {
+        for ("abcdef") |suffix| {
+            const file = try std.fmt.allocPrint(ctx.a, "agent/prompts/{s}-{c}.md", .{ prefix, suffix });
+            try ctx.write(file, "Unsubmitted autocomplete choice");
+        }
+    }
+    try ctx.write("agent/prompts/rows-retained-hidden.md", "hidden catalogue entry still available");
+    const fixture_tools = struct {
+        fn writeProfile(c: *Case, value: []const u8, call_id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = call_id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } },
+            } }, .{}));
+        }
+
+        fn marker(c: *Case, prefix: []const u8, suffix: u8) ![]const u8 {
+            return std.fmt.allocPrint(c.a, "/{s}-{c}", .{ prefix, suffix });
+        }
+    };
+    for ([_]bool{ false, true }) |project_masks| {
+        const project_value = if (project_masks) "{\"autocompleteMaxVisible\":4}" else "{}";
+        const start_last: u8 = if (project_masks) 'd' else 'c';
+        const changed_last: u8 = if (project_masks) 'd' else 'e';
+        try ctx.write(profile, initial);
+        try ctx.write(project, project_value);
+        try ctx.answersValue([_]Case.Json{
+            try fixture_tools.writeProfile(ctx, changed, "owned-menu-change"),
+            try ctx.parse("{\"content\":\"owner menu preference written\"}"),
+            try fixture_tools.writeProfile(ctx, malformed, "owned-menu-invalid"),
+            try ctx.parse("{\"content\":\"owner bad menu preference written\"}"),
+            try ctx.parse("{\"content\":\"explicit hidden catalogue entry completed\"}"),
+        });
+        const archive = if (project_masks) "rows-reload-project.jsonl" else "rows-reload-owner.jsonl";
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--approve", "--tools", "write" },
+            .timeout_ms = 19000,
+            .stages = &.{
+                .{ .keys = "/rows-start-\t" },
+                .{ .wait_for = .{ .saw = try fixture_tools.marker(ctx, "rows-start", start_last) }, .keys = "\x03write updated menu value\r" },
+                .{ .wait_for = .{ .saw = "owner menu preference written" }, .keys = "/rows-pending-\t" },
+                .{ .wait_for = .{ .saw = try fixture_tools.marker(ctx, "rows-pending", start_last) }, .keys = "\x03/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "/rows-reloaded-\t" },
+                .{ .wait_for = .{ .saw = try fixture_tools.marker(ctx, "rows-reloaded", changed_last) }, .keys = "\x03write invalid menu value\r" },
+                .{ .wait_for = .{ .saw = "owner bad menu preference written" }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "InvalidAutocompleteSize" }, .keys = "/rows-retained-\t" },
+                .{ .wait_for = .{ .saw = try fixture_tools.marker(ctx, "rows-retained", changed_last) }, .keys = "\x03/rows-retained-hidden\r" },
+                .{ .wait_for = .prompt, .keys = "/quit\r" },
+            },
+        }));
+        for (prefixes, [_]u8{ start_last, start_last, changed_last, changed_last }) |prefix, last| {
+            try Case.contains(output, try fixture_tools.marker(ctx, prefix, last));
+            try Case.absent(output, try fixture_tools.marker(ctx, prefix, last + 1));
+        }
+        try Case.contains(output, "explicit hidden catalogue entry completed");
+        try Case.absent(output, "Unsubmitted autocomplete choice");
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "Reloaded:"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "InvalidAutocompleteSize"));
+        try ctx.expectUsers(archive, &.{ "write updated menu value", "write invalid menu value", "hidden catalogue entry still available" });
+        try std.testing.expectEqualStrings(malformed, try ctx.read(profile));
+        try std.testing.expectEqualStrings(project_value, try ctx.read(project));
+    }
+
+    try ctx.write(profile, changed);
+    try ctx.answers(&.{"owned redirected input receipt"});
+    const pipe_archive = "rows-reload-pipe.jsonl";
+    const pipe = try ctx.pi(&.{ "--session", pipe_archive, "-i", "--tui-mode", "fullscreen", "--approve", "--no-tools" }, .{
+        .input = "/reload\nplain\towned redirect\n/quit\n",
+    });
+    try Case.contains(pipe.stdout, "Reloaded:");
+    try Case.contains(pipe.stdout, "owned redirected input receipt");
+    try Case.absent(pipe.stdout, "\x1b[?1049h");
+    try Case.absent(pipe.stdout, "/rows-start-");
+    try ctx.expectUsers(pipe_archive, &.{"plain\towned redirect"});
+    try std.testing.expectEqualStrings(changed, try ctx.read(profile));
 }
 
 fn configuredEscapePair(ctx: *Case) !void {

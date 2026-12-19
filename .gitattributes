@@ -19,3 +19,11 @@ src/coding_agent/live_state.zig text eol=lf
 src/coding_agent/package_selection.zig text eol=lf
 src/coding_agent/packages.zig text eol=lf
 src/coding_agent/resources.zig text eol=lf
+
+# Keep targeted display formatter checks on the committed line endings.
+src/coding_agent/settings.zig text eol=lf
+src/main.zig text eol=lf
+src/coding_agent/slash.zig text eol=lf
+src/coding_agent/pickers.zig text eol=lf
+src/tui/render.zig text eol=lf
+tests/native/terminal_cases.zig text eol=lf

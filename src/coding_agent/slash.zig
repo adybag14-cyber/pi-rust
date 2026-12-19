@@ -67,6 +67,8 @@ pub const SlashContext = struct {
     live: ?*live_state.LiveState = null,
     themes: ?*theme.Snapshot = null,
     local_presentation: ?*@import("settings.zig").LocalPresentation = null,
+    // Resolved by the REPL from its current collected presentation settings.
+    pad_collected_reports: bool = false,
     mcp_disabled: bool = false,
     bindings: ?*@import("../tui/keys.zig").Bindings = null,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
@@ -81,6 +83,12 @@ pub const SlashContext = struct {
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
+
+    /// For completed, app-formatted reports only, not transcript text or status.
+    pub fn printCollectedReport(self: SlashContext, text: []const u8) !void {
+        const pad = self.local_fullscreen and self.local_presentation != null and self.pad_collected_reports;
+        return tui_render.printCollectedReport(self.io, text, pad);
+    }
 };
 
 pub fn requestTerminalCopy(ctx: SlashContext, text: []const u8) !void {
@@ -137,7 +145,7 @@ pub fn showTreePreview(ctx: SlashContext, target: ?[]const u8) !void {
     const output = try std.fmt.bufPrint(&buf, "Branch preview: {s}; retain {d}, leave {d}, enter {d}. Nothing changed.", .{
         result.relation.label(), result.retained, result.leaving, result.entering,
     });
-    try tui_render.printLine(ctx.io, output);
+    try ctx.printCollectedReport(output);
 }
 
 test "reserved tree review names claim malformed separators without granting actions" {
@@ -221,7 +229,7 @@ fn showUsageEvidence(ctx: SlashContext, active_only: bool) !void {
             report.observed_entries, evidence.eligible_entries, report.ambiguous_zero_entries, report.invalid_subset_entries,
         });
     }
-    try tui_render.printLine(ctx.io, writer.buffered());
+    try ctx.printCollectedReport(writer.buffered());
 }
 
 test "usage evidence command claims only its native option and treats alternate delimiters as inert" {
@@ -285,7 +293,7 @@ fn showCompactPreview(ctx: SlashContext, focus: []const u8) !void {
     const out = try std.fmt.bufPrint(&buf, "Compaction preview: would replace {d} older active-path entries with a {d}-byte local summary and keep {d} recent entries. Nothing changed.", .{
         plan.replaced, plan.summary_bytes, plan.retained,
     });
-    try tui_render.printLine(ctx.io, out);
+    try ctx.printCollectedReport(out);
 }
 
 /// True means a local observer handled the whole command; the launcher

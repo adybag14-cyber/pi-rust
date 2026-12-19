@@ -452,7 +452,7 @@ fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]co
         return .handled;
     };
     var count_text: [256]u8 = undefined;
-    try render.printLine(ctx.io, try std.fmt.bufPrint(
+    try ctx.printCollectedReport(try std.fmt.bufPrint(
         &count_text,
         "Outgoing branch: {d} user and {d} assistant messages{s}; about {d} tokens{s}. Nothing changed.",
         .{

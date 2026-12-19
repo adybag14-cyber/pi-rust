@@ -130,6 +130,36 @@ jobs:
             --test-filter 'personal Markdown reload uses one profile settings generation and preserves package absence semantics' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
+          for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; do
+            if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
+              printf 'Display source differs from canonical Git blob: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'Display source matches canonical Git blobs'
+          if ! zig fmt --check src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; then
+            for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; do
+              if zig fmt --check "$source"; then continue; fi
+              canonical="$(mktemp "$PWD/.zig-cache/display-format.XXXXXX")"
+              zig fmt --stdin < "$source" > "$canonical"
+              difference=0
+              git -c color.ui=never --no-pager diff --no-index --no-ext-diff --unified=3 -- "$source" "$canonical" || difference=$?
+              [[ "$difference" == 1 ]]
+            done
+            exit 1
+          fi
+          printf '%s\n' 'Display source format accepted'
+          zig test -OReleaseSafe -j2 src/root.zig \
+            --test-filter 'local autocomplete reload commits owner bounds and keeps the startup project limit' \
+            --test-filter 'local Markdown code block indentation keeps the last good owner value and explicit project empty' \
+            --test-filter 'collected report pads each complete ASCII row and keeps exact unpadded fallbacks' \
+            --test-filter 'fullscreen recap keeps a fixed active tail but still rejects invalid older ancestry' \
+            --test-filter 'autocomplete preference only accepts a bounded numeric display size' \
+            --test-filter 'code block indent starts at two spaces and layers only validated data' \
+            --test-filter 'terminal output filters controls, C1, bidi, invalid bytes and keeps Unicode' \
+            --test-filter 'count the active branch without copying archived messages' \
+            --cache-dir "$node_proof_cache/display-acceptance" --global-cache-dir "$node_proof_cache/global"
+          printf '%s\n' 'Display selected graph complete'
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version
           shopt -s nullglob dotglob
