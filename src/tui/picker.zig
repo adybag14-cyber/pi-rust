@@ -169,6 +169,23 @@ const VisibleBranch = struct {
     position: usize,
 };
 
+/// A presentation preference for the bounded fullscreen transcript view.
+pub const Scrollbar = enum { auto, always, hidden };
+
+const ScrollThumb = struct {
+    first: usize,
+    last: usize,
+
+    fn forPage(count: usize, page: usize, offset: usize) ScrollThumb {
+        if (page == 0 or count == 0) return .{ .first = 0, .last = 0 };
+        if (count <= page) return .{ .first = 0, .last = page };
+        const span = @min(page, 1 + ((page * page - 1) / count));
+        const available = count - page;
+        const top = (@min(offset, available) * (page - span) + available / 2) / available;
+        return .{ .first = top, .last = top + span };
+    }
+};
+
 const Menu = struct {
     labels: []const []const u8,
     matches: []usize,
@@ -180,6 +197,9 @@ const Menu = struct {
     editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
     picker_moves: keymap.PickerMoveBindings = .{},
+    transcript_moves: ?keymap.TranscriptBindings = null,
+    transcript_prompts: []const bool = &.{},
+    transcript_scrollbar: Scrollbar = .hidden,
     terminal_rows: ?usize = null,
     can_thread: bool = false,
     threaded: bool = false,
@@ -436,10 +456,19 @@ const Menu = struct {
         const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] {s}{s}Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, label, if (label.len > 0) " " else "", self.query[0..self.len] });
         try line(writer, prefix, width, false, "");
         const first = @min(self.pos -| (self.page / 2), self.count -| self.page);
+        const show_scrollbar = self.transcript_moves != null and width >= 16 and switch (self.transcript_scrollbar) {
+            .always => true,
+            .auto => self.count > self.page,
+            .hidden => false,
+        };
+        const thumb = if (show_scrollbar) ScrollThumb.forPage(self.count, self.page, first) else null;
         for (first..first + self.page) |i| {
             try writer.writeByte('\n');
             const index = if (i < self.count) self.matches[i] else null;
-            var gutter: []const u8 = "";
+            var gutter: []const u8 = if (thumb) |range|
+                if (i - first >= range.first and i - first < range.last) "# " else "| "
+            else
+                "";
             var stamp_buf: [32]u8 = undefined;
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
@@ -639,6 +668,49 @@ const Menu = struct {
         return std.math.clamp(rows -| overhead, 1, 9);
     }
 
+    fn transcriptPrompt(self: *const Menu, older: bool) usize {
+        if (self.transcript_prompts.len == 0 or self.count == 0) return self.pos;
+        var target = self.pos;
+        while (true) {
+            if (older) {
+                if (target + 1 >= self.count) return self.pos;
+                target += 1;
+            } else {
+                if (target == 0) return self.pos;
+                target -= 1;
+            }
+            if (self.transcript_prompts[self.matches[target]]) return target;
+        }
+    }
+
+    fn closeTranscriptSearch(self: *Menu) usize {
+        if (self.len == 0) return self.pos;
+        const row = if (self.count != 0) @as(?usize, self.matches[self.pos]) else null;
+        self.len = 0;
+        self.filter();
+        return if (row) |selected| std.mem.indexOfScalar(usize, self.matches[0..self.count], selected) orelse 0 else 0;
+    }
+
+    fn transcriptMotion(self: *Menu, action: keymap.TranscriptMotion) void {
+        const last = self.count -| 1;
+        const half = @max(@as(usize, 1), self.page / 2);
+        self.pos = switch (action) {
+            .@"tui.altScreen.pageUp" => self.pos -| self.page,
+            .@"tui.altScreen.pageDown" => @min(self.pos +| self.page, last),
+            .@"tui.altScreen.halfPageUp" => self.pos -| half,
+            .@"tui.altScreen.halfPageDown" => @min(self.pos +| half, last),
+            .@"tui.altScreen.lineUp" => self.pos -| 1,
+            .@"tui.altScreen.lineDown" => @min(self.pos +| 1, last),
+            .@"tui.altScreen.top" => 0,
+            .@"tui.altScreen.bottom" => last,
+            .@"tui.altScreen.previousPrompt" => self.transcriptPrompt(true),
+            .@"tui.altScreen.nextPrompt" => self.transcriptPrompt(false),
+            .@"tui.altScreen.searchNext" => if (self.len == 0) self.pos else @min(self.pos +| 1, last),
+            .@"tui.altScreen.searchPrevious" => if (self.len == 0) self.pos else self.pos -| 1,
+            .@"tui.altScreen.searchClose" => self.closeTranscriptSearch(),
+        };
+    }
+
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
         self.mode = self.initial_mode;
@@ -728,6 +800,12 @@ const Menu = struct {
                         else => .newer,
                     };
                     if (shortcut) |key| {
+                        if (self.transcript_moves) |bindings| {
+                            if (bindings.get(key)) |movement| {
+                                self.transcriptMotion(movement);
+                                continue;
+                            }
+                        }
                         if (self.editable_tree != null and self.tree_keys.get(key) == .@"app.tree.editLabel") {
                             if (self.count > 0) {
                                 try self.editLabel(a, reader, io, columns);
@@ -827,10 +905,16 @@ pub const TreeLabelEditor = struct {
 pub const PickerKeys = struct {
     tree: keymap.TreeBindings = .{},
     moves: keymap.PickerMoveBindings = .{},
+    transcript: ?keymap.TranscriptBindings = null,
+    transcript_prompts: []const bool = &.{},
+    transcript_scrollbar: Scrollbar = .auto,
     editable_tree: ?TreeLabelEditor = null,
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
+    if (bindings.transcript != null and layout != .flat) return error.InvalidPickerSelection;
+    if (bindings.transcript_prompts.len != 0 and (bindings.transcript == null or bindings.transcript_prompts.len != labels.len))
+        return error.InvalidPickerSelection;
     const tree = switch (layout) {
         .tree => |nodes| nodes,
         .tree_with_filter => |selection| selection.nodes,
@@ -898,6 +982,9 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .tree_keys = bindings.tree,
         .editable_tree = bindings.editable_tree,
         .picker_moves = bindings.moves,
+        .transcript_moves = bindings.transcript,
+        .transcript_prompts = bindings.transcript_prompts,
+        .transcript_scrollbar = bindings.transcript_scrollbar,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
@@ -1323,4 +1410,52 @@ test "saved picker uses original Unicode title offsets without searching paths" 
     try t.expectEqual(@as(?usize, 1), try menu.choose(t.allocator, &ranked, null, 80, 0));
     var path_only = Io.Reader.fixed("\x10CAFÉ-unsearchable-token\r\x03");
     try t.expectEqual(@as(?usize, null), try menu.choose(t.allocator, &path_only, null, 80, 0));
+}
+
+test "transcript motion is clamped with narrow pages and no visible rows" {
+    const t = std.testing;
+    var menu: Menu = .{ .labels = &.{}, .matches = &.{}, .page = 1 };
+    for (std.meta.tags(keymap.TranscriptMotion)) |action| {
+        menu.transcriptMotion(action);
+        try t.expectEqual(@as(usize, 0), menu.pos);
+    }
+    menu.count = 3;
+    menu.transcriptMotion(.@"tui.altScreen.halfPageDown");
+    try t.expectEqual(@as(usize, 1), menu.pos);
+    menu.transcriptMotion(.@"tui.altScreen.bottom");
+    menu.transcriptMotion(.@"tui.altScreen.lineDown");
+    try t.expectEqual(@as(usize, 2), menu.pos);
+    menu.transcriptMotion(.@"tui.altScreen.top");
+    menu.transcriptMotion(.@"tui.altScreen.lineUp");
+    try t.expectEqual(@as(usize, 0), menu.pos);
+}
+
+test "scrollbar thumb spans a fitting list and moves between scrollable endpoints" {
+    const t = std.testing;
+    try t.expectEqual(ScrollThumb{ .first = 0, .last = 0 }, ScrollThumb.forPage(0, 8, 0));
+    try t.expectEqual(ScrollThumb{ .first = 0, .last = 8 }, ScrollThumb.forPage(6, 8, 0));
+    try t.expectEqual(ScrollThumb{ .first = 0, .last = 4 }, ScrollThumb.forPage(16, 8, 0));
+    try t.expectEqual(ScrollThumb{ .first = 2, .last = 6 }, ScrollThumb.forPage(16, 8, 4));
+    try t.expectEqual(ScrollThumb{ .first = 4, .last = 8 }, ScrollThumb.forPage(16, 8, 8));
+}
+
+test "transcript prompt motion follows only matched rows and closing search retains selection" {
+    const t = std.testing;
+    const text = [_][]const u8{ "new user", "new reply", "past user", "past reply", "old user" };
+    const user = [_]bool{ true, false, true, false, true };
+    var matched: [text.len]usize = undefined;
+    var menu: Menu = .{ .labels = &text, .matches = &matched, .transcript_prompts = &user };
+    menu.filter();
+    menu.transcriptMotion(.@"tui.altScreen.previousPrompt");
+    try t.expectEqual(@as(usize, 2), menu.pos);
+    menu.transcriptMotion(.@"tui.altScreen.nextPrompt");
+    try t.expectEqual(@as(usize, 0), menu.pos);
+    @memcpy(menu.query[0..4], "past");
+    menu.len = 4;
+    menu.filter();
+    menu.transcriptMotion(.@"tui.altScreen.searchNext");
+    try t.expectEqual(@as(usize, 3), menu.matches[menu.pos]);
+    menu.transcriptMotion(.@"tui.altScreen.searchClose");
+    try t.expectEqual(@as(usize, 0), menu.len);
+    try t.expectEqual(@as(usize, 3), menu.matches[menu.pos]);
 }

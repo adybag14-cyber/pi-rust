@@ -37,6 +37,7 @@ pub const SlashContext = struct {
     themes: ?*theme.Snapshot = null,
     mcp_disabled: bool = false,
     bindings: ?*@import("../tui/keys.zig").Bindings = null,
+    transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
     keybindings_path: ?[]const u8 = null,
 };
 

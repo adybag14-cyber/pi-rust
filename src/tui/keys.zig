@@ -176,6 +176,8 @@ pub const Edit = enum {
     @"tui.input.newLine",
     @"tui.input.tab",
     @"tui.input.submit",
+    @"app.clear",
+    @"app.exit",
 };
 
 const keys = std.meta.tags(Key);
@@ -371,6 +373,31 @@ pub const PickerMoveBindings = struct {
     }
 };
 
+/// Navigation aliases used only by the active transcript excerpt browser.
+pub const TranscriptMotion = enum {
+    @"tui.altScreen.pageUp",
+    @"tui.altScreen.pageDown",
+    @"tui.altScreen.halfPageUp",
+    @"tui.altScreen.halfPageDown",
+    @"tui.altScreen.lineUp",
+    @"tui.altScreen.lineDown",
+    @"tui.altScreen.top",
+    @"tui.altScreen.bottom",
+    @"tui.altScreen.previousPrompt",
+    @"tui.altScreen.nextPrompt",
+    @"tui.altScreen.searchNext",
+    @"tui.altScreen.searchPrevious",
+    @"tui.altScreen.searchClose",
+};
+
+pub const TranscriptBindings = struct {
+    values: [keys.len]?TranscriptMotion = @splat(null),
+
+    pub fn get(self: TranscriptBindings, key: Key) ?TranscriptMotion {
+        return self.values[@intFromEnum(key)];
+    }
+};
+
 pub const Bindings = struct {
     bindings: Map = defaults,
     editing: [keys.len]?Edit = @splat(null),
@@ -378,6 +405,7 @@ pub const Bindings = struct {
     tree_keys: TreeBindings = .{},
     scope_keys: ModelScopeBindings = .{},
     picker_moves: PickerMoveBindings = .{},
+    transcript_moves: TranscriptBindings = .{},
 
     pub fn gesture(self: *const Bindings, key: Key) ?Edit {
         return self.editing[@intFromEnum(key)];
@@ -434,7 +462,8 @@ pub const Bindings = struct {
             const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
             const scope_action = std.meta.stringToEnum(ModelScopeAction, field.key_ptr.*);
             const picker_move = std.meta.stringToEnum(PickerMove, field.key_ptr.*);
-            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and picker_move == null) return error.UnknownEditorAction;
+            const transcript = std.meta.stringToEnum(TranscriptMotion, field.key_ptr.*);
+            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
             if (picker_move) |movement| {
                 for (&result.picker_moves.values) |*entry| {
                     if (entry.* == movement) entry.* = null;
@@ -532,6 +561,15 @@ pub const Bindings = struct {
                     scope_selections[index] = scope_mapping;
                     continue;
                 }
+                if (transcript) |movement| {
+                    switch (key) {
+                        .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                        else => return error.UnknownTranscriptMotionKey,
+                    }
+                    if (result.transcript_moves.values[index] != null) return error.DuplicateTranscriptMotionKey;
+                    result.transcript_moves.values[index] = movement;
+                    continue;
+                }
                 if (picker_move) |movement| {
                     if (movement == .@"tui.select.confirm" or movement == .@"tui.select.cancel") {
                         // Add only explicit function-key choices. The reserved
@@ -549,7 +587,7 @@ pub const Bindings = struct {
                     picker_assignments[index] = movement;
                     continue;
                 }
-                if (edit == .@"tui.input.tab" or edit == .@"tui.input.submit") switch (key) {
+                if (edit != null and isScopedComposerGesture(edit.?)) switch (key) {
                     .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                     else => return error.UnknownEditorKey,
                 };
@@ -788,6 +826,27 @@ test "keymap editing changes only named non-executable actions and cannot mask c
     ));
 }
 
+fn isScopedComposerGesture(action: Edit) bool {
+    return switch (action) {
+        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit" => true,
+        else => false,
+    };
+}
+
+test "draft clear and empty editor exit aliases keep physical controls reserved" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a, "{\"app.clear\":\"f9\",\"app.exit\":\"f10\"}");
+    try t.expectEqual(Edit.@"app.clear", map.gesture(.f9).?);
+    try t.expectEqual(Edit.@"app.exit", map.gesture(.f10).?);
+    try t.expect(map.lookup(.f9) == null and map.lookup(.f10) == null);
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.clear\":\"f9\",\"app.exit\":\"f9\"}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.exit\":\"ctrl+c\"}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.clear\":\"ctrl+d\"}"));
+}
+
 test "editor keys are unambiguous and do not inherit empty-input commands" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -795,7 +854,7 @@ test "editor keys are unambiguous and do not inherit empty-input commands" {
     const a = arena.allocator();
     for (std.meta.tags(Edit)) |action| {
         // Tested separately with their narrower key vocabulary.
-        if (action == .@"tui.input.tab" or action == .@"tui.input.submit") continue;
+        if (isScopedComposerGesture(action)) continue;
         const json = try std.fmt.allocPrint(a, "{{\"{s}\":[\"ctrl+p\",\"f2\"]}}", .{@tagName(action)});
         const map = try Bindings.parse(a, json);
         try t.expect(map.lookup(.@"ctrl+p") == null and map.lookup(.f2) == null);
@@ -866,4 +925,21 @@ test "session actions require explicit bindings and resolve only to builtins" {
     try t.expectEqualStrings("/fork", custom.lookup(.f4).?);
     try t.expectEqualStrings("/session", custom.lookup(.f6).?);
     try t.expectEqualStrings("/settings", custom.lookup(.f7).?);
+}
+
+test "transcript navigation aliases keep old arrows and other scopes intact" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bindings = try Bindings.parse(a,
+        \\{"tui.altScreen.pageUp":"f2","tui.altScreen.pageDown":"f3","tui.altScreen.halfPageUp":"f4","tui.altScreen.halfPageDown":"f5","tui.altScreen.lineUp":"f6","tui.altScreen.lineDown":"f7","tui.altScreen.top":"f8","tui.altScreen.bottom":"f9","pi.help":"f8"}
+    );
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.pageUp", bindings.transcript_moves.get(.f2).?);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.bottom", bindings.transcript_moves.get(.f9).?);
+    try t.expectEqualStrings("/help", bindings.lookup(.f8).?);
+    try t.expectEqual(PickerMove.@"tui.select.up", bindings.picker_moves.get(.up).?);
+    try t.expect(bindings.transcript_moves.get(.up) == null);
+    try t.expectError(error.DuplicateTranscriptMotionKey, Bindings.parse(a, "{\"tui.altScreen.top\":\"f2\",\"tui.altScreen.bottom\":\"f2\"}"));
+    try t.expectError(error.UnknownTranscriptMotionKey, Bindings.parse(a, "{\"tui.altScreen.lineUp\":\"ctrl+p\"}"));
 }

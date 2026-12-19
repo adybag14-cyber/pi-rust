@@ -149,7 +149,15 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader) !Result {
         return .handled;
     }
     const title = if (view.partial) "Search active transcript excerpts (bounded)" else "Search active transcript excerpts";
-    const index = try selectFlat(ctx, reader, title, view.labels, 0) orelse return .handled;
+    const transcript_moves: keymap.TranscriptBindings = if (ctx.bindings) |configured| configured.transcript_moves else .{};
+    const user_rows = try scratch.allocator().alloc(bool, view.rows.len);
+    for (view.rows, user_rows) |row, *mark| mark.* = row.role == .user;
+    const index = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, view.labels, 0, .flat, .{
+        .moves = profileMoves(ctx),
+        .transcript = transcript_moves,
+        .transcript_prompts = user_rows,
+        .transcript_scrollbar = ctx.transcript_scrollbar,
+    }) orelse return .handled;
     const row = view.rows[index];
     const body = row.text.?;
     const detail = textPrefix(body, browse_detail_bytes);

@@ -59,6 +59,7 @@ pub const DraftPreferences = struct {
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     double_escape: editor.DoubleEscapeAction = .none,
+    software_caret: bool = false,
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
@@ -69,6 +70,9 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     };
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
+    var cursor_hidden = prefs.software_caret;
+    defer if (cursor_hidden) render.writeAll(io, "\x1b[?25h") catch {};
+    if (cursor_hidden) try render.writeAll(io, "\x1b[?25l");
     const padding = editor.horizontalPadding(keyboard.columns, prefs.editor_padding_x);
     try render.writeAll(io, "   "[0..padding]);
     try render.prompt(io);
@@ -83,8 +87,13 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .autocomplete_max_visible = prefs.autocomplete_max_visible,
         .editor_padding_x = prefs.editor_padding_x,
         .double_escape = prefs.double_escape,
+        .software_caret = prefs.software_caret,
     });
     errdefer a.free(message.text);
+    if (cursor_hidden) {
+        try render.writeAll(io, "\x1b[?25h");
+        cursor_hidden = false;
+    }
     try keyboard.restore();
     restore = false;
     try history.remember(a, message);

@@ -81,6 +81,7 @@ pub const Options = struct {
     editor_padding_x: usize = 0,
     live_viewport: bool = false,
     double_escape: DoubleEscapeAction = .none,
+    software_caret: bool = false,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -419,6 +420,10 @@ const Buffer = struct {
     }
 
     fn drawRowPadded(writer: *Io.Writer, text: []const u8, at: ?usize, raw_columns: usize, prefix: []const u8, masked: bool, requested_padding: usize) !void {
+        return drawRowCaret(writer, text, at, raw_columns, prefix, masked, requested_padding, false);
+    }
+
+    fn drawRowCaret(writer: *Io.Writer, text: []const u8, at: ?usize, raw_columns: usize, prefix: []const u8, masked: bool, requested_padding: usize, soft: bool) !void {
         try writer.writeAll("\r\x1b[2K");
         const padding = horizontalPadding(raw_columns, requested_padding);
         const columns = raw_columns - 2 * padding;
@@ -443,7 +448,10 @@ const Buffer = struct {
         }
         if (left != 0) try writer.writeByte('<');
         try writeSegment(writer, text[left..cursor]);
-        if (cursor == text.len) return;
+        if (cursor == text.len) {
+            if (soft and at != null) try writer.writeAll("\x1b7\x1b[7m \x1b[27m\x1b8");
+            return;
+        }
         if (at != null) try writer.writeAll("\x1b7");
         var right = cursor;
         while (right < text.len) {
@@ -452,7 +460,18 @@ const Buffer = struct {
             remaining = clusters.remainingCells(text[right..end], remaining) orelse break;
             right = end;
         }
-        try writeSegment(writer, text[cursor..right]);
+        if (soft and at != null) {
+            try writer.writeAll("\x1b[7m");
+            if (right == cursor) {
+                try writer.writeByte('>');
+                try writer.writeAll("\x1b[27m\x1b8");
+                return;
+            }
+            const after = next(text, cursor);
+            try writeSegment(writer, text[cursor..after]);
+            try writer.writeAll("\x1b[27m");
+            try writeSegment(writer, text[after..right]);
+        } else try writeSegment(writer, text[cursor..right]);
         if (right < text.len) try writer.writeByte('>');
         if (at != null) try writer.writeAll("\x1b8");
     }
@@ -635,7 +654,7 @@ const Frame = struct {
         }
         if (count - 1 > view.selected) try writer.print("\x1b[{d}A", .{count - 1 - view.selected});
         const active = view.rows[view.selected];
-        try Buffer.drawRowPadded(writer, text[active.begin..active.end], buf.cursor - active.begin, opts.columns, "| ", false, opts.editor_padding_x);
+        try Buffer.drawRowCaret(writer, text[active.begin..active.end], buf.cursor - active.begin, opts.columns, "| ", false, opts.editor_padding_x, opts.software_caret);
         self.* = .{ .height = view.len, .above = view.selected };
     }
 
@@ -662,7 +681,7 @@ const Frame = struct {
             try Buffer.drawRowPadded(writer, buf.suggestions.items[match], null, opts.columns, if (match == buf.selected) ">/" else " /", false, opts.editor_padding_x);
         }
         if (total > 1) try writer.print("\x1b[{d}A", .{total - 1});
-        try buf.drawPadded(writer, opts.columns, block, opts.editor_padding_x);
+        try Buffer.drawRowCaret(writer, buf.bytes.items, buf.cursor, opts.columns, if (buf.literal or block) "| " else "> ", buf.masked, opts.editor_padding_x, opts.software_caret);
         self.* = .{ .height = height, .above = 0 };
     }
 
@@ -670,7 +689,9 @@ const Frame = struct {
         const channel = io orelse return;
         var storage: [8192]u8 = undefined;
         var writer = Io.Writer.fixed(&storage);
-        try self.draw(&writer, buf, opts, block);
+        var display = opts;
+        if (finish) display.software_caret = false;
+        try self.draw(&writer, buf, display, block);
         if (finish) {
             const below = self.height - 1 - self.above;
             if (below > 0) try writer.print("\x1b[{d}B", .{below});
@@ -717,7 +738,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.yankPop" => .yank_pop,
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
-        .@"tui.input.tab", .@"tui.input.submit" => .ignore, // Translated through the corresponding physical key path.
+        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit" => .ignore, // Routed through physical key paths only when in scope.
     };
 }
 
@@ -835,7 +856,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
     defer edits.clear(a);
     var frame: Frame = .{};
     var pending_jump: ?Jump = null;
-    if (block or buf.literal) try frame.paint(io, &buf, opts, block, false);
+    if (block or buf.literal or opts.software_caret) try frame.paint(io, &buf, opts, block, false);
     while (true) {
         const was_buffered = reader.bufferedLen() != 0;
         const raw = try reader.takeByte();
@@ -876,15 +897,17 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         }
         var shortcut = keys.Key.control(raw);
         const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
-        // Additional Tab and Enter keys follow the real key paths. Neither
-        // alias acts in a literal, masked or block draft. Escapes inside
-        // bracketed paste do not reach the binding resolver.
+        // Explicit aliases reuse existing physical commands only in the
+        // normal editor. Bracketed paste, literal, masked and block drafts
+        // retain their existing controls and never activate these aliases.
         const b: u8 = logical: {
             if (escaped != null and !block and !buf.literal and !buf.masked) {
                 if (shortcut) |key| {
                     const gesture = opts.bindings.gesture(key);
                     if (gesture == .@"tui.input.tab") break :logical '\t';
                     if (gesture == .@"tui.input.submit" and jump == null and buf.bytes.items.len != 0) break :logical '\r';
+                    if (gesture == .@"app.clear" and jump == null and buf.bytes.items.len != 0) break :logical 0x03;
+                    if (gesture == .@"app.exit" and jump == null and buf.bytes.items.len == 0) break :logical 0x04;
                 }
             }
             break :logical raw;
@@ -1085,6 +1108,8 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.input.newLine", "\x1b\r" },
         .{ .@"tui.input.tab", "\t" },
         .{ .@"tui.input.submit", "\r" },
+        .{ .@"app.clear", "\x03" },
+        .{ .@"app.exit", "\x04" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
     for (translations) |entry| {
@@ -1098,6 +1123,7 @@ test "mapped editing gestures match native draft, history and literal operations
             .@"tui.editor.pageUp" => "one\x1b\rtwo\x1b\rthree",
             .@"tui.editor.pageDown" => "one\x1b\rtwo\x1b\rthree\x1b[1;5H",
             .@"tui.input.tab" => "/de",
+            .@"app.exit" => "",
             else => "e\u{301}X 👩‍💻 X!\x1b[D\x1b[D\x1b[D",
         };
         const finish = "X+\r";
@@ -1107,6 +1133,11 @@ test "mapped editing gestures match native draft, history and literal operations
         defer a.free(remapped);
         var default_reader = Io.Reader.fixed(script);
         var key_reader = Io.Reader.fixed(remapped);
+        if (binding == .@"app.exit") {
+            try t.expectError(error.EndOfStream, edit(&default_reader, a, null, opts, 512, false));
+            try t.expectError(error.EndOfStream, edit(&key_reader, a, null, modified, 512, false));
+            continue;
+        }
         const want = try edit(&default_reader, a, null, opts, 512, false);
         defer a.free(want);
         const got = try edit(&key_reader, a, null, modified, 512, false);
@@ -1742,4 +1773,19 @@ test "submit aliases cannot submit masked, block or literal drafts" {
         defer a.free(line);
         try std.testing.expectEqualStrings(item[1], line);
     }
+}
+
+test "drawn caret highlights a whole grapheme and never exposes a masked draft" {
+    const t = std.testing;
+    var bytes: [384]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    try Buffer.drawRowCaret(&out, "A👩🏽‍🔬Z", 1, 30, "> ", false, 0, true);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[7m👩🏽‍🔬\x1b[27mZ") != null);
+    out.end = 0;
+    try Buffer.drawRowCaret(&out, "A", 1, 30, "> ", false, 0, true);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "A\x1b7\x1b[7m \x1b[27m\x1b8") != null);
+    out.end = 0;
+    try Buffer.drawRowCaret(&out, "/login mock PRIVATE-FIXTURE", 8, 30, "> ", true, 0, true);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "/login [hidden]") != null);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "PRIVATE-FIXTURE") == null);
 }
