@@ -50,6 +50,53 @@ pub const ProviderRetryPreferences = struct {
     pub fn serverDelayLimit(self: ProviderRetryPreferences) ?usize {
         return if (self.max_retry_delay_ms == 0) null else self.max_retry_delay_ms;
     }
+
+    pub const max_total_wait_ms = 300_000;
+
+    /// Produced from trusted local request state, not by a provider, an
+    /// extension, a project file, or a protocol request. Unset facts deny.
+    pub const OneShotRequest = struct {
+        origin: enum { other, explicit_cli_single_text } = .other,
+        route: enum { unqualified, exact_builtin_stateless_text } = .unqualified,
+        history: enum { unknown, fresh_no_session, existing_or_continuation } = .unknown,
+        media: enum { unknown, text_only, attached } = .unknown,
+        tools: enum { unknown, explicitly_disabled, admitted } = .unknown,
+        agent_retry: enum { unknown, disabled, active } = .unknown,
+        handling: enum { before_request, committed_output, aborted } = .aborted,
+    };
+
+    pub const Admission = union(enum) {
+        not_requested,
+        unsupported_request,
+        agent_retries_enabled,
+        one_shot: Budget,
+
+        pub const Budget = struct {
+            max_retries: usize,
+            server_delay_limit_ms: ?usize,
+            total_wait_limit_ms: usize,
+        };
+    };
+
+    /// Pure candidate admission for future controlled wiring. A permitted
+    /// attempt can still consume provider usage; this only excludes tool,
+    /// session and continuation effects. The transport must independently
+    /// reject unapproved statuses, nonterminal or partial streams, and waits
+    /// exceeding actual deadline/total budget. No I/O or activation here.
+    pub fn admit(self: ProviderRetryPreferences, request: OneShotRequest) Admission {
+        if (self.max_retries == 0) return .not_requested;
+        if (self.max_retries > max_allowed_retries or self.max_retry_delay_ms > max_configured_delay_ms)
+            return .unsupported_request;
+        if (request.origin != .explicit_cli_single_text or request.route != .exact_builtin_stateless_text or
+            request.history != .fresh_no_session or request.media != .text_only or request.tools != .explicitly_disabled or
+            request.handling != .before_request) return .unsupported_request;
+        if (request.agent_retry != .disabled) return .agent_retries_enabled;
+        return .{ .one_shot = .{
+            .max_retries = self.max_retries,
+            .server_delay_limit_ms = self.serverDelayLimit(),
+            .total_wait_limit_ms = max_total_wait_ms,
+        } };
+    }
 };
 
 pub const QuietStartup = enum { full, header, quiet };
@@ -873,6 +920,61 @@ test "provider retry profile defaults remain one shot and project input grants n
     try t.expectEqual(p{ .max_retries = 5, .max_retry_delay_ms = 3_600_000 }, s.provider_retry);
     try layer(t.allocator, &s, "{\"retry\":{\"provider\":{\"maxRetries\":0}}}");
     try t.expectEqual(p{ .max_retries = 0, .max_retry_delay_ms = 3_600_000 }, s.provider_retry);
+}
+
+test "provider retry pure admission permits only an explicitly selected fresh text request" {
+    const t = std.testing;
+    const p = ProviderRetryPreferences;
+    const base: p.OneShotRequest = .{
+        .origin = .explicit_cli_single_text,
+        .route = .exact_builtin_stateless_text,
+        .history = .fresh_no_session,
+        .media = .text_only,
+        .tools = .explicitly_disabled,
+        .agent_retry = .disabled,
+        .handling = .before_request,
+    };
+    try t.expectEqual(p.Admission.not_requested, (p{}).admit(base));
+    const selected = p{ .max_retries = 2 };
+    try t.expectEqual(p.Admission{ .one_shot = .{
+        .max_retries = 2,
+        .server_delay_limit_ms = 60_000,
+        .total_wait_limit_ms = 300_000,
+    } }, selected.admit(base));
+    const uncapped_server_delay = p{ .max_retries = 1, .max_retry_delay_ms = 0 };
+    try t.expectEqual(p.Admission{ .one_shot = .{
+        .max_retries = 1,
+        .server_delay_limit_ms = null,
+        .total_wait_limit_ms = 300_000,
+    } }, uncapped_server_delay.admit(base));
+    try t.expectEqual(p.Admission.unsupported_request, (p{ .max_retries = 6 }).admit(base));
+    try t.expectEqual(p.Admission.unsupported_request, (p{ .max_retries = 2, .max_retry_delay_ms = 3_600_001 }).admit(base));
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(.{}));
+    var unsafe = base;
+    unsafe.origin = .other;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.route = .unqualified;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.history = .existing_or_continuation;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.media = .attached;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.tools = .admitted;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.handling = .committed_output;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe.handling = .aborted;
+    try t.expectEqual(p.Admission.unsupported_request, selected.admit(unsafe));
+    unsafe = base;
+    unsafe.agent_retry = .active;
+    try t.expectEqual(p.Admission.agent_retries_enabled, selected.admit(unsafe));
+    unsafe.agent_retry = .unknown;
+    try t.expectEqual(p.Admission.agent_retries_enabled, selected.admit(unsafe));
 }
 
 test "provider retry and timeout updates refuse malformed input without partial mutation" {
