@@ -1427,8 +1427,12 @@ test "editor keys are unambiguous and do not inherit empty-input commands" {
         \\{"tui.editor.undo":"shift+ctrl+p","tui.editor.cursorLeft":["ctrl+shift+p"]}
         ,
     }) |bad| try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, bad));
+    const clip = try Bindings.parse(a, "{\"tui.input.copy\":\"f2\"}");
+    try t.expectEqual(Edit.@"tui.input.copy", clip.gesture(.f2).?);
+    try t.expect(clip.lookup(.f2) == null);
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"tui.input.copy\":\"ctrl+c\"}"));
     try t.expectError(error.UnknownEditorAction, Bindings.parse(a,
-        \\{"tui.input.copy":"f2"}
+        \\{"tui.input.copyCommand":"f2"}
     ));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
         \\{"tui.editor.cursorRight":"ctrl+c"}
