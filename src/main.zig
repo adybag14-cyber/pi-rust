@@ -48,6 +48,30 @@ fn listTree(gpa: std.mem.Allocator, io: Io, path: []const u8, json: bool) !void 
     }
 }
 
+fn aliasLaunchModel(cli: coding.args.Args) ![]const u8 {
+    if (cli.help or cli.version or cli.command != null or cli.print or cli.mode != .text or
+        cli.event_format != null or cli.prompt_sequence or cli.list_models or cli.list_sessions or cli.resume_session or
+        cli.session != null or cli.continue_session or cli.session_id != null or cli.session_leaf != null or cli.fork != null or
+        cli.view_session != null or cli.list_branches != null or cli.session_stats != null or cli.archive_path != null or
+        cli.migrate_source != null or cli.export_path != null or cli.messages.items.len != 0 or cli.file_args.items.len != 0 or
+        cli.prompt_templates.items.len != 0 or cli.skills.items.len != 0 or (cli.approve orelse false))
+        return error.ModelAliasRequiresForeground;
+    if (!std.mem.eql(u8, cli.provider orelse "", "openai") or
+        !std.mem.eql(u8, cli.api orelse "", "openai-responses") or cli.models_file != null or
+        cli.base_url != null or cli.offline or cli.mock_script != null)
+        return error.ModelAliasRequiresCanonicalResponses;
+    if (!cli.no_tools or !cli.no_mcp or cli.tools != null or cli.rpc_shell)
+        return error.ModelAliasRequiresNoTools;
+    const id = cli.model orelse return error.ModelAliasRequiresExplicitPhysicalModel;
+    try coding.models.validateId(id);
+    return id;
+}
+
+fn checkAliasNativeRoute(provider: ai.Provider, responses: bool, custom: bool, base_override: ?[]const u8, offline: bool) !void {
+    if (provider != .openai or !responses or custom or base_override != null or offline)
+        return error.ModelAliasRequiresCanonicalResponses;
+}
+
 fn start(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const gpa = init.gpa;
@@ -59,6 +83,7 @@ fn start(init: std.process.Init) !void {
 
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
+    const alias_launch_model = if (cli.register_model_alias != null) try aliasLaunchModel(cli) else null;
     if (cli.command) |cmd| if (coding.packages.commandHelp(cmd, cli.command_args.items)) |help| {
         try tui.render.printLine(io, "Usage:");
         try tui.render.printLine(io, help.usage);
@@ -226,6 +251,9 @@ fn start(init: std.process.Init) !void {
     const redirected = redirectMode(input_terminal, output_terminal, cli.interactive or cli.mode == .rpc);
     const interactive_terminal = input_terminal and output_terminal and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
+    if (alias_launch_model != null and (!interactive_terminal or environ.get("SSH_CONNECTION") != null or
+        environ.get("SSH_CLIENT") != null or environ.get("SSH_TTY") != null))
+        return error.ModelAliasRequiresForeground;
     const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
     const keybindings_source = try tui.keys.Source.choose(arena, cli.keybindings, agent_dir, fullscreen);
     var console_buffer: [4096]u8 = undefined;
@@ -346,6 +374,7 @@ fn start(init: std.process.Init) !void {
         if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
         return error.UnknownApi;
     } else scoped_responses or (custom_base == null and !provider.scopedTextChat());
+    if (alias_launch_model != null) try checkAliasNativeRoute(provider, responses_api, endpoint != null, custom_base, cli.offline);
     const prefer_native_responses_sse = try settings.provider_transport.useNativeResponsesSse(
         provider == .openai and responses_api and !has_custom and custom_base == null and cli.models_file == null,
         (cli.no_tools or cli.no_builtin_tools) and cli.tools == null and !cli.rpc_shell,
@@ -385,6 +414,13 @@ fn start(init: std.process.Init) !void {
     if (has_custom and coding.models.find(available, ref.id) == null) return error.UnknownCustomModel;
     if (deepseek_text and coding.models.find(available, ref.id) == null) return error.UnknownDeepSeekModel;
     if (scoped_text and coding.models.find(available, ref.id) == null) return error.UnknownProviderTextModel;
+    if (alias_launch_model) |granted| {
+        if (!std.mem.eql(u8, granted, ref.id) or !catalog.includesModel(vendor, granted))
+            return error.ModelAliasRequiresExplicitPhysicalModel;
+        for (choices) |choice| {
+            if (std.mem.eql(u8, choice.model.id, granted)) break;
+        } else return error.AliasTargetNotAdmitted;
+    }
     var model: ?[]const u8 = ref.id;
     var scoped_thinking: ?[]const u8 = null;
     for (choices) |choice| {
@@ -742,6 +778,14 @@ fn start(init: std.process.Init) !void {
         .model_display_owned = &model_display_owned,
     };
 
+    if (cli.register_model_alias) |name| {
+        const direct = if (openai_storage) |*storage| storage else return error.ModelAliasRequiresCanonicalResponses;
+        if (direct.api != .responses or !std.mem.eql(u8, direct.base_url, ai.providers.defaultBaseUrl(.openai)) or
+            client.ptr != @as(*anyopaque, @ptrCast(direct)))
+            return error.ModelAliasRequiresCanonicalResponses;
+        try live.installModelAlias(name, alias_launch_model.?, &direct.model);
+    }
+    defer live.deinitModelAlias();
     live.applyMetadata(ref.id);
     defer coding.live_state.resetScope(&live);
 
@@ -1444,6 +1488,39 @@ fn redirectMode(input_terminal: bool, output_terminal: bool, explicit_reader: bo
     if (explicit_reader) return .none;
     if (!input_terminal) return .pipe_input;
     return if (output_terminal) .none else .output_only;
+}
+
+test "alias launch admits only an explicit foreground canonical Responses grant" {
+    const t = std.testing;
+    const explicit: coding.args.Args = .{
+        .provider = "openai",
+        .api = "openai-responses",
+        .model = "fixture-physical",
+        .register_model_alias = "quick",
+        .no_tools = true,
+        .no_mcp = true,
+    };
+    try t.expectEqualStrings("fixture-physical", try aliasLaunchModel(explicit));
+    var wrong = explicit;
+    wrong.model = null;
+    try t.expectError(error.ModelAliasRequiresExplicitPhysicalModel, aliasLaunchModel(wrong));
+    wrong = explicit;
+    wrong.provider = null;
+    try t.expectError(error.ModelAliasRequiresCanonicalResponses, aliasLaunchModel(wrong));
+    wrong = explicit;
+    wrong.api = "openai-completions";
+    try t.expectError(error.ModelAliasRequiresCanonicalResponses, aliasLaunchModel(wrong));
+    wrong = explicit;
+    wrong.mode = .rpc;
+    try t.expectError(error.ModelAliasRequiresForeground, aliasLaunchModel(wrong));
+    wrong = explicit;
+    wrong.no_mcp = false;
+    try t.expectError(error.ModelAliasRequiresNoTools, aliasLaunchModel(wrong));
+    try checkAliasNativeRoute(.openai, true, false, null, false);
+    try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, false, ai.providers.defaultBaseUrl(.openai), false));
+    try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, true, null, false));
+    try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, false, null, true));
+    try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.mock, true, false, null, false));
 }
 
 test "print mode respects either redirected stream without reading a terminal" {

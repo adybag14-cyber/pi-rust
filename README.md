@@ -106,6 +106,8 @@ Custom descriptors may specify `input` (`["text"]` or `["text","image"]`), `reas
 
 `--models 'gpt-4o:low,gpt-4o-mini:high'` or the `enabledModels` array in settings defines an ordered, deduplicated cycle on the active provider. Use `/models`, `/cycle-model [previous]`, or RPC `cycle_model`. Exact IDs, `provider/id`, simple `*` / `?` globs and case-insensitive partial matches are supported. A nonempty scope with no match fails. Model choices can append a prompt-guidance level; an explicit `--thinking` wins at startup. `--list-models` is a local query and does not check entitlement.
 
+For a foreground terminal on the built-in OpenAI Responses endpoint, `--register-model-alias quick --provider openai --api openai-responses --model <EXACT_PHYSICAL_ID> --no-tools --no-mcp` registers a temporary label for the exact physical model already admitted at launch, with tools and MCP disabled. `<EXACT_PHYSICAL_ID>` is a placeholder for that model's literal ID. `/model --alias quick` selects it locally without sending a request; the client still uses the original model ID. The alias is never saved or used as a fallback. A change to the bound client, catalog, or model scope invalidates the alias without rebinding. Custom endpoints, redirected or SSH-marked launches, offline mode, RPC, and the SDK are excluded.
+
 Native RPC also accepts `get_scoped_models`, `reset_scoped_models` and an ordered, exact-ID replacement:
 ```json
 {"type":"set_scoped_models","provider":"openai","models":[{"modelId":"gpt-4o-mini","thinkingLevel":"low"},{"modelId":"gpt-4o"}]}

@@ -5,6 +5,27 @@ const agent_loop = @import("../agent/loop.zig");
 const models = @import("models.zig");
 const resources = @import("resources.zig");
 const preferences = @import("settings.zig");
+const model_aliases = @import("model_aliases.zig");
+
+const alias_provider = "openai";
+const alias_api = "openai-responses";
+
+const AliasScopeRow = struct { id: []const u8, thinking: ?[]const u8 };
+const BoundModelAlias = struct {
+    memory: std.heap.ArenaAllocator,
+    registry: model_aliases.Registry,
+    namespace: []const model_aliases.CatalogRow,
+    scope: []const AliasScopeRow,
+    scoped: bool,
+    catalogue_owner: []const models.Model,
+    available_owner: []const models.Model,
+    scope_owner: []const models.Choice,
+    client_model: *[]const u8,
+    generation: u64,
+    selected: bool = false,
+};
+
+pub const SelectedModelAlias = struct { name: []const u8, physical_model: []const u8 };
 
 /// Live knobs shared by the interactive loop and slash handlers.
 pub const LiveState = struct {
@@ -24,6 +45,8 @@ pub const LiveState = struct {
     initial_scope: ?struct { choices: []const models.Choice, scoped: bool } = null,
     scope_storage: ?std.heap.ArenaAllocator = null,
     custom: bool = false,
+    model_alias: ?BoundModelAlias = null,
+    model_alias_generation: u64 = 1,
 
     /// Agent loop config used on every turn (updated in place).
     agent_cfg: *agent_loop.AgentConfig,
@@ -42,6 +65,103 @@ pub const LiveState = struct {
     requested_output_limit: ?usize = null,
     active_input_limits: ?*@import("../ai/transport.zig").InputLimits = null,
     requested_input_bytes: ?usize = null,
+
+    pub fn installModelAlias(self: *LiveState, name: []const u8, physical_model: []const u8, client_model: *[]const u8) !void {
+        if (self.model_alias != null or self.model_alias_generation != 1) return error.ModelAliasCannotRebind;
+        if (!self.aliasClientIsCurrent(client_model)) return error.ModelAliasRequiresCanonicalResponses;
+        if (!std.mem.eql(u8, client_model.*, physical_model) or aliasChoice(self.choices, physical_model) == null)
+            return error.AliasTargetNotAdmitted;
+        if (self.available.len > model_aliases.max_catalog_rows or self.choices.len > model_aliases.max_catalog_rows)
+            return error.ModelAliasViewTooLarge;
+        var current: [model_aliases.max_catalog_rows]model_aliases.CatalogRow = undefined;
+        const rows = current[0..self.available.len];
+        for (self.available, rows) |model, *row| {
+            if (!aliasModelIsCanonical(model)) return error.ModelAliasRequiresCanonicalResponses;
+            row.* = .{ .id = model.id, .api = alias_api };
+        }
+        const owner: model_aliases.Owner = .{ .provider = alias_provider, .api = alias_api, .generation = self.model_alias_generation };
+        var registry = try model_aliases.Registry.init(self.gpa, .{
+            .owner = owner,
+            .namespace = rows,
+            .admitted_ids = &.{physical_model},
+        }, &.{.{ .alias_id = name, .target_model_id = physical_model }});
+        errdefer registry.deinit();
+
+        var memory = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const namespace = try a.alloc(model_aliases.CatalogRow, rows.len);
+        for (rows, namespace) |row, *saved| saved.* = .{ .id = try a.dupe(u8, row.id), .api = alias_api };
+        const scope = try a.alloc(AliasScopeRow, self.choices.len);
+        for (self.choices, scope) |choice, *saved| {
+            if (!aliasModelIsCanonical(choice.model) or models.find(self.available, choice.model.id) == null)
+                return error.AliasTargetNotAdmitted;
+            saved.* = .{
+                .id = try a.dupe(u8, choice.model.id),
+                .thinking = if (choice.thinking) |level| try resources.thinkingLevel(level) else null,
+            };
+        }
+        self.model_alias = .{
+            .memory = memory,
+            .registry = registry,
+            .namespace = namespace,
+            .scope = scope,
+            .scoped = self.scoped,
+            .catalogue_owner = self.catalog.models,
+            .available_owner = self.available,
+            .scope_owner = self.choices,
+            .client_model = client_model,
+            .generation = self.model_alias_generation,
+        };
+    }
+
+    pub fn deinitModelAlias(self: *LiveState) void {
+        self.invalidateModelAlias();
+        if (self.model_alias) |*binding| {
+            binding.registry.deinit();
+            binding.memory.deinit();
+        }
+        self.model_alias = null;
+    }
+
+    fn invalidateModelAlias(self: *LiveState) void {
+        if (self.model_alias) |*binding| {
+            binding.selected = false;
+            if (self.model_alias_generation == binding.generation) self.model_alias_generation += 1;
+        }
+    }
+
+    fn aliasClientIsCurrent(self: *const LiveState, client_model: *[]const u8) bool {
+        return !self.custom and self.catalog.endpointFor(alias_provider) == null and
+            self.agent_cfg.tool_filter.no_tools and self.active_model == client_model and
+            std.mem.eql(u8, self.agent_cfg.provider orelse "", alias_provider) and
+            std.mem.eql(u8, self.agent_cfg.api orelse "", alias_api) and
+            std.mem.eql(u8, self.agent_cfg.model orelse "", client_model.*) and
+            std.mem.eql(u8, self.model_display.* orelse "", client_model.*);
+    }
+
+    fn modelAliasIsCurrent(self: *const LiveState, binding: *const BoundModelAlias) bool {
+        if (self.model_alias_generation != binding.generation or !self.aliasClientIsCurrent(binding.client_model) or
+            self.scoped != binding.scoped or self.catalog.models.ptr != binding.catalogue_owner.ptr or
+            self.catalog.models.len != binding.catalogue_owner.len or self.available.ptr != binding.available_owner.ptr or
+            self.choices.ptr != binding.scope_owner.ptr or self.available.len != binding.namespace.len or self.choices.len != binding.scope.len)
+            return false;
+        for (self.available, binding.namespace) |model, saved| {
+            if (!aliasModelIsCanonical(model) or !std.mem.eql(u8, model.id, saved.id)) return false;
+        }
+        for (self.choices, binding.scope) |choice, saved| {
+            if (!aliasModelIsCanonical(choice.model) or !std.mem.eql(u8, choice.model.id, saved.id) or
+                !sameAliasThinking(choice.thinking, saved.thinking)) return false;
+        }
+        return aliasChoice(self.choices, binding.client_model.*) != null;
+    }
+
+    pub fn selectedModelAlias(self: *const LiveState) ?SelectedModelAlias {
+        const binding = if (self.model_alias) |*value| value else return null;
+        if (!binding.selected or !self.modelAliasIsCurrent(binding)) return null;
+        const entry = binding.registry.entries[0];
+        return .{ .name = entry.alias_id, .physical_model = entry.target_model_id };
+    }
 
     /// Keep all derived metadata tied to the actual model at startup and
     /// after /model, cycling or RPC selection. Never inherit another price.
@@ -64,7 +184,24 @@ pub const LiveState = struct {
     }
 };
 
+fn aliasModelIsCanonical(model: models.Model) bool {
+    return std.mem.eql(u8, model.provider, alias_provider) and std.mem.eql(u8, model.api orelse "", alias_api);
+}
+
+fn aliasChoice(choices: []const models.Choice, id: []const u8) ?models.Choice {
+    for (choices) |choice| {
+        if (aliasModelIsCanonical(choice.model) and std.mem.eql(u8, choice.model.id, id)) return choice;
+    }
+    return null;
+}
+
+fn sameAliasThinking(current: ?[]const u8, saved: ?[]const u8) bool {
+    if (current) |level| return std.mem.eql(u8, level, saved orelse return false);
+    return saved == null;
+}
+
 pub fn resetScope(state: *LiveState) void {
+    state.invalidateModelAlias();
     if (state.scope_storage) |*storage| storage.deinit();
     state.scope_storage = null;
     if (state.initial_scope) |initial| {
@@ -197,6 +334,7 @@ pub fn chooseScope(state: *LiveState, enabled: []const bool) !void {
 }
 
 fn installScope(state: *LiveState, storage: std.heap.ArenaAllocator, choices: []const models.Choice, scoped: bool) void {
+    state.invalidateModelAlias();
     if (state.initial_scope == null) state.initial_scope = .{ .choices = state.choices, .scoped = state.scoped };
     if (state.scope_storage) |*prev| prev.deinit();
     state.scope_storage = storage;
@@ -214,7 +352,28 @@ pub fn applyModel(state: *LiveState, new_id: []const u8) !void {
         break :blk new_id;
     } else new_id;
     const ref = if (models.find(state.available, input) != null) models.Reference{ .id = input } else models.reference(input);
+    if (state.model_alias) |*binding| {
+        if (std.ascii.eqlIgnoreCase(ref.id, binding.registry.entries[0].alias_id))
+            return error.ModelAliasRequiresExplicitSelector;
+    }
     try applyChoice(state, ref.id, ref.thinking);
+}
+
+pub fn applyModelAlias(state: *LiveState, name: []const u8) !SelectedModelAlias {
+    const binding = if (state.model_alias) |*value| value else return error.ModelAliasNotRegistered;
+    if (!state.modelAliasIsCurrent(binding)) {
+        state.invalidateModelAlias();
+        return error.StaleModelAliasRegistry;
+    }
+    const target = (try binding.registry.lookup(.{
+        .owner = .{ .provider = alias_provider, .api = alias_api, .generation = state.model_alias_generation },
+        .namespace = binding.namespace,
+        .admitted_ids = &.{binding.registry.entries[0].target_model_id},
+    }, name)) orelse return error.UnknownModelAlias;
+    const choice = aliasChoice(state.choices, target.model_id) orelse return error.AliasTargetNotAdmitted;
+    try applyChoice(state, target.model_id, choice.thinking);
+    binding.selected = true;
+    return .{ .name = binding.registry.entries[0].alias_id, .physical_model = target.model_id };
 }
 
 pub fn cycleModel(state: *LiveState, previous: bool) !?models.Model {
@@ -254,6 +413,130 @@ fn applyChoice(state: *LiveState, id: []const u8, thinking: ?[]const u8) !void {
 
     if (state.active_model) |am| {
         am.* = owned;
+    }
+    if (state.model_alias) |*binding| binding.selected = false;
+}
+
+test "foreground alias changes only the admitted physical model and cannot rebind" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |edit_scope| {
+        var catalogue = [_]models.Model{
+            .{ .provider = alias_provider, .api = alias_api, .id = "fixture-a", .name = "A", .contextWindow = 2400 },
+            .{ .provider = alias_provider, .api = alias_api, .id = "fixture-b", .name = "B", .contextWindow = 1200 },
+        };
+        const choices = [_]models.Choice{ .{ .model = catalogue[0] }, .{ .model = catalogue[1] } };
+        var displayed: ?[]const u8 = "fixture-a";
+        var physical: []const u8 = "fixture-a";
+        var model_owned = false;
+        defer if (model_owned) a.free(displayed.?);
+        var system: ?[]u8 = null;
+        var context: ?[]u8 = null;
+        var cfg: agent_loop.AgentConfig = .{
+            .provider = alias_provider,
+            .api = alias_api,
+            .model = physical,
+            .tool_filter = .{ .no_tools = true },
+        };
+        var state: LiveState = .{
+            .gpa = a,
+            .io = t.io,
+            .cwd = ".",
+            .agent_dir = null,
+            .available = &catalogue,
+            .choices = &choices,
+            .agent_cfg = &cfg,
+            .model_display = &displayed,
+            .model_display_owned = &model_owned,
+            .active_model = &physical,
+            .owned_system = &system,
+            .owned_context = &context,
+        };
+        defer state.deinitModelAlias();
+        defer resetScope(&state);
+
+        if (!edit_scope) {
+            const ai = @import("../ai/root.zig");
+            var direct: ai.openai.OpenAIClient = .{
+                .gpa = a,
+                .io = t.io,
+                .api_key = "",
+                .base_url = ai.providers.defaultBaseUrl(.openai),
+                .model = "fixture-a",
+                .api = .responses,
+            };
+            var wire_display: ?[]const u8 = direct.model;
+            var wire_owned = false;
+            defer if (wire_owned) a.free(wire_display.?);
+            var wire_system: ?[]u8 = null;
+            var wire_context: ?[]u8 = null;
+            var wire_cfg = cfg;
+            wire_cfg.model = direct.model;
+            var wire_state = state;
+            wire_state.agent_cfg = &wire_cfg;
+            wire_state.model_display = &wire_display;
+            wire_state.model_display_owned = &wire_owned;
+            wire_state.owned_system = &wire_system;
+            wire_state.owned_context = &wire_context;
+            wire_state.active_model = &direct.model;
+            defer wire_state.deinitModelAlias();
+
+            try wire_state.installModelAlias("quick", "fixture-a", &direct.model);
+            try applyModel(&wire_state, "fixture-b");
+            try t.expectEqualStrings("fixture-b", direct.model);
+            const chosen = try applyModelAlias(&wire_state, "quick");
+            try t.expectEqualStrings("quick", chosen.name);
+            try t.expect(wire_state.active_model.? == &direct.model);
+
+            const body = try ai.responses.requestBodyLimited(a, direct.model, &.{
+                .{ .role = "user", .content = "fictional alias witness" },
+            }, "[]", false, direct.max_output_tokens);
+            defer a.free(body);
+            try t.expectEqualStrings(
+                "{\"model\":\"fixture-a\",\"store\":false,\"stream\":false,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"fictional alias witness\"}]}",
+                body,
+            );
+        }
+
+        state.custom = true;
+        try t.expectError(error.ModelAliasRequiresCanonicalResponses, state.installModelAlias("quick", "fixture-a", &physical));
+        state.custom = false;
+        try t.expectError(error.AliasTargetNotAdmitted, state.installModelAlias("quick", "fixture-b", &physical));
+        try state.installModelAlias("quick", "fixture-a", &physical);
+        try t.expect(state.selectedModelAlias() == null);
+        try applyModel(&state, "fixture-b");
+        try t.expectEqualStrings("fixture-b", physical);
+        try t.expectError(error.UnknownModelAlias, applyModelAlias(&state, "missing"));
+        try t.expectError(error.InvalidModelAlias, applyModelAlias(&state, "Quick"));
+        try t.expectError(error.ModelAliasRequiresExplicitSelector, applyModel(&state, "openai/quick:off"));
+        try t.expectEqualStrings("fixture-b", physical);
+
+        const selected = try applyModelAlias(&state, "quick");
+        try t.expectEqualStrings("quick", selected.name);
+        try t.expectEqualStrings("fixture-a", selected.physical_model);
+        try t.expectEqualStrings("fixture-a", state.selectedModelAlias().?.physical_model);
+        try t.expectEqualStrings("fixture-a", physical);
+        try t.expectEqualStrings("fixture-a", displayed.?);
+        try t.expectEqualStrings("fixture-a", cfg.model.?);
+        try t.expectEqual(@as(?usize, 2400), cfg.compaction.model_window);
+        try t.expectEqualStrings("fixture-b", (try cycleModel(&state, false)).?.id);
+        try t.expectEqualStrings("fixture-b", physical);
+        try t.expect(state.selectedModelAlias() == null);
+        try t.expectEqualStrings("fixture-a", (try applyModelAlias(&state, "quick")).physical_model);
+
+        if (edit_scope) {
+            try setScope(&state, "fixture-b");
+            try t.expectError(error.StaleModelAliasRegistry, applyModelAlias(&state, "quick"));
+            resetScope(&state);
+        } else {
+            catalogue[1].id = "fixture-c";
+            try t.expectError(error.StaleModelAliasRegistry, applyModelAlias(&state, "quick"));
+            catalogue[1].id = "fixture-b";
+        }
+        try t.expect(state.selectedModelAlias() == null);
+        try t.expectError(error.StaleModelAliasRegistry, applyModelAlias(&state, "quick"));
+        try t.expectError(error.ModelAliasCannotRebind, state.installModelAlias("quick", "fixture-a", &physical));
+        try t.expectEqualStrings("fixture-a", physical);
     }
 }
 
