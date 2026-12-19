@@ -11,6 +11,7 @@ pub const trueColor = depth.enabled;
 
 pub const Mode = enum { regular, fullscreen };
 pub const Appearance = enum { dark, light };
+const Origin = enum { builtin, user, project, explicit };
 
 /// Read only the bounded ANSI background hint. No terminal query, input
 /// consumption, shell, OS theme lookup, or remote/multiplexer assumption.
@@ -26,6 +27,7 @@ pub fn terminalAppearance(hint: ?[]const u8) Appearance {
 
 pub const Palette = struct {
     name: []const u8 = "dark",
+    origin: Origin = .builtin,
     accent: []const u8 = ansi.cyan,
     muted: []const u8 = ansi.dim,
     success: []const u8 = ansi.green,
@@ -95,7 +97,7 @@ fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
     if (palette != .object or palette.object.count() == 0) return error.InvalidThemeColors;
     var out: Palette = .{ .name = name.string };
     inline for (std.meta.fields(Palette)) |f| {
-        if (comptime !std.mem.eql(u8, f.name, "name")) {
+        if (comptime f.type == []const u8 and !std.mem.eql(u8, f.name, "name")) {
             if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars, rgb_enabled);
         }
     }
@@ -126,14 +128,46 @@ pub const Registry = struct {
         return null;
     }
 
+    const Pair = struct { light: []const u8, dark: []const u8 };
+
+    fn themePair(name: []const u8) !?Pair {
+        const slash = std.mem.indexOfScalar(u8, name, '/') orelse return null;
+        const light = std.mem.trim(u8, name[0..slash], " \t\r\n");
+        const dark = std.mem.trim(u8, name[slash + 1 ..], " \t\r\n");
+        if (!validName(light) or !validName(dark)) return error.UnknownTheme;
+        return .{ .light = light, .dark = dark };
+    }
+
     pub fn select(self: *Registry, name: []const u8) !void {
-        const effective = if (std.mem.indexOfScalar(u8, name, '/')) |slash| pair: {
-            const light = std.mem.trim(u8, name[0..slash], " \t\r\n");
-            const dark = std.mem.trim(u8, name[slash + 1 ..], " \t\r\n");
-            if (!validName(light) or !validName(dark)) return error.UnknownTheme;
-            break :pair if (self.appearance == .light) light else dark;
-        } else name;
+        const effective = if (try themePair(name)) |pair|
+            if (self.appearance == .light) pair.light else pair.dark
+        else
+            name;
         self.active = self.index(effective) orelse return error.UnknownTheme;
+    }
+
+    fn persistableName(self: Registry, name: []const u8) bool {
+        const selected = self.items.items[self.index(name) orelse return false];
+        return selected.origin == .builtin or selected.origin == .user;
+    }
+
+    /// Explicit CLI and project selections are local to the live session.
+    /// A user-profile startup choice can only name bounded, inert palettes
+    /// already loaded from this profile, or a built-in theme.
+    pub fn canSaveProfileChoice(self: Registry, name: []const u8) bool {
+        if (themePair(name) catch return false) |pair|
+            return self.persistableName(pair.light) and self.persistableName(pair.dark);
+        return self.persistableName(name);
+    }
+
+    pub fn profileChoices(self: Registry, a: Allocator, include_builtins: bool) ![]const []const u8 {
+        var found: std.ArrayList([]const u8) = .empty;
+        errdefer found.deinit(a);
+        for (self.items.items) |palette| {
+            if (palette.origin == .user or (include_builtins and palette.origin == .builtin))
+                try found.append(a, palette.name);
+        }
+        return try found.toOwnedSlice(a);
     }
 
     fn reserveFile(self: *Registry) !void {
@@ -141,22 +175,23 @@ pub const Registry = struct {
         self.attempts += 1;
     }
 
-    fn loadFile(self: *Registry, io: Io, dir: Io.Dir, path: []const u8) !void {
+    fn loadFile(self: *Registry, io: Io, dir: Io.Dir, path: []const u8, origin: Origin) !void {
         try self.reserveFile();
         const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.ExpectedThemeFile;
         const json = try dir.readFileAlloc(io, path, self.arena, .limited(max_file_size));
-        try self.applyFile(json);
+        try self.applyFile(json, origin);
     }
 
-    fn applyFile(self: *Registry, json: []const u8) !void {
-        const parsed = try parseDepth(self.arena, json, self.rgb_enabled);
+    fn applyFile(self: *Registry, json: []const u8, origin: Origin) !void {
+        var parsed = try parseDepth(self.arena, json, self.rgb_enabled);
+        parsed.origin = origin;
         if (self.index(parsed.name)) |i| {
             self.items.items[i] = parsed;
         } else try self.items.append(self.arena, parsed);
     }
 
-    fn loadDir(self: *Registry, io: Io, path: []const u8, explicit: bool) !void {
+    fn loadDir(self: *Registry, io: Io, path: []const u8, origin: Origin) !void {
         var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(io);
         var it = dir.iterate();
@@ -171,14 +206,15 @@ pub const Registry = struct {
                 return std.mem.lessThan(u8, x, y);
             }
         }.less);
-        for (files.items) |file| self.loadFile(io, dir, file) catch |err| {
-            if (explicit or err == error.OutOfMemory or err == error.Canceled) return err;
+        for (files.items) |file| self.loadFile(io, dir, file, origin) catch |err| {
+            if (origin == .explicit or err == error.OutOfMemory or err == error.Canceled) return err;
         };
     }
 
     fn discover(self: *Registry, io: Io, base: []const u8, project: bool) !void {
         const path = try std.fs.path.join(self.arena, if (project) &.{ base, ".pi", "themes" } else &.{ base, "themes" });
-        self.loadDir(io, path, false) catch |err| switch (err) {
+        const origin: Origin = if (project) .project else .user;
+        self.loadDir(io, path, origin) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.AccessDenied => {},
             else => return err,
         };
@@ -187,7 +223,7 @@ pub const Registry = struct {
         // Theme parser values may borrow the JSON; keep both inside this arena.
         for (try configured.load(self.arena, io, profile, .theme, max_files - self.attempts)) |file| {
             try self.reserveFile();
-            try self.applyFile(file.bytes);
+            try self.applyFile(file.bytes, origin);
         }
     }
 
@@ -209,7 +245,7 @@ pub const Registry = struct {
         if (project_dir) |dir| try self.discover(io, dir, true);
         for (paths) |path| {
             const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
-            if (stat.kind == .directory) try self.loadDir(io, path, true) else try self.loadFile(io, Io.Dir.cwd(), path);
+            if (stat.kind == .directory) try self.loadDir(io, path, .explicit) else try self.loadFile(io, Io.Dir.cwd(), path, .explicit);
         }
         return self;
     }
@@ -293,6 +329,33 @@ test "system and paired themes resolve without changing named palettes or failed
         try snapshot.registry.select("dark");
         try t.expectEqualStrings(ansi.cyan, snapshot.registry.get().accent);
     }
+}
+
+test "profile palette choices exclude transient and project definitions and preserve live selection" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var palette = try Registry.init(a, t.io, null, null, &.{}, true);
+    try palette.applyFile("{\"name\":\"profile-light\",\"colors\":{\"accent\":25}}", .user);
+    try palette.applyFile("{\"name\":\"profile-dark\",\"colors\":{\"accent\":31}}", .user);
+    try palette.applyFile("{\"name\":\"demo-project\",\"colors\":{\"accent\":33,\"origin\":\"user\"}}", .project);
+    try palette.applyFile("{\"name\":\"demo-cli\",\"colors\":{\"accent\":47}}", .explicit);
+    const user_choices = try palette.profileChoices(a, false);
+    try t.expectEqual(@as(usize, 2), user_choices.len);
+    try t.expectEqualStrings("profile-light", user_choices[0]);
+    try t.expectEqualStrings("profile-dark", user_choices[1]);
+    try t.expect(palette.canSaveProfileChoice("profile-light"));
+    try t.expect(palette.canSaveProfileChoice("profile-light/profile-dark"));
+    try t.expect(!palette.canSaveProfileChoice("profile-light/demo-project"));
+    try t.expect(!palette.canSaveProfileChoice("demo-cli"));
+    try t.expect(!palette.canSaveProfileChoice("profile-light/../profile-dark"));
+    try t.expectEqualStrings("dark", palette.get().name);
+    try palette.select("demo-project");
+    try t.expectEqualStrings("demo-project", palette.get().name);
+    try palette.applyFile("{\"name\":\"profile-dark\",\"colors\":{\"accent\":88}}", .project);
+    try t.expect(!palette.canSaveProfileChoice("profile-light/profile-dark"));
+    try t.expectEqualStrings("demo-project", palette.get().name);
 }
 
 test "theme registry resolves RGB, palette indices and OKHSL aliases without raw controls" {

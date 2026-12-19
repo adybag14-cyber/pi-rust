@@ -75,6 +75,9 @@ pub const Key = enum {
     @"ctrl+g",
     @"ctrl+j",
     @"ctrl+k",
+    @"ctrl+q",
+    @"alt+q",
+    @"alt+v",
     @"ctrl+w",
     @"ctrl+y",
     @"ctrl+z",
@@ -82,6 +85,7 @@ pub const Key = enum {
     @"ctrl+]",
     @"ctrl+alt+]",
     @"alt+z",
+    escape,
 
     /// Raw Ctrl+C, Ctrl+D, CR, LF and Tab deliberately have no
     /// configurable identity. Windows ASCII LF is not distinguishable
@@ -95,6 +99,7 @@ pub const Key = enum {
             0x07 => .@"ctrl+g",
             0x08, 0x7f => .backspace,
             0x0b => .@"ctrl+k",
+            0x11 => .@"ctrl+q",
             0x15 => .@"ctrl+u",
             0x17 => .@"ctrl+w",
             0x19 => .@"ctrl+y",
@@ -138,12 +143,13 @@ pub const Key = enum {
             .{ "98;5", .@"ctrl+b" },           .{ "101;5", .@"ctrl+e" },
             .{ "102;5", .@"ctrl+f" },          .{ "103;5", .@"ctrl+g" },
             .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
-            .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
-            .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
-            .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
-            .{ "103;6", .@"ctrl+shift+g" },    .{ "71;6", .@"ctrl+shift+g" },
-            .{ "45;5", .@"ctrl+-" },           .{ "93;5", .@"ctrl+]" },
-            .{ "93;7", .@"ctrl+alt+]" },
+            .{ "118;3", .@"alt+v" },           .{ "113;5", .@"ctrl+q" },
+            .{ "113;3", .@"alt+q" },           .{ "117;5", .@"ctrl+u" },
+            .{ "119;5", .@"ctrl+w" },          .{ "121;5", .@"ctrl+y" },
+            .{ "122;5", .@"ctrl+z" },          .{ "102;6", .@"ctrl+shift+f" },
+            .{ "70;6", .@"ctrl+shift+f" },     .{ "103;6", .@"ctrl+shift+g" },
+            .{ "71;6", .@"ctrl+shift+g" },     .{ "45;5", .@"ctrl+-" },
+            .{ "93;5", .@"ctrl+]" },           .{ "93;7", .@"ctrl+alt+]" },
         }) |pair| {
             if (!std.mem.startsWith(u8, code, pair[0])) continue;
             const suffix = code[pair[0].len..];
@@ -359,6 +365,11 @@ pub const Edit = enum {
     @"tui.input.copy",
     @"app.clear",
     @"app.exit",
+    @"app.message.followUp",
+    @"app.message.dequeue",
+    @"app.clipboard.pasteImage",
+    @"app.suspend",
+    @"app.editor.external",
 };
 
 const keys = std.meta.tags(Key);
@@ -638,9 +649,18 @@ pub const TranscriptBindings = struct {
 /// Optional foreground-only cancellation aliases. Raw Ctrl+C is reserved
 /// and always remains available; this map is not an editor or picker action.
 pub const InterruptBindings = struct {
+    const escape_sequences = [_][]const u8{ "\x1b[27u", "\x1b[27;1u", "\x1b[27;1:1u", "\x1b[27;1:2u" };
+    pub const max_sequence_bytes = "\x1b[27;1:2u".len;
+
     functions: [11]bool = @splat(false),
+    explicit_escape: bool = false,
 
     fn assign(self: *InterruptBindings, key: Key) !void {
+        if (key == .escape) {
+            if (self.explicit_escape) return error.DuplicateInterruptKey;
+            self.explicit_escape = true;
+            return;
+        }
         const raw = @intFromEnum(key);
         if (raw < @intFromEnum(Key.f2) or raw > @intFromEnum(Key.f12)) return error.UnknownInterruptKey;
         const entry = &self.functions[raw - @intFromEnum(Key.f2)];
@@ -656,6 +676,13 @@ pub const InterruptBindings = struct {
     /// Partial sequences, a bracketed-paste start and typed text stay intact.
     pub fn prefix(self: InterruptBindings, bytes: []const u8) ?usize {
         if (bytes.len != 0 and bytes[0] == 3) return 1;
+        // Bare ESC is ambiguous with Alt, mouse, paste and function-key
+        // prefixes. This opt-in recognizes complete enhanced Escape events.
+        if (self.explicit_escape) {
+            for (escape_sequences) |event| {
+                if (std.mem.startsWith(u8, bytes, event)) return event.len;
+            }
+        }
         const sequences = [_]struct { u8, []const u8 }{
             .{ 2, "\x1bOQ" },    .{ 3, "\x1bOR" },    .{ 4, "\x1bOS" },
             .{ 2, "\x1b[12~" },  .{ 3, "\x1b[13~" },  .{ 4, "\x1b[14~" },
@@ -723,6 +750,21 @@ pub const Bindings = struct {
         };
     }
 
+    pub fn opensExternalEditor(self: *const Bindings, key: Key) bool {
+        if (self.gesture(key)) |bound| return bound == .@"app.editor.external";
+        return key == .@"ctrl+g" and self.lookup(key) == null and
+            !self.explicit_editor_actions[@intFromEnum(Edit.@"app.editor.external")];
+    }
+
+    pub fn suspends(self: *const Bindings, key: Key) bool {
+        if (self.gesture(key)) |bound| return bound == .@"app.suspend";
+        if (self.lookup(key) != null or self.explicit_editor_actions[@intFromEnum(Edit.@"app.suspend")]) return false;
+        return key == .@"ctrl+z" and switch (@import("builtin").os.tag) {
+            .linux, .macos, .freebsd, .openbsd, .netbsd => true,
+            else => false,
+        };
+    }
+
     pub fn copiesMessage(self: *const Bindings, key: Key) bool {
         return self.bindings[@intFromEnum(key)] == .@"app.message.copy";
     }
@@ -730,6 +772,18 @@ pub const Bindings = struct {
     pub fn lookup(self: *const Bindings, key: Key) ?[]const u8 {
         const action = self.bindings[@intFromEnum(key)] orelse return null;
         return action.command();
+    }
+
+    fn describeView(out: *Io.Writer, heading: []const u8, map: anytype) Io.Writer.Error!void {
+        var opened = false;
+        for (keys) |key| {
+            const action = map.get(key) orelse continue;
+            if (!opened) {
+                try out.print("\n  {s}:", .{heading});
+                opened = true;
+            }
+            try out.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+        }
     }
 
     pub fn describe(self: *const Bindings, a: Allocator) ![]u8 {
@@ -743,6 +797,7 @@ pub const Bindings = struct {
         var first = true;
         for (keys) |key| {
             const action = self.gesture(key) orelse fallback: {
+                if (self.suspends(key)) break :fallback .@"app.suspend";
                 const physical = self.stableDefault(key) orelse continue;
                 if (self.replaces(physical)) continue;
                 break :fallback physical;
@@ -758,7 +813,26 @@ pub const Bindings = struct {
                 try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
             }
         }
-        var interrupt_heading = false;
+        try describeView(&result.writer, "List picker movement and extra confirm/cancel keys", self.picker_moves);
+        try describeView(&result.writer, "Resume picker view", self.resume_keys);
+        try describeView(&result.writer, "Session tree view", self.tree_keys);
+        try describeView(&result.writer, "Scoped model picker view", self.scope_keys);
+        var save_heading = false;
+        for (std.meta.tags(StartupSave)) |action| {
+            for (keys) |key| {
+                if (!self.startup_saves.enabled(action, key)) continue;
+                if (!save_heading) {
+                    try result.writer.writeAll("\n  Profile-save shortcuts (confirmation still required):");
+                    save_heading = true;
+                }
+                try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+            }
+        }
+        var interrupt_heading = self.interrupts.explicit_escape;
+        if (interrupt_heading) {
+            try result.writer.writeAll("\n  Waiting on a model request (Ctrl+C still works):");
+            try result.writer.writeAll("\n    escape -> app.interrupt (complete enhanced key event)");
+        }
         for (2..13) |number| {
             if (!self.interrupts.accepts(@intCast(number))) continue;
             if (!interrupt_heading) {
@@ -1004,8 +1078,21 @@ pub const Bindings = struct {
                     continue;
                 }
                 if (edit) |edit_action| {
-                    if (isScopedComposerGesture(edit_action)) {
+                    if (edit_action == .@"app.editor.external") {
                         switch (key) {
+                            .@"ctrl+g", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownEditorKey,
+                        }
+                    } else if (edit_action == .@"app.suspend") {
+                        switch (key) {
+                            .@"ctrl+z", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownEditorKey,
+                        }
+                    } else if (isScopedComposerGesture(edit_action)) {
+                        switch (key) {
+                            .@"alt+enter", .@"ctrl+q" => if (edit_action != .@"app.message.followUp") return error.UnknownEditorKey,
+                            .@"alt+up", .@"alt+q" => if (edit_action != .@"app.message.dequeue") return error.UnknownEditorKey,
+                            .@"alt+v" => if (edit_action != .@"app.clipboard.pasteImage") return error.UnknownEditorKey,
                             .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                             else => return error.UnknownEditorKey,
                         }
@@ -1047,6 +1134,39 @@ pub const Bindings = struct {
         return result;
     }
 };
+
+test "external editor alias is distinct from cancel, submission and empty-input commands" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const original: Bindings = .{};
+    try t.expect(original.opensExternalEditor(.@"ctrl+g"));
+    const alias = try Bindings.parse(a, "{\"app.editor.external\":\"f9\"}");
+    try t.expect(alias.opensExternalEditor(.f9) and !alias.opensExternalEditor(.@"ctrl+g"));
+    try t.expect(alias.lookup(.f9) == null);
+    const removed = try Bindings.parse(a, "{\"app.editor.external\":[]}");
+    try t.expect(!removed.opensExternalEditor(.@"ctrl+g"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.editor.external\":\"ctrl+c\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.editor.external\":\"f9\",\"app.suspend\":\"f9\"}"));
+}
+
+test "foreground suspend honours exact remap, unbinding and normal editor conflicts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const native: Bindings = .{};
+    try t.expect(!native.suspends(.f8));
+    if (@import("builtin").os.tag == .windows) try t.expect(!native.suspends(.@"ctrl+z"));
+    const alias = try Bindings.parse(a, "{\"app.suspend\":\"f8\"}");
+    try t.expect(alias.suspends(.f8));
+    try t.expect(!alias.suspends(.@"ctrl+z"));
+    const removed = try Bindings.parse(a, "{\"app.suspend\":[]}");
+    try t.expect(!removed.suspends(.@"ctrl+z"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.suspend\":\"ctrl+p\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.suspend\":\"f8\",\"tui.input.copy\":\"f8\"}"));
+}
 
 test "tree label shortcut is isolated to encoded Shift+L or function keys" {
     const t = std.testing;
@@ -1312,7 +1432,17 @@ test "keymap editing changes only named non-executable actions and cannot mask c
 
 fn isScopedComposerGesture(action: Edit) bool {
     return switch (action) {
-        .@"tui.input.tab", .@"tui.input.submit", .@"tui.input.copy", .@"app.clear", .@"app.exit" => true,
+        .@"tui.input.tab",
+        .@"tui.input.submit",
+        .@"tui.input.copy",
+        .@"app.clear",
+        .@"app.exit",
+        .@"app.message.followUp",
+        .@"app.message.dequeue",
+        .@"app.clipboard.pasteImage",
+        .@"app.suspend",
+        .@"app.editor.external",
+        => true,
         else => false,
     };
 }
@@ -1402,6 +1532,60 @@ test "stable editor bindings distinguish physical defaults from named overrides"
     try t.expectEqual(Key.@"ctrl+shift+f", Key.editorSequence("102;6:2u", true).?);
     try t.expect(Key.editorSequence("106;5:3u", true) == null and Key.editorSequence("106;5u", false) == null);
     try t.expect(Key.editorSequence("102;6:3u", true) == null and Key.editorSequence("200~", true) == null);
+}
+
+test "explicit Escape model interruption accepts only complete unmodified key reports" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const parsed = try Bindings.parse(a, "{\"app.interrupt\":[\"escape\",\"f7\"]}");
+    const configured = parsed.interrupts;
+    for (InterruptBindings.escape_sequences) |sequence| {
+        try t.expectEqual(sequence.len, configured.prefix(sequence).?);
+        const followed = try std.mem.concat(a, u8, &.{ sequence, "keep me" });
+        try t.expectEqual(sequence.len, configured.prefix(followed).?);
+        for (0..sequence.len) |end| try t.expect(configured.prefix(sequence[0..end]) == null);
+        const off: InterruptBindings = .{};
+        try t.expect(off.prefix(sequence) == null);
+    }
+    for ([_][]const u8{
+        "\x1b",                  "\x1bq",             "\x1b[27;1:3u", "\x1b[27;2u", "\x1b[200~\x1b[27u\x1b[201~",
+        "already typed\x1b[27u", "\x1b[27;1:3ulater",
+    }) |untouched| try t.expect(configured.prefix(untouched) == null);
+    try t.expectEqual(@as(usize, 5), configured.prefix("\x1b[18~").?);
+    try t.expectEqual(@as(usize, 1), configured.prefix("\x03").?);
+    try t.expectError(error.DuplicateInterruptKey, Bindings.parse(a, "{\"app.interrupt\":[\"escape\",\"escape\"]}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.exit\":\"escape\"}"));
+}
+
+test "explicit follow-up queue chords are distinct from raw Enter and cancellation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bound = try Bindings.parse(a,
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    for ([_]Key{ .@"alt+enter", .@"ctrl+q" }) |key|
+        try t.expectEqual(Edit.@"app.message.followUp", bound.gesture(key).?);
+    for ([_]Key{ .@"alt+up", .@"alt+q" }) |key|
+        try t.expectEqual(Edit.@"app.message.dequeue", bound.gesture(key).?);
+    try t.expectEqual(Key.@"ctrl+q", Key.editorControl(0x11).?);
+    try t.expectEqual(Key.@"ctrl+q", Key.editorSequence("113;5:1u", true).?);
+    try t.expectEqual(Key.@"alt+q", Key.editorSequence("113;3u", true).?);
+    try t.expect(Key.editorSequence("113;5:3u", true) == null);
+    try t.expect(Key.editorControl(0x03) == null and Key.editorControl('\r') == null);
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a,
+        \\{"app.message.followUp":"alt+enter","tui.input.newLine":"alt+enter"}
+    ));
+    for ([_][]const u8{
+        "{\"app.message.followUp\":\"alt+up\"}",
+        "{\"app.message.dequeue\":\"ctrl+q\"}",
+        "{\"app.exit\":\"ctrl+q\"}",
+        "{\"app.message.followUp\":\"ctrl+c\"}",
+        "{\"app.message.followUp\":\"enter\"}",
+    }) |bad| try t.expectError(error.UnknownEditorKey, Bindings.parse(a, bad));
 }
 
 test "editor keys are unambiguous and do not inherit empty-input commands" {

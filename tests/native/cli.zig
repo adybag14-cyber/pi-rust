@@ -49,6 +49,15 @@ fn start(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
     const raw = try init.minimal.args.toSlice(a);
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        if (raw.len > 4 and Case.eql(raw[1], "--fixture-pty-job-owner"))
+            return @import("posix_pty.zig").ownedJobSupervisor(a, io, raw[2..]);
+    }
+    if (raw.len == 2 and Case.eql(raw[1], "draft.txt")) {
+        // This test-only entry point is reached via the configured editor
+        // path, with exactly the owned exchange directory as cwd.
+        return externalDraftFixture(a, io);
+    }
     if (raw.len == 2 and Case.eql(raw[1], "--fixture-output")) {
         try Io.File.stdout().writeStreamingAll(io, "stdout-body\nfinal stdout");
         try Io.File.stderr().writeStreamingAll(io, "stderr-body\nfinal stderr");
@@ -155,6 +164,44 @@ fn start(init: std.process.Init) !void {
     if (failed != 0) return error.CaseFailed;
 }
 
+fn externalDraftFixture(a: std.mem.Allocator, io: Io) !void {
+    const name = "draft.txt";
+    const here = try std.process.currentPathAlloc(io, a);
+    const leaf = std.fs.path.basename(here);
+    const prefix = "pi-editor-";
+    if (!std.mem.startsWith(u8, leaf, prefix) or leaf.len != prefix.len + 32 or
+        !Case.eql(std.fs.path.basename(std.fs.path.dirname(here) orelse return error.UnownedDraftFixture), "agent"))
+        return error.UnownedDraftFixture;
+    for (leaf[prefix.len..]) |b| if (!((b >= '0' and b <= '9') or (b >= 'a' and b <= 'f')))
+        return error.UnownedDraftFixture;
+    const dir = Io.Dir.cwd();
+    const named_stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    if (named_stat.kind != .file or named_stat.nlink != 1 or named_stat.size > 64) return error.UnownedDraftFixture;
+    const normal = try dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false });
+    const version = builtin.zig_version;
+    const file = if (comptime builtin.os.tag == .windows and version.major == 0 and version.minor == 16 and version.patch == 0) changed: {
+        var adjusted = normal;
+        adjusted.flags.nonblocking = true;
+        break :changed adjusted;
+    } else normal;
+    var fail = false;
+    {
+        defer file.close(io);
+        const opened = try file.stat(io);
+        if (opened.kind != .file or opened.nlink != 1 or opened.inode != named_stat.inode or opened.size != named_stat.size)
+            return error.UnownedDraftFixture;
+        var contents: [65]u8 = undefined;
+        const got = try file.readPositionalAll(io, &contents, 0);
+        if (got != opened.size) return error.UnownedDraftFixture;
+        fail = Case.eql(contents[0..got], "retain original draft");
+        if (!fail and !Case.eql(contents[0..got], "edit this owned draft")) return error.UnownedDraftFixture;
+        const replacement = if (fail) "test rejected editor write" else "/help\nreturned π";
+        try file.writePositionalAll(io, replacement, 0);
+        try file.setLength(io, replacement.len);
+    }
+    if (fail) std.process.exit(19);
+}
+
 fn harnessLegacyRegistry(ctx: *Case) !void {
     const Id = struct { name: []const u8 };
     const retained = &[_]Id{ Id{ .name = "test_alpha" }, Id{ .name = "test_beta" } };
@@ -245,6 +292,7 @@ fn skipReason(name: []const u8) []const u8 {
         .{ "test_fullscreen_and_truecolor_are_interactive_only", "PTY-backed terminal color test" },
         .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", "PTY-backed native key editor" },
         .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", "POSIX PTY; Windows uses ConPTY" },
+        .{ "test_posix_fullscreen_suspend_restores_own_pty_and_resumes_exact_draft", "requires POSIX foreground job control; Windows verifies the non-suspending fallback" },
         .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", "POSIX terminal stdin and redirected stdout" },
         .{ "test_direct_rpc_shell_async_abort_does_not_store_cancelled_output", "POSIX shell replaces itself with fixture sleep" },
         .{ "test_optional_output_deadline", "exec replaces sh with the test process on POSIX" },

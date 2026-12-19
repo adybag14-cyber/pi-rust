@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_explicit_output_ceiling_across_four_protocols", outputBudget },
     .{ "test_output_ceiling_recomputed_on_switch_and_not_raised_by_project", modelSwitch },
     .{ "test_image_routing_and_transcript_redaction", imageRoutes },
+    .{ "test_local_png_resize_requires_profile_and_preserves_attachment_denial", localPngPreparation },
     .{ "test_rpc_image_queue_replay_and_end_of_turn_redaction", imageQueue },
     .{ "test_rpc_async_image_only_prompt_owns_bytes_until_worker_exits", imageLifetime },
     .{ "test_reject_bad_and_blocked_images_before_provider", imageGuards },
@@ -207,6 +208,78 @@ fn imageRoutes(ctx: *Case) !void {
         }
         try std.testing.expectEqualStrings("describe", try Case.text(parts[0], "text"));
     }
+}
+
+fn appendFixtureChunk(writer: *std.Io.Writer, tag: *const [4]u8, data: []const u8) !void {
+    var bits: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bits, @intCast(data.len), .big);
+    try writer.writeAll(&bits);
+    try writer.writeAll(tag);
+    try writer.writeAll(data);
+    var crc = std.hash.Crc32.init();
+    crc.update(tag);
+    crc.update(data);
+    std.mem.writeInt(u32, &bits, crc.final(), .big);
+    try writer.writeAll(&bits);
+}
+
+fn wideFixture(ctx: *Case) ![]u8 {
+    const width = 2002;
+    var rows: [width * 3 + 1]u8 = @splat(75);
+    rows[0] = 0; // one RGB row, no PNG input filter
+    const flate = std.compress.flate;
+    var zbuf: [512]u8 = undefined;
+    var work: [flate.max_window_len]u8 = undefined;
+    var z: std.Io.Writer = .fixed(&zbuf);
+    var encoder = try flate.Compress.init(&z, &work, .zlib, .fastest);
+    try encoder.writer.writeAll(&rows);
+    try encoder.finish();
+    var image_bytes: std.Io.Writer.Allocating = .init(ctx.a);
+    defer image_bytes.deinit();
+    try image_bytes.writer.writeAll("\x89PNG\r\n\x1a\n");
+    var header: [13]u8 = @splat(0);
+    std.mem.writeInt(u32, header[0..4], width, .big);
+    std.mem.writeInt(u32, header[4..8], 1, .big);
+    header[8] = 8;
+    header[9] = 2;
+    try appendFixtureChunk(&image_bytes.writer, "IHDR", &header);
+    try appendFixtureChunk(&image_bytes.writer, "IDAT", z.buffered());
+    try appendFixtureChunk(&image_bytes.writer, "IEND", "");
+    return image_bytes.toOwnedSlice();
+}
+
+fn localPngPreparation(ctx: *Case) !void {
+    const original = try wideFixture(ctx);
+    try ctx.write("wide.png", original);
+    try ctx.write(".pi/settings.json", "{\"images\":{\"autoResize\":true}}");
+    const sample = [_]Endpoint.Reply{.{ .body = pro[0].reply }} ** 3;
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &sample);
+    defer server.destroy();
+    const common = [_][]const u8{ "--provider", "openai", "--base-url", url, "--api-key", "dummy", "--no-session", "-p", "owned png", "@wide.png" };
+    _ = try ctx.pi(&common, .{ .mock = false });
+    _ = try ctx.pi(&(common ++ [_][]const u8{"--approve"}), .{ .mock = false });
+    try ctx.write("agent/settings.json", "{\"images\":{\"autoResize\":true}}");
+    _ = try ctx.pi(&common, .{ .mock = false });
+    const denied = try ctx.pi(&(common ++ [_][]const u8{"--no-images"}), .{ .mock = false, .success = false });
+    try Case.contains(denied.stderr, "ImagesBlocked");
+    const seen = try server.finish();
+    try std.testing.expectEqual(@as(usize, 3), seen.len);
+    for (seen, 0..) |item, i| {
+        const parts = try messageParts(item.body, "messages", "content", false);
+        try std.testing.expectEqual(@as(usize, 2), parts.len);
+        const data = try Case.text(try Case.field(parts[1], "image_url"), "url");
+        const prefix = "data:image/png;base64,";
+        try std.testing.expect(std.mem.startsWith(u8, data, prefix));
+        const decoder = std.base64.standard.Decoder;
+        const bytes = try ctx.a.alloc(u8, try decoder.calcSizeForSlice(data[prefix.len..]));
+        try decoder.decode(bytes, data[prefix.len..]);
+        try std.testing.expect(bytes.len >= 24);
+        try std.testing.expectEqual(@as(u32, if (i < 2) 2002 else 2000), std.mem.readInt(u32, bytes[16..20], .big));
+        try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, bytes[20..24], .big));
+        if (i < 2) try std.testing.expectEqualSlices(u8, original, bytes);
+    }
+    try std.testing.expectEqualSlices(u8, original, try ctx.read("wide.png"));
 }
 
 fn imageQueue(ctx: *Case) !void {

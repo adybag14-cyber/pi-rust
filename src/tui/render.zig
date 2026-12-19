@@ -291,9 +291,13 @@ pub fn renderAssistantPresented(io: Io, text: []const u8, code_indent: @import("
 
 /// Only the explicitly enabled interactive collected-answer path calls this.
 pub fn renderAssistantWithLinks(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent, output_pad: bool, terminal_links: bool) !void {
+    return renderAssistantWithDiagrams(io, text, code_indent, output_pad, terminal_links, false);
+}
+
+pub fn renderAssistantWithDiagrams(io: Io, text: []const u8, code_indent: @import("markdown.zig").CodeIndent, output_pad: bool, terminal_links: bool, terminal_diagrams: bool) !void {
     if (text.len == 0) return;
     const indent = code_indent.text();
-    if (!color and indent.len == 0 and !output_pad and !terminal_links) return printLine(io, text);
+    if (!color and indent.len == 0 and !output_pad and !terminal_links and !terminal_diagrams) return printLine(io, text);
     const md = @import("markdown.zig");
     var fmt: md.Formatter = .{ .links = terminal_links };
     errdefer if (terminal_links) writeAll(io, md.link_close) catch {};
@@ -302,6 +306,14 @@ pub fn renderAssistantWithLinks(io: Io, text: []const u8, code_indent: @import("
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const line = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+        if (terminal_diagrams and fmt.outsideCode()) {
+            if (md.mermaid.readBlock(line, text, &lines)) |diagram| {
+                var rendered = Io.Writer.fixed(&buf);
+                try diagram.draw(&rendered, output_pad);
+                try writeText(io, rendered.buffered());
+                continue;
+            }
+        }
         fmt.classify(&parsed, palette, line);
         if (output_pad) try writeAll(io, " ");
         if (parsed.code_body and indent.len != 0) try writeText(io, indent);

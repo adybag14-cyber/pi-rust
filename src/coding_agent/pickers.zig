@@ -313,9 +313,9 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const profile = @import("profile_display.zig");
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
-        "Current model",                              "Current ordered model cycle", "Save thinking for the current model",
-        "Reset saved thinking for the current model", "Startup color theme",         "Queue and local compaction policies",
-        "Current default thinking guidance",
+        "Current model",                              "Current ordered model cycle",       "Save thinking for the current model",
+        "Reset saved thinking for the current model", "Startup color theme",               "Queue and local compaction policies",
+        "Image attachment preferences",               "Current default thinking guidance",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
@@ -326,8 +326,24 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
         } },
         4 => choose_theme: {
             const value = try selectFlat(ctx, reader, "Choose a startup color theme", &.{
-                "Use defaults", "Dark", "Light", "System (terminal hint)", "Light or dark (terminal hint)",
+                "Use defaults",             "Dark",                        "Light", "System (terminal hint)", "Light or dark (terminal hint)",
+                "Choose a profile palette", "Choose two profile palettes",
             }, 0) orelse return .handled;
+            if (value == 5 or value == 6) {
+                const registry = &(ctx.themes orelse return .handled).registry;
+                const names = try registry.profileChoices(a, value == 6);
+                if (names.len == 0) {
+                    try render.printLine(ctx.io, "No saved profile palettes are available.");
+                    return .handled;
+                }
+                if (value == 5) {
+                    const one = try selectFlat(ctx, reader, "Choose one saved profile palette", names, 0) orelse return .handled;
+                    break :choose_theme .{ .theme = names[one] };
+                }
+                const light = try selectFlat(ctx, reader, "Palette on a light terminal", names, 0) orelse return .handled;
+                const dark = try selectFlat(ctx, reader, "Palette on a dark terminal", names, 0) orelse return .handled;
+                break :choose_theme .{ .theme = try std.fmt.allocPrint(a, "{s}/{s}", .{ names[light], names[dark] }) };
+            }
             break :choose_theme .{ .theme = switch (value) {
                 0 => null,
                 1 => "dark",
@@ -338,7 +354,8 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
             } };
         },
         5 => return saveProfileDefaults(ctx, reader, a, profile.conversation_fields, "Conversation defaults (user profile)"),
-        6 => .{ .thinking = live.thinking orelse "off" },
+        6 => return saveProfileDefaults(ctx, reader, a, profile.image_fields, "Image attachment defaults (user profile)"),
+        7 => .{ .thinking = live.thinking orelse "off" },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
@@ -377,7 +394,8 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
         try render.printLine(ctx.io, "Profile unchanged.");
         return .handled;
     }
-    const changed = snapshot.saveStartup(a, ctx.io, provider, live.available, proposed) catch |err| switch (err) {
+    const registry: ?*const @import("../tui/theme.zig").Registry = if (ctx.themes) |live_themes| &live_themes.registry else null;
+    const changed = snapshot.saveStartupWithThemes(a, ctx.io, provider, live.available, registry, proposed) catch |err| switch (err) {
         error.ProfileProviderNotPinned => {
             try render.printLine(ctx.io, "Profile unchanged: model defaults require an existing matching default provider.");
             return .handled;

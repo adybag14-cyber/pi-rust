@@ -85,6 +85,10 @@ pub const Options = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    draft_copy_on_select: bool = false,
+    composer_job: ?*const input.ComposerJob = null,
+    external_editor: ?input.ExternalEditor = null,
+    intent: ?*input.Intent = null,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -778,7 +782,16 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
         .@"tui.input.copy" => .copy_selection,
-        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit" => .ignore, // Routed through physical key paths only when in scope.
+        .@"tui.input.tab",
+        .@"tui.input.submit",
+        .@"app.clear",
+        .@"app.exit",
+        .@"app.message.followUp",
+        .@"app.message.dequeue",
+        .@"app.clipboard.pasteImage",
+        .@"app.suspend",
+        .@"app.editor.external",
+        => .ignore, // Routed through physical key paths only when in scope.
     };
 }
 
@@ -799,6 +812,14 @@ pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@imp
         },
         'p' => {
             shortcut.* = .@"alt+p";
+            return .ignore;
+        },
+        'q' => {
+            shortcut.* = .@"alt+q";
+            return .ignore;
+        },
+        'v' => {
+            shortcut.* = .@"alt+v";
             return .ignore;
         },
         'y' => {
@@ -1000,17 +1021,76 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         }
         var shortcut = keys.Key.editorControl(raw);
         const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
+        if (!block and !buf.masked and jump == null) if (shortcut) |key| {
+            if (opts.bindings.opensExternalEditor(key) and reader.bufferedLen() == 0) if (opts.external_editor) |choice| {
+                if (opts.composer_job) |control| if (io) |channel| {
+                    if (try control.external(a, channel, choice, buf.bytes.items, opts.software_caret)) |edited| {
+                        if (edited.len <= budget and validDraft(edited)) {
+                            buf.bytes.deinit(a);
+                            buf.bytes = .fromOwnedSlice(edited);
+                            buf.literal = true;
+                            buf.cursor = edited.len;
+                            buf.selection_anchor = null;
+                            buf.preferred_column = null;
+                            buf.recalled = 0;
+                            buf.selected = 0;
+                            buf.suggestions.clearRetainingCapacity();
+                            edits.clear(a);
+                        } else {
+                            a.free(edited);
+                            try render.printLine(channel, "External draft did not fit here; original kept.");
+                        }
+                    }
+                    frame = .{};
+                    if (terminal.viewport(channel)) |size| {
+                        opts.columns = size.columns;
+                        opts.rows = size.rows;
+                    }
+                    try frame.paint(io, &buf, opts, block, false);
+                    continue;
+                };
+            };
+            if (opts.bindings.suspends(key)) if (opts.composer_job) |control| if (io) |channel| {
+                // Retain the exact buffer, selection, and caret in memory.
+                try control.pause(channel, opts.software_caret);
+                frame = .{};
+                if (terminal.viewport(channel)) |size| {
+                    opts.columns = size.columns;
+                    opts.rows = size.rows;
+                }
+                try frame.paint(io, &buf, opts, block, false);
+                continue;
+            };
+        };
         // Explicit aliases reuse existing physical commands only in the
         // normal editor. Bracketed paste, literal, masked and block drafts
         // retain their existing controls and never activate these aliases.
         const b: u8 = logical: {
-            if (escaped != null and !block and !buf.literal and !buf.masked) {
+            if ((escaped != null or raw == 0x11) and !block and !buf.literal and !buf.masked) {
                 if (shortcut) |key| {
                     const gesture = opts.bindings.gesture(key);
                     if (gesture == .@"tui.input.tab") break :logical '\t';
                     if (gesture == .@"tui.input.submit" and jump == null and buf.bytes.items.len != 0) break :logical '\r';
                     if (gesture == .@"app.clear" and jump == null and buf.bytes.items.len != 0) break :logical 0x03;
                     if (gesture == .@"app.exit" and jump == null and buf.bytes.items.len == 0) break :logical 0x04;
+                    if (opts.intent) |received| {
+                        if (jump == null and buf.suggestions.items.len == 0) {
+                            if (gesture == .@"app.message.followUp" and buf.bytes.items.len != 0 and
+                                std.mem.trim(u8, buf.bytes.items, " \t\r\n").len != 0 and validDraft(buf.bytes.items))
+                            {
+                                received.* = .hold_follow_up;
+                                break :logical '\r';
+                            }
+                            if (gesture == .@"app.clipboard.pasteImage" and validDraft(buf.bytes.items)) {
+                                received.* = .stage_clipboard_image;
+                                break :logical '\r';
+                            }
+                            if (gesture == .@"app.message.dequeue" and buf.bytes.items.len == 0) {
+                                received.* = .restore_follow_up;
+                                break :logical '\r';
+                            }
+                        }
+                    }
                 }
             }
             break :logical raw;
@@ -1172,6 +1252,15 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                     else => unreachable,
                 };
                 buf.extendSelection(target);
+                // A real selection movement can copy its exact graphemes.
+                // Typing, paste, history, mask and empty/no-op selections
+                // never acquire that capability.
+                if (opts.draft_copy_on_select and opts.draft_clipboard) if (io) |channel| {
+                    const changed = buf.selection();
+                    if (!std.meta.eql(active_range, changed)) if (changed) |range| {
+                        _ = try @import("clipboard.zig").send(a, channel, text[range.from..range.to]);
+                    };
+                };
             },
             .copy_selection => if (!block and opts.draft_clipboard) {
                 if (io) |channel| if (active_range) |range| {
@@ -1367,6 +1456,11 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.input.copy", "\x1bOR" }, // Legacy inert F3: no terminal clipboard.
         .{ .@"app.clear", "\x03" },
         .{ .@"app.exit", "\x04" },
+        .{ .@"app.message.followUp", "\x1bOR" },
+        .{ .@"app.message.dequeue", "\x1bOR" },
+        .{ .@"app.clipboard.pasteImage", "\x1bOR" },
+        .{ .@"app.suspend", "\x1bOR" },
+        .{ .@"app.editor.external", "\x1bOR" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
     var covered: std.enums.EnumSet(keys.Edit) = .initEmpty();
@@ -1406,6 +1500,68 @@ test "mapped editing gestures match native draft, history and literal operations
         try t.expectEqualStrings(want, got);
         if (binding == .@"tui.input.copy") try t.expectEqualStrings("abX+z", got);
     }
+}
+
+test "configured clipboard gesture returns a draft for explicit review, never a submission" {
+    const t = std.testing;
+    const a = t.allocator;
+    var intent: input.Intent = .submit;
+    var opts: Options = .{ .history = &.{}, .commands = &.{}, .intent = &intent };
+    opts.bindings.editing[@intFromEnum(keys.Key.f6)] = .@"app.clipboard.pasteImage";
+    opts.bindings.editing[@intFromEnum(keys.Key.@"alt+v")] = .@"app.clipboard.pasteImage";
+    for ([_][]const u8{ "draft text\x1b[17~", "draft text\x1bv", "draft text\x1b[118;3u" }) |packet| {
+        intent = .submit;
+        var reader = Io.Reader.fixed(packet);
+        const draft = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.stage_clipboard_image, intent);
+        try t.expectEqualStrings("draft text", draft);
+    }
+    intent = .submit;
+    var literal = Io.Reader.fixed("\x1b[200~pasted text\x1b[201~\x1b[17~\r");
+    const draft = try edit(&literal, a, null, opts, 512, false);
+    defer a.free(draft);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings(input.start ++ "pasted text" ++ input.end, draft);
+}
+
+test "configured follow-up hold routes only normal drafts and leaves newline default intact" {
+    const t = std.testing;
+    const a = t.allocator;
+    var intent: input.Intent = .submit;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var opts: Options = .{ .history = &.{}, .commands = &.{}, .intent = &intent };
+    opts.bindings = try keys.Bindings.parse(arena.allocator(),
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    for ([_][]const u8{ "queued\x1b\r", "queued\x11", "queued\x1b[113;5u" }) |packet| {
+        intent = .submit;
+        var reader = Io.Reader.fixed(packet);
+        const draft = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.hold_follow_up, intent);
+        try t.expectEqualStrings("queued", draft);
+    }
+    for ([_][]const u8{ "\x1b[1;3A", "\x1bq", "\x1b[113;3u" }) |packet| {
+        intent = .submit;
+        var reader = Io.Reader.fixed(packet);
+        const draft = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.restore_follow_up, intent);
+        try t.expectEqualStrings("", draft);
+    }
+    intent = .submit;
+    var release = Io.Reader.fixed("ordinary\x1b[113;5:3u\r");
+    const ordinary = try edit(&release, a, null, opts, 512, false);
+    defer a.free(ordinary);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings("ordinary", ordinary);
+
+    var newline = Io.Reader.fixed("line one\x1b\rline two\r");
+    const unchanged = try edit(&newline, a, null, .{ .history = &.{}, .commands = &.{} }, 512, false);
+    defer a.free(unchanged);
+    try t.expectEqualStrings(input.start ++ "line one\nline two" ++ input.end, unchanged);
 }
 
 test "editing aliases do not implicitly submit, edit masked input or reinterpret pasted text" {

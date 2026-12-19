@@ -16,6 +16,11 @@ pub const cases = .{
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
+    .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
+    .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
+    .{ "test_profile_mermaid_and_explicit_png_defaults_require_confirmation", profileMermaidAndImages },
+    .{ "test_interactive_png_requires_staging_then_an_explicit_single_send", explicitTerminalAttachment },
+    .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
@@ -34,11 +39,15 @@ pub const cases = .{
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
+    .{ "test_fullscreen_explicit_escape_interrupt_requires_a_complete_key_report", interruptEscape },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
+    .{ "test_fullscreen_suspend_without_foreground_job_keeps_draft_and_caret", suspendUnavailable },
+    .{ "test_posix_fullscreen_suspend_restores_own_pty_and_resumes_exact_draft", suspendAndResume },
+    .{ "test_fullscreen_external_editor_imports_only_successful_owned_drafts_for_review", externalEditorDraft },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
@@ -46,6 +55,9 @@ pub const cases = .{
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
+    .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
+    .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
+    .{ "test_explicit_pi_follow_up_chords_require_literal_review_before_sending", compatibleFollowUpChords },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -55,6 +67,7 @@ pub const cases = .{
     .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
     .{ "test_conversation_presets_save_individual_queue_and_local_compaction_defaults", conversationPresets },
     .{ "test_startup_profile_persists_independent_per_model_thinking_and_theme", modelThinkingAndTheme },
+    .{ "test_startup_theme_pairs_save_only_selected_profile_palettes_after_confirmation", saveProfileThemePair },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
@@ -252,6 +265,89 @@ fn redirectedTerminal(ctx: *Case) !void {
 fn posixExitedTail(ctx: *Case) !void {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try terminal.testAlreadyExited(ctx);
+}
+
+fn externalEditorDraft(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json", "{\"app.editor.external\":\"f9\"}");
+    const profile = try std.json.Stringify.valueAlloc(ctx.a, .{ .externalEditor = ctx.runner }, .{});
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("agent/keep.txt", "unchanged");
+    for ([_]bool{ true, false }) |ok| {
+        const archive = if (ok) "editor-accept.jsonl" else "editor-reject.jsonl";
+        const original = if (ok) "edit this owned draft" else "retain original draft";
+        const outcome = if (ok)
+            "Returned from external editor. Review this literal draft before sending."
+        else
+            "No valid edit returned; draft kept.";
+        try ctx.answers(&.{"owned editor response"});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = original },
+                .{ .wait_for = .{ .saw = original }, .keys = "\x1b[20~" },
+                .{ .wait_for = .{ .saw = outcome }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "owned editor response" }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, outcome);
+        try Case.absent(output, "test rejected editor write");
+        try ctx.expectUsers(archive, &.{if (ok) "/help\nreturned π" else original});
+    }
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings("unchanged", try ctx.read("agent/keep.txt"));
+    var directory = try ctx.dir.openDir(ctx.io, "agent", .{ .iterate = true });
+    defer directory.close(ctx.io);
+    var entries = directory.iterate();
+    while (try entries.next(ctx.io)) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "pi-editor-"));
+    }
+}
+
+fn suspendAndResume(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"continued draft response"});
+    const archive = "owned-suspend-resume.jsonl";
+    const output = try checkTerm(try terminal.runJobControl(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            // The first stage waits for raw mode and the full prompt. Keep
+            // these ordered keys together instead of depending on a paint
+            // that happens to emit the whole draft as contiguous bytes.
+            .{ .keys = "prefix\x1b[D\x1a" },
+            .{ .wait_for = .{ .saw = "Composer resumed." }, .keys = "Z\r" },
+            .{ .wait_for = .{ .saw = "continued draft response" }, .keys = "/quit\r" },
+        },
+    }));
+    try ctx.expectUsers(archive, &.{"prefiZx"});
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b[?1049l"));
+}
+
+fn suspendUnavailable(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json", "{\"app.suspend\":\"f8\"}");
+    try ctx.answers(&.{"kept draft response"});
+    const unavailable = if (comptime builtin.os.tag == .windows)
+        "Suspend is unavailable on Windows; draft kept."
+    else
+        "Suspend needs a separate foreground job; draft kept.";
+    const archive = "suspend-unavailable.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "prefix\x1b[D\x1b[19~" },
+            .{ .wait_for = .{ .saw = unavailable }, .keys = "Z\r" },
+            .{ .wait_for = .{ .saw = "kept draft response" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, unavailable));
+    try ctx.expectUsers(archive, &.{"prefiZx"});
 }
 
 fn conptyUnicode(ctx: *Case) !void {
@@ -1716,6 +1812,11 @@ fn interruptAlias(ctx: *Case) !void {
     return cancelStreamWithKey(ctx, "\x1b[18~");
 }
 
+fn interruptEscape(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"app.interrupt\":\"escape\"}");
+    return cancelStreamWithKey(ctx, "\x1b[27u");
+}
+
 fn cancelStreamWithKey(ctx: *Case, cancel_key: []const u8) !void {
     var gate: Endpoint.Gate = .{};
     const replies = [_]Endpoint.Reply{
@@ -2214,6 +2315,36 @@ fn draftSelection(ctx: *Case) !void {
     }
 }
 
+fn autoCopyDraft(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const experiments = [_]struct { profile: bool, consent: bool, archive: []const u8 }{
+        .{ .profile = false, .consent = true, .archive = "copy-disabled.jsonl" },
+        .{ .profile = true, .consent = false, .archive = "copy-no-terminal-consent.jsonl" },
+        .{ .profile = true, .consent = true, .archive = "copy-enabled.jsonl" },
+    };
+    for (experiments) |case| {
+        try ctx.write("agent/settings.json", if (case.profile) "{\"fullscreenCopyOnSelect\":true}" else "{}");
+        _ = ctx.env.orderedRemove("PI_CLIPBOARD_OSC52");
+        // Only the capture-only POSIX PTY can witness a positive clipboard
+        // frame; never rely on or modify a real system clipboard in CI.
+        if (comptime builtin.os.tag != .windows) if (case.consent) try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+        try ctx.answers(&.{"copy test reply"});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = case.archive,
+            .stages = &.{
+                .{ .keys = "abπz\x1b[D\x1b[1;2D" },
+                .{ .wait_for = .{ .saw = "π" }, .keys = "X\r" },
+                .{ .wait_for = .{ .saw = "copy test reply" }, .keys = "/quit\r" },
+            },
+        }));
+        try ctx.expectUsers(case.archive, &.{"abXz"});
+        const wanted: usize = @intFromBool(case.profile and case.consent and builtin.os.tag != .windows);
+        try std.testing.expectEqual(wanted, std.mem.count(u8, output, "\x1b]52;"));
+        try std.testing.expectEqual(wanted, std.mem.count(u8, output, "\x1b]52;c;z4A=\x1b\\"));
+    }
+}
+
 fn conversationPresets(ctx: *Case) !void {
     const profile_path = "agent/settings.json";
     const start = "{\"queueMode\":\"one-at-a-time\",\"compaction\":{\"contextWindow\":32768,\"reserveTokens\":8192},\"retained\":42}";
@@ -2249,6 +2380,55 @@ fn conversationPresets(ctx: *Case) !void {
     try std.testing.expect(budget.get("enabled").?.bool);
     try std.testing.expectEqual(@as(i64, 32768), budget.get("contextWindow").?.integer);
     try std.testing.expectEqual(@as(i64, 8192), budget.get("reserveTokens").?.integer);
+}
+
+fn heldFollowUps(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json", "{\"app.message.followUp\":\"f9\",\"app.message.dequeue\":\"f10\"}");
+    try ctx.answers(&.{ "first dispatch reply", "restored review reply" });
+    const archive = "follow-up-review.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "first-held\x1b[20~" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "/tree\x1b[20~" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "/follow-up send\r" },
+            .{ .wait_for = .{ .saw = "first dispatch reply" }, .keys = "\x1b[21~" },
+            .{ .wait_for = .{ .saw = "| /tree" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "restored review reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
+    try Case.contains(output, "Recovered follow-up draft for review.");
+    try ctx.expectUsers(archive, &.{ "first-held", "/tree" });
+}
+
+fn compatibleFollowUpChords(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json",
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    try ctx.answers(&.{ "first literal reply", "second literal reply" });
+    const archive = "follow-up-compatibility.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "first chord\x1b\r" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "\x1b[1;3A" },
+            .{ .wait_for = .{ .saw = "| first chord" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "first literal reply" }, .keys = "/tree\x11" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "\x1bq" },
+            .{ .wait_for = .{ .saw = "| /tree" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "second literal reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Recovered follow-up draft for review."));
+    try ctx.expectUsers(archive, &.{ "first chord", "/tree" });
 }
 
 fn modelThinkingAndTheme(ctx: *Case) !void {
@@ -2287,6 +2467,230 @@ fn modelThinkingAndTheme(ctx: *Case) !void {
     const levels = file.object.get("modelThinkingLevels").?.object;
     try std.testing.expectEqualStrings("high", levels.get("openai/gpt-4o").?.string);
     try std.testing.expectEqualStrings("minimal", levels.get("openai/gpt-4o-mini").?.string);
+}
+
+fn saveProfileThemePair(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"unchanged\":\"retain\"}");
+    try ctx.write("agent/themes/read-light.json", "{\"name\":\"read-light\",\"colors\":{\"accent\":29}}");
+    try ctx.write("agent/themes/read-dark.json", "{\"name\":\"read-dark\",\"colors\":{\"accent\":34}}");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "startup color theme\r" },
+            .{ .wait_for = .{ .saw = "Choose a startup color theme" }, .keys = "choose two profile palettes\r" },
+            .{ .wait_for = .{ .saw = "Palette on a light terminal" }, .keys = "read-light\r" },
+            .{ .wait_for = .{ .saw = "Palette on a dark terminal" }, .keys = "read-dark\r" },
+            .{ .wait_for = .{ .saw = "Save startup theme: read-light/read-dark?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "Startup choice saved to your user profile.");
+    const profile = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    try std.testing.expectEqualStrings("read-light/read-dark", profile.object.get("theme").?.string);
+    try std.testing.expectEqualStrings("retain", profile.object.get("unchanged").?.string);
+}
+
+fn mermaidFinal(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const answer = "before diagram\n~~~mermaid\nflowchart LR\nA[Start] --> B[Done]\n~~~\nafter diagram";
+    const archive = "mermaid-final.jsonl";
+    try ctx.write("agent/settings.json", "{\"markdown\":{\"mermaid\":\"final\"}}");
+    try ctx.answersValue(.{.{ .content = answer, .expect = .{ .streaming = false } }});
+    const rendered = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "show a diagram\r" },
+            .{ .wait_for = .{ .saw = "after diagram" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(rendered, "before diagram");
+    try Case.contains(rendered, "[Start] --> [Done]");
+    try Case.absent(rendered, "flowchart LR");
+    const journal = try ctx.jsonLines(try ctx.read(archive));
+    const saved_answers = try ctx.pick(journal, "role", "assistant");
+    try std.testing.expectEqual(@as(usize, 1), saved_answers.len);
+    try std.testing.expectEqualStrings(answer, try Case.text(saved_answers[0], "content"));
+
+    const piped = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "show a diagram\n/quit\n" });
+    try Case.contains(piped.stdout, "A[Start] --> B[Done]");
+    try ctx.answersValue(.{.{ .content = answer, .expect = .{ .streaming = true } }});
+    const live = try checkTerm(try terminal.run(ctx, .{
+        .keys = "show a diagram\r/quit\r",
+        .no_session = true,
+        .flags = &.{"--stream"},
+    }));
+    try Case.contains(live, "A[Start] --> B[Done]");
+
+    try ctx.answers(&.{"~~~mermaid\nsequenceDiagram\nA --> B\n~~~\nunsupported diagram"});
+    const unsupported = try checkTerm(try terminal.run(ctx, .{ .keys = "diagram\r/quit\r", .no_session = true }));
+    try Case.contains(unsupported, "sequenceDiagram");
+    try Case.absent(unsupported, "[A] --> [B]");
+}
+
+fn mermaidStreaming(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const answer = "before native stream\n~~~mermaid\nflowchart LR\nA[Start] --> B[Done]\n~~~\nafter native stream";
+    const archive = "mermaid-streaming.jsonl";
+    try ctx.write("agent/settings.json", "{\"markdown\":{\"mermaid\":\"streaming\"}}");
+    try ctx.answersValue(.{.{
+        .chunks = &.{ "before native stream\n~~~mer", "maid\nflowchart LR\nA[Start]", " --> B[Done]\n~~", "~\nafter native stream" },
+        .expect = .{ .streaming = true },
+    }});
+    const rendered = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{"--stream"},
+        .stages = &.{
+            .{ .keys = "diagram please\r" },
+            .{ .wait_for = .{ .saw = "after native stream" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(rendered, "before native stream");
+    try Case.contains(rendered, "[Start] --> [Done]");
+    try Case.absent(rendered, "flowchart LR");
+    const journal = try ctx.jsonLines(try ctx.read(archive));
+    const saved = try ctx.pick(journal, "role", "assistant");
+    try std.testing.expectEqual(@as(usize, 1), saved.len);
+    try std.testing.expectEqualStrings(answer, try Case.text(saved[0], "content"));
+
+    const piped = try ctx.pi(&.{ "-i", "--stream", "--no-session" }, .{ .input = "diagram please\n/quit\n" });
+    try Case.contains(piped.stdout, "A[Start] --> B[Done]");
+    try Case.absent(piped.stdout, "[Start] --> [Done]");
+
+    try ctx.answersValue(.{.{
+        .content = "~~~mermaid\nsequenceDiagram\nC --> D\n~~~\n~~~mermaid\nflowchart TD\nE --> F\nstill unclosed",
+        .expect = .{ .streaming = true },
+    }});
+    const literal = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{"--stream"},
+        .stages = &.{
+            .{ .keys = "diagram please\r" },
+            .{ .wait_for = .{ .saw = "still unclosed" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(literal, "sequenceDiagram");
+    try Case.contains(literal, "E --> F");
+    try Case.absent(literal, "[C] --> [D]");
+}
+
+fn profileMermaidAndImages(ctx: *Case) !void {
+    const original = "{\"markdown\":{\"codeBlockIndent\":\"| \"},\"images\":{\"blockImages\":true,\"local\":17}}";
+    try ctx.write("agent/settings.json", original);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const cancel = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "markdown mermaid diagrams\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Markdown Mermaid diagrams" }, .keys = "while streaming\r" },
+            .{ .wait_for = .{ .saw = "Save Markdown Mermaid diagrams: While streaming?" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "Profile unchanged." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(cancel, "Profile unchanged.");
+    try std.testing.expectEqualStrings(original, try ctx.read("agent/settings.json"));
+
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "markdown mermaid diagrams\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Markdown Mermaid diagrams" }, .keys = "while streaming\r" },
+            .{ .wait_for = .{ .saw = "Save Markdown Mermaid diagrams: While streaming?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "image attachment preferences\r" },
+            .{ .wait_for = .{ .saw = "Image attachment defaults (user profile)" }, .keys = "resize explicit png attachments\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Resize explicit PNG attachments" }, .keys = "on\r" },
+            .{ .wait_for = .{ .saw = "Save Resize explicit PNG attachments: On?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Saved to your user profile for future starts."));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    const md = parsed.object.get("markdown").?.object;
+    const images = parsed.object.get("images").?.object;
+    try std.testing.expectEqualStrings("streaming", md.get("mermaid").?.string);
+    try std.testing.expectEqualStrings("| ", md.get("codeBlockIndent").?.string);
+    try std.testing.expect(images.get("autoResize").?.bool and images.get("blockImages").?.bool);
+    try std.testing.expectEqual(@as(i64, 17), images.get("local").?.integer);
+}
+
+fn deniedClipboardImageKeepsDraft(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"app.clipboard.pasteImage\":\"f6\"}");
+    _ = ctx.env.orderedRemove("PI_CLIPBOARD_IMAGE");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"reviewed without an attachment"});
+    const archive = "clipboard-no-consent.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "keep the draft\x1b[17~" },
+            .{ .wait_for = .{ .saw = "Clipboard image capture is off; the draft was kept." }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "reviewed without an attachment" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.absent(output, "Clipboard PNG staged locally.");
+    try ctx.expectUsers(archive, &.{"keep the draft"});
+}
+
+fn explicitTerminalAttachment(ctx: *Case) !void {
+    const b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xc4sAAAAASUVORK5CYII=";
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try ctx.a.alloc(u8, try decoder.calcSizeForSlice(b64));
+    try decoder.decode(bytes, b64);
+    try ctx.write("tile 1.png", bytes);
+    const replies = [_]Endpoint.Reply{
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"owned picture accepted\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" },
+        .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"ordinary reply\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" },
+    };
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &replies);
+    defer server.destroy();
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const archive = "manual-image.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = url,
+        .flags = &.{ "--model", "gpt-4o", "--no-tools" },
+        .force_stream = true,
+        .timeout_ms = 18000,
+        .stages = &.{
+            .{ .keys = "/attach add ../private.png\r" },
+            .{ .wait_for = .{ .saw = "AttachmentMustBeLocalPng" }, .keys = "/attach add tile 1.png\r" },
+            .{ .wait_for = .{ .saw = "PNG staged locally." }, .keys = "/attach clear\r" },
+            .{ .wait_for = .{ .saw = "No PNG is staged." }, .keys = "/attach send refused\r" },
+            .{ .wait_for = .{ .saw = "No PNG is staged." }, .keys = "/attach add tile 1.png\r" },
+            .{ .wait_for = .{ .saw = "PNG staged locally." }, .keys = "/attach send image proof dedicated\r" },
+            .{ .wait_for = .{ .saw = "owned picture accepted" }, .keys = "next plain\r" },
+            .{ .wait_for = .{ .saw = "ordinary reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "PNG staged locally."));
+    const requests = try server.finish();
+    try std.testing.expectEqual(@as(usize, 2), requests.len);
+    try Case.contains(requests[0].bytes, "data:image/png;base64," ++ b64);
+    try Case.contains(requests[0].bytes, "image proof dedicated");
+    try Case.absent(requests[0].bytes, "tile 1.png");
+    try Case.absent(requests[0].bytes, "../private.png");
+    try Case.absent(requests[0].bytes, "refused");
+    try Case.contains(requests[1].bytes, "next plain");
+    try Case.absent(requests[1].bytes, "data:image/png;base64,");
+    try ctx.expectUsers(archive, &.{ "image proof dedicated\n[1 image attachment(s) omitted from history]", "next plain" });
+    try Case.absent(try ctx.read(archive), b64);
 }
 
 fn modelStartupSaveKeys(ctx: *Case) !void {

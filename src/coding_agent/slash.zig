@@ -71,7 +71,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\Slash commands:
             \\  /help /quit /exit /session [models|history|browse] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone [--all-branches]
-            \\  /backup <new.jsonl> /import <path> /import-copy <path>
+            \\  /backup <new.jsonl> /import <path> /import-copy <path> /attach [add|send|clear]
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]
             \\  /tree [entry-id] /label <entry-id> <name|-> /labels /mcp /paste /theme [name] /reload /hotkeys /changelog /copy
             \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
@@ -80,6 +80,10 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit")) {
         return .quit;
+    }
+    if (std.mem.eql(u8, cmd, "attach")) {
+        try tui_render.printLine(ctx.io, "Attachments require a direct local fullscreen terminal.");
+        return .handled;
     }
     if (std.mem.eql(u8, cmd, "mcp")) {
         if (ctx.mcp_disabled) return error.McpDisabled;

@@ -16,9 +16,12 @@ pub const start = "\x1b[200~";
 pub const end = "\x1b[201~";
 const limit = 8 * 1024 * 1024;
 
+pub const Intent = enum { submit, hold_follow_up, restore_follow_up, stage_clipboard_image };
+
 pub const Message = struct {
     text: []u8,
     literal: bool,
+    intent: Intent = .submit,
 };
 
 pub fn line(reader: *Io.Reader, a: Allocator) ![]u8 {
@@ -64,10 +67,92 @@ pub const DraftPreferences = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    draft_copy_on_select: bool = false,
+    fullscreen_ownership: ?FullscreenOwnership = null,
+    external_editor: ?ExternalEditor = null,
+};
+
+pub const ExternalEditor = struct {
+    profile: []const u8,
+    program: []const u8,
+    environment: *const std.process.Environ.Map,
+};
+
+/// Supplied only by the actual fullscreen REPL. These bits keep its outer
+/// cleanup from writing to a terminal Pi no longer owns after a resume.
+pub const FullscreenOwnership = struct {
+    screen: *bool,
+    paste: *bool,
+};
+
+pub const ComposerJob = struct {
+    ownership: FullscreenOwnership,
+    keyboard: *Keyboard,
+    raw: *bool,
+    hidden: *bool,
+
+    pub fn pause(self: ComposerJob, io: Io, software_caret: bool) !void {
+        const terminal = @import("terminal.zig");
+        if (!terminal.canSuspendComposer()) {
+            try render.writeAll(io, "\r\n");
+            try render.printLine(io, if (@import("builtin").os.tag == .windows)
+                "Suspend is unavailable on Windows; draft kept."
+            else
+                "Suspend needs a separate foreground job; draft kept.");
+            return;
+        }
+        try self.leave(io);
+        const resumed = terminal.suspendComposer();
+        // A shell's background continuation does not grant terminal I/O.
+        if (!terminal.canSuspendComposer()) return error.TerminalForegroundLost;
+        try self.enter(io, software_caret);
+        try render.printLine(io, if (resumed)
+            "Composer resumed. /session search shows the active transcript."
+        else
+            "Suspend was not available; draft kept.");
+    }
+
+    pub fn external(self: ComposerJob, a: Allocator, io: Io, choice: ExternalEditor, draft: []const u8, software_caret: bool) !?[]u8 {
+        try self.leave(io);
+        const edited = @import("draft_exchange.zig").run(a, io, choice.profile, choice.program, draft, choice.environment) catch null;
+        errdefer if (edited) |accepted| a.free(accepted);
+        try self.enter(io, software_caret);
+        try render.printLine(io, if (edited != null)
+            "Returned from external editor. Review this literal draft before sending."
+        else
+            "No valid edit returned; draft kept.");
+        return edited;
+    }
+
+    fn leave(self: ComposerJob, io: Io) !void {
+        if (!self.ownership.screen.* or !self.ownership.paste.* or !self.raw.*)
+            return error.TerminalForegroundLost;
+        try self.keyboard.restore();
+        self.raw.* = false;
+        try render.writeAll(io, "\x1b[?25h");
+        self.hidden.* = false;
+        try render.writeAll(io, disable_paste);
+        self.ownership.paste.* = false;
+        try render.writeAll(io, "\x1b[?1049l");
+        self.ownership.screen.* = false;
+    }
+
+    fn enter(self: ComposerJob, io: Io, software_caret: bool) !void {
+        self.keyboard.* = Keyboard.enter(io) orelse return error.TerminalRestoreFailed;
+        self.raw.* = true;
+        try render.writeAll(io, "\x1b[?1049h\x1b[H");
+        self.ownership.screen.* = true;
+        try render.writeAll(io, enable_paste);
+        self.ownership.paste.* = true;
+        if (software_caret) {
+            try render.writeAll(io, "\x1b[?25l");
+            self.hidden.* = true;
+        }
+    }
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
-    const keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
+    var keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
         if (initial_literal != null) try render.printLine(io, "Cannot edit here; no draft was sent.");
         try render.prompt(io);
         return read(reader, a, io);
@@ -80,6 +165,11 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     const padding = editor.horizontalPadding(keyboard.columns, prefs.editor_padding_x);
     try render.writeAll(io, "   "[0..padding]);
     try render.prompt(io);
+    var intent: Intent = .submit;
+    const job: ?ComposerJob = if (prefs.fullscreen_ownership) |ownership|
+        .{ .ownership = ownership, .keyboard = &keyboard, .raw = &restore, .hidden = &cursor_hidden }
+    else
+        null;
     const message = try readBounded(reader, a, io, limit, .{
         .history = history,
         .bindings = bindings,
@@ -95,6 +185,10 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .clear_on_shrink = prefs.clear_on_shrink,
         .escape_timeout_ms = prefs.escape_timeout_ms,
         .draft_clipboard = prefs.draft_clipboard,
+        .draft_copy_on_select = prefs.draft_copy_on_select,
+        .composer_job = if (job) |*control| control else null,
+        .external_editor = prefs.external_editor,
+        .intent = &intent,
     });
     errdefer a.free(message.text);
     if (cursor_hidden) {
@@ -103,7 +197,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     }
     try keyboard.restore();
     restore = false;
-    try history.remember(a, message);
+    if (message.intent == .submit) try history.remember(a, message);
     return message;
 }
 
@@ -132,6 +226,12 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?edi
             else => return err,
         };
         defer a.free(raw);
+        if (opts) |configuration| if (configuration.intent) |received| {
+            if (received.* != .submit) {
+                if (block or open or !first or !editor.validDraft(raw)) return error.InvalidInput;
+                return .{ .text = try a.dupe(u8, raw), .literal = true, .intent = received.* };
+            }
+        };
         if (!block and !open and std.mem.eql(u8, std.mem.trim(u8, raw, " \t"), "/paste")) {
             block = true;
             if (io) |channel| try render.printLine(channel, "Paste mode: enter /send on a line by itself or /cancel to discard.");

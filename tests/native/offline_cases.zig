@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_model_search_rejects_malformed_metadata_and_ambiguous_mode", catalogRejects },
     .{ "test_settings_show_live_permissions_and_reserved_actions_cannot_be_shadowed", settingsGuards },
     .{ "test_keymaps_allow_only_fixed_nonexecuting_actions", keymap },
+    .{ "test_hotkeys_reports_effective_picker_and_profile_shortcuts", effectiveMenuHotkeys },
 };
 
 fn packageHelp(ctx: *Case) !void {
@@ -376,4 +377,39 @@ fn keymap(ctx: *Case) !void {
         try ctx.write("keys.json", keys);
         _ = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "keys.json" }, .{ .input = "/quit\n", .success = false });
     }
+}
+
+fn effectiveMenuHotkeys(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json",
+        \\{"tui.select.confirm":"f2","tui.select.cancel":"f3","app.session.togglePath":"f4","app.tree.filter.userOnly":"f5","app.tree.filter.noTools":[],"app.models.reorderUp":"f6","app.models.save":"f7","app.thinking.save":"f8","app.interrupt":"f9"}
+    );
+    try ctx.write(".pi/keybindings.json", "{\"app.session.togglePath\":\"f12\"}");
+    try ctx.answers(&.{});
+    const out = try ctx.pi(&.{ "-i", "--no-session", "--keybindings", "agent/keybindings.json" }, .{
+        .input = "/hotkeys\n/quit\n",
+    });
+    for ([_][]const u8{
+        "List picker movement and extra confirm/cancel keys:",
+        "f2 -> tui.select.confirm",
+        "f3 -> tui.select.cancel",
+        "Resume picker view:",
+        "f4 -> app.session.togglePath",
+        "ctrl+n -> app.session.toggleNamedFilter",
+        "Session tree view:",
+        "f5 -> app.tree.filter.userOnly",
+        "Scoped model picker view:",
+        "f6 -> app.models.reorderUp",
+        "Profile-save shortcuts (confirmation still required):",
+        "f7 -> app.models.save",
+        "f8 -> app.thinking.save",
+        "f9 -> app.interrupt",
+    }) |evidence| try Case.contains(out.stdout, evidence);
+    for ([_][]const u8{
+        "ctrl+p -> app.session.togglePath",
+        "ctrl+u -> app.tree.filter.userOnly",
+        "alt+up -> app.models.reorderUp",
+        "app.tree.filter.noTools",
+        "f12 -> app.session.togglePath",
+    }) |unavailable| try Case.absent(out.stdout, unavailable);
+    try std.testing.expect(!(try ctx.exists("sessions")));
 }

@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const models = @import("models.zig");
 const resources = @import("resources.zig");
+const theme_mod = @import("../tui/theme.zig");
 const ScopeEntry = @import("live_state.zig").ScopeEntry;
 const max_bytes = 1024 * 1024;
 
@@ -26,8 +27,10 @@ pub const Field = enum {
     collected_padding,
     hyperlink_targets,
     code_indent,
+    mermaid_mode,
     cache_notice,
     compaction_notice,
+    draft_copy,
     collapse_changelog,
     steer_policy,
     follow_up_policy,
@@ -35,10 +38,13 @@ pub const Field = enum {
     compaction_reserve,
     compaction_recent,
     compaction_context,
+    resize_png,
+    block_images,
 };
 
 pub const display_fields = std.meta.tags(Field)[0..@intFromEnum(Field.steer_policy)];
-pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..];
+pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..@intFromEnum(Field.resize_png)];
+pub const image_fields = std.meta.tags(Field)[@intFromEnum(Field.resize_png)..];
 
 pub const Choice = struct {
     label: []const u8,
@@ -113,8 +119,12 @@ fn fieldSpec(comptime field: Field) Spec {
         .code_indent => .{ .label = "Markdown code indentation", .key = "codeBlockIndent", .section = "markdown", .choices = &.{
             inherit, text("No indentation", ""), text("Two spaces", "  "), text("Four spaces", "    "), text("Vertical bar", "| "),
         } },
+        .mermaid_mode => .{ .label = "Markdown Mermaid diagrams", .key = "mermaid", .section = "markdown", .choices = &.{
+            text("Off", "off"), text("At the end of a collected answer", "final"), text("While streaming", "streaming"), inherit,
+        } },
         .cache_notice => .{ .label = "Reported cache-drop notices", .key = "cacheMisses", .section = "notices", .choices = &on_off },
         .compaction_notice => .{ .label = "Local compaction notices", .key = "compactionCosts", .section = "notices", .choices = &on_off },
+        .draft_copy => .{ .label = "Copy selected draft text (if clipboard enabled)", .key = "fullscreenCopyOnSelect", .choices = &on_off },
         .collapse_changelog => .{ .label = "Condensed changelog", .key = "collapseChangelog", .choices = &on_off },
         .steer_policy => .{ .label = "Steering queue", .key = "steeringMode", .choices = &.{
             inherit, text("One at a time", "one-at-a-time"), text("All pending", "all"),
@@ -135,6 +145,8 @@ fn fieldSpec(comptime field: Field) Spec {
             inherit,                        number("8,192 tokens", 8192),     number("16,384 tokens", 16384), number("32,768 tokens", 32768),
             number("65,536 tokens", 65536), number("131,072 tokens", 131072),
         } },
+        .resize_png => .{ .label = "Resize explicit PNG attachments", .key = "autoResize", .section = "images", .choices = &on_off },
+        .block_images => .{ .label = "Block outgoing image attachments", .key = "blockImages", .section = "images", .choices = &on_off },
     };
 }
 
@@ -204,6 +216,10 @@ pub const Snapshot = struct {
     /// Model and scope defaults are exact IDs from the current catalog. They
     /// never persist an override to the user's already pinned provider.
     pub fn saveStartup(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, choice: StartupChoice) !bool {
+        return self.saveStartupWithThemes(a, io, provider, available, null, choice);
+    }
+
+    pub fn saveStartupWithThemes(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, theme_registry: ?*const theme_mod.Registry, choice: StartupChoice) !bool {
         var document = try parse(a, self.original orelse "{}");
         const object = &document.object;
         if (choice == .model or choice == .scope or choice == .model_thinking) {
@@ -247,8 +263,9 @@ pub const Snapshot = struct {
             .model_thinking => unreachable,
             .theme => |maybe| value: {
                 const name = maybe orelse unreachable;
-                if (!std.mem.eql(u8, name, "dark") and !std.mem.eql(u8, name, "light") and
-                    !std.mem.eql(u8, name, "system") and !std.mem.eql(u8, name, "light/dark"))
+                const fixed = std.mem.eql(u8, name, "dark") or std.mem.eql(u8, name, "light") or
+                    std.mem.eql(u8, name, "system") or std.mem.eql(u8, name, "light/dark");
+                if (!fixed and !(if (theme_registry) |known| known.canSaveProfileChoice(name) else false))
                     return error.UnavailableStartupTheme;
                 break :value .{ .string = name };
             },
@@ -477,6 +494,44 @@ test "confirmed display choices round trip through the actual startup settings r
     try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
     try t.expect(settings.double_escape == .tree);
     try t.expect(settings.collapse_changelog);
+}
+
+test "confirmed Mermaid and image preferences preserve sibling leaves independently" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"markdown\":{\"mermaid\":\"final\",\"codeBlockIndent\":\"| \"},\"images\":{\"blockImages\":true,\"retained\":42}}",
+    });
+    var snapshot = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 1), try snapshot.currentChoice(a, .mermaid_mode));
+    try t.expect(try snapshot.save(a, io, .mermaid_mode, 2));
+    snapshot = try Snapshot.open(a, io, root);
+    try t.expect(try snapshot.save(a, io, .resize_png, 1));
+    snapshot = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 1), try snapshot.currentChoice(a, .block_images));
+    var configured = try config.parse(a, snapshot.original.?);
+    defer configured.deinit(a);
+    try t.expect(configured.markdown_mermaid_streaming and !configured.markdown_mermaid_final);
+    try t.expect(configured.resize_explicit_png and configured.block_images);
+    const parsed = try parse(a, snapshot.original.?);
+    try t.expectEqualStrings("| ", parsed.object.get("markdown").?.object.get("codeBlockIndent").?.string);
+    try t.expectEqual(@as(i64, 42), parsed.object.get("images").?.object.get("retained").?.integer);
+
+    try t.expect(try snapshot.save(a, io, .resize_png, 2));
+    snapshot = try Snapshot.open(a, io, root);
+    const inherited = try parse(a, snapshot.original.?);
+    try t.expect(inherited.object.get("images").?.object.get("autoResize") == null);
+    try t.expect(inherited.object.get("images").?.object.get("blockImages").?.bool);
+    try t.expectEqualStrings("streaming", inherited.object.get("markdown").?.object.get("mermaid").?.string);
 }
 
 test "profile presets support full numeric ranges and reflect the saved value without changing inherited keys" {

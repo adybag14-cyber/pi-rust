@@ -14,6 +14,49 @@ const supported_posix = switch (os) {
 pub const Keyboard = if (os == .windows) Windows else if (supported_posix) Posix else Unsupported;
 pub const Viewport = struct { columns: usize, rows: usize };
 
+/// Job control is only safe when the composer owns a separate foreground
+/// group. A redirected descriptor, an ordinary PTY fixture without a
+/// controlling terminal, and a shared pipeline group are never stopped.
+fn ownedForegroundPid() ?i32 {
+    if (comptime supported_posix) {
+        const pid = std.posix.system.getpid();
+        if (pid <= 0) return null;
+        const owns_group = if (comptime os == .linux and !@import("builtin").link_libc)
+            std.os.linux.getpgid(pid) == @as(usize, @intCast(pid))
+        else
+            Posix.getpgrp() == pid;
+        if (!owns_group) return null;
+
+        // An absent, redirected or uncontrolling descriptor is a normal
+        // refusal, including BADF. Read the kernel result without assuming
+        // the descriptor is a live terminal.
+        const fd = Io.File.stdin().handle;
+        const foreground = if (comptime os == .linux and !@import("builtin").link_libc) linux_group: {
+            var native_group: std.posix.pid_t = 0;
+            const result = std.os.linux.tcgetpgrp(fd, &native_group);
+            if (std.posix.errno(result) != .SUCCESS) return null;
+            break :linux_group native_group;
+        } else Posix.tcgetpgrp(fd);
+        return if (foreground == pid) pid else null;
+    }
+    return null;
+}
+
+pub fn canSuspendComposer() bool {
+    return ownedForegroundPid() != null;
+}
+
+pub fn suspendComposer() bool {
+    if (comptime supported_posix) {
+        const pid = ownedForegroundPid() orelse return false;
+        // Address only this verified foreground process, never a group.
+        // Zig uses native Linux syscalls for this target without libc.
+        std.posix.kill(pid, .TSTP) catch return false;
+        return true;
+    }
+    return false;
+}
+
 fn consumeInterrupt(reader: *Io.Reader, bindings: InterruptBindings) bool {
     const length = bindings.prefix(reader.buffered()) orelse return false;
     reader.toss(length);
@@ -92,6 +135,10 @@ const Darwin = struct {
 };
 
 const Posix = struct {
+    extern "c" fn getpgrp() std.c.pid_t;
+    // Darwin/BSD expose the POSIX result directly, not a Linux out pointer.
+    extern "c" fn tcgetpgrp(fd: c_int) std.c.pid_t;
+
     saved: std.posix.termios,
     columns: usize,
     rows: usize,
@@ -282,7 +329,7 @@ const Windows = struct {
             if (consumed == 0 and key.unit == 27) {
                 // A console host may present a VT sequence as character events.
                 // Inspect a complete short prefix without altering the queue.
-                var bytes: [5]u8 = undefined;
+                var bytes: [InterruptBindings.max_sequence_bytes]u8 = undefined;
                 var n: usize = 0;
                 for (pending[i..], i..) |candidate, j| {
                     if (!isInput(candidate)) continue;

@@ -465,7 +465,9 @@ fn start(init: std.process.Init) !void {
     var text_budget = PromptBudget{};
     for (cli.messages.items) |piece| try text_budget.add(piece.len);
     for (sequence) |piece| try text_budget.add(piece.len);
-    var pictures = ai.images.Builder{};
+    var pictures: ai.images.Builder = .{
+        .local_png_resize_allocator = if (settings.resize_explicit_png) gpa else null,
+    };
     for (cli.file_args.items) |fp| {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
@@ -796,6 +798,8 @@ fn start(init: std.process.Init) !void {
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
+    const final_diagrams = interactive_terminal and settings.markdown_mermaid_final;
+    const stream_diagrams = interactive_terminal and settings.markdown_mermaid_streaming;
     const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
     const terminal_links = interactive_terminal and tui.capabilities.links(
         if (settings.terminal_links_explicit) settings.terminal_links else null,
@@ -810,15 +814,23 @@ fn start(init: std.process.Init) !void {
             environ.get("SSH_TTY") != null or environ.get("TMUX") != null or environ.get("STY") != null,
     );
 
+    const local_attachment_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
+        environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
+        environ.get("TMUX") == null and environ.get("STY") == null;
+    const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_attachment_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
 
     var next_draft: ?[]u8 = null;
     defer if (next_draft) |draft| gpa.free(draft);
+    var follow_up_drafts: coding.followup_drafts.Queue = .{};
+    defer follow_up_drafts.deinit(gpa);
+    var attachment: coding.local_attachment.Pending = .{};
+    defer attachment.clear(gpa);
     var history: tui.editor.History = .{};
     defer history.clear(gpa);
     var command_names: [coding.resources.builtins.len + coding.resources.max_commands][]const u8 = undefined;
@@ -836,10 +848,15 @@ fn start(init: std.process.Init) !void {
             const active = try agent_cfg.contextUsage(gpa, sess);
             try tui.render.sessionUsage(io, active, sess.usageTotals());
         }
+        if (follow_up_drafts.sync(gpa, sess.id, sess.tip_id))
+            try tui.render.printLine(io, "Held follow-up drafts cleared because the active conversation changed.");
+        const attachment_context: coding.local_attachment.Conversation = .{ .id = sess.id, .tip = sess.tip_id };
+        if (attachment.sync(gpa, attachment_context))
+            try tui.render.printLine(io, "Staged PNG cleared because the active conversation changed.");
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -848,8 +865,120 @@ fn start(init: std.process.Init) !void {
             else => return err,
         };
         defer gpa.free(input.text);
+        switch (input.intent) {
+            .submit => {},
+            .hold_follow_up => {
+                follow_up_drafts.stage(gpa, input.text, sess.id, sess.tip_id) catch |err| switch (err) {
+                    error.FollowUpDraftQueueFull, error.InvalidFollowUpDraft, error.FollowUpDraftContextChanged => {
+                        next_draft = try gpa.dupe(u8, input.text);
+                        try tui.render.printLine(io, "Follow-up draft was not queued; it is back in the editor for review.");
+                        continue;
+                    },
+                    else => return err,
+                };
+                try tui.render.printLine(io, "Follow-up draft held locally; not sent.");
+                continue;
+            },
+            .stage_clipboard_image => {
+                if (input.text.len != 0) next_draft = try gpa.dupe(u8, input.text);
+                if (!clipboard_image_consent) {
+                    try tui.render.printLine(io, "Clipboard image capture is off; the draft was kept.");
+                    continue;
+                }
+                const blocked = agent_cfg.block_images or agent_cfg.model_blocks_images or settings.block_images;
+                if (blocked) {
+                    try tui.render.printLine(io, "Images are blocked for this model or profile; the draft was kept.");
+                    continue;
+                }
+                const captured = tui.clipboard.captureLocalPng(gpa, clipboard_image_consent) catch |err| {
+                    try tui.render.printLine(io, @errorName(err));
+                    continue;
+                } orelse {
+                    try tui.render.printLine(io, "No supported PNG was available on the clipboard.");
+                    continue;
+                };
+                defer {
+                    std.crypto.secureZero(u8, captured);
+                    gpa.free(captured);
+                }
+                attachment.stageCaptured(gpa, captured, attachment_context, blocked, settings.resize_explicit_png) catch |err| {
+                    try tui.render.printLine(io, @errorName(err));
+                    continue;
+                };
+                try tui.render.printLine(io, "Clipboard PNG staged locally. Use /attach send <prompt> to submit it once.");
+                continue;
+            },
+            .restore_follow_up => {
+                next_draft = follow_up_drafts.take(gpa, true);
+                try tui.render.printLine(io, if (next_draft != null)
+                    "Recovered follow-up draft for review."
+                else
+                    "No follow-up draft is queued.");
+                continue;
+            },
+        }
         const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
+        const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+        if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
+            if (!local_attachment_terminal) {
+                try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
+                continue;
+            }
+            const arg = std.mem.trim(u8, trimmed[command_end..], " \t");
+            const action_end = std.mem.indexOfAny(u8, arg, " \t") orelse arg.len;
+            const action = arg[0..action_end];
+            const value = std.mem.trim(u8, arg[action_end..], " \t");
+            const blocked = agent_cfg.block_images or agent_cfg.model_blocks_images or settings.block_images;
+            if (std.mem.eql(u8, action, "clear") and value.len == 0) {
+                attachment.clear(gpa);
+                try tui.render.printLine(io, "No PNG is staged.");
+            } else if (std.mem.eql(u8, action, "add") and value.len != 0) {
+                attachment.stage(gpa, io, Io.Dir.cwd(), value, attachment_context, blocked, settings.resize_explicit_png) catch |err| {
+                    try tui.render.printLine(io, @errorName(err));
+                    continue;
+                };
+                try tui.render.printLine(io, "PNG staged locally. Use /attach send <prompt> to submit it once, or /attach clear.");
+            } else if (std.mem.eql(u8, action, "send") and value.len != 0) {
+                if (blocked) {
+                    attachment.clear(gpa);
+                    try tui.render.printLine(io, "Images are blocked for this model or profile. Nothing was sent.");
+                    continue;
+                }
+                if (!attachment.hasImage()) {
+                    try tui.render.printLine(io, "No PNG is staged.");
+                    continue;
+                }
+                // This is literal user text, not a slash/template expansion,
+                // and the media is neither stored nor reused by later turns.
+                defer attachment.clear(gpa);
+                var with_attachment = agent_cfg;
+                with_attachment.input_images = attachment.view();
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                try store.save(io);
+            } else {
+                try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
+                try tui.render.printLine(io, "Use /attach add <PNG filename>, /attach send <prompt>, or /attach clear.");
+            }
+            continue;
+        }
+
+        if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/follow-up")) {
+            if (fullscreen and std.mem.eql(u8, std.mem.trim(u8, trimmed[command_end..], " \t"), "send")) {
+                if (follow_up_drafts.take(gpa, false)) |held| {
+                    defer gpa.free(held);
+                    // The held text is data; never reparse a slash command
+                    // or automatically replay an attempted provider message.
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                    try store.save(io);
+                    try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
+                } else try tui.render.printLine(io, "No follow-up draft is queued.");
+            } else if (fullscreen and command_end == trimmed.len) {
+                var label: [112]u8 = undefined;
+                try tui.render.printLine(io, try std.fmt.bufPrint(&label, "{d} follow-up drafts held; use /follow-up send to send the oldest.", .{follow_up_drafts.len()}));
+            } else try tui.render.printLine(io, "Use /follow-up send in fullscreen to send one held draft.");
+            continue;
+        }
 
         const expanded = if (input.literal) null else snapshot.expand(gpa, trimmed, model orelse "", vendor) catch |err| {
             try tui.render.printLine(io, @errorName(err));
@@ -921,7 +1050,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
         try store.save(io);
     }
 
@@ -954,6 +1083,8 @@ fn runOne(
     code_indent: tui.markdown.CodeIndent,
     output_pad: bool,
     terminal_links: bool,
+    terminal_diagrams: bool,
+    stream_diagrams: bool,
     program_status: tui.capabilities.ProgramStatus,
     usage_notices: coding.settings.NoticeSettings,
 ) !void {
@@ -961,12 +1092,14 @@ fn runOne(
         try tui.render.printLine(io, "Local login command discarded from prompt.");
         return;
     }
+    var diagram_stream: tui.markdown.mermaid.Stream = .{};
     var emitter = coding.modes.PrintEmitter{
         .io = io,
         .verbose = verbose,
         .stream = agent_cfg.stream,
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
+        .diagrams = if (stream_diagrams and agent_cfg.stream) &diagram_stream else null,
         .notice_settings = usage_notices,
         .notice_session = &store.session,
     };
@@ -977,6 +1110,7 @@ fn runOne(
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
+    if (outcome) |_| {} else |_| try emitter.finishDiagrams(false);
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             final_state = .idle;
@@ -995,11 +1129,12 @@ fn runOne(
         else => return err,
     };
     defer result.deinit(gpa);
+    try emitter.finishDiagrams(true);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
     }
-    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantWithLinks(io, result.final_text, code_indent, output_pad, terminal_links);
+    if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantWithDiagrams(io, result.final_text, code_indent, output_pad, terminal_links, terminal_diagrams);
     final_state = .done;
 }
 
