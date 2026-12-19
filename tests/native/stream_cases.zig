@@ -334,8 +334,8 @@ fn jsonSettled(ctx: *Case) !void {
         .{ .expect = .{ .last_contains = "second fictional question" }, .content = "second fictional answer" },
     });
     const capture = try ctx.pi(&.{
-        "--mode",    "json",             "--event-format",    "pi",           "--no-tools",
-        "--session", "settled.jsonl",    "--max-turns",       "2",            "--json-settled-events",
+        "--mode",            "json",                     "--event-format",            "pi", "--no-tools",
+        "--session",         "settled.jsonl",            "--max-turns",               "2",  "--json-settled-events",
         "--prompt-sequence", "first fictional question", "second fictional question",
     }, .{});
     const rows = try ctx.jsonLines(capture.stdout);
@@ -346,6 +346,7 @@ fn jsonSettled(ctx: *Case) !void {
     try expect((try ctx.pick(rows, "type", "response")).len == 0);
     try eql("session", try text(rows[0], "type"));
     const first = try index(rows, 0, "agent_end");
+    try expect(first + 2 < rows.len);
     try expectSettled(rows[first + 1]);
     try eql("agent_start", try text(rows[first + 2], "type"));
     const second = try index(rows, first + 2, "agent_end");
@@ -361,7 +362,7 @@ fn jsonSettledFailure(ctx: *Case) !void {
         .{ .chunks = .{"provisional fictional text"}, .failure = "unavailable" },
     });
     const capture = try ctx.pi(&.{
-        "--mode", "json", "--event-format", "pi", "--json-settled-events", "--stream", "--retries", "0",
+        "--mode",       "json",       "--event-format",    "pi", "--json-settled-events", "--stream", "--retries", "0",
         "--no-session", "--no-tools", "fictional request",
     }, .{ .success = false });
     const rows = try ctx.jsonLines(capture.stdout);
