@@ -10,6 +10,8 @@ pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
+    .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
@@ -1258,6 +1260,70 @@ fn terminalProgress(ctx: *Case) !void {
     try Case.contains(plain.stdout, text);
     try Case.absent(plain.stdout, "\x1b]9;4;");
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
+}
+
+fn manualProgramStatus(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const status_prefix = "\x1b]7501;";
+    const answer = "private program status fixture reply";
+    const draft = "private program status fixture draft";
+    try ctx.answers(&.{answer});
+    try ctx.env.put("PI_PROGRAM_STATUS", "0");
+    const disabled = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
+    try Case.contains(disabled, answer);
+    try Case.absent(disabled, status_prefix);
+
+    try ctx.env.put("PI_PROGRAM_STATUS", "1");
+    const active = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
+    try Case.contains(active, answer);
+    if (comptime builtin.os.tag != .windows) {
+        const idle = "\x1b]7501;state=idle:app=pi\x1b\\";
+        const working = "\x1b]7501;state=working:app=pi\x1b\\";
+        const done = "\x1b]7501;state=done:app=pi\x1b\\";
+        const clear = "\x1b]7501;state=clear:app=pi\x1b\\";
+        const a = std.mem.indexOf(u8, active, idle) orelse return error.MissingFixture;
+        const b = std.mem.indexOf(u8, active, working) orelse return error.MissingFixture;
+        const c = std.mem.indexOf(u8, active, done) orelse return error.MissingFixture;
+        const d = std.mem.indexOf(u8, active, clear) orelse return error.MissingFixture;
+        try std.testing.expect(a < b and b < c and c < d);
+        try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, active, status_prefix));
+        try Case.absent(active, ":msg=");
+    }
+
+    const redirected = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = draft ++ "\n/quit\n" });
+    try Case.contains(redirected.stdout, answer);
+    try Case.absent(redirected.stdout, status_prefix);
+    try ctx.env.put("TMUX", "inert-fixture");
+    const multiplexed = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
+    try Case.contains(multiplexed, answer);
+    try Case.absent(multiplexed, status_prefix);
+}
+
+fn terminalEnvironmentFlags(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_HYPERLINKS", "1");
+    const url = "https://terminal-environment.example.invalid/read";
+    const target = "\x1b]8;;" ++ url;
+    const answer = "[visible fixture](" ++ url ++ ")";
+    const selected_profile = "{\"showHardwareCursor\":false}";
+    const blocking_profile = "{\"showHardwareCursor\":false,\"terminal\":{\"hyperlinks\":false}}";
+    try ctx.answers(&.{answer});
+    try ctx.write("agent/settings.json", selected_profile);
+    const enabled = try checkTerm(try terminal.run(ctx, .{ .keys = "fixture\r/quit\r", .no_session = true }));
+    try Case.contains(enabled, "visible fixture");
+    try Case.absent(enabled, "\x1b7\x1b[7m");
+    if (comptime builtin.os.tag != .windows) try Case.contains(enabled, target);
+
+    try ctx.write("agent/settings.json", blocking_profile);
+    const blocked = try checkTerm(try terminal.run(ctx, .{ .keys = "fixture\r/quit\r", .no_session = true }));
+    try Case.contains(blocked, "visible fixture");
+    try Case.absent(blocked, target);
+    try std.testing.expectEqualStrings(blocking_profile, try ctx.read("agent/settings.json"));
+    const redirected = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = "fixture\n/quit\n" });
+    try Case.absent(redirected.stdout, target);
 }
 
 fn assistantOutputPad(ctx: *Case) !void {

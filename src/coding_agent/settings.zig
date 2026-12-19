@@ -32,6 +32,7 @@ pub const Settings = struct {
     terminal_progress: bool = false,
     // Only a user's profile may explicitly opt into terminal link targets.
     terminal_links: bool = false,
+    terminal_links_explicit: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
     output_pad: bool = false,
     quiet_startup: QuietStartup = .full,
@@ -225,6 +226,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
                 // Detection is not implemented. "auto" and malformed hints
                 // remain inert; only the exact boolean opt-in can add OSC 8.
                 s.terminal_links = value == .bool and value.bool;
+                s.terminal_links_explicit = true;
             }
             if (terminal.object.get("trueColor")) |value| {
                 // "auto" removes a lower-layer preference; an invalid
@@ -587,6 +589,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         // Only the global profile and explicit RPC controls may choose it.
         // Even a trusted project cannot opt its user into clickable output.
         const links = settings.terminal_links;
+        const links_explicit = settings.terminal_links_explicit;
         const steering = settings.steering_mode;
         const follow_up = settings.follow_up_mode;
         try fileLayer(gpa, io, &settings, path, false);
@@ -596,6 +599,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         settings.steering_mode = steering;
         settings.follow_up_mode = follow_up;
         settings.terminal_links = links;
+        settings.terminal_links_explicit = links_explicit;
     }
     return settings;
 }

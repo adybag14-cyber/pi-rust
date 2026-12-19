@@ -699,6 +699,17 @@ fn start(init: std.process.Init) !void {
         screen_open = true;
     }
     defer if (screen_open) tui.render.writeAll(io, exit_screen) catch {};
+    const program_status: tui.capabilities.ProgramStatus = .{
+        .io = io,
+        .enabled = tui.capabilities.ProgramStatus.allowed(
+            interactive_terminal,
+            environ.get("PI_PROGRAM_STATUS"),
+            environ.get("TERM"),
+            environ.get("TMUX") != null or environ.get("STY") != null,
+        ),
+    };
+    program_status.report(.idle);
+    defer program_status.report(.clear);
     const startup: coding.settings.QuietStartup = if (cli.verbose) .full else settings.quiet_startup;
     switch (startup) {
         .full => try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len),
@@ -721,10 +732,15 @@ fn start(init: std.process.Init) !void {
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
+    const terminal_links = interactive_terminal and tui.capabilities.links(
+        if (settings.terminal_links_explicit) settings.terminal_links else null,
+        environ.get("PI_HYPERLINKS"),
+    );
+    const hardware_cursor = tui.capabilities.hardwareCursor(settings.show_hardware_cursor, environ.get("PI_HARDWARE_CURSOR"));
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, interactive_terminal and settings.terminal_links);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -751,7 +767,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !settings.show_hardware_cursor, .clear_on_shrink = clear_shrinking_frame }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -832,7 +848,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, interactive_terminal and settings.terminal_links);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status);
         try store.save(io);
     }
 
@@ -865,6 +881,7 @@ fn runOne(
     code_indent: tui.markdown.CodeIndent,
     output_pad: bool,
     terminal_links: bool,
+    program_status: tui.capabilities.ProgramStatus,
 ) !void {
     if (tui.input.containsLogin(prompt)) {
         try tui.render.printLine(io, "Local login command discarded from prompt.");
@@ -877,12 +894,16 @@ fn runOne(
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
     };
+    program_status.report(.working);
+    var final_state: tui.capabilities.ProgramState = .failed;
+    defer program_status.report(final_state);
     var progress = tui.render.TurnProgress.begin(io, progress_enabled);
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
+            final_state = .idle;
             if (emitter.has_text) try tui.render.writeAll(io, "\n");
             try tui.render.printLine(io, "Model request cancelled.");
             return;
@@ -903,6 +924,7 @@ fn runOne(
         return;
     }
     if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantWithLinks(io, result.final_text, code_indent, output_pad, terminal_links);
+    final_state = .done;
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
