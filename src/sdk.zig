@@ -3561,12 +3561,38 @@ test "trusted session markers follow only committed native changes" {
         try t.expectError(error.SelectedSessionNotFound, live.switchSession("missing"));
         try live.switchSession("literal.jsonl");
         try live.switchSession("literal.jsonl");
-        try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
-        try live.cloneSession();
+        var seed = try live.getEntries(a);
+        defer seed.deinit();
+        try t.expectEqual(@as(usize, 4), seed.entries.len);
+        for (seed.entries) |entry| try t.expectEqual(.message, entry.kind);
         const archive = try live.exportTreeJsonl(a);
         defer a.free(archive);
+
+        try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+        try live.cloneSession();
+        var before_refusal = try live.getEntries(a);
+        defer before_refusal.deinit();
+        const events_before_refusal = tape.count;
+        const saved_before_refusal = live.store.session.saved_hash;
+        if (live.exportTreeJsonl(a)) |unexpected| {
+            a.free(unexpected);
+            return error.ExpectedTreeProjectionRefusal;
+        } else |reason| {
+            try t.expect(reason == error.TreeRequiresProjection);
+        }
+        var after_refusal = try live.getEntries(a);
+        defer after_refusal.deinit();
+        try t.expectEqualStrings(before_refusal.session_id, after_refusal.session_id);
+        try t.expectEqualStrings(before_refusal.name, after_refusal.name);
+        try t.expectEqualDeep(before_refusal.leaf, after_refusal.leaf);
+        try t.expectEqualDeep(before_refusal.entries, after_refusal.entries);
+        try t.expectEqualDeep(saved_before_refusal, live.store.session.saved_hash);
+        try live.store.ensureCurrent(t.io);
+        try t.expectEqual(events_before_refusal, tape.count);
+
         try live.newSession();
         try live.importJsonl(archive, .tree);
+        try t.expectEqual(@as(usize, 4), try live.getEntryCount());
         try t.expect(tape.clean);
         try t.expectEqualSlices(NativeSessionChange, expected, tape.kinds[0..tape.count]);
     }
