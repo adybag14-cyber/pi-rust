@@ -736,7 +736,15 @@ pub const Server = struct {
             try self.publishQueue();
             return req.ok(removed);
         }
-        if (eq(cmd, "get_queue")) return req.ok(try self.queue.snapshot(arena, false));
+        if (eq(cmd, "get_queue")) {
+            const view = obj.object.get("queueView") orelse return req.ok(try self.queue.snapshot(arena, false));
+            if (view != .string or !eq(view.string, "inventory")) return error.InvalidQueueView;
+            const inventory = self.queue.inspect(null) orelse unreachable;
+            return req.ok(.{
+                .steering = .{ .textOnly = inventory.steering.text_only, .withAttachments = inventory.steering.with_attachments },
+                .followUp = .{ .textOnly = inventory.follow_up.text_only, .withAttachments = inventory.follow_up.with_attachments },
+            });
+        }
         if (eq(cmd, "abort_retry")) return req.ok(.{ .cancelled = self.queue.abortRetry() });
         if (eq(cmd, "abort")) {
             const requested = self.queue.abort();

@@ -528,7 +528,19 @@ fn start(init: std.process.Init) !void {
     if (cli.export_path) |ep|
         try coding.export_html.checkPrintSessionDestination(gpa, io, &store, opened_export_input, ep);
 
-    if (cli.name) |n| try sess.setName(n);
+    if (cli.name) |n| {
+        // Only a literally repeated title on our clean existing native file
+        // can skip dirtying it, and the admitted bytes must still match.
+        const same_stored_title = cli.mode == .text and !cli.print and !cli.no_session and
+            cli.session_leaf == null and cli.export_path == null and cli.fork == null and
+            store.exists and store.path != null and !sess.foreign_source and !sess.dirty and
+            sess.saved_hash != null and std.mem.eql(u8, n, sess.name) and agent.session.validLabel(n);
+        if (same_stored_title) {
+            try store.ensureCurrent(io);
+        } else {
+            try sess.setName(n);
+        }
+    }
 
     // Tool filter (--no-builtin-tools disables the built-in suite)
     const selected = settings.tools orelse &coding.settings.default_tools;
