@@ -22,6 +22,7 @@ pub const Options = struct {
     template_args: []const []const u8 = &.{},
     system_prompt: ?[]const u8 = null,
     append_system: []const []const u8 = &.{},
+    no_default_append_system_prompt: bool = false,
 };
 pub const thinking_levels = [_][]const u8{ "off", "minimal", "low", "medium", "high", "xhigh", "max" };
 pub fn thinkingLevel(level: []const u8) ![]const u8 {
@@ -169,12 +170,18 @@ const Inventory = struct {
         if (!self.opts.no_skills) try self.scan(try std.fs.path.join(self.a, &.{ base, "skills" }), scope, pkg, true);
         if (!self.opts.no_prompt_templates) try self.scan(try std.fs.path.join(self.a, &.{ base, "prompts" }), scope, pkg, false);
     }
-    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: []const u8) !void {
+    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: []const u8, personal: ?package_selection.RegisteredPlan) !void {
         for (registered) |pkg| {
-            const load_skills = !self.opts.no_skills and pkg.loads(.skills);
-            const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts);
+            const filters: packages.MemberFilters = if (personal) |plan| .{
+                .skills = plan.personalSkillMembers(pkg.path),
+                .prompts = plan.personalPromptMembers(pkg.path),
+            } else .{};
+            const load_skills = !self.opts.no_skills and pkg.loads(.skills) and
+                (if (filters.skills) |members| members.len != 0 else true);
+            const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts) and
+                (if (filters.prompts) |members| members.len != 0 else true);
             if (!load_skills and !load_prompts) continue;
-            const info = try packages.manifestFor(self.a, self.io, pkg.path, load_skills, load_prompts);
+            const info = try packages.manifestForMembers(self.a, self.io, pkg, load_skills, load_prompts, filters);
             if (!eq(pkg.name, info.name)) return error.PackageNameChanged;
             self.package_filter = pkg;
             defer self.package_filter = null;
@@ -302,7 +309,16 @@ pub const Snapshot = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const bundle = try context.discoverOptions(a, io, cwd, agent_dir, opts.trusted, !opts.no_context_files);
+        const bundle = try context.discoverSnapshotInputs(
+            a,
+            io,
+            cwd,
+            agent_dir,
+            opts.trusted,
+            !opts.no_context_files,
+            opts.system_prompt == null,
+            !opts.no_default_append_system_prompt,
+        );
         var inv = Inventory{ .a = a, .io = io, .opts = opts };
         // Explicit paths work even with automatic discovery disabled.
         try inv.explicit(cwd, true);
@@ -316,14 +332,14 @@ pub const Snapshot = struct {
             try inv.scanBase(project, "project", null);
             if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
             if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
-            try inv.loadPackages(planned.project, "project");
+            try inv.loadPackages(planned.project, "project", null);
             if (!opts.no_skills) try inv.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), "project", null, true);
         }
         if (agent_dir) |dir| {
             try inv.scanBase(dir, "user", null);
             if (!opts.no_skills) for (try skills.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
             if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
-            try inv.loadPackages(planned.user, "user");
+            try inv.loadPackages(planned.user, "user", planned);
         }
         for (inv.named_skills.items) |arg| {
             for (inv.found.items) |skill| {
@@ -411,6 +427,367 @@ test "explicit kind eligibility never probes outside its literal CWD cohort" {
     try t.expect(ownedExplicitParts(cwd, if (windows) "C:\\owned\\case-other\\thing.md" else "/owned/case-other/thing.md") == null);
     for ([_][]const u8{ "../peer.md", "dir/../peer.md", "a:extra", ".\\..\\peer.md", "bad\x00name", "" }) |arg|
         try t.expect(ownedExplicitParts(cwd, arg) == null);
+}
+
+test "profile prompt members narrow declarations before member I/O" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var absolute: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = absolute[0..try tmp.dir.realPath(plain, &absolute)];
+    const profile = try std.fs.path.join(a, &.{ cwd, "profile" });
+    const root = try std.fs.path.join(a, &.{ profile, "pkg" });
+    const Probe = struct {
+        threadlocal var no_manifest = false;
+        threadlocal var trips: usize = 0;
+
+        fn refused(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const denied = eq(leaf, "denied.md") or eq(leaf, "undeclared.md") or eq(leaf, "declared-glob") or
+                eq(leaf, "nested-denied.md") or (no_manifest and eq(leaf, "package.json"));
+            if (denied) trips += 1;
+            return denied;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+
+    for ([_][]const u8{ "profile/pkg/prompts/folder.md", "profile/pkg/declared-glob", "profile/pkg/skills" }) |dir|
+        try tmp.dir.createDirPath(plain, dir);
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{.{ .name = "fixture", .path = root }}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/pkg/package.json",
+        .data = "{\"name\":\"fixture\",\"pi\":{\"skills\":[\"skills/keep-skill.md\"],\"prompts\":[\"./prompts/keep.md\",\"prompts/denied.md\",\"declared-glob/*.md\",\"prompts/folder.md\"]}}",
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"prompts\":[\"prompts/keep.md\",\"prompts/undeclared.md\",\"prompts/folder.md\"]}]}",
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/skills/keep-skill.md", .data = "---\ndescription: retained skill\n---\nfictional" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/prompts/keep.md", .data = "admitted fictional prompt" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/prompts/denied.md", .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/prompts/undeclared.md", .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/prompts/folder.md/nested-denied.md", .data = "\xff" });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.no_manifest = false;
+    Probe.trips = 0;
+    defer {
+        Probe.no_manifest = false;
+        Probe.trips = 0;
+    }
+
+    var selected = try Snapshot.load(t.allocator, io, cwd, profile, .{ .no_context_files = true });
+    defer selected.deinit();
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+    try t.expectEqual(@as(usize, 2), selected.commands.len);
+    try t.expectEqualStrings("skill:keep-skill", selected.commands[0].name);
+    try t.expectEqualStrings("keep", selected.commands[1].name);
+    try t.expectEqualStrings("user", selected.commands[1].sourceInfo.scope);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = "{\"packages\":[{\"source\":\"./pkg\",\"prompts\":[]}]}" });
+    var skills_only = try Snapshot.load(t.allocator, io, cwd, profile, .{ .no_context_files = true });
+    defer skills_only.deinit();
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+    try t.expectEqual(@as(usize, 1), skills_only.commands.len);
+    try t.expectEqualStrings("skill:keep-skill", skills_only.commands[0].name);
+
+    Probe.no_manifest = true;
+    var neither = try Snapshot.load(t.allocator, io, cwd, profile, .{ .no_context_files = true, .no_skills = true });
+    defer neither.deinit();
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+    try t.expectEqual(@as(usize, 0), neither.commands.len);
+
+    try t.expectError(error.InvalidPackagePromptPath, package_selection.parse(t.allocator, "{\"packages\":[{\"source\":\"./pkg\",\"prompts\":[\"prompts/*.md\"]}]}", profile));
+}
+
+test "profile skill members intersect literal declarations before member I/O" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var absolute: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = absolute[0..try tmp.dir.realPath(plain, &absolute)];
+    const profile = try std.fs.path.join(a, &.{ cwd, "profile" });
+    const root = try std.fs.path.join(a, &.{ profile, "pkg" });
+
+    const Probe = struct {
+        const Phase = enum { allow, prompts_only, no_package };
+        threadlocal var phase: Phase = .allow;
+        threadlocal var trips: usize = 0;
+        threadlocal var implicit_base: []const u8 = "";
+
+        fn reject(denied: bool) bool {
+            if (denied) trips += 1;
+            return denied;
+        }
+        fn refused(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            return reject(eq(path, implicit_base) or eq(leaf, "deny-dir") or eq(leaf, "denied-skill.md") or
+                eq(leaf, "undeclared-skill.md") or eq(leaf, "excluded-skill.md") or
+                std.ascii.eqlIgnoreCase(leaf, "case-sensitive-skill.md") or eq(leaf, "denied-prompt.md") or
+                (phase != .allow and eq(leaf, "kit")) or (phase == .no_package and eq(leaf, "package.json")));
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refused(path) or reject(eq(std.fs.path.basename(path), "folder.md"))) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    for ([_][]const u8{ "profile/pkg/kit/beacon", "profile/pkg/kit/folder.md", "profile/pkg/deny-dir", "profile/pkg/prompts", ".pi" }) |dir|
+        try tmp.dir.createDirPath(plain, dir);
+    const pkg = packages.Package{ .name = "fixture", .path = root, .excluded_skills = &.{"kit/excluded-skill.md"} };
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{pkg}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/pkg/package.json",
+        .data = "{\"name\":\"fixture\",\"pi\":{\"skills\":[\"./kit/beacon/SKILL.md\",\"kit/flat.md\",\"kit/denied-skill.md\",\"kit/excluded-skill.md\",\"kit/case-sensitive-skill.md\",\"kit/folder.md\",\"deny-dir\"],\"prompts\":[\"prompts/visible.md\",\"prompts/denied-prompt.md\"]}}",
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"kit/beacon/SKILL.md\",\"./kit/flat.md\",\"kit/folder.md\",\"kit/undeclared-skill.md\",\"kit/excluded-skill.md\",\"kit/CASE-SENSITIVE-SKILL.md\"],\"prompts\":[\"prompts/visible.md\"]}]}",
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/kit/beacon/SKILL.md", .data = "---\ndescription: owned named skill\n---\nfictional" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/kit/flat.md", .data = "---\ndescription: owned flat skill\n---\nfictional" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/prompts/visible.md", .data = "fictional admitted prompt" });
+    for ([_][]const u8{
+        "profile/pkg/kit/denied-skill.md",         "profile/pkg/kit/undeclared-skill.md", "profile/pkg/kit/excluded-skill.md",
+        "profile/pkg/kit/case-sensitive-skill.md", "profile/pkg/kit/folder.md/SKILL.md",  "profile/pkg/deny-dir/SKILL.md",
+        "profile/pkg/prompts/denied-prompt.md",
+    }) |path| try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = "\xff" });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.phase = .allow;
+    Probe.trips = 0;
+    Probe.implicit_base = try std.fs.path.join(a, &.{ root, "skills" });
+    defer {
+        Probe.phase = .allow;
+        Probe.trips = 0;
+        Probe.implicit_base = "";
+    }
+    const opts = Options{ .no_context_files = true };
+    var picked = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer picked.deinit();
+    try t.expectEqual(@as(usize, 3), picked.commands.len);
+    try t.expectEqualStrings("skill:beacon", picked.commands[0].name);
+    try t.expectEqualStrings("skill:flat", picked.commands[1].name);
+    try t.expectEqualStrings("visible", picked.commands[2].name);
+    for (picked.commands) |item| try t.expectEqualStrings("user", item.sourceInfo.scope);
+
+    Probe.phase = .prompts_only;
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[],\"prompts\":[\"prompts/visible.md\"]}]}",
+    });
+    var prompts_only = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer prompts_only.deinit();
+    try t.expectEqual(@as(usize, 1), prompts_only.commands.len);
+    try t.expectEqualStrings("visible", prompts_only.commands[0].name);
+
+    Probe.phase = .no_package;
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[],\"prompts\":[]}]}" });
+    var neither = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer neither.deinit();
+    try t.expectEqual(@as(usize, 0), neither.commands.len);
+
+    var tombstone = pkg;
+    tombstone.skills_enabled = false;
+    tombstone.prompts_enabled = false;
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = ".pi/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{tombstone}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"kit/beacon/SKILL.md\"],\"prompts\":[\"prompts/visible.md\"]}]}",
+    });
+    var trusted = try Snapshot.load(t.allocator, io, cwd, profile, .{ .trusted = true, .no_context_files = true });
+    defer trusted.deinit();
+    try t.expectEqual(@as(usize, 0), trusted.commands.len);
+
+    // A manifest with no pi declarations may not activate implicit skill
+    // discovery when a profile supplies an exact filter.
+    Probe.phase = .allow;
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/pkg/package.json", .data = "{\"name\":\"fixture\"}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"skills/default.md\"],\"prompts\":[]}]}" });
+    var implicit = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer implicit.deinit();
+    try t.expectEqual(@as(usize, 0), implicit.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+
+    try t.expectError(error.InvalidPackageSkillPath, package_selection.parse(t.allocator, "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"kit/*.md\"]}]}", profile));
+    try t.expectError(error.DuplicatePackageSkillPath, package_selection.parse(t.allocator, "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"kit/flat.md\",\"./kit/flat.md\"]}]}", profile));
+}
+
+test "profile literal registry identity narrows an already registered sibling package" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const cwd = try std.fs.path.join(a, &.{ root, "project" });
+    const shared = try std.fs.path.join(a, &.{ root, "shared-pkg" });
+    const unknown = try std.fs.path.join(a, &.{ root, "unregistered-pkg" });
+    const label = try std.fmt.allocPrint(a, "path:{s}", .{shared});
+
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            prompts: []const []const u8 = &.{"prompts/admitted.md"},
+            skills: []const []const u8 = &.{},
+        };
+
+        fn settings(arena: Allocator, source: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(arena, .{ .packages = [_]Entry{.{ .source = source }} }, .{});
+        }
+    };
+    const Probe = struct {
+        threadlocal var deny_manifest = false;
+        threadlocal var denied: usize = 0;
+
+        fn refused(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const blocked = eq(leaf, "withheld.md") or eq(leaf, "unregistered-pkg") or
+                (deny_manifest and eq(leaf, "package.json"));
+            if (blocked) denied += 1;
+            return blocked;
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    for ([_][]const u8{ "profile", "project/.pi", "shared-pkg/prompts", "unregistered-pkg/prompts" }) |leaf|
+        try tmp.dir.createDirPath(plain, leaf);
+    const package = packages.Package{ .name = "fictional-shared", .path = shared };
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{package}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "shared-pkg/package.json",
+        .data = "{\"name\":\"fictional-shared\",\"pi\":{\"prompts\":[\"prompts/admitted.md\",\"prompts/withheld.md\"]}}",
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared-pkg/prompts/admitted.md", .data = "fictional owned body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared-pkg/prompts/withheld.md", .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "unregistered-pkg/package.json", .data = "must never be inspected" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = try Fixture.settings(a, label) });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.deny_manifest = false;
+    Probe.denied = 0;
+    defer {
+        Probe.deny_manifest = false;
+        Probe.denied = 0;
+    }
+    const opts: Options = .{ .no_context_files = true };
+    var selected = try Snapshot.load(t.allocator, guarded, cwd, profile, opts);
+    defer selected.deinit();
+    try t.expectEqual(@as(usize, 1), selected.commands.len);
+    try t.expectEqualStrings("admitted", selected.commands[0].name);
+    try t.expectEqualStrings("fictional-shared", selected.commands[0].sourceInfo.source);
+    try t.expectEqualStrings("user", selected.commands[0].sourceInfo.scope);
+
+    Probe.deny_manifest = true;
+    const different_case = try std.fs.path.join(a, &.{ root, "SHARED-PKG" });
+    for ([_][]const u8{ unknown, different_case }) |identity| {
+        const mismatch = try std.fmt.allocPrint(a, "path:{s}", .{identity});
+        try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = try Fixture.settings(a, mismatch) });
+        var withheld = try Snapshot.load(t.allocator, guarded, cwd, profile, opts);
+        defer withheld.deinit();
+        try t.expectEqual(@as(usize, 0), withheld.commands.len);
+    }
+    if (@import("builtin").os.tag == .windows) {
+        const alias = try a.dupe(u8, shared);
+        for (alias) |*ch| {
+            if (ch.* == '\\' or ch.* == '/') ch.* = if (ch.* == '\\') '/' else '\\';
+        }
+        const mismatch = try std.fmt.allocPrint(a, "path:{s}", .{alias});
+        try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = try Fixture.settings(a, mismatch) });
+        var withheld = try Snapshot.load(t.allocator, guarded, cwd, profile, opts);
+        defer withheld.deinit();
+        try t.expectEqual(@as(usize, 0), withheld.commands.len);
+    }
+
+    var tombstone = package;
+    tombstone.skills_enabled = false;
+    tombstone.prompts_enabled = false;
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "project/.pi/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{tombstone}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = try Fixture.settings(a, label) });
+    var trusted = try Snapshot.load(t.allocator, guarded, cwd, profile, .{ .trusted = true, .no_context_files = true });
+    defer trusted.deinit();
+    try t.expectEqual(@as(usize, 0), trusted.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+
+    const Bare = struct { source: []const u8 };
+    const no_members = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Bare{.{ .source = label }} }, .{});
+    const legacy_string = try std.json.Stringify.valueAlloc(a, .{ .packages = [_][]const u8{label} }, .{});
+    for ([_][]const u8{ no_members, legacy_string }) |config_bytes|
+        try t.expectError(error.UnsupportedPackageSelectionSource, package_selection.parse(a, config_bytes, profile));
+    for ([_][]const u8{ "path:../shared-pkg", "path://fictional.invalid/pkgs", "path:\\\\?\\C:\\side", "path:/./shared-pkg", "path:C:shared" }) |bad|
+        try t.expectError(error.UnsupportedPackageSelectionSource, package_selection.parse(a, try Fixture.settings(a, bad), profile));
+
+    const nested = try std.fs.path.join(a, &.{ profile, "local-fixture" });
+    const nested_label = try std.fmt.allocPrint(a, "path:{s}", .{nested});
+    const entries = [_]Fixture.Entry{ .{ .source = "./local-fixture" }, .{ .source = nested_label } };
+    const conflict = try std.json.Stringify.valueAlloc(a, .{ .packages = entries }, .{});
+    try t.expectError(error.DuplicateFilteredPackageSelection, package_selection.parse(a, conflict, profile));
 }
 
 test "registered package winner suppresses denied member opens and empty fallback before manifest" {

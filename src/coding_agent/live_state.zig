@@ -675,6 +675,813 @@ test "applyReload updates agent_cfg context from AGENTS.md" {
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "agents-v2-UNIQUE-TOKEN") != null);
 }
 
+test "startup and reload include an already selected profile ancestor only once" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const profile_dir = try std.fs.path.join(a, &.{ root, "profile" });
+    const profile = try std.mem.concat(a, u8, &.{ profile_dir, std.fs.path.sep_str });
+    const cwd = try std.fs.path.join(a, &.{ profile_dir, "project" });
+
+    const Probe = struct {
+        const Kind = enum { outside, profile, project, prohibited, other };
+        threadlocal var owned_prefix: []const u8 = "";
+        threadlocal var profile_prefix: []const u8 = "";
+        threadlocal var project_prefix: []const u8 = "";
+        threadlocal var trusted = false;
+        threadlocal var stats: [2]usize = .{ 0, 0 };
+        threadlocal var opens: [2]usize = .{ 0, 0 };
+        threadlocal var forbidden: usize = 0;
+
+        fn kind(path: []const u8) Kind {
+            if (!std.mem.startsWith(u8, path, owned_prefix)) return .outside;
+            const name = std.fs.path.basename(path);
+            if (std.mem.startsWith(u8, path, project_prefix)) {
+                if (!trusted) return .prohibited;
+                if (std.mem.eql(u8, name, "AGENTS.md")) return .project;
+                for ([_][]const u8{ "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD" }) |lower|
+                    if (std.mem.eql(u8, name, lower)) return .prohibited;
+            } else if (std.mem.startsWith(u8, path, profile_prefix)) {
+                if (std.mem.eql(u8, name, "AGENTS.override.md")) return .profile;
+                for ([_][]const u8{ "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD" }) |lower|
+                    if (std.mem.eql(u8, name, lower)) return .prohibited;
+            }
+            return .other;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            switch (kind(path)) {
+                // Trusted walking remains unchanged; use only synthetic absence
+                // outside tmp and never forward those probes to the filesystem.
+                .outside => return error.FileNotFound,
+                .profile => stats[0] += 1,
+                .project => stats[1] += 1,
+                .prohibited => {
+                    forbidden += 1;
+                    return error.AccessDenied;
+                },
+                .other => {},
+            }
+            if (opts.follow_symlinks) return error.AccessDenied;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            switch (kind(path)) {
+                .profile => opens[0] += 1,
+                .project => opens[1] += 1,
+                .outside, .prohibited => {
+                    forbidden += 1;
+                    return error.AccessDenied;
+                },
+                .other => {},
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn reset(approved: bool) void {
+            trusted = approved;
+            stats = .{ 0, 0 };
+            opens = .{ 0, 0 };
+            forbidden = 0;
+        }
+
+        fn expectReads(expected: [2]usize) !void {
+            try std.testing.expectEqualSlices(usize, &expected, &stats);
+            try std.testing.expectEqualSlices(usize, &expected, &opens);
+            try std.testing.expectEqual(@as(usize, 0), forbidden);
+        }
+
+        fn expectOrder(prompt: []const u8, profile_text: []const u8) !void {
+            const project_text = "fictional project context";
+            const personal = std.mem.indexOf(u8, prompt, profile_text) orelse return error.TestUnexpectedResult;
+            const project = std.mem.indexOf(u8, prompt, project_text) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(personal < project);
+            try std.testing.expectEqual(@as(?usize, personal), std.mem.lastIndexOf(u8, prompt, profile_text));
+            try std.testing.expectEqual(@as(?usize, project), std.mem.lastIndexOf(u8, prompt, project_text));
+        }
+    };
+    try tmp.dir.createDirPath(plain, "profile/project");
+    const profile_file = "profile/AGENTS.override.md";
+    try tmp.dir.writeFile(plain, .{ .sub_path = profile_file, .data = "fictional profile generation one" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/AGENTS.md", .data = "shadowed personal instructions" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/CLAUDE.md", .data = "shadowed personal fallback" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/project/AGENTS.md", .data = "fictional project context" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/project/CLAUDE.md", .data = "shadowed project fallback" });
+
+    Probe.owned_prefix = try std.mem.concat(a, u8, &.{ root, std.fs.path.sep_str });
+    Probe.profile_prefix = profile;
+    Probe.project_prefix = try std.mem.concat(a, u8, &.{ cwd, std.fs.path.sep_str });
+    defer {
+        Probe.owned_prefix = "";
+        Probe.profile_prefix = "";
+        Probe.project_prefix = "";
+        Probe.reset(false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var options = resources.Options{
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .system_prompt = "fictional fixed system",
+        .no_default_append_system_prompt = true,
+    };
+    Probe.reset(false);
+    var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, options);
+    defer untrusted.deinit();
+    try t.expectEqual(@as(usize, 1), untrusted.context_count);
+    try t.expect(std.mem.indexOf(u8, untrusted.context_prompt, "fictional profile generation one") != null);
+    try Probe.expectReads(.{ 1, 0 });
+
+    options.trusted = true;
+    Probe.reset(true);
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, options);
+    defer snap.deinit();
+    try t.expectEqual(@as(usize, 2), snap.context_count);
+    try Probe.expectOrder(snap.context_prompt, "fictional profile generation one");
+    try Probe.expectReads(.{ 1, 1 });
+
+    var cfg = agent_loop.AgentConfig{};
+    var owned_sys: ?[]u8 = null;
+    defer if (owned_sys) |s| gpa.free(s);
+    var owned_ctx: ?[]u8 = null;
+    defer if (owned_ctx) |c| gpa.free(c);
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_sys,
+        .owned_context = &owned_ctx,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try tmp.dir.writeFile(plain, .{ .sub_path = profile_file, .data = "fictional profile generation two" });
+    Probe.reset(true);
+    const status = try applyReload(&live);
+    defer gpa.free(status);
+    try t.expectEqualStrings("Reloaded: 2 context file(s), 0 skill(s), 0 template(s)", status);
+    try t.expectEqual(@as(usize, 2), snap.context_count);
+    try t.expectEqualStrings(snap.context_prompt, cfg.context_prompt);
+    try Probe.expectOrder(cfg.context_prompt, "fictional profile generation two");
+    try t.expect(std.mem.indexOf(u8, cfg.context_prompt, "fictional profile generation one") == null);
+    try Probe.expectReads(.{ 1, 1 });
+}
+
+test "conventional APPEND reads a colocated profile once and preserves explicit repeats" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const cwd = try std.fs.path.join(a, &.{ root, "project" });
+    const pi_dir = try std.fs.path.join(a, &.{ cwd, ".pi" });
+    const profiles = [_][]const u8{ cwd, pi_dir };
+    const append_leaves = [_][]const u8{ "project/APPEND_SYSTEM.md", "project/.pi/APPEND_SYSTEM.md" };
+
+    const Probe = struct {
+        threadlocal var prefix: []const u8 = "";
+        threadlocal var paths: [2][]const u8 = .{ "", "" };
+        threadlocal var stats: [2]usize = .{ 0, 0 };
+        threadlocal var opens: [2]usize = .{ 0, 0 };
+
+        fn slot(path: []const u8) ?usize {
+            for (paths, 0..) |candidate, i| {
+                if (std.mem.eql(u8, path, candidate)) return i;
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!std.mem.startsWith(u8, path, prefix)) return error.AccessDenied;
+            if (slot(path)) |i| stats[i] += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!std.mem.startsWith(u8, path, prefix)) return error.AccessDenied;
+            if (slot(path)) |i| opens[i] += 1;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn reset() void {
+            stats = .{ 0, 0 };
+            opens = .{ 0, 0 };
+        }
+
+        fn expectCollection(system: []const u8, shared: []const u8, profile_index: usize) !void {
+            const distinct = "fictional distinct conventional append";
+            const divider = "fictional distinct explicit divider";
+            const expected = [_][]const u8{ shared, distinct, shared, divider, shared };
+            var rest = system;
+            for (expected) |marker| {
+                const start = std.mem.indexOf(u8, rest, marker) orelse return error.TestUnexpectedResult;
+                rest = rest[start + marker.len ..];
+            }
+            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, system, shared));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, system, distinct));
+            try std.testing.expect(std.mem.indexOf(u8, system, "fictional selected system") != null);
+            var counts: [2]usize = .{ 1, 1 };
+            counts[profile_index] = 3;
+            try std.testing.expectEqualSlices(usize, &counts, &stats);
+            try std.testing.expectEqualSlices(usize, &counts, &opens);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "project/.pi");
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "project/.pi/SYSTEM.md",
+        .data = "fictional selected system",
+    });
+    const prefix = try std.mem.concat(a, u8, &.{ root, std.fs.path.sep_str });
+    const paths = [2][]const u8{
+        try std.fs.path.join(a, &.{ cwd, "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ pi_dir, "APPEND_SYSTEM.md" }),
+    };
+    Probe.prefix = prefix;
+    Probe.paths = paths;
+    defer {
+        Probe.prefix = "";
+        Probe.paths = .{ "", "" };
+        Probe.reset();
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    for (profiles, 0..) |profile, index| {
+        const before = "fictional shared append before";
+        const after = "fictional shared append after";
+        try tmp.dir.writeFile(plain, .{ .sub_path = append_leaves[index], .data = before });
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = append_leaves[1 - index],
+            .data = "fictional distinct conventional append",
+        });
+        const explicit = try std.mem.concat(a, u8, &.{ "@", paths[index] });
+        const arguments = [_][]const u8{ explicit, "fictional distinct explicit divider", explicit };
+        Probe.reset();
+        var snap = try resources.Snapshot.load(gpa, io, cwd, profile, .{
+            .trusted = true,
+            .no_context_files = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .append_system = &arguments,
+        });
+        defer snap.deinit();
+        var owned_sys: ?[]u8 = try snap.systemPrompt(gpa, null);
+        defer if (owned_sys) |bytes| gpa.free(bytes);
+        var owned_ctx: ?[]u8 = null;
+        defer if (owned_ctx) |bytes| gpa.free(bytes);
+        try Probe.expectCollection(owned_sys.?, before, index);
+
+        var cfg = agent_loop.AgentConfig{ .system_prompt = owned_sys.?, .context_prompt = snap.context_prompt };
+        var display: ?[]const u8 = null;
+        var display_owned = false;
+        var live = LiveState{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .agent_dir = profile,
+            .trust_project = true,
+            .snapshot = &snap,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_sys,
+            .owned_context = &owned_ctx,
+            .model_display = &display,
+            .model_display_owned = &display_owned,
+        };
+        try tmp.dir.writeFile(plain, .{ .sub_path = append_leaves[index], .data = after });
+        Probe.reset();
+        const status = try applyReload(&live);
+        defer gpa.free(status);
+        try Probe.expectCollection(cfg.system_prompt, after, index);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, before) == null);
+    }
+}
+
+test "conventional SYSTEM chooses one admitted winner and reloads only on absence" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const cwd = try std.fs.path.join(a, &.{ root, "project" });
+    const pi_dir = try std.fs.path.join(a, &.{ cwd, ".pi" });
+
+    const Probe = struct {
+        threadlocal var prefix: []const u8 = "";
+        threadlocal var paths: [3][]const u8 = .{ "", "", "" };
+        threadlocal var allow: [3]bool = .{ false, false, false };
+        threadlocal var stats: [3]usize = .{ 0, 0, 0 };
+        threadlocal var opens: [3]usize = .{ 0, 0, 0 };
+
+        fn slot(path: []const u8) ?usize {
+            for (paths, 0..) |candidate, i| {
+                if (std.mem.eql(u8, path, candidate)) return i;
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!std.mem.startsWith(u8, path, prefix)) return error.AccessDenied;
+            if (slot(path)) |i| {
+                stats[i] += 1;
+                if (!allow[i] or opts.follow_symlinks) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!std.mem.startsWith(u8, path, prefix)) return error.AccessDenied;
+            if (slot(path)) |i| {
+                opens[i] += 1;
+                if (!allow[i]) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn reset(allowed: [3]bool) void {
+            allow = allowed;
+            stats = .{ 0, 0, 0 };
+            opens = .{ 0, 0, 0 };
+        }
+
+        fn expectProbes(expected_stats: [3]usize, expected_opens: [3]usize) !void {
+            try std.testing.expectEqualSlices(usize, &expected_stats, &stats);
+            try std.testing.expectEqualSlices(usize, &expected_opens, &opens);
+        }
+
+        fn expectAppends(system: []const u8) !void {
+            const markers = [_][]const u8{
+                "fictional profile addition",
+                "fictional cwd addition",
+                "fictional pi addition",
+                "fictional explicit addition one",
+                "fictional explicit addition two",
+            };
+            var end: usize = 0;
+            for (markers) |marker| {
+                const at = std.mem.indexOf(u8, system, marker) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(at >= end);
+                try std.testing.expectEqual(@as(?usize, at), std.mem.lastIndexOf(u8, system, marker));
+                end = at + marker.len;
+            }
+        }
+    };
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, "project/.pi");
+    const high_file = "project/.pi/SYSTEM.md";
+    const samples = [_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "profile/SYSTEM.md", .body = "fictional profile system" },
+        .{ .path = "project/SYSTEM.md", .body = "fictional cwd system" },
+        .{ .path = high_file, .body = "fictional pi system" },
+        .{ .path = "profile/APPEND_SYSTEM.md", .body = "fictional profile addition" },
+        .{ .path = "project/APPEND_SYSTEM.md", .body = "fictional cwd addition" },
+        .{ .path = "project/.pi/APPEND_SYSTEM.md", .body = "fictional pi addition" },
+    };
+    for (samples) |sample| try tmp.dir.writeFile(plain, .{ .sub_path = sample.path, .data = sample.body });
+
+    const prefix = try std.mem.concat(a, u8, &.{ root, std.fs.path.sep_str });
+    const candidates = [3][]const u8{
+        try std.fs.path.join(a, &.{ pi_dir, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ cwd, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ profile, "SYSTEM.md" }),
+    };
+    Probe.prefix = prefix;
+    Probe.paths = candidates;
+    defer {
+        Probe.prefix = "";
+        Probe.paths = .{ "", "", "" };
+        Probe.reset(.{ false, false, false });
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var opts = resources.Options{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .append_system = &.{ "fictional explicit addition one", "fictional explicit addition two" },
+    };
+
+    Probe.reset(.{ false, false, true });
+    var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer untrusted.deinit();
+    const personal = try untrusted.systemPrompt(gpa, null);
+    defer gpa.free(personal);
+    try t.expect(std.mem.indexOf(u8, personal, "fictional profile system") != null);
+    try t.expect(std.mem.indexOf(u8, personal, "fictional cwd addition") == null);
+    try t.expect(std.mem.indexOf(u8, personal, "fictional pi addition") == null);
+    try Probe.expectProbes(.{ 0, 0, 1 }, .{ 0, 0, 1 });
+
+    opts.trusted = true;
+    Probe.reset(.{ true, false, false });
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snap.deinit();
+    var owned_sys: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_sys) |s| gpa.free(s);
+    var owned_ctx: ?[]u8 = null;
+    defer if (owned_ctx) |c| gpa.free(c);
+    try t.expect(std.mem.indexOf(u8, owned_sys.?, "fictional pi system") != null);
+    try t.expect(std.mem.indexOf(u8, owned_sys.?, "fictional profile system") == null);
+    try Probe.expectAppends(owned_sys.?);
+    try Probe.expectProbes(.{ 1, 0, 0 }, .{ 1, 0, 0 });
+
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_sys.?, .context_prompt = snap.context_prompt };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_sys,
+        .owned_context = &owned_ctx,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    try tmp.dir.deleteFile(plain, high_file);
+    Probe.reset(.{ true, true, false });
+    const status = try applyReload(&live);
+    defer gpa.free(status);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "fictional cwd system") != null);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "fictional pi system") == null);
+    try Probe.expectAppends(cfg.system_prompt);
+    try Probe.expectProbes(.{ 1, 1, 0 }, .{ 0, 1, 0 });
+    const last_good = try a.dupe(u8, cfg.system_prompt);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = high_file, .data = "fictional invalid\x00winner" });
+    Probe.reset(.{ true, false, false });
+    try t.expectError(error.InvalidContextEncoding, applyReload(&live));
+    try Probe.expectProbes(.{ 1, 0, 0 }, .{ 1, 0, 0 });
+    try t.expectEqualStrings(last_good, cfg.system_prompt);
+    const retained = try snap.systemPrompt(gpa, null);
+    defer gpa.free(retained);
+    try t.expectEqualStrings(last_good, retained);
+}
+
+test "explicit system override never probes shadowed files across transactional reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const cwd = try std.fs.path.join(gpa, &.{ root, "project" });
+    defer gpa.free(cwd);
+    const profile = try std.fs.path.join(gpa, &.{ root, "profile" });
+    defer gpa.free(profile);
+
+    const Probe = struct {
+        threadlocal var root_path: []const u8 = "";
+        threadlocal var deny_defaults: bool = true;
+        threadlocal var default_stats: usize = 0;
+        threadlocal var default_opens: usize = 0;
+        threadlocal var out_of_fixture: usize = 0;
+
+        fn within(path: []const u8) bool {
+            if (path.len > root_path.len and std.mem.startsWith(u8, path, root_path) and std.fs.path.isSep(path[root_path.len])) return true;
+            out_of_fixture += 1;
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!within(path)) return error.AccessDenied;
+            if (std.mem.eql(u8, std.fs.path.basename(path), "SYSTEM.md")) {
+                default_stats += 1;
+                if (deny_defaults) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!within(path)) return error.AccessDenied;
+            if (std.mem.eql(u8, std.fs.path.basename(path), "SYSTEM.md")) {
+                default_opens += 1;
+                if (deny_defaults) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, "project/.pi");
+    for ([_][]const u8{ "profile/SYSTEM.md", "project/SYSTEM.md", "project/.pi/SYSTEM.md" }) |path| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = "shadowed\x00invalid" });
+    }
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/APPEND_SYSTEM.md", .data = "profile append" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/APPEND_SYSTEM.md", .data = "legacy append" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/.pi/APPEND_SYSTEM.md", .data = "project append" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/choice.md", .data = "\xef\xbb\xbfchosen-1" });
+
+    Probe.root_path = root;
+    Probe.deny_defaults = true;
+    Probe.default_stats = 0;
+    Probe.default_opens = 0;
+    Probe.out_of_fixture = 0;
+    defer {
+        Probe.root_path = "";
+        Probe.deny_defaults = true;
+        Probe.default_stats = 0;
+        Probe.default_opens = 0;
+        Probe.out_of_fixture = 0;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .system_prompt = "@choice.md",
+        .append_system = &.{"explicit append"},
+    };
+    const suffix = "\n\nprofile append\n\nlegacy append\n\nproject append\n\nexplicit append";
+    var snap = try resources.Snapshot.load(gpa, guarded, cwd, profile, opts);
+    defer snap.deinit();
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var state = LiveState{
+        .gpa = gpa,
+        .io = guarded,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try t.expectEqualStrings("chosen-1" ++ suffix, cfg.system_prompt);
+    try t.expectEqualStrings("", cfg.context_prompt);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/choice.md", .data = "chosen-2" });
+    const reloaded = try applyReload(&state);
+    defer gpa.free(reloaded);
+    try t.expectEqualStrings("chosen-2" ++ suffix, cfg.system_prompt);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/choice.md", .data = "invalid\x00chosen" });
+    try t.expectError(error.InvalidContextEncoding, applyReload(&state));
+    try t.expectEqualStrings("chosen-2" ++ suffix, cfg.system_prompt);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/choice.md", .data = "chosen-3" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/.pi/APPEND_SYSTEM.md", .data = "invalid\x00append" });
+    try t.expectError(error.InvalidContextEncoding, applyReload(&state));
+    try t.expectEqualStrings("chosen-2" ++ suffix, cfg.system_prompt);
+    try t.expectEqual(@as(usize, 0), Probe.default_stats);
+    try t.expectEqual(@as(usize, 0), Probe.default_opens);
+
+    Probe.deny_defaults = false;
+    var ordinary_opts = opts;
+    ordinary_opts.system_prompt = null;
+    if (resources.Snapshot.load(gpa, guarded, cwd, profile, ordinary_opts)) |success| {
+        var unexpected = success;
+        unexpected.deinit();
+        return error.ExpectedMalformedSystemFailure;
+    } else |err| {
+        try t.expect(err == error.InvalidContextEncoding);
+    }
+    try t.expectEqual(@as(usize, 1), Probe.default_stats);
+    try t.expectEqual(@as(usize, 0), Probe.out_of_fixture);
+}
+
+test "append opt-out prevents conventional probes and survives transactional reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const cwd = try std.fs.path.join(a, &.{ root, "project" });
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+
+    const Probe = struct {
+        threadlocal var prefix: []const u8 = "";
+        threadlocal var project_cwd: []const u8 = "";
+        threadlocal var deny_defaults = true;
+        threadlocal var default_stats: usize = 0;
+        threadlocal var default_opens: usize = 0;
+        threadlocal var outside_opens: usize = 0;
+
+        fn within(path: []const u8) bool {
+            return prefix.len != 0 and std.mem.startsWith(u8, path, prefix);
+        }
+        fn isHeldTemplate(dir: Io.Dir, path: []const u8) bool {
+            if (!std.mem.eql(u8, path, "picked-template.md") or project_cwd.len == 0 or
+                dir.handle == Io.Dir.cwd().handle) return false;
+            // Inspect the already-held directory, never resolve a new path.
+            var actual: [Io.Dir.max_path_bytes]u8 = undefined;
+            const n = dir.realPath(std.testing.io, &actual) catch return false;
+            return std.mem.eql(u8, actual[0..n], project_cwd);
+        }
+        fn conventional(path: []const u8) bool {
+            return std.mem.eql(u8, std.fs.path.basename(path), "APPEND_SYSTEM.md");
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            // Trusted context may ask about ancestors; don't probe outside this fixture.
+            if (opts.follow_symlinks or (!within(path) and !isHeldTemplate(dir, path))) return error.FileNotFound;
+            if (conventional(path)) {
+                default_stats += 1;
+                if (deny_defaults) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!within(path) and (opts.follow_symlinks or !isHeldTemplate(dir, path))) {
+                outside_opens += 1;
+                return error.AccessDenied;
+            }
+            if (conventional(path)) {
+                default_opens += 1;
+                if (deny_defaults) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (!within(path)) {
+                outside_opens += 1;
+                return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, "project/.pi");
+    const inputs = [_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "profile/SYSTEM.md", .body = "profile-system" },
+        .{ .path = "project/SYSTEM.md", .body = "legacy-system" },
+        .{ .path = "project/.pi/SYSTEM.md", .body = "project-system" },
+        .{ .path = "profile/APPEND_SYSTEM.md", .body = "profile-append" },
+        .{ .path = "project/APPEND_SYSTEM.md", .body = "legacy-append" },
+        .{ .path = "project/.pi/APPEND_SYSTEM.md", .body = "project-append" },
+        .{ .path = "profile/AGENTS.md", .body = "profile-context-fixture" },
+        .{ .path = "project/AGENTS.md", .body = "project-context-fixture" },
+        .{ .path = "project/extra.md", .body = "\xef\xbb\xbfexplicit-file-1" },
+        .{ .path = "project/picked-template.md", .body = "owned template body" },
+    };
+    for (inputs) |file| try tmp.dir.writeFile(plain, .{ .sub_path = file.path, .data = file.body });
+
+    Probe.prefix = try std.mem.concat(a, u8, &.{ root, std.fs.path.sep_str });
+    Probe.project_cwd = cwd;
+    Probe.default_stats = 0;
+    Probe.default_opens = 0;
+    Probe.outside_opens = 0;
+    Probe.deny_defaults = true;
+    defer {
+        Probe.prefix = "";
+        Probe.project_cwd = "";
+        Probe.deny_defaults = true;
+        Probe.default_stats = 0;
+        Probe.default_opens = 0;
+        Probe.outside_opens = 0;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const opted: resources.Options = .{
+        .trusted = true,
+        .no_default_append_system_prompt = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .template_args = &.{"picked-template.md"},
+        .append_system = &.{ "literal-first", "@extra.md", "@@literal-last" },
+    };
+    const initial = "\n\nliteral-first\n\nexplicit-file-1\n\n@literal-last";
+    const updated = "\n\nliteral-first\n\nexplicit-file-2\n\n@literal-last";
+    var snap = try resources.Snapshot.load(gpa, guarded, cwd, profile, opted);
+    defer snap.deinit();
+    try t.expectEqualStrings("project-system" ++ initial, snap.base);
+    try t.expectEqual(@as(usize, 2), snap.context_count);
+    try t.expect(std.mem.indexOf(u8, snap.context_prompt, "profile-context-fixture") != null);
+    try t.expect(std.mem.indexOf(u8, snap.context_prompt, "project-context-fixture") != null);
+    try t.expectEqual(@as(usize, 1), snap.commands.len);
+    try t.expectEqualStrings("picked-template", snap.commands[0].name);
+
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var state = LiveState{
+        .gpa = gpa,
+        .io = guarded,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/.pi/APPEND_SYSTEM.md", .data = "invalid\x00ignored" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/extra.md", .data = "explicit-file-2" });
+    const reloaded = try applyReload(&state);
+    defer gpa.free(reloaded);
+    try t.expectEqualStrings("project-system" ++ updated, cfg.system_prompt);
+    try t.expect(std.mem.indexOf(u8, cfg.context_prompt, "project-context-fixture") != null);
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/extra.md", .data = "invalid\x00explicit" });
+    try t.expectError(error.InvalidContextEncoding, applyReload(&state));
+    try t.expectEqualStrings("project-system" ++ updated, cfg.system_prompt);
+    try t.expectEqualStrings("picked-template", snap.commands[0].name);
+
+    var alone = opted;
+    alone.no_context_files = true;
+    alone.append_system = &.{};
+    var without_explicit = try resources.Snapshot.load(gpa, guarded, cwd, profile, alone);
+    defer without_explicit.deinit();
+    try t.expectEqualStrings("project-system", without_explicit.base);
+    try t.expectEqualStrings("", without_explicit.context_prompt);
+    alone.trusted = false;
+    var untrusted = try resources.Snapshot.load(gpa, guarded, cwd, profile, alone);
+    defer untrusted.deinit();
+    try t.expectEqualStrings("profile-system", untrusted.base);
+    alone.system_prompt = "selected-system";
+    var selected_system = try resources.Snapshot.load(gpa, guarded, cwd, profile, alone);
+    defer selected_system.deinit();
+    try t.expectEqualStrings("selected-system", selected_system.base);
+    try t.expectEqual(@as(usize, 0), Probe.default_stats);
+    try t.expectEqual(@as(usize, 0), Probe.default_opens);
+
+    // Opting out of discovery does not prohibit deliberately naming a file.
+    Probe.deny_defaults = false;
+    var deliberately_named = opted;
+    deliberately_named.append_system = &.{"@APPEND_SYSTEM.md"};
+    var named = try resources.Snapshot.load(gpa, guarded, cwd, profile, deliberately_named);
+    defer named.deinit();
+    try t.expectEqualStrings("project-system\n\nlegacy-append", named.base);
+    try t.expectEqual(@as(usize, 1), Probe.default_stats);
+    try t.expect(Probe.default_opens != 0);
+
+    var normal = opted;
+    normal.no_default_append_system_prompt = false;
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/extra.md", .data = "explicit-file-2" });
+    if (resources.Snapshot.load(gpa, guarded, cwd, profile, normal)) |success| {
+        var unexpected = success;
+        unexpected.deinit();
+        return error.ExpectedMalformedAppendFailure;
+    } else |err| try t.expect(err == error.InvalidContextEncoding);
+    try tmp.dir.writeFile(plain, .{ .sub_path = "project/.pi/APPEND_SYSTEM.md", .data = "project-append" });
+    var additive = try resources.Snapshot.load(gpa, guarded, cwd, profile, normal);
+    defer additive.deinit();
+    try t.expectEqualStrings("project-system\n\nprofile-append\n\nlegacy-append\n\nproject-append" ++ updated, additive.base);
+    try t.expect(Probe.default_stats != 0 and Probe.default_opens != 0);
+    try t.expectEqual(@as(usize, 0), Probe.outside_opens);
+}
+
 test "scope checklist is exact, transactional and keeps suffixes after replacing the arena" {
     const a = std.testing.allocator;
     var display: ?[]const u8 = "b";

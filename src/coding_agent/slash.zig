@@ -972,3 +972,352 @@ test "handle /reload applies AGENTS.md into live agent_cfg" {
     try std.testing.expect((try handle(ctx, "/reload")) == .handled);
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "reload-v2-APPLIED") != null);
 }
+
+test "foreground reload binds typed Markdown to the registered manifest before member probes" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const cwd = try std.fs.path.join(a, &.{ root, "project" });
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const package_path = try std.fs.path.join(a, &.{ profile, "pkg" });
+    const packages = @import("packages.zig");
+
+    const Probe = struct {
+        threadlocal var refuse = false;
+        threadlocal var stats: [2]usize = .{ 0, 0 };
+        threadlocal var opens: [2]usize = .{ 0, 0 };
+
+        fn member(path: []const u8) ?usize {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "binding-selected-skill.md")) return 0;
+            if (std.mem.eql(u8, leaf, "binding-selected-prompt.md")) return 1;
+            return null;
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (member(path)) |i| {
+                stats[i] += 1;
+                if (refuse) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (member(path)) |i| {
+                opens[i] += 1;
+                if (refuse) return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+        fn reset(block: bool) void {
+            refuse = block;
+            stats = .{ 0, 0 };
+            opens = .{ 0, 0 };
+        }
+    };
+
+    for ([_][]const u8{ "project", "profile/pkg/skills", "profile/pkg/prompts" }) |path|
+        try tmp.dir.createDirPath(plain, path);
+    const registered: packages.Package = .{ .name = "binding-fixture", .path = package_path };
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registered}, .{ .emit_null_optional_fields = false }),
+    });
+    const declared = "\"pi\":{\"skills\":[\"skills/binding-selected-skill.md\"],\"prompts\":[\"prompts/binding-selected-prompt.md\"]}}";
+    const accepted_manifest = "{\"name\":\"binding-fixture\"," ++ declared;
+    const renamed_manifest = "{\"name\":\"renamed-fixture\"," ++ declared;
+    const manifest_path = "profile/pkg/package.json";
+    const prompt_path = "profile/pkg/prompts/binding-selected-prompt.md";
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = accepted_manifest });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/pkg/skills/binding-selected-skill.md",
+        .data = "---\ndescription: synthetic binding skill\n---\nowned fiction",
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = prompt_path, .data = "fictional old prompt" });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"skills/binding-selected-skill.md\"],\"prompts\":[\"prompts/binding-selected-prompt.md\"]}]}",
+    });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.reset(false);
+    defer Probe.reset(false);
+    var snap = try @import("resources.zig").Snapshot.load(gpa, io, cwd, profile, .{
+        .no_context_files = true,
+        .skill_reader = .read,
+    });
+    defer snap.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, .{
+        .agent_dir = profile,
+        .project_dir = null,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = false,
+    });
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+
+    var sess = try session_mod.Session.init(gpa, "package-binding-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_sys: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_sys) |bytes| gpa.free(bytes);
+    var owned_ctx: ?[]u8 = null;
+    defer if (owned_ctx) |bytes| gpa.free(bytes);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_sys.?, .context_prompt = snap.context_prompt };
+    var live = live_state.LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_sys,
+        .owned_context = &owned_ctx,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx = SlashContext{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .trust_project = false,
+        .live = &live,
+        .themes = &themes,
+    };
+    const initial_system = try a.dupe(u8, cfg.system_prompt);
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try t.expectEqualStrings("skill:binding-selected-skill", snap.commands[0].name);
+    try t.expectEqualStrings("binding-selected-prompt", snap.commands[1].name);
+    try t.expectEqualStrings("fictional old prompt", snap.templates[0].content);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = renamed_manifest });
+    try tmp.dir.writeFile(plain, .{ .sub_path = prompt_path, .data = "fictional renewed prompt" });
+    Probe.reset(true);
+    try t.expectError(error.PackageNameChanged, handle(ctx, "/reload"));
+    try t.expectEqualSlices(usize, &.{ 0, 0 }, &Probe.stats);
+    try t.expectEqualSlices(usize, &.{ 0, 0 }, &Probe.opens);
+    try t.expectEqualStrings(initial_system, cfg.system_prompt);
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try t.expectEqualStrings("skill:binding-selected-skill", snap.commands[0].name);
+    try t.expectEqualStrings("binding-selected-prompt", snap.commands[1].name);
+    try t.expectEqualStrings("fictional old prompt", snap.templates[0].content);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = accepted_manifest });
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    for (Probe.stats, Probe.opens) |stats, opens| try t.expect(stats > 0 and opens > 0);
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try t.expectEqualStrings("fictional renewed prompt", snap.templates[0].content);
+}
+
+test "foreground reload reapplies typed package filters without probing excluded prompts" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = fixed[0..try tmp.dir.realPath(plain, &fixed)];
+    const cwd = try std.fs.path.join(a, &.{ root, "project" });
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const package_path = try std.fs.path.join(a, &.{ profile, "pkg" });
+    const resource_mod = @import("resources.zig");
+    const package_mod = @import("packages.zig");
+
+    const Probe = struct {
+        threadlocal var excluded_stats: usize = 0;
+        threadlocal var excluded_opens: usize = 0;
+        threadlocal var package_directory: []const u8 = "";
+        threadlocal var palette_directory: []const u8 = "";
+
+        fn excluded(path: []const u8) bool {
+            return std.mem.eql(u8, std.fs.path.basename(path), "excluded-missing.md");
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (excluded(path)) {
+                excluded_stats += 1;
+                return error.AccessDenied;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (excluded(path)) {
+                excluded_opens += 1;
+                return error.AccessDenied;
+            }
+            const delegated = std.testing.io;
+            var file = try delegated.vtable.dirOpenFile(userdata, dir, path, opts);
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const threaded = Io.Threaded.global_single_threaded.io().vtable;
+                const native_delegate = delegated.vtable.dirOpenFile == threaded.dirOpenFile and
+                    delegated.vtable.fileReadPositional == threaded.fileReadPositional and userdata == delegated.userdata;
+                if (native_delegate and opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and opts.resolve_beneath) {
+                    const expected = if (std.mem.eql(u8, path, "package.json"))
+                        package_directory
+                    else if (std.mem.eql(u8, path, "old.json") or std.mem.eql(u8, path, "new.json"))
+                        palette_directory
+                    else
+                        return file;
+                    if (expected.len == 0 or dir.handle == Io.Dir.cwd().handle) return file;
+                    var held_path: [Io.Dir.max_path_bytes]u8 = undefined;
+                    const len = dir.realPath(delegated, &held_path) catch return file;
+                    // This decorator retains native positional reads. Return
+                    // the actual mode of these already admitted native handles.
+                    if (std.mem.eql(u8, expected, held_path[0..len])) file.flags.nonblocking = true;
+                }
+            }
+            return file;
+        }
+    };
+
+    for ([_][]const u8{ "project", "profile/pkg/skills", "profile/pkg/prompts", "profile/pkg/palettes" }) |path|
+        try tmp.dir.createDirPath(plain, path);
+    const registered = package_mod.Package{
+        .name = "reload-fixture",
+        .path = package_path,
+        .excluded_prompts = &.{"prompts/excluded-missing.md"},
+    };
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]package_mod.Package{registered}, .{ .emit_null_optional_fields = false }),
+    });
+    const files = [_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "profile/pkg/package.json", .body = "{\"name\":\"reload-fixture\",\"pi\":{\"skills\":[\"skills/old-skill.md\",\"skills/new-skill.md\"],\"prompts\":[\"prompts/old-prompt.md\",\"prompts/new-prompt.md\",\"./prompts/excluded-missing.md\"],\"themes\":[\"palettes/old.json\",\"palettes/new.json\"]}}" },
+        .{ .path = "profile/pkg/skills/old-skill.md", .body = "---\ndescription: old fictional skill\n---\nold skill body" },
+        .{ .path = "profile/pkg/skills/new-skill.md", .body = "---\ndescription: new fictional skill\n---\nnew skill body" },
+        .{ .path = "profile/pkg/prompts/old-prompt.md", .body = "old fictional prompt" },
+        .{ .path = "profile/pkg/prompts/new-prompt.md", .body = "new fictional prompt" },
+        .{ .path = "profile/pkg/palettes/old.json", .body = "{\"name\":\"old-fixture-palette\",\"colors\":{\"accent\":25}}" },
+        .{ .path = "profile/pkg/palettes/new.json", .body = "{\"name\":\"new-fixture-palette\",\"colors\":{\"accent\":26}}" },
+        .{ .path = "profile/settings.json", .body = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"skills/old-skill.md\"],\"prompts\":[\"prompts/old-prompt.md\"],\"themes\":[\"palettes/old.json\"]}]}" },
+    };
+    for (files) |file| try tmp.dir.writeFile(plain, .{ .sub_path = file.path, .data = file.body });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const palette_path = try std.fs.path.join(a, &.{ package_path, "palettes" });
+    Probe.excluded_stats = 0;
+    Probe.excluded_opens = 0;
+    Probe.package_directory = package_path;
+    Probe.palette_directory = palette_path;
+    defer {
+        Probe.excluded_stats = 0;
+        Probe.excluded_opens = 0;
+        Probe.package_directory = "";
+        Probe.palette_directory = "";
+    }
+    var snap = try resource_mod.Snapshot.load(gpa, io, cwd, profile, .{
+        .no_context_files = true,
+        .skill_reader = .read,
+    });
+    defer snap.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, .{
+        .agent_dir = profile,
+        .project_dir = null,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+    });
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+
+    var sess = try session_mod.Session.init(gpa, "package-reload-fixture", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_sys: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_sys) |bytes| gpa.free(bytes);
+    var owned_ctx: ?[]u8 = null;
+    defer if (owned_ctx) |bytes| gpa.free(bytes);
+    var config = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_sys.?, .context_prompt = snap.context_prompt };
+    var live = live_state.LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .snapshot = &snap,
+        .agent_cfg = &config,
+        .owned_system = &owned_sys,
+        .owned_context = &owned_ctx,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx = SlashContext{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .trust_project = false,
+        .live = &live,
+        .themes = &themes,
+    };
+    try t.expectEqual(.handled, try handle(ctx, "/theme old-fixture-palette"));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try t.expectEqualStrings("skill:old-skill", snap.commands[0].name);
+    try t.expectEqualStrings("old-prompt", snap.commands[1].name);
+    try t.expect(std.mem.indexOf(u8, config.system_prompt, "<name>old-skill</name>") != null);
+
+    // A typed list cannot re-enable the registry's excluded declaration;
+    // its missing file must not be probed even when explicitly in the list.
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"skills/new-skill.md\"],\"prompts\":[\"prompts/new-prompt.md\",\"prompts/excluded-missing.md\"],\"themes\":[\"palettes/new.json\"]}]}",
+    });
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try t.expectEqualStrings("skill:new-skill", snap.commands[0].name);
+    try t.expectEqualStrings("new-prompt", snap.commands[1].name);
+    try t.expectEqualStrings("new fictional prompt", snap.templates[0].content);
+    try t.expect(std.mem.indexOf(u8, config.system_prompt, "<name>new-skill</name>") != null);
+    try t.expect(std.mem.indexOf(u8, config.system_prompt, "<name>old-skill</name>") == null);
+    try t.expectError(error.UnknownTheme, themes.registry.select("old-fixture-palette"));
+    try t.expectEqual(.handled, try handle(ctx, "/theme new-fixture-palette"));
+
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"prompts\":false,\"themes\":[]}]}",
+    });
+    try t.expectError(error.InvalidPackagePromptFilter, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    try t.expectEqualStrings("skill:new-skill", snap.commands[0].name);
+    try t.expectEqualStrings("new fictional prompt", snap.templates[0].content);
+    try t.expect(std.mem.indexOf(u8, config.system_prompt, "<name>new-skill</name>") != null);
+    try t.expectEqualStrings("new-fixture-palette", themes.registry.get().name);
+    try t.expectEqual(@as(usize, 0), Probe.excluded_stats);
+    try t.expectEqual(@as(usize, 0), Probe.excluded_opens);
+}

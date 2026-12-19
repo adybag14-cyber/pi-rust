@@ -7,11 +7,13 @@ const Value = std.json.Value;
 const colors = @import("colors.zig");
 const ansi = @import("ansi.zig");
 const depth = @import("color_depth.zig");
+const packages = @import("../coding_agent/packages.zig");
+const package_selection = @import("../coding_agent/package_selection.zig");
 pub const trueColor = depth.enabled;
 
 pub const Mode = enum { regular, fullscreen };
 pub const Appearance = enum { dark, light };
-const Origin = enum { builtin, user, project, explicit };
+const Origin = enum { builtin, user, project, explicit, package };
 
 /// Read only the bounded ANSI background hint. No terminal query, input
 /// consumption, shell, OS theme lookup, or remote/multiplexer assumption.
@@ -185,8 +187,15 @@ pub const Registry = struct {
 
     fn applyFile(self: *Registry, json: []const u8, origin: Origin) !void {
         var parsed = try parseDepth(self.arena, json, self.rgb_enabled);
+        if (origin == .package) {
+            // New package titles are display-only and cannot carry C1/Bidi
+            // controls, raw escape bytes or leading/trailing blanks.
+            for (parsed.name) |c| if (c < 32 or c > 126) return error.InvalidPackagePaletteName;
+            if (parsed.name[0] == ' ' or parsed.name[parsed.name.len - 1] == ' ') return error.InvalidPackagePaletteName;
+        }
         parsed.origin = origin;
         if (self.index(parsed.name)) |i| {
+            if (origin == .package) return;
             self.items.items[i] = parsed;
         } else try self.items.append(self.arena, parsed);
     }
@@ -233,25 +242,64 @@ pub const Registry = struct {
         }
     }
 
+    fn loadPackagePalettes(self: *Registry, gpa: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8) !void {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const trusted_profile = if (project_dir) |dir| try std.fs.path.join(a, &.{ dir, ".pi" }) else null;
+        const planned = try package_selection.loadRegistered(a, io, agent_dir, trusted_profile);
+        const scopes = [_][]const packages.Package{ planned.project, planned.user };
+        var eligible: usize = 0;
+        for (scopes, 0..) |scope, i| {
+            for (scope) |pkg| {
+                const filter = if (i == 1) planned.personalPaletteMembers(pkg.path) else null;
+                if (filter) |members| if (members.len == 0) continue;
+                if (pkg.loads(.skills) or pkg.loads(.prompts)) eligible += 1;
+            }
+        }
+        if (eligible > 32) return error.TooManyPackagePaletteSources;
+        for (scopes, 0..) |scope, i| {
+            for (scope) |pkg| {
+                const filter = if (i == 1) planned.personalPaletteMembers(pkg.path) else null;
+                const palettes = try packages.declaredPaletteFilesFiltered(self.arena, gpa, io, pkg, max_files - self.attempts, filter);
+                for (palettes) |json| {
+                    try self.reserveFile();
+                    try self.applyFile(json, .package);
+                }
+            }
+        }
+    }
+
     /// All storage belongs to the interactive session's arena. No theme
     /// resources are consulted for providers, print mode or RPC commands.
     pub fn init(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool) !Registry {
-        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true, .dark);
+        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true, .dark, null);
     }
 
-    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool, appearance: Appearance) !Registry {
+    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool, appearance: Appearance, package_gpa: ?Allocator) !Registry {
         var self = Registry{ .arena = a, .rgb_enabled = rgb_enabled, .appearance = appearance };
         try self.items.append(a, .{});
         try self.items.append(a, light_palette);
         var system: Palette = if (appearance == .light) light_palette else .{};
         system.name = "system";
         try self.items.append(a, system);
-        if (disabled) return self;
-        if (agent_dir) |dir| try self.discover(io, dir, false);
-        if (project_dir) |dir| try self.discover(io, dir, true);
+        if (!disabled) {
+            if (agent_dir) |dir| try self.discover(io, dir, false);
+            if (project_dir) |dir| try self.discover(io, dir, true);
+        }
         for (paths) |path| {
-            const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+            const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                // Preserve the discovery-off missing-path no-op, without
+                // ignoring any present explicit source or later read error.
+                error.FileNotFound => if (disabled) continue else return err,
+                else => return err,
+            };
             if (stat.kind == .directory) try self.loadDir(io, path, .explicit) else try self.loadFile(io, Io.Dir.cwd(), path, .explicit);
+        }
+        if (!disabled) {
+            // Registered palettes are fallbacks. Existing choices, including
+            // CLI files, reserve their names and file budget first.
+            if (package_gpa) |gpa| try self.loadPackagePalettes(gpa, io, agent_dir, project_dir);
         }
         return self;
     }
@@ -270,6 +318,7 @@ pub const Snapshot = struct {
         project_dir: ?[]const u8,
         paths: []const []const u8,
         disabled: bool,
+        package_themes: bool = false,
         rgb_enabled: bool = true,
         appearance: Appearance = .dark,
     };
@@ -279,7 +328,17 @@ pub const Snapshot = struct {
         errdefer gpa.destroy(storage);
         storage.* = std.heap.ArenaAllocator.init(gpa);
         errdefer storage.deinit();
-        const entries = try Registry.initDepth(storage.allocator(), io, opts.agent_dir, opts.project_dir, opts.paths, opts.disabled, opts.rgb_enabled, opts.appearance);
+        const entries = try Registry.initDepth(
+            storage.allocator(),
+            io,
+            opts.agent_dir,
+            opts.project_dir,
+            opts.paths,
+            opts.disabled,
+            opts.rgb_enabled,
+            opts.appearance,
+            if (opts.package_themes) gpa else null,
+        );
         return .{ .gpa = gpa, .arena = storage, .options = opts, .registry = entries };
     }
 
@@ -362,6 +421,301 @@ test "profile palette choices exclude transient and project definitions and pres
     try palette.applyFile("{\"name\":\"profile-dark\",\"colors\":{\"accent\":88}}", .project);
     try t.expect(!palette.canSaveProfileChoice("profile-light/profile-dark"));
     try t.expectEqualStrings("demo-project", palette.get().name);
+}
+
+test "theme discovery off admits explicit palettes only and keeps that gate on reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths_arena = std.heap.ArenaAllocator.init(gpa);
+    defer paths_arena.deinit();
+    const a = paths_arena.allocator();
+    var storage: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = storage[0..try tmp.dir.realPath(io, &storage)];
+    const profile = try std.fs.path.join(a, &.{ cwd, "profile" });
+    const single = try std.fs.path.join(a, &.{ cwd, "single.json" });
+    const folder = try std.fs.path.join(a, &.{ cwd, "explicit" });
+    const missing = try std.fs.path.join(a, &.{ cwd, "missing.json" });
+
+    try tmp.dir.createDirPath(io, "profile/themes");
+    try tmp.dir.createDirPath(io, "profile/selected");
+    try tmp.dir.createDirPath(io, ".pi/themes");
+    try tmp.dir.createDirPath(io, ".pi/selected");
+    try tmp.dir.createDirPath(io, "explicit/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/themes/ambient.json", .data = "{\"name\":\"profile-ambient\",\"colors\":{\"accent\":12}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/selected/palette.json", .data = "{\"name\":\"profile-configured\",\"colors\":{\"accent\":13}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/settings.json", .data = "{\"themes\":[\"selected/palette.json\"]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/themes/ambient.json", .data = "{\"name\":\"project-ambient\",\"colors\":{\"accent\":25}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/selected/palette.json", .data = "{\"name\":\"project-configured\",\"colors\":{\"accent\":26}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/settings.json", .data = "{\"themes\":[\"selected/palette.json\"]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "single.json", .data = "{\"name\":\"file-choice\",\"colors\":{\"accent\":37}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/palette.json", .data = "{\"name\":\"directory-choice\",\"colors\":{\"accent\":54}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/nested/palette.json", .data = "{\"name\":\"not-recursive\",\"colors\":{\"accent\":55}}" });
+
+    const ambient = [_][]const u8{ "profile-ambient", "profile-configured", "project-ambient", "project-configured" };
+    var normal = try Snapshot.init(gpa, io, .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{ single, folder },
+        .disabled = false,
+    });
+    defer normal.deinit();
+    for (ambient) |name| try t.expect(normal.registry.index(name) != null);
+    try t.expectError(error.FileNotFound, Snapshot.init(gpa, io, .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{missing},
+        .disabled = false,
+    }));
+
+    // A bad configured selector would reject normal discovery. The same
+    // owned settings are not consulted for palettes in the disabled registry.
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/settings.json", .data = "{\"themes\":[\"../not-a-palette.json\"]}" });
+    const opts = Snapshot.Options{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{ single, folder, missing },
+        .disabled = true,
+    };
+    var disabled = try Snapshot.init(gpa, io, opts);
+    defer disabled.deinit();
+    try t.expectEqual(@as(usize, 5), disabled.registry.items.items.len);
+    try t.expectEqual(@as(usize, 2), disabled.registry.attempts);
+    for (ambient) |name| try t.expect(disabled.registry.index(name) == null);
+    try t.expect(disabled.registry.index("not-recursive") == null);
+    try disabled.registry.select("light");
+    try t.expectEqualStrings(ansi.blue, disabled.registry.get().accent);
+    try disabled.registry.select("directory-choice");
+    try t.expectEqualStrings("\x1b[38;5;54m", disabled.registry.get().accent);
+    try disabled.registry.select("file-choice");
+    try t.expectEqualStrings("\x1b[38;5;37m", disabled.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "single.json", .data = "{\"name\":\"file-choice\",\"colors\":{\"accent\":91,\"toolTitle\":92}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/themes/new.json", .data = "{\"name\":\"late-ambient\",\"colors\":{\"accent\":44}}" });
+    var refreshed = try disabled.reload(io);
+    defer refreshed.deinit();
+    try t.expectEqualStrings("file-choice", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;91m", refreshed.registry.get().accent);
+    try t.expectEqualStrings("\x1b[38;5;92m", refreshed.registry.get().toolTitle);
+    for (ambient) |name| try t.expect(refreshed.registry.index(name) == null);
+    try t.expect(refreshed.registry.index("late-ambient") == null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "single.json", .data = "{\"name\":\"bad\\u001b[2J\",\"colors\":{\"accent\":91}}" });
+    try t.expectError(error.InvalidThemeName, refreshed.reload(io));
+    try t.expectEqualStrings("file-choice", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;91m", refreshed.registry.get().accent);
+}
+
+test "opt-in package palettes preserve trust, owned precedence and transactional reload" {
+    const t = std.testing;
+    const io = t.io;
+    const gpa = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = fixed[0..try tmp.dir.realPath(io, &fixed)];
+    const profile = try std.fs.path.join(a, &.{ cwd, "profile" });
+    const local = try std.fs.path.join(a, &.{ cwd, "project" });
+    const shared = try std.fs.path.join(a, &.{ cwd, "shared" });
+    const personal = try std.fs.path.join(a, &.{ cwd, "personal" });
+    const project = try std.fs.path.join(a, &.{ cwd, "trusted" });
+    const direct = try std.fs.path.join(a, &.{ cwd, "explicit.json" });
+    for ([_][]const u8{ "profile", "project/.pi", "shared", "personal/palettes", "trusted/palettes" }) |folder|
+        try tmp.dir.createDirPath(io, folder);
+    const user_rows = [_]packages.Package{ .{ .name = "shared", .path = shared }, .{ .name = "equal", .path = personal } };
+    const project_rows = [_]packages.Package{
+        .{ .name = "shared", .path = shared, .skills_enabled = false, .prompts_enabled = false },
+        .{ .name = "equal", .path = project },
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/packages.json", .data = try std.json.Stringify.valueAlloc(a, user_rows, .{ .emit_null_optional_fields = false }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.pi/packages.json", .data = try std.json.Stringify.valueAlloc(a, project_rows, .{ .emit_null_optional_fields = false }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/package.json", .data = "{\"name\":\"shared\",\"pi\":{\"themes\":[\"shared.json\"]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/shared.json", .data = "{\"name\":\"shared-palette\",\"colors\":{\"accent\":7}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "personal/package.json", .data = "{\"name\":\"equal\",\"pi\":{\"themes\":[\"palettes/choice.json\",\"palettes/personal.json\"]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "personal/palettes/choice.json", .data = "{\"name\":\"same-title\",\"colors\":{\"accent\":25}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "personal/palettes/personal.json", .data = "{\"name\":\"personal-only\",\"colors\":{\"accent\":26}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/package.json", .data = "{\"name\":\"equal\",\"pi\":{\"themes\":[\"./palettes/choice.json\",\"palettes/project.json\",\"palettes/builtin.json\"]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/palettes/choice.json", .data = "{\"name\":\"same-title\",\"colors\":{\"accent\":39}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/palettes/project.json", .data = "{\"name\":\"project-only\",\"colors\":{\"accent\":41}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/palettes/builtin.json", .data = "{\"name\":\"light\",\"colors\":{\"accent\":42}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/palettes/undeclared.json", .data = "this sibling must not be parsed" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit.json", .data = "{\"name\":\"same-title\",\"colors\":{\"accent\":91}}" });
+
+    var opts = Snapshot.Options{ .agent_dir = profile, .project_dir = null, .paths = &.{}, .disabled = false };
+    var stock = try Snapshot.init(gpa, io, opts);
+    defer stock.deinit();
+    try t.expect(stock.registry.index("personal-only") == null);
+    opts.package_themes = true;
+    var untrusted = try Snapshot.init(gpa, io, opts);
+    defer untrusted.deinit();
+    try t.expect(untrusted.registry.index("shared-palette") != null);
+    try t.expect(untrusted.registry.index("project-only") == null);
+    try untrusted.registry.select("same-title");
+    try t.expectEqualStrings("\x1b[38;5;25m", untrusted.registry.get().accent);
+
+    // The same canonical ID is denied by the trusted project winner; neither
+    // that row nor the formerly allowed personal row may open this manifest.
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/package.json", .data = "must not open this opted-out package" });
+    opts.project_dir = local;
+    var trusted = try Snapshot.init(gpa, io, opts);
+    defer trusted.deinit();
+    try t.expect(trusted.registry.index("shared-palette") == null);
+    try t.expect(trusted.registry.index("personal-only") != null);
+    try t.expect(trusted.registry.index("project-only") != null);
+    try t.expect(!trusted.registry.canSaveProfileChoice("project-only"));
+    try trusted.registry.select("light");
+    try t.expectEqualStrings(ansi.blue, trusted.registry.get().accent);
+    try trusted.registry.select("same-title");
+    try t.expectEqualStrings("\x1b[38;5;39m", trusted.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/palettes/choice.json", .data = "{\"name\":\"same-title\",\"colors\":{\"accent\":52}}" });
+    var changed = try trusted.reload(io);
+    defer changed.deinit();
+    try t.expectEqualStrings("same-title", changed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;52m", changed.registry.get().accent);
+    opts.paths = &.{direct};
+    var explicit = try Snapshot.init(gpa, io, opts);
+    defer explicit.deinit();
+    try explicit.registry.select("same-title");
+    try t.expectEqualStrings("\x1b[38;5;91m", explicit.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/palettes/choice.json", .data = "{\"name\":\"same-title\",\"colors\":{\"accent\":\"\\u001b[2J\"}}" });
+    const last_good_count = changed.registry.items.items.len;
+    try t.expectError(error.InvalidColor, changed.reload(io));
+    try t.expectEqual(last_good_count, changed.registry.items.items.len);
+    try t.expectEqualStrings("same-title", changed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;52m", changed.registry.get().accent);
+    try t.expect(changed.registry.index("personal-only") != null);
+    try t.expect(changed.registry.index("project-only") != null);
+
+    // Remove only the trusted "equal" row while retaining the independent
+    // shared-ID tombstone. A now-unregistered manifest must not be opened.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.pi/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, project_rows[0..1], .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trusted/package.json", .data = "withdrawn package must not open" });
+    var replacement = try changed.reload(io);
+    defer replacement.deinit();
+    try t.expectEqualStrings("same-title", replacement.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;25m", replacement.registry.get().accent);
+    try t.expect(replacement.registry.index("personal-only") != null);
+    try t.expect(replacement.registry.index("project-only") == null);
+    try t.expect(replacement.registry.index("shared-palette") == null);
+    var matching: usize = 0;
+    for (replacement.registry.items.items) |palette| {
+        if (std.mem.eql(u8, palette.name, "same-title")) matching += 1;
+    }
+    try t.expectEqual(@as(usize, 1), matching);
+
+    // Now remove the final declaration, but leave its owner and sibling
+    // registered. The already loaded old selection cannot keep it visible.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "personal/package.json",
+        .data = "{\"name\":\"equal\",\"pi\":{\"themes\":[\"palettes/personal.json\"]}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "personal/palettes/choice.json", .data = "undeclared choice must not open" });
+    var withdrawn = try replacement.reload(io);
+    defer withdrawn.deinit();
+    try t.expect(withdrawn.registry.index("same-title") == null);
+    try t.expect(withdrawn.registry.index("project-only") == null);
+    try t.expect(withdrawn.registry.index("personal-only") != null);
+    try t.expectEqualStrings("dark", withdrawn.registry.get().name);
+    try t.expectEqualStrings(stock.registry.get().accent, withdrawn.registry.get().accent);
+
+    var explicit_after = try explicit.reload(io);
+    defer explicit_after.deinit();
+    try t.expectEqualStrings("same-title", explicit_after.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;91m", explicit_after.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.pi/packages.json", .data = "discovery-off must skip this registry" });
+    opts.disabled = true;
+    var disabled = try Snapshot.init(gpa, io, opts);
+    defer disabled.deinit();
+    try disabled.registry.select("same-title");
+    try t.expectEqualStrings("\x1b[38;5;91m", disabled.registry.get().accent);
+    try t.expect(disabled.registry.index("personal-only") == null);
+    try t.expect(disabled.registry.index("project-only") == null);
+}
+
+test "profile package objects narrow only declared palettes before member I/O" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var fixed: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = fixed[0..try tmp.dir.realPath(io, &fixed)];
+    const profile = try std.fs.path.join(a, &.{ cwd, "profile" });
+    const project = try std.fs.path.join(a, &.{ cwd, "project" });
+    const root = try std.fs.path.join(a, &.{ profile, "pkg" });
+    try tmp.dir.createDirPath(io, "profile/pkg/palettes");
+    try tmp.dir.createDirPath(io, "project/.pi");
+    const registered = packages.Package{ .name = "fictional-package", .path = root };
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registered}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "profile/pkg/package.json",
+        .data = "{\"name\":\"fictional-package\",\"pi\":{\"themes\":[\"palettes/keep.json\",\"palettes/denied.json\"]}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/pkg/palettes/keep.json", .data = "{\"name\":\"owned-keep\",\"colors\":{\"accent\":23}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/pkg/palettes/denied.json", .data = "denied declaration must not be read" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/pkg/palettes/undeclared.json", .data = "not in manifest; never open" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[],\"themes\":[\"./palettes/keep.json\",\"palettes/undeclared.json\"]}]}",
+    });
+    var opts = Snapshot.Options{ .agent_dir = profile, .project_dir = null, .paths = &.{}, .disabled = false, .package_themes = true };
+    var filtered = try Snapshot.init(gpa, io, opts);
+    defer filtered.deinit();
+    try filtered.registry.select("owned-keep");
+    try t.expectEqualStrings("\x1b[38;5;23m", filtered.registry.get().accent);
+    try t.expect(filtered.registry.index("owned-legacy") == null);
+
+    // An existing string entry still admits every declared palette.
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/pkg/palettes/denied.json", .data = "{\"name\":\"owned-legacy\",\"colors\":{\"accent\":24}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/settings.json", .data = "{\"packages\":[\"./pkg\"]}" });
+    var legacy = try filtered.reload(io);
+    defer legacy.deinit();
+    try t.expect(legacy.registry.index("owned-legacy") != null);
+    try t.expectEqualStrings("owned-keep", legacy.registry.get().name);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/pkg/package.json", .data = "manifest must not open for an empty filter" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/settings.json", .data = "{\"packages\":[{\"source\":\"./pkg\",\"themes\":[]}]}" });
+    var empty = try filtered.reload(io);
+    defer empty.deinit();
+    try t.expect(empty.registry.index("owned-keep") == null);
+    try t.expectEqualStrings("dark", empty.registry.get().name);
+
+    // A trusted whole-identity tombstone wins before the personal filter.
+    var tombstone = registered;
+    tombstone.skills_enabled = false;
+    tombstone.prompts_enabled = false;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.pi/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{tombstone}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "profile/settings.json",
+        .data = "{\"packages\":[{\"source\":\"./pkg\",\"themes\":[\"palettes/keep.json\"]}]}",
+    });
+    opts.project_dir = project;
+    var trusted = try Snapshot.init(gpa, io, opts);
+    defer trusted.deinit();
+    try t.expect(trusted.registry.index("owned-keep") == null);
+
+    try t.expectError(error.InvalidPackagePalettePath, package_selection.parse(gpa, "{\"packages\":[{\"source\":\"./pkg\",\"themes\":[\"palettes/*.json\"]}]}", profile));
+    try t.expectError(error.UnsupportedPackageSelectionField, package_selection.parse(gpa, "{\"packages\":[{\"source\":\"./pkg\",\"extensions\":[]}]}", profile));
 }
 
 test "theme registry resolves RGB, palette indices and OKHSL aliases without raw controls" {

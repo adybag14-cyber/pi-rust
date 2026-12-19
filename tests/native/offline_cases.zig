@@ -11,6 +11,8 @@ pub const cases = .{
     .{ "test_paste_key_guard_and_incomplete_input_are_fail_closed", incompletePaste },
     .{ "test_interactive_themes_are_inert_trust_scoped_and_tty_gated", themes },
     .{ "test_configured_theme_files_respect_project_scope_and_no_themes", configuredThemes },
+    .{ "test_no_themes_keeps_explicit_palettes_and_selected_builtin_through_reload", noThemeDiscovery },
+    .{ "test_registered_package_palettes_are_opt_in_trust_scoped_and_disabled_before_open", packagePaletteThemes },
     .{ "test_invalid_theme_file_never_renders_supplied_escape_sequences", invalidColor },
     .{ "test_model_inspection_json_keeps_unicode_ids_on_one_record", modelUnicode },
     .{ "test_model_explanation_refuses_execution_modes_and_has_bounded_suffixes", explainGuards },
@@ -179,6 +181,92 @@ fn configuredThemes(ctx: *Case) !void {
     const one_shot = try ctx.pi(&.{ "--no-session", "--approve", "-p", "synthetic" }, .{});
     try Case.contains(one_shot.stdout, "hello");
     try Case.absent(one_shot.stdout, "not-approved-palette");
+}
+
+fn noThemeDiscovery(ctx: *Case) !void {
+    try ctx.write("agent/themes/profile-ambient.json", "{\"name\":\"profile-ambient\",\"colors\":{\"accent\":29}}");
+    try ctx.write(".pi/themes/project-ambient.json", "{\"name\":\"project-ambient\",\"colors\":{\"accent\":30}}");
+    try ctx.write("agent/selected/palette.json", "{\"name\":\"profile-configured\",\"colors\":{\"accent\":31}}");
+    try ctx.write("agent/settings.json", "{\"themes\":[\"selected/palette.json\"],\"theme\":\"light\"}");
+    try ctx.write("theme-file.json", "{\"name\":\"file-choice\",\"colors\":{\"accent\":42}}");
+    try ctx.write("theme-directory/demo.json", "{\"name\":\"directory-choice\",\"colors\":{\"accent\":87}}");
+    try ctx.write("theme-directory/nested/hidden.json", "{\"name\":\"nested-hidden\",\"colors\":{\"accent\":88}}");
+
+    const common = [_][]const u8{ "-i", "--no-session", "--no-tools", "--no-context-files", "--no-skills", "--no-prompt-templates", "--approve" };
+    const list = "/theme\n/quit\n";
+    const reload = "/theme\n/reload\n/theme\n/quit\n";
+    const normal = try ctx.pi(&common, .{ .input = list });
+    for ([_][]const u8{ "profile-ambient", "project-ambient", "profile-configured" }) |name|
+        try Case.contains(normal.stdout, name);
+
+    // This file stays the same throughout the following offline app runs.
+    const project_settings = "{\"theme\":\"light\",\"themes\":[\"../not-a-palette.json\"]}";
+    try ctx.write(".pi/settings.json", project_settings);
+    const off = common ++ [_][]const u8{"--no-themes"};
+    const choices = [_][]const u8{ "--theme", "theme-file.json", "--theme", "theme-directory" };
+    const explicit = try ctx.pi(&(off ++ choices ++ [_][]const u8{ "--use-theme", "directory-choice" }), .{ .input = reload });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, explicit.stdout, "* directory-choice"));
+    try Case.contains(explicit.stdout, "  file-choice");
+    try Case.contains(explicit.stdout, "Reloaded:");
+    for ([_][]const u8{ "profile-ambient", "project-ambient", "profile-configured", "nested-hidden", "* light", "\x1b" }) |text|
+        try Case.absent(explicit.stdout, text);
+
+    const builtin = try ctx.pi(&(off ++ choices), .{ .input = reload });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, builtin.stdout, "* light"));
+    try Case.contains(builtin.stdout, "  directory-choice");
+    try Case.contains(builtin.stdout, "Reloaded:");
+    try Case.absent(builtin.stdout, "profile-configured");
+
+    const hidden = try ctx.pi(&(off ++ choices ++ [_][]const u8{ "--use-theme", "project-ambient" }), .{ .input = list, .success = false });
+    try Case.contains(hidden.stderr, "UnknownTheme");
+    try Case.absent(hidden.stdout, "* light");
+
+    try ctx.write("invalid-present.json", "{\"name\":\"bad-color\",\"colors\":{\"accent\":\"\\u001b[2J\"}}");
+    const denied = try ctx.pi(&(off ++ [_][]const u8{ "--theme", "invalid-present.json", "--use-theme", "light" }), .{ .input = list, .success = false });
+    try Case.contains(denied.stderr, "InvalidColor");
+    try Case.absent(denied.stdout, "\x1b");
+    try Case.absent(denied.stderr, "\x1b");
+    try std.testing.expectEqualStrings(project_settings, try ctx.read(".pi/settings.json"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn packagePaletteThemes(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const rows = [_]struct { root: []const u8, manifest: []const u8, palette: []const u8 }{
+        .{ .root = "personal-pkg", .manifest = "{\"name\":\"personal-fixture\",\"pi\":{\"prompts\":[\"prompt.md\"],\"themes\":[\"palettes/theme.json\"]}}", .palette = "{\"name\":\"personal-package-palette\",\"colors\":{\"accent\":21}}" },
+        .{ .root = "project-pkg", .manifest = "{\"name\":\"project-fixture\",\"pi\":{\"prompts\":[\"prompt.md\"],\"themes\":[\"./palettes/theme.json\"]}}", .palette = "{\"name\":\"project-package-palette\",\"colors\":{\"accent\":42}}" },
+    };
+    for (rows) |row| {
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/package.json", .{row.root}), row.manifest);
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/prompt.md", .{row.root}), "owned offline prompt fixture");
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/palettes/theme.json", .{row.root}), row.palette);
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/palettes/undeclared.json", .{row.root}), "must not open this undeclared sibling");
+    }
+    _ = try ctx.pi(&.{ "install", "./personal-pkg" }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "install", "--local", "./project-pkg" }, .{ .mock = false });
+    const base = [_][]const u8{ "-i", "--no-session", "--no-tools", "--no-skills", "--no-prompt-templates", "--no-context-files" };
+    const inspect = "/theme\n/reload\n/theme\n/quit\n";
+    const normal = try ctx.pi(&(base ++ [_][]const u8{"--approve"}), .{ .input = inspect });
+    try Case.absent(normal.stdout, "personal-package-palette");
+    try Case.absent(normal.stdout, "project-package-palette");
+    const personal = try ctx.pi(&(base ++ [_][]const u8{ "--no-approve", "--package-themes", "--use-theme", "personal-package-palette" }), .{ .input = inspect });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, personal.stdout, "* personal-package-palette"));
+    try Case.absent(personal.stdout, "project-package-palette");
+    const trusted = try ctx.pi(&(base ++ [_][]const u8{ "--approve", "--package-themes", "--use-theme", "project-package-palette" }), .{ .input = inspect });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trusted.stdout, "* project-package-palette"));
+    try Case.contains(trusted.stdout, "  personal-package-palette");
+    try Case.contains(trusted.stdout, "Reloaded:");
+    try Case.absent(trusted.stdout, "\x1b");
+
+    try ctx.write("project-pkg/palettes/theme.json", "invalid owned palette");
+    try ctx.write("personal-pkg/package.json", "invalid owned manifest");
+    try ctx.write("direct-palette.json", "{\"name\":\"explicit-fixture-palette\",\"colors\":{\"accent\":64}}");
+    const disabled = try ctx.pi(&(base ++ [_][]const u8{ "--approve", "--package-themes", "--no-themes", "--theme", "not-created.json", "--theme", "direct-palette.json", "--use-theme", "explicit-fixture-palette" }), .{ .input = inspect });
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, disabled.stdout, "* explicit-fixture-palette"));
+    try Case.contains(disabled.stdout, "Reloaded:");
+    try Case.absent(disabled.stdout, "personal-package-palette");
+    try Case.absent(disabled.stdout, "project-package-palette");
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn invalidColor(ctx: *Case) !void {

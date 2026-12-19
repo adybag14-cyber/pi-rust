@@ -53,6 +53,20 @@ pub fn discoverTrusted(
 }
 
 pub fn discoverOptions(gpa: std.mem.Allocator, io: Io, cwd: []const u8, global_dir: ?[]const u8, trusted: bool, include_files: bool) !ContextBundle {
+    return discoverSnapshotInputs(gpa, io, cwd, global_dir, trusted, include_files, true, true);
+}
+
+/// Keep conventional SYSTEM and APPEND_SYSTEM discovery independently gated.
+pub fn discoverSnapshotInputs(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    global_dir: ?[]const u8,
+    trusted: bool,
+    include_files: bool,
+    include_system: bool,
+    include_append_system: bool,
+) !ContextBundle {
     var files: std.ArrayList(ContextFile) = .empty;
     errdefer {
         for (files.items) |*f| f.deinit(gpa);
@@ -62,6 +76,7 @@ pub fn discoverOptions(gpa: std.mem.Allocator, io: Io, cwd: []const u8, global_d
     var system_override: ?[]u8 = null;
     errdefer if (system_override) |s| gpa.free(s);
     var append_parts: std.ArrayList([]const u8) = .empty;
+    const discovered_appends: ?*std.ArrayList([]const u8) = if (include_append_system) &append_parts else null;
     defer {
         for (append_parts.items) |p| gpa.free(p);
         append_parts.deinit(gpa);
@@ -69,7 +84,8 @@ pub fn discoverOptions(gpa: std.mem.Allocator, io: Io, cwd: []const u8, global_d
 
     if (global_dir) |gdir| {
         if (include_files) try tryContext(gpa, io, gdir, &files);
-        try systemFiles(gpa, io, gdir, &system_override, &append_parts);
+        if (include_system and !trusted) system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
+        try appendSystemFile(gpa, io, gdir, discovered_appends);
     }
     if (trusted) {
         if (include_files) {
@@ -86,19 +102,55 @@ pub fn discoverOptions(gpa: std.mem.Allocator, io: Io, cwd: []const u8, global_d
             while (count > 0) {
                 count -= 1;
                 const path = ancestors[count];
-                if (global_dir != null and std.mem.eql(u8, path, global_dir.?)) continue;
+                if (global_dir) |profile| {
+                    if (isConsumedProfileDirectory(path, profile)) continue;
+                }
                 try tryContext(gpa, io, path, &files);
             }
         }
-        // Legacy cwd files are lower priority than Pi's .pi/ directory.
-        try systemFiles(gpa, io, cwd, &system_override, &append_parts);
+        // The profile's identical conventional append was already collected.
+        if (global_dir == null or !std.mem.eql(u8, cwd, global_dir.?))
+            try appendSystemFile(gpa, io, cwd, discovered_appends);
         const local = try std.fs.path.join(gpa, &.{ cwd, ".pi" });
         defer gpa.free(local);
-        try systemFiles(gpa, io, local, &system_override, &append_parts);
+        if (include_system) {
+            // The first admitted conventional SYSTEM.md wins. Only optional
+            // absence permits fallback; a selected file's error propagates.
+            system_override = try loadOptional(gpa, io, local, "SYSTEM.md");
+            if (system_override == null) system_override = try loadOptional(gpa, io, cwd, "SYSTEM.md");
+            if (system_override == null) {
+                if (global_dir) |gdir| system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
+            }
+        }
+        if (global_dir == null or !std.mem.eql(u8, local, global_dir.?))
+            try appendSystemFile(gpa, io, local, discovered_appends);
     }
     const joined = try std.mem.join(gpa, "\n\n", append_parts.items);
     errdefer gpa.free(joined);
     return .{ .files = try files.toOwnedSlice(gpa), .system_override = system_override, .append_system = joined };
+}
+
+// A profile declared with one trailing native separator names the same
+// already consumed ordinary ancestor. Do not resolve or otherwise alias it.
+fn isConsumedProfileDirectory(ancestor: []const u8, profile: []const u8) bool {
+    if (std.mem.eql(u8, ancestor, profile)) return true;
+    const sep = std.fs.path.sep_str[0];
+    if (profile.len == 0 or profile[profile.len - 1] != sep or
+        !std.mem.eql(u8, ancestor, profile[0 .. profile.len - 1])) return false;
+
+    const windows = @import("builtin").os.tag == .windows;
+    const prefix: usize = if (windows) 3 else 1;
+    if (ancestor.len <= prefix or !std.fs.path.isAbsolute(ancestor)) return false;
+    if (windows and (!std.ascii.isAlphabetic(ancestor[0]) or ancestor[1] != ':' or ancestor[2] != sep))
+        return false;
+
+    var parts = std.mem.splitScalar(u8, ancestor[prefix..], sep);
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (windows and (std.mem.indexOfAny(u8, part, "/:") != null or
+            part[part.len - 1] == '.' or part[part.len - 1] == ' ')) return false;
+    }
+    return true;
 }
 
 fn tryContext(gpa: std.mem.Allocator, io: Io, dir: []const u8, out: *std.ArrayList(ContextFile)) !void {
@@ -110,14 +162,12 @@ fn tryContext(gpa: std.mem.Allocator, io: Io, dir: []const u8, out: *std.ArrayLi
     }
 }
 
-fn systemFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8, system: *?[]u8, parts: *std.ArrayList([]const u8)) !void {
-    if (try loadOptional(gpa, io, dir, "SYSTEM.md")) |value| {
-        if (system.*) |old| gpa.free(old);
-        system.* = value;
-    }
-    if (try loadOptional(gpa, io, dir, "APPEND_SYSTEM.md")) |value| {
-        errdefer gpa.free(value);
-        try parts.append(gpa, value);
+fn appendSystemFile(gpa: std.mem.Allocator, io: Io, dir: []const u8, parts: ?*std.ArrayList([]const u8)) !void {
+    if (parts) |appends| {
+        if (try loadOptional(gpa, io, dir, "APPEND_SYSTEM.md")) |value| {
+            errdefer gpa.free(value);
+            try appends.append(gpa, value);
+        }
     }
 }
 

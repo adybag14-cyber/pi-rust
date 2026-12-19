@@ -549,6 +549,7 @@ fn start(init: std.process.Init) !void {
         .template_args = cli.prompt_templates.items,
         .system_prompt = cli.system_prompt,
         .append_system = cli.append_system_prompt.items,
+        .no_default_append_system_prompt = cli.no_default_append_system_prompt,
     });
     defer snapshot.deinit();
     var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, cli.thinking);
@@ -889,14 +890,17 @@ fn start(init: std.process.Init) !void {
         .project_dir = if (trust_project) cwd else null,
         .paths = cli.themes.items,
         .disabled = cli.no_themes,
+        .package_themes = cli.package_themes,
         .rgb_enabled = tui.theme.trueColor(environ, settings.true_color),
         .appearance = tui.theme.terminalAppearance(if (interactive_terminal) environ.get("COLORFGBG") else null),
     });
     defer themes.deinit();
     if (cli.use_theme) |name| {
         try themes.registry.select(name);
-    } else if (!cli.no_themes) {
-        if (settings.theme) |name| themes.registry.select(name) catch {};
+    } else if (settings.theme) |name| {
+        // A title can select built-in or explicitly loaded palettes without
+        // bringing any disabled discovery back into scope.
+        themes.registry.select(name) catch {};
     }
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
