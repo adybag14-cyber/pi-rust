@@ -743,22 +743,29 @@ const Frame = struct {
         try render.writeAll(channel, writer.buffered());
     }
 
+    const IdlePaint = struct { frame: Frame, len: usize };
+
+    fn prepareIdleResize(storage: *[8192]u8, buf: *const Buffer, opts: Options) !?IdlePaint {
+        if (opts.columns < 8 or opts.rows < 2) return null;
+        var fresh: Frame = .{};
+        var writer = Io.Writer.fixed(storage);
+        try writer.writeAll("\r\n");
+        try fresh.draw(&writer, buf, opts, false);
+        if (fresh.height > opts.rows) return null;
+        return .{ .frame = fresh, .len = writer.buffered().len };
+    }
+
     /// Drop the old physical row accounting after a resize. CRLF establishes
     /// column one on a fresh relative line of the owned alternate screen;
     /// zero prior rows means draw can move only within this new frame.
     fn paintAtIdleResize(self: *Frame, io: Io, buf: *const Buffer, opts: Options) !bool {
-        if (opts.columns < 8 or opts.rows < 2) return false;
-        var fresh: Frame = .{};
         var storage: [8192]u8 = undefined;
-        var writer = Io.Writer.fixed(&storage);
-        try writer.writeAll("\r\n");
-        try fresh.draw(&writer, buf, opts, false);
-        if (fresh.height > opts.rows) return false;
+        const paint = (try prepareIdleResize(&storage, buf, opts)) orelse return false;
         // Check again after composing, before writing with these dimensions.
         const measured = @import("terminal.zig").viewport(io) orelse return false;
         if (measured.columns != opts.columns or measured.rows != opts.rows) return false;
-        try render.writeAll(io, writer.buffered());
-        self.* = fresh;
+        try render.writeAll(io, storage[0..paint.len]);
+        self.* = paint.frame;
         return true;
     }
 
@@ -977,8 +984,41 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
     var pending_jump: ?Jump = null;
     if (block or buf.literal or opts.software_caret) try frame.paint(io, &buf, opts, block, false);
     const terminal = @import("terminal.zig");
+    var windows_idle: terminal.WindowsComposerRead = .{};
+    defer if (comptime terminal.windows_idle_composer) windows_idle.close();
     while (true) {
         const was_buffered = reader.bufferedLen() != 0;
+        if (comptime terminal.windows_idle_composer) {
+            if (opts.live_viewport and io != null and !was_buffered and !block and !buf.masked and render.terminalWritesEnabled())
+                if (opts.composer_job) |job| {
+                    if (job.ownsIdleResize() and windows_idle.begin(reader)) {
+                        var paint_error: ?anyerror = null;
+                        while (windows_idle.pending()) {
+                            windows_idle.wait();
+                            if (paint_error != null) continue;
+                            const geometry = windows_idle.viewport() orelse continue;
+                            if (geometry.columns == opts.columns and geometry.rows == opts.rows) continue;
+                            var resized = opts;
+                            resized.columns = geometry.columns;
+                            resized.rows = geometry.rows;
+                            var storage: [8192]u8 = undefined;
+                            const paint = (Frame.prepareIdleResize(&storage, &buf, resized) catch null) orelse continue;
+                            if (windows_idle.present(geometry, storage[0..paint.len]) catch |err| {
+                                paint_error = err;
+                                continue;
+                            }) {
+                                frame = paint.frame;
+                                opts = resized;
+                                buf.preferred_column = null;
+                            }
+                        }
+                        // Even a failing paint cannot return, restore the tty,
+                        // consume a key or lend the reader before true completion.
+                        try windows_idle.finish();
+                        if (paint_error) |err| return err;
+                    }
+                };
+        }
         if (terminal.idle_composer_resize and opts.live_viewport and !was_buffered and !block and !buf.masked)
             if (io) |channel| if (opts.composer_job) |job| {
                 while (job.ownsIdleResize()) {
@@ -1061,6 +1101,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         if (!block and !buf.masked and jump == null) if (shortcut) |key| {
             if (opts.bindings.opensExternalEditor(key) and reader.bufferedLen() == 0) if (opts.external_editor) |choice| {
                 if (opts.composer_job) |control| if (io) |channel| {
+                    if (comptime terminal.windows_idle_composer) windows_idle.close();
                     if (try control.external(a, channel, choice, buf.bytes.items, opts.software_caret)) |edited| {
                         if (edited.len <= budget and validDraft(edited)) {
                             buf.bytes.deinit(a);
@@ -1089,6 +1130,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             };
             if (opts.bindings.suspends(key)) if (opts.composer_job) |control| if (io) |channel| {
                 // Retain the exact buffer, selection, and caret in memory.
+                if (comptime terminal.windows_idle_composer) windows_idle.close();
                 try control.pause(channel, opts.software_caret);
                 frame = .{};
                 if (terminal.viewport(channel)) |size| {
