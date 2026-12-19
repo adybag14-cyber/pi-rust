@@ -586,6 +586,309 @@ pub fn reviewFileInventory(gpa: Allocator, raw: []const u8, category: Category, 
     };
 }
 
+const FilterMetadata = @import("configured_files.zig").FilterMetadata;
+const max_preview_rules = 128;
+const max_preview_term_bytes = 387; // optional modifier, ./, then native maximum
+
+/// Only selects a declaration field. The extension category is inert metadata.
+pub const ResourceFilterCategory = enum {
+    skills,
+    prompts,
+    themes,
+    extensions,
+
+    fn accepts(self: ResourceFilterCategory, path: []const u8) bool {
+        return switch (self) {
+            .skills, .prompts => FilterMetadata.validRelativeName(path, ".md"),
+            .themes => FilterMetadata.validRelativeName(path, ".json"),
+            .extensions => FilterMetadata.validRelativeName(path, ".ts") or
+                FilterMetadata.validRelativeName(path, ".js"),
+        };
+    }
+};
+
+pub const ResourceFilterDiagnostics = struct {
+    unresolved_terms: usize = 0,
+    conflicting_exact: bool = false,
+
+    fn resolved(self: ResourceFilterDiagnostics) bool {
+        return self.unresolved_terms == 0 and !self.conflicting_exact;
+    }
+};
+
+pub const ResourceFilterTally = struct {
+    /// Caller-supplied names matched by at least one positive manifest term.
+    manifest_matches: usize = 0,
+    /// Matched names remaining after the manifest's own supported overrides.
+    manifest_admitted: usize = 0,
+    /// Admitted names remaining after the optional caller-supplied narrowing.
+    selected: usize = 0,
+};
+
+pub const ResourceFilterPreview = struct {
+    mode: FileSelectionMode,
+    supplied_unique: usize,
+    duplicate_supplied: usize,
+    manifest_diagnostics: ResourceFilterDiagnostics,
+    narrowing_diagnostics: ResourceFilterDiagnostics,
+    /// Null for implicit/omitted discovery or any unresolved rule. Counts
+    /// operate on the supplied inventory, not installed or loadable files.
+    tally: ?ResourceFilterTally,
+};
+
+const FilterPlan = struct {
+    positives: [max_preview_rules]FilterMetadata.Pattern = undefined,
+    positive_count: usize = 0,
+    overrides: [max_preview_rules]FilterMetadata.Decision = undefined,
+    override_count: usize = 0,
+    diagnostics: ResourceFilterDiagnostics = .{},
+
+    fn relative(text: []const u8) []const u8 {
+        // Accept Pi's explicit relative spelling before the unchanged
+        // native lexical gate. The caller's inventory is already canonical.
+        return if (std.mem.startsWith(u8, text, "./")) text[2..] else text;
+    }
+
+    fn offer(self: *FilterPlan, category: ResourceFilterCategory, raw: []const u8) void {
+        if (!self.add(category, raw)) self.diagnostics.unresolved_terms += 1;
+    }
+
+    fn add(self: *FilterPlan, category: ResourceFilterCategory, raw: []const u8) bool {
+        if (raw.len == 0 or raw.len > max_preview_term_bytes) return false;
+        const kind = raw[0];
+        switch (kind) {
+            '!' => {
+                const pattern = FilterMetadata.compile(relative(raw[1..])) orelse return false;
+                self.overrides[self.override_count] = .{ .deny_pattern = pattern };
+                self.override_count += 1;
+            },
+            '+', '-' => {
+                const path = relative(raw[1..]);
+                if (!category.accepts(path)) return false;
+                for (self.overrides[0..self.override_count]) |entry| {
+                    const opposite: ?[]const u8 = switch (entry) {
+                        .allow_exact => |prior| if (kind == '-') prior else null,
+                        .deny_exact => |prior| if (kind == '+') prior else null,
+                        .deny_pattern => null,
+                    };
+                    if (opposite) |prior| {
+                        // Native settings uses the last exact decision, but
+                        // upstream package filters give forced exclusion
+                        // precedence. Do not assert a cross-policy winner.
+                        self.diagnostics.conflicting_exact = self.diagnostics.conflicting_exact or
+                            FilterMetadata.sameRelativeName(prior, path);
+                    }
+                }
+                self.overrides[self.override_count] = if (kind == '+') .{ .allow_exact = path } else .{ .deny_exact = path };
+                self.override_count += 1;
+            },
+            else => {
+                const value = relative(raw);
+                if (std.mem.indexOfAny(u8, value, "*?") == null and !category.accepts(value)) return false;
+                const pattern = FilterMetadata.compile(value) orelse return false;
+                self.positives[self.positive_count] = pattern;
+                self.positive_count += 1;
+            },
+        }
+        return true;
+    }
+
+    fn matchesPositive(self: *const FilterPlan, key: []const u8) bool {
+        for (self.positives[0..self.positive_count]) |filter| {
+            if (FilterMetadata.matches(filter, key)) return true;
+        }
+        return false;
+    }
+
+    fn explicitlyRetained(self: *const FilterPlan, key: []const u8) bool {
+        for (self.overrides[0..self.override_count]) |entry| switch (entry) {
+            .allow_exact => |path| {
+                if (FilterMetadata.sameRelativeName(path, key)) return true;
+            },
+            .deny_exact, .deny_pattern => {},
+        };
+        return false;
+    }
+
+    fn keeps(self: *const FilterPlan, key: []const u8) bool {
+        return FilterMetadata.allowsExisting(self.overrides[0..self.override_count], key);
+    }
+};
+
+/// Preview portable root-relative selectors over an inventory supplied by the
+/// caller. No file kind, directory expansion, basename/parent lookup, install,
+/// or executable loading is inferred. The matcher is the native finite
+/// lexical subset; names follow its host casing rules. Unprefixed positives
+/// declare a set; !, + and - modify it; + never adds an undeclared name.
+/// Null narrowing keeps admitted names; an explicitly empty filter keeps none.
+/// Safety and filesystem admission remain entirely with the existing loader.
+pub fn previewResourceFilter(
+    gpa: Allocator,
+    raw_manifest: []const u8,
+    category: ResourceFilterCategory,
+    supplied: []const []const u8,
+    narrowing: ?[]const []const u8,
+) !ResourceFilterPreview {
+    if (supplied.len > max_inventory_files) return error.PackageInventoryTooLarge;
+    if (narrowing) |terms| {
+        if (terms.len > max_preview_rules) return error.PackageFilterTooManyTerms;
+    }
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const manifest = try boundedManifest(a, raw_manifest);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var inventory: std.ArrayList([]const u8) = .empty;
+    for (supplied) |key| {
+        if (!category.accepts(key)) return error.InvalidPackageResourcePath;
+        const identity = if (comptime @import("builtin").os.tag == .windows) folded: {
+            const lower = try a.dupe(u8, key);
+            for (lower) |*byte| byte.* = std.ascii.toLower(byte.*);
+            break :folded lower;
+        } else key;
+        if (!(try seen.getOrPut(a, identity)).found_existing) try inventory.append(a, key);
+    }
+
+    var mode: FileSelectionMode = .conventional_default;
+    var declarations: FilterPlan = .{};
+    if (manifest.pi) |pi| {
+        mode = .omitted_category;
+        if (pi.object.get(@tagName(category))) |entries| {
+            if (entries != .array or entries.array.items.len > max_preview_rules) return error.BadPackageManifest;
+            mode = if (entries.array.items.len == 0) .explicit_empty else .explicit_selectors;
+            for (entries.array.items) |item| {
+                if (item == .string) {
+                    declarations.offer(category, item.string);
+                } else declarations.diagnostics.unresolved_terms += 1;
+            }
+        }
+    }
+    var scope: FilterPlan = .{};
+    if (narrowing) |terms| {
+        for (terms) |term| scope.offer(category, term);
+    }
+    var report: ResourceFilterPreview = .{
+        .mode = mode,
+        .supplied_unique = inventory.items.len,
+        .duplicate_supplied = supplied.len - inventory.items.len,
+        .manifest_diagnostics = declarations.diagnostics,
+        .narrowing_diagnostics = scope.diagnostics,
+        .tally = null,
+    };
+    if (mode == .conventional_default or mode == .omitted_category or
+        !report.manifest_diagnostics.resolved() or !report.narrowing_diagnostics.resolved()) return report;
+
+    var tally: ResourceFilterTally = .{};
+    for (inventory.items) |key| {
+        if (!declarations.matchesPositive(key)) continue;
+        tally.manifest_matches += 1;
+        if (!declarations.keeps(key)) continue;
+        tally.manifest_admitted += 1;
+        if (narrowing) |terms| {
+            if (terms.len == 0 or !scope.keeps(key)) continue;
+            if (scope.positive_count != 0 and !scope.matchesPositive(key) and !scope.explicitlyRetained(key)) continue;
+        }
+        tally.selected += 1;
+    }
+    report.tally = tally;
+    return report;
+}
+
+test "package filter preview narrows the declared caller inventory and counts four inert categories" {
+    const t = std.testing;
+    const manifest =
+        \\{"name":"owned","pi":{
+        \\ "prompts":["./notes/**/*.md","!notes/private/**","+notes/private/kept.md","-notes/drop.md"],
+        \\ "skills":[],
+        \\ "themes":["themes/*.json"],
+        \\ "extensions":["extensions/*.ts","extensions/only.js"]
+        \\}}
+    ;
+    const prompts = try previewResourceFilter(t.allocator, manifest, .prompts, &.{
+        "notes/start.md", "notes/nested/real.md", "notes/private/kept.md", "notes/private/no.md",
+        "notes/drop.md", "foreign/inert.md", "notes/start.md",
+    }, &.{ "notes/*.md", "!notes/start.md", "+notes/private/kept.md", "+foreign/inert.md" });
+    try t.expectEqualDeep(ResourceFilterPreview{
+        .mode = .explicit_selectors,
+        .supplied_unique = 6,
+        .duplicate_supplied = 1,
+        .manifest_diagnostics = .{},
+        .narrowing_diagnostics = .{},
+        .tally = ResourceFilterTally{ .manifest_matches = 5, .manifest_admitted = 3, .selected = 1 },
+    }, prompts);
+
+    const skills = try previewResourceFilter(t.allocator, manifest, .skills, &.{"skills/review/SKILL.md"}, &.{"+skills/review/SKILL.md"});
+    try t.expectEqual(.explicit_empty, skills.mode);
+    try t.expectEqualDeep(ResourceFilterTally{}, skills.tally.?);
+    const only_override = try previewResourceFilter(t.allocator,
+        \\{"pi":{"prompts":["+notes/start.md"]}}
+    , .prompts, &.{"notes/start.md"}, null);
+    try t.expectEqualDeep(ResourceFilterTally{}, only_override.tally.?);
+    const themes = try previewResourceFilter(t.allocator, manifest, .themes, &.{ "themes/main.json", "themes/sub/alt.json" }, null);
+    try t.expectEqualDeep(ResourceFilterTally{ .manifest_matches = 1, .manifest_admitted = 1, .selected = 1 }, themes.tally.?);
+    const extensions = try previewResourceFilter(t.allocator, manifest, .extensions, &.{
+        "extensions/source.ts", "extensions/only.js", "extensions/outside.js",
+    }, &.{});
+    try t.expectEqualDeep(ResourceFilterTally{ .manifest_matches = 2, .manifest_admitted = 2, .selected = 0 }, extensions.tally.?);
+}
+
+test "package filter preview distinguishes unresolved implicit and contradictory declarations" {
+    const t = std.testing;
+    const inventory: []const []const u8 = &.{"notes/source.md"};
+    const conventional = try previewResourceFilter(t.allocator, "{\"name\":\"owned\"}", .prompts, inventory, null);
+    try t.expectEqual(.conventional_default, conventional.mode);
+    try t.expect(conventional.tally == null);
+
+    const omitted = try previewResourceFilter(t.allocator, "{\"pi\":{\"skills\":[]}}", .prompts, inventory, null);
+    try t.expectEqual(.omitted_category, omitted.mode);
+    try t.expect(omitted.tally == null);
+
+    const unknown = try previewResourceFilter(t.allocator,
+        \\{"pi":{"prompts":["notes/*.md","../*.md","notes/*/child.md",4,"notes"]}}
+    , .prompts, inventory, null);
+    try t.expectEqual(@as(usize, 4), unknown.manifest_diagnostics.unresolved_terms);
+    try t.expect(unknown.tally == null);
+
+    const one = "{\"pi\":{\"prompts\":[\"notes/source.md\"]}}";
+    const unresolved_scope = try previewResourceFilter(t.allocator, one, .prompts, inventory, &.{"!notes/*.{}"});
+    try t.expectEqual(@as(usize, 1), unresolved_scope.narrowing_diagnostics.unresolved_terms);
+    try t.expect(unresolved_scope.tally == null);
+    for ([_][]const []const u8{
+        &.{ "+notes/source.md", "-./notes/source.md" },
+        &.{ "-notes/source.md", "+notes/source.md" },
+    }) |terms| {
+        const conflict = try previewResourceFilter(t.allocator, one, .prompts, inventory, terms);
+        try t.expect(conflict.narrowing_diagnostics.conflicting_exact);
+        try t.expect(conflict.tally == null);
+    }
+    const conflicting_manifest = try previewResourceFilter(t.allocator,
+        \\{"pi":{"prompts":["notes/*.md","-notes/source.md","+notes/source.md"]}}
+    , .prompts, inventory, null);
+    try t.expect(conflicting_manifest.manifest_diagnostics.conflicting_exact);
+    try t.expect(conflicting_manifest.tally == null);
+}
+
+test "package filter preview keeps its input extent and native name-casing limits" {
+    const t = std.testing;
+    const raw = "{\"pi\":{\"prompts\":[\"notes/*.md\"]}}";
+    const too_many_files = [_][]const u8{"notes/here.md"} ** (max_inventory_files + 1);
+    try t.expectError(error.PackageInventoryTooLarge, previewResourceFilter(t.allocator, raw, .prompts, &too_many_files, null));
+    const too_many_terms = [_][]const u8{"!notes/here.md"} ** (max_preview_rules + 1);
+    try t.expectError(error.PackageFilterTooManyTerms, previewResourceFilter(t.allocator, raw, .prompts, &.{}, &too_many_terms));
+    const too_wide = [_]u8{'*'} ** (max_preview_term_bytes + 1);
+    const oversized = try previewResourceFilter(t.allocator, raw, .prompts, &.{"notes/here.md"}, &.{&too_wide});
+    try t.expectEqual(@as(usize, 1), oversized.narrowing_diagnostics.unresolved_terms);
+    try t.expect(oversized.tally == null);
+    for ([_][]const u8{ "../notes/here.md", "/notes/here.md", "notes\\here.md", "notes/con.md", "notes/.here.md", "notes/here.ts" }) |candidate| {
+        try t.expectError(error.InvalidPackageResourcePath, previewResourceFilter(t.allocator, raw, .prompts, &.{candidate}, null));
+    }
+    const casing = try previewResourceFilter(t.allocator, raw, .prompts, &.{ "notes/here.md", "Notes/Here.md" }, null);
+    const windows = @import("builtin").os.tag == .windows;
+    try t.expectEqual(@as(usize, if (windows) 1 else 2), casing.supplied_unique);
+    try t.expectEqual(@as(usize, if (windows) 1 else 0), casing.duplicate_supplied);
+    try t.expectEqual(@as(usize, 1), casing.tally.?.selected);
+}
+
 pub const ManifestFieldChange = enum { absent, added, removed, unchanged, changed };
 
 pub const FileSelectorDelta = struct {

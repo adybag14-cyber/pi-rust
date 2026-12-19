@@ -15,6 +15,11 @@ pub const PackageFileInventoryReview = packages.FileInventoryReview;
 pub const PackageManifestFieldChange = packages.ManifestFieldChange;
 pub const PackageFileSelectorDelta = packages.FileSelectorDelta;
 pub const PackageManifestChangeReview = packages.ManifestChangeReview;
+pub const PackageResourceFilterCategory = packages.ResourceFilterCategory;
+pub const PackageResourceFilterDiagnostics = packages.ResourceFilterDiagnostics;
+pub const PackageResourceFilterTally = packages.ResourceFilterTally;
+pub const PackageResourceFilterPreview = packages.ResourceFilterPreview;
+pub const previewPackageResourceFilter = packages.previewResourceFilter;
 pub const reviewPackageFileInventory = packages.reviewFileInventory;
 pub const reviewPackageManifestChange = packages.reviewManifestChange;
 

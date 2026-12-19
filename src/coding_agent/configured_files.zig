@@ -173,6 +173,24 @@ fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool
     return listed orelse !pattern_excluded;
 }
 
+/// Internal SDK view of the existing lexical filter. No roots, handles,
+/// reads or discovery decisions pass through this adapter.
+pub const FilterMetadata = struct {
+    pub const Pattern = NameFilter;
+    pub const Decision = Rule;
+    pub const validRelativeName = pathValid;
+    pub const sameRelativeName = sameName;
+    pub const allowsExisting = allowedByRules;
+
+    pub fn compile(raw: []const u8) ?Pattern {
+        return NameFilter.parse(raw);
+    }
+
+    pub fn matches(pattern: Pattern, path: []const u8) bool {
+        return pattern.matches(path);
+    }
+};
+
 /// For a basename from an admitted discovery directory. No re-resolution
 /// of the display path and no links, roots, alternate streams or traversal.
 pub fn readOrdinaryChild(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {

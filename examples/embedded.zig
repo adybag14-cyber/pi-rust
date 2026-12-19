@@ -94,6 +94,12 @@ pub fn main(init: std.process.Init) !void {
     if (package_files.mode != .explicit_selectors or package_files.literal_hits != 1 or
         package_files.literal_misses != 1 or package_files.selectors.indeterminate != 1)
         return error.PackageInventoryReviewMismatch;
+    const package_filter = try pi.sdk_inspection.previewPackageResourceFilter(a, manifest_before, .prompts,
+        &.{ "prompts/one.md", "prompts/other.md", "out-of-package.md" },
+        &.{ "!prompts/*.md", "+prompts/one.md", "+out-of-package.md" });
+    const package_selection = package_filter.tally orelse return error.PackageFilterUnresolved;
+    if (package_selection.manifest_matches != 2 or package_selection.manifest_admitted != 2 or
+        package_selection.selected != 1) return error.PackageFilterPreviewMismatch;
     const package_change = try pi.sdk_inspection.reviewPackageManifestChange(a, manifest_before, manifest_after);
     if (package_change.identity != .unchanged or !package_change.scripts_changed or
         package_change.prompts.added_literals != 1 or package_change.prompts.removed_literals != 1)
