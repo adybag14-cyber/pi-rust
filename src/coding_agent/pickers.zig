@@ -313,8 +313,8 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const profile = @import("profile_display.zig");
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
-        "Current model", "Current ordered model cycle", "Save thinking for the current model",
-        "Reset saved thinking for the current model", "Startup color theme", "Queue and local compaction policies",
+        "Current model",                              "Current ordered model cycle", "Save thinking for the current model",
+        "Reset saved thinking for the current model", "Startup color theme",         "Queue and local compaction policies",
         "Current default thinking guidance",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {

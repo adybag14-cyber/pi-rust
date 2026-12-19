@@ -259,8 +259,9 @@ test "declared resource directories are bounded, nonrecursive and deterministic"
     try tmp.dir.createDirPath(io, "skills/unused");
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"themes\":[\"palette/b.json\",\"palette\"],\"prompts\":[\"notes\"],\"skills\":[\"skills\"]}" });
     for ([_][]const u8{
-        "palette/b.json", "palette/a.json", "palette/archive/nested.json", "palette/bad.md",
-        "notes/a.md", "notes/group/hidden.md", "skills/review/SKILL.md", "skills/review/examples/nested.md", "skills/unused/notes.md",
+        "palette/b.json",         "palette/a.json",        "palette/archive/nested.json", "palette/bad.md",
+        "notes/a.md",             "notes/group/hidden.md", "skills/review/SKILL.md",      "skills/review/examples/nested.md",
+        "skills/unused/notes.md",
     }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file, .data = file });
     if (comptime @import("builtin").os.tag != .windows)
         try tmp.dir.symLink(io, "b.json", "palette/link.json", .{});

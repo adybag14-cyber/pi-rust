@@ -1128,8 +1128,16 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         if (action != .older and action != .newer and action != .page_up and action != .page_down) buf.preferred_column = null;
         if (action != .yank_pop) edits.yanked = null;
         switch (action) {
-            .select_left, .select_right, .select_home, .select_end, .copy_selection,
-            .left, .right, .delete, .backspace, .ignore,
+            .select_left,
+            .select_right,
+            .select_home,
+            .select_end,
+            .copy_selection,
+            .left,
+            .right,
+            .delete,
+            .backspace,
+            .ignore,
             => {},
             else => buf.selection_anchor = null,
         }

@@ -116,15 +116,15 @@ pub fn spec(field: Field) Spec {
         } },
         .local_compaction => .{ .label = "Local automatic compaction", .key = "enabled", .section = "compaction", .choices = &on_off },
         .compaction_reserve => .{ .label = "Compaction token reserve", .key = "reserveTokens", .section = "compaction", .choices = &.{
-            inherit, number("No reserve", 0), number("4,096 tokens", 4096), number("8,192 tokens", 8192),
+            inherit,                        number("No reserve", 0),        number("4,096 tokens", 4096), number("8,192 tokens", 8192),
             number("16,384 tokens", 16384), number("32,768 tokens", 32768),
         } },
         .compaction_recent => .{ .label = "Recent tokens to keep", .key = "keepRecentTokens", .section = "compaction", .choices = &.{
-            inherit, number("4,096 tokens", 4096), number("8,192 tokens", 8192), number("16,384 tokens", 16384),
+            inherit,                        number("4,096 tokens", 4096),   number("8,192 tokens", 8192), number("16,384 tokens", 16384),
             number("20,000 tokens", 20000), number("32,768 tokens", 32768),
         } },
         .compaction_context => .{ .label = "Compaction context window hint", .key = "contextWindow", .section = "compaction", .choices = &.{
-            inherit, number("8,192 tokens", 8192), number("16,384 tokens", 16384), number("32,768 tokens", 32768),
+            inherit,                        number("8,192 tokens", 8192),     number("16,384 tokens", 16384), number("32,768 tokens", 32768),
             number("65,536 tokens", 65536), number("131,072 tokens", 131072),
         } },
     };
@@ -541,7 +541,7 @@ test "explicit profile conversation presets preserve queue and compaction policy
     try t.expectEqual(@as(usize, 6), conversation_fields.len);
     try t.expectEqual(Field.collapse_changelog, display_fields[display_fields.len - 1]);
     for ([_]struct { Field, usize }{
-        .{ .steer_policy, 1 }, .{ .follow_up_policy, 2 },    .{ .local_compaction, 1 },
+        .{ .steer_policy, 1 },       .{ .follow_up_policy, 2 },  .{ .local_compaction, 1 },
         .{ .compaction_reserve, 3 }, .{ .compaction_recent, 4 }, .{ .compaction_context, 4 },
     }) |entry| {
         const before = try Snapshot.open(a, io, root);
