@@ -675,6 +675,178 @@ test "applyReload updates agent_cfg context from AGENTS.md" {
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "agents-v2-UNIQUE-TOKEN") != null);
 }
 
+test "foreground reload bounds combined configured system and append input bytes" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/.pi");
+    try tmp.dir.createDirPath(io, "profile");
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const cwd = try std.fs.path.join(gpa, &.{ root, "project" });
+    defer gpa.free(cwd);
+    const profile = try std.fs.path.join(gpa, &.{ root, "profile" });
+    defer gpa.free(profile);
+
+    const limit = 4 * 1024 * 1024;
+    const per_file = 1024 * 1024 - 64;
+    // Three conventional files are joined with two LF pairs.
+    const last_at_limit = limit - (4 * per_file + 4);
+    const body = try gpa.alloc(u8, per_file);
+    defer gpa.free(body);
+    const large_files = [_]struct { path: []const u8, marker: u8 }{
+        .{ .path = "project/chosen.md", .marker = 'S' },
+        .{ .path = "profile/APPEND_SYSTEM.md", .marker = 'P' },
+        .{ .path = "project/APPEND_SYSTEM.md", .marker = 'C' },
+        .{ .path = "project/.pi/APPEND_SYSTEM.md", .marker = 'L' },
+    };
+    for (large_files) |file| {
+        @memset(body, file.marker);
+        try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = body });
+    }
+    const last = [_]u8{'E'} ** (last_at_limit + 1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/extra.md", .data = last[0..last_at_limit] });
+
+    const opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .system_prompt = "@chosen.md",
+        .append_system = &.{"@extra.md"},
+    };
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snap.deinit();
+    // The final assembly adds two further LF pairs outside the input subtotal.
+    try t.expectEqual(@as(usize, limit + 4), snap.base.len);
+    try t.expect(std.mem.startsWith(u8, snap.base, "SS"));
+    try t.expect(std.mem.endsWith(u8, snap.base, last[0..last_at_limit]));
+    const expected = try gpa.dupe(u8, snap.base);
+    defer gpa.free(expected);
+    var owned_sys: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_sys) |bytes| gpa.free(bytes);
+    var owned_ctx: ?[]u8 = null;
+    defer if (owned_ctx) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_sys.?, .context_prompt = snap.context_prompt };
+    const original_system = cfg.system_prompt.ptr;
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_sys,
+        .owned_context = &owned_ctx,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/extra.md", .data = &last });
+    try t.expectError(error.SystemPromptTooLarge, applyReload(&live));
+    try t.expect(cfg.system_prompt.ptr == original_system);
+    try t.expect(std.mem.eql(u8, expected, cfg.system_prompt));
+    try t.expect(std.mem.eql(u8, expected, snap.base));
+    try t.expect(owned_ctx == null);
+
+    var opted_out = opts;
+    opted_out.no_default_append_system_prompt = true;
+    var smaller = try resources.Snapshot.load(gpa, io, cwd, profile, opted_out);
+    defer smaller.deinit();
+    try t.expectEqual(@as(usize, per_file + last.len + 2), smaller.base.len);
+    try t.expect(std.mem.startsWith(u8, smaller.base, "SS"));
+    try t.expect(std.mem.endsWith(u8, smaller.base, &last));
+    try t.expect(std.mem.indexOfAny(u8, smaller.base, "PCL") == null);
+}
+
+test "owned explicit resource directories keep the first names across reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "first-skills", "other-skills", "first-prompts", "other-prompts", "empty", "reserved" }) |dir|
+        try tmp.dir.createDirPath(io, dir);
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const skill_path = try std.fs.path.join(gpa, &.{ cwd, "first-skills", "entry.md" });
+    defer gpa.free(skill_path);
+    const prompt_path = try std.fs.path.join(gpa, &.{ cwd, "first-prompts", "choice.md" });
+    defer gpa.free(prompt_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "other-skills/entry.md", .data = "---\nname: inspect\ndescription: other skill\n---\nother skill body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other-prompts/choice.md", .data = "---\ndescription: other prompt\n---\nother prompt body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "first-skills/entry.md", .data = "---\nname: inspect\ndescription: first skill\n---\nfirst skill body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "first-prompts/choice.md", .data = "---\ndescription: first prompt\n---\nfirst prompt body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "reserved/session.md", .data = "reserved-only fixture" });
+    const opts: resources.Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .skill_args = &.{ "./first-skills", "./other-skills", "./first-skills" },
+        .template_args = &.{ "./first-prompts", "./other-prompts", "./first-prompts" },
+    };
+
+    var snap = try resources.Snapshot.load(gpa, io, cwd, null, opts);
+    defer snap.deinit();
+    var cfg = agent_loop.AgentConfig{};
+    var owned_system: ?[]u8 = null;
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = null;
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = null,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    for ([_]bool{ false, true }) |after_reload| {
+        if (after_reload) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "first-skills/entry.md", .data = "---\nname: inspect\ndescription: refreshed skill\n---\nrefreshed skill body" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "first-prompts/choice.md", .data = "---\ndescription: refreshed prompt\n---\nrefreshed prompt body" });
+            const status = try applyReload(&live);
+            defer gpa.free(status);
+            try t.expectEqualStrings("Reloaded: 0 context file(s), 1 skill(s), 1 template(s)", status);
+        }
+        try t.expectEqual(@as(usize, 2), snap.commands.len);
+        try t.expectEqual(@as(usize, 1), snap.found.len);
+        try t.expectEqual(@as(usize, 1), snap.templates.len);
+        try t.expectEqualStrings("skill:inspect", snap.commands[0].name);
+        try t.expectEqualStrings("choice", snap.commands[1].name);
+        try t.expectEqualStrings(skill_path, snap.commands[0].sourceInfo.path);
+        try t.expectEqualStrings(prompt_path, snap.commands[1].sourceInfo.path);
+        try t.expectEqualStrings("temporary", snap.commands[0].sourceInfo.scope);
+        try t.expectEqualStrings("temporary", snap.commands[1].sourceInfo.scope);
+        try t.expectEqualStrings(if (after_reload) "refreshed skill" else "first skill", snap.commands[0].description);
+        try t.expectEqualStrings(if (after_reload) "refreshed prompt" else "first prompt", snap.commands[1].description);
+        try t.expect(std.mem.endsWith(u8, snap.found[0].content, if (after_reload) "refreshed skill body" else "first skill body"));
+        const expanded = (try snap.expand(gpa, "/choice", "fixture-model", "fixture-provider")) orelse return error.TestUnexpectedResult;
+        defer gpa.free(expanded);
+        try t.expectEqualStrings(if (after_reload) "refreshed prompt body" else "first prompt body", expanded);
+    }
+
+    var missing = opts;
+    missing.skill_args = &.{"./empty"};
+    missing.template_args = &.{};
+    try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, io, cwd, null, missing));
+    missing.skill_args = &.{};
+    missing.template_args = &.{"./empty"};
+    try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, io, cwd, null, missing));
+    missing.template_args = &.{"./reserved"};
+    try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, io, cwd, null, missing));
+}
+
 test "startup and reload include an already selected profile ancestor only once" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -861,12 +1033,16 @@ test "conventional APPEND reads a colocated profile once and preserves explicit 
     const Probe = struct {
         threadlocal var prefix: []const u8 = "";
         threadlocal var paths: [2][]const u8 = .{ "", "" };
+        threadlocal var configured_leaf: ?struct { path: []const u8, index: usize } = null;
         threadlocal var stats: [2]usize = .{ 0, 0 };
         threadlocal var opens: [2]usize = .{ 0, 0 };
 
         fn slot(path: []const u8) ?usize {
             for (paths, 0..) |candidate, i| {
                 if (std.mem.eql(u8, path, candidate)) return i;
+            }
+            if (configured_leaf) |leaf| {
+                if (std.mem.eql(u8, path, leaf.path)) return leaf.index;
             }
             return null;
         }
@@ -922,6 +1098,7 @@ test "conventional APPEND reads a colocated profile once and preserves explicit 
     defer {
         Probe.prefix = "";
         Probe.paths = .{ "", "" };
+        Probe.configured_leaf = null;
         Probe.reset();
     }
     var table = plain.vtable.*;
@@ -929,7 +1106,22 @@ test "conventional APPEND reads a colocated profile once and preserves explicit 
     table.dirOpenFile = Probe.open;
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
 
-    for (profiles, 0..) |profile, index| {
+    const config = @import("../config.zig");
+    const spellings = [_]?[]const u8{ null, config.ENV_AGENT_DIR, config.ENV_PI_AGENT_DIR };
+    const variant_count = profiles.len * spellings.len;
+    for (0..variant_count) |variant| {
+        const index = variant % profiles.len;
+        const base = profiles[index];
+        const profile = if (spellings[variant / profiles.len]) |key| blk: {
+            const supplied = try std.mem.concat(a, u8, &.{ base, std.fs.path.sep_str });
+            var environ = std.process.Environ.Map.init(a);
+            defer environ.deinit();
+            try environ.put(key, supplied);
+            const selected = try config.agentDir(a, &environ);
+            try t.expectEqualStrings(supplied, selected);
+            break :blk selected;
+        } else base;
+        Probe.configured_leaf = .{ .path = try std.fs.path.join(a, &.{ profile, "APPEND_SYSTEM.md" }), .index = index };
         const before = "fictional shared append before";
         const after = "fictional shared append after";
         try tmp.dir.writeFile(plain, .{ .sub_path = append_leaves[index], .data = before });

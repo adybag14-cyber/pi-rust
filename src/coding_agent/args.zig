@@ -74,6 +74,7 @@ pub const Args = struct {
     skills: std.ArrayList([]const u8) = .empty,
     prompt_templates: std.ArrayList([]const u8) = .empty,
     no_prompt_templates: bool = false,
+    project_package_member_filters: bool = false,
     themes: std.ArrayList([]const u8) = .empty,
     use_theme: ?[]const u8 = null,
     no_themes: bool = false,
@@ -461,6 +462,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.no_skills = true;
         } else if (std.mem.eql(u8, arg, "--no-prompt-templates") or std.mem.eql(u8, arg, "-np")) {
             result.no_prompt_templates = true;
+        } else if (std.mem.eql(u8, arg, "--project-package-member-filters")) {
+            result.project_package_member_filters = true;
         } else if (std.mem.eql(u8, arg, "--no-context-files") or std.mem.eql(u8, arg, "-nc")) {
             result.no_context_files = true;
         } else if (std.mem.eql(u8, arg, "--model-search")) {
@@ -588,6 +591,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.interactive and (result.print or result.mode != .text)) return error.ConflictingModes;
     if (result.mode == .rpc and (result.messages.items.len > 0 or result.file_args.items.len > 0 or result.export_path != null or result.print)) return error.ConflictingRpcInput;
     if (result.no_default_append_system_prompt and result.mode != .text) return error.ConflictingModes;
+    if (result.project_package_member_filters and
+        (!result.interactive or result.print or result.mode != .text or result.list_models or result.register_model_alias != null))
+        return error.ProjectPackageMemberFiltersRequireInteractive;
     if (result.session_relevance and !result.selector_query) return error.ExpectedSelectorQuery;
     if (result.named_only and result.search_sessions == null and !result.session_previews) return error.ExpectedSearchQuery;
     if (result.search_sessions != null or result.session_previews) {
@@ -727,6 +733,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --tui-mode <mode>           regular (default) or fullscreen (TTY only)
         \\  --prompt-template <n|path> Append a named template or register Markdown path
         \\  -np, --no-prompt-templates Disable prompt templates
+        \\  --project-package-member-filters
+        \\                            Narrow admitted project Markdown packages (-i, with --approve)
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
         \\  --model-search STYLE       With --list-models: list (table), selector or scope (ranked)
