@@ -76,9 +76,10 @@ fn pathValid(path: []const u8, suffix: []const u8) bool {
     return true;
 }
 
-const Rule = struct {
-    action: enum { allow_exact, deny_exact, deny_pattern },
-    path: []const u8,
+const Rule = union(enum) {
+    allow_exact: []const u8,
+    deny_exact: []const u8,
+    deny_pattern: NameFilter,
 };
 
 fn sameName(left: []const u8, right: []const u8) bool {
@@ -88,21 +89,56 @@ fn sameName(left: []const u8, right: []const u8) bool {
         std.mem.eql(u8, left, right);
 }
 
-/// Only one final-name wildcard component, with at most one star. Matching
-/// never enumerates new roots, descends directories or invokes a shell.
-fn filterPatternValid(pattern: []const u8) bool {
-    if (pattern.len == 0 or pattern.len > 384) return false;
-    const cut = std.mem.lastIndexOfScalar(u8, pattern, '/');
-    if (cut) |end| if (!pathValid(pattern[0..end], "")) return false;
-    const leaf = if (cut) |end| pattern[end + 1 ..] else pattern;
-    if (leaf.len == 0 or leaf.len > 96 or leaf[leaf.len - 1] == '.') return false;
-    if (!std.ascii.isAlphanumeric(leaf[0]) and leaf[0] != '*' and leaf[0] != '?') return false;
-    if (std.mem.count(u8, leaf, "*") > 1) return false;
-    for (leaf) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.*?", byte) == null) return false;
+/// A bounded name selector compiled once per settings scope. The optional
+/// full ** component matches descendants in inventory, not in the filesystem.
+const NameFilter = struct {
+    prefix: []const u8,
+    leaf: ?[]const u8,
+    descendants: bool,
+
+    fn parse(pattern: []const u8) ?NameFilter {
+        if (pattern.len == 0 or pattern.len > 384) return null;
+        if (std.mem.indexOf(u8, pattern, "**")) |start| {
+            if (start != 0 and (pattern[start - 1] != '/' or !pathValid(pattern[0 .. start - 1], ""))) return null;
+            const next = start + 2;
+            if (next == pattern.len) return .{ .prefix = pattern[0..start], .leaf = null, .descendants = true };
+            if (pattern[next] != '/') return null;
+            const pattern_leaf = pattern[next + 1 ..];
+            if (!leafValid(pattern_leaf)) return null;
+            return .{ .prefix = pattern[0..start], .leaf = pattern_leaf, .descendants = true };
+        }
+        const cut = std.mem.lastIndexOfScalar(u8, pattern, '/');
+        if (cut) |end| if (!pathValid(pattern[0..end], "")) return null;
+        const start = if (cut) |end| end + 1 else 0;
+        const pattern_leaf = pattern[start..];
+        if (!leafValid(pattern_leaf)) return null;
+        return .{ .prefix = pattern[0..start], .leaf = pattern_leaf, .descendants = false };
     }
-    return true;
-}
+
+    fn leafValid(leaf: []const u8) bool {
+        if (leaf.len == 0 or leaf.len > 96 or leaf[leaf.len - 1] == '.') return false;
+        if (!std.ascii.isAlphanumeric(leaf[0]) and leaf[0] != '*' and leaf[0] != '?') return false;
+        if (std.mem.count(u8, leaf, "*") > 1) return false;
+        for (leaf) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_-.*?", byte) == null) return false;
+        }
+        return true;
+    }
+
+    fn matches(self: NameFilter, path: []const u8) bool {
+        if (path.len <= self.prefix.len or !sameName(self.prefix, path[0..self.prefix.len])) return false;
+        const last = if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| index + 1 else 0;
+        if (!self.descendants and last != self.prefix.len) return false;
+        const pattern = self.leaf orelse return true;
+        const name = path[last..];
+        if (std.mem.indexOfScalar(u8, pattern, '*')) |star| {
+            const suffix = pattern[star + 1 ..];
+            if (name.len < star + suffix.len) return false;
+            return matchFixed(pattern[0..star], name[0..star]) and matchFixed(suffix, name[name.len - suffix.len ..]);
+        }
+        return matchFixed(pattern, name);
+    }
+};
 
 fn matchFixed(pattern: []const u8, name: []const u8) bool {
     if (pattern.len != name.len) return false;
@@ -113,29 +149,18 @@ fn matchFixed(pattern: []const u8, name: []const u8) bool {
     return true;
 }
 
-fn filterMatches(pattern: []const u8, path: []const u8) bool {
-    const plan_end = if (std.mem.lastIndexOfScalar(u8, pattern, '/')) |index| index + 1 else 0;
-    const path_end = if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| index + 1 else 0;
-    if (!sameName(pattern[0..plan_end], path[0..path_end])) return false;
-    const plan = pattern[plan_end..];
-    const leaf = path[path_end..];
-    if (std.mem.indexOfScalar(u8, plan, '*')) |star| {
-        const suffix = plan[star + 1 ..];
-        if (leaf.len < star + suffix.len) return false;
-        return matchFixed(plan[0..star], leaf[0..star]) and matchFixed(suffix, leaf[leaf.len - suffix.len ..]);
-    }
-    return matchFixed(plan, leaf);
-}
-
 fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool {
     var listed: ?bool = null;
     var pattern_excluded = false;
-    for (rules) |rule| switch (rule.action) {
-        .allow_exact, .deny_exact => {
-            if (sameName(rule.path, canonical_relative_file)) listed = rule.action == .allow_exact;
+    for (rules) |rule| switch (rule) {
+        .allow_exact => |path| {
+            if (sameName(path, canonical_relative_file)) listed = true;
         },
-        .deny_pattern => {
-            pattern_excluded = pattern_excluded or filterMatches(rule.path, canonical_relative_file);
+        .deny_exact => |path| {
+            if (sameName(path, canonical_relative_file)) listed = false;
+        },
+        .deny_pattern => |pattern| {
+            pattern_excluded = pattern_excluded or pattern.matches(canonical_relative_file);
         },
     };
     // The last exact decision outranks exclusions, but cannot add a new
@@ -326,22 +351,14 @@ pub fn load(gpa: Allocator, io: Io, base: []const u8, kind: Kind, budget: usize)
         if (item != .string or item.string.len == 0) return kind.invalidPath();
         const value = item.string;
         switch (value[0]) {
-            '!', '+', '-' => {
+            '!' => {
+                rules[total] = .{ .deny_pattern = NameFilter.parse(value[1..]) orelse return kind.invalidPath() };
+                total += 1;
+            },
+            '+', '-' => {
                 const path = value[1..];
-                switch (value[0]) {
-                    '!' => if (!filterPatternValid(path)) return kind.invalidPath(),
-                    '+', '-' => if (!pathValid(path, kind.extension())) return kind.invalidPath(),
-                    else => unreachable,
-                }
-                rules[total] = .{
-                    .action = switch (value[0]) {
-                        '!' => .deny_pattern,
-                        '+' => .allow_exact,
-                        '-' => .deny_exact,
-                        else => unreachable,
-                    },
-                    .path = path,
-                };
+                if (!pathValid(path, kind.extension())) return kind.invalidPath();
+                rules[total] = if (value[0] == '+') .{ .allow_exact = path } else .{ .deny_exact = path };
                 total += 1;
             },
             else => {
@@ -408,33 +425,39 @@ test "declared resource directories are bounded, nonrecursive and deterministic"
     try t.expectError(error.InvalidConfiguredThemePath, load(t.allocator, io, root, .theme, 4));
 }
 
-test "resource filters cannot cross relative components or expand declared roots" {
+test "compiled resource name filters do not expand declared roots" {
     const t = std.testing;
-    for ([_][]const u8{ "notes/*.md", "notes/rev?ew*.md", "skills/review/SKILL.md", "*.json" }) |pattern| {
-        try t.expect(filterPatternValid(pattern));
+    for ([_][]const u8{ "notes/*.md", "notes/rev?ew*.md", "skills/review/SKILL.md", "*.json", "**", "notes/**", "**/*.md", "notes/**/*.md" }) |pattern| {
+        try t.expect(NameFilter.parse(pattern) != null);
     }
-    for ([_][]const u8{ "", "/notes/*.md", "./notes/*.md", "../*.md", "notes/**/*.md", "notes/*/a.md", "a//*.md", "x\\*.md", "?.md.", "a[bc].md", "a{b,c}.md", "a**.md" }) |pattern| {
-        try t.expect(!filterPatternValid(pattern));
+    for ([_][]const u8{ "", "/notes/*.md", "./notes/*.md", "../*.md", "notes/*/a.md", "a//*.md", "x\\*.md", "?.md.", "a[bc].md", "a{b,c}.md", "a**.md", "notes/**/deep/a.md", "notes/**/**", "notes/**/" }) |pattern| {
+        try t.expect(NameFilter.parse(pattern) == null);
     }
-    try t.expect(filterMatches("notes/rev?e*.md", "notes/review.md"));
-    try t.expect(filterMatches("notes/*.md", "notes/a.md"));
-    try t.expect(!filterMatches("notes/*.md", "notes/nested/a.md"));
-    try t.expect(!filterMatches("notes/*.md", "a.md"));
-    try t.expect(!filterMatches("note?.md", "note.md"));
-    try t.expect(!filterMatches("notes/a*.md", "notes/other.md"));
+    try t.expect(NameFilter.parse("notes/rev?e*.md").?.matches("notes/review.md"));
+    try t.expect(NameFilter.parse("notes/*.md").?.matches("notes/a.md"));
+    try t.expect(!NameFilter.parse("notes/*.md").?.matches("notes/nested/a.md"));
+    try t.expect(!NameFilter.parse("notes/*.md").?.matches("a.md"));
+    try t.expect(!NameFilter.parse("note?.md").?.matches("note.md"));
+    try t.expect(!NameFilter.parse("notes/a*.md").?.matches("notes/other.md"));
+    try t.expect(NameFilter.parse("notes/**").?.matches("notes/nested/a.md"));
+    try t.expect(!NameFilter.parse("notes/**").?.matches("notes-old/nested/a.md"));
+    try t.expect(!NameFilter.parse("notes/**").?.matches("notes"));
+    try t.expect(NameFilter.parse("notes/**/*.md").?.matches("notes/a.md"));
+    try t.expect(NameFilter.parse("notes/**/*.md").?.matches("notes/nested/a.md"));
+    try t.expect(!NameFilter.parse("notes/**/*.md").?.matches("notes/nested/a.json"));
 
     const plan: []const Rule = &.{
-        .{ .action = .allow_exact, .path = "notes/a.md" },
-        .{ .action = .deny_pattern, .path = "notes/*.md" },
-        .{ .action = .deny_exact, .path = "notes/b.md" },
+        .{ .allow_exact = "notes/a.md" },
+        .{ .deny_pattern = NameFilter.parse("notes/**/*.md").? },
+        .{ .deny_exact = "notes/b.md" },
     };
     try t.expect(allowedByRules(plan, "notes/a.md"));
     try t.expect(!allowedByRules(plan, "notes/b.md"));
-    try t.expect(!allowedByRules(plan, "notes/c.md"));
+    try t.expect(!allowedByRules(plan, "notes/deep/c.md"));
     try t.expect(allowedByRules(plan, "separate/c.md"));
     try t.expect(!allowedByRules(&.{
-        .{ .action = .allow_exact, .path = "notes/a.md" },
-        .{ .action = .deny_exact, .path = "notes/a.md" },
+        .{ .allow_exact = "notes/a.md" },
+        .{ .deny_exact = "notes/a.md" },
     }, "notes/a.md"));
 }
 
@@ -475,6 +498,14 @@ test "settings resource filters run before reads and do not grant new discovery"
     defer deinit(t.allocator, skills);
     try t.expectEqual(@as(usize, 1), skills.len);
     try t.expectEqualStrings("skills/review/SKILL.md", skills[0].bytes);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"prompts\":[\"notes\",\"notes/nested/extra.md\",\"!**/*.md\",\"+notes/nested/extra.md\"]}",
+    });
+    const admitted_exact = try load(t.allocator, io, root, .prompt, 2);
+    defer deinit(t.allocator, admitted_exact);
+    try t.expectEqual(@as(usize, 1), admitted_exact.len);
+    try t.expectEqualStrings("notes/nested/extra.md", admitted_exact[0].bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"prompts\":[\"notes\",\"!notes/*/*\"]}" });
     try t.expectError(error.InvalidConfiguredPromptPath, load(t.allocator, io, root, .prompt, 4));
 }
