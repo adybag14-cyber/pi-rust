@@ -31,6 +31,7 @@ pub const UsageEvidenceSource = usage_evidence.Source;
 pub const UsageEvidenceReading = usage_evidence.Reading;
 pub const UsageEvidenceMetric = usage_evidence.Metric;
 pub const SessionUsageEvidence = usage_evidence.Recorded;
+pub const UsageBranchAnchor = agent.session.Session.UsageBranchAnchor;
 
 pub const ContextUsageEvidence = struct {
     observed_anchor: UsageEvidenceReading = .{},
@@ -135,6 +136,11 @@ pub const ModelContextBudget = struct {
     }
 };
 
+pub const ThinkingLevel = enum { off, minimal, low, medium, high, xhigh, max };
+
+pub const ImageOutputRate = ai.pricing.ImageOutputRate;
+pub const ImageOutputSplit = ai.pricing.ImageOutputSplit;
+
 /// Injected client, not a provider lookup. Keep the client alive until
 /// replacement or deinit. All metadata and cost tiers are copied on success.
 pub const Model = struct {
@@ -143,12 +149,15 @@ pub const Model = struct {
     model: []const u8,
     api: []const u8,
     cost: ?ai.pricing.Rates = null,
+    image_output_rate: ?ImageOutputRate = null,
     model_window: ?usize = null,
     context_budget: ModelContextBudget = .{},
     supports_images: bool = false,
     /// Optional prompt guidance to apply when selecting this model.
     /// Null preserves the session's current setting.
     thinking_level: ?[]const u8 = null,
+    /// Optional ordered host declaration for local guidance only. Null is unknown.
+    declared_thinking_levels: ?[]const ThinkingLevel = null,
 
     fn owned(self: Model, a: Allocator) !Model {
         for ([_][]const u8{ self.provider, self.api, self.model }) |field| {
@@ -161,7 +170,16 @@ pub const Model = struct {
         copy.api = try a.dupe(u8, self.api);
         copy.model = try a.dupe(u8, self.model);
         if (self.thinking_level) |level| copy.thinking_level = try resources.thinkingLevel(level);
-        copy.cost = if (try pricing(a, self.cost)) |book| book.rates else null;
+        if (self.declared_thinking_levels) |levels| {
+            if (levels.len > std.meta.fields(ThinkingLevel).len) return error.TooManyDeclaredThinkingLevels;
+            var seen = std.enums.EnumSet(ThinkingLevel).initEmpty();
+            for (levels) |level| {
+                if (seen.contains(level)) return error.DuplicateDeclaredThinkingLevel;
+                seen.insert(level);
+            }
+            copy.declared_thinking_levels = try a.dupe(ThinkingLevel, levels);
+        }
+        copy.cost = if (try pricing(a, self.cost, self.image_output_rate)) |book| book.rates else null;
         return copy;
     }
 
@@ -217,11 +235,15 @@ const Scope = struct {
     }
 };
 
-fn pricing(a: Allocator, rates: ?ai.pricing.Rates) !?ai.pricing.PriceBook {
-    var copy = rates orelse return null;
+fn pricing(a: Allocator, rates: ?ai.pricing.Rates, image_rate: ?ImageOutputRate) !?ai.pricing.PriceBook {
+    var copy = rates orelse {
+        if (image_rate != null) return error.InvalidModelCost;
+        return null;
+    };
+    if (image_rate) |image| try image.validate();
     try copy.validate();
     if (copy.tiers) |tiers| copy.tiers = try a.dupe(ai.pricing.Tier, tiers);
-    return .{ .rates = copy, .source = .local };
+    return .{ .rates = copy, .source = .local, .image_output_rate = image_rate };
 }
 
 fn toolSet(requested: []const ReadTool) ToolSet {
@@ -242,6 +264,8 @@ fn toolNames(buffer: [][]const u8, selected: ToolSet) []const []const u8 {
 
 pub const QueueKind = agent.inbox.Kind;
 pub const QueueMode = agent.inbox.Mode;
+pub const QueueLaneInventory = agent.inbox.LaneInventory;
+pub const QueueInventory = agent.inbox.Inventory;
 
 /// Non-executable extension text. Bytes need only outlive the call.
 pub const CustomMessage = struct {
@@ -471,6 +495,8 @@ pub const Options = struct {
     retry: agent.loop.RetryPolicy = .{},
     /// Optional USD per million tokens. A copy is validated at construction.
     cost: ?ai.pricing.Rates = null,
+    /// Requires cost and a complete typed split from the injected client for each estimate.
+    image_output_rate: ?ImageOutputRate = null,
     steering_mode: QueueMode = .@"one-at-a-time",
     follow_up_mode: QueueMode = .@"one-at-a-time",
     auto_compact: bool = false,
@@ -498,28 +524,54 @@ pub const Event = struct {
     delay_ms: usize = 0,
 };
 
+fn projectListenerEvent(value: agent.AgentEvent) Event {
+    return .{
+        .kind = value.kind,
+        .request_timestamp_ms = value.request_timestamp_ms,
+        .duration_ms = if (value.entry) |e| e.duration_ms else null,
+        .text = value.text,
+        .entry_id = if (value.entry) |e| e.id else null,
+        .tool_call_id = value.id,
+        .tool_name = value.name,
+        .is_error = value.is_error,
+        .usage = if (value.entry) |e| e.usage else null,
+        .compaction = value.compacted,
+        .read_truncation = value.truncation,
+        .search_details = value.search_details,
+        .attempt = value.attempt,
+        .max_attempts = value.max_attempts,
+        .delay_ms = value.delay_ms,
+    };
+}
+
 pub const Listener = struct {
     context: ?*anyopaque = null,
     receive: *const fn (?*anyopaque, Event) void,
 
     fn deliver(self: Listener, value: agent.AgentEvent) void {
-        self.receive(self.context, .{
-            .kind = value.kind,
-            .request_timestamp_ms = value.request_timestamp_ms,
-            .duration_ms = if (value.entry) |e| e.duration_ms else null,
-            .text = value.text,
-            .entry_id = if (value.entry) |e| e.id else null,
-            .tool_call_id = value.id,
-            .tool_name = value.name,
-            .is_error = value.is_error,
-            .usage = if (value.entry) |e| e.usage else null,
-            .compaction = value.compacted,
-            .read_truncation = value.truncation,
-            .search_details = value.search_details,
-            .attempt = value.attempt,
-            .max_attempts = value.max_attempts,
-            .delay_ms = value.delay_ms,
-        });
+        self.receive(self.context, projectListenerEvent(value));
+    }
+};
+
+pub const PerCallListenerDecision = enum { continue_receiving, stop_receiving };
+
+pub const PerCallListener = struct {
+    context: ?*anyopaque = null,
+    receive: *const fn (?*anyopaque, Event) PerCallListenerDecision,
+};
+
+const CallListener = union(enum) {
+    legacy: Listener,
+    controlled: PerCallListener,
+
+    fn deliver(self: CallListener, value: agent.AgentEvent) PerCallListenerDecision {
+        return switch (self) {
+            .legacy => |local| blk: {
+                local.deliver(value);
+                break :blk .continue_receiving;
+            },
+            .controlled => |local| local.receive(local.context, projectListenerEvent(value)),
+        };
     }
 };
 
@@ -555,7 +607,7 @@ pub const State = struct {
 
 const Delivery = struct {
     session: *AgentSession,
-    local: ?Listener,
+    local: ?CallListener,
 
     fn dispatch(raw: ?*anyopaque, event: agent.AgentEvent) void {
         const delivery: *Delivery = @ptrCast(@alignCast(raw.?));
@@ -564,7 +616,9 @@ const Delivery = struct {
         for (delivery.session.observers.items) |*slot| {
             if (slot.listener) |listener| listener.deliver(event);
         }
-        if (delivery.local) |local| local.deliver(event);
+        if (delivery.local) |local| {
+            if (local.deliver(event) == .stop_receiving) delivery.local = null;
+        }
         if (NativePromptActivity.fromEngine(event.kind)) |activity|
             delivery.session.notifyNativeActivity(activity);
     }
@@ -629,6 +683,110 @@ fn validate(text: []const u8) !void {
     if (std.mem.trim(u8, text, " \r\n\t").len == 0) return error.EmptyPrompt;
     if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.BinaryInputNotSupported;
 }
+
+pub const BranchLinkPage = struct {
+    links: []const Link,
+    next_entry_id: ?[]const u8,
+    completion: Completion,
+    memory: std.heap.ArenaAllocator,
+
+    pub const Anchor = union(enum) {
+        current,
+        entry: []const u8,
+    };
+
+    pub const Limits = struct {
+        max_rows: usize,
+        max_identifier_bytes: usize,
+    };
+
+    pub const Link = struct {
+        id: []const u8,
+        parent_id: ?[]const u8,
+    };
+
+    pub const Completion = enum {
+        empty_root,
+        complete,
+        row_limit,
+        identifier_byte_limit,
+    };
+
+    pub const maximum_rows = 64;
+    pub const maximum_identifier_bytes = 8192;
+
+    pub fn deinit(self: *BranchLinkPage) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+
+    fn checkedPosition(session: *const agent.session.Session, id: []const u8, before: usize) !usize {
+        agent.session.validateSessionId(id) catch return error.InvalidSession;
+        const position = session.index.get(id) orelse return error.InvalidSession;
+        if (position >= before or position >= session.entries.items.len) return error.InvalidSession;
+        if (!std.mem.eql(u8, session.entries.items[position].id, id)) return error.InvalidSession;
+        return position;
+    }
+
+    fn snapshot(allocator: Allocator, session: *const agent.session.Session, anchor: Anchor, limits: Limits) !BranchLinkPage {
+        if (limits.max_rows == 0 or limits.max_rows > maximum_rows or limits.max_identifier_bytes == 0 or
+            limits.max_identifier_bytes > maximum_identifier_bytes) return error.InvalidBranchLinkLimits;
+        const start = switch (anchor) {
+            .current => session.lastEntryId(),
+            .entry => |id| blk: {
+                agent.session.validateSessionId(id) catch return error.InvalidBranchLinkId;
+                if (!session.index.contains(id)) return error.UnknownEntry;
+                break :blk id;
+            },
+        };
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const seed = start orelse return .{
+            .links = &.{},
+            .next_entry_id = null,
+            .completion = .empty_root,
+            .memory = memory,
+        };
+        var position = try checkedPosition(session, seed, session.entries.items.len);
+        const a = memory.allocator();
+        const links = try a.alloc(Link, limits.max_rows);
+        var used: usize = 0;
+        var count: usize = 0;
+        var next_entry_id: ?[]const u8 = null;
+        var completion: Completion = .complete;
+        while (true) {
+            const row = &session.entries.items[position];
+            const parent_position = if (row.parent_id) |id| try checkedPosition(session, id, position) else null;
+            const parent_bytes = if (row.parent_id) |id| id.len else 0;
+            const row_bytes = row.id.len + parent_bytes;
+            if (row_bytes + parent_bytes > limits.max_identifier_bytes - used) {
+                if (count == 0) return error.BranchLinkIdentifierBudgetTooSmall;
+                next_entry_id = try a.dupe(u8, row.id);
+                completion = .identifier_byte_limit;
+                break;
+            }
+            links[count] = .{
+                .id = try a.dupe(u8, row.id),
+                .parent_id = try copied(a, row.parent_id),
+            };
+            used += row_bytes;
+            count += 1;
+            const parent = parent_position orelse break;
+            if (count == links.len) {
+                next_entry_id = try a.dupe(u8, session.entries.items[parent].id);
+                completion = .row_limit;
+                break;
+            }
+            position = parent;
+        }
+        return .{
+            .links = links[0..count],
+            .next_entry_id = next_entry_id,
+            .completion = completion,
+            .memory = memory,
+        };
+    }
+};
 
 /// A caller-owned, read-only copy of transcript records. Does not retain
 /// mutable session storage or provider-private continuation bytes. Contents
@@ -857,9 +1015,86 @@ pub fn inspectPiProjection(gpa: Allocator, bytes: []const u8, leaf_id: ?[]const 
 /// Header metadata from the configured project directory, newest first.
 /// No transcript, subscription, or live handle is retained. Names and paths
 /// are untrusted data, not commands. The snapshot owns all of its strings.
+pub const SessionHeaderSelector = union(enum) {
+    exact_id: []const u8,
+    exact_title: []const u8,
+};
+
+pub const SessionHeaderCompletion = enum {
+    complete,
+    result_limit,
+    scan_limit,
+};
+
+pub const SelectedSessionHeader = struct {
+    id: []const u8,
+    title: ?[]const u8,
+};
+
+pub const SessionHeaderSelection = struct {
+    entries: []const SelectedSessionHeader,
+    inspected: usize,
+    completion: SessionHeaderCompletion,
+    memory: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *SessionHeaderSelection) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+const max_snapshot_header_results: usize = 64;
+const max_snapshot_header_scan: usize = 4096;
+
 pub const SessionList = struct {
     allocator: Allocator,
     entries: []const agent.session.SessionInfo,
+
+    /// Select copied metadata from this already-owned snapshot. Never opens
+    /// a session or returns a path/body. Match is exact and case-sensitive.
+    /// Completion reports an omitted match or unexamined snapshot tail.
+    pub fn selectHeaders(self: *const SessionList, allocator: Allocator, selector: SessionHeaderSelector, limit: usize) !SessionHeaderSelection {
+        if (limit == 0 or limit > max_snapshot_header_results) return error.InvalidSessionHeaderLimit;
+        switch (selector) {
+            .exact_id => |id| try agent.session.validateSessionId(id),
+            .exact_title => |title| if (!agent.session.validLabel(title)) return error.InvalidSessionHeaderQuery,
+        }
+
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        var matches: std.ArrayList(SelectedSessionHeader) = .empty;
+        var inspected: usize = 0;
+        var completion: SessionHeaderCompletion = if (self.entries.len > max_snapshot_header_scan)
+            .scan_limit
+        else
+            .complete;
+
+        for (self.entries[0..@min(self.entries.len, max_snapshot_header_scan)]) |row| {
+            inspected += 1;
+            const matched = switch (selector) {
+                .exact_id => |id| std.mem.eql(u8, id, row.id),
+                .exact_title => |title| std.mem.eql(u8, title, row.name),
+            };
+            if (!matched) continue;
+            agent.session.validateSessionId(row.id) catch continue;
+            if (matches.items.len == limit) {
+                completion = .result_limit;
+                break;
+            }
+            try matches.append(a, .{
+                .id = try a.dupe(u8, row.id),
+                .title = if (agent.session.validLabel(row.name)) try a.dupe(u8, row.name) else null,
+            });
+        }
+
+        return .{
+            .entries = try matches.toOwnedSlice(a),
+            .inspected = inspected,
+            .completion = completion,
+            .memory = memory,
+        };
+    }
 
     pub fn deinit(self: *SessionList) void {
         agent.session.freeSessions(self.allocator, @constCast(self.entries));
@@ -898,7 +1133,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     var model_memory = std.heap.ArenaAllocator.init(gpa);
     errdefer model_memory.deinit();
     const ma = model_memory.allocator();
-    const prices = try pricing(ma, options.cost);
+    const prices = try pricing(ma, options.cost, options.image_output_rate);
     const cwd = try a.dupe(u8, options.cwd);
     const dir = try a.dupe(u8, options.directory orelse "");
     var store = try agent.session.Store.open(gpa, io, cwd, dir, .{
@@ -969,6 +1204,7 @@ pub const AgentSession = struct {
     io: Io,
     memory: std.heap.ArenaAllocator,
     model_memory: std.heap.ArenaAllocator,
+    declared_thinking_levels: ?[]const ThinkingLevel = null,
     scope: ?Scope = null,
     granted_tools: ToolSet,
     retry_granted: bool,
@@ -1087,6 +1323,16 @@ pub const AgentSession = struct {
     }
 
     pub fn promptInput(self: *AgentSession, input: Input, listener: ?Listener) !agent.RunResult {
+        return self.runPromptInput(input, if (listener) |local| CallListener{ .legacy = local } else null);
+    }
+
+    /// Stop only this local listener after its current event. The prompt and
+    /// other listeners keep going. Never registered on the session.
+    pub fn promptInputWithListenerControl(self: *AgentSession, input: Input, listener: PerCallListener) !agent.RunResult {
+        return self.runPromptInput(input, CallListener{ .controlled = listener });
+    }
+
+    fn runPromptInput(self: *AgentSession, input: Input, listener: ?CallListener) !agent.RunResult {
         if (self.running) return error.AgentBusy;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -1156,12 +1402,32 @@ pub const AgentSession = struct {
         return self.copyQueue(allocator, false);
     }
 
+    /// View both lanes without copying any queued content; safe from a listener.
+    /// A revision is only for polling this live session. Null means unchanged;
+    /// pass null as the argument for a fresh inventory regardless of revision.
+    pub fn inspectPendingQueue(self: *AgentSession, after_revision: ?u64) ?QueueInventory {
+        return self.queue.inspect(after_revision);
+    }
+
     /// Atomically take pending steering and follow-up texts in admission order.
     /// Useful for restoring drafts in a UI. A failed allocation leaves both
     /// queues unchanged. This does not interrupt the active turn, and can be
     /// called from a listener. Attachments are never returned. Call deinit.
     pub fn takePendingQueue(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
         return self.copyQueue(allocator, true);
+    }
+
+    /// Take only unaccompanied text from one lane, leaving image-bearing drafts
+    /// and the other lane intact. Safe from a listener. Call deinit when finished.
+    pub fn takePendingTextDrafts(self: *AgentSession, allocator: Allocator, kind: QueueKind) !QueueSnapshot {
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const texts = try self.queue.takeTextDrafts(memory.allocator(), kind);
+        return .{
+            .memory = memory,
+            .steering = if (kind == .steer) texts else &.{},
+            .follow_up = if (kind == .followUp) texts else &.{},
+        };
     }
 
     pub fn abort(self: *AgentSession) bool {
@@ -1218,6 +1484,13 @@ pub const AgentSession = struct {
         return self.store.session.activeUsageEvidence();
     }
 
+    /// Read recorded usage from an exact branch of this session without
+    /// selecting it. Empty root is explicit and contains no observations.
+    pub fn branchUsageEvidence(self: *const AgentSession, anchor: UsageBranchAnchor) !SessionUsageEvidence {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.branchUsageEvidence(anchor);
+    }
+
     /// Stats strings borrow the session through its next mutation.
     pub fn stats(self: *AgentSession) !agent.Session.Stats {
         if (self.running) return error.AgentBusy;
@@ -1248,6 +1521,13 @@ pub const AgentSession = struct {
         if (self.running) return error.AgentBusy;
         const current = &self.store.session;
         return SessionTree.snapshot(allocator, current.entries.items, current.lastEntryId());
+    }
+
+    /// Owned newest-first links from this session only. Use a returned next ID
+    /// as another explicit entry anchor while reading the same live session.
+    pub fn getBranchLinks(self: *const AgentSession, allocator: Allocator, anchor: BranchLinkPage.Anchor, limits: BranchLinkPage.Limits) !BranchLinkPage {
+        if (self.running) return error.AgentBusy;
+        return BranchLinkPage.snapshot(allocator, &self.store.session, anchor, limits);
     }
 
     /// Count the same active ancestry as getMessages without allocating a
@@ -1421,6 +1701,44 @@ pub const AgentSession = struct {
         return error.InvalidThinkingLevel;
     }
 
+    /// Borrowed until model replacement or deinit. No declaration is null;
+    /// an explicitly empty declaration has no selectable levels.
+    pub fn getDeclaredThinkingLevels(self: *const AgentSession) ?[]const ThinkingLevel {
+        return self.declared_thinking_levels;
+    }
+
+    fn selectableDeclaredThinkingLevels(self: *const AgentSession) ![]const ThinkingLevel {
+        const levels = self.getDeclaredThinkingLevels() orelse return error.UndeclaredThinkingLevels;
+        if (levels.len == 0) return error.NoDeclaredThinkingLevels;
+        return levels;
+    }
+
+    pub fn setDeclaredThinkingLevel(self: *AgentSession, requested: ThinkingLevel) !void {
+        try self.ensureSwitchable();
+        const levels = try self.selectableDeclaredThinkingLevels();
+        for (levels) |level| {
+            if (level == requested) return self.setThinkingLevel(@tagName(level));
+        }
+        return error.UnsupportedDeclaredThinkingLevel;
+    }
+
+    pub fn cycleDeclaredThinkingLevel(self: *AgentSession, direction: CycleDirection) !ThinkingLevel {
+        try self.ensureSwitchable();
+        const levels = try self.selectableDeclaredThinkingLevels();
+        var index: usize = if (direction == .next) 0 else levels.len - 1;
+        for (levels, 0..) |level, i| {
+            if (!std.mem.eql(u8, @tagName(level), self.thinking_level)) continue;
+            index = switch (direction) {
+                .next => (i + 1) % levels.len,
+                .previous => (i + levels.len - 1) % levels.len,
+            };
+            break;
+        }
+        const selected = levels[index];
+        try self.setThinkingLevel(@tagName(selected));
+        return selected;
+    }
+
     /// Keep the transcript and explicit session policy. Future prompts
     /// send the active history to the newly supplied client. No network
     /// probe, prompt or charge is triggered by this operation itself.
@@ -1435,7 +1753,10 @@ pub const AgentSession = struct {
         cfg.provider = selected.provider;
         cfg.model = selected.model;
         cfg.api = selected.api;
-        cfg.price_book = if (selected.cost) |rates| .{ .rates = rates, .source = .local } else null;
+        cfg.price_book = if (selected.cost) |rates|
+            .{ .rates = rates, .source = .local, .image_output_rate = selected.image_output_rate }
+        else
+            null;
         cfg.compaction = selected.context_budget.apply(self.base_compaction, selected.model_window);
         cfg.model_blocks_images = !selected.supports_images;
         // Never replay provider-private bytes across injected clients,
@@ -1449,6 +1770,7 @@ pub const AgentSession = struct {
         }
         self.config = cfg;
         self.client = selected.client;
+        self.declared_thinking_levels = selected.declared_thinking_levels;
         self.model_memory.deinit();
         self.model_memory = next;
     }
@@ -1473,6 +1795,19 @@ pub const AgentSession = struct {
             .model = self.config.model orelse return null,
             .api = self.config.api orelse return null,
         };
+    }
+
+    /// Bind the exact provider/API/model tuple previously registered by the owner.
+    /// The returned active identity is borrowed until model replacement or deinit.
+    pub fn selectScopedModel(self: *AgentSession, requested: ModelIdentity) !ModelIdentity {
+        try self.ensureSwitchable();
+        const scope = self.scope orelse return error.NoScopedModels;
+        for (scope.ids, scope.models) |identity, model| {
+            if (!identity.eql(requested)) continue;
+            try self.setModel(model);
+            return self.currentModel().?;
+        }
+        return error.UnknownScopedModel;
     }
 
     /// Switch only to a client explicitly supplied by the owner. Returns
@@ -1924,6 +2259,127 @@ test "SDK in-memory audits own IDs and model labels without opening archived pat
     try t.expectEqualStrings("active", report.byModel.groups[1].model.?);
 }
 
+test "SDK owns declared thinking controls without borrowing scope or changing legacy guidance" {
+    const t = std.testing;
+    const a = t.allocator;
+    const DuringRun = struct {
+        session: *AgentSession,
+        cancel: bool = false,
+        saw_user: bool = false,
+        set_busy: bool = false,
+        cycle_busy: bool = false,
+        signalled: bool = false,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.kind != .user or self.saw_user) return;
+            self.saw_user = true;
+            self.session.setDeclaredThinkingLevel(.low) catch |err| {
+                self.set_busy = err == error.AgentBusy;
+            };
+            _ = self.session.cycleDeclaredThinkingLevel(.next) catch |err| {
+                self.cycle_busy = err == error.AgentBusy;
+                if (self.cancel) {
+                    self.signalled = self.session.abort();
+                } else {
+                    self.session.followUp("fictional queued message") catch return;
+                    self.signalled = true;
+                }
+                return;
+            };
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"fictional receipt","expect":{"system_contains":"Thinking level: high."}}]
+    );
+    defer mock.deinit(a);
+    var session = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .stream = false,
+        .max_turns = 1,
+        .thinking_level = "max",
+        .system = "Fictional base",
+    });
+    defer session.deinit();
+    try t.expect(session.getDeclaredThinkingLevels() == null);
+    try t.expectError(error.UndeclaredThinkingLevels, session.setDeclaredThinkingLevel(.off));
+    try t.expectEqual(@as(usize, 7), session.getAvailableThinkingLevels().len);
+    try t.expectEqualStrings("off", try session.cycleThinkingLevel(.next));
+    try session.setThinkingLevel("max");
+
+    var active_levels = [_]ThinkingLevel{ .high, .low };
+    const model: Model = .{
+        .client = mock.client(),
+        .provider = "fixture",
+        .model = "active",
+        .api = "mock",
+        .declared_thinking_levels = &active_levels,
+    };
+    try session.setModel(model);
+    active_levels[0] = .off;
+    try t.expectEqualSlices(ThinkingLevel, &.{ .high, .low }, session.getDeclaredThinkingLevels().?);
+
+    var refused = model;
+    refused.model = "refused";
+    refused.thinking_level = "off";
+    refused.declared_thinking_levels = &.{ .low, .low };
+    try t.expectError(error.DuplicateDeclaredThinkingLevel, session.setModel(refused));
+    var oversized = refused;
+    oversized.declared_thinking_levels = &([_]ThinkingLevel{.off} ** 8);
+    try t.expectError(error.TooManyDeclaredThinkingLevels, session.setModel(oversized));
+    try t.expectError(error.UnsupportedDeclaredThinkingLevel, session.setDeclaredThinkingLevel(.max));
+    try t.expectEqualStrings("active", session.currentModel().?.model);
+    try t.expectEqualStrings("max", session.state().thinking_level);
+    try t.expectEqual(.low, try session.cycleDeclaredThinkingLevel(.previous));
+    try t.expectEqual(.high, try session.cycleDeclaredThinkingLevel(.next));
+    try t.expectEqual(.low, try session.cycleDeclaredThinkingLevel(.next));
+    try session.setDeclaredThinkingLevel(.high);
+
+    var busy: DuringRun = .{ .session = &session };
+    var response = try session.prompt("fictional request", .{ .context = &busy, .receive = DuringRun.receive });
+    defer response.deinit(a);
+    try t.expectEqualStrings("fictional receipt", response.final_text);
+    try t.expect(busy.saw_user and busy.set_busy and busy.cycle_busy and busy.signalled);
+    try t.expectEqual(@as(usize, 1), session.pending());
+    try t.expectError(error.PendingMessages, session.setDeclaredThinkingLevel(.low));
+    try t.expectError(error.PendingMessages, session.cycleDeclaredThinkingLevel(.next));
+    try session.clearQueue();
+
+    var aborting: DuringRun = .{ .session = &session, .cancel = true };
+    try t.expectError(error.Aborted, session.prompt("cancel this fictional request", .{ .context = &aborting, .receive = DuringRun.receive }));
+    try t.expect(aborting.saw_user and aborting.set_busy and aborting.cycle_busy and aborting.signalled);
+    try t.expectEqual(@as(usize, 1), mock.index);
+    try t.expectEqualStrings("high", session.state().thinking_level);
+
+    var scoped_levels = [_]ThinkingLevel{ .minimal, .medium };
+    var scoped = model;
+    scoped.model = "scoped";
+    scoped.declared_thinking_levels = &scoped_levels;
+    try session.setScopedModels(&.{scoped});
+    scoped_levels[0] = .xhigh;
+    try t.expectError(error.DuplicateDeclaredThinkingLevel, session.setScopedModels(&.{refused}));
+    try t.expectEqualStrings("scoped", (try session.cycleModel(.next)).?.model);
+    try session.setScopedModels(&.{});
+    try t.expectEqualSlices(ThinkingLevel, &.{ .minimal, .medium }, session.getDeclaredThinkingLevels().?);
+    try t.expectEqual(.minimal, try session.cycleDeclaredThinkingLevel(.next));
+    try t.expectEqual(.medium, try session.cycleDeclaredThinkingLevel(.previous));
+
+    var unrestricted = model;
+    unrestricted.model = "empty";
+    unrestricted.declared_thinking_levels = &.{};
+    try session.setModel(unrestricted);
+    try t.expectEqual(@as(usize, 0), session.getDeclaredThinkingLevels().?.len);
+    try t.expectError(error.NoDeclaredThinkingLevels, session.setDeclaredThinkingLevel(.off));
+    try t.expectError(error.NoDeclaredThinkingLevels, session.cycleDeclaredThinkingLevel(.next));
+    unrestricted.model = "undeclared";
+    unrestricted.declared_thinking_levels = null;
+    try session.setModel(unrestricted);
+    try t.expect(session.getDeclaredThinkingLevels() == null);
+    try t.expectEqualStrings("medium", session.state().thinking_level);
+    try session.setThinkingLevel("xhigh");
+    try t.expectEqualStrings("xhigh", session.state().thinking_level);
+}
+
 test "SDK guidance is copied, non-stacking, reversible and follows scoped model switches" {
     const a = std.testing.allocator;
     var mock = try ai.mock.MockModel.loadFromJson(a,
@@ -2281,6 +2737,175 @@ test "SDK atomically takes pending draft text without consuming the active turn"
     try t.expectEqual(@as(usize, 1), stats.userMessages);
 }
 
+test "SDK pulls plain text from one queue lane without losing images or the active turn" {
+    const t = std.testing;
+    const Fixture = struct {
+        session: *AgentSession,
+        result: ?QueueSnapshot = null,
+        failure: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.kind != .user or self.result != null or self.failure != null) return;
+            self.exercise() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn ownedBytes(self: *@This()) usize {
+            const queue = &self.session.queue;
+            queue.mu.lockUncancelable(queue.io);
+            defer queue.mu.unlock(queue.io);
+            return queue.bytes;
+        }
+
+        fn exercise(self: *@This()) !void {
+            const image = "GIF89a0000";
+            const first = "plain first";
+            const second = "plain second";
+            try self.session.steer(first);
+            try self.session.queueInput(.steer, .{ .text = "first picture", .images = &.{image} });
+            try self.session.steer(second);
+            try self.session.queueInput(.steer, .{ .text = "second picture", .images = &.{image} });
+            try self.session.followUp("other lane text");
+            try self.session.queueInput(.followUp, .{ .images = &.{image} });
+
+            var status = std.heap.ArenaAllocator.init(t.allocator);
+            defer status.deinit();
+            const capture = status.allocator();
+            const before = (try self.session.queue.snapshotSince(capture, 0)).?;
+            const original_bytes = self.ownedBytes();
+            var zero: [0]u8 = undefined;
+            var no_space = std.heap.FixedBufferAllocator.init(&zero);
+            try t.expectError(error.OutOfMemory, self.session.takePendingTextDrafts(no_space.allocator(), .steer));
+            try t.expectEqual(@as(usize, 6), self.session.pending());
+            try t.expectEqual(original_bytes, self.ownedBytes());
+            try t.expect(try self.session.queue.snapshotSince(capture, before.revision) == null);
+
+            self.result = try self.session.takePendingTextDrafts(t.allocator, .steer);
+            try t.expectEqual(@as(usize, 4), self.session.pending());
+            try t.expect(self.session.state().running);
+            try t.expect(!self.session.queue.aborted());
+            try t.expectEqual(original_bytes - first.len - second.len, self.ownedBytes());
+            const after = (try self.session.queue.snapshotSince(capture, before.revision)).?;
+            try t.expectEqual(before.revision + 1, after.revision);
+            try t.expectEqual(@as(usize, 2), after.pending.steering.len);
+            try t.expectEqualStrings("first picture", after.pending.steering[0]);
+            try t.expectEqualStrings("second picture", after.pending.steering[1]);
+            try t.expectEqual(@as(usize, 2), after.pending.followUp.len);
+            try t.expectEqualStrings("other lane text", after.pending.followUp[0]);
+            try t.expectEqualStrings("", after.pending.followUp[1]);
+            var no_text = try self.session.takePendingTextDrafts(no_space.allocator(), .steer);
+            defer no_text.deinit();
+            try t.expectEqual(@as(usize, 0), no_text.steering.len + no_text.follow_up.len);
+            try t.expect(try self.session.queue.snapshotSince(capture, after.revision) == null);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator,
+        \\[{"content":"current","expect":{"last_images":0,"last_contains":"active request"}},
+        \\ {"content":"first kept","expect":{"last_images":1,"last_contains":"first picture"}},
+        \\ {"content":"second kept","expect":{"last_images":1,"last_contains":"second picture"}},
+        \\ {"content":"text kept","expect":{"last_images":0,"last_contains":"other lane text"}},
+        \\ {"content":"image-only kept","expect":{"last_images":1}}]
+    );
+    defer mock.deinit(t.allocator);
+    var session = try createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .allow_images = true, .stream = false });
+    defer session.deinit();
+    var fixture: Fixture = .{ .session = &session };
+    defer if (fixture.result) |*batch| batch.deinit();
+    var reply = try session.prompt("active request", .{ .context = &fixture, .receive = Fixture.receive });
+    defer reply.deinit(t.allocator);
+    if (fixture.failure) |err| return err;
+    const drafts = fixture.result orelse return error.MissingQueueSnapshot;
+    try t.expectEqual(@as(usize, 2), drafts.steering.len);
+    try t.expectEqual(@as(usize, 0), drafts.follow_up.len);
+    try t.expectEqualStrings("plain first", drafts.steering[0]);
+    try t.expectEqualStrings("plain second", drafts.steering[1]);
+    try t.expectEqual(@as(usize, 5), reply.turns);
+    try t.expectEqual(@as(usize, 5), mock.index);
+    try t.expectEqual(@as(usize, 0), session.pending());
+    try t.expectEqual(@as(usize, 0), fixture.ownedBytes());
+    try t.expectEqualStrings("image-only kept", reply.final_text);
+}
+
+test "SDK queue inventory reports lane and attachment counts without taking drafts" {
+    const t = std.testing;
+    const Fixture = struct {
+        session: *AgentSession,
+        first_revision: u64,
+        observed: ?QueueInventory = null,
+        attempted: bool = false,
+        failure: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.kind != .user or self.attempted) return;
+            self.attempted = true;
+            self.record() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn record(self: *@This()) !void {
+            const image = "GIF89a0000";
+            try self.session.steer("plain steering");
+            try self.session.queueInput(.steer, .{ .text = "captioned image", .images = &.{image} });
+            try self.session.followUp("plain follow-up");
+            try self.session.queueInput(.followUp, .{ .images = &.{image} });
+            const full = self.session.inspectPendingQueue(self.first_revision) orelse return error.ExpectedQueueInventory;
+            try t.expectEqual(self.first_revision + 4, full.revision);
+            try t.expectEqual(@as(usize, 1), full.steering.text_only);
+            try t.expectEqual(@as(usize, 1), full.steering.with_attachments);
+            try t.expectEqual(@as(usize, 1), full.follow_up.text_only);
+            try t.expectEqual(@as(usize, 1), full.follow_up.with_attachments);
+            try t.expectEqual(@as(usize, 4), self.session.pending());
+            try t.expectError(error.AgentBusy, self.session.clearQueue());
+            try t.expect(self.session.inspectPendingQueue(full.revision) == null);
+            self.observed = full;
+        }
+    };
+
+    const responses =
+        \\[{"content":"current","expect":{"last_images":0,"last_contains":"active request"}},
+        \\ {"content":"steering text","expect":{"last_images":0,"last_contains":"plain steering"}},
+        \\ {"content":"steering image","expect":{"last_images":1,"last_contains":"captioned image"}},
+        \\ {"content":"follow-up text","expect":{"last_images":0,"last_contains":"plain follow-up"}},
+        \\ {"content":"follow-up image","expect":{"last_images":1}}]
+    ;
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator, responses);
+    defer mock.deinit(t.allocator);
+    var session = try createAgentSession(t.allocator, t.io, .{ .client = mock.client(), .allow_images = true, .stream = false });
+    defer session.deinit();
+
+    try t.expectError(error.TurnAlreadyFinished, session.steer("too early"));
+    const initial = session.inspectPendingQueue(null) orelse return error.ExpectedQueueInventory;
+    try t.expectEqual(@as(u64, 0), initial.revision);
+    try t.expectEqual(@as(usize, 0), initial.steering.text_only + initial.steering.with_attachments);
+    try t.expectEqual(@as(usize, 0), initial.follow_up.text_only + initial.follow_up.with_attachments);
+    try t.expect(session.inspectPendingQueue(initial.revision) == null);
+
+    var fixture: Fixture = .{ .session = &session, .first_revision = initial.revision };
+    var reply = try session.prompt("active request", .{ .context = &fixture, .receive = Fixture.receive });
+    defer reply.deinit(t.allocator);
+    if (fixture.failure) |err| return err;
+    const full = fixture.observed orelse return error.ExpectedQueueInventory;
+    const drained = session.inspectPendingQueue(full.revision) orelse return error.ExpectedQueueInventory;
+    try t.expect(drained.revision > full.revision);
+    try t.expectEqual(@as(usize, 0), drained.steering.text_only + drained.steering.with_attachments);
+    try t.expectEqual(@as(usize, 0), drained.follow_up.text_only + drained.follow_up.with_attachments);
+    try t.expectEqual(@as(usize, 5), mock.index);
+    try t.expectEqualStrings("follow-up image", reply.final_text);
+    try t.expect(session.inspectPendingQueue(drained.revision) == null);
+
+    const saturated: u64 = std.math.maxInt(u64);
+    session.queue.mu.lockUncancelable(session.io);
+    session.queue.revision = saturated;
+    session.queue.mu.unlock(session.io);
+    const still_reported = session.inspectPendingQueue(saturated) orelse return error.ExpectedQueueInventory;
+    try t.expectEqual(saturated, still_reported.revision);
+}
+
 test "SDK uses copied tier rates and reports opt-in retry facts" {
     const Fixture = struct {
         started: bool = false,
@@ -2316,6 +2941,219 @@ test "SDK uses copied tier rates and reports opt-in retry facts" {
     const cost = history.entries[1].usage.?.cost.?;
     try t.expect(cost.estimateSource.? == .local);
     try t.expectApproxEqAbs(@as(f64, 0.00022), cost.total, 1e-10);
+}
+
+test "SDK retains declared image estimates through owned reopen and replacement" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            const content = try gpa.dupe(u8, "fictional receipt");
+            errdefer gpa.free(content);
+            return .{
+                .content = content,
+                .tool_calls = try gpa.alloc(ai.ToolCall, 0),
+                .usage = .{ .input = 8, .output = 10, .imageOutput = 4, .reasoning = 3, .totalTokens = 18 },
+                .image_output_split = .{ .non_image_tokens = 6, .image_tokens = 4 },
+            };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const id = "image-price-sdk-fixture";
+    var writer = Fixture{};
+    const raw = captured: {
+        var first = try createAgentSession(a, t.io, .{
+            .client = writer.client(),
+            .directory = dir,
+            .cwd = dir,
+            .id = id,
+            .provider = "fixture",
+            .api = "mock",
+            .model = "priced",
+            .stream = false,
+            .cost = .{ .input = 2, .output = 3 },
+            .image_output_rate = .{ .usd_per_million_tokens = 7 },
+        });
+        defer first.deinit();
+        var reply = try first.prompt("write a fictional receipt", null);
+        defer reply.deinit(a);
+        try t.expectEqual(@as(usize, 1), writer.calls);
+        const leaf = std.fs.path.basename(first.state().session_file.?);
+        break :captured try tmp.dir.readFileAlloc(t.io, leaf, a, .limited(64 * 1024));
+    };
+    defer a.free(raw);
+    try t.expect(std.mem.indexOf(u8, raw, "\"image_output_split\"") == null);
+    try t.expect(std.mem.indexOf(u8, raw, "\"image_output_rate\"") == null);
+    try t.expect(std.mem.indexOf(u8, raw, "\"imageOutput\":4") != null);
+
+    var reader = Fixture{};
+    var reopened = try createAgentSession(a, t.io, .{
+        .client = reader.client(),
+        .directory = dir,
+        .cwd = dir,
+        .id = id,
+        .provider = "fixture",
+        .api = "mock",
+        .model = "priced",
+        .stream = false,
+        .cost = .{ .input = 101, .output = 103 },
+        .image_output_rate = .{ .usd_per_million_tokens = 107 },
+    });
+    defer reopened.deinit();
+    var history = try reopened.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(@as(usize, 2), history.entries.len);
+    const old = history.entries[1].usage.?.cost.?;
+    try t.expectApproxEqAbs(@as(f64, 46e-6), old.output, 1e-12);
+    try t.expectApproxEqAbs(@as(f64, 62e-6), old.total, 1e-12);
+    try t.expectEqual(.local, old.estimateSource.?);
+    try t.expect(!old.totalFromProvider);
+    const evidence = try reopened.usageEvidence();
+    try t.expectEqual(@as(usize, 1), evidence.eligible_entries);
+    try t.expectEqual(@as(?u64, 4), evidence.image_output.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 10), evidence.output.subtotal.tokens);
+    try t.expectEqual(@as(usize, 0), reader.calls);
+    const raw_after_read = try tmp.dir.readFileAlloc(t.io, std.fs.path.basename(reopened.state().session_file.?), a, .limited(64 * 1024));
+    defer a.free(raw_after_read);
+    try t.expectEqualStrings(raw, raw_after_read);
+
+    var exact: Model = .{
+        .client = reader.client(),
+        .provider = "fixture",
+        .api = "mock",
+        .model = "replacement",
+        .cost = .{ .input = 3, .output = 5 },
+        .image_output_rate = .{ .usd_per_million_tokens = 11 },
+    };
+    try reopened.setModel(exact);
+    exact.image_output_rate = null;
+    try t.expectEqual(@as(usize, 0), reader.calls);
+    var priced = try reopened.prompt("different declared rates", null);
+    defer priced.deinit(a);
+
+    exact.model = "unpriced";
+    try reopened.setModel(exact);
+    var unpriced = try reopened.prompt("no image rate", null);
+    defer unpriced.deinit(a);
+    var all = try reopened.getMessages(a);
+    defer all.deinit();
+    try t.expectEqual(@as(usize, 6), all.entries.len);
+    try t.expectEqualDeep(old, all.entries[1].usage.?.cost.?);
+    try t.expectApproxEqAbs(@as(f64, 98e-6), all.entries[3].usage.?.cost.?.total, 1e-12);
+    try t.expect(all.entries[5].usage.?.cost == null);
+    try t.expectEqual(@as(usize, 2), reader.calls);
+}
+
+test "SDK image pricing rejects incomplete replacements without reusing response splits" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const split: ?ImageOutputSplit = switch (self.calls) {
+                0, 4, 5 => .{ .non_image_tokens = 6, .image_tokens = 4 },
+                1 => null,
+                2 => .{ .non_image_tokens = 7, .image_tokens = 3 },
+                3 => .{ .non_image_tokens = 5, .image_tokens = 4 },
+                else => return error.UnexpectedRequest,
+            };
+            self.calls += 1;
+            const content = try gpa.dupe(u8, "fictional response");
+            errdefer gpa.free(content);
+            return .{
+                .content = content,
+                .tool_calls = try gpa.alloc(ai.ToolCall, 0),
+                .usage = .{ .input = 8, .output = 10, .imageOutput = 4, .reasoning = 3, .totalTokens = 18 },
+                .image_output_split = split,
+            };
+        }
+    };
+    var active = Fixture{};
+    var not_admitted = Fixture{};
+    const rate: ImageOutputRate = .{ .usd_per_million_tokens = 7 };
+    try t.expectError(error.InvalidModelCost, createAgentSession(a, t.io, .{
+        .client = not_admitted.client(),
+        .image_output_rate = rate,
+    }));
+
+    var session = try createAgentSession(a, t.io, .{
+        .client = active.client(),
+        .provider = "fixture",
+        .api = "mock",
+        .model = "priced",
+        .stream = false,
+        .cost = .{ .input = 2, .output = 3 },
+        .image_output_rate = rate,
+    });
+    defer session.deinit();
+    var first = try session.prompt("initial typed split", null);
+    defer first.deinit(a);
+    var before = try session.getMessages(a);
+    defer before.deinit();
+    const original = before.entries[1].usage.?.cost.?;
+    try t.expectApproxEqAbs(@as(f64, 46e-6), original.output, 1e-12);
+    try t.expectApproxEqAbs(@as(f64, 62e-6), original.total, 1e-12);
+    try t.expectEqual(.local, original.estimateSource.?);
+
+    const scoped: Model = .{ .client = active.client(), .provider = "fixture", .api = "mock", .model = "scoped" };
+    try session.setScopedModels(&.{scoped});
+    var invalid: Model = .{
+        .client = not_admitted.client(),
+        .provider = "fixture",
+        .api = "mock",
+        .model = "would-replace",
+        .image_output_rate = .{ .usd_per_million_tokens = 99 },
+    };
+    try t.expectError(error.InvalidModelCost, session.setScopedModels(&.{invalid}));
+    try t.expectEqual(@as(usize, 1), session.getScopedModels().len);
+    try t.expectEqualStrings("scoped", session.getScopedModels()[0].model);
+    try t.expectError(error.InvalidModelCost, session.setModel(invalid));
+    invalid.cost = .{ .input = 101, .output = 103 };
+    invalid.image_output_rate = .{ .usd_per_million_tokens = -1 };
+    try t.expectError(error.InvalidModelCost, session.setModel(invalid));
+    try t.expectEqualStrings("priced", session.currentModel().?.model);
+    try t.expectEqual(@as(usize, 1), active.calls);
+    try t.expectEqual(@as(usize, 0), not_admitted.calls);
+
+    for ([_][]const u8{ "split absent", "image count mismatch", "whole output mismatch", "fresh complete split" }) |prompt_text| {
+        var reply = try session.prompt(prompt_text, null);
+        defer reply.deinit(a);
+    }
+    const selected = (try session.cycleModel(.next)).?;
+    try t.expectEqualStrings("scoped", selected.model);
+    var unpriced = try session.prompt("explicitly unpriced replacement", null);
+    defer unpriced.deinit(a);
+
+    var all = try session.getMessages(a);
+    defer all.deinit();
+    try t.expectEqual(@as(usize, 12), all.entries.len);
+    try t.expectEqualDeep(original, all.entries[1].usage.?.cost.?);
+    for ([_]usize{ 3, 5, 7, 11 }) |index| {
+        try t.expectEqual(@as(?u64, 4), all.entries[index].usage.?.imageOutput);
+        try t.expect(all.entries[index].usage.?.cost == null);
+    }
+    try t.expectEqualStrings("priced", all.entries[9].model.?);
+    try t.expectEqualDeep(original, all.entries[9].usage.?.cost.?);
+    try t.expectEqualStrings("scoped", all.entries[11].model.?);
+    try t.expectEqual(@as(usize, 6), active.calls);
+    try t.expectEqual(@as(usize, 0), not_admitted.calls);
 }
 
 test "model changes are atomic, retain history, scope private replay and never widen grants" {
@@ -2479,6 +3317,65 @@ test "SDK lists only its saved project headers and returns an independent snapsh
     try t.expectEqual(0, mock.index);
 }
 
+test "SDK selects owned path-free saved headers and reports bounded incomplete snapshots" {
+    const t = std.testing;
+    const a = t.allocator;
+    var first_id = "alpha-one".*;
+    var first_name = "Shared title".*;
+    const saved_headers = [_]agent.session.SessionInfo{
+        .{ .path = "/fiction/never-open", .id = &first_id, .name = &first_name, .first_message = "only in a fictional transcript" },
+        .{ .path = "/fiction/malformed-id", .id = "not/a/session", .name = "Shared title" },
+        .{ .path = "/fiction/another-ignored-path", .id = "alpha-two", .name = "Shared title" },
+        .{ .path = "/fiction/case", .id = "case-lower", .name = "shared title" },
+        .{ .path = "/fiction/invalid-title", .id = "id-no-title", .name = "\x1bunsafe" },
+    };
+    const snapshot: SessionList = .{ .allocator = a, .entries = &saved_headers };
+    try t.expect(!@hasField(SelectedSessionHeader, "path"));
+    try t.expect(!@hasField(SelectedSessionHeader, "first_message"));
+
+    var bounded = try snapshot.selectHeaders(a, .{ .exact_title = "Shared title" }, 1);
+    defer bounded.deinit();
+    try t.expectEqual(@as(usize, 1), bounded.entries.len);
+    try t.expectEqual(@as(usize, 3), bounded.inspected);
+    try t.expectEqual(.result_limit, bounded.completion);
+
+    var lowercase = try snapshot.selectHeaders(a, .{ .exact_title = "shared title" }, 1);
+    defer lowercase.deinit();
+    try t.expectEqual(.complete, lowercase.completion);
+    try t.expectEqualStrings("case-lower", lowercase.entries[0].id);
+    var without_title = try snapshot.selectHeaders(a, .{ .exact_id = "id-no-title" }, 1);
+    defer without_title.deinit();
+    try t.expectEqual(.complete, without_title.completion);
+    try t.expectEqualStrings("id-no-title", without_title.entries[0].id);
+    try t.expect(without_title.entries[0].title == null);
+
+    var body_only = try snapshot.selectHeaders(a, .{ .exact_title = "only in a fictional transcript" }, 1);
+    defer body_only.deinit();
+    try t.expectEqual(@as(usize, 0), body_only.entries.len);
+    try t.expectEqual(@as(usize, saved_headers.len), body_only.inspected);
+    try t.expectEqual(.complete, body_only.completion);
+    try t.expectError(error.InvalidSessionId, snapshot.selectHeaders(a, .{ .exact_id = "../would-be-path" }, 1));
+    try t.expectError(error.InvalidSessionHeaderQuery, snapshot.selectHeaders(a, .{ .exact_title = "\x1b" }, 1));
+    try t.expectError(error.InvalidSessionHeaderLimit, snapshot.selectHeaders(a, .{ .exact_id = "alpha-one" }, 0));
+    try t.expectError(error.InvalidSessionHeaderLimit, snapshot.selectHeaders(a, .{ .exact_id = "alpha-one" }, max_snapshot_header_results + 1));
+
+    first_id[0] = 'x';
+    first_name[0] = 'x';
+    try t.expectEqualStrings("alpha-one", bounded.entries[0].id);
+    try t.expectEqualStrings("Shared title", bounded.entries[0].title.?);
+
+    const large = try a.alloc(agent.session.SessionInfo, max_snapshot_header_scan + 1);
+    defer a.free(large);
+    for (large) |*header| header.* = .{ .path = "/fiction/not-used", .id = "nonmatch", .name = "other" };
+    large[large.len - 1].id = "outside-scan";
+    const many: SessionList = .{ .allocator = a, .entries = large };
+    var incomplete = try many.selectHeaders(a, .{ .exact_id = "outside-scan" }, 1);
+    defer incomplete.deinit();
+    try t.expectEqual(@as(usize, 0), incomplete.entries.len);
+    try t.expectEqual(max_snapshot_header_scan, incomplete.inspected);
+    try t.expectEqual(.scan_limit, incomplete.completion);
+}
+
 test "SDK cancels exactly one retry, never broadens permission and recovers in the same history" {
     const t = std.testing;
     const a = t.allocator;
@@ -2624,6 +3521,100 @@ test "SDK ordered subscriptions support immediate removal, callback status and s
     try t.expectEqualStrings("fixture", s.state().model.?);
 }
 
+test "SDK controlled per-call listener can stop without interrupting other delivery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const LocalControlProbe = struct {
+        session: *AgentSession,
+        first_count: usize = 0,
+        second_count: usize = 0,
+        local_count: usize = 0,
+        legacy_count: usize = 0,
+        last_kind: ?agent.EventKind = null,
+        saw_order: bool = true,
+        stop_now: bool = true,
+        stop_position: usize = 0,
+        reentry_denied: bool = false,
+
+        fn first(raw: ?*anyopaque, event: Event) void {
+            const p: *@This() = @ptrCast(@alignCast(raw.?));
+            p.saw_order = p.saw_order and p.first_count == p.second_count;
+            p.first_count += 1;
+            p.last_kind = event.kind;
+        }
+
+        fn second(raw: ?*anyopaque, event: Event) void {
+            const p: *@This() = @ptrCast(@alignCast(raw.?));
+            p.second_count += 1;
+            p.saw_order = p.saw_order and p.first_count == p.second_count and p.last_kind == @as(?agent.EventKind, event.kind);
+        }
+
+        fn controlled(raw: ?*anyopaque, event: Event) PerCallListenerDecision {
+            const p: *@This() = @ptrCast(@alignCast(raw.?));
+            p.local_count += 1;
+            p.saw_order = p.saw_order and p.first_count == p.second_count and p.last_kind == @as(?agent.EventKind, event.kind);
+            if (!p.stop_now) return .continue_receiving;
+            p.stop_position = p.second_count;
+            if (p.session.promptInputWithListenerControl(.{ .text = "must not reenter" }, .{ .receive = noNestedEvents })) |reply| {
+                var unexpected = reply;
+                unexpected.deinit(t.allocator);
+            } else |err| {
+                p.reentry_denied = err == error.AgentBusy;
+            }
+            return .stop_receiving;
+        }
+
+        fn noNestedEvents(_: ?*anyopaque, _: Event) PerCallListenerDecision {
+            return .stop_receiving;
+        }
+
+        fn legacy(raw: ?*anyopaque, event: Event) void {
+            const p: *@This() = @ptrCast(@alignCast(raw.?));
+            p.legacy_count += 1;
+            p.saw_order = p.saw_order and p.first_count == p.second_count and p.last_kind == @as(?agent.EventKind, event.kind);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"first completed"},{"content":"second completed"},{"content":"legacy completed"}]
+    );
+    defer mock.deinit(a);
+    var s = try createAgentSession(a, t.io, .{ .client = mock.client(), .stream = false });
+    defer s.deinit();
+    var p = LocalControlProbe{ .session = &s };
+    const first = try s.subscribe(.{ .context = &p, .receive = LocalControlProbe.first });
+    const second = try s.subscribe(.{ .context = &p, .receive = LocalControlProbe.second });
+    const once = PerCallListener{ .context = &p, .receive = LocalControlProbe.controlled };
+
+    var stopped = try s.promptInputWithListenerControl(.{ .text = "locally mute after the first event" }, once);
+    defer stopped.deinit(a);
+    try t.expectEqualStrings("first completed", stopped.final_text);
+    try t.expectEqual(@as(usize, 1), p.local_count);
+    try t.expect(p.stop_position > 0 and p.second_count > p.stop_position and p.reentry_denied and p.saw_order);
+    try t.expect(!s.state().running);
+
+    p.stop_now = false;
+    const registered_before_next = p.second_count;
+    const local_before_next = p.local_count;
+    var next = try s.promptInputWithListenerControl(.{ .text = "a fresh local listener slot" }, once);
+    defer next.deinit(a);
+    try t.expectEqualStrings("second completed", next.final_text);
+    try t.expect(p.local_count > local_before_next);
+    try t.expectEqual(p.second_count - registered_before_next, p.local_count - local_before_next);
+
+    const registered_before_legacy = p.second_count;
+    const local_before_legacy = p.local_count;
+    var ordinary = try s.prompt("unchanged listener", .{ .context = &p, .receive = LocalControlProbe.legacy });
+    defer ordinary.deinit(a);
+    try t.expectEqualStrings("legacy completed", ordinary.final_text);
+    try t.expectEqual(local_before_legacy, p.local_count);
+    try t.expect(p.legacy_count > 0 and p.saw_order);
+    try t.expectEqual(p.second_count - registered_before_legacy, p.legacy_count);
+    try t.expectEqual(p.first_count, p.second_count);
+    try t.expectEqual(@as(usize, 3), mock.index);
+    try t.expect(s.unsubscribe(first) and s.unsubscribe(second));
+}
+
 test "SDK schema inspection respects grant narrowing and the listener limit is recoverable" {
     const t = std.testing;
     var mock = try ai.mock.MockModel.loadFromJson(t.allocator, "[]");
@@ -2744,6 +3735,119 @@ test "SDK scoped clients are copied atomically and cycle without requests or wid
     try t.expectEqualStrings("right", report.groups[1].model.?);
     try t.expect(!report.groups[0].totals.usageComplete);
     try t.expect(report.groups[1].totals.cost == .null);
+}
+
+test "SDK selects the exact registered client tuple without widening model or tool scope" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Busy = struct {
+        owner: *AgentSession,
+        attempted: bool = false,
+        blocked: bool = false,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.kind != .user or self.attempted) return;
+            self.attempted = true;
+            _ = self.owner.selectScopedModel(.{ .provider = "alpha", .api = "mock-a", .model = "shared" }) catch |err| {
+                self.blocked = err == error.AgentBusy;
+                return;
+            };
+        }
+    };
+    var initial = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"fictional unscoped reply","usage":{"input":1,"output":1},"expect":{"tools":["ls"]}}]
+    );
+    defer initial.deinit(a);
+    var target = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"fictional scoped reply","usage":{"input":2,"output":3},
+        \\  "expect":{"continuations":0,"tools":["ls"],"system_contains":"Thinking level: low."}}]
+    );
+    defer target.deinit(a);
+    var neighbour = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"must not select a neighboring identity"}]
+    );
+    defer neighbour.deinit(a);
+    var session = try createAgentSession(a, t.io, .{
+        .client = initial.client(),
+        .provider = "alpha",
+        .api = "mock-b",
+        .model = "shared",
+        .stream = false,
+        .tools = &.{ .ls, .read },
+        .thinking_level = "high",
+    });
+    defer session.deinit();
+    try session.setActiveTools(&.{.ls});
+    const wanted: ModelIdentity = .{ .provider = "alpha", .api = "mock-b", .model = "shared" };
+    try t.expectError(error.NoScopedModels, session.selectScopedModel(wanted));
+    var first = try session.prompt("before explicit registration", null);
+    defer first.deinit(a);
+    try t.expectEqualStrings("fictional unscoped reply", first.final_text);
+    session.store.session.entries.items[1].continuation = try a.dupe(u8, "fictional opaque continuation");
+
+    var selected_id = "shared".*;
+    var selected_api = "mock-b".*;
+    var selections = [_]ThinkingLevel{ .low, .high };
+    const left: Model = .{ .client = neighbour.client(), .provider = "alpha", .api = "mock-a", .model = "shared" };
+    const right: Model = .{ .client = neighbour.client(), .provider = "beta", .api = "mock-b", .model = "shared" };
+    const middle: Model = .{
+        .client = target.client(),
+        .provider = "alpha",
+        .api = &selected_api,
+        .model = &selected_id,
+        .cost = .{ .input = 4, .output = 5 },
+        .model_window = 4096,
+        .thinking_level = "low",
+        .declared_thinking_levels = &selections,
+    };
+    try session.setScopedModels(&.{ left, middle, right });
+    @memset(&selected_id, 'x');
+    @memset(&selected_api, 'x');
+    selections[0] = .off;
+    for ([_]ModelIdentity{
+        .{ .provider = "ALPHA", .api = "mock-b", .model = "shared" },
+        .{ .provider = "beta", .api = "mock-a", .model = "shared" },
+        .{ .provider = "alpha", .api = "mock-b", .model = "shared:high" },
+        .{ .provider = "alpha", .api = "mock-b", .model = "alpha/shared" },
+    }) |refused| try t.expectError(error.UnknownScopedModel, session.selectScopedModel(refused));
+    try t.expect(wanted.eql(session.currentModel().?));
+    try t.expectEqualStrings("high", session.state().thinking_level);
+    try t.expect(session.store.session.entries.items[1].continuation != null);
+    try t.expectEqual(@as(usize, 0), target.index + neighbour.index);
+
+    const active = try session.selectScopedModel(wanted);
+    try t.expect(active.eql(wanted));
+    try t.expect(session.store.session.entries.items[1].continuation == null);
+    try t.expectEqualStrings("low", session.state().thinking_level);
+    try t.expectEqual(@as(?usize, 4096), (try session.contextUsage()).contextWindow);
+    try t.expectEqualSlices(ThinkingLevel, &.{ .low, .high }, session.getDeclaredThinkingLevels().?);
+    try t.expectEqual(@as(usize, 0), target.index + neighbour.index);
+    try t.expectEqual(@as(usize, 2), session.getGrantedTools().count());
+    try t.expectEqual(@as(usize, 1), session.getActiveTools().count());
+    try t.expect(session.getActiveTools().contains(.ls));
+
+    var busy: Busy = .{ .owner = &session };
+    var second = try session.prompt("after exact registered selection", .{ .context = &busy, .receive = Busy.receive });
+    defer second.deinit(a);
+    try t.expect(busy.attempted and busy.blocked);
+    try t.expectEqualStrings("fictional scoped reply", second.final_text);
+    try t.expectEqual(@as(usize, 1), initial.index);
+    try t.expectEqual(@as(usize, 1), target.index);
+    try t.expectEqual(@as(usize, 0), neighbour.index);
+    try session.setScopedModels(&.{});
+    try t.expectError(error.NoScopedModels, session.selectScopedModel(wanted));
+    try t.expect(active.eql(session.currentModel().?));
+    try t.expectEqualSlices(ThinkingLevel, &.{ .low, .high }, session.getDeclaredThinkingLevels().?);
+    var history = try session.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(@as(usize, 4), history.entries.len);
+    try t.expectEqual(@as(u64, 1), history.entries[1].usage.?.input);
+    try t.expectEqual(@as(u64, 1), history.entries[1].usage.?.output);
+    try t.expect(history.entries[1].usage.?.cost == null);
+    const charge = history.entries[3].usage.?.cost.?;
+    try t.expectEqual(.local, charge.estimateSource.?);
+    try t.expectApproxEqAbs(@as(f64, 23e-6), charge.total, 1e-12);
 }
 
 test "explicit replacement evicts opaque continuation data even for identical model names" {
@@ -3311,6 +4415,175 @@ test "SDK active usage evidence is idle-only and does not dispatch or save" {
     try t.expectEqualStrings(before, after);
     try t.expectEqual(@as(usize, 0), mock.index);
     try t.expect(live.store.path == null and !stored.dirty);
+}
+
+test "SDK reads an inactive branch's original usage without switching its live session" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "explicit-branch-usage" });
+    defer live.deinit();
+    const stored = &live.store.session;
+
+    const common = try stored.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "", .usage = .{ .input = 2, .output = 3, .reasoning = 0 } });
+    const active = try stored.append(.{ .id = "", .parent_id = common, .role = "tool", .content = "", .usage = .{ .input = 5, .output = 1 } });
+    const sibling = try stored.append(.{ .id = "", .parent_id = common, .role = "assistant", .content = "", .usage = .{ .input = 14, .output = 2 } });
+    const with_missing = try stored.appendMessage(sibling, "assistant", "", null, null);
+    try stored.setTip(active);
+    stored.dirty = false;
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+    const original_next = stored.next_seq;
+    const initial_active = try live.activeUsageEvidence();
+    const initial_retained = try live.usageEvidence();
+
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        try t.expectError(error.AgentBusy, live.branchUsageEvidence(.{ .entry = with_missing }));
+        try t.expectError(error.AgentBusy, live.branchUsageEvidence(.empty_root));
+    }
+    try t.expectError(error.UnknownEntry, live.branchUsageEvidence(.{ .entry = "absent" }));
+    try t.expectError(error.UnknownEntry, live.branchUsageEvidence(.{ .entry = "" }));
+
+    const empty = try live.branchUsageEvidence(.empty_root);
+    try t.expectEqual(@as(usize, 0), empty.eligible_entries);
+    try t.expect(empty.input.subtotal.tokens == null);
+    try t.expectEqual(.unavailable, empty.input.subtotal.source);
+    const alternative = try live.branchUsageEvidence(.{ .entry = with_missing });
+    try t.expectEqual(@as(usize, 3), alternative.eligible_entries);
+    try t.expectEqual(@as(usize, 2), alternative.usage_entries);
+    try t.expectEqual(@as(?u64, 16), alternative.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 5), alternative.output.subtotal.tokens);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 0 }, alternative.reasoning.subtotal);
+    try t.expect(!alternative.input.complete);
+    try t.expectEqual(@as(?u64, 7), initial_active.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 21), initial_retained.input.subtotal.tokens);
+    try t.expectEqualDeep(initial_active, try live.branchUsageEvidence(.{ .entry = active }));
+    try t.expectEqualDeep(initial_active, try live.activeUsageEvidence());
+    try t.expectEqualDeep(initial_retained, try live.usageEvidence());
+    try t.expectEqualStrings(active, live.state().active_leaf.?);
+    try t.expectEqual(original_next, stored.next_seq);
+    try t.expect(live.store.path == null and !stored.dirty);
+    try t.expectEqual(@as(usize, 0), mock.index);
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+}
+
+test "SDK reads bounded owned branch links without reading payloads or moving the tip" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "branch-links-fixture" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const ample: BranchLinkPage.Limits = .{ .max_rows = 8, .max_identifier_bytes = 32 };
+
+    var empty = try live.getBranchLinks(a, .current, ample);
+    defer empty.deinit();
+    try t.expectEqual(.empty_root, empty.completion);
+    try t.expect(empty.links.len == 0 and empty.next_entry_id == null);
+    try t.expectError(error.UnknownEntry, live.getBranchLinks(a, .{ .entry = "missing" }, ample));
+
+    const common = try stored.appendMessage(null, "user", "fictional ancestor payload", null, null);
+    const active = try stored.appendMessage(common, "assistant", "fictional active sibling", null, null);
+    const other = try stored.appendMessage(common, "assistant", "fictional hidden sibling", null, null);
+    const leaf = try stored.appendMessage(other, "user", "fictional branch payload", null, null);
+    try stored.setTip(active);
+    stored.dirty = false;
+
+    var current = try live.getBranchLinks(a, .current, ample);
+    defer current.deinit();
+    try t.expectEqual(.complete, current.completion);
+    try t.expectEqual(@as(usize, 2), current.links.len);
+    try t.expectEqualStrings(active, current.links[0].id);
+    try t.expectEqualStrings(common, current.links[0].parent_id.?);
+
+    var capped = try live.getBranchLinks(a, .{ .entry = leaf }, .{ .max_rows = 1, .max_identifier_bytes = 32 });
+    defer capped.deinit();
+    try t.expectEqual(.row_limit, capped.completion);
+    try t.expectEqual(@as(usize, 1), capped.links.len);
+    try t.expectEqualStrings(leaf, capped.links[0].id);
+    try t.expectEqualStrings(other, capped.links[0].parent_id.?);
+    try t.expectEqualStrings(other, capped.next_entry_id.?);
+    const stored_leaf = &stored.entries.items[stored.index.get(leaf).?];
+    try t.expect(capped.links[0].id.ptr != stored_leaf.id.ptr);
+    try t.expect(capped.links[0].parent_id.?.ptr != stored_leaf.parent_id.?.ptr);
+    try t.expect(capped.next_entry_id.?.ptr != other.ptr);
+
+    var continuation = try live.getBranchLinks(a, .{ .entry = capped.next_entry_id.? }, ample);
+    defer continuation.deinit();
+    try t.expectEqual(.complete, continuation.completion);
+    try t.expectEqual(@as(usize, 2), continuation.links.len);
+    try t.expectEqualStrings(other, continuation.links[0].id);
+    try t.expectEqualStrings(common, continuation.links[1].id);
+    try t.expect(continuation.links[1].parent_id == null and continuation.next_entry_id == null);
+
+    const first_page_bytes = leaf.len + 2 * other.len;
+    var byte_capped = try live.getBranchLinks(a, .{ .entry = leaf }, .{ .max_rows = 8, .max_identifier_bytes = first_page_bytes });
+    defer byte_capped.deinit();
+    try t.expectEqual(.identifier_byte_limit, byte_capped.completion);
+    try t.expectEqual(@as(usize, 1), byte_capped.links.len);
+    try t.expectEqual(first_page_bytes, byte_capped.links[0].id.len + byte_capped.links[0].parent_id.?.len + byte_capped.next_entry_id.?.len);
+    try t.expectError(error.BranchLinkIdentifierBudgetTooSmall, live.getBranchLinks(a, .{ .entry = leaf }, .{
+        .max_rows = 8,
+        .max_identifier_bytes = first_page_bytes - 1,
+    }));
+    try t.expectError(error.InvalidBranchLinkLimits, live.getBranchLinks(a, .current, .{
+        .max_rows = BranchLinkPage.maximum_rows + 1,
+        .max_identifier_bytes = 32,
+    }));
+    try t.expectError(error.InvalidBranchLinkLimits, live.getBranchLinks(a, .current, .{
+        .max_rows = 8,
+        .max_identifier_bytes = BranchLinkPage.maximum_identifier_bytes + 1,
+    }));
+    try t.expectError(error.InvalidBranchLinkId, live.getBranchLinks(a, .{ .entry = "../not-an-id" }, ample));
+
+    {
+        const real_parent = stored_leaf.parent_id;
+        defer {
+            stored_leaf.parent_id = real_parent;
+        }
+        stored_leaf.parent_id = leaf;
+        try t.expectError(error.InvalidSession, live.getBranchLinks(a, .{ .entry = leaf }, ample));
+        stored_leaf.parent_id = "not-indexed";
+        try t.expectError(error.InvalidSession, live.getBranchLinks(a, .{ .entry = leaf }, ample));
+    }
+    {
+        const position = stored.index.getPtr(other).?;
+        const valid_position = position.*;
+        defer {
+            position.* = valid_position;
+        }
+        position.* = stored.entries.items.len;
+        try t.expectError(error.InvalidSession, live.getBranchLinks(a, .{ .entry = leaf }, ample));
+        position.* = stored.index.get(common).?;
+        try t.expectError(error.InvalidSession, live.getBranchLinks(a, .{ .entry = leaf }, ample));
+    }
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        try t.expectError(error.AgentBusy, live.getBranchLinks(a, .current, ample));
+        try t.expectError(error.AgentBusy, live.getBranchLinks(a, .{ .entry = leaf }, ample));
+    }
+    try t.expectEqualStrings(active, live.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 4), stored.entries.items.len);
+    try t.expect(live.store.path == null and !stored.dirty);
+    try t.expectEqual(@as(usize, 0), mock.index);
+
+    try live.store.resetLeaf(t.io);
+    var selected_empty = try live.getBranchLinks(a, .current, ample);
+    defer selected_empty.deinit();
+    try t.expectEqual(.empty_root, selected_empty.completion);
+    try t.expect(selected_empty.links.len == 0 and selected_empty.next_entry_id == null);
+    try t.expectEqualStrings(leaf, capped.links[0].id);
 }
 
 test "SDK model context budgets are explicit, bounded, and not sticky" {
