@@ -52,6 +52,12 @@ pub const McpMigrationSource = mcp_config.MigrationSource;
 pub const McpMigrationSnapshot = mcp_config.MigrationSnapshot;
 pub const inspectMcpMigration = mcp_config.inspectMigration;
 
+/// Counts-only SDK observation of a stateless, explicitly allowed local
+/// MCP test service. It never executes a template, reads content or adds tools.
+pub const McpResourceTemplateProbe = mcp_config.ResourceTemplateProbe;
+pub const McpResourceTemplateSummary = mcp_config.ResourceTemplateSummary;
+pub const summarizeMcpResourceTemplates = mcp_config.summarizeResourceTemplates;
+
 /// Inert summary of one caller-supplied package.json. No path or registry.
 const packages = @import("coding_agent/packages.zig");
 pub const PackageManifestSummary = packages.ManifestSummary;

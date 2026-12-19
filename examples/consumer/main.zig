@@ -162,6 +162,20 @@ fn validateMcp(a: std.mem.Allocator) !void {
         result.servers[0].scope != .user) return error.McpConfigScope;
 }
 
+fn validateMcpTemplateAdmission(a: std.mem.Allocator) !void {
+    const data =
+        \\{"mcpServers":{"owned":{"url":"http://127.0.0.1:8034/mcp","headers":{"X-Private":"fictional-not-sent"}}}}
+    ;
+    // A deliberately nonfunctional I/O backend makes the archived negative
+    // witness incapable of connecting, even if the admission gate regresses.
+    const target: sdk.McpResourceTemplateProbe = .{ .configuration = data, .name = "owned", .port = 8034 };
+    if (sdk.summarizeMcpResourceTemplates(a, std.Io.failing, target)) |_| {
+        return error.UnexpectedTemplateAdmission;
+    } else |err| {
+        if (err != error.McpProbeNotPermitted) return err;
+    }
+}
+
 fn validatePackage(a: std.mem.Allocator) !void {
     const fixture = "{\"name\":\"inert\",\"scripts\":{\"install\":\"NEVER-RUN\"},\"pi\":{\"prompts\":[]}}";
     var input = fixture.*;
@@ -297,6 +311,7 @@ pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
     try validateMigration(init.gpa);
     try validateMcp(init.gpa);
+    try validateMcpTemplateAdmission(init.gpa);
     try validatePassivePreflights(init.gpa);
     try validatePackage(init.gpa);
     try NativeHook.verify(init);
