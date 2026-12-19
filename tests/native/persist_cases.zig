@@ -20,10 +20,15 @@ pub const cases = .{
     .{ "test_native_backup_restores_all_branches_and_exact_id_without_clobbering", backup },
     .{ "test_foreign_import_preserves_id_but_never_adopts_execution_directory", foreign },
     .{ "test_tree_new_resume_and_clone", cloneTree },
+    .{ "test_session_clone_active_repl_does_not_duplicate_inactive_siblings", cloneActive },
     .{ "test_session_parent_is_metadata_not_an_open_or_share_instruction", parentMeta },
     .{ "test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive", trimmedNames },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
+    .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
+    .{ "test_session_fork_project_native_copy_uses_current_directory", forkProject },
+    .{ "test_session_fork_project_foreign_copy_remains_read_only_at_source", forkForeignProject },
+    .{ "test_session_fork_project_exact_id_does_not_cross_projects", exactProjectIdentity },
     .{ "test_typed_rpc_recovery_no_silent_success", recover },
     .{ "test_rpc_first_rejected_input_leaves_no_session_file", firstRejected },
 };
@@ -137,6 +142,107 @@ fn continueFork(ctx: *Case) !void {
     try eql("child", try text(result[result.len - 2], "content"));
 }
 
+fn forkProject(ctx: *Case) !void {
+    try ctx.makeDir("source-project");
+    try ctx.makeDir("current-project");
+    _ = try ctx.pi(&.{ "-i", "--session-id", "original" }, .{
+        .cwd = "source-project",
+        .input = "root question\nselected branch\n/label m3 keeps-label\n/tree m2\nother branch\n/tree m4\n/quit\n",
+    });
+    const source = try sole(ctx, "sessions");
+    const source_path = try ctx.path(source);
+    const bytes = try ctx.read(source);
+    const before = try ctx.jsonLines(bytes);
+    try expect(before.len == 7);
+    try eql(try ctx.path("source-project"), try text(before[0], "cwd"));
+    try eql("m4", try text(before[0], "tipId"));
+
+    try ctx.answersValue(.{.{ .content = "new project output", .expect = .{ .message_count = 6 } }});
+    _ = try ctx.pi(&.{ "--fork", source_path, "--session-id", "local-copy", "-p", "new project turn" }, .{ .cwd = "current-project" });
+    const fork = try onlyOther(try ctx.sessionFiles(), &.{source});
+    const after = try ctx.jsonLines(try ctx.read(fork));
+    try expect(after.len == before.len + 2);
+    try eql("local-copy", try text(after[0], "id"));
+    try eql(try ctx.path("current-project"), try text(after[0], "cwd"));
+    try eql(source_path, try text(after[0], "parentSession"));
+    try eql("m8", try text(after[0], "tipId"));
+    try equalRows(before[1..], after[1..before.len]);
+    try eql("m4", try text(after[before.len], "parentId"));
+    try eql("new project turn", try text(after[before.len], "content"));
+    try eql("new project output", try text(after[before.len + 1], "content"));
+
+    const listing = try ctx.pi(&.{ "--list-sessions", "--mode", "json" }, .{ .cwd = "current-project", .mock = false });
+    const rows = try ctx.jsonLines(listing.stdout);
+    try expect(rows.len == 1);
+    try eql("local-copy", try text(rows[0], "id"));
+    _ = try ctx.pi(&.{ "--continue", "--export", "latest.jsonl" }, .{ .cwd = "current-project", .mock = false });
+    const exported = try ctx.read("current-project/latest.jsonl");
+    try has(exported, "selected branch");
+    try has(exported, "new project output");
+    try not(exported, "other branch");
+    try not(exported, "parentSession");
+
+    _ = try ctx.pi(&.{ "--fork", source_path, "--session-leaf", "m6", "--session-id", "local-leaf", "-p", "picked leaf" }, .{ .cwd = "current-project" });
+    const slice = try onlyOther(try ctx.sessionFiles(), &.{ source, fork });
+    const selected = try ctx.jsonLines(try ctx.read(slice));
+    try expect(selected.len == 7);
+    try eql(try ctx.path("current-project"), try text(selected[0], "cwd"));
+    try eql(source_path, try text(selected[0], "parentSession"));
+    try equalRows(before[1..3], selected[1..3]);
+    try equalRows(before[5..7], selected[3..5]);
+    try eql("m6", try text(selected[5], "parentId"));
+    try eql(bytes, try ctx.read(source));
+}
+
+fn forkForeignProject(ctx: *Case) !void {
+    const archive = "foreign.jsonl";
+    const source =
+        \\{"type":"session","version":3,"cwd":"unavailable-archived-location","id":"upstream-id","timestamp":"2026-05-01T00:00:00.000Z"}
+        \\{"type":"message","id":"a1","parentId":null,"timestamp":"2026-05-01T00:00:01.000Z","message":{"role":"user","content":"preserved original text"}}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.makeDir("launch-project");
+    const path = try ctx.path(archive);
+    _ = try ctx.pi(&.{ "--fork", path, "--session-id", "from-upstream", "--read-only", "-p", "continuation" }, .{ .cwd = "launch-project" });
+    const copy = try sole(ctx, "sessions");
+    const rows = try ctx.jsonLines(try ctx.read(copy));
+    try expect(rows.len >= 4);
+    try eql("from-upstream", try text(rows[0], "id"));
+    try eql(try ctx.path("launch-project"), try text(rows[0], "cwd"));
+    try eql(path, try text(rows[0], "parentSession"));
+    try eql("a1", try text(rows[1], "id"));
+    try eql("preserved original text", try text(rows[1], "content"));
+    try eql("a1", try text(rows[2], "parentId"));
+    const listing = try ctx.pi(&.{ "--list-sessions", "--mode", "json" }, .{ .cwd = "launch-project", .mock = false });
+    try eql("from-upstream", try text(try ctx.parse(listing.stdout), "id"));
+    try eql(source, try ctx.read(archive));
+    try expect(!(try ctx.exists("unavailable-archived-location")));
+}
+
+fn exactProjectIdentity(ctx: *Case) !void {
+    try ctx.makeDir("one");
+    try ctx.makeDir("two");
+    _ = try ctx.pi(&.{ "--session-id", "project-key", "-p", "original turn" }, .{ .cwd = "one" });
+    const path = try sole(ctx, "sessions");
+    const before = try ctx.read(path);
+    const conflict = try ctx.pi(&.{ "--session-id", "project-key", "-p", "not opened" }, .{ .cwd = "two", .success = false });
+    try has(conflict.stderr, "SessionProjectMismatch");
+    try eql("", conflict.stdout);
+    try eql(path, try sole(ctx, "sessions"));
+    try eql(before, try ctx.read(path));
+
+    _ = try ctx.pi(&.{ "--session-id", "project-key", "-p", "original project's follow-up" }, .{ .cwd = "one" });
+    const owned = try ctx.read(path);
+    const rows = try ctx.jsonLines(owned);
+    try expect(rows.len == 5);
+    try eql("project-key", try text(rows[0], "id"));
+    try eql("original project's follow-up", try text(rows[3], "content"));
+    _ = try ctx.pi(&.{ "--session-id", "project-key", "--session-dir", try ctx.path("separate"), "-p", "independent turn" }, .{ .cwd = "two" });
+    try user(ctx, try sole(ctx, "separate"), "independent turn");
+    try eql(owned, try ctx.read(path));
+}
+
 fn equalRows(a: []const Json, b: []const Json) !void {
     try expect(a.len == b.len);
     for (a, b) |left, right| try expect(Case.jsonEqual(left, right));
@@ -201,7 +307,7 @@ fn foreign(ctx: *Case) !void {
 
 fn cloneTree(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--interactive", "--session", "source.jsonl" }, .{
-        .input = "first\nsecond\n/tree m2\n/fork\nthird\n/new\nfourth\n/resume source.jsonl\n/clone\n/name copy\n/quit\n",
+        .input = "first\nsecond\n/tree m2\n/fork\nthird\n/new\nfourth\n/resume source.jsonl\n/clone --all-branches\n/name copy\n/quit\n",
     });
     const source = try ctx.jsonLines(try ctx.read("source.jsonl"));
     try expect(source.len == 5);
@@ -226,6 +332,38 @@ fn cloneTree(ctx: *Case) !void {
         }
     }.less);
     try Case.expectStringList(&.{ "fourth", "second", "third" }, &observed);
+}
+
+fn cloneActive(ctx: *Case) !void {
+    const source = "active-source.jsonl";
+    _ = try ctx.pi(&.{ "-i", "--session", source }, .{
+        .input = "root turn\nold sibling\n/label m3 old-label\n/tree m2\nchosen branch\n/label m5 retained-label\n/quit\n",
+    });
+    const source_bytes = try ctx.read(source);
+    const original = try ctx.jsonLines(source_bytes);
+    try expect(original.len == 7);
+    const source_path = try ctx.path(source);
+    const copied = try ctx.pi(&.{ "-i", "--session", source_path }, .{
+        .input = "/clone --unknown\n/clone\n/labels\n/quit\n",
+    });
+    try has(copied.stdout, "Usage: /clone [--all-branches]");
+    try has(copied.stdout, "Session cloned.");
+    try has(copied.stdout, "retained-label");
+    try not(copied.stdout, "old-label");
+    const path = try sole(ctx, "sessions");
+    const copy = try ctx.jsonLines(try ctx.read(path));
+    try expect(copy.len == 5);
+    try expect(!Case.eql(try text(original[0], "id"), try text(copy[0], "id")));
+    try eql(source_path, try text(copy[0], "parentSession"));
+    try eql("m6", try text(copy[0], "tipId"));
+    try equalRows(original[1..3], copy[1..3]);
+    try equalRows(original[5..7], copy[3..5]);
+    try eql(source_bytes, try ctx.read(source));
+
+    const empty = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "/clone\n/session\n/quit\n" });
+    try has(empty.stdout, "No active branch to clone.");
+    try not(empty.stdout, "Session cloned.");
+    try eql(path, try sole(ctx, "sessions"));
 }
 
 fn responses(ctx: *Case, messages: []const u8, flags: []const []const u8, count: usize) ![]const Json {
@@ -356,6 +494,112 @@ fn sessionStateEvents(ctx: *Case) !void {
     const data = try Case.data(recovered[0]);
     try eql("第二", try text(data, "sessionName"));
     try std.testing.expectEqual(@as(i64, 0), try num(data, "messageCount"));
+}
+
+fn lifecycleTitles(ctx: *Case) !void {
+    const source = "title-source.jsonl";
+    const other = "title-other.jsonl";
+    _ = try ctx.pi(&.{ "--session", source, "--name", "Original title", "-p", "root text" }, .{});
+    _ = try ctx.pi(&.{ "--session", other, "--name", "Other title", "-p", "second source" }, .{});
+    const source_bytes = try ctx.read(source);
+    const other_bytes = try ctx.read(other);
+    const input =
+        \\{"type":"get_state","id":"start"}
+        \\{"type":"fork","entryId":"m2","id":"assistant"}
+        \\{"type":"fork","entryId":"missing","id":"missing-entry"}
+        \\{"type":"switch_session","sessionPath":"missing.jsonl","id":"missing-file"}
+        \\{"type":"get_state","id":"unchanged"}
+        \\{"type":"clone","id":"clone"}
+        \\{"type":"fork","entryId":"m1","id":"fork-root"}
+        \\{"type":"get_state","id":"fork-head"}
+        \\{"type":"get_entries","id":"fork-entries"}
+        \\{"type":"new_session","parentSession":"bad\u0000parent","id":"bad-parent"}
+        \\{"type":"get_state","id":"unchanged-fork"}
+        \\{"type":"new_session","id":"clear"}
+        \\{"type":"get_state","id":"cleared"}
+        \\{"type":"clone","id":"empty-clone"}
+        \\{"type":"new_session","id":"still-empty"}
+        \\{"type":"switch_session","sessionPath":"title-other.jsonl","id":"switch"}
+        \\{"type":"get_state","id":"switched"}
+        \\{"type":"switch_session","sessionPath":"title-other.jsonl","id":"repeat"}
+        \\{"type":"switch_session","sessionPath":"title-source.jsonl","entryId":"missing","id":"bad-leaf"}
+        \\{"type":"switch_session","sessionPath":"title-source.jsonl","id":"restore"}
+        \\{"type":"get_state","id":"restored"}
+        \\
+    ;
+    const expected = [_]struct { id: []const u8, notice: ?[]const u8 = null, failure: ?[]const u8 = null }{
+        .{ .id = "start" },
+        .{ .id = "assistant", .failure = "ExpectedUserEntry" },
+        .{ .id = "missing-entry", .failure = "UnknownEntry" },
+        .{ .id = "missing-file", .failure = "FileNotFound" },
+        .{ .id = "unchanged" },
+        .{ .id = "clone" },
+        .{ .id = "fork-root" },
+        .{ .id = "fork-head" },
+        .{ .id = "fork-entries" },
+        .{ .id = "bad-parent", .failure = "InvalidParentSession" },
+        .{ .id = "unchanged-fork" },
+        .{ .id = "clear", .notice = "" },
+        .{ .id = "cleared" },
+        .{ .id = "empty-clone", .failure = "EmptySession" },
+        .{ .id = "still-empty" },
+        .{ .id = "switch", .notice = "Other title" },
+        .{ .id = "switched" },
+        .{ .id = "repeat" },
+        .{ .id = "bad-leaf", .failure = "UnknownEntry" },
+        .{ .id = "restore", .notice = "Original title" },
+        .{ .id = "restored" },
+    };
+    const plain = try ctx.rpc(input, &.{ "--session", source });
+    const events = try ctx.rpc(input, &.{ "--session", source, "--rpc-state-events" });
+    try expect(plain.len == expected.len);
+    try expect(events.len == expected.len + 3);
+    var position: usize = 0;
+    var reply: [expected.len]Json = undefined;
+    for (expected, plain, &reply) |item, default_row, *row| {
+        if (item.notice) |name| {
+            const notice = events[position];
+            try eql("session_info_changed", try text(notice, "type"));
+            if (name.len == 0) {
+                try expect(notice.object.count() == 1);
+                try expect(!notice.object.contains("name"));
+            } else {
+                try expect(notice.object.count() == 2);
+                try eql(name, try text(notice, "name"));
+            }
+            position += 1;
+        }
+        row.* = events[position];
+        position += 1;
+        for ([_]Json{ default_row, row.* }) |wire| {
+            try eql("response", try text(wire, "type"));
+            try eql(item.id, try text(wire, "id"));
+            try expect((try truth(wire, "success")) == (item.failure == null));
+            if (item.failure) |why| try eql(why, try text(wire, "error"));
+        }
+        if (item.failure == null and !Case.eql(try text(row.*, "command"), "get_state")) {
+            try expect(Case.jsonEqual(default_row, row.*));
+        }
+    }
+    try expect(position == events.len);
+    const start = try Case.data(reply[0]);
+    const unchanged = try Case.data(reply[4]);
+    try expect(Case.jsonEqual(start, unchanged));
+    const text_result = try Case.data(reply[6]);
+    try eql("root text", try text(text_result, "text"));
+    try expect(!try truth(text_result, "cancelled"));
+    const fresh = try Case.data(reply[7]);
+    try expect(!Case.eql(try text(start, "sessionId"), try text(fresh, "sessionId")));
+    try eql("Original title", try text(fresh, "sessionName"));
+    try expect(try num(fresh, "messageCount") == 0);
+    try expect(try Case.count(try Case.data(reply[8]), "entries") == 0);
+    try expect((try field(try Case.data(reply[8]), "leafId")) == .null);
+    try expect(Case.jsonEqual(fresh, try Case.data(reply[10])));
+    try expect(!(try Case.data(reply[12])).object.contains("sessionName"));
+    try eql("Other title", try text(try Case.data(reply[16]), "sessionName"));
+    try expect(Case.jsonEqual(start, try Case.data(reply[20])));
+    try eql(source_bytes, try ctx.read(source));
+    try eql(other_bytes, try ctx.read(other));
 }
 
 fn typed(ctx: *Case) !void {

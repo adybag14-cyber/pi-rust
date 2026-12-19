@@ -678,36 +678,13 @@ pub const Server = struct {
             const title = try session.displayName(try str(obj, "name"), false);
             const changed = !eq(title, sess.name);
             try self.store.rename(io, title);
-            if (self.state_events and changed) {
-                try send(io, .{ .type = "session_info_changed", .name = self.store.session.name });
-            }
+            if (self.state_events and changed) try self.publishSessionTitle();
             return req.ok({});
         }
-        if (eq(cmd, "new_session")) {
-            if (obj.object.contains("parentSession")) {
-                try self.store.switchTo(io, .{ .linked = .{ .cwd = self.live.cwd, .parent = try str(obj, "parentSession") } });
-                try self.store.save(io);
-            } else try self.store.switchTo(io, .{ .fresh = self.live.cwd });
-            return req.ok(.{ .cancelled = false });
-        }
-        if (eq(cmd, "switch_session")) {
-            try self.store.resumeAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
-            return req.ok(.{ .cancelled = false });
-        }
-        if (eq(cmd, "clone")) {
-            const id = sess.lastEntryId() orelse return error.EmptySession;
-            try self.store.switchTo(io, .{ .branch = id });
-            try self.store.save(io);
-            return req.ok(.{ .cancelled = false });
-        }
-        if (eq(cmd, "fork")) {
-            const e = sess.entry(try str(obj, "entryId")) orelse return error.UnknownEntry;
-            if (e.kind == .summary or !eq(e.role, "user")) return error.ExpectedUserEntry;
-            const text = try arena.dupe(u8, e.content);
-            try self.store.switchTo(io, .{ .branch = e.parent_id });
-            try self.store.save(io);
-            return req.ok(.{ .text = text, .cancelled = false });
-        }
+        if (eq(cmd, "new_session")) return self.sessionChange(arena, req, obj, .new);
+        if (eq(cmd, "switch_session")) return self.sessionChange(arena, req, obj, .resume_file);
+        if (eq(cmd, "clone")) return self.sessionChange(arena, req, obj, .clone);
+        if (eq(cmd, "fork")) return self.sessionChange(arena, req, obj, .fork);
         if (eq(cmd, "compact")) {
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
@@ -756,6 +733,40 @@ pub const Server = struct {
             return req.ok(.{ .path = path });
         }
         return error.UnsupportedCommand;
+    }
+
+    const SessionChange = enum { new, resume_file, clone, fork };
+
+    /// Typed session moves order a changed-title notice after a successful
+    /// commit and before the response, as the explicit rename command does.
+    /// With the default wire there are no additional frames.
+    fn sessionChange(self: *Server, arena: Allocator, req: Request, obj: Value, operation: SessionChange) !void {
+        const io = self.live.io;
+        const previous: []const u8 = if (self.state_events) try arena.dupe(u8, self.store.session.name) else "";
+        const draft: ?[]const u8 = switch (operation) {
+            .new => blk: {
+                if (obj.object.contains("parentSession")) {
+                    try self.store.switchTo(io, .{ .linked = .{ .cwd = self.live.cwd, .parent = try str(obj, "parentSession") } });
+                } else try self.store.switchTo(io, .{ .fresh = self.live.cwd });
+                break :blk null;
+            },
+            .resume_file => blk: {
+                try self.store.resumeAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
+                break :blk null;
+            },
+            .clone => blk: {
+                try self.store.switchTo(io, .clone_active);
+                break :blk null;
+            },
+            .fork => try self.store.forkBefore(io, arena, try str(obj, "entryId")),
+        };
+        if (self.state_events and !eq(previous, self.store.session.name)) try self.publishSessionTitle();
+        return req.ok(.{ .text = draft, .cancelled = false });
+    }
+
+    fn publishSessionTitle(self: *Server) !void {
+        const name = self.store.session.name;
+        try send(self.live.io, .{ .type = "session_info_changed", .name = if (name.len > 0) name else null });
     }
 
     /// Only command-side state is reported; no prompts, model details, provider
