@@ -791,15 +791,13 @@ fn start(init: std.process.Init) !void {
     }
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
-    const clear_shrinking_frame = fullscreen and
-        (settings.terminal_clear_on_shrink orelse std.mem.eql(u8, environ.get("PI_CLEAR_ON_SHRINK") orelse "", "1"));
+    var presentation = coding.settings.LocalPresentation.fromStartup(settings);
+    const clear_shrinking_frame_env = std.mem.eql(u8, environ.get("PI_CLEAR_ON_SHRINK") orelse "", "1");
     const local_mac_terminal = @import("builtin").os.tag == .macos and
         environ.get("SSH_CONNECTION") == null and environ.get("SSH_CLIENT") == null;
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
-    const final_diagrams = interactive_terminal and settings.markdown_mermaid_final;
-    const stream_diagrams = interactive_terminal and settings.markdown_mermaid_streaming;
     const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
     const terminal_links = interactive_terminal and tui.capabilities.links(
         if (settings.terminal_links_explicit) settings.terminal_links else null,
@@ -820,7 +818,7 @@ fn start(init: std.process.Init) !void {
     const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -856,7 +854,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled } else null }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -954,7 +952,7 @@ fn start(init: std.process.Init) !void {
                 defer attachment.clear(gpa);
                 var with_attachment = agent_cfg;
                 with_attachment.input_images = attachment.view();
-                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                 try store.save(io);
             } else {
                 try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
@@ -969,7 +967,7 @@ fn start(init: std.process.Init) !void {
                     defer gpa.free(held);
                     // The held text is data; never reparse a slash command
                     // or automatically replay an attempted provider message.
-                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                     try store.save(io);
                     try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
                 } else try tui.render.printLine(io, "No follow-up draft is queued.");
@@ -1000,6 +998,7 @@ fn start(init: std.process.Init) !void {
                 .trust_project = trust_project,
                 .live = &live,
                 .themes = &themes,
+                .local_presentation = if (local_fullscreen_terminal) &presentation else null,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
                 .transcript_scrollbar = settings.transcript_scrollbar,
@@ -1052,7 +1051,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         try store.save(io);
     }
 

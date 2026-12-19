@@ -25,6 +25,71 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
+/// Reloadable local presentation only. Never carries a provider, a path,
+/// terminal clipboard/image permission, tools or an endpoint.
+pub const LocalPresentation = struct {
+    pub const Escape = @import("../tui/editor.zig").DoubleEscapeAction;
+    pub const Mermaid = enum { off, final, streaming };
+
+    double_escape: Escape = .none,
+    clear_on_shrink: ?bool = null,
+    mermaid: Mermaid = .off,
+
+    pub fn fromStartup(s: Settings) LocalPresentation {
+        return .{
+            .double_escape = s.double_escape,
+            .clear_on_shrink = s.terminal_clear_on_shrink,
+            .mermaid = if (s.markdown_mermaid_final) .final else if (s.markdown_mermaid_streaming) .streaming else .off,
+        };
+    }
+
+    fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
+        var out = self;
+        if (obj.get("doubleEscapeAction")) |value| {
+            if (value != .string) return error.InvalidDoubleEscapeAction;
+            out.double_escape = std.meta.stringToEnum(Escape, value.string) orelse return error.InvalidDoubleEscapeAction;
+        }
+        if (obj.get("terminal")) |terminal| {
+            if (terminal == .object) if (terminal.object.get("clearOnShrink")) |value| {
+                if (value != .bool) return error.InvalidTerminalClearOnShrink;
+                out.clear_on_shrink = value.bool;
+            };
+        }
+        if (obj.get("markdown")) |markdown| {
+            if (markdown == .object) if (markdown.object.get("mermaid")) |value| {
+                out.mermaid = if (value == .string and std.mem.eql(u8, value.string, "final"))
+                    .final
+                else if (value == .string and std.mem.eql(u8, value.string, "streaming"))
+                    .streaming
+                else
+                    .off;
+            };
+        }
+        return out;
+    }
+
+    /// Stage the exact owner-selected user profile only. A malformed or
+    /// nonordinary file refuses the reload; absence means defaults.
+    pub fn stage(gpa: Allocator, io: Io, user_dir: []const u8) !LocalPresentation {
+        const dir = Io.Dir.cwd().openDir(io, user_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return .{},
+            else => return err,
+        };
+        defer dir.close(io);
+        const raw = (@import("configured_files.zig").readOrdinaryChild(gpa, io, dir, "settings.json", 1024 * 1024, false) catch |err| switch (err) {
+            error.ConfiguredResourceMissing => return .{},
+            else => return err,
+        }) orelse unreachable;
+        defer gpa.free(raw);
+        const bom = "\xef\xbb\xbf";
+        const document = if (std.mem.startsWith(u8, raw, bom)) raw[bom.len..] else raw;
+        const parsed = try std.json.parseFromSlice(Value, gpa, document, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidSettings;
+        return (LocalPresentation{}).merged(parsed.value.object);
+    }
+};
+
 /// Preferences for a future explicitly owned local image view. They do not
 /// control provider attachments, detect a terminal, or authorize escape bytes.
 pub const TerminalImageSettings = struct {
@@ -320,10 +385,13 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettings;
     const obj = parsed.value.object;
-    if (profile_deadline) if (obj.get("doubleEscapeAction")) |value| {
-        if (value != .string) return error.InvalidDoubleEscapeAction;
-        s.double_escape = std.meta.stringToEnum(@TypeOf(s.double_escape), value.string) orelse return error.InvalidDoubleEscapeAction;
-    };
+    if (profile_deadline) {
+        const presentation = try LocalPresentation.fromStartup(s.*).merged(obj);
+        s.double_escape = presentation.double_escape;
+        s.terminal_clear_on_shrink = presentation.clear_on_shrink;
+        s.markdown_mermaid_final = presentation.mermaid == .final;
+        s.markdown_mermaid_streaming = presentation.mermaid == .streaming;
+    }
     if (obj.get("fullscreenScrollbar")) |visibility| {
         if (visibility != .string) return error.InvalidFullscreenScrollbar;
         s.transcript_scrollbar = std.meta.stringToEnum(@TypeOf(s.transcript_scrollbar), visibility.string) orelse return error.InvalidFullscreenScrollbar;
@@ -368,10 +436,6 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
             if (profile_deadline) s.terminal_images = try s.terminal_images.layer(terminal.object);
-            if (profile_deadline) if (terminal.object.get("clearOnShrink")) |value| {
-                if (value != .bool) return error.InvalidTerminalClearOnShrink;
-                s.terminal_clear_on_shrink = value.bool;
-            };
             if (terminal.object.get("showTerminalProgress")) |value| {
                 if (value != .bool) return error.InvalidTerminalProgress;
                 s.terminal_progress = value.bool;
@@ -407,10 +471,6 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     }
     if (obj.get("markdown")) |markdown| {
         if (markdown == .object) {
-            if (profile_deadline) if (markdown.object.get("mermaid")) |value| {
-                s.markdown_mermaid_final = value == .string and std.mem.eql(u8, value.string, "final");
-                s.markdown_mermaid_streaming = value == .string and std.mem.eql(u8, value.string, "streaming");
-            };
             if (markdown.object.get("codeBlockIndent")) |value| {
                 if (value == .string) {
                     // A malformed display hint must not affect a working profile.
@@ -665,6 +725,33 @@ test "only an explicit user profile opts into native Mermaid text presentation" 
     try t.expect(settings.markdown_mermaid_streaming);
     try layer(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"off\"}}");
     try t.expect(!settings.markdown_mermaid_final and !settings.markdown_mermaid_streaming);
+}
+
+test "local presentation reload stages only approved scalar settings" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try t.expectEqual(LocalPresentation{}, try LocalPresentation.stage(a, io, root));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "\xef\xbb\xbf{\"doubleEscapeAction\":\"tree\",\"terminal\":{\"clearOnShrink\":true,\"images\":42},\"markdown\":{\"mermaid\":\"final\"},\"provider\":false,\"defaultTools\":\"irrelevant\"}",
+    });
+    const old = try LocalPresentation.stage(a, io, root);
+    try t.expectEqual(LocalPresentation{ .double_escape = .tree, .clear_on_shrink = true, .mermaid = .final }, old);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"doubleEscapeAction\":\"submit\",\"markdown\":{\"mermaid\":\"streaming\"}}",
+    });
+    try t.expectError(error.InvalidDoubleEscapeAction, LocalPresentation.stage(a, io, root));
+    try t.expectEqual(LocalPresentation.Mermaid.final, old.mermaid);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"terminal\":{\"clearOnShrink\":\"1\"}}" });
+    try t.expectError(error.InvalidTerminalClearOnShrink, LocalPresentation.stage(a, io, root));
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"markdown\":{\"mermaid\":\"streaming\"}}" });
+    try t.expectEqual(LocalPresentation{ .mermaid = .streaming }, try LocalPresentation.stage(a, io, root));
 }
 
 test "terminal image preferences are profile only and never infer capability" {

@@ -42,6 +42,7 @@ pub const cases = .{
     .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
     .{ "test_fullscreen_explicit_escape_interrupt_requires_a_complete_key_report", interruptEscape },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
+    .{ "test_local_fullscreen_reload_applies_profile_presentation_only_to_later_turns", reloadLocalPresentation },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
@@ -1932,6 +1933,41 @@ fn reloadAtomic(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "f9 -> /help"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "reloaded-custom"));
+}
+
+fn reloadLocalPresentation(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const initial = "{\"markdown\":{\"mermaid\":\"off\"}}";
+    const later = "{\"markdown\":{\"mermaid\":\"final\"}}";
+    try ctx.write("agent/settings.json", initial);
+    const before = "~~~mermaid\nflowchart LR\nA[Before] --> B[Plain]\n~~~\ninitial diagram done";
+    const after = "~~~mermaid\nflowchart LR\nA[After] --> B[Rendered]\n~~~\nlater diagram done";
+    const write = try std.json.Stringify.valueAlloc(ctx.a, .{ .tool_calls = .{
+        .{ .id = "only", .name = "write", .arguments = .{ .path = "agent/settings.json", .content = later } },
+    } }, .{});
+    const reply = [_]Case.Json{
+        try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{ .content = before }, .{})),
+        try ctx.parse(write),
+        try ctx.parse("{\"content\":\"owned fictional profile updated\"}"),
+        try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{ .content = after }, .{})),
+    };
+    try ctx.answersValue(reply);
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--tools", "write" },
+        .stages = &.{
+            .{ .keys = "first diagram\r" },
+            .{ .wait_for = .{ .saw = "initial diagram done" }, .keys = "edit the owned fixture\r" },
+            .{ .wait_for = .{ .saw = "owned fictional profile updated" }, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "last diagram\r" },
+            .{ .wait_for = .{ .saw = "later diagram done" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "A[Before] --> B[Plain]");
+    try Case.contains(output, "[After] --> [Rendered]");
+    try Case.absent(output, "A[After] --> B[Rendered]");
+    try std.testing.expectEqualStrings(later, try ctx.read("agent/settings.json"));
 }
 
 fn configuredTree(ctx: *Case) !void {

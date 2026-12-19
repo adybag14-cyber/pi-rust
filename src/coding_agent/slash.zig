@@ -38,6 +38,7 @@ pub const SlashContext = struct {
     /// When set, /model and /reload mutate live agent/client state for subsequent turns.
     live: ?*live_state.LiveState = null,
     themes: ?*theme.Snapshot = null,
+    local_presentation: ?*@import("settings.zig").LocalPresentation = null,
     mcp_disabled: bool = false,
     bindings: ?*@import("../tui/keys.zig").Bindings = null,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
@@ -363,9 +364,14 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             const bindings = if (ctx.bindings != null) try ctx.keybindings_source.load(ctx.gpa, ctx.io) else null;
             var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
             defer if (replacement) |*fresh| fresh.deinit();
+            const presentation = if (ctx.local_fullscreen and ctx.local_presentation != null)
+                (if (ctx.agent_dir) |dir| try @import("settings.zig").LocalPresentation.stage(ctx.gpa, ctx.io, dir) else null)
+            else
+                null;
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
             if (bindings) |map| ctx.bindings.?.* = map;
+            if (presentation) |profile| ctx.local_presentation.?.* = profile;
             if (replacement) |fresh| {
                 const old = ctx.themes.?;
                 old.deinit();
