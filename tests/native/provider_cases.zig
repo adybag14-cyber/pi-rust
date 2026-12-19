@@ -14,6 +14,9 @@ pub const cases = .{
     .{ "test_explicit_deepseek_text_route_confines_credentials_and_keeps_custom_catalogs", deepseekText },
     .{ "test_cerebras_and_nvidia_nim_routes_preserve_explicit_text_only_scope", hardwareTextRoutes },
     .{ "test_openrouter_scopes_credentials_and_preserves_full_vendor_model_id", openRouterTextRoute },
+    .{ "test_huggingface_text_route_preserves_routed_ids_and_token_scope", huggingFaceTextRoute },
+    .{ "test_fireworks_text_route_preserves_account_id_and_key_scope", fireworksTextRoute },
+    .{ "test_together_text_route_preserves_vendor_id_and_key_scope", togetherTextRoute },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -411,6 +414,21 @@ fn hardwareTextRoutes(ctx: *Case) !void {
 
 fn openRouterTextRoute(ctx: *Case) !void {
     try checkTextRoutes(ctx, &.{.{ .provider = "openrouter", .key = "OPENROUTER_API_KEY", .model = "openai/gpt-oss-20b" }});
+}
+
+fn huggingFaceTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "huggingface", .key = "HF_TOKEN", .model = "zai-org/GLM-5.3" },
+        .{ .provider = "huggingface", .key = "HF_TOKEN", .model = "google/gemma-4-31B-it:cerebras" },
+    });
+}
+
+fn fireworksTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "fireworks", .key = "FIREWORKS_API_KEY", .model = "accounts/fireworks/models/glm-5p3-flash" }});
+}
+
+fn togetherTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "together", .key = "TOGETHER_API_KEY", .model = "meta-models/Muse-Glimmer-30B" }});
 }
 
 fn xaiTextResponses(ctx: *Case) !void {

@@ -12,6 +12,9 @@ pub const Provider = enum {
     nvidia,
     openrouter,
     xai,
+    huggingface,
+    fireworks,
+    together,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -22,6 +25,9 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "nvidia")) return .nvidia;
         if (std.mem.eql(u8, s, "openrouter")) return .openrouter;
         if (std.mem.eql(u8, s, "xai")) return .xai;
+        if (std.mem.eql(u8, s, "huggingface")) return .huggingface;
+        if (std.mem.eql(u8, s, "fireworks")) return .fireworks;
+        if (std.mem.eql(u8, s, "together")) return .together;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -36,6 +42,9 @@ pub const Provider = enum {
             .nvidia => "nvidia",
             .openrouter => "openrouter",
             .xai => "xai",
+            .huggingface => "huggingface",
+            .fireworks => "fireworks",
+            .together => "together",
             .mock => "mock",
         };
     }
@@ -44,7 +53,7 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together => true,
             else => false,
         };
     }
@@ -91,6 +100,10 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .nvidia, .id = "meta/llama-3.1-8b-instruct", .display = "Llama 3.1 8B (NVIDIA NIM text route)" },
     .{ .provider = .openrouter, .id = "openai/gpt-oss-20b", .display = "GPT-OSS 20B (OpenRouter text route)" },
     .{ .provider = .xai, .id = "grok-4.7", .display = "Grok 4.7 (xAI text Responses route)" },
+    .{ .provider = .huggingface, .id = "zai-org/GLM-5.3", .display = "GLM 5.3 (Hugging Face text route)" },
+    .{ .provider = .fireworks, .id = "accounts/fireworks/models/glm-5p3-flash", .display = "GLM 5.3 Flash (Fireworks text route)" },
+    .{ .provider = .together, .id = "meta-models/Muse-Glimmer-30B", .display = "Muse Glimmer 30B (Together text route)" },
+    .{ .provider = .huggingface, .id = "google/gemma-4-31B-it:cerebras", .display = "Gemma 4 31B (Hugging Face routed text)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -108,6 +121,9 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .nvidia => environ.get(config.ENV_NVIDIA_KEY),
         .openrouter => environ.get(config.ENV_OPENROUTER_KEY),
         .xai => environ.get(config.ENV_XAI_KEY),
+        .huggingface => environ.get(config.ENV_HF_TOKEN),
+        .fireworks => environ.get(config.ENV_FIREWORKS_KEY),
+        .together => environ.get(config.ENV_TOGETHER_KEY),
         .mock => null,
     };
 }
@@ -136,6 +152,9 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .nvidia => "meta/llama-3.1-8b-instruct",
         .openrouter => "openai/gpt-oss-20b",
         .xai => "grok-4.7",
+        .huggingface => "zai-org/GLM-5.3",
+        .fireworks => "accounts/fireworks/models/glm-5p3-flash",
+        .together => "meta-models/Muse-Glimmer-30B",
         .mock => "mock",
     };
 }
@@ -150,6 +169,9 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .nvidia => "https://integrate.api.nvidia.com/v1",
         .openrouter => "https://openrouter.ai/api/v1",
         .xai => "https://api.x.ai/v1",
+        .huggingface => "https://router.huggingface.co/v1",
+        .fireworks => "https://api.fireworks.ai/inference/v1",
+        .together => "https://api.together.ai/v1",
         .mock => "",
     };
 }
@@ -222,4 +244,36 @@ test "OpenRouter and xAI use isolated keys and never implicitly select themselve
     try t.expect(Provider.xai.scopedTextResponses() and !Provider.xai.scopedTextChat());
     try t.expectEqualStrings("https://openrouter.ai/api/v1", defaultBaseUrl(.openrouter));
     try t.expectEqualStrings("https://api.x.ai/v1", defaultBaseUrl(.xai));
+}
+
+test "additional text routers never use generic credentials or select an ambient provider" {
+    const t = std.testing;
+    const spec = struct { provider: Provider, key: []const u8, base: []const u8 };
+    const routes = [_]spec{
+        .{ .provider = .huggingface, .key = config.ENV_HF_TOKEN, .base = "https://router.huggingface.co/v1" },
+        .{ .provider = .fireworks, .key = config.ENV_FIREWORKS_KEY, .base = "https://api.fireworks.ai/inference/v1" },
+        .{ .provider = .together, .key = config.ENV_TOGETHER_KEY, .base = "https://api.together.ai/v1" },
+    };
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "unrelated mock value");
+    try env.put(config.ENV_OPENAI_KEY, "unrelated OpenAI mock value");
+    for (routes) |route| {
+        try t.expectEqual(route.provider, Provider.fromString(route.provider.name()).?);
+        try t.expect(route.provider.scopedTextChat() and !route.provider.scopedTextResponses());
+        try t.expectEqualStrings(route.base, defaultBaseUrl(route.provider));
+        try t.expect(resolveApiKey(route.provider, null, &env) == null);
+        try env.put(route.key, "NOT-A-KEY");
+        try t.expectEqualStrings("NOT-A-KEY", resolveApiKey(route.provider, null, &env).?);
+        try t.expectEqualStrings("test-key", resolveApiKey(route.provider, "test-key", &env).?);
+        for (routes) |other| {
+            if (other.provider != route.provider) try t.expect(resolveApiKey(other.provider, null, &env) == null);
+        }
+        _ = env.swapRemove(route.key);
+
+        var only = std.process.Environ.Map.init(t.allocator);
+        defer only.deinit();
+        try only.put(route.key, "NOT-A-KEY");
+        try t.expectEqual(Provider.openai, resolveProvider(null, &only));
+    }
 }

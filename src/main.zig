@@ -328,7 +328,7 @@ fn start(init: std.process.Init) !void {
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
-        .deepseek, .cerebras, .nvidia, .openrouter => "openai-completions",
+        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together => "openai-completions",
         .xai => "openai-responses",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
@@ -398,6 +398,9 @@ fn start(init: std.process.Init) !void {
             .nvidia => config.ENV_NVIDIA_KEY,
             .openrouter => config.ENV_OPENROUTER_KEY,
             .xai => config.ENV_XAI_KEY,
+            .huggingface => config.ENV_HF_TOKEN,
+            .fireworks => config.ENV_FIREWORKS_KEY,
+            .together => config.ENV_TOGETHER_KEY,
             .mock => "PI_API_KEY",
         };
         if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
@@ -578,6 +581,12 @@ fn start(init: std.process.Init) !void {
                 "error: set OPENROUTER_API_KEY or --api-key to use the explicit OpenRouter text route."
             else if (provider == .xai)
                 "error: set XAI_API_KEY or --api-key to use the explicit xAI text route."
+            else if (provider == .huggingface)
+                "error: set HF_TOKEN or --api-key to use the explicit Hugging Face Inference Providers text route."
+            else if (provider == .fireworks)
+                "error: set FIREWORKS_API_KEY or --api-key to use the explicit Fireworks text route."
+            else if (provider == .together)
+                "error: set TOGETHER_API_KEY or --api-key to use the explicit Together text route."
             else
                 "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
             try tui.render.printLine(io, "See `pi --help`.");
