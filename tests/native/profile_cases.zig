@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
+    .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
@@ -131,6 +132,38 @@ fn configuredPrompts(ctx: *Case) !void {
     const only = (try Case.field(try Case.data(only_explicit[0]), "commands")).array.items;
     try std.testing.expectEqual(@as(usize, 1), only.len);
     try std.testing.expectEqualStrings("one-off", try Case.text(only[0], "name"));
+}
+
+fn configuredResourceDirectories(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write("agent/settings.json", "{\"prompts\":[\"selected\"],\"skills\":[\"training\"]}");
+    try ctx.write("agent/selected/zeta.md", "ZETA $1");
+    try ctx.write("agent/selected/alpha.md", "USER ALPHA $1");
+    try ctx.write("agent/selected/hidden/nested.md", "NOT SCANNED");
+    try ctx.write("agent/training/review/SKILL.md", "---\nname: chosen-review\n---\nOWNED REVIEW");
+    try ctx.write("agent/training/review/notes.md", "NOT AN EXTRA SKILL");
+    try ctx.write(".pi/settings.json", "{\"prompts\":[\"selected\"]}");
+    try ctx.write(".pi/selected/alpha.md", "PROJECT ALPHA $1");
+
+    const isolated = try ctx.rpc(commands, &.{ "--no-session", "--no-approve" });
+    const user = (try Case.field(try Case.data(isolated[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 3), user.len);
+    try std.testing.expectEqualStrings("skill:chosen-review", try Case.text(user[0], "name"));
+    try std.testing.expectEqualStrings("alpha", try Case.text(user[1], "name"));
+    try std.testing.expectEqualStrings("zeta", try Case.text(user[2], "name"));
+    try std.testing.expectEqualStrings("user", try Case.text(try Case.field(user[1], "sourceInfo"), "scope"));
+
+    const granted = try ctx.rpc(commands, &.{ "--no-session", "--approve" });
+    const both = (try Case.field(try Case.data(granted[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 3), both.len);
+    const alpha = (try ctx.pick(both, "name", "alpha"))[0];
+    try std.testing.expectEqualStrings("project", try Case.text(try Case.field(alpha, "sourceInfo"), "scope"));
+    _ = try ctx.pi(&.{ "--approve", "--session", "dir-resource.jsonl", "-p", "/alpha literal" }, .{});
+    const saved = try ctx.jsonLines(try ctx.read("dir-resource.jsonl"));
+    try std.testing.expectEqualStrings("PROJECT ALPHA literal", try Case.text(saved[1], "content"));
+
+    const disabled = try ctx.rpc(commands, &.{ "--no-session", "--approve", "--no-skills", "--no-prompt-templates" });
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(disabled[0]), "commands"));
 }
 
 fn localAuth(ctx: *Case, argv: []const []const u8, code: u8) ![]const u8 {
