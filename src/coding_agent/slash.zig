@@ -76,6 +76,8 @@ pub const SlashContext = struct {
     terminal_clipboard: bool = false,
     // Admitted by the launcher only; this is not permission to reveal data.
     local_fullscreen: bool = false,
+    // The same direct launcher also owns the current alternate buffer.
+    local_transcript_viewport: bool = false,
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
@@ -373,6 +375,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             \\  /tree-preview <entry-id> /tree-summary <entry-id> (local fullscreen choice for text)
             \\  /login <provider> <key> /logout [provider] /settings /trust /resume [id-or-path]
             \\  /session compact-preview [focus terms] (read-only local plan)
+            \\  /session browse-wrap (local fullscreen; Alt+Up/Down scroll the selected excerpt)
         );
         return .handled;
     }
@@ -403,7 +406,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "session")) {
-        if (std.mem.eql(u8, arg, "browse")) {
+        if (std.mem.eql(u8, arg, "browse") or std.mem.eql(u8, arg, "browse-wrap")) {
             try tui_render.printLine(ctx.io, "Transcript browser needs a fullscreen terminal. Use /session history here.");
             return .handled;
         }

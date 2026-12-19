@@ -63,7 +63,10 @@ jobs:
           guard_node_aliases "$PWD" check
           zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
           for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig; do
-            git cat-file blob "HEAD:$source" | cmp -s - "$source"
+            if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
+              printf 'SDK source differs from canonical Git blob: %s\n' "$source" >&2
+              exit 1
+            fi
           done
           printf '%s\n' 'SDK source matches canonical Git blobs'
           zig fmt --check src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig
