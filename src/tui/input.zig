@@ -83,6 +83,7 @@ pub const ExternalEditor = struct {
 pub const FullscreenOwnership = struct {
     screen: *bool,
     paste: *bool,
+    idle_resize: bool = false,
 };
 
 pub const ComposerJob = struct {
@@ -90,6 +91,11 @@ pub const ComposerJob = struct {
     keyboard: *Keyboard,
     raw: *bool,
     hidden: *bool,
+
+    pub fn ownsIdleResize(self: ComposerJob) bool {
+        return self.ownership.idle_resize and self.raw.* and
+            self.ownership.screen.* and self.ownership.paste.*;
+    }
 
     pub fn pause(self: ComposerJob, io: Io, software_caret: bool) !void {
         const terminal = @import("terminal.zig");

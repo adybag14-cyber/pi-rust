@@ -194,14 +194,96 @@ pub const Options = driving.Options;
 const Result = struct { output: []const u8, term: Term };
 
 pub fn run(ctx: *Case, options: Options) !Result {
-    return runMode(ctx, options, false);
+    return runMode(ctx, options, false, null);
 }
 
 pub fn runJobControl(ctx: *Case, options: Options) !Result {
-    return runMode(ctx, options, true);
+    return runMode(ctx, options, true, null);
 }
 
-fn runMode(ctx: *Case, options: Options, job: bool) !Result {
+pub const IdleComposerFrame = struct {
+    size: driving.Size,
+    repaint: []const u8,
+};
+
+const IdleComposer = struct {
+    initial_frame: []const u8,
+    frames: []const IdleComposerFrame,
+    index: usize = 0,
+    capture_start: ?usize = null,
+
+    fn complete(self: IdleComposer) bool {
+        return self.index == self.frames.len;
+    }
+
+    fn viewport(slave: c_int) !std.posix.winsize {
+        var measured = std.mem.zeroes(std.posix.winsize);
+        if (ioctl(slave, std.posix.T.IOCGWINSZ, &measured) != 0) return error.PtyIdleResizeQueryFailed;
+        return measured;
+    }
+
+    /// At the next input stage, apply real geometry but send no keys. Only
+    /// exact bytes emitted after that geometry acknowledgement can advance
+    /// this witness; a body found in the old capture cannot satisfy it.
+    fn step(self: *IdleComposer, slave: c_int, output: []const u8, prior_cursor: usize, onlcr: bool) !bool {
+        if (self.complete()) return true;
+        const next = self.frames[self.index];
+        if (self.capture_start == null) {
+            if (self.index == 0 and !std.mem.endsWith(u8, output[prior_cursor..], self.initial_frame)) return false;
+            const old = try viewport(slave);
+            if ((old.col == next.size.columns) == (old.row == next.size.rows))
+                return error.PtyIdleResizeMustChangeOneAxis;
+            const requested: std.posix.winsize = .{ .row = next.size.rows, .col = next.size.columns, .xpixel = 0, .ypixel = 0 };
+            if (ioctl(slave, set_winsize, &requested) != 0) return error.PtyResizeFailed;
+            const acknowledged = try viewport(slave);
+            if (acknowledged.col != requested.col or acknowledged.row != requested.row) return error.PtyIdleResizeNotAcknowledged;
+            self.capture_start = output.len;
+            return false;
+        }
+        const fresh = output[self.capture_start.?..];
+        var pos: usize = 0;
+        for (next.repaint) |byte| {
+            // Compare only the exact expected logical frame and the slave's
+            // known ONLCR translation. Do not strip arbitrary controls.
+            if (byte == '\n' and onlcr) {
+                if (pos == fresh.len) return false;
+                if (fresh[pos] != '\r') return error.PtyIdleRepaintDiffers;
+                pos += 1;
+            }
+            if (pos == fresh.len) return false;
+            if (fresh[pos] != byte) return error.PtyIdleRepaintDiffers;
+            pos += 1;
+        }
+        if (pos != fresh.len) return error.PtyIdleRepaintDiffers;
+        self.index += 1;
+        self.capture_start = null;
+        return self.complete();
+    }
+};
+
+/// Separate driver for one small owned composer fixture. Existing keyboard
+/// and Windows drivers continue to require a nonempty write for each stage.
+pub fn runIdleComposer(ctx: *Case, options: Options, initial_frame: []const u8, frames: []const IdleComposerFrame) !Result {
+    if (options.stages.len != 3 or options.keys.len != 0 or frames.len == 0 or
+        frames.len > 3 or initial_frame.len == 0 or initial_frame.len > 1024)
+        return error.InvalidIdleComposerFixture;
+    // This fixture waits for the complete software-caret prompt, not the
+    // legacy bare-prompt suffix. Its first key still requires actual raw mode.
+    const startup = options.stages[0].wait_for;
+    if (startup != .saw or startup.saw.len == 0 or startup.saw.len > 256) return error.InvalidIdleComposerFixture;
+    for (options.stages) |stage| {
+        if (stage.resize != null or stage.confirm_windows_resize or stage.release != null) return error.InvalidIdleComposerFixture;
+    }
+    for (frames) |frame| {
+        if (frame.size.columns < 8 or frame.size.columns > 200 or frame.size.rows < 2 or
+            frame.size.rows > 80 or frame.repaint.len == 0 or frame.repaint.len > 1024)
+            return error.InvalidIdleComposerFixture;
+    }
+    var idle: IdleComposer = .{ .initial_frame = initial_frame, .frames = frames };
+    return runMode(ctx, options, false, &idle);
+}
+
+fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Result {
     // XNU revokes the controlling tty when our session-leader supervisor
     // exits. The supervisor checks the exact saved settings while the tty is
     // still live, both at the real stop and after reaping Pi. Keep the outer
@@ -244,6 +326,17 @@ fn runMode(ctx: *Case, options: Options, job: bool) !Result {
             if (n > output_cap - output.items.len) return error.PtyTailLimit;
             try output.appendSlice(ctx.a, buf[0..n]);
         }
+        // Keep the next real input stage unstarted throughout the idle
+        // geometry changes and the full fresh-frame receipts.
+        if (idle) |witness| {
+            if (drive.index == 1 and !witness.complete()) {
+                if (!try isRaw(pty.slave.handle)) return error.PtyIdleComposerNotRaw;
+                if (!try witness.step(pty.slave.handle, output.items, drive.cursor, initial.oflag.OPOST and initial.oflag.ONLCR)) {
+                    if (chunk == null) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+                    continue;
+                }
+            }
+        }
         // The raw witness is required only when opening a prompt stage.
         // On Darwin the owned job can finish and revoke the tty between
         // the reap poll above and a redundant query after the last write.
@@ -253,6 +346,14 @@ fn runMode(ctx: *Case, options: Options, job: bool) !Result {
                 .saw => false,
             });
         const raw = if (!revokes_slave or needs_raw) try isRaw(pty.slave.handle) else false;
+        if (idle != null and drive.index == 0 and !drive.started) {
+            const startup = options.stages[0].wait_for.saw;
+            const view = output.items[drive.cursor..];
+            if (!raw or std.mem.indexOf(u8, view, "session entries") == null or !std.mem.endsWith(u8, view, startup)) {
+                if (chunk == null) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+                continue;
+            }
+        }
         const ready = drive.next(ctx.io, output.items, raw, false) catch |reason| {
             if (job and reason == error.PtyStepTimeout) {
                 // Report only fixed markers from the owned fake session, not
