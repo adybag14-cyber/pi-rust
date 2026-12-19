@@ -42,12 +42,16 @@ pub const Field = enum {
     block_images,
     branch_summary_reserve,
     branch_summary_prompt,
+    terminal_image_display,
+    terminal_image_protocol,
+    terminal_image_width,
 };
 
 pub const display_fields = std.meta.tags(Field)[0..@intFromEnum(Field.steer_policy)];
 pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..@intFromEnum(Field.resize_png)];
 pub const image_fields = std.meta.tags(Field)[@intFromEnum(Field.resize_png)..@intFromEnum(Field.branch_summary_reserve)];
-pub const branch_preview_fields = std.meta.tags(Field)[@intFromEnum(Field.branch_summary_reserve)..];
+pub const branch_preview_fields = std.meta.tags(Field)[@intFromEnum(Field.branch_summary_reserve)..@intFromEnum(Field.terminal_image_display)];
+pub const terminal_image_fields = std.meta.tags(Field)[@intFromEnum(Field.terminal_image_display)..];
 
 pub const Choice = struct {
     label: []const u8,
@@ -157,6 +161,15 @@ fn fieldSpec(comptime field: Field) Spec {
             inherit,
             .{ .label = "Ask before showing an excerpt", .value = .{ .bool = false } },
             .{ .label = "Skip the excerpt prompt and show no excerpt", .value = .{ .bool = true } },
+        } },
+        .terminal_image_display => .{ .label = "Inline images in a verified local view", .key = "showImages", .section = "terminal", .choices = &.{
+            inherit, .{ .label = "Allow in a verified local view", .value = .{ .bool = true } }, .{ .label = "Keep inline images off", .value = .{ .bool = false } },
+        } },
+        .terminal_image_protocol => .{ .label = "Inline image protocol preference", .key = "images", .section = "terminal", .choices = &.{
+            inherit, .{ .label = "Off", .value = .{ .bool = false } }, text("Automatic (text fallback)", "auto"), text("Kitty (verified local view only)", "kitty"),
+        } },
+        .terminal_image_width => .{ .label = "Maximum preferred inline image width", .key = "imageWidthCells", .section = "terminal", .choices = &.{
+            inherit, number("32 cells", 32), number("60 cells", 60), number("80 cells", 80), number("120 cells", 120),
         } },
     };
 }
@@ -534,6 +547,49 @@ test "local branch preview preferences are saved as individual confirmed policy 
     try t.expect(configured.branch_summary.skip_prompt);
     try t.expectEqual(@as(usize, 40), configured.compaction.reserve_tokens);
     try t.expectEqual(@as(i64, 31), (try parse(a, profile.original.?)).object.get("branchSummary").?.object.get("other").?.integer);
+}
+
+test "inline image profile choices preserve attachment and terminal sibling fields" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    const p = config.TerminalImageSettings;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"terminal\":{\"hyperlinks\":false,\"other\":31},\"images\":{\"blockImages\":true},\"branchSummary\":{\"reserveTokens\":40}}",
+    });
+    var profile = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 0), try profile.currentChoice(a, .terminal_image_protocol));
+    try t.expect(try profile.save(a, io, .terminal_image_display, 1));
+    profile = try Snapshot.open(a, io, root);
+    try t.expect(try profile.save(a, io, .terminal_image_protocol, 3));
+    profile = try Snapshot.open(a, io, root);
+    try t.expect(try profile.save(a, io, .terminal_image_width, 3));
+    profile = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 3), try profile.currentChoice(a, .terminal_image_protocol));
+    try t.expectEqual(@as(usize, 3), try profile.currentChoice(a, .terminal_image_width));
+    var selected = try config.parse(a, profile.original.?);
+    defer selected.deinit(a);
+    try t.expectEqual(p{ .show_images = true, .protocol = .kitty, .width_cells = 80 }, selected.terminal_images);
+    try t.expectEqual(@as(?usize, null), selected.terminal_images.kittyColumns(.regular_text, .kitty_direct_rgba, 80));
+    try t.expect(selected.block_images);
+    try t.expect(selected.terminal_links_explicit and !selected.terminal_links);
+    try t.expectEqual(@as(usize, 40), selected.branch_summary.reserve_tokens);
+    try t.expectEqual(@as(i64, 31), (try parse(a, profile.original.?)).object.get("terminal").?.object.get("other").?.integer);
+
+    try t.expect(try profile.save(a, io, .terminal_image_protocol, 0));
+    profile = try Snapshot.open(a, io, root);
+    var reset = try config.parse(a, profile.original.?);
+    defer reset.deinit(a);
+    try t.expectEqual(p{ .show_images = true, .protocol = .auto, .width_cells = 80 }, reset.terminal_images);
+    try t.expectEqual(@as(?usize, null), reset.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
 }
 
 test "confirmed Mermaid and image preferences preserve sibling leaves independently" {

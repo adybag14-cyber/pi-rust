@@ -323,6 +323,7 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
         "Current model",                              "Current ordered model cycle",       "Save thinking for the current model",
         "Reset saved thinking for the current model", "Startup color theme",               "Queue and local compaction policies",
         "Image attachment preferences",               "Local branch preview preferences", "Current default thinking guidance",
+        "Terminal image preferences",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
@@ -364,6 +365,10 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
         6 => return saveProfileDefaults(ctx, reader, a, profile.image_fields, "Image attachment defaults (user profile)"),
         7 => return saveProfileDefaults(ctx, reader, a, profile.branch_preview_fields, "Local branch preview defaults (user profile)"),
         8 => .{ .thinking = live.thinking orelse "off" },
+        9 => {
+            try render.printLine(ctx.io, "These preferences do not activate terminal graphics.");
+            return saveProfileDefaults(ctx, reader, a, profile.terminal_image_fields, "Terminal image preferences (user profile)");
+        },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
