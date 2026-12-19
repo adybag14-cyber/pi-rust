@@ -2228,6 +2228,7 @@ fn transcriptMotionAliases(ctx: *Case) !void {
         .session = archive,
         .flags = &.{ "--keybindings", "transcript-motion.json" },
         .timeout_ms = 16000,
+        .report_timeout_state = true,
         .stages = &.{
             .{ .resize = .{ .columns = 85, .rows = 12 }, .confirm_windows_resize = true, .keys = "/session browse\r" },
             .{ .wait_for = .{ .saw = "[1/16] Filter:" }, .keys = "\x1b[13~" },

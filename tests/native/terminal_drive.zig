@@ -24,6 +24,7 @@ pub const Options = struct {
     flags: []const []const u8 = &.{},
     timeout_ms: i64 = 8000,
     stage_timeout_ms: i64 = 5000,
+    report_timeout_state: bool = false,
 };
 
 pub const Drive = struct {
@@ -58,7 +59,13 @@ pub const Drive = struct {
 
     pub fn next(self: *Drive, io: Io, output: []const u8, raw: bool, windows: bool) !?[]const u8 {
         if (self.complete()) return null;
-        if (proc.expired(io, self.deadline)) return error.PtyStepTimeout;
+        if (proc.expired(io, self.deadline)) {
+            if (self.options.report_timeout_state) std.debug.print(
+                "PtyStepTimeout state: stage={d} cursor={d} captured={d} started={d} resized={d} offset={d}\n",
+                .{ self.index, self.cursor, output.len, @intFromBool(self.started), @intFromBool(self.resized), self.offset },
+            );
+            return error.PtyStepTimeout;
+        }
         const stage = self.current();
         if (self.started) return stage.keys[self.offset..];
         const view = output[self.cursor..];
