@@ -226,6 +226,82 @@ test "discover AGENTS and SYSTEM" {
     try std.testing.expect(std.mem.indexOf(u8, bundle.append_system, "append me") != null);
 }
 
+test "context disable skips profile and trusted ancestors but keeps system inputs" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const owned_io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(owned_io, &root_buf)];
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const cwd = try std.fs.path.join(a, &.{ root, "outer", "project" });
+
+    // A trusted walk can reach the filesystem root. Keep all real I/O in
+    // this fixture; no ancestor outside tmp gets even a metadata lookup.
+    const Owned = struct {
+        threadlocal var prefix: []const u8 = "";
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!std.mem.startsWith(u8, path, prefix) or opts.follow_symlinks) return error.FileNotFound;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!std.mem.startsWith(u8, path, prefix)) return error.FileNotFound;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+    Owned.prefix = try std.mem.concat(a, u8, &.{ root, std.fs.path.sep_str });
+    defer Owned.prefix = "";
+    var table = owned_io.vtable.*;
+    table.dirStatFile = Owned.stat;
+    table.dirOpenFile = Owned.open;
+    const io: Io = .{ .userdata = owned_io.userdata, .vtable = &table };
+
+    try tmp.dir.createDirPath(owned_io, "profile");
+    try tmp.dir.createDirPath(owned_io, "outer/project/.pi");
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "profile/AGENTS.override.md", .data = "\xef\xbb\xbfprofile override" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "profile/AGENTS.md", .data = "not the winner" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "profile/SYSTEM.md", .data = "profile system" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "profile/APPEND_SYSTEM.md", .data = "profile append" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/CLAUDE.md", .data = "outer fallback" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/project/AGENTS.md", .data = "project context" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/project/.pi/SYSTEM.md", .data = "project system" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/project/.pi/APPEND_SYSTEM.md", .data = "project append" });
+
+    var trusted = try discoverOptions(gpa, io, cwd, profile, true, true);
+    defer trusted.deinit(gpa);
+    try t.expectEqual(@as(usize, 3), trusted.files.len);
+    try t.expectEqualStrings("profile override", trusted.files[0].content);
+    try t.expectEqual(ContextKind.claude, trusted.files[1].kind);
+    try t.expectEqualStrings("outer fallback", trusted.files[1].content);
+    try t.expectEqualStrings("project context", trusted.files[2].content);
+    try t.expectEqualStrings("project system", trusted.system_override.?);
+
+    var untrusted = try discoverOptions(gpa, io, cwd, profile, false, true);
+    defer untrusted.deinit(gpa);
+    try t.expectEqual(@as(usize, 1), untrusted.files.len);
+    try t.expectEqualStrings("profile override", untrusted.files[0].content);
+    try t.expectEqualStrings("profile system", untrusted.system_override.?);
+    try t.expectEqualStrings("profile append", untrusted.append_system);
+
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "profile/AGENTS.override.md", .data = "invalid\x00profile" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/CLAUDE.md", .data = "invalid\x00outer" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/project/AGENTS.md", .data = "invalid\x00project" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/project/.pi/SYSTEM.md", .data = "updated project system" });
+    try t.expectError(error.InvalidContextEncoding, discoverOptions(gpa, io, cwd, profile, true, true));
+
+    var disabled = try discoverOptions(gpa, io, cwd, profile, true, false);
+    defer disabled.deinit(gpa);
+    try t.expectEqual(@as(usize, 0), disabled.files.len);
+    try t.expectEqualStrings("updated project system", disabled.system_override.?);
+    try t.expectEqualStrings("profile append\n\nproject append", disabled.append_system);
+}
+
 test "context override wins, BOM is stripped and prompt files require explicit syntax" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

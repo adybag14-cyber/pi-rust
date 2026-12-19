@@ -8,6 +8,7 @@ const url_data = "data:image/png;base64," ++ pixel;
 
 pub const cases = .{
     .{ "test_system_prompt_survives_reload_and_context_flag", contextFlags },
+    .{ "test_no_context_flags_keep_owned_system_and_append_on_reload_offline", contextFlagsOffline },
     .{ "test_system_file_inputs_reload_and_never_guess_literal_filenames", systemReload },
     .{ "test_explicit_output_ceiling_across_four_protocols", outputBudget },
     .{ "test_output_ceiling_recomputed_on_switch_and_not_raised_by_project", modelSwitch },
@@ -64,6 +65,55 @@ fn contextFlags(ctx: *Case) !void {
     try Case.absent(b, "user-system-token");
     for ([_][]const u8{ "override", "extra", "local-append-token", "auto-skill-token", "Thinking level: low" }) |token| try Case.contains(c, token);
     for ([_][]const u8{ "context-token", "manual-skill-token", "body-not-system-token", "local-system-token" }) |token| try Case.absent(c, token);
+}
+
+fn contextFlagsOffline(ctx: *Case) !void {
+    const Expect = struct { system_equals: []const u8, last_contains: []const u8 };
+    const Turn = struct { content: []const u8, expect: Expect };
+    const base = [_][]const u8{ "--no-session", "--no-tools", "--no-skills", "--thinking", "off" };
+    const cwd = "isolated/project";
+
+    try ctx.write("agent/AGENTS.override.md", "\xef\xbb\xbfprofile context");
+    try ctx.write("agent/AGENTS.md", "shadowed profile context");
+    try ctx.write("agent/SYSTEM.md", "profile instructions");
+    try ctx.write("agent/APPEND_SYSTEM.md", "profile append");
+    try ctx.write("isolated/CLAUDE.md", "would\x00fail if read");
+    try ctx.write("isolated/project/AGENTS.md", "would\x00fail if read");
+    try ctx.write("isolated/project/.pi/SYSTEM.md", "project instructions");
+    try ctx.write("isolated/project/.pi/APPEND_SYSTEM.md", "project append");
+    try ctx.write("isolated/project/exact-system.md", "explicit instructions");
+
+    // No approval: the profile override is real, but neither owned project
+    // canary is consulted. The mock compares all bytes, not a substring.
+    const profile_path = try std.fs.path.join(ctx.a, &.{ try ctx.path("agent"), "AGENTS.override.md" });
+    const normal = try std.fmt.allocPrint(ctx.a, "profile instructions\n\nprofile append\n\n# Project context files\n\n## {s}\n\nprofile context\n\n", .{profile_path});
+    try ctx.answersValue([_]Turn{.{ .content = "profile-control-ok", .expect = .{ .system_equals = normal, .last_contains = "profile-control" } }});
+    const original = try ctx.pi(&(base ++ [_][]const u8{ "-p", "profile-control" }), .{ .cwd = cwd });
+    try Case.contains(original.stdout, "profile-control-ok");
+
+    // Approved project SYSTEM and append still load. Profile and project
+    // context files deliberately fail decoding if the flag loses its effect.
+    try ctx.write("agent/AGENTS.override.md", "would\x00fail if read");
+    for ([_][]const u8{ "--no-context-files", "-nc" }) |flag| {
+        const common = try args(ctx, &.{ &base, &.{ "-i", "--approve", flag, "--append-system-prompt", "explicit append" } });
+        for ([_]bool{ false, true }) |explicit| {
+            const run_args = if (explicit)
+                try args(ctx, &.{ common, &.{ "--system-prompt", "@exact-system.md" } })
+            else
+                common;
+            const initial = if (explicit) "explicit instructions" else "project instructions";
+            const exact = try std.mem.concat(ctx.a, u8, &.{ initial, "\n\nprofile append\n\nproject append\n\nexplicit append" });
+            try ctx.answersValue([_]Turn{
+                .{ .content = "first-no-context-ok", .expect = .{ .system_equals = exact, .last_contains = "first-local-turn" } },
+                .{ .content = "reloaded-no-context-ok", .expect = .{ .system_equals = exact, .last_contains = "second-local-turn" } },
+            });
+            const result = try ctx.pi(run_args, .{ .cwd = cwd, .input = "first-local-turn\n/reload\nsecond-local-turn\n/quit\n" });
+            try Case.contains(result.stdout, "first-no-context-ok");
+            try Case.contains(result.stdout, "Reloaded: 0 context file(s), 0 skill(s), 0 template(s)");
+            try Case.contains(result.stdout, "reloaded-no-context-ok");
+            try Case.absent(result.stdout, "MockSystemMismatch");
+        }
+    }
 }
 
 fn systemReload(ctx: *Case) !void {
