@@ -891,7 +891,20 @@ pub const Server = struct {
             return req.ok(.{ .commands = commands });
         }
         if (eq(cmd, "reload")) {
-            const summary = try live_state.applyReload(self.live);
+            const profile_modes = obj.object.get("applyQueueModes") orelse Value{ .bool = false };
+            if (profile_modes != .bool) return error.InvalidQueueModesReloadOption;
+            const summary = if (profile_modes.bool) staged: {
+                if (self.worker != null or self.current != null) return error.AgentBusy;
+                try self.queue.requireIdleModes();
+                var candidate = try live_state.stageOwnerQueueReload(self.live);
+                errdefer candidate.deinit(self.live.gpa);
+                const modes = candidate.owner_queue_modes.?;
+                // This dispatcher is the admission owner. No worker can
+                // start between the recheck and the nonfallible resource swap.
+                if (self.worker != null or self.current != null) return error.AgentBusy;
+                try self.queue.applyIdleModes(modes.steering, modes.follow_up);
+                break :staged candidate.commit(self.live);
+            } else try live_state.applyReload(self.live);
             defer self.live.gpa.free(summary);
             return req.ok(.{ .summary = summary });
         }

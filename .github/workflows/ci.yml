@@ -112,6 +112,25 @@ jobs:
           printf '%s\n' 'Resource source matches canonical Git blobs'
           zig fmt --check src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig
           printf '%s\n' 'Resource source format accepted'
+          for source in src/agent/inbox.zig src/coding_agent/live_state.zig src/coding_agent/queue_profile.zig src/coding_agent/resources.zig src/coding_agent/rpc.zig src/coding_agent/settings.zig tests/native/live_cases.zig; do
+            if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
+              printf 'Queue reload source differs from canonical Git blob: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'Queue reload source matches canonical Git blobs'
+          if ! zig fmt --check src/agent/inbox.zig src/coding_agent/live_state.zig src/coding_agent/queue_profile.zig src/coding_agent/resources.zig src/coding_agent/rpc.zig src/coding_agent/settings.zig tests/native/live_cases.zig; then
+            for source in src/agent/inbox.zig src/coding_agent/live_state.zig src/coding_agent/queue_profile.zig src/coding_agent/resources.zig src/coding_agent/rpc.zig src/coding_agent/settings.zig tests/native/live_cases.zig; do
+              if zig fmt --check "$source"; then continue; fi
+              canonical="$(mktemp "$PWD/.zig-cache/queue-reload-format.XXXXXX")"
+              zig fmt --stdin < "$source" > "$canonical"
+              difference=0
+              git -c color.ui=never --no-pager diff --no-index --no-ext-diff --unified=3 -- "$source" "$canonical" || difference=$?
+              [[ "$difference" == 1 ]]
+            done
+            exit 1
+          fi
+          printf '%s\n' 'Queue reload source format accepted'
           zig test -OReleaseSafe -j2 src/root.zig \
             --test-filter 'configured Markdown directory denial requires purely recursive full coverage' \
             --test-filter 'foreground typed registration ambiguity refuses before package I/O and keeps last-good' \
@@ -128,6 +147,7 @@ jobs:
             --test-filter 'typed package viability keeps unknown selections and uses the native exclusion identity' \
             --test-filter 'foreground reload skips a fully denied typed package before any root or manifest probe' \
             --test-filter 'personal Markdown reload uses one profile settings generation and preserves package absence semantics' \
+            --test-filter 'idle queue mode reload refuses active and pending work without changing the revision' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
           for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; do

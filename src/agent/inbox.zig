@@ -206,6 +206,29 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         self.channel(kind).mode = mode;
     }
+    fn requireIdleModesLocked(self: *const Inbox) !void {
+        if (self.busy()) return error.AgentBusy;
+        if (self.steering.pending.items.len != 0 or self.follow.pending.items.len != 0)
+            return error.PendingMessages;
+    }
+
+    pub fn requireIdleModes(self: *Inbox) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.requireIdleModesLocked();
+    }
+
+    /// The foreground dispatcher must own admission (no worker or other
+    /// begin caller). Recheck under the lane lock before either setting.
+    /// Omitted lanes, queue contents and revision remain unchanged.
+    pub fn applyIdleModes(self: *Inbox, steering: ?Mode, follow_up: ?Mode) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.requireIdleModesLocked();
+        if (steering) |mode| self.steering.mode = mode;
+        if (follow_up) |mode| self.follow.mode = mode;
+    }
+
     pub fn modeFor(self: *Inbox, kind: Kind) Mode {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -418,6 +441,38 @@ test "steering precedes follow-up, drains by mode, clear copies into request mem
     try std.testing.expect(try queue.pop(true) == null);
     try std.testing.expectError(error.TurnAlreadyFinished, queue.push(.steer, "too late", true));
 }
+test "idle queue mode reload refuses active and pending work without changing the revision" {
+    const t = std.testing;
+    var queue = Inbox{ .gpa = t.allocator, .io = t.io };
+    defer queue.deinit();
+    const empty_revision = queue.inspect(null).?.revision;
+    queue.begin(0);
+    defer if (queue.busy()) queue.finish();
+    try t.expectError(error.AgentBusy, queue.requireIdleModes());
+    try t.expectError(error.AgentBusy, queue.applyIdleModes(.all, .all));
+    try t.expectEqual(Mode.@"one-at-a-time", queue.modeFor(.steer));
+    try t.expectEqual(Mode.@"one-at-a-time", queue.modeFor(.followUp));
+    queue.finish();
+
+    try queue.requireIdleModes();
+    try queue.applyIdleModes(.all, .all);
+    try t.expectEqual(Mode.all, queue.modeFor(.steer));
+    try t.expectEqual(Mode.all, queue.modeFor(.followUp));
+    try queue.applyIdleModes(.@"one-at-a-time", null);
+    try t.expectEqual(Mode.@"one-at-a-time", queue.modeFor(.steer));
+    try t.expectEqual(Mode.all, queue.modeFor(.followUp));
+    try t.expectEqual(empty_revision, queue.inspect(null).?.revision);
+
+    try queue.push(.steer, "owned pending control", false);
+    const pending_revision = queue.inspect(null).?.revision;
+    try t.expectError(error.PendingMessages, queue.requireIdleModes());
+    try t.expectError(error.PendingMessages, queue.applyIdleModes(.all, .@"one-at-a-time"));
+    try t.expectEqual(Mode.@"one-at-a-time", queue.modeFor(.steer));
+    try t.expectEqual(Mode.all, queue.modeFor(.followUp));
+    try t.expectEqual(@as(usize, 1), queue.count());
+    try t.expectEqual(pending_revision, queue.inspect(null).?.revision);
+}
+
 test "abort clears pending input and leaves independent runs reusable" {
     var queue = Inbox{ .gpa = std.testing.allocator, .io = std.testing.io };
     defer queue.deinit();
