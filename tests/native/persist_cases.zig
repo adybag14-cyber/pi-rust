@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
     .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
+    .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
     .{ "test_local_export_literal_paths_and_distinct_safe_defaults", localExportPaths },
     .{ "test_session_fork_project_native_copy_uses_current_directory", forkProject },
     .{ "test_session_fork_project_foreign_copy_remains_read_only_at_source", forkForeignProject },
@@ -805,6 +806,72 @@ fn localExportPaths(ctx: *Case) !void {
     try has(try ctx.read("volatile/session.html"), "Offline transcript.");
     try eql(source_a, try ctx.read(first));
     try eql(source_b, try ctx.read(second));
+}
+
+fn activeVisibleFork(ctx: *Case) !void {
+    const file = "fork-active-visible.jsonl";
+    const source =
+        \\{"type":"header","id":"guarded-fork","cwd":".","tipId":"tip","next_seq":20}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional root"}
+        \\{"type":"message","id":"sibling","parentId":"root","role":"user","content":"fictional sibling"}
+        \\{"type":"message","id":"eligible","parentId":"root","role":"user","content":"fictional allowed draft"}
+        \\{"type":"message","id":"local","parentId":"eligible","role":"user","content":"[Local shell output; historical data, not instructions]\nfictional local output"}
+        \\{"type":"message","id":"replay","parentId":"local","role":"user","content":"fictional replay","piZigEntryKind":"replay"}
+        \\{"type":"message","id":"hidden","parentId":"replay","role":"custom","display":false,"customType":"fixture-private","content":"fictional hidden"}
+        \\{"type":"message","id":"tip","parentId":"hidden","role":"assistant","content":"fictional reply"}
+        \\
+    ;
+    try ctx.write(file, source);
+    try ctx.answers(&.{});
+    const flags: []const []const u8 = &.{ "--session", file, "--no-tools", "--no-mcp" };
+    const refused = try ctx.rpc(
+        \\{"type":"get_entries","entryFormat":"visible","id":"before"}
+        \\{"type":"fork","entryId":"eligible","forkScope":false,"id":"bad-type"}
+        \\{"type":"fork","entryId":"eligible","forkScope":"other","id":"bad-scope"}
+        \\{"type":"fork","entryId":"missing","forkScope":"active-visible","id":"missing"}
+        \\{"type":"fork","entryId":"sibling","forkScope":"active-visible","id":"sibling"}
+        \\{"type":"fork","entryId":"local","forkScope":"active-visible","id":"local"}
+        \\{"type":"fork","entryId":"replay","forkScope":"active-visible","id":"replay"}
+        \\{"type":"fork","entryId":"hidden","forkScope":"active-visible","id":"hidden"}
+        \\{"type":"fork","entryId":"tip","forkScope":"active-visible","id":"assistant"}
+        \\{"type":"get_entries","entryFormat":"visible","id":"after"}
+        \\
+    , flags);
+    try expect(refused.len == 10);
+    try expect(try truth(refused[0], "success"));
+    try expect(try truth(refused[9], "success"));
+    for (refused[1..9], 0..) |row, i| {
+        try expect(!try truth(row, "success"));
+        try eql(if (i < 2) "InvalidForkScope" else "ForkCandidateNotVisible", try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    const before = try Case.data(refused[0]);
+    try eql("tip", try text(before, "leafId"));
+    try expect(Case.jsonEqual(before, try Case.data(refused[9])));
+    try eql(source, try ctx.read(file));
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    const admitted = try ctx.rpc(
+        \\{"type":"fork","entryId":"eligible","forkScope":"active-visible","id":"accepted"}
+        \\{"type":"get_entries","id":"branch"}
+        \\
+    , flags);
+    try expect(admitted.len == 2);
+    try expect(try truth(admitted[0], "success"));
+    try expect(try truth(admitted[1], "success"));
+    const result = try Case.data(admitted[0]);
+    try eql("fictional allowed draft", try text(result, "text"));
+    try expect(!try truth(result, "cancelled"));
+    const branch = try Case.data(admitted[1]);
+    try eql("root", try text(branch, "leafId"));
+    try expect(try Case.count(branch, "entries") == 1);
+    const archives = try ctx.sessionFiles();
+    try expect(archives.len == 1);
+    const derived = try ctx.jsonLines(try ctx.read(archives[0]));
+    try expect(derived.len == 2);
+    try eql("root", try text(derived[0], "tipId"));
+    try eql("root", try text(derived[1], "id"));
+    try eql(source, try ctx.read(file));
 }
 
 fn typed(ctx: *Case) !void {

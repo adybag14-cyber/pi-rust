@@ -7,10 +7,329 @@ pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
+    .{ "test_rpc_tree_topology_keeps_order_ids_and_leaf_without_text", treeTopologyOnly },
+    .{ "test_rpc_get_entries_pages_bind_session_and_projection", pagedEntries },
+    .{ "test_rpc_get_entries_page_bounds_projected_json_bytes", pagedEntriesByteBudget },
+    .{ "test_rpc_get_entries_visible_ancestry_stays_on_one_bound_path", pagedEntryAncestry },
     .{ "test_rpc_visible_message_and_label_reads_omit_hidden_custom_rows", visibleMessageAndLabelReads },
     .{ "test_rpc_visible_fork_messages_only_list_authored_active_ancestors", visibleForkReads },
     .{ "test_rpc_visible_fork_messages_fail_closed_on_projection_limits", visibleForkBounds },
+    .{ "test_rpc_visible_fork_targets_report_only_admitted_boundaries", visibleForkTargetReads },
 };
+
+fn pagedEntries(ctx: *Case) !void {
+    const first = "page-entries-first.jsonl";
+    const other = "page-entries-other.jsonl";
+    const a =
+        \\{"type":"header","id":"paging-shared-id","cwd":".","tipId":"m1"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"first root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"custom","customType":"page-private-kind","display":false,"content":"page-private-payload","piZigLabel":"page-private-label"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"first inactive answer","stopReason":"stop"}
+        \\
+    ;
+    const b =
+        \\{"type":"header","id":"paging-shared-id","cwd":".","tipId":"m3"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"other root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","content":"other cursor"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"assistant","content":"other session answer","stopReason":"stop"}
+        \\
+    ;
+    try ctx.write(first, a);
+    try ctx.write(other, b);
+    const input =
+        \\{"type":"get_entries","entryFormat":"visible","id":"unpaged"}
+        \\{"type":"get_entries","limit":2,"id":"page-one"}
+        \\{"type":"get_entries","limit":2,"since":{"sessionId":"paging-shared-id","generation":0,"entryFormat":"visible","entryId":"m2"},"id":"page-two"}
+        \\{"type":"get_entries","limit":1,"since":"m3","id":"end"}
+        \\{"type":"get_entries","limit":1,"entryFormat":"native","since":"m2","id":"native"}
+        \\{"type":"get_entries","limit":2,"entryFormat":"native","since":{"sessionId":"paging-shared-id","generation":0,"entryFormat":"visible","entryId":"m2"},"id":"changed-view"}
+        \\{"type":"get_entries","limit":0,"id":"zero"}
+        \\{"type":"get_entries","limit":65,"id":"over"}
+        \\{"type":"get_entries","limit":true,"id":"bool"}
+        \\{"type":"get_entries","limit":1.5,"id":"fraction"}
+        \\{"type":"get_entries","limit":1,"since":"not-an-entry","id":"unknown"}
+        \\{"type":"switch_session","sessionPath":"page-entries-other.jsonl","id":"switch"}
+        \\{"type":"get_entries","limit":1,"since":{"sessionId":"paging-shared-id","generation":0,"entryFormat":"visible","entryId":"m2"},"id":"old-cursor"}
+        \\{"type":"get_entries","limit":1,"since":"m2","id":"current"}
+        \\
+    ;
+    const r = try ctx.rpc(input, &.{ "--session", first, "--no-tools" });
+    try std.testing.expectEqual(@as(usize, 14), r.len);
+    for (r[0..5]) |response| try std.testing.expect(try Case.truth(response, "success"));
+    for (r[5..11]) |response| try std.testing.expect(!try Case.truth(response, "success"));
+    try std.testing.expect(try Case.truth(r[11], "success"));
+    try std.testing.expect(!try Case.truth(r[12], "success"));
+    try std.testing.expect(try Case.truth(r[13], "success"));
+
+    const legacy = try Case.data(r[0]);
+    const one = try Case.data(r[1]);
+    const two = try Case.data(r[2]);
+    const empty_page = try Case.data(r[3]);
+    const full = try Case.field(legacy, "entries");
+    const one_entries = try Case.field(one, "entries");
+    const two_entries = try Case.field(two, "entries");
+    try std.testing.expectEqual(@as(usize, 2), legacy.object.count());
+    try std.testing.expectEqual(@as(usize, 3), try Case.count(legacy, "entries"));
+    try std.testing.expectEqual(@as(usize, 2), try Case.count(one, "entries"));
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(two, "entries"));
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(empty_page, "entries"));
+    for ([_]Case.Json{ legacy, one, two, empty_page }) |view| {
+        try std.testing.expectEqualStrings("m1", try Case.text(view, "leafId"));
+    }
+    for ([_]Case.Json{ legacy, two, empty_page, try Case.data(r[4]) }) |view| {
+        try std.testing.expect(!view.object.contains("nextSince"));
+    }
+    try std.testing.expect(Case.jsonEqual(try Case.at(full, 0), try Case.at(one_entries, 0)));
+    try std.testing.expect(Case.jsonEqual(try Case.at(full, 1), try Case.at(one_entries, 1)));
+    try std.testing.expect(Case.jsonEqual(try Case.at(full, 2), try Case.at(two_entries, 0)));
+    const placeholder = try Case.at(one_entries, 1);
+    try std.testing.expectEqualStrings("pi-zig:hidden", try Case.text(placeholder, "customType"));
+    try std.testing.expectEqualStrings("", try Case.text(placeholder, "content"));
+    const wire = try std.json.Stringify.valueAlloc(ctx.a, one, .{});
+    for ([_][]const u8{ "page-private-kind", "page-private-payload", "page-private-label" }) |marker| {
+        try Case.absent(wire, marker);
+    }
+
+    const cursor = try Case.field(one, "nextSince");
+    try std.testing.expectEqual(@as(usize, 4), cursor.object.count());
+    try std.testing.expectEqualStrings("paging-shared-id", try Case.text(cursor, "sessionId"));
+    try std.testing.expectEqual(@as(i64, 0), try Case.number(cursor, "generation"));
+    try std.testing.expectEqualStrings("visible", try Case.text(cursor, "entryFormat"));
+    try std.testing.expectEqualStrings("m2", try Case.text(cursor, "entryId"));
+    for (r[6..10]) |response| try std.testing.expectEqualStrings("InvalidEntryLimit", try Case.text(response, "error"));
+    for ([_]usize{ 5, 10, 12 }) |at| try std.testing.expectEqualStrings("UnknownEntry", try Case.text(r[at], "error"));
+    const current = try Case.data(r[13]);
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(current, "entries"));
+    try std.testing.expectEqualStrings("m3", try Case.text(current, "leafId"));
+    const actual = try std.json.Stringify.valueAlloc(ctx.a, current, .{});
+    try Case.contains(actual, "other session answer");
+    try Case.absent(actual, "first inactive answer");
+    try std.testing.expectEqualStrings(a, try ctx.read(first));
+    try std.testing.expectEqualStrings(b, try ctx.read(other));
+}
+
+fn pagedEntriesByteBudget(ctx: *Case) !void {
+    const file = "page-byte-budget-fixture.jsonl";
+    const medium = try ctx.a.alloc(u8, 80 * 1024);
+    const oversized = try ctx.a.alloc(u8, 160 * 1024);
+    @memset(medium, '\\');
+    @memset(oversized, '"');
+    var archive_bytes: std.Io.Writer.Allocating = .init(ctx.a);
+    defer archive_bytes.deinit();
+    const writer = &archive_bytes.writer;
+    try writer.writeAll("{\"type\":\"header\",\"id\":\"page-byte-budget\",\"cwd\":\".\",\"tipId\":\"first\"}\n");
+    const rows = [_]struct { id: []const u8, parentId: ?[]const u8, role: []const u8, content: []const u8 }{
+        .{ .id = "first", .parentId = null, .role = "user", .content = medium },
+        .{ .id = "second", .parentId = "first", .role = "user", .content = medium },
+        .{ .id = "hidden", .parentId = "second", .role = "custom", .content = oversized },
+        .{ .id = "large", .parentId = "hidden", .role = "user", .content = oversized },
+        .{ .id = "tail", .parentId = "large", .role = "user", .content = "later visible fixture" },
+    };
+    for (rows) |row| {
+        try std.json.Stringify.value(.{
+            .type = "message",
+            .id = row.id,
+            .parentId = if (row.parentId) |id| std.json.Value{ .string = id } else .null,
+            .role = row.role,
+            .content = row.content,
+            .display = if (std.mem.eql(u8, row.role, "custom")) @as(?bool, false) else null,
+            .customType = if (std.mem.eql(u8, row.role, "custom")) @as(?[]const u8, "private-byte-budget-kind") else null,
+        }, .{ .emit_null_optional_fields = false }, writer);
+        try writer.writeByte('\n');
+    }
+    try ctx.write(file, archive_bytes.written());
+    const input =
+        \\{"type":"get_entries","limit":4,"id":"first"}
+        \\{"type":"get_entries","limit":4,"since":{"sessionId":"page-byte-budget","generation":0,"entryFormat":"visible","entryId":"first"},"id":"more"}
+        \\{"type":"get_entries","limit":4,"since":{"sessionId":"page-byte-budget","generation":0,"entryFormat":"visible","entryId":"hidden"},"id":"oversized"}
+        \\{"type":"get_entries","entryFormat":"native","limit":1,"since":"hidden","id":"native-oversized"}
+        \\{"type":"get_entries","entryFormat":"visible","since":"hidden","id":"unpaged"}
+        \\{"type":"get_entries","limit":3,"since":"large","id":"literal-after"}
+        \\
+    ;
+    const r = try ctx.rpc(input, &.{ "--session", file, "--no-tools" });
+    try std.testing.expectEqual(@as(usize, 6), r.len);
+    for ([_]usize{ 0, 1, 4, 5 }) |i| try std.testing.expect(try Case.truth(r[i], "success"));
+    for (r[2..4]) |response| {
+        try std.testing.expect(!try Case.truth(response, "success"));
+        try std.testing.expectEqualStrings("EntryPageTooLarge", try Case.text(response, "error"));
+        try std.testing.expect(!response.object.contains("data"));
+    }
+
+    const first = try Case.data(r[0]);
+    const more = try Case.data(r[1]);
+    const unpaged = try Case.data(r[4]);
+    const tail = try Case.data(r[5]);
+    for ([_]Case.Json{ first, more, unpaged, tail }) |d| try std.testing.expectEqualStrings("first", try Case.text(d, "leafId"));
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(first, "entries"));
+    try std.testing.expectEqual(@as(usize, 2), try Case.count(more, "entries"));
+    try std.testing.expectEqualStrings("first", try Case.text(try Case.field(first, "nextSince"), "entryId"));
+    try std.testing.expectEqualStrings("hidden", try Case.text(try Case.field(more, "nextSince"), "entryId"));
+    try std.testing.expectEqualStrings("second", try Case.text(try Case.at(try Case.field(more, "entries"), 0), "id"));
+    const hidden = try Case.at(try Case.field(more, "entries"), 1);
+    try std.testing.expectEqualStrings("pi-zig:hidden", try Case.text(hidden, "customType"));
+    try std.testing.expectEqualStrings("", try Case.text(hidden, "content"));
+    const cap = 256 * 1024;
+    for ([_]Case.Json{ first, more, tail }) |d| {
+        const wire = try std.json.Stringify.valueAlloc(ctx.a, d, .{});
+        try std.testing.expect(wire.len <= cap);
+        try Case.absent(wire, "private-byte-budget-kind");
+    }
+    try std.testing.expectEqual(@as(usize, 2), unpaged.object.count());
+    try std.testing.expectEqual(@as(usize, 2), try Case.count(unpaged, "entries"));
+    try std.testing.expect((try std.json.Stringify.valueAlloc(ctx.a, unpaged, .{})).len > cap);
+    try std.testing.expectEqualStrings("tail", try Case.text(try Case.at(try Case.field(tail, "entries"), 0), "id"));
+    try std.testing.expect(!tail.object.contains("nextSince"));
+    try std.testing.expectEqualStrings(archive_bytes.written(), try ctx.read(file));
+}
+
+fn pagedEntryAncestry(ctx: *Case) !void {
+    const file = "entry-ancestry.jsonl";
+    const other = "entry-ancestry-other.jsonl";
+    const tree =
+        \\{"type":"header","id":"ancestry-one","cwd":".","tipId":"left"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"original root"}
+        \\{"type":"message","id":"left","parentId":"root","role":"user","content":"active sibling"}
+        \\{"type":"message","id":"hidden","parentId":"root","role":"custom","customType":"private-ancestry-type","display":false,"content":"private-ancestry-content","piZigLabel":"private-ancestry-label"}
+        \\{"type":"message","id":"right","parentId":"hidden","role":"user","content":"chosen inactive anchor"}
+        \\{"type":"message","id":"parallel","parentId":"hidden","role":"user","content":"same-parent sibling"}
+        \\
+    ;
+    const same_ids =
+        \\{"type":"header","id":"ancestry-one","cwd":".","tipId":"left"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"different root"}
+        \\{"type":"message","id":"left","parentId":"root","role":"user","content":"different left"}
+        \\{"type":"message","id":"hidden","parentId":"root","role":"user","content":"different parent"}
+        \\{"type":"message","id":"right","parentId":"hidden","role":"user","content":"different anchor"}
+        \\{"type":"message","id":"parallel","parentId":"hidden","role":"user","content":"different sibling"}
+        \\
+    ;
+    try ctx.write(file, tree);
+    try ctx.write(other, same_ids);
+    const read_input =
+        \\{"type":"get_entries","limit":2}
+        \\{"type":"get_entries","ancestorOf":"right","limit":2}
+        \\{"type":"get_entries","ancestorOf":"parallel","limit":2,"since":{"sessionId":"ancestry-one","generation":0,"entryFormat":"visible","order":"ancestry","anchorId":"right","ticket":1}}
+        \\{"type":"get_entries","ancestorOf":"right","limit":2,"since":{"sessionId":"ancestry-one","generation":0,"entryFormat":"visible","order":"ancestry","anchorId":"right","ticket":1,"entryId":"left"}}
+        \\{"type":"get_entries","ancestorOf":"right","limit":2,"entryFormat":"native"}
+        \\{"type":"get_entries","ancestorOf":"right"}
+        \\{"type":"get_entries","ancestorOf":"right","limit":2,"since":{"sessionId":"ancestry-one","generation":0,"entryFormat":"visible","order":"ancestry","anchorId":"right","ticket":1}}
+        \\
+    ;
+    const r = try ctx.rpc(read_input, &.{ "--session", file, "--no-tools" });
+    try std.testing.expectEqual(@as(usize, 7), r.len);
+    for ([_]usize{ 0, 1, 6 }) |i| try std.testing.expect(try Case.truth(r[i], "success"));
+    const errors = [_][]const u8{ "UnknownEntry", "InvalidEntryCursor", "InvalidEntryFormat", "InvalidEntryLimit" };
+    for (r[2..6], errors) |response, why| {
+        try std.testing.expect(!try Case.truth(response, "success"));
+        try std.testing.expectEqualStrings(why, try Case.text(response, "error"));
+    }
+    const append_page = try Case.data(r[0]);
+    const branch = try Case.data(r[1]);
+    const tail = try Case.data(r[6]);
+    try std.testing.expectEqualStrings("left", try Case.text(try Case.field(append_page, "nextSince"), "entryId"));
+    for ([_]Case.Json{ append_page, branch, tail }) |data| try std.testing.expectEqualStrings("left", try Case.text(data, "leafId"));
+    try std.testing.expectEqual(@as(usize, 2), try Case.count(branch, "entries"));
+    try std.testing.expectEqualStrings("right", try Case.text(try Case.at(try Case.field(branch, "entries"), 0), "id"));
+    const hidden = try Case.at(try Case.field(branch, "entries"), 1);
+    try std.testing.expectEqualStrings("hidden", try Case.text(hidden, "id"));
+    try std.testing.expectEqualStrings("pi-zig:hidden", try Case.text(hidden, "customType"));
+    try std.testing.expectEqualStrings("", try Case.text(hidden, "content"));
+    const cursor = try Case.field(branch, "nextSince");
+    try std.testing.expectEqualStrings("right", try Case.text(cursor, "anchorId"));
+    try std.testing.expectEqualStrings("ancestry", try Case.text(cursor, "order"));
+    try std.testing.expectEqual(@as(i64, 1), try Case.number(cursor, "ticket"));
+    const projected = try std.json.Stringify.valueAlloc(ctx.a, branch, .{});
+    for ([_][]const u8{ "active sibling", "same-parent sibling", "private-ancestry-type", "private-ancestry-content", "private-ancestry-label" }) |marker| {
+        try Case.absent(projected, marker);
+    }
+    try std.testing.expectEqual(@as(usize, 1), try Case.count(tail, "entries"));
+    try std.testing.expectEqualStrings("root", try Case.text(try Case.at(try Case.field(tail, "entries"), 0), "id"));
+    try std.testing.expect(!tail.object.contains("nextSince"));
+    try std.testing.expectEqualStrings(tree, try ctx.read(file));
+    try std.testing.expectEqualStrings(same_ids, try ctx.read(other));
+
+    // These existing mutation commands deliberately move the fixture's tip
+    // and then restore it. An old ancestor page is not revived by the move back.
+    const changes =
+        \\{"type":"get_entries","ancestorOf":"right","limit":1}
+        \\{"type":"set_leaf","entryId":"parallel"}
+        \\{"type":"set_leaf","entryId":"left"}
+        \\{"type":"get_entries","ancestorOf":"right","limit":1,"since":{"sessionId":"ancestry-one","generation":0,"entryFormat":"visible","order":"ancestry","anchorId":"right","ticket":1}}
+        \\{"type":"get_entries","ancestorOf":"right","limit":1}
+        \\{"type":"switch_session","sessionPath":"entry-ancestry-other.jsonl"}
+        \\{"type":"get_entries","ancestorOf":"right","limit":1,"since":{"sessionId":"ancestry-one","generation":0,"entryFormat":"visible","order":"ancestry","anchorId":"right","ticket":2}}
+        \\{"type":"get_entries","ancestorOf":"right","limit":1}
+        \\
+    ;
+    const moved = try ctx.rpc(changes, &.{ "--session", file, "--no-tools" });
+    try std.testing.expectEqual(@as(usize, 8), moved.len);
+    for ([_]usize{ 0, 1, 2, 4, 5, 7 }) |i| try std.testing.expect(try Case.truth(moved[i], "success"));
+    for ([_]usize{ 3, 6 }) |i| {
+        try std.testing.expect(!try Case.truth(moved[i], "success"));
+        try std.testing.expectEqualStrings("UnknownEntry", try Case.text(moved[i], "error"));
+    }
+    const current = try Case.data(moved[7]);
+    const new_cursor = try Case.field(current, "nextSince");
+    try std.testing.expectEqual(@as(i64, 1), try Case.number(new_cursor, "generation"));
+    const current_text = try std.json.Stringify.valueAlloc(ctx.a, current, .{});
+    try Case.contains(current_text, "different anchor");
+    try Case.absent(current_text, "chosen inactive anchor");
+}
+
+fn treeTopologyOnly(ctx: *Case) !void {
+    const file = "tree-topology-only.jsonl";
+    const source =
+        \\{"type":"header","id":"tree-topology-fixture","cwd":".","tipId":"active"}
+        \\{"type":"message","id":"root-a","parentId":null,"role":"user","content":"fictional visible root prose","piZigLabel":"fictional root label"}
+        \\{"type":"message","id":"hidden","parentId":"root-a","role":"custom","display":false,"customType":"fixture-private-kind","content":"fictional hidden text","piZigLabel":"fictional hidden label"}
+        \\{"type":"message","id":"root-b","parentId":null,"role":"user","content":"fictional second root text"}
+        \\{"type":"message","id":"sibling","parentId":"root-a","role":"user","content":"fictional sibling text"}
+        \\{"type":"message","id":"tool","parentId":"hidden","role":"tool","toolName":"fictional-tool","toolCallId":"fixture-call","content":"fictional tool result"}
+        \\{"type":"message","id":"active","parentId":"tool","role":"assistant","stopReason":"stop","content":"fictional active text"}
+        \\
+    ;
+    try ctx.write(file, source);
+    const input =
+        \\{"type":"get_tree","id":"native-before"}
+        \\{"type":"get_tree","entryFormat":"visible","id":"visible-before"}
+        \\{"type":"get_tree","entryFormat":"visible","treeView":"topology","id":"topology"}
+        \\{"type":"get_tree","entryFormat":"visible","treeView":true,"id":"bad-type"}
+        \\{"type":"get_tree","entryFormat":"visible","treeView":"other","id":"bad-view"}
+        \\{"type":"get_tree","treeView":"topology","id":"missing-visible"}
+        \\{"type":"get_tree","entryFormat":"visible","id":"visible-after"}
+        \\{"type":"get_tree","id":"native-after"}
+        \\
+    ;
+    const replies = try ctx.rpc(input, &.{ "--session", file, "--no-session", "--no-tools", "--no-mcp" });
+    try std.testing.expectEqual(@as(usize, 8), replies.len);
+    for ([_]usize{ 0, 1, 2, 6, 7 }) |i| try std.testing.expect(try Case.truth(replies[i], "success"));
+    for (replies[3..6]) |rejected| {
+        try std.testing.expect(!try Case.truth(rejected, "success"));
+        try std.testing.expectEqualStrings("InvalidTreeView", try Case.text(rejected, "error"));
+        try std.testing.expect(!rejected.object.contains("data"));
+    }
+    try ctx.expectJson(
+        \\{"tree":[
+        \\  {"entry":{"id":"root-a","parentId":null},"children":[
+        \\    {"entry":{"id":"hidden","parentId":"root-a"},"children":[
+        \\      {"entry":{"id":"tool","parentId":"hidden"},"children":[
+        \\        {"entry":{"id":"active","parentId":"tool"},"children":[]}
+        \\      ]}
+        \\    ]},
+        \\    {"entry":{"id":"sibling","parentId":"root-a"},"children":[]}
+        \\  ]},
+        \\  {"entry":{"id":"root-b","parentId":null},"children":[]}
+        \\],"leafId":"active"}
+    , try Case.data(replies[2]));
+    const visible = try Case.data(replies[1]);
+    const shown = try std.json.Stringify.valueAlloc(ctx.a, visible, .{});
+    try std.testing.expect(std.mem.indexOf(u8, shown, "fictional visible root prose") != null);
+    try std.testing.expect(Case.jsonEqual(visible, try Case.data(replies[6])));
+    try std.testing.expect(Case.jsonEqual(try Case.data(replies[0]), try Case.data(replies[7])));
+    try std.testing.expectEqualStrings(source, try ctx.read(file));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
 
 fn visibleEntries(ctx: *Case) !void {
     const fixture = "visible-projection.jsonl";
@@ -328,6 +647,61 @@ fn visibleForkReads(ctx: *Case) !void {
         \\{"messages":[{"entryId":"m1","text":"stored outside active root"}]}
     , try Case.data(empty_views[1]));
     try std.testing.expectEqualStrings(empty_source, try ctx.read(empty_fixture));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
+
+fn visibleForkTargetReads(ctx: *Case) !void {
+    const fixture = "visible-fork-targets.jsonl";
+    const source =
+        \\{"type":"header","id":"fork-targets","cwd":".","tipId":"after-unlisted"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional root prose"}
+        \\{"type":"message","id":"direct","parentId":"root","role":"user","content":"fictional direct prose"}
+        \\{"type":"message","id":"inactive-sibling","parentId":"root","role":"user","content":"fictional sibling prose"}
+        \\{"type":"message","id":"opaque-hidden-parent","parentId":"direct","role":"custom","display":false,"customType":"fixture-hidden-kind","content":"fictional hidden prose"}
+        \\{"type":"message","id":"after-hidden","parentId":"opaque-hidden-parent","role":"user","content":"fictional active prose"}
+        \\{"type":"message","id":"opaque-assistant-parent","parentId":"after-hidden","role":"assistant","content":"fictional assistant prose"}
+        \\{"type":"message","id":"after-unlisted","parentId":"opaque-assistant-parent","role":"user","content":"fictional tip prose"}
+        \\
+    ;
+    try ctx.write(fixture, source);
+    const input =
+        \\{"type":"get_tree","entryFormat":"visible","id":"tree-before"}
+        \\{"type":"get_fork_messages","id":"native-before"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","id":"visible-before"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","id":"targets"}
+        \\{"type":"get_fork_messages","forkView":"targets","id":"missing-visible"}
+        \\{"type":"get_fork_messages","entryFormat":"native","forkView":"targets","id":"native-targets"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":true,"id":"invalid-type"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"other","id":"invalid-view"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","id":"visible-after"}
+        \\{"type":"get_fork_messages","id":"native-after"}
+        \\{"type":"get_tree","entryFormat":"visible","id":"tree-after"}
+        \\
+    ;
+    const responses = try ctx.rpc(input, &.{ "--session", fixture, "--no-session", "--no-tools", "--no-mcp" });
+    try std.testing.expectEqual(@as(usize, 11), responses.len);
+    for ([_]usize{ 0, 1, 2, 3, 8, 9, 10 }) |i| try std.testing.expect(try Case.truth(responses[i], "success"));
+    for (responses[4..8]) |rejected| {
+        try std.testing.expect(!try Case.truth(rejected, "success"));
+        try std.testing.expectEqualStrings("InvalidForkView", try Case.text(rejected, "error"));
+        try std.testing.expect(!rejected.object.contains("data"));
+    }
+    try ctx.expectJson(
+        \\{"targets":[{"entryId":"root","target":{"kind":"emptyRoot"}},{"entryId":"direct","target":{"kind":"entry","entryId":"root"}},{"entryId":"after-hidden","target":{"kind":"retained"}},{"entryId":"after-unlisted","target":{"kind":"retained"}}]}
+    , try Case.data(responses[3]));
+
+    const tree_before = try Case.data(responses[0]);
+    try std.testing.expectEqualStrings("after-unlisted", try Case.text(tree_before, "leafId"));
+    const tree_json = try std.json.Stringify.valueAlloc(ctx.a, tree_before, .{});
+    try std.testing.expect(std.mem.indexOf(u8, tree_json, "inactive-sibling") != null);
+    try std.testing.expect(Case.jsonEqual(tree_before, try Case.data(responses[10])));
+    const native_before = try Case.data(responses[1]);
+    const visible_before = try Case.data(responses[2]);
+    try std.testing.expectEqual(@as(usize, 5), try Case.count(native_before, "messages"));
+    try std.testing.expectEqual(@as(usize, 4), try Case.count(visible_before, "messages"));
+    try std.testing.expect(Case.jsonEqual(native_before, try Case.data(responses[9])));
+    try std.testing.expect(Case.jsonEqual(visible_before, try Case.data(responses[8])));
+    try std.testing.expectEqualStrings(source, try ctx.read(fixture));
     try std.testing.expect(!(try ctx.exists("sessions")));
 }
 

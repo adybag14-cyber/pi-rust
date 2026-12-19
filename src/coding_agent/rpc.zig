@@ -101,6 +101,55 @@ const EntryFormat = enum {
     }
 };
 
+const entry_page_max: i64 = 64;
+const entry_page_data_max = 256 * 1024;
+
+/// Valid only for the current typed RPC connection, selected session and view.
+/// Imported files can share session/entry IDs, so selection generation matters.
+const EntryPageCursor = struct {
+    sessionId: []const u8,
+    generation: u32,
+    entryFormat: []const u8,
+    entryId: []const u8,
+};
+
+// One in-connection resume slot. Store indices rather than borrowed entries
+// or any client-supplied resumption point.
+const AncestryResume = struct {
+    ticket: u32,
+    anchor_index: usize,
+    next_index: usize,
+    leaf_index: ?usize,
+    entry_count: usize,
+};
+
+const AncestryCursor = struct {
+    sessionId: []const u8,
+    generation: u32,
+    entryFormat: []const u8 = "visible",
+    order: []const u8 = "ancestry",
+    anchorId: []const u8,
+    ticket: u32,
+};
+
+const AncestryPageData = struct {
+    entries: []const Entry,
+    leafId: Value,
+    nextSince: ?AncestryCursor = null,
+};
+
+const EntryPageData = struct {
+    entries: []const Entry,
+    leafId: Value,
+    nextSince: ?EntryPageCursor = null,
+};
+
+fn pageJsonSize(scratch: []u8, value: anytype) ?usize {
+    var writer = Io.Writer.fixed(scratch);
+    std.json.Stringify.value(value, options, &writer) catch return null;
+    return writer.buffered().len;
+}
+
 // This is a native opt-in picker view, not the default all-branch list.
 const visible_fork_max_ancestors: usize = 4096;
 const visible_fork_max_rows: usize = 256;
@@ -139,6 +188,35 @@ fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]sessio
     }
     std.mem.reverse(ForkMessage, rows.items);
     return rows.toOwnedSlice(arena);
+}
+
+const VisibleForkTarget = struct {
+    entryId: []const u8,
+    target: Target,
+
+    const Target = struct {
+        kind: enum { emptyRoot, entry, retained },
+        entryId: ?[]const u8 = null,
+    };
+};
+
+/// Reuse the exact visible fork admission and limits. An immediate parent
+/// can be named only if it is also an admitted candidate in this projection.
+fn visibleForkTargets(arena: Allocator, sess: *const session.Session) ![]const VisibleForkTarget {
+    const messages = try visibleForkMessages(arena, sess);
+    const targets = try arena.alloc(VisibleForkTarget, messages.len);
+    for (messages, 0..) |message, i| {
+        const entry = sess.entry(message.entryId) orelse return error.InvalidSession;
+        const target: VisibleForkTarget.Target = if (entry.parent_id) |parent|
+            if (i != 0 and eq(parent, messages[i - 1].entryId))
+                .{ .kind = .entry, .entryId = messages[i - 1].entryId }
+            else
+                .{ .kind = .retained }
+        else
+            .{ .kind = .emptyRoot };
+        targets[i] = .{ .entryId = message.entryId, .target = target };
+    }
+    return targets;
 }
 
 const Entry = struct {
@@ -180,6 +258,10 @@ const Tree = struct {
     }
 
     fn build(arena: Allocator, sess: *const session.Session, format: EntryFormat) !Tree {
+        return buildView(arena, sess, format, false);
+    }
+
+    fn buildView(arena: Allocator, sess: *const session.Session, format: EntryFormat, topology_only: bool) !Tree {
         const n = sess.entries.items.len;
         const lists = try @import("tree.zig").children(arena, sess);
         const Frame = struct { node: usize, next: usize = 0 };
@@ -199,12 +281,17 @@ const Tree = struct {
                 top.next += 1;
                 try out.writer.writeAll("{\"entry\":");
                 const target = &sess.entries.items[i];
-                try std.json.Stringify.value(try Entry.from(arena, target, format), options, &out.writer);
-                if (!format.redacts(target)) {
-                    if (target.label) |label| {
-                        try out.writer.writeAll(",\"label\":");
-                        try std.json.Stringify.value(label, options, &out.writer);
-                        if (target.label_stamp) |stamp| try out.writer.print(",\"labelTimestamp\":\"{s}\"", .{stamp});
+                if (topology_only) {
+                    // Keep the exact same nodes, IDs and nesting without materializing payloads.
+                    try std.json.Stringify.value(.{ .id = target.id, .parentId = nullable(target.parent_id) }, options, &out.writer);
+                } else {
+                    try std.json.Stringify.value(try Entry.from(arena, target, format), options, &out.writer);
+                    if (!format.redacts(target)) {
+                        if (target.label) |label| {
+                            try out.writer.writeAll(",\"label\":");
+                            try std.json.Stringify.value(label, options, &out.writer);
+                            if (target.label_stamp) |stamp| try out.writer.print(",\"labelTimestamp\":\"{s}\"", .{stamp});
+                        }
                     }
                 }
                 try out.writer.writeAll(",\"children\":[");
@@ -273,6 +360,9 @@ pub const Server = struct {
     provider: []const u8,
 
     queue: agent.inbox.Inbox,
+    entry_page_generation: u32 = 0,
+    ancestry_ticket: u32 = 0,
+    ancestry_resume: ?AncestryResume = null,
     concurrent: bool = false,
     allow_shell: bool = false,
     state_events: bool = false,
@@ -714,6 +804,17 @@ pub const Server = struct {
         }
         if (eq(cmd, "get_entries")) {
             const format = try EntryFormat.parse(obj);
+            if (obj.object.get("ancestorOf")) |anchor| {
+                if (obj.object.contains("entryFormat") and format != .visible) return error.InvalidEntryFormat;
+                if (anchor != .string) return error.InvalidEntryAnchor;
+                const limit = obj.object.get("limit") orelse return error.InvalidEntryLimit;
+                return self.ancestryPage(arena, req, obj, anchor.string, limit);
+            }
+            if (obj.object.get("limit")) |limit| {
+                // The new bounded read does not select the native payload
+                // view unless the caller explicitly asks for it.
+                return self.entryPage(arena, req, obj, limit, if (obj.object.contains("entryFormat")) format else .visible);
+            }
             const suffix = try sess.entriesAfter(if (obj.object.contains("since")) try str(obj, "since") else null);
             const entries = try arena.alloc(Entry, suffix.len);
             for (suffix, entries) |*e, *item| item.* = try Entry.from(arena, e, format);
@@ -746,15 +847,25 @@ pub const Server = struct {
         }
         if (eq(cmd, "set_leaf")) {
             const id = try str(obj, "entryId");
+            const same_leaf = if (sess.lastEntryId()) |leaf| eq(leaf, id) else false;
             try self.store.selectLeaf(io, id);
+            if (!same_leaf) self.ancestry_resume = null;
             return req.ok(.{ .leafId = id });
         }
         if (eq(cmd, "get_tree")) {
             const format = try EntryFormat.parse(obj);
+            if (obj.object.get("treeView")) |view| {
+                if (view != .string or !eq(view.string, "topology") or format != .visible) return error.InvalidTreeView;
+                return req.ok(.{ .tree = try Tree.buildView(arena, sess, format, true), .leafId = nullable(sess.lastEntryId()) });
+            }
             return req.ok(.{ .tree = try Tree.build(arena, sess, format), .leafId = nullable(sess.lastEntryId()) });
         }
         if (eq(cmd, "get_fork_messages")) {
             const format = try EntryFormat.parse(obj);
+            if (obj.object.get("forkView")) |view| {
+                if (view != .string or !eq(view.string, "targets") or format != .visible) return error.InvalidForkView;
+                return req.ok(.{ .targets = try visibleForkTargets(arena, sess) });
+            }
             const messages = switch (format) {
                 .native => try sess.forkMessages(arena),
                 .visible => try visibleForkMessages(arena, sess),
@@ -885,6 +996,147 @@ pub const Server = struct {
         return error.UnsupportedCommand;
     }
 
+    fn entryPageSince(self: *const Server, obj: Value, format: EntryFormat) !?[]const u8 {
+        const cursor = obj.object.get("since") orelse return null;
+        if (cursor == .string) return try str(obj, "since");
+        if (cursor != .object or cursor.object.count() != 4) return error.InvalidEntryCursor;
+        const id = str(cursor, "entryId") catch return error.InvalidEntryCursor;
+        const session_id = str(cursor, "sessionId") catch return error.InvalidEntryCursor;
+        const view = str(cursor, "entryFormat") catch return error.InvalidEntryCursor;
+        const generation = cursor.object.get("generation") orelse return error.InvalidEntryCursor;
+        if (generation != .integer or generation.integer < 0 or generation.integer > @as(i64, std.math.maxInt(u32))) {
+            return error.InvalidEntryCursor;
+        }
+        if (!eq(session_id, self.store.session.id) or @as(u32, @intCast(generation.integer)) != self.entry_page_generation or
+            !eq(view, @tagName(format))) return error.UnknownEntry;
+        return id;
+    }
+
+    fn entryPage(self: *const Server, arena: Allocator, req: Request, obj: Value, limit: Value, format: EntryFormat) !void {
+        if (limit != .integer or limit.integer < 1 or limit.integer > entry_page_max) return error.InvalidEntryLimit;
+        if (self.entry_page_generation == std.math.maxInt(u32)) return error.EntryCursorExhausted;
+        const sess = &self.store.session;
+        const suffix = try sess.entriesAfter(try self.entryPageSince(obj, format));
+        const scratch = try arena.alloc(u8, entry_page_data_max);
+        const empty: EntryPageData = .{ .entries = &.{}, .leafId = nullable(sess.lastEntryId()) };
+        const empty_bytes = pageJsonSize(scratch, empty) orelse return error.EntryPageTooLarge;
+        if (suffix.len == 0) return req.ok(empty);
+
+        // With the same compact options as Request.ok, replacing [] with
+        // encoded rows adds their bytes and one comma between each pair.
+        // Only the projected form participates in sizing, even for hidden rows.
+        const count = @min(suffix.len, @as(usize, @intCast(limit.integer)));
+        const entries = try arena.alloc(Entry, count);
+        var entries_bytes: usize = 0;
+        var best: usize = 0;
+        var best_next: ?EntryPageCursor = null;
+        for (suffix[0..count], 0..) |*entry, i| {
+            const separator: usize = @intFromBool(i != 0);
+            const remaining = entry_page_data_max - empty_bytes - entries_bytes;
+            if (separator >= remaining) break;
+            const projected = try Entry.from(arena, entry, format);
+            const row_bytes = pageJsonSize(scratch[0 .. remaining - separator], projected) orelse break;
+            entries[i] = projected;
+            entries_bytes += separator + row_bytes;
+
+            var envelope = empty;
+            if (i + 1 < suffix.len) envelope.nextSince = .{
+                .sessionId = sess.id,
+                .generation = self.entry_page_generation,
+                .entryFormat = @tagName(format),
+                .entryId = entry.id,
+            };
+            // Rows only add bytes, but the next cursor can shrink or disappear.
+            // Check every still possible prefix without dropping any earlier row.
+            if (pageJsonSize(scratch[0 .. entry_page_data_max - entries_bytes], envelope) == null) continue;
+            best = i + 1;
+            best_next = envelope.nextSince;
+        }
+        if (best == 0) return error.EntryPageTooLarge;
+        return req.ok(EntryPageData{ .entries = entries[0..best], .leafId = empty.leafId, .nextSince = best_next });
+    }
+
+    fn ancestryStart(self: *const Server, obj: Value, anchor: []const u8, anchor_index: usize, leaf_index: ?usize) !usize {
+        const raw = obj.object.get("since") orelse return anchor_index;
+        if (raw != .object or raw.object.count() != 6) return error.InvalidEntryCursor;
+        const session_id = str(raw, "sessionId") catch return error.InvalidEntryCursor;
+        const format = str(raw, "entryFormat") catch return error.InvalidEntryCursor;
+        const order = str(raw, "order") catch return error.InvalidEntryCursor;
+        const cursor_anchor = str(raw, "anchorId") catch return error.InvalidEntryCursor;
+        const generation = raw.object.get("generation") orelse return error.InvalidEntryCursor;
+        const ticket = raw.object.get("ticket") orelse return error.InvalidEntryCursor;
+        if (generation != .integer or ticket != .integer) return error.InvalidEntryCursor;
+        const cursor_state = self.ancestry_resume orelse return error.UnknownEntry;
+        const sess = &self.store.session;
+        if (!eq(session_id, sess.id) or generation.integer != @as(i64, self.entry_page_generation) or
+            !eq(format, "visible") or !eq(order, "ancestry") or !eq(cursor_anchor, anchor) or
+            ticket.integer != @as(i64, cursor_state.ticket) or cursor_state.anchor_index != anchor_index or
+            cursor_state.leaf_index != leaf_index or cursor_state.entry_count != sess.entries.items.len) return error.UnknownEntry;
+        return cursor_state.next_index;
+    }
+
+    fn ancestryPage(self: *Server, arena: Allocator, req: Request, obj: Value, anchor: []const u8, limit: Value) !void {
+        if (limit != .integer or limit.integer < 1 or limit.integer > entry_page_max) return error.InvalidEntryLimit;
+        if (anchor.len == 0 or anchor.len > 1024) return error.InvalidEntryAnchor;
+        if (self.entry_page_generation == std.math.maxInt(u32) or self.ancestry_ticket == std.math.maxInt(u32)) {
+            return error.EntryCursorExhausted;
+        }
+        const sess = &self.store.session;
+        const anchor_index = sess.index.get(anchor) orelse return error.UnknownEntry;
+        const leaf_index: ?usize = if (sess.lastEntryId()) |id| (sess.index.get(id) orelse return error.InvalidSession) else null;
+        var index = try self.ancestryStart(obj, anchor, anchor_index, leaf_index);
+        const ticket: AncestryCursor = .{
+            .sessionId = sess.id,
+            .generation = self.entry_page_generation,
+            .anchorId = sess.entries.items[anchor_index].id,
+            .ticket = self.ancestry_ticket + 1,
+        };
+        const empty: AncestryPageData = .{ .entries = &.{}, .leafId = nullable(sess.lastEntryId()) };
+        const scratch = try arena.alloc(u8, entry_page_data_max);
+        const empty_bytes = pageJsonSize(scratch, empty) orelse return error.EntryPageTooLarge;
+        const count: usize = @intCast(limit.integer);
+        const entries = try arena.alloc(Entry, count);
+        var entries_bytes: usize = 0;
+        var best: usize = 0;
+        var best_next: ?usize = null;
+        for (0..count) |i| {
+            const separator: usize = @intFromBool(i != 0);
+            const remaining = entry_page_data_max - empty_bytes - entries_bytes;
+            if (separator >= remaining) break;
+            if (index >= sess.entries.items.len) return error.InvalidSession;
+            const entry = &sess.entries.items[index];
+            const parent: ?usize = if (entry.parent_id) |id| (sess.index.get(id) orelse return error.InvalidSession) else null;
+            if (parent) |p| if (p >= index) return error.InvalidSession;
+            const projected = try Entry.from(arena, entry, .visible);
+            const row_bytes = pageJsonSize(scratch[0 .. remaining - separator], projected) orelse break;
+            entries[i] = projected;
+            entries_bytes += separator + row_bytes;
+            var envelope = empty;
+            envelope.nextSince = if (parent != null) ticket else null;
+            if (pageJsonSize(scratch[0 .. entry_page_data_max - entries_bytes], envelope) != null) {
+                best = i + 1;
+                best_next = parent;
+            }
+            index = parent orelse break;
+        }
+        if (best == 0) return error.EntryPageTooLarge;
+        try req.ok(AncestryPageData{
+            .entries = entries[0..best],
+            .leafId = empty.leafId,
+            .nextSince = if (best_next != null) ticket else null,
+        });
+        if (best_next) |next| {
+            self.ancestry_ticket = ticket.ticket;
+            self.ancestry_resume = .{
+                .ticket = ticket.ticket,
+                .anchor_index = anchor_index,
+                .next_index = next,
+                .leaf_index = leaf_index,
+                .entry_count = sess.entries.items.len,
+            };
+        } else self.ancestry_resume = null;
+    }
+
     const SessionChange = enum { new, resume_file, clone, fork };
 
     /// Typed session moves order a changed-title notice after a successful
@@ -908,8 +1160,22 @@ pub const Server = struct {
                 try self.store.switchTo(io, .clone_active);
                 break :blk null;
             },
-            .fork => try self.store.forkBefore(io, arena, try str(obj, "entryId")),
+            .fork => blk: {
+                const id = try str(obj, "entryId");
+                if (obj.object.get("forkScope")) |scope| {
+                    if (scope != .string or !eq(scope.string, "active-visible")) return error.InvalidForkScope;
+                    // Apply the same bounded admission as visible discovery,
+                    // before the transactional fork copies any draft or saves.
+                    const messages = try visibleForkMessages(arena, &self.store.session);
+                    for (messages) |message| {
+                        if (eq(message.entryId, id)) break;
+                    } else return error.ForkCandidateNotVisible;
+                }
+                break :blk try self.store.forkBefore(io, arena, id);
+            },
         };
+        self.entry_page_generation +|= 1;
+        self.ancestry_resume = null;
         if (self.state_events and !eq(previous, self.store.session.name)) try self.publishSessionTitle();
         return req.ok(.{ .text = draft, .cancelled = false });
     }
