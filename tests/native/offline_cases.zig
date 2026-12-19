@@ -156,6 +156,16 @@ fn configuredThemes(ctx: *Case) !void {
     try Case.absent(approved.stdout, "unlisted-palette");
     try Case.absent(approved.stdout, "\x1b");
 
+    try ctx.write(".pi/settings.json", "{\"themes\":[\"palettes\"],\"theme\":\"directory-palette\"}");
+    try ctx.write(".pi/palettes/entry.json", "{\"name\":\"directory-palette\"" ++ colors);
+    try ctx.write(".pi/palettes/sub/nested.json", "{\"name\":\"nested-palette\"" ++ colors);
+    const directories = try ctx.pi(&.{ "-i", "--no-session", "--approve" }, .{ .input = "/theme\n/reload\n/theme\n/quit\n" });
+    try Case.contains(directories.stdout, "* directory-palette");
+    try Case.contains(directories.stdout, "project-palette");
+    try Case.contains(directories.stdout, "Reloaded");
+    try Case.absent(directories.stdout, "nested-palette");
+    try Case.absent(directories.stdout, "\x1b");
+
     try ctx.write("outside.json", "{\"name\":\"not-approved-palette\"" ++ colors);
     try ctx.write(".pi/settings.json", "{\"themes\":[\"../outside.json\"]}");
     const denied = try ctx.pi(&.{ "-i", "--no-session", "--approve" }, .{ .input = "/theme\n/quit\n", .success = false });

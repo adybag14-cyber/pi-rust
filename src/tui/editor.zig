@@ -84,6 +84,7 @@ pub const Options = struct {
     software_caret: bool = false,
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
+    draft_clipboard: bool = false,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -168,10 +169,12 @@ fn login(text: []const u8) bool {
 }
 
 const Jump = enum { forward, backward };
+const Selection = struct { from: usize, to: usize };
 
 const Buffer = struct {
     bytes: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
+    selection_anchor: ?usize = null,
     preferred_column: ?usize = null,
     literal: bool = false,
     masked: bool = false,
@@ -188,9 +191,24 @@ const Buffer = struct {
         if (self.draft) |d| a.free(d);
     }
 
+    fn selection(self: *const Buffer) ?Selection {
+        if (self.literal or self.masked) return null;
+        const anchor = self.selection_anchor orelse return null;
+        if (anchor == self.cursor) return null;
+        return .{ .from = @min(anchor, self.cursor), .to = @max(anchor, self.cursor) };
+    }
+
+    fn extendSelection(self: *Buffer, target: usize) void {
+        if (self.literal or self.masked) return;
+        const anchor = self.selection_anchor orelse self.cursor;
+        self.cursor = target;
+        self.selection_anchor = if (anchor == target) null else anchor;
+    }
+
     fn insert(self: *Buffer, a: Allocator, text: []const u8, budget: usize) !void {
         if (text.len > budget - self.bytes.items.len) return error.LineTooLong;
         try self.bytes.insertSlice(a, self.cursor, text);
+        self.selection_anchor = null;
         self.cursor += text.len;
         // Once secret entry starts, deleting or moving over the prefix
         // must not make key material visible to the terminal.
@@ -209,6 +227,7 @@ const Buffer = struct {
 
     fn cut(self: *Buffer, from: usize, to: usize) void {
         self.bytes.replaceRangeAssumeCapacity(from, to - from, "");
+        self.selection_anchor = null;
         self.cursor = from;
         self.checkLogin(from);
     }
@@ -426,6 +445,10 @@ const Buffer = struct {
     }
 
     fn drawRowCaret(writer: *Io.Writer, text: []const u8, at: ?usize, raw_columns: usize, prefix: []const u8, masked: bool, requested_padding: usize, soft: bool) !void {
+        return drawRowSelection(writer, text, at, raw_columns, prefix, masked, requested_padding, soft, null);
+    }
+
+    fn drawRowSelection(writer: *Io.Writer, text: []const u8, at: ?usize, raw_columns: usize, prefix: []const u8, masked: bool, requested_padding: usize, soft: bool, selected_range: ?Selection) !void {
         try writer.writeAll("\r\x1b[2K");
         const padding = horizontalPadding(raw_columns, requested_padding);
         const columns = raw_columns - 2 * padding;
@@ -449,7 +472,7 @@ const Buffer = struct {
             left = prev;
         }
         if (left != 0) try writer.writeByte('<');
-        try writeSegment(writer, text[left..cursor]);
+        try writeSelected(writer, text, left, cursor, selected_range);
         if (cursor == text.len) {
             if (soft and at != null) try writer.writeAll("\x1b7\x1b[7m \x1b[27m\x1b8");
             return;
@@ -470,12 +493,24 @@ const Buffer = struct {
                 return;
             }
             const after = next(text, cursor);
-            try writeSegment(writer, text[cursor..after]);
+            try writeSelected(writer, text, cursor, after, selected_range);
             try writer.writeAll("\x1b[27m");
-            try writeSegment(writer, text[after..right]);
-        } else try writeSegment(writer, text[cursor..right]);
+            try writeSelected(writer, text, after, right, selected_range);
+        } else try writeSelected(writer, text, cursor, right, selected_range);
         if (right < text.len) try writer.writeByte('>');
         if (at != null) try writer.writeAll("\x1b8");
+    }
+
+    fn writeSelected(writer: *Io.Writer, text: []const u8, from: usize, to: usize, selected_range: ?Selection) !void {
+        const range = selected_range orelse return writeSegment(writer, text[from..to]);
+        const start = @max(from, range.from);
+        const end = @min(to, range.to);
+        if (end <= start) return writeSegment(writer, text[from..to]);
+        try writeSegment(writer, text[from..start]);
+        try writer.writeAll("\x1b[4m");
+        try writeSegment(writer, text[start..end]);
+        try writer.writeAll("\x1b[24m");
+        try writeSegment(writer, text[end..to]);
     }
 
     fn writeSegment(writer: *Io.Writer, text: []const u8) !void {
@@ -685,7 +720,7 @@ const Frame = struct {
             try Buffer.drawRowPadded(writer, buf.suggestions.items[match], null, opts.columns, if (match == buf.selected) ">/" else " /", false, opts.editor_padding_x);
         }
         if (total > 1) try writer.print("\x1b[{d}A", .{total - 1});
-        try Buffer.drawRowCaret(writer, buf.bytes.items, buf.cursor, opts.columns, if (buf.literal or block) "| " else "> ", buf.masked, opts.editor_padding_x, opts.software_caret);
+        try Buffer.drawRowSelection(writer, buf.bytes.items, buf.cursor, opts.columns, if (buf.literal or block) "| " else "> ", buf.masked, opts.editor_padding_x, opts.software_caret, if (block) null else buf.selection());
         self.* = .{ .height = height, .above = 0 };
     }
 
@@ -714,7 +749,7 @@ const Frame = struct {
     }
 };
 
-pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, ctrl_page_up, ctrl_page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, delete_to_start, delete_to_end, history_previous, history_next, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, ignore };
+pub const Action = enum { left, right, home, end, buffer_home, buffer_end, page_up, page_down, ctrl_page_up, ctrl_page_down, reorder_up, reorder_down, older, newer, previous_word, next_word, delete, backspace, delete_word_backward, delete_word_forward, delete_to_start, delete_to_end, history_previous, history_next, undo, yank, yank_pop, literal_newline, paste, jump_forward, jump_backward, select_left, select_right, select_home, select_end, copy_selection, ignore };
 
 fn fromBinding(gesture: keys.Edit) Action {
     return switch (gesture) {
@@ -742,6 +777,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.yankPop" => .yank_pop,
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
+        .@"tui.input.copy" => .copy_selection,
         .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit" => .ignore, // Routed through physical key paths only when in scope.
     };
 }
@@ -813,6 +849,12 @@ pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@imp
         if (eq(key, "D")) return .left;
         if (eq(key, "H") or eq(key, "1~") or eq(key, "7~")) return .home;
         if (eq(key, "F") or eq(key, "4~") or eq(key, "8~")) return .end;
+        if (initial == '[') {
+            if (eq(key, "1;2D")) return .select_left;
+            if (eq(key, "1;2C")) return .select_right;
+            if (eq(key, "1;2H") or eq(key, "1;2~")) return .select_home;
+            if (eq(key, "1;2F") or eq(key, "4;2~")) return .select_end;
+        }
         if (eq(key, "1;5H") or eq(key, "1;5~")) return .buffer_home;
         if (eq(key, "1;5F") or eq(key, "4;5~")) return .buffer_end;
         if (eq(key, "1;3A")) return .reorder_up;
@@ -989,6 +1031,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                 else => escaped.?,
             },
             '\r', '\n' => {
+                buf.selection_anchor = null;
                 try frame.paint(io, &buf, opts, block, true);
                 return buf.submit(a);
             },
@@ -1024,15 +1067,21 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                 if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
                 if (jump) |direction| {
                     // A printable scalar is consumed as a target, never inserted.
+                    buf.selection_anchor = null;
                     buf.jump(bytes[0..n], direction);
                     break :blk .ignore;
                 }
                 // Coalesce consecutive typing, with a new checkpoint per
                 // word or every 64 scalars for a long unbroken sequence.
-                if (prior_typed == 0 or prior_typed == 64 or word_space.width(bytes[0..n]) != 0) {
+                const replacing = buf.selection();
+                if (replacing != null or prior_typed == 0 or prior_typed == 64 or word_space.width(bytes[0..n]) != 0) {
                     try edits.save(a, &buf);
                     edits.typed = 1;
                 } else edits.typed = prior_typed + 1;
+                if (replacing) |range| {
+                    if (n > budget - (buf.bytes.items.len - (range.to - range.from))) return error.LineTooLong;
+                    buf.cut(range.from, range.to);
+                }
                 try buf.insert(a, bytes[0..n], budget);
                 break :blk .ignore;
             },
@@ -1078,9 +1127,24 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         }
         if (action != .older and action != .newer and action != .page_up and action != .page_down) buf.preferred_column = null;
         if (action != .yank_pop) edits.yanked = null;
+        switch (action) {
+            .select_left,
+            .select_right,
+            .select_home,
+            .select_end,
+            .copy_selection,
+            .left,
+            .right,
+            .delete,
+            .backspace,
+            .ignore,
+            => {},
+            else => buf.selection_anchor = null,
+        }
+        const active_range = buf.selection();
         // Boundary-only delete keys do not add a fake undo step.
-        const text_changes = (action == .delete and buf.cursor < buf.bytes.items.len) or
-            (action == .backspace and buf.cursor > 0) or action == .literal_newline or action == .paste;
+        const text_changes = (action == .delete and (active_range != null or buf.cursor < buf.bytes.items.len)) or
+            (action == .backspace and (active_range != null or buf.cursor > 0)) or action == .literal_newline or action == .paste;
         if (text_changes) try edits.save(a, &buf);
         switch (action) {
             .ignore, .ctrl_page_up, .ctrl_page_down, .reorder_up, .reorder_down => {},
@@ -1090,14 +1154,43 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             },
             .undo => edits.restore(a, &buf),
             .yank, .yank_pop => try edits.yank(a, &buf, budget, action == .yank_pop),
-            .left => buf.cursor = previous(buf.bytes.items, buf.cursor),
-            .right => buf.cursor = next(buf.bytes.items, buf.cursor),
+            .left => {
+                buf.cursor = if (active_range) |range| range.from else previous(buf.bytes.items, buf.cursor);
+                buf.selection_anchor = null;
+            },
+            .right => {
+                buf.cursor = if (active_range) |range| range.to else next(buf.bytes.items, buf.cursor);
+                buf.selection_anchor = null;
+            },
+            .select_left, .select_right, .select_home, .select_end => if (!block and !buf.literal and !buf.masked) {
+                const text = buf.bytes.items;
+                const target = switch (action) {
+                    .select_left => previous(text, buf.cursor),
+                    .select_right => next(text, buf.cursor),
+                    .select_home => lineStart(text, buf.cursor),
+                    .select_end => contentEnd(text, buf.cursor),
+                    else => unreachable,
+                };
+                buf.extendSelection(target);
+            },
+            .copy_selection => if (!block and opts.draft_clipboard) {
+                if (io) |channel| if (active_range) |range| {
+                    _ = try @import("clipboard.zig").send(a, channel, buf.bytes.items[range.from..range.to]);
+                };
+            },
             .home => buf.cursor = lineStart(buf.bytes.items, buf.cursor),
             .end => buf.cursor = contentEnd(buf.bytes.items, buf.cursor),
             .buffer_home => buf.cursor = 0,
             .buffer_end => buf.cursor = buf.bytes.items.len,
-            .delete => buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor)),
-            .backspace => buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor),
+            .delete, .backspace => {
+                if (active_range) |range| {
+                    buf.cut(range.from, range.to);
+                } else if (action == .delete) {
+                    buf.cut(buf.cursor, next(buf.bytes.items, buf.cursor));
+                } else {
+                    buf.cut(previous(buf.bytes.items, buf.cursor), buf.cursor);
+                }
+            },
             .delete_word_backward, .delete_word_forward => try edits.killWord(a, &buf, action == .delete_word_forward, prior_kill),
             .delete_to_end => {
                 const end = contentEnd(buf.bytes.items, buf.cursor);
@@ -1142,6 +1235,32 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
     }
+}
+
+test "draft selection replaces whole graphemes without changing literal and protected input" {
+    const t = std.testing;
+    const a = t.allocator;
+    const opts: Options = .{ .history = &.{}, .commands = &.{} };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "ae\u{301}🧪z\x1b[D\x1b[1;2DX\r", "ae\u{301}Xz" },
+        .{ "a🧪z\x1b[D\x1b[1;2D\x7f\r", "az" },
+        .{ "abc\x1b[1;2H\x1b[3~\r", "" },
+        .{ "abc\x1b[1;2H\x1b[CX\r", "abcX" },
+        .{ "abc\x1b[1;2H\x1b[DX\r", "Xabc" },
+    };
+    for (cases) |case| {
+        var source = Io.Reader.fixed(case[0]);
+        const out = try edit(&source, a, null, opts, 128, false);
+        defer a.free(out);
+        try t.expectEqualStrings(case[1], out);
+    }
+
+    var masked: Buffer = .{};
+    defer masked.deinit(a);
+    try masked.insert(a, "/login openai inert-marker", 128);
+    try t.expect(masked.masked);
+    masked.extendSelection(0);
+    try t.expect(masked.selection() == null);
 }
 
 test "explicit tail erase only starts on the first obsolete row of the owned frame" {
@@ -1245,12 +1364,16 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.input.newLine", "\x1b\r" },
         .{ .@"tui.input.tab", "\t" },
         .{ .@"tui.input.submit", "\r" },
+        .{ .@"tui.input.copy", "\x1bOR" }, // Legacy inert F3: no terminal clipboard.
         .{ .@"app.clear", "\x03" },
         .{ .@"app.exit", "\x04" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
+    var covered: std.enums.EnumSet(keys.Edit) = .initEmpty();
     for (translations) |entry| {
         const binding, const original = entry;
+        try t.expect(!covered.contains(binding));
+        covered.insert(binding);
         var modified = opts;
         modified.bindings.editing[@intFromEnum(keys.Key.f2)] = binding;
         const start: []const u8 = switch (binding) {
@@ -1260,6 +1383,7 @@ test "mapped editing gestures match native draft, history and literal operations
             .@"tui.editor.pageUp" => "one\x1b\rtwo\x1b\rthree",
             .@"tui.editor.pageDown" => "one\x1b\rtwo\x1b\rthree\x1b[1;5H",
             .@"tui.input.tab" => "/de",
+            .@"tui.input.copy" => "abπz\x1b[D\x1b[1;2D",
             .@"app.exit" => "",
             else => "e\u{301}X 👩‍💻 X!\x1b[D\x1b[D\x1b[D",
         };
@@ -1280,6 +1404,7 @@ test "mapped editing gestures match native draft, history and literal operations
         const got = try edit(&key_reader, a, null, modified, 512, false);
         defer a.free(got);
         try t.expectEqualStrings(want, got);
+        if (binding == .@"tui.input.copy") try t.expectEqualStrings("abX+z", got);
     }
 }
 

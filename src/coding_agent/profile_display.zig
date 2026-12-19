@@ -22,8 +22,23 @@ pub const Field = enum {
     completion_rows,
     editor_padding,
     double_escape,
+    tree_initial_filter,
+    collected_padding,
+    hyperlink_targets,
+    code_indent,
+    cache_notice,
+    compaction_notice,
     collapse_changelog,
+    steer_policy,
+    follow_up_policy,
+    local_compaction,
+    compaction_reserve,
+    compaction_recent,
+    compaction_context,
 };
+
+pub const display_fields = std.meta.tags(Field)[0..@intFromEnum(Field.steer_policy)];
+pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..];
 
 pub const Choice = struct {
     label: []const u8,
@@ -33,7 +48,7 @@ pub const Choice = struct {
 const Spec = struct {
     label: []const u8,
     key: []const u8,
-    terminal: bool = false,
+    section: ?[]const u8 = null,
     choices: []const Choice,
 };
 
@@ -53,21 +68,73 @@ fn number(comptime label: []const u8, value: i64) Choice {
 
 const inherit: Choice = .{ .label = "Use defaults", .value = null };
 
+fn choiceRange(comptime first: usize, comptime count: usize, comptime prefix: []const Choice) [prefix.len + count]Choice {
+    var result: [prefix.len + count]Choice = undefined;
+    @memcpy(result[0..prefix.len], prefix);
+    for (result[prefix.len..], first..) |*option, n| option.* = .{ .label = "", .value = .{ .integer = @intCast(n) } };
+    return result;
+}
+
+const wheel_choices = choiceRange(1, 100, &.{ inherit, text("Automatic", "auto") });
+const completion_choices = choiceRange(3, 18, &.{inherit});
+
+pub fn choiceLabel(a: Allocator, value: Choice) ![]const u8 {
+    if (value.label.len != 0) return value.label;
+    return std.fmt.allocPrint(a, "{d} rows", .{value.value.?.integer});
+}
+
 pub fn spec(field: Field) Spec {
+    // A runtime anonymous array in a switch arm would make choices point into
+    // this call's stack. Materialize every descriptor before any menu can use it.
+    return switch (field) {
+        inline else => |tag| comptime fieldSpec(tag),
+    };
+}
+
+fn fieldSpec(comptime field: Field) Spec {
     return switch (field) {
         .quiet_startup => .{ .label = "Startup detail", .key = "quietStartup", .choices = &.{ .{ .label = "Full", .value = .{ .bool = false } }, text("Header only", "header"), .{ .label = "Quiet", .value = .{ .bool = true } }, inherit } },
         .terminal_mode => .{ .label = "Startup terminal mode", .key = "tuiMode", .choices = &.{ text("Regular", "regular"), text("Fullscreen", "fullscreen"), inherit } },
         .hardware_cursor => .{ .label = "Terminal cursor", .key = "showHardwareCursor", .choices = &.{ .{ .label = "Software caret", .value = .{ .bool = false } }, .{ .label = "Hardware cursor", .value = .{ .bool = true } }, inherit } },
         .scrollbar => .{ .label = "Transcript scrollbar", .key = "fullscreenScrollbar", .choices = &.{ text("Automatic", "auto"), text("Always", "always"), text("Hidden", "hidden"), inherit } },
-        .wheel => .{ .label = "Transcript mouse wheel", .key = "fullscreenWheelScrollLines", .choices = &.{ inherit, text("Automatic", "auto"), number("One row", 1), number("Three rows", 3), number("Six rows", 6) } },
-        .clear_tail => .{ .label = "Clear shrinking fullscreen drafts", .key = "clearOnShrink", .terminal = true, .choices = &on_off },
-        .color => .{ .label = "Terminal true color", .key = "trueColor", .terminal = true, .choices = &.{ inherit, .{ .label = "Enable", .value = .{ .bool = true } }, .{ .label = "Disable", .value = .{ .bool = false } } } },
-        .progress => .{ .label = "Terminal progress indication", .key = "showTerminalProgress", .terminal = true, .choices = &on_off },
+        .wheel => .{ .label = "Transcript mouse wheel", .key = "fullscreenWheelScrollLines", .choices = &wheel_choices },
+        .clear_tail => .{ .label = "Clear shrinking fullscreen drafts", .key = "clearOnShrink", .section = "terminal", .choices = &on_off },
+        .color => .{ .label = "Terminal true color", .key = "trueColor", .section = "terminal", .choices = &.{ inherit, .{ .label = "Enable", .value = .{ .bool = true } }, .{ .label = "Disable", .value = .{ .bool = false } } } },
+        .progress => .{ .label = "Terminal progress indication", .key = "showTerminalProgress", .section = "terminal", .choices = &on_off },
         .exit_output => .{ .label = "Fullscreen exit output", .key = "fullscreenExitOutput", .choices = &.{ inherit, text("Resume hint", "resume-hint"), text("Print active transcript to normal scrollback", "transcript") } },
-        .completion_rows => .{ .label = "Completion list rows", .key = "autocompleteMaxVisible", .choices = &.{ inherit, number("Four", 4), number("Six", 6), number("Eight", 8) } },
+        .completion_rows => .{ .label = "Completion list rows", .key = "autocompleteMaxVisible", .choices = &completion_choices },
         .editor_padding => .{ .label = "Editor horizontal padding", .key = "editorPaddingX", .choices = &.{ inherit, number("None", 0), number("One column", 1), number("Two columns", 2), number("Three columns", 3) } },
         .double_escape => .{ .label = "Empty draft, double Escape", .key = "doubleEscapeAction", .choices = &.{ inherit, text("None", "none"), text("Session tree", "tree"), text("Fork picker", "fork") } },
+        .tree_initial_filter => .{ .label = "Session tree initial filter", .key = "treeFilterMode", .choices = &.{
+            inherit, text("Default view", "default"), text("Without tools", "no-tools"), text("User turns only", "user-only"), text("Labeled only", "labeled-only"), text("All visible rows", "all"),
+        } },
+        .collected_padding => .{ .label = "Collected output padding", .key = "outputPad", .choices = &.{ inherit, number("No padding", 0), number("One column", 1) } },
+        .hyperlink_targets => .{ .label = "Visible terminal links", .key = "hyperlinks", .section = "terminal", .choices = &on_off },
+        .code_indent => .{ .label = "Markdown code indentation", .key = "codeBlockIndent", .section = "markdown", .choices = &.{
+            inherit, text("No indentation", ""), text("Two spaces", "  "), text("Four spaces", "    "), text("Vertical bar", "| "),
+        } },
+        .cache_notice => .{ .label = "Reported cache-drop notices", .key = "cacheMisses", .section = "notices", .choices = &on_off },
+        .compaction_notice => .{ .label = "Local compaction notices", .key = "compactionCosts", .section = "notices", .choices = &on_off },
         .collapse_changelog => .{ .label = "Condensed changelog", .key = "collapseChangelog", .choices = &on_off },
+        .steer_policy => .{ .label = "Steering queue", .key = "steeringMode", .choices = &.{
+            inherit, text("One at a time", "one-at-a-time"), text("All pending", "all"),
+        } },
+        .follow_up_policy => .{ .label = "Follow-up queue", .key = "followUpMode", .choices = &.{
+            inherit, text("One at a time", "one-at-a-time"), text("All pending", "all"),
+        } },
+        .local_compaction => .{ .label = "Local automatic compaction", .key = "enabled", .section = "compaction", .choices = &on_off },
+        .compaction_reserve => .{ .label = "Compaction token reserve", .key = "reserveTokens", .section = "compaction", .choices = &.{
+            inherit,                        number("No reserve", 0),        number("4,096 tokens", 4096), number("8,192 tokens", 8192),
+            number("16,384 tokens", 16384), number("32,768 tokens", 32768),
+        } },
+        .compaction_recent => .{ .label = "Recent tokens to keep", .key = "keepRecentTokens", .section = "compaction", .choices = &.{
+            inherit,                        number("4,096 tokens", 4096),   number("8,192 tokens", 8192), number("16,384 tokens", 16384),
+            number("20,000 tokens", 20000), number("32,768 tokens", 32768),
+        } },
+        .compaction_context => .{ .label = "Compaction context window hint", .key = "contextWindow", .section = "compaction", .choices = &.{
+            inherit,                        number("8,192 tokens", 8192),     number("16,384 tokens", 16384), number("32,768 tokens", 32768),
+            number("65,536 tokens", 65536), number("131,072 tokens", 131072),
+        } },
     };
 }
 
@@ -75,6 +142,8 @@ pub const StartupChoice = union(enum) {
     model: []const u8,
     scope: []const ScopeEntry,
     thinking: []const u8,
+    model_thinking: struct { id: []const u8, level: ?[]const u8 },
+    theme: ?[]const u8,
 };
 
 pub const Snapshot = struct {
@@ -86,6 +155,23 @@ pub const Snapshot = struct {
         return .{ .path = path, .original = try read(a, io, path) };
     }
 
+    pub fn currentChoice(self: Snapshot, a: Allocator, field: Field) !usize {
+        const details = spec(field);
+        const document = try parse(a, self.original orelse "{}");
+        const current: ?Value = if (details.section) |section| value: {
+            const node = document.object.get(section) orelse break :value null;
+            if (node != .object) return error.InvalidProfileDisplaySection;
+            break :value node.object.get(details.key);
+        } else document.object.get(details.key);
+        var fallback: usize = 0;
+        for (details.choices, 0..) |choice, index| {
+            if (choice.value) |proposed| {
+                if (current) |prior| if (equal(prior, proposed)) return index;
+            } else fallback = index;
+        }
+        return fallback;
+    }
+
     /// The caller supplies an explicit confirmed choice. Do not overwrite a
     /// profile if it changed since the menu opened, or if it has an invalid shape.
     pub fn save(self: Snapshot, a: Allocator, io: Io, field: Field, selection: usize) !bool {
@@ -94,13 +180,13 @@ pub const Snapshot = struct {
         const value = details.choices[selection].value;
         var document = try parse(a, self.original orelse "{}");
         var object = &document.object;
-        if (details.terminal) {
-            if (object.getPtr("terminal")) |node| {
+        if (details.section) |section| {
+            if (object.getPtr(section)) |node| {
                 if (node.* != .object) return error.InvalidProfileDisplaySection;
                 object = &node.object;
             } else {
                 if (value == null) return false;
-                const entry = try object.getOrPut(a, "terminal");
+                const entry = try object.getOrPut(a, section);
                 entry.value_ptr.* = .{ .object = .empty };
                 object = &entry.value_ptr.object;
             }
@@ -120,17 +206,52 @@ pub const Snapshot = struct {
     pub fn saveStartup(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, choice: StartupChoice) !bool {
         var document = try parse(a, self.original orelse "{}");
         const object = &document.object;
-        const key: []const u8 = switch (choice) {
-            .model => "defaultModel",
-            .scope => "enabledModels",
-            .thinking => "defaultThinkingLevel",
-        };
-        if (choice != .thinking) {
+        if (choice == .model or choice == .scope or choice == .model_thinking) {
             const pinned = object.get("defaultProvider") orelse object.get("provider") orelse return error.ProfileProviderNotPinned;
             if (pinned != .string or !std.mem.eql(u8, pinned.string, provider))
                 return error.ProfileProviderNotPinned;
         }
+        if (choice == .model_thinking) {
+            const selected = choice.model_thinking;
+            try checkModel(available, provider, selected.id);
+            const name = try std.fmt.allocPrint(a, "{s}/{s}", .{ provider, selected.id });
+            const existing = object.getPtr("modelThinkingLevels");
+            const level = selected.level orelse {
+                const node = existing orelse return false;
+                if (node.* != .object) return error.InvalidProfileDisplaySection;
+                if (!node.object.orderedRemove(name)) return false;
+                return self.writeDocument(io, a, document);
+            };
+            const replacement: Value = .{ .string = try resources.thinkingLevel(level) };
+            const node = existing orelse try sectionObject(a, object, "modelThinkingLevels");
+            if (node.* != .object) return error.InvalidProfileDisplaySection;
+            if (node.object.get(name)) |old| {
+                if (equal(old, replacement)) return false;
+            } else if (node.object.count() >= @import("settings.zig").max_model_preferences)
+                return error.ProfileModelPreferenceLimit;
+            try node.object.put(a, name, replacement);
+            return self.writeDocument(io, a, document);
+        }
+        if (choice == .theme and choice.theme == null) {
+            if (!object.orderedRemove("theme")) return false;
+            return self.writeDocument(io, a, document);
+        }
+        const key: []const u8 = switch (choice) {
+            .model => "defaultModel",
+            .scope => "enabledModels",
+            .thinking => "defaultThinkingLevel",
+            .theme => "theme",
+            .model_thinking => unreachable,
+        };
         const replacement: Value = switch (choice) {
+            .model_thinking => unreachable,
+            .theme => |maybe| value: {
+                const name = maybe orelse unreachable;
+                if (!std.mem.eql(u8, name, "dark") and !std.mem.eql(u8, name, "light") and
+                    !std.mem.eql(u8, name, "system") and !std.mem.eql(u8, name, "light/dark"))
+                    return error.UnavailableStartupTheme;
+                break :value .{ .string = name };
+            },
             .model => |id| value: {
                 try checkModel(available, provider, id);
                 break :value .{ .string = id };
@@ -193,6 +314,12 @@ pub const Snapshot = struct {
         return true;
     }
 };
+
+fn sectionObject(a: Allocator, parent: *std.json.ObjectMap, section: []const u8) !*Value {
+    const entry = try parent.getOrPut(a, section);
+    if (!entry.found_existing) entry.value_ptr.* = .{ .object = .empty };
+    return entry.value_ptr;
+}
 
 fn checkModel(available: []const models.Model, provider: []const u8, id: []const u8) !void {
     try models.validateId(id);
@@ -321,12 +448,12 @@ test "confirmed display choices round trip through the actual startup settings r
         .{ .terminal_mode, 1 },
         .{ .hardware_cursor, 0 },
         .{ .scrollbar, 1 },
-        .{ .wheel, 4 },
+        .{ .wheel, 7 },
         .{ .clear_tail, 1 },
         .{ .color, 1 },
         .{ .progress, 1 },
         .{ .exit_output, 2 },
-        .{ .completion_rows, 3 },
+        .{ .completion_rows, 6 },
         .{ .editor_padding, 4 },
         .{ .double_escape, 2 },
         .{ .collapse_changelog, 1 },
@@ -350,6 +477,169 @@ test "confirmed display choices round trip through the actual startup settings r
     try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
     try t.expect(settings.double_escape == .tree);
     try t.expect(settings.collapse_changelog);
+}
+
+test "profile presets support full numeric ranges and reflect the saved value without changing inherited keys" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"fullscreenWheelScrollLines\":6,\"terminal\":{\"keep\":\"original\"}}" });
+    const original = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 102), spec(.wheel).choices.len);
+    try t.expectEqual(@as(usize, 19), spec(.completion_rows).choices.len);
+    try t.expectEqual(@as(usize, 7), try original.currentChoice(a, .wheel));
+    try t.expectEqualStrings("100 rows", try choiceLabel(a, spec(.wheel).choices[101]));
+    try t.expectEqualStrings("3 rows", try choiceLabel(a, spec(.completion_rows).choices[1]));
+    try t.expectError(error.InvalidProfileDisplayChoice, original.save(a, io, .wheel, 102));
+    for ([_]struct { Field, usize }{
+        .{ .wheel, 101 },
+        .{ .completion_rows, 18 },
+        .{ .tree_initial_filter, 4 },
+        .{ .collected_padding, 2 },
+        .{ .hyperlink_targets, 1 },
+        .{ .code_indent, 4 },
+        .{ .cache_notice, 1 },
+        .{ .compaction_notice, 1 },
+    }) |entry| {
+        const before = try Snapshot.open(a, io, root);
+        try t.expect(try before.save(a, io, entry[0], entry[1]));
+        const after = try Snapshot.open(a, io, root);
+        try t.expectEqual(entry[1], try after.currentChoice(a, entry[0]));
+    }
+    const persisted = (try Snapshot.open(a, io, root)).original.?;
+    var settings = try config.parse(a, persisted);
+    defer settings.deinit(a);
+    try t.expectEqual(@as(u8, 100), settings.transcript_wheel.?.lines);
+    try t.expectEqual(@as(usize, 20), settings.autocomplete_max_visible);
+    try t.expect(settings.tree_filter.? == .labeled);
+    try t.expect(settings.output_pad and settings.terminal_links and settings.terminal_links_explicit);
+    try t.expectEqualStrings("| ", settings.markdown_code_indent.text());
+    try t.expect(settings.notices.cache_misses and settings.notices.compaction_costs);
+    try t.expectEqualStrings("original", (try parse(a, persisted)).object.get("terminal").?.object.get("keep").?.string);
+    const current = try Snapshot.open(a, io, root);
+    try t.expect(!(try current.save(a, io, .wheel, 101)));
+    try t.expect(try current.save(a, io, .wheel, 0));
+    const cleared = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 0), try cleared.currentChoice(a, .wheel));
+    try t.expect((try parse(a, cleared.original.?)).object.get("fullscreenWheelScrollLines") == null);
+}
+
+test "preset choice slices survive looking up other settings" {
+    const t = std.testing;
+    const fields = [_]Field{ .steer_policy, .follow_up_policy, .compaction_reserve };
+    var held: [fields.len]Spec = undefined;
+    for (fields, &held) |field, *slot| slot.* = spec(field);
+    for (display_fields) |field| try t.expect(spec(field).choices.len != 0);
+    try t.expectEqualStrings("One at a time", held[0].choices[1].label);
+    try t.expectEqualStrings("one-at-a-time", held[0].choices[1].value.?.string);
+    try t.expectEqualStrings("All pending", held[1].choices[2].label);
+    try t.expectEqualStrings("all", held[1].choices[2].value.?.string);
+    try t.expectEqualStrings("8,192 tokens", held[2].choices[3].label);
+    try t.expectEqual(@as(i64, 8192), held[2].choices[3].value.?.integer);
+}
+
+test "explicit profile conversation presets preserve queue and compaction policy boundaries" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"queueMode\":\"one-at-a-time\",\"compaction\":{\"retain\":\"unchanged\"},\"defaultProvider\":\"mock\"}",
+    });
+    try t.expectEqual(@as(usize, 6), conversation_fields.len);
+    try t.expectEqual(Field.collapse_changelog, display_fields[display_fields.len - 1]);
+    for ([_]struct { Field, usize }{
+        .{ .steer_policy, 1 },       .{ .follow_up_policy, 2 },  .{ .local_compaction, 1 },
+        .{ .compaction_reserve, 3 }, .{ .compaction_recent, 4 }, .{ .compaction_context, 4 },
+    }) |entry| {
+        const before = try Snapshot.open(a, io, root);
+        try t.expect(try before.save(a, io, entry[0], entry[1]));
+        const after = try Snapshot.open(a, io, root);
+        try t.expectEqual(entry[1], try after.currentChoice(a, entry[0]));
+        try t.expect(!(try after.save(a, io, entry[0], entry[1])));
+    }
+    const saved = try Snapshot.open(a, io, root);
+    var settings = try config.parse(a, saved.original.?);
+    defer settings.deinit(a);
+    try t.expectEqual(@as(usize, 8192), settings.compaction.reserve_tokens);
+    try t.expectEqual(@as(usize, 20000), settings.compaction.keep_recent_tokens);
+    try t.expectEqual(@as(?usize, 65536), settings.compaction.context_window);
+    try t.expect(settings.auto_compaction);
+    try t.expectEqualStrings("one-at-a-time", @tagName(settings.steering_mode));
+    try t.expectEqualStrings("all", @tagName(settings.follow_up_mode));
+    const tree = (try parse(a, saved.original.?)).object;
+    try t.expectEqualStrings("mock", tree.get("defaultProvider").?.string);
+    try t.expectEqualStrings("unchanged", tree.get("compaction").?.object.get("retain").?.string);
+    try t.expect(try saved.save(a, io, .follow_up_policy, 0));
+    const reset = try Snapshot.open(a, io, root);
+    try t.expectEqualStrings("one-at-a-time", (try parse(a, reset.original.?)).object.get("queueMode").?.string);
+    try t.expect((try parse(a, reset.original.?)).object.get("followUpMode") == null);
+}
+
+test "model-specific thinking and built-in startup theme save and reset independently" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const catalog: []const models.Model = &.{
+        .{ .provider = "mock", .id = "a", .name = "A" },
+        .{ .provider = "mock", .id = "b", .name = "B" },
+    };
+    const initial = "{\"defaultProvider\":\"mock\",\"defaultThinkingLevel\":\"medium\",\"modelThinkingLevels\":{\"mock/b\":\"low\",\"elsewhere/a\":\"off\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = initial });
+    const before = try Snapshot.open(a, io, root);
+    try t.expectError(error.UnavailableStartupTheme, before.saveStartup(a, io, "", &.{}, .{ .theme = "../external" }));
+    try t.expectError(error.InvalidThinkingLevel, before.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = "bogus" } }));
+    try t.expectError(error.ProfileProviderNotPinned, before.saveStartup(a, io, "other", catalog, .{ .model_thinking = .{ .id = "a", .level = "off" } }));
+    try t.expectEqualStrings(initial, (try Snapshot.open(a, io, root)).original.?);
+    try t.expect(try before.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = "high" } }));
+    const chosen = try Snapshot.open(a, io, root);
+    try t.expect(!(try chosen.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = "high" } })));
+    try t.expect(try chosen.saveStartup(a, io, "", &.{}, .{ .theme = "light" }));
+    const saved = try Snapshot.open(a, io, root);
+    var s = try config.parse(a, saved.original.?);
+    defer s.deinit(a);
+    try t.expectEqualStrings("high", s.preference("mock", "a").thinking.?);
+    try t.expectEqualStrings("low", s.preference("mock", "b").thinking.?);
+    try t.expectEqualStrings("off", s.preference("elsewhere", "a").thinking.?);
+    try t.expectEqualStrings("medium", s.thinking.?);
+    try t.expectEqualStrings("light", s.theme.?);
+    try t.expect(try saved.saveStartup(a, io, "mock", catalog, .{ .model_thinking = .{ .id = "a", .level = null } }));
+    for ([_][]const u8{ "system", "light/dark" }) |theme| {
+        const previous = try Snapshot.open(a, io, root);
+        try t.expect(try previous.saveStartup(a, io, "", &.{}, .{ .theme = theme }));
+        const updated = try Snapshot.open(a, io, root);
+        try t.expectEqualStrings(theme, (try parse(a, updated.original.?)).object.get("theme").?.string);
+        try t.expect(!(try updated.saveStartup(a, io, "", &.{}, .{ .theme = theme })));
+    }
+    const reset = try Snapshot.open(a, io, root);
+    try t.expect(try reset.saveStartup(a, io, "", &.{}, .{ .theme = null }));
+    var final = try config.parse(a, (try Snapshot.open(a, io, root)).original.?);
+    defer final.deinit(a);
+    try t.expect(final.preference("mock", "a").thinking == null);
+    try t.expect(final.theme == null);
+    try t.expectEqualStrings("low", final.preference("mock", "b").thinking.?);
+    try t.expectEqualStrings("medium", final.thinking.?);
 }
 
 test "startup choices store an exact ordered scope without changing the provider or settings boundaries" {

@@ -10,6 +10,20 @@ const depth = @import("color_depth.zig");
 pub const trueColor = depth.enabled;
 
 pub const Mode = enum { regular, fullscreen };
+pub const Appearance = enum { dark, light };
+
+/// Read only the bounded ANSI background hint. No terminal query, input
+/// consumption, shell, OS theme lookup, or remote/multiplexer assumption.
+pub fn terminalAppearance(hint: ?[]const u8) Appearance {
+    const raw = hint orelse return .dark;
+    const start = if (std.mem.lastIndexOfScalar(u8, raw, ';')) |last| last + 1 else 0;
+    const bg = std.mem.trim(u8, raw[start..], " \t\r\n");
+    if (bg.len == 0 or bg.len > 2) return .dark;
+    for (bg) |digit| if (!std.ascii.isDigit(digit)) return .dark;
+    const index = std.fmt.parseInt(u8, bg, 10) catch return .dark;
+    return if (index == 7 or (index >= 9 and index <= 15)) .light else .dark;
+}
+
 pub const Palette = struct {
     name: []const u8 = "dark",
     accent: []const u8 = ansi.cyan,
@@ -93,12 +107,15 @@ fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
 
 const max_files = 64;
 const max_file_size = 64 * 1024;
+const light_palette: Palette = .{ .name = "light", .accent = ansi.blue, .muted = "\x1b[90m", .toolTitle = ansi.blue };
+
 pub const Registry = struct {
     arena: Allocator,
     items: std.ArrayList(Palette) = .empty,
     active: usize = 0,
     attempts: usize = 0,
     rgb_enabled: bool = true,
+    appearance: Appearance = .dark,
 
     pub fn get(self: Registry) Palette {
         return self.items.items[self.active];
@@ -110,7 +127,13 @@ pub const Registry = struct {
     }
 
     pub fn select(self: *Registry, name: []const u8) !void {
-        self.active = self.index(name) orelse return error.UnknownTheme;
+        const effective = if (std.mem.indexOfScalar(u8, name, '/')) |slash| pair: {
+            const light = std.mem.trim(u8, name[0..slash], " \t\r\n");
+            const dark = std.mem.trim(u8, name[slash + 1 ..], " \t\r\n");
+            if (!validName(light) or !validName(dark)) return error.UnknownTheme;
+            break :pair if (self.appearance == .light) light else dark;
+        } else name;
+        self.active = self.index(effective) orelse return error.UnknownTheme;
     }
 
     fn reserveFile(self: *Registry) !void {
@@ -171,13 +194,16 @@ pub const Registry = struct {
     /// All storage belongs to the interactive session's arena. No theme
     /// resources are consulted for providers, print mode or RPC commands.
     pub fn init(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool) !Registry {
-        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true);
+        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true, .dark);
     }
 
-    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool) !Registry {
-        var self = Registry{ .arena = a, .rgb_enabled = rgb_enabled };
+    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool, appearance: Appearance) !Registry {
+        var self = Registry{ .arena = a, .rgb_enabled = rgb_enabled, .appearance = appearance };
         try self.items.append(a, .{});
-        try self.items.append(a, .{ .name = "light", .accent = ansi.blue, .muted = "\x1b[90m", .toolTitle = ansi.blue });
+        try self.items.append(a, light_palette);
+        var system: Palette = if (appearance == .light) light_palette else .{};
+        system.name = "system";
+        try self.items.append(a, system);
         if (disabled) return self;
         if (agent_dir) |dir| try self.discover(io, dir, false);
         if (project_dir) |dir| try self.discover(io, dir, true);
@@ -203,6 +229,7 @@ pub const Snapshot = struct {
         paths: []const []const u8,
         disabled: bool,
         rgb_enabled: bool = true,
+        appearance: Appearance = .dark,
     };
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) !Snapshot {
@@ -210,7 +237,7 @@ pub const Snapshot = struct {
         errdefer gpa.destroy(storage);
         storage.* = std.heap.ArenaAllocator.init(gpa);
         errdefer storage.deinit();
-        const entries = try Registry.initDepth(storage.allocator(), io, opts.agent_dir, opts.project_dir, opts.paths, opts.disabled, opts.rgb_enabled);
+        const entries = try Registry.initDepth(storage.allocator(), io, opts.agent_dir, opts.project_dir, opts.paths, opts.disabled, opts.rgb_enabled, opts.appearance);
         return .{ .gpa = gpa, .arena = storage, .options = opts, .registry = entries };
     }
 
@@ -226,6 +253,47 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 };
+
+test "theme appearance follows only a valid ANSI background hint" {
+    const t = std.testing;
+    for ([_][]const u8{ "0;7", "8;15", "1;xpm;09", "0; 12 ", "7" }) |hint|
+        try t.expectEqual(Appearance.light, terminalAppearance(hint));
+    for ([_][]const u8{ "", "0;", "15;0", "15;6", "15;8", "0;16", "0;42", "0;default", "0;-7", "0;0x7", "0;007", "0;\x1b[7m" }) |hint|
+        try t.expectEqual(Appearance.dark, terminalAppearance(hint));
+    try t.expectEqual(Appearance.dark, terminalAppearance(null));
+}
+
+test "system and paired themes resolve without changing named palettes or failed selections" {
+    const t = std.testing;
+    for ([_]Appearance{ .light, .dark }, [_][]const u8{ ansi.blue, ansi.cyan }) |appearance, accent| {
+        var snapshot = try Snapshot.init(t.allocator, t.io, .{
+            .agent_dir = null,
+            .project_dir = null,
+            .paths = &.{},
+            .disabled = false,
+            .appearance = appearance,
+        });
+        defer snapshot.deinit();
+        try t.expectEqualStrings("dark", snapshot.registry.get().name);
+        try snapshot.registry.select("system");
+        try t.expectEqualStrings("system", snapshot.registry.get().name);
+        try t.expectEqualStrings(accent, snapshot.registry.get().accent);
+        var reloaded = try snapshot.reload(t.io);
+        defer reloaded.deinit();
+        try t.expectEqualStrings(accent, reloaded.registry.get().accent);
+        try snapshot.registry.select(" light / dark ");
+        try t.expectEqualStrings(if (appearance == .light) "light" else "dark", snapshot.registry.get().name);
+        try t.expectEqualStrings(accent, snapshot.registry.get().accent);
+        for ([_][]const u8{ "light/", "/dark", "light/dark/system", "lost/lost" }) |bad| {
+            try t.expectError(error.UnknownTheme, snapshot.registry.select(bad));
+            try t.expectEqualStrings(accent, snapshot.registry.get().accent);
+        }
+        try snapshot.registry.select("light");
+        try t.expectEqualStrings(ansi.blue, snapshot.registry.get().accent);
+        try snapshot.registry.select("dark");
+        try t.expectEqualStrings(ansi.cyan, snapshot.registry.get().accent);
+    }
+}
 
 test "theme registry resolves RGB, palette indices and OKHSL aliases without raw controls" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

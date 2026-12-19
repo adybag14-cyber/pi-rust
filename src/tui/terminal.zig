@@ -1,9 +1,10 @@
 //! Temporary, foreground-only keyboard mode for the interactive editor.
 //! No code-page, terminal profile or signal-handler changes. Restore the
 //! original input before tools and local commands. During a provider wait,
-//! an explicitly attached foreground monitor can accept a leading Ctrl+C.
+//! an attached foreground monitor accepts a leading cancellation key only.
 const std = @import("std");
 const Io = std.Io;
+const InterruptBindings = @import("keys.zig").InterruptBindings;
 const os = @import("builtin").os.tag;
 const supported_posix = switch (os) {
     .linux, .macos, .freebsd, .openbsd, .netbsd => true,
@@ -12,6 +13,12 @@ const supported_posix = switch (os) {
 
 pub const Keyboard = if (os == .windows) Windows else if (supported_posix) Posix else Unsupported;
 pub const Viewport = struct { columns: usize, rows: usize };
+
+fn consumeInterrupt(reader: *Io.Reader, bindings: InterruptBindings) bool {
+    const length = bindings.prefix(reader.buffered()) orelse return false;
+    reader.toss(length);
+    return true;
+}
 
 pub fn escapeTimeout(raw: ?[]const u8) ?u16 {
     const text = raw orelse return null;
@@ -144,13 +151,12 @@ const Posix = struct {
         return descriptors[0].revents & std.posix.POLL.IN != 0;
     }
 
-    fn interrupt(reader: *Io.Reader) !bool {
+    fn interrupt(reader: *Io.Reader, bindings: InterruptBindings) !bool {
         var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&descriptors, 0) == 0) return false;
         if (descriptors[0].revents & std.posix.POLL.IN == 0) return error.EndOfStream;
-        if (try reader.peekByte() != 3) return false;
-        reader.toss(1);
-        return true;
+        _ = try reader.peekByte();
+        return consumeInterrupt(reader, bindings);
     }
 
     pub fn restore(self: Posix) !void {
@@ -253,20 +259,45 @@ const Windows = struct {
         }
     }
 
-    fn interrupt(_: *Io.Reader) !bool {
+    fn isInput(event: ConsoleEvent) bool {
+        if (event.kind != 1 or event.key.down == 0) return false;
+        return event.key.vkey < 0x10 or event.key.vkey > 0x12 or event.key.unit != 0;
+    }
+
+    fn interrupt(_: *Io.Reader, bindings: InterruptBindings) !bool {
         comptime std.debug.assert(@sizeOf(ConsoleEvent) == 20 and @offsetOf(ConsoleEvent, "key") == 4);
         const handle = Io.File.stdin().handle;
         var events: [32]ConsoleEvent = undefined;
         var count: u32 = 0;
         if (PeekConsoleInputW(handle, &events, events.len, &count) == 0) return error.ReadFailed;
-        for (events[0..count], 0..) |event, i| {
-            if (event.kind != 1 or event.key.down == 0) continue;
-            // Ignore key releases, modifiers and resize records. Never eat a
-            // regular key or a pending multi-key escape sequence to find a Ctrl+C.
-            if (event.key.vkey >= 0x10 and event.key.vkey <= 0x12 and event.key.unit == 0) continue;
-            if (event.key.unit != 3 and !(event.key.vkey == 0x43 and event.key.flags & 0x0c != 0)) return false;
+        const pending = events[0..count];
+        for (pending, 0..) |event, i| {
+            // Leave the first ordinary key or any incomplete escape in place.
+            if (!isInput(event)) continue;
+            const key = event.key;
+            const fixed = key.unit == 3 or (key.vkey == 0x43 and key.flags & 0x0c != 0);
+            const function = key.unit == 0 and key.vkey >= 0x71 and key.vkey <= 0x7b and
+                key.flags & 0x1f == 0 and bindings.accepts(@intCast(key.vkey - 0x6f));
+            var consumed: usize = if (fixed or function) i + 1 else 0;
+            if (consumed == 0 and key.unit == 27) {
+                // A console host may present a VT sequence as character events.
+                // Inspect a complete short prefix without altering the queue.
+                var bytes: [5]u8 = undefined;
+                var n: usize = 0;
+                for (pending[i..], i..) |candidate, j| {
+                    if (!isInput(candidate)) continue;
+                    if (candidate.key.unit == 0 or candidate.key.unit > 127 or n == bytes.len) break;
+                    bytes[n] = @intCast(candidate.key.unit);
+                    n += 1;
+                    if (bindings.prefix(bytes[0..n]) != null) {
+                        consumed = j + 1;
+                        break;
+                    }
+                }
+            }
+            if (consumed == 0) return false;
             var read: u32 = 0;
-            if (ReadConsoleInputW(handle, &events, @intCast(i + 1), &read) == 0 or read != i + 1) return error.ReadFailed;
+            if (ReadConsoleInputW(handle, &events, @intCast(consumed), &read) == 0 or read != consumed) return error.ReadFailed;
             return true;
         }
         return false;
@@ -286,7 +317,7 @@ const Unsupported = struct {
     fn escapeReady(_: Io, _: u16) !bool {
         return false;
     }
-    fn interrupt(_: *Io.Reader) !bool {
+    fn interrupt(_: *Io.Reader, _: InterruptBindings) !bool {
         return false;
     }
     fn viewport(_: Io) ?Viewport {
@@ -311,10 +342,11 @@ test "Escape timeout recognizes only explicit bounded milliseconds and never flu
 }
 
 /// No global signal handler and no background keyboard reader. While waiting
-/// on HTTP, consume a leading Ctrl+C only. Typed-ahead prompts and bracketed
-/// pastes stay queued for the editor; Ctrl+C behind them belongs to that draft.
+/// on HTTP, consume only a complete leading Ctrl+C or explicit function key.
+/// Typed-ahead prompts and bracketed pastes stay queued for the editor.
 pub const Foreground = struct {
     reader: *Io.Reader,
+    interrupts: ?*const InterruptBindings = null,
     keyboard: ?Keyboard = null,
 
     pub fn monitor(self: *Foreground) @import("../agent/loop.zig").RequestMonitor {
@@ -329,12 +361,9 @@ pub const Foreground = struct {
     }
     fn poll(raw: *anyopaque) !bool {
         const self: *Foreground = @ptrCast(@alignCast(raw));
-        if (self.reader.bufferedLen() != 0) {
-            if (self.reader.buffered()[0] != 3) return false;
-            self.reader.toss(1);
-            return true;
-        }
-        return Keyboard.interrupt(self.reader);
+        const bindings: InterruptBindings = if (self.interrupts) |map| map.* else .{};
+        if (self.reader.bufferedLen() != 0) return consumeInterrupt(self.reader, bindings);
+        return Keyboard.interrupt(self.reader, bindings);
     }
     fn leave(raw: *anyopaque) !void {
         const self: *Foreground = @ptrCast(@alignCast(raw));
@@ -354,4 +383,18 @@ test "foreground cancellation does not intercept typed ahead prompts or paste bl
     foreground.reader = &pasted;
     try std.testing.expect(!try driver.poll(driver.context));
     try std.testing.expectEqual(@as(u8, 0x1b), try pasted.takeByte());
+
+    var map: InterruptBindings = .{};
+    map.functions[5] = true; // F7
+    foreground.interrupts = &map;
+    var complete = Io.Reader.fixed("\x1b[18~later\r");
+    foreground.reader = &complete;
+    try std.testing.expect(try driver.poll(driver.context));
+    try std.testing.expectEqualStrings("later\r", complete.buffered());
+    for ([_][]const u8{ "text\x1b[18~", "\x1b[18", "\x1b[200~\x1b[18~\x1b[201~" }) |bytes| {
+        var typed = Io.Reader.fixed(bytes);
+        foreground.reader = &typed;
+        try std.testing.expect(!try driver.poll(driver.context));
+        try std.testing.expectEqualStrings(bytes, typed.buffered());
+    }
 }

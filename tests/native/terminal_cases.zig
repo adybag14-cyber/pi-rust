@@ -9,6 +9,7 @@ const Endpoint = @import("loopback.zig");
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
+    .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
@@ -32,6 +33,7 @@ pub const cases = .{
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
+    .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
     .{ "test_keymap_theme_and_prompt_reload_commit_together", reloadAtomic },
     .{ "test_fullscreen_tail_keeps_every_chunk_and_rejects_runaway_output", tail.replay },
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
@@ -43,12 +45,16 @@ pub const cases = .{
     .{ "test_escape_timeout_does_not_steal_later_printable_or_immediate_alt_key", escapeTimeoutEditor },
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
+    .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
+    .{ "test_fullscreen_profile_display_defaults_select_and_retain_an_exact_wheel_range_value", displayExactRange },
     .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
+    .{ "test_conversation_presets_save_individual_queue_and_local_compaction_defaults", conversationPresets },
+    .{ "test_startup_profile_persists_independent_per_model_thinking_and_theme", modelThinkingAndTheme },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
@@ -1599,6 +1605,40 @@ fn themeDepth(ctx: *Case) !void {
     }
 }
 
+fn terminalAppearanceThemes(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    _ = ctx.env.orderedRemove("NO_COLOR");
+    const Probe = struct { hint: []const u8, setting: []const u8, flags: []const []const u8 = &.{}, blue: bool };
+    for ([_]Probe{
+        .{ .hint = "0;7", .setting = "system", .blue = true },
+        .{ .hint = "0;8", .setting = "system", .blue = false },
+        .{ .hint = "0;15", .setting = "light/dark", .blue = true },
+        .{ .hint = "0;default", .setting = "light/dark", .blue = false },
+        .{ .hint = "0;15", .setting = "light/dark", .flags = &.{ "--use-theme", "dark" }, .blue = false },
+    }) |probe| {
+        try ctx.env.put("COLORFGBG", probe.hint);
+        const profile_json = try std.fmt.allocPrint(ctx.a, "{{\"theme\":\"{s}\"}}", .{probe.setting});
+        try ctx.write("agent/settings.json", profile_json);
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = probe.flags,
+            .keys = "/quit\r",
+        }));
+        try Case.contains(try stripSgr(ctx, output), "pi (pi-zig)");
+        // ConPTY can translate the exact SGR; native unit tests cover both palette values there.
+        if (comptime builtin.os.tag != .windows) {
+            try Case.contains(output, if (probe.blue) "\x1b[34mpi (pi-zig)" else "\x1b[36mpi (pi-zig)");
+            try Case.absent(output, if (probe.blue) "\x1b[36mpi (pi-zig)" else "\x1b[34mpi (pi-zig)");
+        }
+        try std.testing.expectEqualStrings(profile_json, try ctx.read("agent/settings.json"));
+    }
+    try ctx.env.put("NO_COLOR", "1");
+    const plain = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .keys = "/quit\r" }));
+    try Case.contains(try stripSgr(ctx, plain), "pi (pi-zig)");
+    try Case.absent(plain, "\x1b[34mpi (pi-zig)");
+    try Case.absent(plain, "\x1b[36mpi (pi-zig)");
+}
+
 fn truecolor(ctx: *Case) !void {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try ctx.write("demo.json", "{\"name\":\"demo\",\"colors\":{" ++
@@ -1668,6 +1708,15 @@ fn rawEditor(ctx: *Case) !void {
 }
 
 fn cancelStream(ctx: *Case) !void {
+    return cancelStreamWithKey(ctx, "\x03");
+}
+
+fn interruptAlias(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"app.interrupt\":\"f7\"}");
+    return cancelStreamWithKey(ctx, "\x1b[18~");
+}
+
+fn cancelStreamWithKey(ctx: *Case, cancel_key: []const u8) !void {
     var gate: Endpoint.Gate = .{};
     const replies = [_]Endpoint.Reply{
         .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"tentative\"},\"finish_reason\":null}]}\r\n\r\n", .wait_gate = &gate, .gate_ms = 7000, .extra_length = 50 },
@@ -1687,7 +1736,7 @@ fn cancelStream(ctx: *Case) !void {
         .stage_timeout_ms = 4000,
         .stages = &.{
             .{ .keys = "discard me\r" },
-            .{ .wait_for = .{ .saw = "tentative" }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = "tentative" }, .keys = cancel_key },
             .{ .wait_for = .{ .saw = "Model request cancelled." }, .keys = "keep this\r", .release = &gate.released },
             .{ .wait_for = .{ .saw = "recovered" }, .keys = "/quit\r" },
         },
@@ -2066,7 +2115,7 @@ fn confirmedDisplayPolicy(ctx: *Case) !void {
                 .{ .keys = "/settings\r" },
                 .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
                 .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "\x1b[A\r" },
-                .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[B\r" },
+                .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[A\r" },
                 .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = if (save) "\x1b[A\r" else "\r" },
                 .{ .wait_for = .{ .saw = if (save) "Saved to your user profile for future starts." else "Profile unchanged." }, .keys = "/quit\r" },
             },
@@ -2083,6 +2132,28 @@ fn confirmedDisplayPolicy(ctx: *Case) !void {
             try std.testing.expectEqualStrings("auto", snapshot.object.get("terminal").?.object.get("trueColor").?.string);
         }
     }
+}
+
+fn displayExactRange(ctx: *Case) !void {
+    try ctx.write("agent/settings.json", "{\"fullscreenWheelScrollLines\":6,\"untouched\":\"kept\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "transcript mouse wheel\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Transcript mouse wheel" }, .keys = "100 rows\r" },
+            .{ .wait_for = .{ .saw = "Save Transcript mouse wheel: 100 rows?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "Saved to your user profile for future starts.");
+    const data = try ctx.read("agent/settings.json");
+    const profile = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, data, .{});
+    try std.testing.expectEqual(@as(i64, 100), profile.object.get("fullscreenWheelScrollLines").?.integer);
+    try std.testing.expectEqualStrings("kept", profile.object.get("untouched").?.string);
 }
 
 fn confirmedStartupChoice(ctx: *Case) !void {
@@ -2114,6 +2185,108 @@ fn confirmedStartupChoice(ctx: *Case) !void {
             try std.testing.expect(file.object.get("untouched").?.bool);
         }
     }
+}
+
+fn draftSelection(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    _ = ctx.env.orderedRemove("PI_CLIPBOARD_OSC52");
+    // A capture-only POSIX PTY is the sole positive clipboard witness.
+    if (comptime builtin.os.tag != .windows) try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    try ctx.write("agent/keybindings.json", "{\"tui.input.copy\":\"f8\"}");
+    try ctx.answers(&.{"selection reply"});
+    const archive = "draft-selection.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "abπz\x1b[D\x1b[1;2D" },
+            .{ .wait_for = .{ .saw = "π" }, .keys = "\x1b[19~X\r" },
+            .{ .wait_for = .{ .saw = "selection reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try ctx.expectUsers(archive, &.{"abXz"});
+    if (comptime builtin.os.tag != .windows) {
+        try Case.contains(output, "\x1b[4mπ\x1b[24m");
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "\x1b]52;c;z4A=\x1b\\"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "\x1b]52;"));
+    } else {
+        try Case.absent(output, "\x1b]52;");
+    }
+}
+
+fn conversationPresets(ctx: *Case) !void {
+    const profile_path = "agent/settings.json";
+    const start = "{\"queueMode\":\"one-at-a-time\",\"compaction\":{\"contextWindow\":32768,\"reserveTokens\":8192},\"retained\":42}";
+    try ctx.write(profile_path, start);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "queue and local\r" },
+            .{ .wait_for = .{ .saw = "Conversation defaults (user profile)" }, .keys = "follow-up queue\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Follow-up queue" }, .keys = "all pending\r" },
+            .{ .wait_for = .{ .saw = "Save Follow-up queue: All pending?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "queue and local\r" },
+            .{ .wait_for = .{ .saw = "Conversation defaults (user profile)" }, .keys = "local automatic compaction\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Local automatic compaction" }, .keys = "on\r" },
+            .{ .wait_for = .{ .saw = "Save Local automatic compaction: On?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Saved to your user profile for future starts."));
+    const profile = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read(profile_path), .{});
+    try std.testing.expectEqualStrings("all", profile.object.get("followUpMode").?.string);
+    try std.testing.expectEqualStrings("one-at-a-time", profile.object.get("queueMode").?.string);
+    try std.testing.expect(profile.object.get("steeringMode") == null);
+    try std.testing.expectEqual(@as(i64, 42), profile.object.get("retained").?.integer);
+    const budget = profile.object.get("compaction").?.object;
+    try std.testing.expect(budget.get("enabled").?.bool);
+    try std.testing.expectEqual(@as(i64, 32768), budget.get("contextWindow").?.integer);
+    try std.testing.expectEqual(@as(i64, 8192), budget.get("reserveTokens").?.integer);
+}
+
+fn modelThinkingAndTheme(ctx: *Case) !void {
+    const initial = "{\"defaultProvider\":\"openai\",\"defaultThinkingLevel\":\"medium\",\"modelThinkingLevels\":{\"openai/gpt-4o-mini\":\"minimal\"}}";
+    try ctx.write("agent/settings.json", initial);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const Loopback = @import("loopback.zig");
+    var fixture: Loopback = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .fixture_url = endpoint,
+        .no_session = true,
+        .flags = &.{ "--model", "gpt-4o", "--thinking", "high" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "save thinking for the current model\r" },
+            .{ .wait_for = .{ .saw = "Save thinking high for openai/gpt-4o?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "startup color theme\r" },
+            .{ .wait_for = .{ .saw = "Choose a startup color theme" }, .keys = "light\r" },
+            .{ .wait_for = .{ .saw = "Save startup theme: light?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "Startup choice saved to your user profile."));
+    try std.testing.expectEqual(@as(usize, 0), (try fixture.finish()).len);
+    const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    try std.testing.expectEqualStrings("openai", file.object.get("defaultProvider").?.string);
+    try std.testing.expectEqualStrings("light", file.object.get("theme").?.string);
+    try std.testing.expectEqualStrings("medium", file.object.get("defaultThinkingLevel").?.string);
+    const levels = file.object.get("modelThinkingLevels").?.object;
+    try std.testing.expectEqualStrings("high", levels.get("openai/gpt-4o").?.string);
+    try std.testing.expectEqualStrings("minimal", levels.get("openai/gpt-4o-mini").?.string);
 }
 
 fn modelStartupSaveKeys(ctx: *Case) !void {

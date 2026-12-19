@@ -276,21 +276,25 @@ const TreeLabelState = struct {
 
 fn saveDisplayDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) !Result {
     const profile = @import("profile_display.zig");
+    return saveProfileDefaults(ctx, reader, a, profile.display_fields, "Display defaults (user profile)");
+}
+
+fn saveProfileDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator, fields: []const @import("profile_display.zig").Field, title: []const u8) !Result {
+    const profile = @import("profile_display.zig");
     const dir = ctx.agent_dir orelse {
         try render.printLine(ctx.io, "No user profile is selected; nothing saved.");
         return .handled;
     };
-    const fields = std.meta.tags(profile.Field);
-    var labels: [fields.len][]const u8 = undefined;
-    for (fields, &labels) |field, *label| label.* = profile.spec(field).label;
-    const chosen = try selectFlat(ctx, reader, "Display defaults (user profile)", &labels, 0) orelse return .handled;
+    const labels = try a.alloc([]const u8, fields.len);
+    for (fields, labels) |field, *label| label.* = profile.spec(field).label;
+    const chosen = try selectFlat(ctx, reader, title, labels, 0) orelse return .handled;
     const field = fields[chosen];
     const details = profile.spec(field);
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
     const values = try a.alloc([]const u8, details.choices.len);
-    for (values, details.choices) |*label, choice| label.* = choice.label;
+    for (values, details.choices) |*label, choice| label.* = try profile.choiceLabel(a, choice);
     const choice_title = try std.fmt.allocPrint(a, "Choose default: {s}", .{details.label});
-    const value = try selectFlat(ctx, reader, choice_title, values, 0) orelse return .handled;
+    const value = try selectFlat(ctx, reader, choice_title, values, try snapshot.currentChoice(a, field)) orelse return .handled;
     const confirm = try std.fmt.allocPrint(a, "Save {s}: {s}?", .{ details.label, values[value] });
     const approve = try selectFlat(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
     if (approve != 0) {
@@ -309,12 +313,32 @@ fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) 
     const profile = @import("profile_display.zig");
     const live = ctx.live orelse return .handled;
     const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
-        "Current model", "Current ordered model cycle", "Current thinking guidance",
+        "Current model",                              "Current ordered model cycle", "Save thinking for the current model",
+        "Reset saved thinking for the current model", "Startup color theme",         "Queue and local compaction policies",
+        "Current default thinking guidance",
     }, 0) orelse return .handled;
     const proposed: profile.StartupChoice = switch (choice) {
         0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
         1 => .{ .scope = try live_state.scopeEntries(live, a) },
-        2 => .{ .thinking = live.thinking orelse "off" },
+        2, 3 => .{ .model_thinking = .{
+            .id = live.model_display.* orelse return error.UnknownModel,
+            .level = if (choice == 2) live.thinking orelse "off" else null,
+        } },
+        4 => choose_theme: {
+            const value = try selectFlat(ctx, reader, "Choose a startup color theme", &.{
+                "Use defaults", "Dark", "Light", "System (terminal hint)", "Light or dark (terminal hint)",
+            }, 0) orelse return .handled;
+            break :choose_theme .{ .theme = switch (value) {
+                0 => null,
+                1 => "dark",
+                2 => "light",
+                3 => "system",
+                4 => "light/dark",
+                else => unreachable,
+            } };
+        },
+        5 => return saveProfileDefaults(ctx, reader, a, profile.conversation_fields, "Conversation defaults (user profile)"),
+        6 => .{ .thinking = live.thinking orelse "off" },
         else => unreachable,
     };
     return confirmStartupChoice(ctx, reader, a, proposed);
@@ -338,6 +362,14 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
         .model => |id| try std.fmt.allocPrint(a, "Save model {s}/{s} as a startup default?", .{ provider, id }),
         .scope => |items| try std.fmt.allocPrint(a, "Save an ordered startup cycle of {d} {s} models?", .{ items.len, provider }),
         .thinking => |level| try std.fmt.allocPrint(a, "Save startup thinking guidance: {s}?", .{level}),
+        .model_thinking => |item| if (item.level) |level|
+            try std.fmt.allocPrint(a, "Save thinking {s} for {s}/{s}?", .{ level, provider, item.id })
+        else
+            try std.fmt.allocPrint(a, "Reset saved thinking for {s}/{s}?", .{ provider, item.id }),
+        .theme => |name| if (name) |theme|
+            try std.fmt.allocPrint(a, "Save startup theme: {s}?", .{theme})
+        else
+            "Use the default startup color theme?",
     };
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
     const confirm = try selectFlat(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
