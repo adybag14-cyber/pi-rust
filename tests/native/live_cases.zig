@@ -479,10 +479,10 @@ fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome) !void {
         const canceled = try Case.data(try response(&live, cancel));
         try expect(try truth(canceled, if (outcome == .abort_prompt) "abortRequested" else "cancelled"));
     }
-    const settlement = try live.through("type", "agent_settled");
-    try eql("queue-root", try text(settlement, "requestId"));
-    try expect((try truth(settlement, "aborted")) == (outcome == .abort_prompt));
-    try expect(settlement == .object and settlement.object.count() == 3);
+    const settlement_row = try live.through("type", "agent_settled");
+    try eql("queue-root", try text(settlement_row, "requestId"));
+    try expect((try truth(settlement_row, "aborted")) == (outcome == .abort_prompt));
+    try expect(settlement_row == .object and settlement_row.object.count() == 3);
 
     try send(&live, "quit", null);
     _ = try response(&live, "quit");
