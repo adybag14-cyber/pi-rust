@@ -693,7 +693,7 @@ pub const Bindings = struct {
                     if (entry.* == command) entry.* = null;
                 }
             }
-            if (edit) |gesture| result.explicit_editor_actions[@intFromEnum(gesture)] = true;
+            if (edit) |edit_action| result.explicit_editor_actions[@intFromEnum(edit_action)] = true;
             const value = field.value_ptr;
             const list: []const std.json.Value = switch (value.*) {
                 .string => value[0..1],
@@ -791,8 +791,8 @@ pub const Bindings = struct {
                     picker_assignments[index] = movement;
                     continue;
                 }
-                if (edit) |gesture| {
-                    if (isScopedComposerGesture(gesture)) {
+                if (edit) |edit_action| {
+                    if (isScopedComposerGesture(edit_action)) {
                         switch (key) {
                             .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                             else => return error.UnknownEditorKey,
