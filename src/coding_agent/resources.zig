@@ -265,6 +265,12 @@ const Inventory = struct {
     }
 
     fn scan(self: *Inventory, dir: []const u8, source: ResourceSource, comptime skill: bool) !void {
+        _ = try self.scanExplicitPresence(dir, source, skill);
+    }
+
+    // Only the legacy explicit directory lane consumes this result. A valid
+    // duplicate still counts as admitted even if it adds no catalog slot.
+    fn scanExplicitPresence(self: *Inventory, dir: []const u8, source: ResourceSource, comptime skill: bool) !bool {
         const gate: ?configured_files.MemberGate = if (source.packageName() != null and self.package_filter != null) .{
             .context = self,
             .allowsFn = struct {
@@ -279,11 +285,17 @@ const Inventory = struct {
             var entries: std.ArrayList(skills.Skill) = .empty;
             try skills.scanFilteredDir(self.a, self.io, dir, &entries, gate);
             for (entries.items) |item| try self.add(item, source);
-        } else {
-            var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
-            try prompts.scanFilteredDir(self.a, self.io, dir, &entries, gate);
-            try self.addTemplates(entries.items, source);
+            return source == .temporary and entries.items.len != 0;
         }
+        var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
+        try prompts.scanFilteredDir(self.a, self.io, dir, &entries, gate);
+        try self.addTemplates(entries.items, source);
+        if (source == .temporary) {
+            for (entries.items) |item| {
+                if (validPromptCommandName(item.name)) return true;
+            }
+        }
+        return false;
     }
 
     fn addTemplates(self: *Inventory, entries: []prompts.PromptTemplate, source: ResourceSource) !void {
@@ -512,9 +524,7 @@ const Inventory = struct {
                 const item = if (skill) try skills.loadFile(self.a, self.io, path) else try prompts.loadFile(self.a, self.io, path);
                 try self.add(item, .temporary);
             } else {
-                const before = self.selection.slots.items.len;
-                try self.scan(path, .temporary, skill);
-                if (self.selection.slots.items.len == before) return error.NoResourcesAtPath;
+                if (!try self.scanExplicitPresence(path, .temporary, skill)) return error.NoResourcesAtPath;
             }
         }
     }

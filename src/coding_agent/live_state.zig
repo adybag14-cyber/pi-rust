@@ -2210,6 +2210,210 @@ test "owned explicit resource directories keep the first names across reload" {
     try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, io, cwd, null, missing));
 }
 
+test "legacy explicit sibling resource directories keep the first admitted names across reload" {
+    const t = std.testing;
+    const plain = t.io;
+    const gpa = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(plain, &root_buf)];
+    const cwd = try std.fs.path.join(a, &.{ root, "child" });
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const names = [_][]const u8{
+        "first-skills",
+        "other-skills",
+        "first-prompts",
+        "other-prompts",
+        "empty",
+        "reserved",
+    };
+    var siblings: [names.len][]const u8 = undefined;
+    for (names, &siblings) |name, *path| {
+        try tmp.dir.createDirPath(plain, name);
+        path.* = try std.fs.path.join(a, &.{ root, name });
+    }
+    try tmp.dir.createDirPath(plain, "child/.pi/rules");
+    try tmp.dir.createDirPath(plain, "profile/prompts");
+
+    const skill_file = "first-skills/entry.md";
+    const prompt_file = "first-prompts/choice.md";
+    const other_prompt_file = "other-prompts/choice.md";
+    try tmp.dir.writeFile(plain, .{ .sub_path = skill_file, .data = "---\nname: inspect\ndescription: first sibling skill\n---\nfirst sibling skill body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "other-skills/entry.md", .data = "---\nname: inspect\ndescription: later sibling skill\n---\nlater sibling skill body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = prompt_file, .data = "---\ndescription: first sibling prompt\n---\nfirst sibling prompt body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = other_prompt_file, .data = "---\ndescription: later sibling prompt\n---\nlater sibling prompt body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "reserved/session.md", .data = "fictional reserved-only sibling" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "child/.pi/settings.json", .data = "{\"skills\":[\"rules/ambient.md\"]}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "child/.pi/rules/ambient.md", .data = "---\nname: configured-project\ndescription: fictional configured project skill\n---\nconfigured" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/prompts/conventional-profile.md", .data = "fictional conventional profile prompt" });
+
+    const Probe = struct {
+        threadlocal var roots: [6][]const u8 = [_][]const u8{""} ** 6;
+        threadlocal var opens: [6]usize = [_]usize{0} ** 6;
+        threadlocal var refuse: ?usize = null;
+        threadlocal var forbidden: usize = 0;
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (!opts.follow_symlinks and opts.iterate) {
+                for (roots, 0..) |candidate, index| {
+                    if (!std.mem.eql(u8, candidate, path)) continue;
+                    opens[index] += 1;
+                    if (refuse) |blocked| {
+                        if (blocked == index) return error.AccessDenied;
+                    }
+                    return std.testing.io.vtable.dirOpenDir(userdata, dir, path, opts);
+                }
+            }
+            forbidden += 1;
+            return error.AccessDenied;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!opts.follow_symlinks) {
+                for ([_][]const u8{ "entry.md", "choice.md", "session.md", ".gitignore", ".ignore", ".fdignore" }) |leaf| {
+                    if (std.mem.eql(u8, path, leaf)) return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+                }
+            }
+            forbidden += 1;
+            return error.AccessDenied;
+        }
+
+        fn reset(blocked: ?usize) void {
+            opens = [_]usize{0} ** 6;
+            refuse = blocked;
+            forbidden = 0;
+        }
+
+        fn expectScans(expected: [6]usize) !void {
+            try t.expectEqualSlices(usize, &expected, &opens);
+            try t.expectEqual(@as(usize, 0), forbidden);
+        }
+
+        fn expectSelection(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, expected_paths: [2][]const u8, refreshed: bool) !void {
+            try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+            try t.expectEqual(@as(usize, 1), snapshot.found.len);
+            try t.expectEqual(@as(usize, 1), snapshot.templates.len);
+            try t.expectEqualStrings("skill:inspect", snapshot.commands[0].name);
+            try t.expectEqualStrings("choice", snapshot.commands[1].name);
+            for (snapshot.commands, expected_paths) |command, expected_path| {
+                try t.expectEqualStrings(expected_path, command.sourceInfo.path);
+                try t.expectEqualStrings("temporary", command.sourceInfo.scope);
+            }
+            try t.expectEqualStrings(if (refreshed) "refreshed sibling skill" else "first sibling skill", snapshot.commands[0].description);
+            try t.expectEqualStrings(if (refreshed) "refreshed sibling prompt" else "first sibling prompt", snapshot.commands[1].description);
+            try t.expect(std.mem.endsWith(u8, snapshot.found[0].content, if (refreshed) "refreshed sibling skill body" else "first sibling skill body"));
+            const expanded = (try snapshot.expand(alloc, "/choice", "fixture-model", "fixture-provider")) orelse return error.TestUnexpectedResult;
+            defer alloc.free(expanded);
+            try t.expectEqualStrings(if (refreshed) "refreshed sibling prompt body" else "first sibling prompt body", expanded);
+        }
+    };
+    Probe.roots = siblings;
+    defer {
+        Probe.roots = [_][]const u8{""} ** 6;
+        Probe.reset(null);
+    }
+    var table = plain.vtable.*;
+    table.dirOpenDir = Probe.openDir;
+    table.dirStatFile = Probe.stat;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .system_prompt = "fictional fixed system",
+        .no_default_append_system_prompt = true,
+        .skill_args = &.{ "../first-skills", siblings[1], "../first-skills" },
+        .template_args = &.{ siblings[2], "../other-prompts", siblings[2] },
+    };
+    const expected_paths = [2][]const u8{
+        try std.fs.path.join(a, &.{ siblings[0], "entry.md" }),
+        try std.fs.path.join(a, &.{ siblings[2], "choice.md" }),
+    };
+    Probe.reset(null);
+    var snapshot = try resources.Snapshot.load(gpa, guarded, cwd, profile, opts);
+    defer snapshot.deinit();
+    try Probe.expectSelection(gpa, &snapshot, expected_paths, false);
+    try Probe.expectScans(.{ 2, 1, 2, 1, 0, 0 });
+
+    // Both ambient controls are genuinely selected without the two flags.
+    // This comparison uses the same owned profile and approved project.
+    var unfiltered = opts;
+    unfiltered.no_skills = false;
+    unfiltered.no_prompt_templates = false;
+    var ambient = try resources.Snapshot.load(gpa, plain, cwd, profile, unfiltered);
+    defer ambient.deinit();
+    try t.expectEqual(@as(usize, 4), ambient.commands.len);
+    for ([_][]const u8{ "skill:configured-project", "conventional-profile" }) |name| {
+        for (ambient.commands) |command| {
+            if (std.mem.eql(u8, command.name, name)) break;
+        } else return error.TestUnexpectedResult;
+    }
+
+    var cfg = agent_loop.AgentConfig{};
+    var owned_system: ?[]u8 = null;
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = null;
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = guarded,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try tmp.dir.writeFile(plain, .{ .sub_path = skill_file, .data = "---\nname: inspect\ndescription: refreshed sibling skill\n---\nrefreshed sibling skill body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = prompt_file, .data = "---\ndescription: refreshed sibling prompt\n---\nrefreshed sibling prompt body" });
+    Probe.reset(null);
+    const status = try applyReload(&live);
+    defer gpa.free(status);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 1 skill(s), 1 template(s)", status);
+    try Probe.expectSelection(gpa, &snapshot, expected_paths, true);
+    try Probe.expectScans(.{ 2, 1, 2, 1, 0, 0 });
+
+    var unavailable = opts;
+    unavailable.skill_args = &.{ "../first-skills", "../empty" };
+    unavailable.template_args = &.{};
+    Probe.reset(null);
+    try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, guarded, cwd, profile, unavailable));
+    try Probe.expectScans(.{ 1, 0, 0, 0, 1, 0 });
+    unavailable.skill_args = &.{};
+    unavailable.template_args = &.{ "../first-prompts", "../reserved" };
+    Probe.reset(null);
+    try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, guarded, cwd, profile, unavailable));
+    try Probe.expectScans(.{ 0, 0, 1, 0, 0, 1 });
+
+    const last_catalog = snapshot.commands.ptr;
+    const last_system = cfg.system_prompt.ptr;
+    const last_context = cfg.context_prompt.ptr;
+    Probe.reset(3);
+    try t.expectError(error.AccessDenied, applyReload(&live));
+    try Probe.expectScans(.{ 2, 1, 1, 1, 0, 0 });
+    try t.expect(snapshot.commands.ptr == last_catalog);
+    try t.expect(cfg.system_prompt.ptr == last_system and cfg.context_prompt.ptr == last_context);
+    try Probe.expectSelection(gpa, &snapshot, expected_paths, true);
+
+    try tmp.dir.deleteFile(plain, other_prompt_file);
+    Probe.reset(null);
+    try t.expectError(error.NoResourcesAtPath, applyReload(&live));
+    try Probe.expectScans(.{ 2, 1, 1, 1, 0, 0 });
+    try t.expect(snapshot.commands.ptr == last_catalog);
+    try t.expect(cfg.system_prompt.ptr == last_system and cfg.context_prompt.ptr == last_context);
+    try Probe.expectSelection(gpa, &snapshot, expected_paths, true);
+}
+
 test "startup and reload include an already selected profile ancestor only once" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -2235,6 +2439,44 @@ test "startup and reload include an already selected profile ancestor only once"
         threadlocal var opens: [2]usize = .{ 0, 0 };
         threadlocal var forbidden: usize = 0;
 
+        const context_names = [_][]const u8{
+            "AGENTS.override.md",
+            "AGENTS.md",
+            "AGENTS.MD",
+            "CLAUDE.md",
+            "CLAUDE.MD",
+        };
+        const Leaf = struct { scope: usize, index: usize };
+        const Ordered = struct {
+            wanted_stats: [2]usize,
+            wanted_open: [2]?usize,
+            allow_profile: bool = true,
+            deny_project_open: bool = false,
+            seen_stats: [2]usize = .{ 0, 0 },
+            seen_open: [2]?usize = .{ null, null },
+        };
+        threadlocal var ordered: ?Ordered = null;
+
+        fn leafIn(path: []const u8, prefix: []const u8, scope: usize) ?Leaf {
+            if (!std.mem.startsWith(u8, path, prefix)) return null;
+            const leaf = path[prefix.len..];
+            for (context_names, 0..) |name, index| {
+                if (std.mem.eql(u8, leaf, name)) return .{ .scope = scope, .index = index };
+            }
+            return null;
+        }
+
+        fn orderedLeaf(path: []const u8) ?Leaf {
+            if (leafIn(path, project_prefix, 1)) |leaf| return leaf;
+            return leafIn(path, owned_prefix, 0);
+        }
+
+        fn permitProfile(path: []const u8, phase: *const Ordered) bool {
+            if (!phase.allow_profile) return false;
+            const leaf = leafIn(path, profile_prefix, 0) orelse return false;
+            return leaf.index == 0;
+        }
+
         fn kind(path: []const u8) Kind {
             if (!std.mem.startsWith(u8, path, owned_prefix)) return .outside;
             const name = std.fs.path.basename(path);
@@ -2252,6 +2494,21 @@ test "startup and reload include an already selected profile ancestor only once"
         }
 
         fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (ordered) |*phase| {
+                if (orderedLeaf(path)) |leaf| {
+                    const index = phase.seen_stats[leaf.scope];
+                    if (opts.follow_symlinks or index != leaf.index or index >= phase.wanted_stats[leaf.scope]) {
+                        forbidden += 1;
+                        return error.AccessDenied;
+                    }
+                    phase.seen_stats[leaf.scope] += 1;
+                    return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+                }
+                if (std.mem.startsWith(u8, path, owned_prefix) and !permitProfile(path, phase)) {
+                    forbidden += 1;
+                    return error.AccessDenied;
+                }
+            }
             switch (kind(path)) {
                 // Trusted walking remains unchanged; use only synthetic absence
                 // outside tmp and never forward those probes to the filesystem.
@@ -2269,6 +2526,23 @@ test "startup and reload include an already selected profile ancestor only once"
         }
 
         fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (ordered) |*phase| {
+                if (orderedLeaf(path)) |leaf| {
+                    if (phase.seen_open[leaf.scope] != null or phase.wanted_open[leaf.scope] == null or
+                        phase.wanted_open[leaf.scope].? != leaf.index or phase.seen_stats[leaf.scope] <= leaf.index)
+                    {
+                        forbidden += 1;
+                        return error.AccessDenied;
+                    }
+                    phase.seen_open[leaf.scope] = leaf.index;
+                    if (leaf.scope == 1 and phase.deny_project_open) return error.AccessDenied;
+                    return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+                }
+                if (std.mem.startsWith(u8, path, owned_prefix) and !permitProfile(path, phase)) {
+                    forbidden += 1;
+                    return error.AccessDenied;
+                }
+            }
             switch (kind(path)) {
                 .profile => opens[0] += 1,
                 .project => opens[1] += 1,
@@ -2286,12 +2560,46 @@ test "startup and reload include an already selected profile ancestor only once"
             stats = .{ 0, 0 };
             opens = .{ 0, 0 };
             forbidden = 0;
+            ordered = null;
         }
 
         fn expectReads(expected: [2]usize) !void {
             try std.testing.expectEqualSlices(usize, &expected, &stats);
             try std.testing.expectEqualSlices(usize, &expected, &opens);
             try std.testing.expectEqual(@as(usize, 0), forbidden);
+        }
+
+        fn trace(approved: bool, plan: Ordered) void {
+            reset(approved);
+            ordered = plan;
+        }
+
+        fn expectTrace() !void {
+            const phase = ordered orelse return error.TestUnexpectedResult;
+            for (0..2) |scope| {
+                try t.expectEqual(phase.wanted_stats[scope], phase.seen_stats[scope]);
+                try t.expectEqual(phase.wanted_open[scope], phase.seen_open[scope]);
+            }
+            try expectReads(.{ if (phase.allow_profile) 1 else 0, 0 });
+        }
+
+        fn expectMatrix(prompt: []const u8, project_text: []const u8) !void {
+            const profile_text = "fictional profile generation two";
+            const outer_text = "fictional outer context fallback";
+            const personal = std.mem.indexOf(u8, prompt, profile_text) orelse return error.TestUnexpectedResult;
+            const outer = std.mem.indexOf(u8, prompt, outer_text) orelse return error.TestUnexpectedResult;
+            const project = std.mem.indexOf(u8, prompt, project_text) orelse return error.TestUnexpectedResult;
+            try t.expect(personal < outer and outer < project);
+            try t.expectEqual(@as(?usize, personal), std.mem.lastIndexOf(u8, prompt, profile_text));
+            try t.expectEqual(@as(?usize, outer), std.mem.lastIndexOf(u8, prompt, outer_text));
+            try t.expectEqual(@as(?usize, project), std.mem.lastIndexOf(u8, prompt, project_text));
+            for ([_][]const u8{
+                "fictional CWD context override",
+                "fictional project context",
+                "fictional CWD context fallback",
+            }) |other| {
+                if (!std.mem.eql(u8, project_text, other)) try t.expect(std.mem.indexOf(u8, prompt, other) == null);
+            }
         }
 
         fn expectOrder(prompt: []const u8, profile_text: []const u8) !void {
@@ -2375,6 +2683,83 @@ test "startup and reload include an already selected profile ancestor only once"
     try Probe.expectOrder(cfg.context_prompt, "fictional profile generation two");
     try t.expect(std.mem.indexOf(u8, cfg.context_prompt, "fictional profile generation one") == null);
     try Probe.expectReads(.{ 1, 1 });
+
+    // Reuse the same profile, outer scratch directory and CWD. The trace
+    // delegates only the permitted exact context leaves in those directories.
+    const project_override = "profile/project/AGENTS.override.md";
+    const project_agents = "profile/project/AGENTS.md";
+    const project_claude = "profile/project/CLAUDE.md";
+    try tmp.dir.writeFile(plain, .{ .sub_path = "CLAUDE.md", .data = "fictional outer context fallback" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_override, .data = "fictional CWD context override" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_claude, .data = "fictional CWD context fallback" });
+
+    Probe.trace(true, .{ .wanted_stats = .{ 4, 1 }, .wanted_open = .{ 3, 0 } });
+    var precedence = try resources.Snapshot.load(gpa, io, cwd, profile, options);
+    defer precedence.deinit();
+    try t.expectEqual(@as(usize, 3), precedence.context_count);
+    try Probe.expectMatrix(precedence.context_prompt, "fictional CWD context override");
+    try Probe.expectTrace();
+
+    try tmp.dir.deleteFile(plain, project_override);
+    Probe.trace(true, .{ .wanted_stats = .{ 4, 2 }, .wanted_open = .{ 3, 1 } });
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 3), snap.context_count);
+    try t.expectEqualStrings(snap.context_prompt, cfg.context_prompt);
+    try Probe.expectMatrix(cfg.context_prompt, "fictional project context");
+    try Probe.expectTrace();
+
+    // An existing non-file override is skipped under the current type policy.
+    // The next two exact filename probes are missing even on a case-folded host.
+    try tmp.dir.createDirPath(plain, project_override);
+    try tmp.dir.deleteFile(plain, project_agents);
+    Probe.trace(true, .{ .wanted_stats = .{ 4, 4 }, .wanted_open = .{ 3, 3 } });
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 3), snap.context_count);
+    try t.expectEqualStrings(snap.context_prompt, cfg.context_prompt);
+    try Probe.expectMatrix(cfg.context_prompt, "fictional CWD context fallback");
+    try Probe.expectTrace();
+
+    const last_snapshot_context = snap.context_prompt.ptr;
+    const last_agent_context = cfg.context_prompt.ptr;
+    const last_system = cfg.system_prompt.ptr;
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_agents, .data = "\xff" });
+    Probe.trace(true, .{ .wanted_stats = .{ 4, 2 }, .wanted_open = .{ 3, 1 } });
+    try t.expectError(error.InvalidContextEncoding, applyReload(&live));
+    try Probe.expectTrace();
+    try t.expect(snap.context_prompt.ptr == last_snapshot_context and cfg.context_prompt.ptr == last_agent_context);
+    try t.expect(cfg.system_prompt.ptr == last_system);
+    try Probe.expectMatrix(cfg.context_prompt, "fictional CWD context fallback");
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_agents, .data = "fictional selected but unreadable" });
+    Probe.trace(true, .{ .wanted_stats = .{ 4, 2 }, .wanted_open = .{ 3, 1 }, .deny_project_open = true });
+    if (applyReload(&live)) |unexpected_status| {
+        gpa.free(unexpected_status);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try Probe.expectTrace();
+    try t.expect(snap.context_prompt.ptr == last_snapshot_context and cfg.context_prompt.ptr == last_agent_context);
+    try t.expect(cfg.system_prompt.ptr == last_system);
+    try Probe.expectMatrix(cfg.context_prompt, "fictional CWD context fallback");
+
+    var private_options = options;
+    private_options.trusted = false;
+    Probe.trace(false, .{ .wanted_stats = .{ 0, 0 }, .wanted_open = .{ null, null } });
+    var only_profile = try resources.Snapshot.load(gpa, io, cwd, profile, private_options);
+    defer only_profile.deinit();
+    try t.expectEqual(@as(usize, 1), only_profile.context_count);
+    try t.expect(std.mem.indexOf(u8, only_profile.context_prompt, "fictional profile generation two") != null);
+    try t.expect(std.mem.indexOf(u8, only_profile.context_prompt, "fictional outer context fallback") == null);
+    try t.expect(std.mem.indexOf(u8, only_profile.context_prompt, "fictional selected but unreadable") == null);
+    try Probe.expectTrace();
+
+    var disabled_options = options;
+    disabled_options.no_context_files = true;
+    Probe.trace(true, .{ .wanted_stats = .{ 0, 0 }, .wanted_open = .{ null, null }, .allow_profile = false });
+    var disabled = try resources.Snapshot.load(gpa, io, cwd, profile, disabled_options);
+    defer disabled.deinit();
+    try t.expectEqual(@as(usize, 0), disabled.context_count);
+    try t.expectEqualStrings("", disabled.context_prompt);
+    try Probe.expectTrace();
 }
 
 test "conventional APPEND reads a colocated profile once and preserves explicit repeats" {
