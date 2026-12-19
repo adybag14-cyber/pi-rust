@@ -49,6 +49,11 @@ fn start(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
     const raw = try init.minimal.args.toSlice(a);
+    if (raw.len == 2 and Case.eql(raw[1], "draft.txt")) {
+        // This test-only entry point is reached via the configured editor
+        // path, with exactly the owned exchange directory as cwd.
+        return externalDraftFixture(a, io);
+    }
     if (raw.len == 2 and Case.eql(raw[1], "--fixture-output")) {
         try Io.File.stdout().writeStreamingAll(io, "stdout-body\nfinal stdout");
         try Io.File.stderr().writeStreamingAll(io, "stderr-body\nfinal stderr");
@@ -153,6 +158,44 @@ fn start(init: std.process.Init) !void {
     if (list_only) return;
     std.debug.print("Zig CLI native: {d} passed; {d} failed; {d} skipped; {d} selected.\n", .{ passed, failed, skipped, selected });
     if (failed != 0) return error.CaseFailed;
+}
+
+fn externalDraftFixture(a: std.mem.Allocator, io: Io) !void {
+    const name = "draft.txt";
+    const here = try std.process.currentPathAlloc(io, a);
+    const leaf = std.fs.path.basename(here);
+    const prefix = "pi-editor-";
+    if (!std.mem.startsWith(u8, leaf, prefix) or leaf.len != prefix.len + 32 or
+        !Case.eql(std.fs.path.basename(std.fs.path.dirname(here) orelse return error.UnownedDraftFixture), "agent"))
+        return error.UnownedDraftFixture;
+    for (leaf[prefix.len..]) |b| if (!((b >= '0' and b <= '9') or (b >= 'a' and b <= 'f')))
+        return error.UnownedDraftFixture;
+    const dir = Io.Dir.cwd();
+    const named = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    if (named.kind != .file or named.nlink != 1 or named.size > 64) return error.UnownedDraftFixture;
+    const normal = try dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false });
+    const version = builtin.zig_version;
+    const file = if (comptime builtin.os.tag == .windows and version.major == 0 and version.minor == 16 and version.patch == 0) changed: {
+        var adjusted = normal;
+        adjusted.flags.nonblocking = true;
+        break :changed adjusted;
+    } else normal;
+    var fail = false;
+    {
+        defer file.close(io);
+        const opened = try file.stat(io);
+        if (opened.kind != .file or opened.nlink != 1 or opened.inode != named.inode or opened.size != named.size)
+            return error.UnownedDraftFixture;
+        var contents: [65]u8 = undefined;
+        const got = try file.readPositionalAll(io, &contents, 0);
+        if (got != opened.size) return error.UnownedDraftFixture;
+        fail = Case.eql(contents[0..got], "retain original draft");
+        if (!fail and !Case.eql(contents[0..got], "edit this owned draft")) return error.UnownedDraftFixture;
+        const replacement = if (fail) "test rejected editor write" else "/help\nreturned π";
+        try file.writePositionalAll(io, replacement, 0);
+        try file.setLength(io, replacement.len);
+    }
+    if (fail) std.process.exit(19);
 }
 
 fn harnessLegacyRegistry(ctx: *Case) !void {

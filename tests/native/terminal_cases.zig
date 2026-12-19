@@ -41,6 +41,7 @@ pub const cases = .{
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_suspend_without_foreground_job_keeps_draft_and_caret", suspendUnavailable },
+    .{ "test_fullscreen_external_editor_imports_only_successful_owned_drafts_for_review", externalEditorDraft },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
@@ -257,6 +258,44 @@ fn redirectedTerminal(ctx: *Case) !void {
 fn posixExitedTail(ctx: *Case) !void {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try terminal.testAlreadyExited(ctx);
+}
+
+fn externalEditorDraft(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json", "{\"app.editor.external\":\"f9\"}");
+    const profile = try std.json.Stringify.valueAlloc(ctx.a, .{ .externalEditor = ctx.runner }, .{});
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("agent/keep.txt", "unchanged");
+    for ([_]bool{ true, false }) |ok| {
+        const archive = if (ok) "editor-accept.jsonl" else "editor-reject.jsonl";
+        const original = if (ok) "edit this owned draft" else "retain original draft";
+        const outcome = if (ok)
+            "Returned from external editor. Review this literal draft before sending."
+        else
+            "No valid edit returned; draft kept.";
+        try ctx.answers(&.{"owned editor response"});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = original },
+                .{ .wait_for = .{ .saw = original }, .keys = "\x1b[20~" },
+                .{ .wait_for = .{ .saw = outcome }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "owned editor response" }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, outcome);
+        try Case.absent(output, "test rejected editor write");
+        try ctx.expectUsers(archive, &.{if (ok) "/help\nreturned π" else original});
+    }
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings("unchanged", try ctx.read("agent/keep.txt"));
+    var directory = try ctx.dir.openDir(ctx.io, "agent", .{ .iterate = true });
+    defer directory.close(ctx.io);
+    var entries = directory.iterate();
+    while (try entries.next(ctx.io)) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "pi-editor-"));
+    }
 }
 
 fn suspendUnavailable(ctx: *Case) !void {
