@@ -157,7 +157,7 @@ test "reserved tree review names claim malformed separators without granting act
     try t.expectEqualStrings("m4", treeReviewCommand("/tree-summary  m4\t").?.target.?);
 }
 
-const UsageEvidenceIntent = enum { show, syntax_only };
+const UsageEvidenceIntent = enum { show, show_active, syntax_only };
 
 /// Claim only the new subcommand, including separator variations which
 /// must be refused locally rather than falling through to a model.
@@ -179,13 +179,17 @@ fn usageEvidenceIntent(line: []const u8) ?UsageEvidenceIntent {
     if (!std.mem.startsWith(u8, rest[start..], keyword)) return null;
     const ends = rest[start + keyword.len ..];
     if (ends.len != 0 and ws.width(ends) == 0 and ends[0] != '=') return null;
-    return if (native_space and std.mem.trim(u8, ends, " ").len == 0) .show else .syntax_only;
+    if (!native_space) return .syntax_only;
+    const option = std.mem.trim(u8, ends, " ");
+    if (option.len == 0) return .show;
+    return if (std.mem.eql(u8, option, "active")) .show_active else .syntax_only;
 }
 
-fn showUsageEvidence(ctx: SlashContext) !void {
-    const evidence = ctx.sess.usageEvidence() catch |err| switch (err) {
+fn showUsageEvidence(ctx: SlashContext, active_only: bool) !void {
+    const evidence = (if (active_only) ctx.sess.activeUsageEvidence() else ctx.sess.usageEvidence()) catch |err| switch (err) {
         error.UsageEvidenceTooManyEntries => return tui_render.printLine(ctx.io, "Usage evidence unavailable: too many stored entries."),
         error.UsageEvidenceOverflow => return tui_render.printLine(ctx.io, "Usage evidence unavailable: a numeric total overflowed."),
+        error.InvalidSession => return tui_render.printLine(ctx.io, "Active branch usage evidence unavailable: invalid session ancestry."),
     };
     const Metric = @import("../agent/usage_evidence.zig").Metric;
     const fields = [_]struct { []const u8, Metric }{
@@ -199,8 +203,9 @@ fn showUsageEvidence(ctx: SlashContext) !void {
     };
     var storage: [1536]u8 = undefined;
     var writer = Io.Writer.fixed(&storage);
-    try writer.print("Stored usage evidence: {d}/{d} eligible rows report usage. Not a bill or a context estimate.", .{
-        evidence.usage_entries, evidence.eligible_entries,
+    const heading: []const u8 = if (active_only) "Active branch" else "Stored";
+    try writer.print("{s} usage evidence: {d}/{d} eligible rows report usage. Not a bill or a context estimate.", .{
+        heading, evidence.usage_entries, evidence.eligible_entries,
     });
     for (fields) |field| {
         try writer.print("\n{s}: ", .{field[0]});
@@ -223,18 +228,31 @@ test "usage evidence command claims only its native option and treats alternate 
         try t.expect(usageEvidenceIntent(line) == null);
     for ([_][]const u8{ "/session usage", "/session  usage " }) |line|
         try t.expectEqual(UsageEvidenceIntent.show, usageEvidenceIntent(line).?);
-    for ([_][]const u8{ "/session\tusage", "/session\u{a0}usage", "/session usage=remote", "/session usage extra", "/session usage\t" }) |line|
-        try t.expectEqual(UsageEvidenceIntent.syntax_only, usageEvidenceIntent(line).?);
+    for ([_][]const u8{ "/session usage active", "/session  usage  active " }) |line|
+        try t.expectEqual(UsageEvidenceIntent.show_active, usageEvidenceIntent(line).?);
+    for ([_][]const u8{
+        "/session\tusage",
+        "/session\u{a0}usage",
+        "/session usage=remote",
+        "/session usage extra",
+        "/session usage\t",
+        "/session usage\tactive",
+        "/session usage\u{a0}active",
+        "/session usage=active",
+        "/session usage active=extra",
+        "/session usage active extra",
+        "/session usage ACTIVE",
+    }) |line| try t.expectEqual(UsageEvidenceIntent.syntax_only, usageEvidenceIntent(line).?);
 }
 
 /// True means a local observer handled the whole command; the launcher
 /// must not persist a session or send a model prompt for this result.
 pub fn handleReadOnly(ctx: SlashContext, line: []const u8) !bool {
     const intent = usageEvidenceIntent(line) orelse return false;
-    if (intent == .show) {
-        try showUsageEvidence(ctx);
-    } else {
-        try tui_render.printLine(ctx.io, "Usage: /session usage");
+    switch (intent) {
+        .show => try showUsageEvidence(ctx, false),
+        .show_active => try showUsageEvidence(ctx, true),
+        .syntax_only => try tui_render.printLine(ctx.io, "Usage: /session usage"),
     }
     return true;
 }
