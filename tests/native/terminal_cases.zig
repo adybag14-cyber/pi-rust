@@ -53,6 +53,7 @@ pub const cases = .{
     .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
     .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
     .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
+    .{ "test_explicit_pi_follow_up_chords_require_literal_review_before_sending", compatibleFollowUpChords },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -2391,6 +2392,32 @@ fn heldFollowUps(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
     try Case.contains(output, "Recovered follow-up draft for review.");
     try ctx.expectUsers(archive, &.{ "first-held", "/tree" });
+}
+
+fn compatibleFollowUpChords(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json",
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    try ctx.answers(&.{ "first literal reply", "second literal reply" });
+    const archive = "follow-up-compatibility.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "first chord\x1b\r" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "\x1b[1;3A" },
+            .{ .wait_for = .{ .saw = "| first chord" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "first literal reply" }, .keys = "/tree\x11" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "\x1bq" },
+            .{ .wait_for = .{ .saw = "| /tree" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "second literal reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Recovered follow-up draft for review."));
+    try ctx.expectUsers(archive, &.{ "first chord", "/tree" });
 }
 
 fn modelThinkingAndTheme(ctx: *Case) !void {

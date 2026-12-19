@@ -75,6 +75,8 @@ pub const Key = enum {
     @"ctrl+g",
     @"ctrl+j",
     @"ctrl+k",
+    @"ctrl+q",
+    @"alt+q",
     @"ctrl+w",
     @"ctrl+y",
     @"ctrl+z",
@@ -95,6 +97,7 @@ pub const Key = enum {
             0x07 => .@"ctrl+g",
             0x08, 0x7f => .backspace,
             0x0b => .@"ctrl+k",
+            0x11 => .@"ctrl+q",
             0x15 => .@"ctrl+u",
             0x17 => .@"ctrl+w",
             0x19 => .@"ctrl+y",
@@ -138,6 +141,7 @@ pub const Key = enum {
             .{ "98;5", .@"ctrl+b" },           .{ "101;5", .@"ctrl+e" },
             .{ "102;5", .@"ctrl+f" },          .{ "103;5", .@"ctrl+g" },
             .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
+            .{ "113;5", .@"ctrl+q" },          .{ "113;3", .@"alt+q" },
             .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
             .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
             .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
@@ -1036,6 +1040,8 @@ pub const Bindings = struct {
                         }
                     } else if (isScopedComposerGesture(edit_action)) {
                         switch (key) {
+                            .@"alt+enter", .@"ctrl+q" => if (edit_action != .@"app.message.followUp") return error.UnknownEditorKey,
+                            .@"alt+up", .@"alt+q" => if (edit_action != .@"app.message.dequeue") return error.UnknownEditorKey,
                             .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                             else => return error.UnknownEditorKey,
                         }
@@ -1467,6 +1473,35 @@ test "stable editor bindings distinguish physical defaults from named overrides"
     try t.expectEqual(Key.@"ctrl+shift+f", Key.editorSequence("102;6:2u", true).?);
     try t.expect(Key.editorSequence("106;5:3u", true) == null and Key.editorSequence("106;5u", false) == null);
     try t.expect(Key.editorSequence("102;6:3u", true) == null and Key.editorSequence("200~", true) == null);
+}
+
+test "explicit follow-up queue chords are distinct from raw Enter and cancellation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bound = try Bindings.parse(a,
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    for ([_]Key{ .@"alt+enter", .@"ctrl+q" }) |key|
+        try t.expectEqual(Edit.@"app.message.followUp", bound.gesture(key).?);
+    for ([_]Key{ .@"alt+up", .@"alt+q" }) |key|
+        try t.expectEqual(Edit.@"app.message.dequeue", bound.gesture(key).?);
+    try t.expectEqual(Key.@"ctrl+q", Key.editorControl(0x11).?);
+    try t.expectEqual(Key.@"ctrl+q", Key.editorSequence("113;5:1u", true).?);
+    try t.expectEqual(Key.@"alt+q", Key.editorSequence("113;3u", true).?);
+    try t.expect(Key.editorSequence("113;5:3u", true) == null);
+    try t.expect(Key.editorControl(0x03) == null and Key.editorControl('\r') == null);
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a,
+        \\{"app.message.followUp":"alt+enter","tui.input.newLine":"alt+enter"}
+    ));
+    for ([_][]const u8{
+        "{\"app.message.followUp\":\"alt+up\"}",
+        "{\"app.message.dequeue\":\"ctrl+q\"}",
+        "{\"app.exit\":\"ctrl+q\"}",
+        "{\"app.message.followUp\":\"ctrl+c\"}",
+        "{\"app.message.followUp\":\"enter\"}",
+    }) |bad| try t.expectError(error.UnknownEditorKey, Bindings.parse(a, bad));
 }
 
 test "editor keys are unambiguous and do not inherit empty-input commands" {

@@ -807,6 +807,10 @@ pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@imp
             shortcut.* = .@"alt+p";
             return .ignore;
         },
+        'q' => {
+            shortcut.* = .@"alt+q";
+            return .ignore;
+        },
         'y' => {
             shortcut.* = .@"alt+y";
             return .yank_pop;
@@ -1051,7 +1055,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         // normal editor. Bracketed paste, literal, masked and block drafts
         // retain their existing controls and never activate these aliases.
         const b: u8 = logical: {
-            if (escaped != null and !block and !buf.literal and !buf.masked) {
+            if ((escaped != null or raw == 0x11) and !block and !buf.literal and !buf.masked) {
                 if (shortcut) |key| {
                     const gesture = opts.bindings.gesture(key);
                     if (gesture == .@"tui.input.tab") break :logical '\t';
@@ -1480,6 +1484,45 @@ test "mapped editing gestures match native draft, history and literal operations
         try t.expectEqualStrings(want, got);
         if (binding == .@"tui.input.copy") try t.expectEqualStrings("abX+z", got);
     }
+}
+
+test "configured follow-up hold routes only normal drafts and leaves newline default intact" {
+    const t = std.testing;
+    const a = t.allocator;
+    var intent: input.Intent = .submit;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var opts: Options = .{ .history = &.{}, .commands = &.{}, .intent = &intent };
+    opts.bindings = try keys.Bindings.parse(arena.allocator(),
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    for ([_][]const u8{ "queued\x1b\r", "queued\x11", "queued\x1b[113;5u" }) |packet| {
+        intent = .submit;
+        var reader = Io.Reader.fixed(packet);
+        const draft = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.hold_follow_up, intent);
+        try t.expectEqualStrings("queued", draft);
+    }
+    for ([_][]const u8{ "\x1b[1;3A", "\x1bq", "\x1b[113;3u" }) |packet| {
+        intent = .submit;
+        var reader = Io.Reader.fixed(packet);
+        const draft = try edit(&reader, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.restore_follow_up, intent);
+        try t.expectEqualStrings("", draft);
+    }
+    intent = .submit;
+    var release = Io.Reader.fixed("ordinary\x1b[113;5:3u\r");
+    const ordinary = try edit(&release, a, null, opts, 512, false);
+    defer a.free(ordinary);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings("ordinary", ordinary);
+
+    var newline = Io.Reader.fixed("line one\x1b\rline two\r");
+    const unchanged = try edit(&newline, a, null, .{ .history = &.{}, .commands = &.{} }, 512, false);
+    defer a.free(unchanged);
+    try t.expectEqualStrings(input.start ++ "line one\nline two" ++ input.end, unchanged);
 }
 
 test "editing aliases do not implicitly submit, edit masked input or reinterpret pasted text" {
