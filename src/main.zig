@@ -814,10 +814,10 @@ fn start(init: std.process.Init) !void {
             environ.get("SSH_TTY") != null or environ.get("TMUX") != null or environ.get("STY") != null,
     );
 
-    const local_attachment_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
+    const local_fullscreen_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
         environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
         environ.get("TMUX") == null and environ.get("STY") == null;
-    const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_attachment_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
+    const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
         try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
@@ -921,7 +921,7 @@ fn start(init: std.process.Init) !void {
         if (trimmed.len == 0) continue;
         const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
         if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
-            if (!local_attachment_terminal) {
+            if (!local_fullscreen_terminal) {
                 try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
                 continue;
             }
@@ -1008,6 +1008,7 @@ fn start(init: std.process.Init) !void {
                 .collapse_changelog = settings.collapse_changelog,
                 .terminal_clipboard = terminal_clipboard,
                 .local_compaction_notice = usage_notices.compaction_costs,
+                .program_status = if (local_fullscreen_terminal) program_status else null,
                 .keybindings_source = keybindings_source,
             };
             if (fullscreen) {

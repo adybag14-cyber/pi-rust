@@ -46,6 +46,7 @@ pub const SlashContext = struct {
     collapse_changelog: bool = false,
     terminal_clipboard: bool = false,
     local_compaction_notice: bool = false,
+    program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
 };
 

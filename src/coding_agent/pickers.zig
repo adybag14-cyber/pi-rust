@@ -39,6 +39,13 @@ fn profileMoves(ctx: slash.SlashContext) PickerMoveBindings {
 }
 
 fn selectFlat(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize) !?usize {
+    return selectFlatWithStatus(ctx, reader, title, labels, initial, .blocked_question);
+}
+
+fn selectFlatWithStatus(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState) !?usize {
+    const status = if (labels.len != 0) ctx.program_status else null;
+    if (status) |active| active.report(state);
+    defer if (status) |active| active.report(.idle);
     return picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) });
 }
 
@@ -296,7 +303,7 @@ fn saveProfileDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator
     const choice_title = try std.fmt.allocPrint(a, "Choose default: {s}", .{details.label});
     const value = try selectFlat(ctx, reader, choice_title, values, try snapshot.currentChoice(a, field)) orelse return .handled;
     const confirm = try std.fmt.allocPrint(a, "Save {s}: {s}?", .{ details.label, values[value] });
-    const approve = try selectFlat(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
+    const approve = try selectFlatWithStatus(ctx, reader, confirm, &.{ "Save for future starts", "Cancel" }, 1, .blocked_permission) orelse return .handled;
     if (approve != 0) {
         try render.printLine(ctx.io, "Profile unchanged.");
         return .handled;
@@ -389,7 +396,7 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
             "Use the default startup color theme?",
     };
     const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
-    const confirm = try selectFlat(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
+    const confirm = try selectFlatWithStatus(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1, .blocked_permission) orelse return .handled;
     if (confirm != 0) {
         try render.printLine(ctx.io, "Profile unchanged.");
         return .handled;

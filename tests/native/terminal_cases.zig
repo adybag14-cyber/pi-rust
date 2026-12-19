@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_picker_reports_only_opted_in_redacted_question_and_permission_states", pickerProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
@@ -1395,6 +1396,43 @@ fn terminalProgress(ctx: *Case) !void {
     try Case.contains(plain.stdout, text);
     try Case.absent(plain.stdout, "\x1b]9;4;");
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
+}
+
+fn pickerProgramStatus(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const original = "{\"quietStartup\":false}";
+    try ctx.write("agent/settings.json", original);
+    const question = "\x1b]7501;state=blocked:kind=question:app=pi\x1b\\";
+    const permission = "\x1b]7501;state=blocked:kind=permission:app=pi\x1b\\";
+    const idle = "\x1b]7501;state=idle:app=pi\x1b\\";
+    const stages: []const @import("terminal_drive.zig").Stage = &.{
+        .{ .keys = "/settings\r" },
+        .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+        .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "condensed changelog\r" },
+        .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "on\r" },
+        .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = "\r" },
+        .{ .wait_for = .{ .saw = "Profile unchanged." }, .keys = "/quit\r" },
+    };
+    for ([_]bool{ false, true }) |enabled| {
+        try ctx.env.put("PI_PROGRAM_STATUS", if (enabled) "1" else "0");
+        const output = try checkTerm(try terminal.run(ctx, .{ .no_session = true, .stages = stages }));
+        try Case.contains(output, "Profile unchanged.");
+        try std.testing.expectEqualStrings(original, try ctx.read("agent/settings.json"));
+        if (!enabled) try Case.absent(output, "\x1b]7501;");
+        if (enabled and builtin.os.tag != .windows) {
+            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, question));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, permission));
+            try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, output, idle));
+            const permit = std.mem.indexOf(u8, output, permission) orelse return error.MissingFixture;
+            const reset = std.mem.indexOfPos(u8, output, permit + permission.len, idle) orelse return error.MissingFixture;
+            const unchanged = std.mem.indexOfPos(u8, output, permit + permission.len, "Profile unchanged.") orelse return error.MissingFixture;
+            try std.testing.expect(permit < reset and reset < unchanged);
+            try Case.absent(output, ":msg=");
+            try Case.absent(output, ":title=");
+            try Case.absent(output, "\x1b]7501;?");
+        }
+    }
 }
 
 fn manualProgramStatus(ctx: *Case) !void {
