@@ -13,6 +13,7 @@ const num = Case.number;
 
 pub const cases = .{
     .{ "test_live_rpc_steering_and_follow_up", steering },
+    .{ "test_live_rpc_clear_queue_drains_both_queues_without_reissuing", clearRunningQueue },
     .{ "test_live_rpc_cooperative_abort", abort },
     .{ "test_live_rpc_settled_marks_complete_queue_or_abort_only_once", settlement },
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
@@ -55,6 +56,62 @@ fn start(live: *Live, ctx: *Case, endpoint: []const u8, extra: []const []const u
 
 fn complete(content: []const u8) Endpoint.Reply {
     return .{ .content_type = "text/event-stream", .body = content };
+}
+
+fn clearRunningQueue(ctx: *Case) !void {
+    const leader = "data: {\"choices\":[{\"delta\":{\"content\":\"ordinary\"}}]}\n\n";
+    const tail = "data: {\"choices\":[{\"delta\":{\"content\":\" answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    var gate: Endpoint.Gate = .{};
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &.{
+        .{ .content_type = "text/event-stream", .body = leader, .wait_gate = &gate, .gate_ms = 8000, .after_gate = tail },
+    });
+    defer endpoint.destroy();
+    var live: Live = undefined;
+    try start(&live, ctx, url, &.{ "--stream", "--session", "queue-clear-live.jsonl", "--no-tools" });
+    defer live.release();
+    defer gate.release();
+    try send(&live, "prompt", ",\"message\":\"start one reply\"");
+    try expect(try truth(try response(&live, "prompt"), "success"));
+    const first = try field(try live.through("type", "message_update"), "assistantMessageEvent");
+    try eql("text_start", try text(first, "type"));
+    const second = try field(try live.through("type", "message_update"), "assistantMessageEvent");
+    try eql("ordinary", try text(second, "delta"));
+    try live.send(
+        \\{"type":"steer","id":"s1","message":"first steering"}
+        \\{"type":"follow_up","id":"f1","message":"first follow-up"}
+        \\{"type":"steer","id":"s2","message":"second steering"}
+        \\{"type":"follow_up","id":"f2","message":"second follow-up"}
+        \\{"type":"get_state","id":"queued"}
+        \\{"type":"clear_queue","id":"drain"}
+        \\{"type":"clear_queue","id":"noop"}
+        \\{"type":"get_state","id":"empty"}
+        \\
+    );
+    for ([_][]const u8{ "steer", "follow_up", "steer", "follow_up" }) |command|
+        try expect(try truth(try response(&live, command), "success"));
+    const queued = try Case.data(try response(&live, "get_state"));
+    try expect(try truth(queued, "isStreaming") and try num(queued, "pendingMessageCount") == 4);
+    const drain = try response(&live, "clear_queue");
+    try ctx.expectJson("{\"id\":\"drain\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[\"first steering\",\"second steering\"],\"followUp\":[\"first follow-up\",\"second follow-up\"]}}", drain);
+    const noop = try response(&live, "clear_queue");
+    try ctx.expectJson("{\"id\":\"noop\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[],\"followUp\":[]}}", noop);
+    const empty = try Case.data(try response(&live, "get_state"));
+    try expect(try truth(empty, "isStreaming") and try num(empty, "pendingMessageCount") == 0);
+    try expect(!gate.expired.load(.acquire));
+    gate.release();
+    _ = try live.through("type", "agent_end");
+    try send(&live, "quit", null);
+    _ = try response(&live, "quit");
+    const result = try live.finish();
+    try expect(result.term == .exited and result.term.exited == 0);
+    try eql("", result.stderr);
+    const requests = try endpoint.finish();
+    try expect(requests.len == 1);
+    const rows = try ctx.jsonLines(try ctx.read("queue-clear-live.jsonl"));
+    try expect(rows.len == 3);
+    try eql("start one reply", try text(rows[1], "content"));
+    try eql("ordinary answer", try text(rows[2], "content"));
 }
 
 fn run(ctx: *Case, cancel: bool, settled: bool) !void {

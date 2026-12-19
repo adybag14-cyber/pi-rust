@@ -34,6 +34,26 @@ fn str(obj: Value, key: []const u8) ![]const u8 {
     return v.string;
 }
 
+/// Pi's typed setter treats each run of CR/LF as a single space in
+/// display metadata. Keep the native UTF-8, control and 256-byte bounds;
+/// this preparer is never used for loaded names or non-RPC input.
+fn rpcDisplayName(raw: []const u8, storage: *[256]u8) ![]const u8 {
+    const value = @import("../agent/command_space.zig").trim(raw);
+    if (std.mem.indexOfAny(u8, value, "\r\n") == null) return session.displayName(value, false);
+    var len: usize = 0;
+    var in_break = false;
+    for (value) |byte| {
+        const is_break = byte == '\r' or byte == '\n';
+        if (!is_break or !in_break) {
+            if (len == storage.len) return error.InvalidSessionName;
+            storage[len] = if (is_break) ' ' else byte;
+            len += 1;
+        }
+        in_break = is_break;
+    }
+    return session.displayName(storage[0..len], false);
+}
+
 var output_lock: Io.Mutex = .init;
 fn send(io: Io, data: anytype) !void {
     var out: Io.Writer.Allocating = .init(std.heap.page_allocator);
@@ -784,7 +804,8 @@ pub const Server = struct {
             return req.ok(self.model());
         }
         if (eq(cmd, "set_session_name")) {
-            const title = try session.displayName(try str(obj, "name"), false);
+            var normalized: [256]u8 = undefined;
+            const title = try rpcDisplayName(try str(obj, "name"), &normalized);
             const changed = !eq(title, sess.name);
             try self.store.rename(io, title);
             if (self.state_events and changed) try self.publishSessionTitle();
