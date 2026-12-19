@@ -351,16 +351,17 @@ pub fn read(gpa: Allocator, reader: *Io.Reader, cfg: Config) !ai.ModelResponse {
             if (data.items.len != 0) {
                 frames += 1;
                 if (frames > 65536) return error.TooManyStreamEvents;
-                try decoder.frame(data.items);
+                const payload = data.items[0 .. data.items.len - 1];
+                if (std.mem.trim(u8, payload, " \t\r\n").len != 0) try decoder.frame(payload);
                 data.clearRetainingCapacity();
             }
             continue;
         }
-        if (std.mem.startsWith(u8, bytes, "data:")) {
-            const body = bytes[5..];
-            if (data.items.len != 0) try data.append(gpa, '\n');
-            try data.appendSlice(gpa, if (body.len != 0 and body[0] == ' ') body[1..] else body);
-        }
+        const colon = std.mem.indexOfScalar(u8, bytes, ':');
+        if (!eq(bytes[0 .. colon orelse bytes.len], "data")) continue;
+        const body = if (colon) |i| bytes[i + 1 ..] else "";
+        try data.appendSlice(gpa, if (body.len != 0 and body[0] == ' ') body[1..] else body);
+        try data.append(gpa, '\n');
     }
     if (line.items.len > 0 or data.items.len > 0) return error.IncompleteStream;
     return decoder.finish();
@@ -424,4 +425,35 @@ test "Anthropic visible block boundaries agree with the nonstreamed text project
     var result = try read(std.testing.allocator, &input, .{ .protocol = .anthropic, .sink = .{} });
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("alpha\nbeta", result.content);
+}
+
+test "SSE handles bare and empty data fields without changing joined JSON" {
+    const raw = ": keepalive\r\nevent: chunk\r\nid: ignored\r\nretry: 99\r\nData: ignored\r\n" ++
+        "data\r\ndata:\r\n\r\n" ++
+        "data\r\ndata: {\"choices\":\r\ndata:\r\ndata: [{\"delta\":{\"content\":\"joined\"},\"finish_reason\":\"stop\"}]}\r\n\r\n" ++
+        "data:[DONE]\r\n\r\n";
+    var input = Io.Reader.fixed(raw);
+    var result = try read(std.testing.allocator, &input, .{ .protocol = .chat, .sink = .{} });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("joined", result.content);
+}
+
+test "SSE heartbeat data events count against the event cap without ending the response" {
+    const frame = "data\n\n";
+    const raw = try std.testing.allocator.alloc(u8, frame.len * 65537);
+    defer std.testing.allocator.free(raw);
+    for (0..65537) |i| @memcpy(raw[i * frame.len ..][0..frame.len], frame);
+    var input = Io.Reader.fixed(raw);
+    try std.testing.expectError(error.TooManyStreamEvents, read(std.testing.allocator, &input, .{ .protocol = .chat, .sink = .{} }));
+}
+
+test "Google stream cannot commit a stopped response with an unfinished empty event" {
+    const stopped = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    var complete = Io.Reader.fixed(stopped ++ "data:\n\n");
+    var result = try read(std.testing.allocator, &complete, .{ .protocol = .google, .sink = .{} });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("done", result.content);
+
+    var incomplete = Io.Reader.fixed(stopped ++ "data\n");
+    try std.testing.expectError(error.IncompleteStream, read(std.testing.allocator, &incomplete, .{ .protocol = .google, .sink = .{} }));
 }
