@@ -158,6 +158,250 @@ pub fn readBlock(opening: []const u8, text: []const u8, remainder: *std.mem.Spli
     return null;
 }
 
+
+/// An optional terminal presentation filter. Stream prose immediately, keep
+/// other fenced code literal, and retain only one bounded possible diagram.
+pub const Stream = struct {
+    const max_lead = 96;
+    const State = enum { lead, prose, literal, diagram, passthrough };
+
+    const Closing = struct {
+        phase: enum { indent, marks, tail, rejected } = .indent,
+        width: usize = 0,
+
+        fn feed(self: *Closing, fence: Fence, fragment: []const u8) void {
+            for (fragment) |c| {
+                const whitespace = c == ' ' or c == '\t' or c == '\r';
+                switch (self.phase) {
+                    .indent => {
+                        if (whitespace) continue;
+                        if (c != fence.mark) {
+                            self.phase = .rejected;
+                            return;
+                        }
+                        self.phase = .marks;
+                        self.width = 1;
+                    },
+                    .marks => {
+                        if (c == fence.mark) {
+                            if (self.width < fence.width) self.width += 1;
+                        } else if (whitespace) {
+                            self.phase = .tail;
+                        } else {
+                            self.phase = .rejected;
+                            return;
+                        }
+                    },
+                    .tail => if (!whitespace) {
+                        self.phase = .rejected;
+                        return;
+                    },
+                    .rejected => return,
+                }
+            }
+        }
+
+        fn matches(self: Closing, fence: Fence) bool {
+            return self.width == fence.width and (self.phase == .marks or self.phase == .tail);
+        }
+    };
+
+    state: State = .lead,
+    lead: [max_lead]u8 = undefined,
+    lead_len: usize = 0,
+    leading_marker: u8 = 0,
+    leading_width: usize = 0,
+    lead_info: bool = false,
+    fence: Fence = undefined,
+    closing: Closing = .{},
+    body: [max_source + 2 * (max_lead + 1)]u8 = undefined,
+    body_len: usize = 0,
+
+    fn beginLine(self: *Stream) void {
+        self.state = .lead;
+        self.lead_len = 0;
+        self.leading_marker = 0;
+        self.leading_width = 0;
+        self.lead_info = false;
+    }
+
+    fn couldOpen(self: *Stream, c: u8) bool {
+        if (self.lead_info) return true;
+        if (self.leading_marker == 0) {
+            if (c == ' ' or c == '\t' or c == '\r') return true;
+            if (c != 0x60 and c != '~') return false;
+            self.leading_marker = c;
+            self.leading_width = 1;
+        } else if (c == self.leading_marker) {
+            self.leading_width += 1;
+        } else {
+            if (self.leading_width < 3) return false;
+            self.lead_info = true;
+        }
+        return true;
+    }
+
+    fn endLead(self: *Stream, out: *Writer) !void {
+        const original = self.lead[0..self.lead_len];
+        const line = std.mem.trim(u8, original, " \t\r");
+        if (marker(line)) |fence| {
+            self.fence = fence;
+            self.closing = .{};
+            if (eq(std.mem.trim(u8, line[fence.width..], " \t"), "mermaid")) {
+                @memcpy(self.body[0..original.len], original);
+                self.body[original.len] = '\n';
+                self.body_len = original.len + 1;
+                self.state = .diagram;
+                return;
+            }
+            self.state = .literal;
+        } else {
+            self.beginLine();
+        }
+        try out.writeAll(original);
+        try out.writeByte('\n');
+    }
+
+    fn endDiagram(self: *Stream, out: *Writer, padded: bool) !void {
+        const raw = self.body[0..self.body_len];
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        const opener = lines.next().?;
+        if (readBlock(opener, raw, &lines)) |diagram| {
+            try diagram.draw(out, padded);
+        } else {
+            try out.writeAll(raw);
+        }
+        self.body_len = 0;
+        self.beginLine();
+    }
+
+    pub fn push(self: *Stream, out: *Writer, text: []const u8, padded: bool) Writer.Error!void {
+        var rest = text;
+        while (rest.len != 0) {
+            switch (self.state) {
+                .lead => {
+                    const c = rest[0];
+                    if (c == '\n') {
+                        try self.endLead(out);
+                    } else if (!self.couldOpen(c)) {
+                        try out.writeAll(self.lead[0..self.lead_len]);
+                        self.state = .prose;
+                        continue;
+                    } else if (self.lead_len == self.lead.len) {
+                        // An unbounded ambiguous opener may be someone else's
+                        // code fence. Do not guess or buffer it.
+                        try out.writeAll(self.lead[0..self.lead_len]);
+                        self.state = .passthrough;
+                        continue;
+                    } else {
+                        self.lead[self.lead_len] = c;
+                        self.lead_len += 1;
+                    }
+                    rest = rest[1..];
+                },
+                .prose, .literal, .diagram => {
+                    const newline = std.mem.indexOfScalar(u8, rest, '\n');
+                    const part = rest[0 .. if (newline) |i| i + 1 else rest.len];
+                    if (self.state == .diagram and part.len > self.body.len - self.body_len) {
+                        try out.writeAll(self.body[0..self.body_len]);
+                        self.body_len = 0;
+                        self.state = .literal;
+                        continue;
+                    }
+                    if (self.state != .prose) {
+                        self.closing.feed(self.fence, if (newline) |i| part[0..i] else part);
+                    }
+                    if (self.state == .diagram) {
+                        @memcpy(self.body[self.body_len..][0..part.len], part);
+                        self.body_len += part.len;
+                        if (newline != null and self.closing.matches(self.fence)) try self.endDiagram(out, padded);
+                    } else {
+                        try out.writeAll(part);
+                        if (newline != null and (self.state == .prose or self.closing.matches(self.fence))) self.beginLine();
+                    }
+                    if (newline != null) self.closing = .{};
+                    rest = rest[part.len..];
+                },
+                .passthrough => return out.writeAll(rest),
+            }
+        }
+    }
+
+    /// A cancelled/failed turn must never turn its final held fragment into
+    /// a completed diagram. A successful turn may close its fence at EOF.
+    pub fn finish(self: *Stream, out: *Writer, padded: bool, completed: bool) Writer.Error!void {
+        switch (self.state) {
+            .lead => try out.writeAll(self.lead[0..self.lead_len]),
+            .diagram => if (completed and self.closing.matches(self.fence)) {
+                try self.endDiagram(out, padded);
+            } else {
+                try out.writeAll(self.body[0..self.body_len]);
+            },
+            else => {},
+        }
+        self.body_len = 0;
+        self.closing = .{};
+        self.beginLine();
+    }
+};
+
+test "streaming Mermaid holds only candidate fences and survives every chunk split" {
+    const t = std.testing;
+    const raw = "prose before\n~~~mermaid\r\nflowchart LR\r\nA[R\u{e9}sum\u{e9}] --> B[Done]\r\n~~~~\r\nafter";
+    const projected = "prose before\n[R\u{e9}sum\u{e9}] --> [Done]\nafter";
+    for (0..raw.len + 1) |at| {
+        var stream: Stream = .{};
+        var out: Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try stream.push(&out.writer, raw[0..at], false);
+        try stream.push(&out.writer, raw[at..], false);
+        try stream.finish(&out.writer, false, true);
+        try t.expectEqualStrings(projected, out.written());
+    }
+
+    var stream: Stream = .{};
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try stream.push(&out.writer, "prose before\n~~", false);
+    try t.expectEqualStrings("prose before\n", out.written());
+    try stream.push(&out.writer, "~mermaid\nflowchart LR\nA --> B\n~~", false);
+    try t.expectEqualStrings("prose before\n", out.written());
+    try stream.push(&out.writer, "~\nafter", false);
+    try t.expectEqualStrings("prose before\n[A] --> [B]\nafter", out.written());
+}
+
+test "streaming Mermaid keeps unsupported nested unfinished and over-limit source exact" {
+    const t = std.testing;
+    const supported = "~~~mermaid\nflowchart LR\nA --> B\n~~~";
+    const inputs = [_][]const u8{
+        "~~~mermaid\nsequenceDiagram\nA --> B\n~~~\nend",
+        "\x60\x60\x60text\n" ++ supported ++ "\n\x60\x60\x60\nend",
+        "~~~mermaid\nflowchart LR\nA --> B\n~~\n",
+        "~~~mermaid\nflowchart LR\nA --> B\n~~~~ unexpected\n",
+        (" " ** (Stream.max_lead + 1)) ++ "~~~code\n" ++ supported ++ "\n~~~\nend",
+        "~~~mermaid\nflowchart LR\n" ++ (" " ** (max_source + 200)) ++ "\nA --> B\n~~~\nend",
+    };
+    for (inputs) |raw| {
+        var stream: Stream = .{};
+        var out: Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        for (0..raw.len) |i| try stream.push(&out.writer, raw[i..][0..1], false);
+        try stream.finish(&out.writer, false, true);
+        try t.expectEqualStrings(raw, out.written());
+    }
+
+    var stream: Stream = .{};
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try stream.push(&out.writer, supported, true);
+    try t.expectEqualStrings("", out.written());
+    try stream.finish(&out.writer, true, false);
+    try t.expectEqualStrings(supported, out.written());
+    try stream.push(&out.writer, "\n" ++ supported, true);
+    try stream.finish(&out.writer, true, true);
+    try t.expectEqualStrings(supported ++ "\n [A] --> [B] \n", out.written());
+}
+
 test "bounded Mermaid text layout supports labelled native flowchart edges only" {
     const t = std.testing;
     const left = parse("flowchart LR\nnew[Start] --> check[Review π];\ncheck --> finish\nfinish[Done]") orelse return error.NoDiagram;
