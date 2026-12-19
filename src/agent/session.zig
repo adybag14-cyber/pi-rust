@@ -861,8 +861,14 @@ pub const Session = struct {
     }
 
     pub fn parseJsonl(gpa: std.mem.Allocator, raw: []const u8) !Session {
+        return parseJsonlAt(gpa, raw, null);
+    }
+
+    /// The ordinary file-backed projection, applied to an owned caller
+    /// buffer without setting a persisted-source hash or any path.
+    pub fn parseJsonlAt(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
         if (raw.len > max_session_bytes) return error.SessionTooLarge;
-        return parseAt(gpa, raw, null, false);
+        return parseAt(gpa, raw, leaf, false);
     }
 
     /// A caller must explicitly opt into inactive history. Never infer a

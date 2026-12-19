@@ -17,6 +17,21 @@ pub fn main(init: std.process.Init) void {
     };
 }
 
+/// Stdin has an explicit archive-only route. Enforce the normal archive
+/// byte limit before parsing or writing anything to the output pipe.
+fn readPipedExport(gpa: std.mem.Allocator, io: Io, leaf: ?[]const u8) !agent.session.Session {
+    if (try Io.File.stdin().isTty(io)) return error.RedirectArchiveInput;
+    const Session = agent.session.Session;
+    var buffer: [8192]u8 = undefined;
+    var reader: Io.File.Reader = .init(.stdin(), io, &buffer);
+    const bytes = reader.interface.allocRemaining(gpa, .limited(Session.max_session_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.SessionTooLarge,
+        else => return err,
+    };
+    defer gpa.free(bytes);
+    return Session.parseJsonlAt(gpa, bytes, leaf);
+}
+
 fn displayId(a: std.mem.Allocator, id: []const u8) ![]const u8 {
     // Imported IDs can contain newlines, direction changes and escape bytes.
     // Keep the compact format for simple identifiers and quote everything else.
@@ -197,11 +212,16 @@ fn start(init: std.process.Init) !void {
         }
         const archive_stdout = cli.archiveStdout();
         if (archive_stdout and try Io.File.stdout().isTty(io)) return error.RedirectArchiveOutput;
-        var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
+        var archived = if (cli.export_archive_stdin)
+            try readPipedExport(gpa, io, cli.session_leaf)
+        else
+            try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
         if (archive_stdout) {
             if (cli.export_html_stdout) {
-                try coding.export_html.writeStdout(gpa, io, &archived);
+                if (cli.export_omit_hidden_custom) {
+                    try coding.export_html.writeStdoutOmittingHiddenCustom(gpa, io, &archived);
+                } else try coding.export_html.writeStdout(gpa, io, &archived);
             } else try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
             return;
         }

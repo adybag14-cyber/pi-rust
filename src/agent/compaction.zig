@@ -41,11 +41,29 @@ const Focus = struct {
     count: usize = 0,
     const Hit = struct { score: usize = 0, offset: usize = 0, index: usize = 0 };
 
+    /// Preserve every old ASCII delimiter; recognize the same explicit
+    /// Unicode spaces as the local command grammar without rewriting bytes.
+    fn separator(bytes: []const u8) usize {
+        const first = bytes[0];
+        if (first >= 0x80) return @import("command_space.zig").width(bytes);
+        return if (std.mem.indexOfScalar(u8, " \t\r\n,;:?!()[]{}\"'/", first) != null) 1 else 0;
+    }
+
     fn parse(text: []const u8) !Focus {
         if (text.len > 1024 or std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.InvalidCompactionFocus;
         var focus = Focus{};
-        var words = std.mem.tokenizeAny(u8, text, " \t\r\n,;:?!()[]{}\"'/");
-        outer: while (words.next()) |word| {
+        var offset: usize = 0;
+        outer: while (offset < text.len) {
+            const width = separator(text[offset..]);
+            if (width != 0) {
+                offset += width;
+                continue;
+            }
+            const first = offset;
+            while (offset < text.len and separator(text[offset..]) == 0) {
+                offset += std.unicode.utf8ByteSequenceLength(text[offset]) catch unreachable;
+            }
+            const word = text[first..offset];
             if (word.len < 2 or word.len > 64) continue;
             for (focus.terms[0..focus.count]) |t| if (std.ascii.eqlIgnoreCase(t, word)) continue :outer;
             focus.terms[focus.count] = word;
@@ -522,6 +540,34 @@ test "focus keeps older matches and UTF-8 excerpts without storing instructions"
     try std.testing.expect(std.mem.indexOf(u8, summary, "truly-absent") == null);
     try std.testing.expect(summary.len <= 8192 and std.unicode.utf8ValidateSlice(summary));
     try std.testing.expectError(error.InvalidCompactionFocus, compact(&sess, .{ .focus = "z" ** 1025 }));
+}
+
+test "local focus recognizes Unicode spaces without rewriting historical keywords" {
+    const t = std.testing;
+    const focus = try Focus.parse("東京\u{3000}mañana\u{00a0}ALPHA\talpha");
+    try t.expectEqual(@as(usize, 3), focus.count);
+    try t.expectEqualStrings("東京", focus.terms[0]);
+    try t.expectEqualStrings("mañana", focus.terms[1]);
+    try t.expectEqualStrings("ALPHA", focus.terms[2]);
+    const hit = focus.match("start 東京 and mañana, then alpha", 9);
+    try t.expectEqual(@as(usize, 3), hit.score);
+    try t.expectEqual(@as(usize, 6), hit.offset);
+    try t.expectEqual(@as(usize, 9), hit.index);
+
+    // Keep ordinary separators and do not normalize accents or fold
+    // non-ASCII letters into a different historical spelling.
+    const old = try Focus.parse("kept;/word (next)");
+    try t.expectEqual(@as(usize, 3), old.count);
+    try t.expectEqual(@as(usize, 0), (try Focus.parse("ñ")).match("Ñ", 0).score);
+
+    const visible: Entry = .{ .id = "old", .parent_id = null, .role = "user", .content = "Historical 東京 notes; mañana lab" };
+    const hidden: Entry = .{ .id = "hide", .parent_id = null, .role = "custom", .content = "東京 HIDDEN-UNICODE-FOCUS", .display = false };
+    var storage: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    var bounded: SummaryWriter = .{ .sink = &writer, .remaining = storage.len };
+    try t.expectEqual(@as(usize, 1), try focus.writeEarlier(&bounded, &.{ &visible, &hidden }));
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), "Historical 東京 notes; mañana lab") != null);
+    try t.expect(std.mem.indexOf(u8, writer.buffered(), "HIDDEN-UNICODE-FOCUS") == null);
 }
 
 test "local compaction keeps a readable focused excerpt under a tight byte cap" {

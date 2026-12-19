@@ -26,6 +26,9 @@ pub const cases = .{
     .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
     .{ "test_cli_jsonl_export_stdout_is_only_the_selected_branch", cliJsonlStdout },
     .{ "test_cli_html_export_stdout_matches_the_selected_offline_document", cliHtmlStdout },
+    .{ "test_cli_piped_html_can_omit_hidden_rows_and_bookmarks", cliHtmlOmitHidden },
+    .{ "test_cli_archive_stdin_requires_explicit_piped_export_and_keeps_branch_rules", cliArchiveStdin },
+    .{ "test_cli_archive_export_rejects_nonancestral_context_edits", cliArchiveRejectsNonancestralEdits },
 };
 
 fn tags(ctx: *Case, source: []const u8) !void {
@@ -476,6 +479,146 @@ fn rpcJsonlOmitHidden(ctx: *Case) !void {
     try eql(input, try ctx.read(source));
 }
 
+fn cliArchiveStdin(ctx: *Case) !void {
+    const piped =
+        \\{"type":"header","id":"piped-source","cwd":".","tipId":"other"}
+        \\{"type":"message","id":"root","role":"user","content":"owned pasted archive"}
+        \\{"type":"message","id":"hidden","parentId":"root","role":"custom","display":false,"content":"HIDDEN-STDIN-FIXTURE"}
+        \\{"type":"message","id":"chosen","parentId":"hidden","role":"assistant","content":"piped selected answer"}
+        \\{"type":"message","id":"other","parentId":"root","role":"assistant","content":"INACTIVE-STDIN-FIXTURE"}
+        \\
+    ;
+    const literal =
+        \\{"type":"header","id":"literal-file","cwd":"."}
+        \\{"type":"message","id":"only","role":"user","content":"literal dash filename"}
+        \\
+    ;
+    try ctx.write("-", literal);
+    try ctx.write("pipe-control.jsonl", piped);
+    _ = try ctx.pi(&.{ "--export", "pipe-control.jsonl", "pipe-control.html", "--session-leaf", "chosen" }, .{ .mock = false });
+    const piped_html = try ctx.pi(&.{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "chosen" }, .{ .mock = false, .input = piped });
+    try eql("", piped_html.stderr);
+    try eql(try ctx.read("pipe-control.html"), piped_html.stdout);
+    const jsonl = try ctx.pi(&.{ "--export-jsonl", "-", "-", "--archive-stdin", "--session-leaf", "chosen", "--export-omit-hidden-custom" }, .{ .mock = false, .input = piped });
+    try eql("", jsonl.stderr);
+    const rows = try ctx.jsonLines(jsonl.stdout);
+    try expect(rows.len == 3);
+    try eql("chosen", try text(rows[2], "id"));
+    try eql("root", try text(rows[2], "parentId"));
+    try has(jsonl.stdout, "piped selected answer");
+    try not(jsonl.stdout, "HIDDEN-STDIN-FIXTURE");
+    try not(jsonl.stdout, "INACTIVE-STDIN-FIXTURE");
+    try not(jsonl.stdout, "literal dash filename");
+
+    const old = try ctx.pi(&.{ "--export-jsonl", "-", "-" }, .{ .mock = false, .input = piped });
+    try has(old.stdout, "literal dash filename");
+    try not(old.stdout, "piped selected answer");
+    for ([_][]const []const u8{
+        &.{"--archive-stdin"},
+        &.{ "--export-jsonl", "pipe-control.jsonl", "-", "--archive-stdin" },
+        &.{ "--export-jsonl", "-", "not-created.jsonl", "--archive-stdin" },
+        &.{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "missing" },
+    }) |arguments| {
+        const refused = try ctx.pi(arguments, .{ .mock = false, .input = piped, .success = false });
+        try eql("", refused.stdout);
+    }
+    const malformed = try ctx.pi(&.{ "--export-html", "-", "-", "--archive-stdin" }, .{ .mock = false, .input = "{not-json}\n", .success = false });
+    try eql("", malformed.stdout);
+    try expect(!(try ctx.exists("not-created.jsonl")));
+    try eql(literal, try ctx.read("-"));
+    try eql(piped, try ctx.read("pipe-control.jsonl"));
+}
+
+fn cliArchiveRejectsNonancestralEdits(ctx: *Case) !void {
+    const source = "pi-edit-lineage.jsonl";
+    const input =
+        \\{"type":"session","version":3,"id":"edit-lineage","cwd":"."}
+        \\{"type":"message","id":"cut","parentId":null,"message":{"role":"user","content":"old-collapsed-text"}}
+        \\{"type":"message","id":"sibling","parentId":"cut","message":{"role":"assistant","content":"sibling-only-text"}}
+        \\{"type":"context_edit","id":"sibling-edit","parentId":"sibling","targetId":"not-in-source","replacement":{"content":"sibling-edit-text"}}
+        \\{"type":"message","id":"kept","parentId":"cut","message":{"role":"user","content":"old-kept-text"}}
+        \\{"type":"compaction","id":"checkpoint","parentId":"kept","firstKeptEntryId":"kept","summary":"retained checkpoint"}
+        \\{"type":"context_edit","id":"edit-cut","parentId":"checkpoint","targetId":"cut","replacement":{"content":"replacement-to-stay-cut"}}
+        \\{"type":"context_edit","id":"edit-kept","parentId":"edit-cut","targetId":"kept","replacement":{"content":[{"type":"text","text":"revised retained prompt"}]}}
+        \\{"type":"message","id":"tail","parentId":"edit-kept","message":{"role":"assistant","content":"selected response"}}
+        \\
+    ;
+    try ctx.write(source, input);
+    const from_file = try ctx.pi(&.{ "--export-jsonl", source, "-", "--session-leaf", "tail" }, .{ .mock = false });
+    const from_pipe = try ctx.pi(&.{ "--export-jsonl", "-", "-", "--archive-stdin", "--session-leaf", "tail" }, .{ .mock = false, .input = input });
+    try eql("", from_file.stderr);
+    try eql("", from_pipe.stderr);
+    const ids = [_][]const u8{ "checkpoint", "kept", "tail" };
+    const roles = [_][]const u8{ "user", "user", "assistant" };
+    const bodies = [_][]const u8{ "[Compaction summary]\nretained checkpoint", "revised retained prompt", "selected response" };
+    for ([_][]const u8{ from_file.stdout, from_pipe.stdout }) |archive| {
+        const rows = try ctx.jsonLines(archive);
+        try expect(rows.len == 4);
+        try eql("session", try text(rows[0], "type"));
+        try eql("edit-lineage", try text(rows[0], "id"));
+        try expect(try num(rows[0], "version") == 3);
+        for (rows[1..], ids, roles, bodies, 0..) |row, id, role, body, pos| {
+            try eql("message", try text(row, "type"));
+            try eql(id, try text(row, "id"));
+            if (pos == 0) {
+                try expect((try field(row, "parentId")) == .null);
+            } else {
+                try eql(ids[pos - 1], try text(row, "parentId"));
+            }
+            const message = try field(row, "message");
+            try eql(role, try text(message, "role"));
+            try expect(try Case.count(message, "content") == 1);
+            const block = try Case.at(try field(message, "content"), 0);
+            try eql("text", try text(block, "type"));
+            try eql(body, try text(block, "text"));
+        }
+        for ([_][]const u8{ "old-collapsed-text", "sibling-only-text", "sibling-edit-text", "old-kept-text", "replacement-to-stay-cut" }) |omitted| {
+            try not(archive, omitted);
+        }
+    }
+
+    const Reject = struct {
+        target: []const u8,
+        leaf: []const u8 = "bad-edit",
+        next_row: []const u8 = "",
+        replacement: []const u8 = "{\"content\":\"not projected\"}",
+    };
+    const rogue_source = "pi-edit-refused-input.jsonl";
+    const untouched = "pi-edit-refused-output.jsonl";
+    for ([_]Reject{
+        .{ .target = "sibling" },
+        .{ .target = "not-in-source" },
+        .{ .target = "bad-edit" },
+        .{
+            .target = "later",
+            .leaf = "later",
+            .next_row = "{\"type\":\"message\",\"id\":\"later\",\"parentId\":\"bad-edit\",\"message\":{\"role\":\"user\",\"content\":\"future row\"}}\n",
+        },
+        .{ .target = "kept", .replacement = "{\"content\":false}" },
+    }) |variant| {
+        const rejected_input = try std.mem.concat(ctx.a, u8, &.{
+            input,
+            "{\"type\":\"context_edit\",\"id\":\"bad-edit\",\"parentId\":\"tail\",\"targetId\":\"",
+            variant.target,
+            "\",\"replacement\":",
+            variant.replacement,
+            "}\n",
+            variant.next_row,
+        });
+        try ctx.write(rogue_source, rejected_input);
+        const file_stdout = try ctx.pi(&.{ "--export-jsonl", rogue_source, "-", "--session-leaf", variant.leaf }, .{ .mock = false, .success = false });
+        const piped = try ctx.pi(&.{ "--export-jsonl", "-", "-", "--archive-stdin", "--session-leaf", variant.leaf }, .{ .mock = false, .input = rejected_input, .success = false });
+        const file_output = try ctx.pi(&.{ "--export-jsonl", rogue_source, untouched, "--session-leaf", variant.leaf }, .{ .mock = false, .success = false });
+        for ([_][]const u8{ file_stdout.stdout, piped.stdout, file_output.stdout }) |stdout| try eql("", stdout);
+        for ([_][]const u8{ file_stdout.stderr, piped.stderr, file_output.stderr }) |stderr| try Case.expectLine(stderr, "pi: InvalidSession");
+        try expect(!(try ctx.exists(untouched)));
+        try eql(rejected_input, try ctx.read(rogue_source));
+    }
+    try expect(!(try ctx.exists("-")));
+    try eql(input, try ctx.read(source));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
 fn cliHtmlStdout(ctx: *Case) !void {
     const source = "html-pipe-source.jsonl";
     const input =
@@ -505,7 +648,6 @@ fn cliHtmlStdout(ctx: *Case) !void {
         &.{ "--export-html", source },
         &.{ "--export-html", source, "not-created.html" },
         &.{ "--export-html", source, "-", "--session-leaf", "missing" },
-        &.{ "--export-html", source, "-", "--export-omit-hidden-custom" },
         &.{ "--export-html", source, "-", "--mode", "rpc" },
         &.{ "--export-html", source, "-", "-p" },
     }) |arguments| {
@@ -513,6 +655,51 @@ fn cliHtmlStdout(ctx: *Case) !void {
         try eql("", refused.stdout);
     }
     try expect(!(try ctx.exists("not-created.html")));
+    try expect(!(try ctx.exists("-")));
+    try eql(input, try ctx.read(source));
+}
+
+fn cliHtmlOmitHidden(ctx: *Case) !void {
+    const source = "owned-html-hide.jsonl";
+    const input =
+        \\{"type":"header","id":"owned-html-hide","cwd":".","tipId":"other"}
+        \\{"type":"message","id":"q","role":"user","content":"shared HTML question"}
+        \\{"type":"message","id":"private-row-id","parentId":"q","role":"custom","display":false,"content":"private row contents","piZigLabel":"private bookmark caption"}
+        \\{"type":"message","id":"shown","parentId":"private-row-id","role":"custom","display":true,"content":"shown custom text","piZigLabel":"shown bookmark caption"}
+        \\{"type":"message","id":"chosen","parentId":"shown","role":"assistant","content":"retained answer <content>"}
+        \\{"type":"message","id":"other","parentId":"q","role":"assistant","content":"outside selected branch"}
+        \\
+    ;
+    try ctx.write(source, input);
+    const ordinary = try ctx.pi(&.{ "--export-html", source, "-", "--session-leaf", "chosen", "--offline" }, .{ .mock = false });
+    try has(ordinary.stdout, "<dd>4</dd>");
+    try has(ordinary.stdout, "private-row-id");
+    try has(ordinary.stdout, "private bookmark caption");
+    try has(ordinary.stdout, "[hidden custom message]");
+    try not(ordinary.stdout, "private row contents");
+
+    const filtered = try ctx.pi(&.{ "--export-html", source, "-", "--session-leaf", "chosen", "--export-omit-hidden-custom", "--offline" }, .{ .mock = false });
+    try eql("", filtered.stderr);
+    try expect(std.mem.startsWith(u8, filtered.stdout, "<!DOCTYPE html>"));
+    try has(filtered.stdout, "<dt>Context entries</dt><dd>3</dd>");
+    try has(filtered.stdout, "href=\"#entry-3\">Latest entry");
+    try has(filtered.stdout, "href=\"#entry-2\">shown bookmark caption</a>");
+    try has(filtered.stdout, "retained answer &lt;content&gt;");
+    try has(filtered.stdout, "shown custom text");
+    try not(filtered.stdout, "entry-4");
+    try not(filtered.stdout, "private-row-id");
+    try not(filtered.stdout, "private bookmark caption");
+    try not(filtered.stdout, "private row contents");
+    try not(filtered.stdout, "[hidden custom message]");
+    try not(filtered.stdout, "outside selected branch");
+    try not(filtered.stdout, "Exported to:");
+
+    const filtered_piped = try ctx.pi(
+        &.{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "chosen", "--export-omit-hidden-custom", "--offline" },
+        .{ .mock = false, .input = input },
+    );
+    try eql("", filtered_piped.stderr);
+    try eql(filtered.stdout, filtered_piped.stdout);
     try expect(!(try ctx.exists("-")));
     try eql(input, try ctx.read(source));
 }
