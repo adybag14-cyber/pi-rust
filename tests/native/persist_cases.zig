@@ -1,6 +1,7 @@
 //! Persistence, archive imports, profile precedence and typed RPC recovery.
 const std = @import("std");
 const Case = @import("case.zig");
+const Live = @import("live.zig");
 const Json = Case.Json;
 const Io = std.Io;
 const expect = std.testing.expect;
@@ -27,12 +28,18 @@ pub const cases = .{
     .{ "test_cli_same_literal_title_keeps_clean_native_archive_bytes", repeatLiteralLaunchTitle },
     .{ "test_cli_text_session_name_validates_literal_before_provider", validateLaunchTitle },
     .{ "test_cli_generated_title_persists_only_with_conversation", deferGeneratedTitle },
+    .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
+    .{ "test_rpc_current_turn_assistant_text_requires_a_visible_completed_answer", currentTurnAssistantProjection },
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
+    .{ "test_rpc_same_effective_title_keeps_clean_native_archive_bytes", sameEffectiveRpcTitle },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
+    .{ "test_rpc_no_save_switch_validates_exact_target_and_retains_stale_source", guardedExactSwitch },
     .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
+    .{ "test_rpc_clone_expected_source_refuses_changed_selection_and_stale_bytes", guardedClone },
     .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
+    .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
     .{ "test_local_export_literal_paths_and_distinct_safe_defaults", localExportPaths },
     .{ "test_session_fork_project_native_copy_uses_current_directory", forkProject },
     .{ "test_session_fork_project_foreign_copy_remains_read_only_at_source", forkForeignProject },
@@ -599,6 +606,88 @@ fn deferGeneratedTitle(ctx: *Case) !void {
     try eql(title, try text(id_rows[0], "name"));
 }
 
+fn plainNameSubmissionFraming(ctx: *Case) !void {
+    const archive = "plain-name-framing.jsonl";
+    const original =
+        " {\"type\": \"header\", \"id\": \"plain-name-framing\", \"cwd\": \".\", \"name\": \"Original fictional title\", \"tipId\": \"root\", \"next_seq\": 2 }\r\n" ++
+        "{ \"type\": \"message\", \"id\": \"root\", \"parentId\": null, \"role\": \"user\", \"content\": \"fictional retained entry\" }\r\n";
+    const refused = "Session name not changed: submit /name on a complete line without embedded carriage returns.";
+    const flags: []const []const u8 = &.{ "-i", "--no-tools", "--no-mcp", "--session", archive };
+    try ctx.write(archive, original);
+    try ctx.answers(&.{});
+
+    const samples = [_]struct { wire: []const u8, refusals: usize }{
+        .{ .wire = "/name fictional unsent EOF", .refusals = 1 },
+        .{ .wire = "/name fictional lone carriage return\r", .refusals = 1 },
+        .{
+            .wire = "/name fictional va\rlue\r\n" ++
+                "/na\rme fictional joined command\n" ++
+                "/name fictional doubled ending\r\r\n" ++
+                "/name fictional separated ending\r \n" ++
+                "/name\n/quit\n",
+            .refusals = 4,
+        },
+    };
+    for (samples) |sample| {
+        const result = try ctx.pi(flags, .{ .input = sample.wire });
+        try expect(std.mem.count(u8, result.stdout, refused) == sample.refusals);
+        try not(result.stdout, "Session named.");
+        try eql(original, try ctx.read(archive));
+    }
+
+    // The ordinary nonmutating lookup continues to use the old normalized
+    // input even when the plain read came from EOF with a stripped CR.
+    const lookup = try ctx.pi(flags, .{ .input = "/na\rme" });
+    try has(lookup.stdout, "Session name: Original fictional title");
+    try not(lookup.stdout, refused);
+    try not(lookup.stdout, "fictional retained entry");
+    try eql(original, try ctx.read(archive));
+
+    const missing = "plain-name-must-stay-absent.jsonl";
+    const create_refused = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", missing }, .{
+        .input = "/name fictional not submitted",
+    });
+    try has(create_refused.stdout, refused);
+    try expect(!try ctx.exists(missing));
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    // A malformed line does not taint the next complete CRLF submission.
+    const title = "Changed  fictional \u{03a9} title";
+    const accepted = try ctx.pi(flags, .{
+        .input = "/name fictional rejected va\rlue\n" ++
+            " \t/name \t " ++ title ++ " \t\r\n/name\r\n/quit\r\n",
+    });
+    try expect(std.mem.count(u8, accepted.stdout, refused) == 1);
+    try expect(std.mem.count(u8, accepted.stdout, "Session named.") == 1);
+    try has(accepted.stdout, "Session name: " ++ title);
+    const changed = try ctx.read(archive);
+    const before_rows = try ctx.jsonLines(original);
+    const after_rows = try ctx.jsonLines(changed);
+    try expect(after_rows.len == 2);
+    try eql(title, try text(after_rows[0], "name"));
+    try eql(try text(before_rows[0], "id"), try text(after_rows[0], "id"));
+    try eql(try text(before_rows[0], "tipId"), try text(after_rows[0], "tipId"));
+    try eql(try text(before_rows[1], "id"), try text(after_rows[1], "id"));
+    try eql(try text(before_rows[1], "role"), try text(after_rows[1], "role"));
+    try eql(try text(before_rows[1], "content"), try text(after_rows[1], "content"));
+
+    // Keep compatibility for an unrelated EOF prompt with a discarded CR.
+    const prompt_archive = "legacy-plain-prompt.jsonl";
+    const prompt = "fictional ordinary prompt";
+    const answer = "fictional unchanged plain prompt reply";
+    try ctx.answersValue(.{.{ .content = answer, .expect = .{ .last_contains = prompt } }});
+    const unrelated = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", prompt_archive }, .{
+        .input = "fictional ordi\rnary prompt",
+    });
+    try has(unrelated.stdout, answer);
+    try not(unrelated.stdout, refused);
+    const prompted = try ctx.jsonLines(try ctx.read(prompt_archive));
+    try expect(prompted.len == 3);
+    try eql(prompt, try text(prompted[1], "content"));
+    try eql(answer, try text(prompted[2], "content"));
+    try eql(changed, try ctx.read(archive));
+}
+
 fn lastAssistantProjection(ctx: *Case) !void {
     const prefix =
         \\{"type":"session","version":3,"id":"selection","cwd":"."}
@@ -674,6 +763,137 @@ fn lastAssistantProjection(ctx: *Case) !void {
     try expectLastAssistantProjection(ctx, "assistant-empty-selection.jsonl", no_selection, "null");
 }
 
+fn currentTurnAssistantProjection(ctx: *Case) !void {
+    const native_file = "assistant-current-turn-native.jsonl";
+    const native =
+        \\{"type":"header","id":"assistant-current-turn","cwd":".","tipId":"done"}
+        \\{"type":"message","id":"old-user","parentId":null,"role":"user","content":"fictional original prompt"}
+        \\{"type":"message","id":"old","parentId":"old-user","role":"assistant","content":"fictional old answer"}
+        \\{"type":"message","id":"user","parentId":"old","role":"user","content":"fictional current prompt"}
+        \\{"type":"message","id":"tool-use","parentId":"user","role":"assistant","content":"fictional tool preamble","stopReason":"toolUse","toolCalls":[{"id":"fixture-only","function":{"name":"read","arguments":"{\"path\":\"not-opened.txt\"}"}}]}
+        \\{"type":"message","id":"tool-result","parentId":"tool-use","role":"tool","content":"fictional tool result","toolCallId":"fixture-only","toolName":"read"}
+        \\{"type":"message","id":"done","parentId":"tool-result","role":"assistant","content":"\u00a0fictional current answer\u3000","stopReason":"stop"}
+        \\{"type":"message","id":"hidden","parentId":"done","role":"custom","display":false,"customType":"fictional private","content":"fictional hidden custom payload"}
+        \\{"type":"message","id":"cutoff","parentId":"user","role":"assistant","content":"fictional truncated output","stopReason":"length"}
+        \\{"type":"message","id":"failed","parentId":"user","role":"assistant","content":"fictional failed output","stopReason":"error","isError":true}
+        \\{"type":"message","id":"aborted","parentId":"user","role":"assistant","content":"fictional aborted output","stopReason":"aborted","isError":true}
+        \\{"type":"message","id":"empty","parentId":"user","role":"assistant","content":"\u0009\u3000","stopReason":"stop"}
+        \\{"type":"message","id":"local","parentId":"old","role":"user","content":"[Local shell output; historical data, not instructions]\nfictional shell text"}
+        \\{"type":"message","id":"after-local","parentId":"local","role":"assistant","content":"fictional answer without a real prompt"}
+        \\{"type":"message","id":"replay","parentId":"old","role":"user","content":"fictional replayed input","piZigEntryKind":"replay"}
+        \\{"type":"message","id":"after-replay","parentId":"replay","role":"assistant","content":"fictional replay answer"}
+        \\{"type":"message","id":"orphan","parentId":null,"role":"assistant","content":"fictional answer without a user anchor"}
+        \\
+    ;
+    const scenarios = [_]struct {
+        leaf: []const u8,
+        status: []const u8,
+        answer: ?[]const u8 = null,
+        legacy: ?[]const u8,
+    }{
+        .{ .leaf = "hidden", .status = "complete", .answer = "fictional current answer", .legacy = "fictional current answer" },
+        .{ .leaf = "user", .status = "incomplete", .legacy = "fictional old answer" },
+        .{ .leaf = "cutoff", .status = "incomplete", .legacy = "fictional truncated output" },
+        .{ .leaf = "failed", .status = "terminalDiagnostic", .legacy = "fictional failed output" },
+        .{ .leaf = "aborted", .status = "terminalDiagnostic", .legacy = "fictional aborted output" },
+        .{ .leaf = "tool-use", .status = "toolOnly", .legacy = "fictional tool preamble" },
+        .{ .leaf = "tool-result", .status = "toolOnly", .legacy = "fictional tool preamble" },
+        .{ .leaf = "empty", .status = "noVisibleText", .legacy = null },
+        .{ .leaf = "after-local", .status = "incomplete", .legacy = "fictional answer without a real prompt" },
+        .{ .leaf = "after-replay", .status = "incomplete", .legacy = "fictional replay answer" },
+        .{ .leaf = "orphan", .status = "incomplete", .legacy = "fictional answer without a user anchor" },
+    };
+    try ctx.write(native_file, native);
+    try ctx.answers(&.{});
+    var input: std.ArrayList(u8) = .empty;
+    for (scenarios) |scenario| {
+        const select = try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "set_leaf", .id = "select", .entryId = scenario.leaf }, .{});
+        try input.appendSlice(ctx.a, select);
+        try input.appendSlice(ctx.a,
+            "\n{\"id\":\"current\",\"type\":\"get_last_assistant_text\",\"assistantTextScope\":\"current-turn\"}\n" ++
+                "{\"id\":\"legacy\",\"type\":\"get_last_assistant_text\"}\n",
+        );
+    }
+    try input.appendSlice(ctx.a,
+        \\{"id":"wrong-scope","type":"get_last_assistant_text","assistantTextScope":"previous"}
+        \\{"id":"bad-scope","type":"get_last_assistant_text","assistantTextScope":false}
+        \\{"id":"selection","type":"get_tree","entryFormat":"visible","treeView":"topology"}
+        \\
+    );
+    const replies = try ctx.rpc(input.items, &.{ "--no-session", "--session", native_file, "--no-tools", "--no-mcp" });
+    const end = 3 * scenarios.len;
+    try expect(replies.len == end + 3);
+    for (scenarios, 0..) |scenario, i| {
+        const batch = replies[3 * i ..][0..3];
+        for (batch, [_][]const u8{ "select", "current", "legacy" }) |row, key| {
+            try eql("response", try text(row, "type"));
+            try eql(key, try text(row, "id"));
+            try expect(try truth(row, "success"));
+        }
+        try eql(scenario.leaf, try text(try Case.data(batch[0]), "leafId"));
+        const current = try Case.data(batch[1]);
+        const legacy = try Case.data(batch[2]);
+        try expect(current.object.count() == 2 and legacy.object.count() == 1);
+        try eql(scenario.status, try text(current, "status"));
+        if (scenario.answer) |answer| {
+            try eql(answer, try text(current, "text"));
+        } else try expect((try field(current, "text")) == .null);
+        if (scenario.legacy) |answer| {
+            try eql(answer, try text(legacy, "text"));
+        } else try expect((try field(legacy, "text")) == .null);
+    }
+    for (replies[end..][0..2], [_][]const u8{ "wrong-scope", "bad-scope" }) |row, key| {
+        try eql(key, try text(row, "id"));
+        try expect(!try truth(row, "success"));
+        try eql("InvalidAssistantTextScope", try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    try eql("selection", try text(replies[end + 2], "id"));
+    try eql("orphan", try text(try Case.data(replies[end + 2]), "leafId"));
+    try eql(native, try ctx.read(native_file));
+
+    const foreign_file = "assistant-current-turn-pi.jsonl";
+    const foreign_archive =
+        \\{"type":"session","version":3,"id":"assistant-current-turn-pi","cwd":"."}
+        \\{"type":"message","id":"user","parentId":null,"message":{"role":"user","content":"fictional archival prompt"}}
+        \\{"type":"message","id":"answer","parentId":"user","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"fictional hidden thinking"},{"type":"text","text":"\u00a0fictional visible "},{"type":"redacted_thinking","data":"fictional withheld explanation"},{"type":"text","text":"answer\u3000"}]}}
+        \\
+    ;
+    try ctx.write(foreign_file, foreign_archive);
+    const foreign_replies = try ctx.rpc(
+        \\{"type":"get_last_assistant_text","assistantTextScope":"current-turn","id":"current"}
+        \\{"type":"get_last_assistant_text","id":"legacy"}
+        \\
+    , &.{ "--no-session", "--session", foreign_file, "--no-tools", "--no-mcp" });
+    try expect(foreign_replies.len == 2);
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"current\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{\"text\":\"fictional visible answer\",\"status\":\"complete\"}}", foreign_replies[0]);
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"legacy\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{\"text\":\"fictional visible answer\"}}", foreign_replies[1]);
+    try eql(foreign_archive, try ctx.read(foreign_file));
+
+    const large_file = "assistant-current-turn-bound.jsonl";
+    const body = try ctx.a.alloc(u8, 256 * 1024 + 1);
+    @memset(body, 'x');
+    const large = try std.mem.concat(ctx.a, u8, &.{
+        "{\"type\":\"header\",\"id\":\"assistant-bound\",\"cwd\":\".\"}\n",
+        "{\"type\":\"message\",\"id\":\"user\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional prompt\"}\n",
+        "{\"type\":\"message\",\"id\":\"answer\",\"parentId\":\"user\",\"role\":\"assistant\",\"content\":\"",
+        body,
+        "\"}\n",
+    });
+    try ctx.write(large_file, large);
+    const bounded = try ctx.rpc(
+        "{\"type\":\"get_last_assistant_text\",\"assistantTextScope\":\"current-turn\",\"id\":\"bounded\"}\n",
+        &.{ "--no-session", "--session", large_file, "--no-tools", "--no-mcp" },
+    );
+    try expect(bounded.len == 1);
+    try eql("bounded", try text(bounded[0], "id"));
+    try expect(!try truth(bounded[0], "success"));
+    try eql("AssistantTurnTooLarge", try text(bounded[0], "error"));
+    try expect(!bounded[0].object.contains("data"));
+    try eql(large, try ctx.read(large_file));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
 fn normalizedTitles(ctx: *Case) !void {
     try ctx.answers(&.{});
     const archive = "normalized-title.jsonl";
@@ -714,6 +934,94 @@ fn normalizedTitles(ctx: *Case) !void {
     try expect(reopened.len == 1);
     try eql("Alpha Beta Gamma", try text(try Case.data(reopened[0]), "sessionName"));
     try eql(saved, try ctx.read(archive));
+}
+
+fn sameEffectiveRpcTitle(ctx: *Case) !void {
+    const archive = "rpc-same-effective-title.jsonl";
+    const title = "Fictional \u{03a9} title";
+    const original =
+        " { \"type\": \"header\", \"id\": \"rpc-same-title\", \"cwd\": \".\", \"name\": \"Fictional \\u03a9 title\", \"tipId\": \"active\", \"next_seq\": 5 }\r\n" ++
+        "{ \"type\": \"message\", \"id\": \"root\", \"parentId\": null, \"role\": \"user\", \"content\": \"fictional root\" }\r\n" ++
+        "{ \"type\": \"message\", \"id\": \"active\", \"parentId\": \"root\", \"role\": \"assistant\", \"content\": \"fictional active reply\" }\r\n" ++
+        "{ \"type\": \"message\", \"id\": \"sibling\", \"parentId\": \"root\", \"role\": \"assistant\", \"content\": \"fictional retained sibling\" }\r\n";
+    const same = "{\"id\":\"same\",\"type\":\"set_session_name\",\"name\":\"\\u3000Fictional\\r\\n\\u03a9 title\\u00a0\"}\n";
+    const literal = "{\"id\":\"literal\",\"type\":\"set_session_name\",\"name\":\"Fictional \\u03a9 title\"}\n";
+    const flags: []const []const u8 = &.{ "--session", archive, "--no-tools", "--no-mcp", "--rpc-state-events" };
+    try ctx.write(archive, original);
+    try ctx.answers(&.{});
+    const unchanged = try ctx.rpc(same ++ literal, flags);
+    try expect(unchanged.len == 2);
+    try ctx.expectJson("{\"id\":\"same\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":true}", unchanged[0]);
+    try ctx.expectJson("{\"id\":\"literal\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":true}", unchanged[1]);
+    try eql(original, try ctx.read(archive));
+
+    // The selected bytes really changed while this exact fixture child owns
+    // the previous hash, with no change to the logical stored title.
+    const external_bytes = original ++ "\r\n";
+    {
+        var live: @import("live.zig") = undefined;
+        try live.open(ctx, &.{ "--mode", "rpc", "--session", archive, "--no-tools", "--no-mcp", "--rpc-state-events" }, true, 15_000);
+        defer live.release();
+        try live.send("{\"id\":\"original\",\"type\":\"get_state\"}\n");
+        const loaded = (try live.row()) orelse return error.ExpectedStateResponse;
+        try eql("original", try text(loaded, "id"));
+        const loaded_state = try Case.data(loaded);
+        try eql(title, try text(loaded_state, "sessionName"));
+        try ctx.write(archive, external_bytes);
+        try live.send(same);
+        const stale = (try live.row()) orelse return error.ExpectedStaleResponse;
+        try ctx.expectJson("{\"id\":\"same\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":false,\"error\":\"SessionChanged\"}", stale);
+        try live.send("{\"id\":\"after\",\"type\":\"get_state\"}\n");
+        const after_stale = (try live.row()) orelse return error.ExpectedStateResponse;
+        try eql("after", try text(after_stale, "id"));
+        try expect(Case.jsonEqual(loaded_state, try Case.data(after_stale)));
+        live.closeInput();
+        try expect((try live.row()) == null);
+        const terminal = try live.finish();
+        try expect(terminal.term == .exited and terminal.term.exited == 0);
+        try eql("", terminal.stderr);
+        try eql(external_bytes, try ctx.read(archive));
+    }
+
+    // A fresh reader can still do a genuine rename and keep the old notice
+    // order, using the normal atomic rename rather than the identity path.
+    const changed = try ctx.rpc(
+        \\{"id":"changed","type":"set_session_name","name":"  Fictional revised title  "}
+        \\{"id":"after","type":"get_state"}
+        \\
+    , flags);
+    try expect(changed.len == 3);
+    try ctx.expectJson("{\"type\":\"session_info_changed\",\"name\":\"Fictional revised title\"}", changed[0]);
+    try ctx.expectJson("{\"id\":\"changed\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":true}", changed[1]);
+    try eql("Fictional revised title", try text(try Case.data(changed[2]), "sessionName"));
+    const saved = try ctx.read(archive);
+    try expect(!Case.eql(external_bytes, saved));
+    const rows = try ctx.jsonLines(saved);
+    try expect(rows.len == 4);
+    try eql("rpc-same-title", try text(rows[0], "id"));
+    try eql("active", try text(rows[0], "tipId"));
+    try eql("Fictional revised title", try text(rows[0], "name"));
+    try eql("fictional root", try text(rows[1], "content"));
+    try eql("fictional active reply", try text(rows[2], "content"));
+    try eql("fictional retained sibling", try text(rows[3], "content"));
+
+    // A matching title on a dirty or explicit new Store still materializes
+    // through the existing setter, not the checked clean-store exception.
+    const dirty_file = "rpc-same-title-dirty.jsonl";
+    try ctx.write(dirty_file, original);
+    const explicit_new = "rpc-same-title-explicit-new.jsonl";
+    for ([_][]const u8{ dirty_file, explicit_new }, [_]usize{ 4, 1 }) |file, row_count| {
+        const normal = try ctx.rpc(
+            "{\"id\":\"pending\",\"type\":\"set_session_name\",\"name\":\" Fictional pending title \"}\n",
+            &.{ "--session", file, "--name", "Fictional pending title", "--no-tools", "--no-mcp", "--rpc-state-events" },
+        );
+        try expect(normal.len == 1);
+        try ctx.expectJson("{\"id\":\"pending\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":true}", normal[0]);
+        const persisted = try ctx.jsonLines(try ctx.read(file));
+        try expect(persisted.len == row_count);
+        try eql("Fictional pending title", try text(persisted[0], "name"));
+    }
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn sessionStateEvents(ctx: *Case) !void {
@@ -768,6 +1076,152 @@ fn sessionStateEvents(ctx: *Case) !void {
     const data = try Case.data(recovered[0]);
     try eql("第二", try text(data, "sessionName"));
     try std.testing.expectEqual(@as(i64, 0), try num(data, "messageCount"));
+}
+
+fn guardedExactSwitch(ctx: *Case) !void {
+    const source = "guard-switch-source.jsonl";
+    const target = "sessions/guard-target.jsonl";
+    const source_raw =
+        " { \"type\": \"header\", \"id\": \"guard-source\", \"cwd\": \".\", \"name\": \"Fictional source\", \"tipId\": \"a\" }\r\n" ++
+        "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional source row\"}\r\n";
+    const target_raw =
+        " { \"type\": \"header\", \"id\": \"guard-target\", \"cwd\": \".\", \"name\": \"Fictional target\", \"tipId\": \"b\" }\r\n" ++
+        "{\"type\":\"message\",\"id\":\"b\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional target row\"}\r\n";
+    const malformed =
+        \\{"type":"header","id":"guard-malformed","cwd":"."}
+        \\{"type":"message","id":"bad","parentId":"missing","role":"user","content":"fictional missing parent"}
+        \\
+    ;
+    const foreign_raw =
+        \\{"type":"session","version":3,"id":"guard-foreign","cwd":"."}
+        \\{"type":"message","id":"f","parentId":null,"message":{"role":"user","content":"fictional foreign input"}}
+        \\
+    ;
+    try ctx.write(source, source_raw);
+    try ctx.write(target, target_raw);
+    try ctx.write("guard-switch-malformed.jsonl", malformed);
+    try ctx.write("guard-switch-foreign.jsonl", foreign_raw);
+    try ctx.answers(&.{});
+
+    const events = try ctx.rpc(
+        \\{"type":"get_state","id":"before"}
+        \\{"type":"switch_session","id":"bad-policy","sessionPath":"sessions/guard-target.jsonl","switchPolicy":false}
+        \\{"type":"switch_session","id":"id-only","sessionPath":"guard-target","switchPolicy":"no-save"}
+        \\{"type":"switch_session","id":"leaf","sessionPath":"sessions/guard-target.jsonl","entryId":"b","switchPolicy":"no-save"}
+        \\{"type":"switch_session","id":"missing","sessionPath":"guard-switch-missing.jsonl","switchPolicy":"no-save"}
+        \\{"type":"switch_session","id":"malformed","sessionPath":"guard-switch-malformed.jsonl","switchPolicy":"no-save"}
+        \\{"type":"switch_session","id":"foreign","sessionPath":"guard-switch-foreign.jsonl","switchPolicy":"no-save"}
+        \\{"type":"get_state","id":"after-refusals"}
+        \\{"type":"switch_session","id":"accepted","sessionPath":"sessions/guard-target.jsonl","switchPolicy":"no-save"}
+        \\{"type":"get_state","id":"after-switch"}
+        \\
+    , &.{ "--session", source, "--no-tools", "--no-mcp", "--rpc-state-events" });
+    const replies = try ctx.pick(events, "type", "response");
+    try expect(replies.len == 10 and events.len == 11);
+    const failures = [_]struct { id: []const u8, name: []const u8 }{
+        .{ .id = "bad-policy", .name = "InvalidSwitchPolicy" },
+        .{ .id = "id-only", .name = "GuardedSwitchRequiresExactPath" },
+        .{ .id = "leaf", .name = "GuardedSwitchRequiresWholeSession" },
+        .{ .id = "missing", .name = "FileNotFound" },
+        .{ .id = "malformed", .name = "InvalidSession" },
+        .{ .id = "foreign", .name = "GuardedSwitchRequiresNativeTarget" },
+    };
+    for (failures, replies[1..7]) |failure, row| {
+        try eql(failure.id, try text(row, "id"));
+        try eql("switch_session", try text(row, "command"));
+        try expect(!try truth(row, "success"));
+        try eql(failure.name, try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    const before = try Case.data(replies[0]);
+    try eql("guard-source", try text(before, "sessionId"));
+    try expect(Case.jsonEqual(before, try Case.data(replies[7])));
+    try ctx.expectJson("{\"type\":\"session_info_changed\",\"name\":\"Fictional target\"}", events[8]);
+    try ctx.expectJson("{\"id\":\"accepted\",\"type\":\"response\",\"command\":\"switch_session\",\"success\":true,\"data\":{\"cancelled\":false}}", events[9]);
+    try eql("guard-target", try text(try Case.data(replies[9]), "sessionId"));
+    try eql(source_raw, try ctx.read(source));
+    try eql(target_raw, try ctx.read(target));
+    try eql(malformed, try ctx.read("guard-switch-malformed.jsonl"));
+    try eql(foreign_raw, try ctx.read("guard-switch-foreign.jsonl"));
+    try expect(!try ctx.exists("guard-switch-missing.jsonl"));
+
+    // RPC launch retains this intentional title in memory. Guarded failure
+    // must not flush it, whether the explicit target is missing or valid.
+    const dirty = try ctx.rpc(
+        \\{"type":"get_state","id":"before"}
+        \\{"type":"switch_session","id":"missing","sessionPath":"guard-switch-missing.jsonl","switchPolicy":"no-save"}
+        \\{"type":"switch_session","id":"exists","sessionPath":"sessions/guard-target.jsonl","switchPolicy":"no-save"}
+        \\{"type":"get_state","id":"after"}
+        \\
+    , &.{ "--session", source, "--no-tools", "--no-mcp", "--name", "Fictional pending title" });
+    try expect(dirty.len == 4);
+    for (dirty[1..3]) |row| {
+        try expect(!try truth(row, "success"));
+        try eql("GuardedSwitchDirtySource", try text(row, "error"));
+    }
+    const dirty_before = try Case.data(dirty[0]);
+    try eql("Fictional pending title", try text(dirty_before, "sessionName"));
+    try expect(Case.jsonEqual(dirty_before, try Case.data(dirty[3])));
+    try eql(source_raw, try ctx.read(source));
+
+    // No option still resolves a session ID and uses its original flush.
+    const legacy_file = "guard-switch-legacy.jsonl";
+    try ctx.write(legacy_file, source_raw);
+    const legacy = try ctx.rpc(
+        \\{"type":"switch_session","id":"legacy","sessionPath":"guard-target"}
+        \\{"type":"get_state","id":"selected"}
+        \\
+    , &.{ "--session", legacy_file, "--no-tools", "--no-mcp", "--name", "Fictional legacy flush" });
+    try expect(legacy.len == 2);
+    try ctx.expectJson("{\"id\":\"legacy\",\"type\":\"response\",\"command\":\"switch_session\",\"success\":true,\"data\":{\"cancelled\":false}}", legacy[0]);
+    try eql("guard-target", try text(try Case.data(legacy[1]), "sessionId"));
+    const saved = try ctx.jsonLines(try ctx.read(legacy_file));
+    try expect(saved.len == 2);
+    try eql("Fictional legacy flush", try text(saved[0], "name"));
+    try eql("fictional source row", try text(saved[1], "content"));
+
+    const empty = try ctx.rpc(
+        \\{"type":"switch_session","id":"empty-source","sessionPath":"sessions/guard-target.jsonl","switchPolicy":"no-save"}
+        \\{"type":"get_state","id":"selected"}
+        \\
+    , &.{ "--no-tools", "--no-mcp" });
+    try expect(empty.len == 2 and try truth(empty[0], "success"));
+    try eql("guard-target", try text(try Case.data(empty[1]), "sessionId"));
+
+    // Modify exactly the fixture's selected source after its original
+    // hash is known to the child, without changing any logical IDs.
+    const stale_file = "guard-switch-stale.jsonl";
+    const changed_raw = source_raw ++ "\r\n";
+    try ctx.write(stale_file, source_raw);
+    var live: @import("live.zig") = undefined;
+    try live.open(ctx, &.{ "--mode", "rpc", "--session", stale_file, "--no-tools", "--no-mcp" }, true, 15_000);
+    defer live.release();
+    try live.send("{\"type\":\"get_state\",\"id\":\"original\"}\n");
+    const original_row = (try live.row()) orelse return error.ExpectedStateResponse;
+    try eql("original", try text(original_row, "id"));
+    const stale_state = try Case.data(original_row);
+    try eql("guard-source", try text(stale_state, "sessionId"));
+    try ctx.write(stale_file, changed_raw);
+    try live.send(
+        \\{"type":"switch_session","id":"stale","sessionPath":"sessions/guard-target.jsonl","switchPolicy":"no-save"}
+        \\{"type":"get_state","id":"still-current"}
+        \\
+    );
+    const stale = (try live.row()) orelse return error.ExpectedStaleResponse;
+    try eql("stale", try text(stale, "id"));
+    try expect(!try truth(stale, "success"));
+    try eql("SessionChanged", try text(stale, "error"));
+    const still_current = (try live.row()) orelse return error.ExpectedStateResponse;
+    try eql("still-current", try text(still_current, "id"));
+    try expect(Case.jsonEqual(stale_state, try Case.data(still_current)));
+    live.closeInput();
+    try expect((try live.row()) == null);
+    const outcome = try live.finish();
+    try expect(outcome.term == .exited and outcome.term.exited == 0);
+    try eql("", outcome.stderr);
+    try eql(changed_raw, try ctx.read(stale_file));
+    try eql(target_raw, try ctx.read(target));
+    try eql(try std.fs.path.join(ctx.a, &.{ "sessions", "guard-target.jsonl" }), try sole(ctx, "sessions"));
 }
 
 fn lifecycleTitles(ctx: *Case) !void {
@@ -1039,6 +1493,268 @@ fn typed(ctx: *Case) !void {
     try expect(saved.len > 0);
     try eql("original", try text(saved[0], "name"));
     try has(try ctx.read("dump.html"), "second");
+}
+
+fn cloneFenceReply(live: *Live, wire: []const u8, id: []const u8) !Json {
+    try live.send(wire);
+    const row = (try live.row()) orelse return error.ExpectedCloneResponse;
+    try eql("response", try text(row, "type"));
+    try eql(id, try text(row, "id"));
+    return row;
+}
+
+fn cloneFenceRefused(row: Json, reason: []const u8) !void {
+    try eql("clone", try text(row, "command"));
+    try expect(!(try truth(row, "success")));
+    try eql(reason, try text(row, "error"));
+    try expect(!row.object.contains("data"));
+}
+
+fn cloneFenceState(live: *Live, session_id: []const u8, leaf_id: []const u8) !Json {
+    const state = try Case.data(try cloneFenceReply(live, "{\"type\":\"get_state\",\"id\":\"state\"}\n", "state"));
+    try eql(session_id, try text(state, "sessionId"));
+    const tree_query = "{\"type\":\"get_tree\",\"id\":\"tree\",\"treeView\":\"topology\",\"entryFormat\":\"visible\"}\n";
+    const tree = try Case.data(try cloneFenceReply(live, tree_query, "tree"));
+    try eql(leaf_id, try text(tree, "leafId"));
+    return state;
+}
+
+fn guardedClone(ctx: *Case) !void {
+    const left = "clone-fence-a.jsonl";
+    const right = "clone-fence-b.jsonl";
+    const raw_a =
+        " {\"type\":\"header\", \"id\":\"clone-a\",\"cwd\":\".\",\"tipId\":\"same-tip\"} \n" ++
+        "{\"type\":\"message\",\"id\":\"same-tip\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional A\"}\n";
+    const raw_prefix =
+        " {\"type\":\"header\", \"id\":\"clone-b\",\"cwd\":\".\",\"tipId\":\"same-tip\"} \n" ++
+        "{\"type\":\"message\",\"id\":\"root\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional root\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"sibling\",\"parentId\":\"root\",\"role\":\"assistant\",\"content\":\"fictional inactive\"}\n";
+    const end_prefix = "{\"type\":\"message\",\"id\":\"same-tip\",\"parentId\":\"root\",\"role\":\"assistant\",\"content\":";
+    const raw_b = raw_prefix ++ end_prefix ++ "\"fictional initial selected branch\"}\n";
+    const changed_b = raw_prefix ++ end_prefix ++ "\"fictional updated selected branch\"}\n";
+    const switch_b = "{\"type\":\"switch_session\",\"id\":\"switch\",\"sessionPath\":\"clone-fence-b.jsonl\"}\n";
+    const match = "{\"type\":\"clone\",\"id\":\"match\",\"expectedSource\":{\"sessionId\":\"clone-b\",\"leafId\":\"same-tip\"}}\n";
+    try ctx.write(left, raw_a);
+    try ctx.write(right, raw_b);
+    try ctx.answers(&.{});
+
+    var live: Live = undefined;
+    try live.open(ctx, &.{ "--mode", "rpc", "--session", left, "--no-tools" }, true, 15_000);
+    defer live.release();
+    _ = try cloneFenceState(&live, "clone-a", "same-tip");
+    try expect(try truth(try cloneFenceReply(&live, switch_b, "switch"), "success"));
+    const current = try cloneFenceState(&live, "clone-b", "same-tip");
+    const selected_file = try text(current, "sessionFile");
+
+    const bad = [_]struct { wire: []const u8, error_name: []const u8 }{
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":{\"sessionId\":\"clone-a\",\"leafId\":\"same-tip\"}}\n", .error_name = "CloneSourceChanged" },
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":{\"sessionId\":\"clone-b\",\"leafId\":\"sibling\"}}\n", .error_name = "CloneSourceChanged" },
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":null}\n", .error_name = "InvalidCloneSource" },
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":{\"sessionId\":\"clone-b\"}}\n", .error_name = "InvalidCloneSource" },
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":{\"sessionId\":\"clone-b\",\"leafId\":null}}\n", .error_name = "InvalidCloneSource" },
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":{\"sessionId\":\"\",\"leafId\":\"same-tip\"}}\n", .error_name = "InvalidCloneSource" },
+        .{ .wire = "{\"type\":\"clone\",\"id\":\"refused\",\"expectedSource\":{\"sessionId\":\"clone-b\",\"leafId\":\"same-tip\",\"sessionPath\":\"never-used.jsonl\"}}\n", .error_name = "InvalidCloneSource" },
+    };
+    for (bad) |item| try cloneFenceRefused(try cloneFenceReply(&live, item.wire, "refused"), item.error_name);
+    const still_selected = try cloneFenceState(&live, "clone-b", "same-tip");
+    try eql(selected_file, try text(still_selected, "sessionFile"));
+    try expect((try ctx.sessionFiles()).len == 0);
+    try eql(raw_a, try ctx.read(left));
+    try eql(raw_b, try ctx.read(right));
+
+    // Change only our fixture bytes while the child is idle. The IDs still
+    // match, so the existing Store snapshot check must now refuse.
+    try ctx.write(right, changed_b);
+    try cloneFenceRefused(try cloneFenceReply(&live, match, "match"), "SessionChanged");
+    _ = try cloneFenceState(&live, "clone-b", "same-tip");
+    try expect((try ctx.sessionFiles()).len == 0);
+    try eql(changed_b, try ctx.read(right));
+
+    // A deliberate existing switch refreshes the store; a fenced clone
+    // then uses exactly the same active-branch writer as the plain clone.
+    try expect(try truth(try cloneFenceReply(&live, switch_b, "switch"), "success"));
+    try expect(try truth(try cloneFenceReply(&live, match, "match"), "success"));
+    const guarded_files = try ctx.sessionFiles();
+    try expect(guarded_files.len == 1);
+    const guarded_raw = try ctx.read(guarded_files[0]);
+    const guarded = try ctx.jsonLines(guarded_raw);
+    try expect(guarded.len == 3);
+    try expect(!Case.eql("clone-b", try text(guarded[0], "id")));
+    try eql(selected_file, try text(guarded[0], "parentSession"));
+    try eql("same-tip", try text(guarded[0], "tipId"));
+    const selected_rows = try ctx.jsonLines(changed_b);
+    try equalRows(guarded[1..2], selected_rows[1..2]);
+    try equalRows(guarded[2..3], selected_rows[3..4]);
+
+    try expect(try truth(try cloneFenceReply(&live, switch_b, "switch"), "success"));
+    try expect(try truth(try cloneFenceReply(&live, "{\"type\":\"clone\",\"id\":\"plain\"}\n", "plain"), "success"));
+    _ = try cloneFenceReply(&live, "{\"type\":\"quit\",\"id\":\"quit\"}\n", "quit");
+    const result = try live.finish();
+    try expect(result.term == .exited and result.term.exited == 0);
+    try eql("", result.stderr);
+    try Case.expectLine(result.stdout, "{\"id\":\"match\",\"type\":\"response\",\"command\":\"clone\",\"success\":true,\"data\":{\"cancelled\":false}}");
+    try Case.expectLine(result.stdout, "{\"id\":\"plain\",\"type\":\"response\",\"command\":\"clone\",\"success\":true,\"data\":{\"cancelled\":false}}");
+    try expect((try ctx.pick(try ctx.jsonLines(result.stdout), "type", "agent_start")).len == 0);
+
+    const files = try ctx.sessionFiles();
+    try expect(files.len == 2);
+    const plain_path = if (Case.eql(files[0], guarded_files[0])) files[1] else files[0];
+    const plain = try ctx.jsonLines(try ctx.read(plain_path));
+    try expect(plain.len == 3);
+    try expect(!Case.eql(try text(guarded[0], "id"), try text(plain[0], "id")));
+    try eql(selected_file, try text(plain[0], "parentSession"));
+    try eql("same-tip", try text(plain[0], "tipId"));
+    try equalRows(guarded[1..], plain[1..]);
+
+    const read_only = try responses(ctx, match, &.{ "--session", right, "--no-session", "--no-tools" }, 1);
+    try cloneFenceRefused(read_only[0], "CloneSourceNotPersisted");
+    try expect((try ctx.sessionFiles()).len == 2);
+    try eql(guarded_raw, try ctx.read(guarded_files[0]));
+    try eql(raw_a, try ctx.read(left));
+    try eql(changed_b, try ctx.read(right));
+}
+
+fn stablePageText(entry: Json) ![]const u8 {
+    return text(try at(try field(try field(entry, "message"), "content"), 0), "text");
+}
+
+fn stableEntryPages(ctx: *Case) !void {
+    const left = "stable-page-a.jsonl";
+    const right = "stable-page-b.jsonl";
+    const source_a =
+        \\{"type":"header","id":"same-selection","cwd":".","tipId":"tip"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional A root"}
+        \\{"type":"message","id":"alt","parentId":"root","role":"custom","display":false,"customType":"fixture","content":"fictional A hidden"}
+        \\{"type":"message","id":"tip","parentId":"root","role":"assistant","content":"fictional A answer"}
+        \\
+    ;
+    const source_b =
+        \\{"type":"header","id":"same-selection","cwd":".","tipId":"tip"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional B root"}
+        \\{"type":"message","id":"alt","parentId":"root","role":"custom","display":false,"customType":"fixture","content":"fictional B hidden"}
+        \\{"type":"message","id":"tip","parentId":"root","role":"assistant","content":"fictional B answer"}
+        \\
+    ;
+    try ctx.write(left, source_a);
+    try ctx.write(right, source_b);
+    try ctx.answers(&.{});
+
+    // These two explicit fixture sessions deliberately reuse every ID.
+    // Switch and leaf movement are in-memory controls, not archive writes.
+    const replies = try ctx.rpc(
+        \\{"type":"get_entries","id":"start-a","limit":1,"stableSelection":true}
+        \\{"type":"get_entries","id":"plain-a","limit":1}
+        \\{"type":"get_entries","id":"not-a-guarded-cursor","limit":1,"stableSelection":true,"since":"root"}
+        \\{"type":"get_entries","id":"wrong-view","limit":1,"stableSelection":true,"entryFormat":"native","since":{"sessionId":"same-selection","generation":0,"entryFormat":"native","entryId":"root","selectionTicket":1}}
+        \\{"type":"set_leaf","id":"same-leaf","entryId":"tip"}
+        \\{"type":"get_entries","id":"finish-a","limit":2,"stableSelection":true,"since":{"sessionId":"same-selection","generation":0,"entryFormat":"visible","entryId":"root","selectionTicket":1}}
+        \\{"type":"get_entries","id":"again-a","limit":1,"stableSelection":true}
+        \\{"type":"switch_session","id":"switch-b","sessionPath":"stable-page-b.jsonl"}
+        \\{"type":"get_entries","id":"start-b","limit":1,"stableSelection":true}
+        \\{"type":"get_entries","id":"plain-b","limit":1}
+        \\{"type":"get_entries","id":"old-a","limit":2,"stableSelection":true,"since":{"sessionId":"same-selection","generation":0,"entryFormat":"visible","entryId":"root","selectionTicket":2}}
+        \\{"type":"get_entries","id":"wrong-position","limit":1,"stableSelection":true,"since":{"sessionId":"same-selection","generation":1,"entryFormat":"visible","entryId":"alt","selectionTicket":3}}
+        \\{"type":"set_leaf","id":"other-leaf","entryId":"alt"}
+        \\{"type":"get_entries","id":"stale-leaf","limit":2,"stableSelection":true,"since":{"sessionId":"same-selection","generation":1,"entryFormat":"visible","entryId":"root","selectionTicket":3}}
+        \\{"type":"get_entries","id":"plain-other-leaf","limit":2,"since":{"sessionId":"same-selection","generation":1,"entryFormat":"visible","entryId":"root"}}
+        \\{"type":"set_leaf","id":"back","entryId":"tip"}
+        \\{"type":"get_entries","id":"returned-leaf","limit":2,"stableSelection":true,"since":{"sessionId":"same-selection","generation":1,"entryFormat":"visible","entryId":"root","selectionTicket":3}}
+        \\{"type":"get_entries","id":"again-b","limit":1,"stableSelection":true}
+        \\{"type":"get_entries","id":"finish-b","limit":2,"stableSelection":true,"since":{"sessionId":"same-selection","generation":1,"entryFormat":"visible","entryId":"root","selectionTicket":4}}
+        \\{"type":"get_entries","id":"replayed-b","limit":2,"stableSelection":true,"since":{"sessionId":"same-selection","generation":1,"entryFormat":"visible","entryId":"root","selectionTicket":4}}
+        \\{"type":"get_entries","id":"no-limit","stableSelection":true}
+        \\{"type":"get_entries","id":"already-guarded","limit":1,"ancestorOf":"tip","stableSelection":true}
+        \\{"type":"get_entries","id":"invalid-guard","limit":1,"stableSelection":"true"}
+        \\{"type":"get_entries","id":"unlimited-control","since":"root","entryFormat":"visible"}
+        \\
+    , &.{ "--session", left, "--no-session", "--no-tools", "--no-mcp" });
+    const ordered = [_]struct { id: []const u8, failure: ?[]const u8 = null }{
+        .{ .id = "start-a" },
+        .{ .id = "plain-a" },
+        .{ .id = "not-a-guarded-cursor", .failure = "InvalidEntryCursor" },
+        .{ .id = "wrong-view", .failure = "UnknownEntry" },
+        .{ .id = "same-leaf" },
+        .{ .id = "finish-a" },
+        .{ .id = "again-a" },
+        .{ .id = "switch-b" },
+        .{ .id = "start-b" },
+        .{ .id = "plain-b" },
+        .{ .id = "old-a", .failure = "UnknownEntry" },
+        .{ .id = "wrong-position", .failure = "UnknownEntry" },
+        .{ .id = "other-leaf" },
+        .{ .id = "stale-leaf", .failure = "UnknownEntry" },
+        .{ .id = "plain-other-leaf" },
+        .{ .id = "back" },
+        .{ .id = "returned-leaf", .failure = "UnknownEntry" },
+        .{ .id = "again-b" },
+        .{ .id = "finish-b" },
+        .{ .id = "replayed-b", .failure = "UnknownEntry" },
+        .{ .id = "no-limit", .failure = "InvalidEntrySelectionGuard" },
+        .{ .id = "already-guarded", .failure = "InvalidEntrySelectionGuard" },
+        .{ .id = "invalid-guard", .failure = "InvalidEntrySelectionGuard" },
+        .{ .id = "unlimited-control" },
+    };
+    try expect(replies.len == ordered.len);
+    for (replies, ordered) |row, item| {
+        try eql("response", try text(row, "type"));
+        try eql(item.id, try text(row, "id"));
+        try expect((try truth(row, "success")) == (item.failure == null));
+        if (item.failure) |why| {
+            try eql(why, try text(row, "error"));
+            try expect(!row.object.contains("data"));
+        }
+    }
+
+    const starts = [_]struct { row: usize, generation: i64, ticket: ?i64, root: []const u8 }{
+        .{ .row = 0, .generation = 0, .ticket = 1, .root = "fictional A root" },
+        .{ .row = 1, .generation = 0, .ticket = null, .root = "fictional A root" },
+        .{ .row = 6, .generation = 0, .ticket = 2, .root = "fictional A root" },
+        .{ .row = 8, .generation = 1, .ticket = 3, .root = "fictional B root" },
+        .{ .row = 9, .generation = 1, .ticket = null, .root = "fictional B root" },
+        .{ .row = 17, .generation = 1, .ticket = 4, .root = "fictional B root" },
+    };
+    for (starts) |item| {
+        const data = try Case.data(replies[item.row]);
+        try expect(data.object.count() == 3);
+        try eql("tip", try text(data, "leafId"));
+        try expect(try Case.count(data, "entries") == 1);
+        const entry = try at(try field(data, "entries"), 0);
+        try eql("root", try text(entry, "id"));
+        try eql(item.root, try stablePageText(entry));
+        const cursor = try field(data, "nextSince");
+        try expect(cursor.object.count() == @as(usize, if (item.ticket != null) 5 else 4));
+        try eql("same-selection", try text(cursor, "sessionId"));
+        try expect(try num(cursor, "generation") == item.generation);
+        try eql("visible", try text(cursor, "entryFormat"));
+        try eql("root", try text(cursor, "entryId"));
+        if (item.ticket) |ticket| {
+            try expect(try num(cursor, "selectionTicket") == ticket);
+        } else try expect(!cursor.object.contains("selectionTicket"));
+    }
+    try expect(Case.jsonEqual(try field(try Case.data(replies[0]), "entries"), try field(try Case.data(replies[1]), "entries")));
+
+    for ([_]usize{ 5, 14, 18, 23 }) |index| {
+        const data = try Case.data(replies[index]);
+        try expect(data.object.count() == 2);
+        try eql(if (index == 14) "alt" else "tip", try text(data, "leafId"));
+        try expect(try Case.count(data, "entries") == 2);
+        const rows = try field(data, "entries");
+        const hidden = try at(rows, 0);
+        try eql("alt", try text(hidden, "id"));
+        try eql("root", try text(hidden, "parentId"));
+        try eql("pi-zig:hidden", try text(hidden, "customType"));
+        try eql("", try text(hidden, "content"));
+        const last = try at(rows, 1);
+        try eql("tip", try text(last, "id"));
+        try eql(if (index == 5) "fictional A answer" else "fictional B answer", try stablePageText(last));
+    }
+    const plain = try Case.data(replies[14]);
+    const guarded = try Case.data(replies[18]);
+    try expect(Case.jsonEqual(try field(plain, "entries"), try field(guarded, "entries")));
+    try expect(Case.jsonEqual(guarded, try Case.data(replies[23])));
+    try eql(source_a, try ctx.read(left));
+    try eql(source_b, try ctx.read(right));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn recover(ctx: *Case) !void {

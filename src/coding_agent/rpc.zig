@@ -112,6 +112,15 @@ const EntryPageCursor = struct {
     generation: u32,
     entryFormat: []const u8,
     entryId: []const u8,
+    selectionTicket: ?u32 = null,
+};
+
+// One issued guarded append continuation, never client-selected state.
+const StableEntryResume = struct {
+    after_index: usize,
+    leaf_index: ?usize,
+    entry_count: usize,
+    format: EntryFormat,
 };
 
 // One in-connection resume slot. Store indices rather than borrowed entries
@@ -189,6 +198,53 @@ fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]sessio
     }
     std.mem.reverse(ForkMessage, rows.items);
     return rows.toOwnedSlice(arena);
+}
+
+const CurrentAssistantText = struct {
+    text: Value = .null,
+    status: enum { complete, incomplete, terminalDiagnostic, toolOnly, noVisibleText } = .incomplete,
+};
+
+const current_assistant_max_rows: usize = 4096;
+const current_assistant_max_bytes: usize = 256 * 1024;
+
+/// The most recent assistant/tool outcome must belong to an actual user
+/// turn on this selected ancestry. Do not cross ambiguous or replayed
+/// boundaries, and only inspect text once the relevant row is known.
+fn currentTurnAssistantText(sess: *const session.Session) !CurrentAssistantText {
+    var current = sess.lastEntryId();
+    var latest: ?*const session.SessionEntry = null;
+    var scanned: usize = 0;
+    while (current) |id| {
+        if (scanned >= sess.entries.items.len) return error.InvalidSession;
+        if (scanned == current_assistant_max_rows) return error.AssistantTurnTooDeep;
+        scanned += 1;
+        const row = sess.entry(id) orelse return error.InvalidSession;
+        current = row.parent_id;
+        if (row.kind != .message) return .{};
+
+        if (eq(row.role, "user")) {
+            const selected = latest orelse return .{};
+            if (row.is_error or row.tool_call_id != null or row.tool_name != null or row.tool_calls_json != null) return .{};
+            if (row.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
+            if (agent.transcript.hidden(row) != null) return .{};
+
+            const reason = selected.stopReason() orelse return .{ .status = .toolOnly };
+            if (selected.is_error or reason.failure()) return .{ .status = .terminalDiagnostic };
+            if (reason == .toolUse) return .{ .status = .toolOnly };
+            if (reason != .stop or selected.tool_call_id != null or selected.tool_name != null) return .{};
+            if (selected.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
+            if (agent.transcript.hidden(selected) != null) return .{ .status = .noVisibleText };
+            const answer_text = @import("../agent/command_space.zig").trim(selected.content);
+            if (answer_text.len == 0) return .{ .status = .noVisibleText };
+            return .{ .status = .complete, .text = nullable(answer_text) };
+        }
+
+        if (eq(row.role, "assistant") or eq(row.role, "tool")) {
+            if (latest == null) latest = row;
+        } else if (!eq(row.role, "custom") and !eq(row.role, "system")) return .{};
+    }
+    return .{};
 }
 
 const VisibleForkTarget = struct {
@@ -416,6 +472,8 @@ pub const Server = struct {
 
     queue: agent.inbox.Inbox,
     entry_page_generation: u32 = 0,
+    stable_entry_ticket: u32 = 0,
+    stable_entry_resume: ?StableEntryResume = null,
     ancestry_ticket: u32 = 0,
     ancestry_resume: ?AncestryResume = null,
     concurrent: bool = false,
@@ -854,7 +912,13 @@ pub const Server = struct {
             try self.thinkingChanged(before);
             return req.ok(.{ .level = level });
         }
-        if (eq(cmd, "get_last_assistant_text")) return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
+        if (eq(cmd, "get_last_assistant_text")) {
+            if (obj.object.get("assistantTextScope")) |scope| {
+                if (scope != .string or !eq(scope.string, "current-turn")) return error.InvalidAssistantTextScope;
+                return req.ok(try currentTurnAssistantText(sess));
+            }
+            return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
+        }
         if (eq(cmd, "search_sessions")) {
             if (self.store.path == null) return error.PersistenceDisabled;
             const preview = if (obj.object.get("preview")) |v| switch (v) {
@@ -904,7 +968,12 @@ pub const Server = struct {
         }
         if (eq(cmd, "get_entries")) {
             const format = try EntryFormat.parse(obj);
+            const stable_selection = if (obj.object.get("stableSelection")) |value| switch (value) {
+                .bool => value.bool,
+                else => return error.InvalidEntrySelectionGuard,
+            } else false;
             if (obj.object.get("ancestorOf")) |anchor| {
+                if (stable_selection) return error.InvalidEntrySelectionGuard;
                 if (obj.object.contains("entryFormat") and format != .visible) return error.InvalidEntryFormat;
                 if (anchor != .string) return error.InvalidEntryAnchor;
                 const limit = obj.object.get("limit") orelse return error.InvalidEntryLimit;
@@ -913,8 +982,9 @@ pub const Server = struct {
             if (obj.object.get("limit")) |limit| {
                 // The new bounded read does not select the native payload
                 // view unless the caller explicitly asks for it.
-                return self.entryPage(arena, req, obj, limit, if (obj.object.contains("entryFormat")) format else .visible);
+                return self.entryPage(arena, req, obj, limit, if (obj.object.contains("entryFormat")) format else .visible, stable_selection);
             }
+            if (stable_selection) return error.InvalidEntrySelectionGuard;
             const suffix = try sess.entriesAfter(if (obj.object.contains("since")) try str(obj, "since") else null);
             const entries = try arena.alloc(Entry, suffix.len);
             for (suffix, entries) |*e, *item| item.* = try Entry.from(arena, e, format);
@@ -949,7 +1019,10 @@ pub const Server = struct {
             const id = try str(obj, "entryId");
             const same_leaf = if (sess.lastEntryId()) |leaf| eq(leaf, id) else false;
             try self.store.selectLeaf(io, id);
-            if (!same_leaf) self.ancestry_resume = null;
+            if (!same_leaf) {
+                self.ancestry_resume = null;
+                self.stable_entry_resume = null;
+            }
             return req.ok(.{ .leafId = id });
         }
         if (eq(cmd, "get_tree")) {
@@ -1018,7 +1091,15 @@ pub const Server = struct {
             var normalized: [256]u8 = undefined;
             const title = try rpcDisplayName(try str(obj, "name"), &normalized);
             const changed = !eq(title, sess.name);
-            try self.store.rename(io, title);
+            const unchanged_native = !changed and !sess.dirty and !sess.foreign_source and
+                self.store.exists and self.store.path != null and sess.saved_hash != null;
+            if (unchanged_native) {
+                // Skipping the rewrite must not skip the current-file check
+                // that the transactional setter would have done.
+                try self.store.ensureCurrent(io);
+            } else {
+                try self.store.rename(io, title);
+            }
             if (self.state_events and changed) try self.publishSessionTitle();
             return req.ok({});
         }
@@ -1046,6 +1127,7 @@ pub const Server = struct {
                 const applied = try agent.compaction.compactStored(self.store, io, .{ .focus = focus }, usage.tokens) orelse return error.NoSafeCompactionBoundary;
                 break :blk applied;
             };
+            self.stable_entry_resume = null;
             try send(io, .{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = result });
             return req.ok(result);
         }
@@ -1096,10 +1178,10 @@ pub const Server = struct {
         return error.UnsupportedCommand;
     }
 
-    fn entryPageSince(self: *const Server, obj: Value, format: EntryFormat) !?[]const u8 {
+    fn entryPageSince(self: *const Server, obj: Value, format: EntryFormat, stable_selection: bool, leaf_index: ?usize) !?[]const u8 {
         const cursor = obj.object.get("since") orelse return null;
-        if (cursor == .string) return try str(obj, "since");
-        if (cursor != .object or cursor.object.count() != 4) return error.InvalidEntryCursor;
+        if (cursor == .string and !stable_selection) return try str(obj, "since");
+        if (cursor != .object or cursor.object.count() != @as(usize, if (stable_selection) 5 else 4)) return error.InvalidEntryCursor;
         const id = str(cursor, "entryId") catch return error.InvalidEntryCursor;
         const session_id = str(cursor, "sessionId") catch return error.InvalidEntryCursor;
         const view = str(cursor, "entryFormat") catch return error.InvalidEntryCursor;
@@ -1107,20 +1189,39 @@ pub const Server = struct {
         if (generation != .integer or generation.integer < 0 or generation.integer > @as(i64, std.math.maxInt(u32))) {
             return error.InvalidEntryCursor;
         }
-        if (!eq(session_id, self.store.session.id) or @as(u32, @intCast(generation.integer)) != self.entry_page_generation or
+        const sess = &self.store.session;
+        if (!eq(session_id, sess.id) or @as(u32, @intCast(generation.integer)) != self.entry_page_generation or
             !eq(view, @tagName(format))) return error.UnknownEntry;
+        if (stable_selection) {
+            const ticket = cursor.object.get("selectionTicket") orelse return error.InvalidEntryCursor;
+            if (ticket != .integer or ticket.integer < 1 or ticket.integer > @as(i64, std.math.maxInt(u32))) return error.InvalidEntryCursor;
+            const issued = self.stable_entry_resume orelse return error.UnknownEntry;
+            if (ticket.integer != @as(i64, self.stable_entry_ticket) or issued.format != format or
+                issued.leaf_index != leaf_index or issued.entry_count != sess.entries.items.len or
+                issued.after_index >= sess.entries.items.len or !eq(id, sess.entries.items[issued.after_index].id)) return error.UnknownEntry;
+        }
         return id;
     }
 
-    fn entryPage(self: *const Server, arena: Allocator, req: Request, obj: Value, limit: Value, format: EntryFormat) !void {
+    fn entryPage(self: *Server, arena: Allocator, req: Request, obj: Value, limit: Value, format: EntryFormat, stable_selection: bool) !void {
         if (limit != .integer or limit.integer < 1 or limit.integer > entry_page_max) return error.InvalidEntryLimit;
-        if (self.entry_page_generation == std.math.maxInt(u32)) return error.EntryCursorExhausted;
+        if (self.entry_page_generation == std.math.maxInt(u32) or
+            (stable_selection and self.stable_entry_ticket == std.math.maxInt(u32))) return error.EntryCursorExhausted;
         const sess = &self.store.session;
-        const suffix = try sess.entriesAfter(try self.entryPageSince(obj, format));
+        const leaf = sess.lastEntryId();
+        const leaf_index: ?usize = if (stable_selection and leaf != null) (sess.index.get(leaf.?) orelse return error.InvalidSession) else null;
+        // Validate the exact selection and issued position before projecting
+        // any entries or allocating the page serializer's scratch space.
+        const suffix = try sess.entriesAfter(try self.entryPageSince(obj, format, stable_selection, leaf_index));
         const scratch = try arena.alloc(u8, entry_page_data_max);
-        const empty: EntryPageData = .{ .entries = &.{}, .leafId = nullable(sess.lastEntryId()) };
+        const empty: EntryPageData = .{ .entries = &.{}, .leafId = nullable(leaf) };
         const empty_bytes = pageJsonSize(scratch, empty) orelse return error.EntryPageTooLarge;
-        if (suffix.len == 0) return req.ok(empty);
+        if (suffix.len == 0) {
+            try req.ok(empty);
+            if (stable_selection) self.stable_entry_resume = null;
+            return;
+        }
+        const next_ticket: ?u32 = if (stable_selection) self.stable_entry_ticket + 1 else null;
 
         // With the same compact options as Request.ok, replacing [] with
         // encoded rows adds their bytes and one comma between each pair.
@@ -1145,6 +1246,7 @@ pub const Server = struct {
                 .generation = self.entry_page_generation,
                 .entryFormat = @tagName(format),
                 .entryId = entry.id,
+                .selectionTicket = next_ticket,
             };
             // Rows only add bytes, but the next cursor can shrink or disappear.
             // Check every still possible prefix without dropping any earlier row.
@@ -1153,7 +1255,18 @@ pub const Server = struct {
             best_next = envelope.nextSince;
         }
         if (best == 0) return error.EntryPageTooLarge;
-        return req.ok(EntryPageData{ .entries = entries[0..best], .leafId = empty.leafId, .nextSince = best_next });
+        try req.ok(EntryPageData{ .entries = entries[0..best], .leafId = empty.leafId, .nextSince = best_next });
+        if (next_ticket) |ticket| {
+            if (best_next != null) {
+                self.stable_entry_ticket = ticket;
+                self.stable_entry_resume = .{
+                    .after_index = sess.entries.items.len - suffix.len + best - 1,
+                    .leaf_index = leaf_index,
+                    .entry_count = sess.entries.items.len,
+                    .format = format,
+                };
+            } else self.stable_entry_resume = null;
+        }
     }
 
     fn ancestryStart(self: *const Server, obj: Value, anchor: []const u8, anchor_index: usize, leaf_index: ?usize) !usize {
@@ -1239,10 +1352,29 @@ pub const Server = struct {
 
     const SessionChange = enum { new, resume_file, clone, fork };
 
+    /// A clone guard names only the selection this connection already owns.
+    /// It neither selects a source nor substitutes for Store's byte check.
+    fn expectCloneSource(self: *const Server, source: Value) !void {
+        if (source != .object or source.object.count() != 2) return error.InvalidCloneSource;
+        const id = source.object.get("sessionId") orelse return error.InvalidCloneSource;
+        const leaf = source.object.get("leafId") orelse return error.InvalidCloneSource;
+        if (id != .string or id.string.len == 0 or leaf != .string or leaf.string.len == 0)
+            return error.InvalidCloneSource;
+
+        const sess = &self.store.session;
+        if (self.store.path == null or !self.store.exists or sess.saved_hash == null or sess.foreign_source)
+            return error.CloneSourceNotPersisted;
+        const selected = sess.lastEntryId() orelse return error.CloneSourceChanged;
+        if (!eq(sess.id, id.string) or !eq(selected, leaf.string)) return error.CloneSourceChanged;
+    }
+
     /// Typed session moves order a changed-title notice after a successful
     /// commit and before the response, as the explicit rename command does.
     /// With the default wire there are no additional frames.
     fn sessionChange(self: *Server, arena: Allocator, req: Request, obj: Value, operation: SessionChange) !void {
+        if (operation == .clone) {
+            if (obj.object.get("expectedSource")) |source| try self.expectCloneSource(source);
+        }
         const io = self.live.io;
         const previous: []const u8 = if (self.state_events) try arena.dupe(u8, self.store.session.name) else "";
         const draft: ?[]const u8 = switch (operation) {
@@ -1253,7 +1385,13 @@ pub const Server = struct {
                 break :blk null;
             },
             .resume_file => blk: {
-                try self.store.resumeAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
+                if (obj.object.get("switchPolicy")) |policy| {
+                    if (policy != .string or !eq(policy.string, "no-save")) return error.InvalidSwitchPolicy;
+                    if (obj.object.contains("entryId")) return error.GuardedSwitchRequiresWholeSession;
+                    try self.store.resumeExactWithoutSave(io, try str(obj, "sessionPath"));
+                } else {
+                    try self.store.resumeAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
+                }
                 break :blk null;
             },
             .clone => blk: {
@@ -1276,6 +1414,7 @@ pub const Server = struct {
         };
         self.entry_page_generation +|= 1;
         self.ancestry_resume = null;
+        self.stable_entry_resume = null;
         if (self.state_events and !eq(previous, self.store.session.name)) try self.publishSessionTitle();
         return req.ok(.{ .text = draft, .cancelled = false });
     }

@@ -22,27 +22,45 @@ pub const Message = struct {
     text: []u8,
     literal: bool,
     intent: Intent = .submit,
+    // Only ordinary line input can set this. Paste and the key editor
+    // retain their own submission rules.
+    unconfirmed_plain_submission: bool = false,
+};
+
+const PhysicalLine = struct {
+    text: []u8,
+    unconfirmed_plain_submission: bool = false,
 };
 
 pub fn line(reader: *Io.Reader, a: Allocator) ![]u8 {
     var budget: usize = limit;
-    return readLine(reader, a, &budget);
+    return (try readLine(reader, a, &budget)).text;
 }
 
-fn readLine(reader: *Io.Reader, a: Allocator, budget: *usize) ![]u8 {
+fn readLine(reader: *Io.Reader, a: Allocator, budget: *usize) !PhysicalLine {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(a);
+    var terminated = false;
+    var trailing_cr = false;
+    var discarded_cr = false;
     while (true) {
         const b = reader.takeByte() catch |err| switch (err) {
             error.EndOfStream => if (buf.items.len == 0) return error.EndOfStream else break,
             else => return err,
         };
-        if (b == '\n') break;
+        if (b == '\n') {
+            terminated = true;
+            break;
+        }
         if (budget.* == 0) return error.LineTooLong;
         budget.* -= 1;
-        if (b != '\r') try buf.append(a, b);
+        // Only one CR immediately adjacent to a real LF is framing.
+        // Keep the existing bytes and byte budget for all other callers.
+        discarded_cr = discarded_cr or trailing_cr;
+        trailing_cr = b == '\r';
+        if (!trailing_cr) try buf.append(a, b);
     }
-    return buf.toOwnedSlice(a);
+    return .{ .text = try buf.toOwnedSlice(a), .unconfirmed_plain_submission = !terminated or discarded_cr };
 }
 
 pub fn read(reader: *Io.Reader, a: Allocator, io: ?Io) !Message {
@@ -207,13 +225,13 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     return message;
 }
 
-fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool) ![]u8 {
+fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool) !PhysicalLine {
     const config = opts orelse return readLine(reader, a, budget);
     const text = try editor.edit(reader, a, io, config, budget.*, block);
     errdefer a.free(text);
     if (text.len > budget.*) return error.LineTooLong;
     budget.* -= text.len;
-    return text;
+    return .{ .text = text };
 }
 
 pub const containsLogin = @import("../agent/transcript.zig").containsLogin;
@@ -224,14 +242,17 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?edi
     var pasted = false;
     var open = false;
     var first = true;
+    var unconfirmed_plain_submission = false;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     while (true) {
-        const raw = physical(reader, a, io, &remaining, opts, block) catch |err| switch (err) {
+        const physical_line = physical(reader, a, io, &remaining, opts, block) catch |err| switch (err) {
             error.EndOfStream => if (block or open) return error.UnterminatedPaste else return err,
             else => return err,
         };
+        const raw = physical_line.text;
         defer a.free(raw);
+        unconfirmed_plain_submission = unconfirmed_plain_submission or physical_line.unconfirmed_plain_submission;
         if (opts) |configuration| if (configuration.intent) |received| {
             if (received.* != .submit) {
                 if (block or open or !first or !editor.validDraft(raw)) return error.InvalidInput;
@@ -285,7 +306,11 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?edi
     const literal = block or pasted;
     if (!std.unicode.utf8ValidateSlice(out.items) or std.mem.indexOfScalar(u8, out.items, 0) != null) return error.InvalidInput;
     if (literal and containsLogin(out.items)) return error.CredentialsInPaste;
-    return .{ .text = try out.toOwnedSlice(a), .literal = literal };
+    return .{
+        .text = try out.toOwnedSlice(a),
+        .literal = literal,
+        .unconfirmed_plain_submission = !literal and unconfirmed_plain_submission,
+    };
 }
 
 test "manual blocks and bracketed paste preserve formatting and local command boundaries" {
