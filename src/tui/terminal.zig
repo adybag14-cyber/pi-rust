@@ -17,20 +17,27 @@ pub const Viewport = struct { columns: usize, rows: usize };
 /// Job control is only safe when the composer owns a separate foreground
 /// group. A redirected descriptor, an ordinary PTY fixture without a
 /// controlling terminal, and a shared pipeline group are never stopped.
-pub fn canSuspendComposer() bool {
+fn ownedForegroundPid() ?i32 {
     if (comptime supported_posix) {
-        const pid = std.c.getpid();
-        return pid > 0 and Posix.getpgrp() == pid and Posix.tcgetpgrp(Io.File.stdin().handle) == pid;
-    } else return false;
+        const pid = std.posix.system.getpid();
+        return if (pid > 0 and Posix.getpgrp() == pid and Posix.tcgetpgrp(Io.File.stdin().handle) == pid) pid else null;
+    }
+    return null;
+}
+
+pub fn canSuspendComposer() bool {
+    return ownedForegroundPid() != null;
 }
 
 pub fn suspendComposer() bool {
     if (comptime supported_posix) {
-        if (!canSuspendComposer()) return false;
-        // POSIX job-control signal directed at this process only. The
-        // caller restores its terminal modes before arriving here.
-        return std.c.raise(.TSTP) == 0;
-    } else return false;
+        const pid = ownedForegroundPid() orelse return false;
+        // Address only this verified foreground process, never a group.
+        // Zig uses native Linux syscalls for this target without libc.
+        std.posix.kill(pid, .TSTP) catch return false;
+        return true;
+    }
+    return false;
 }
 
 fn consumeInterrupt(reader: *Io.Reader, bindings: InterruptBindings) bool {
