@@ -62,6 +62,10 @@ jobs:
           source tests/native/no_node_ci.sh
           guard_node_aliases "$PWD" check
           zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
+          for source in src/agent/inbox.zig src/sdk.zig; do
+            git cat-file blob "HEAD:$source" | cmp -s - "$source"
+          done
+          printf '%s\n' 'SDK source matches canonical Git blobs'
           zig fmt --check src/agent/inbox.zig src/sdk.zig
           printf '%s\n' 'SDK source format accepted'
           zig test -OReleaseSafe -j2 src/root.zig \
