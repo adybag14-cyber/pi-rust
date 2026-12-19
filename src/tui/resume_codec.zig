@@ -15,7 +15,7 @@ pub const Record = union(enum) {
 };
 
 pub const Frame = struct {
-    storage: [640]u8 = undefined,
+    storage: [640]u8 = @splat(0),
     length: usize = 0,
 
     pub fn packet(self: *const Frame) []const u8 {

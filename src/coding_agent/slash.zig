@@ -45,6 +45,8 @@ pub const SlashContext = struct {
     transcript_wheel_accelerate: bool = true,
     collapse_changelog: bool = false,
     terminal_clipboard: bool = false,
+    // Admitted by the launcher only; this is not permission to reveal data.
+    local_fullscreen: bool = false,
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,

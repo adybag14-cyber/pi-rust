@@ -1007,6 +1007,7 @@ fn start(init: std.process.Init) !void {
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = settings.collapse_changelog,
                 .terminal_clipboard = terminal_clipboard,
+                .local_fullscreen = local_fullscreen_terminal,
                 .local_compaction_notice = usage_notices.compaction_costs,
                 .program_status = if (local_fullscreen_terminal) program_status else null,
                 .keybindings_source = keybindings_source,
