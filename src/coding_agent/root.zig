@@ -6,6 +6,7 @@ pub const args = @import("args.zig");
 pub const auth_check = @import("auth_check.zig");
 pub const context = @import("context.zig");
 pub const followup_drafts = @import("followup_drafts.zig");
+pub const local_attachment = @import("local_attachment.zig");
 pub const skills = @import("skills.zig");
 pub const resources = @import("resources.zig");
 pub const prompts = @import("prompts.zig");
