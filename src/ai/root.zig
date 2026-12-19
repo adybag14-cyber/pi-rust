@@ -8,6 +8,7 @@ pub const transport = @import("transport.zig");
 pub const replay = @import("replay.zig");
 pub const wire = @import("wire.zig");
 pub const providers = @import("providers.zig");
+pub const ant_ling = @import("ant_ling.zig");
 pub const responses = @import("responses.zig");
 pub const openai = @import("openai.zig");
 pub const anthropic = @import("anthropic.zig");

@@ -22,6 +22,7 @@ pub const cases = .{
     .{ "test_xiaomi_mimo_text_route_uses_paygo_wire_and_its_own_key", xiaomiTextRoute },
     .{ "test_baseten_model_api_preserves_text_model_ids_and_key_scope", basetenTextRoute },
     .{ "test_minimax_global_projects_only_text_and_keeps_region_key_scope", miniMaxTextRoute },
+    .{ "test_ant_ling_native_selection_preserves_custom_catalog_and_requires_exact_scope", antLingAdmission },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -30,6 +31,56 @@ pub const cases = .{
     .{ "test_chat_collected_only_projects_visible_message_blocks", chatVisibleBlocks },
     .{ "test_openai_responses", openAiResponses },
 };
+
+fn antLingAdmission(ctx: *Case) !void {
+    const catalog = "ant-ling-collision.json";
+    try ctx.write(catalog,
+        \\{"providers":{"ant-ling":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-completions","models":[{"id":"legacy-lower-fixture"}]},"Ant-Ling":{"baseUrl":"http://127.0.0.1:2/v1","api":"openai-completions","models":[{"id":"legacy-upper-fixture"}]}}}
+    );
+    const native = try ctx.pi(&.{ "--list-models", "--mode", "json", "--provider", "ant-ling", "--models-file", catalog }, .{ .mock = false });
+    const rows = try ctx.jsonLines(native.stdout);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try ctx.expectJson(
+        \\{"provider":"ant-ling","id":"Ling-3.2-flash","name":"Ling 3.2 Flash (Ant Ling text route)","api":"openai-completions","input":["text"],"reasoning":false}
+    , rows[0]);
+    try ctx.expectJson(
+        \\{"provider":"ant-ling","id":"Ling-3.2-air","name":"Ling 3.2 Air (Ant Ling text route)","api":"openai-completions","input":["text"],"reasoning":false}
+    , rows[1]);
+    const historical = try ctx.pi(&.{ "--list-models", "legacy-", "--mode", "json", "--models-file", catalog }, .{ .mock = false });
+    const custom_rows = try ctx.jsonLines(historical.stdout);
+    try std.testing.expectEqual(@as(usize, 2), custom_rows.len);
+    try ctx.expectJson(
+        \\{"provider":"ant-ling","id":"legacy-lower-fixture","name":"legacy-lower-fixture","api":"openai-completions","catalogSource":"local"}
+    , custom_rows[0]);
+    try ctx.expectJson(
+        \\{"provider":"Ant-Ling","id":"legacy-upper-fixture","name":"legacy-upper-fixture","api":"openai-completions","catalogSource":"local"}
+    , custom_rows[1]);
+    try Case.absent(historical.stdout, "127.0.0.1");
+    try Case.absent(native.stdout, "127.0.0.1");
+    const rejected = [_]struct { args: []const []const u8, diagnostic: []const u8 }{
+        .{ .args = &.{ "--provider", "Ant-Ling", "--models-file", catalog, "--no-tools" }, .diagnostic = "AntLingProviderCaseMismatch" },
+        .{ .args = &.{ "--provider", "ant-ling", "--model", "legacy-lower-fixture", "--models-file", catalog, "--no-tools" }, .diagnostic = "UnknownAntLingTextModel" },
+        .{ .args = &.{ "--provider", "ant-ling", "--model", "ling-3.2-air", "--no-tools" }, .diagnostic = "UnknownAntLingTextModel" },
+        .{ .args = &.{ "--model", "ant-ling/Ling-3.2-flash", "--no-tools" }, .diagnostic = "AntLingRequiresExplicitProvider" },
+        .{ .args = &.{ "--model", "ant-ling/legacy-lower-fixture", "--models-file", catalog, "--no-tools", "--api-key-env", "ANT_LING_API_KEY" }, .diagnostic = "AntLingRequiresCanonicalEndpoint" },
+        .{ .args = &.{ "--provider", "ant-ling", "--no-tools", "--models-file", catalog }, .diagnostic = "AntLingRequiresExplicitKeyVariable" },
+        .{ .args = &.{ "--provider", "ant-ling", "--no-tools", "--api-key-env", "OPENAI_API_KEY" }, .diagnostic = "AntLingRequiresExplicitKeyVariable" },
+        .{ .args = &.{ "--provider", "ant-ling", "--model", "ant-ling/Ling-3.2-air", "--no-tools", "--models-file", catalog, "--api-key-env", "ANT_LING_API_KEY" }, .diagnostic = "MissingKeyVariable" },
+        .{ .args = &.{ "--provider", "ant-ling", "--no-tools", "--base-url", "http://127.0.0.1:1/v1" }, .diagnostic = "AntLingRequiresCanonicalEndpoint" },
+        .{ .args = &.{ "--provider", "ant-ling", "--mode", "rpc", "--no-tools", "--rpc-shell" }, .diagnostic = "ProviderTextRequiresNoTools" },
+        .{ .args = &.{ "--provider", "ant-ling", "--no-tools", "--offline" }, .diagnostic = "AntLingUnavailableOffline" },
+    };
+    for (rejected) |item| {
+        const outcome = try ctx.pi(item.args, .{ .mock = false, .success = false });
+        try std.testing.expectEqual(@as(usize, 0), outcome.stdout.len);
+        try Case.contains(outcome.stderr, item.diagnostic);
+        try Case.absent(outcome.stderr, "127.0.0.1");
+    }
+    const local_auth = try ctx.pi(&.{ "auth", "check", "--provider", "ant-ling", "--model", "Ling-3.2-air", "--json" }, .{ .mock = false, .success = false });
+    try ctx.expectJson(
+        \\{"status":"not_ready","provider":"ant-ling","reason":"explicit_key_variable_required"}
+    , try ctx.parse(local_auth.stdout));
+}
 
 fn concat(ctx: *Case, parts: []const []const []const u8) ![]const []const u8 {
     return std.mem.concat(ctx.a, []const u8, parts);

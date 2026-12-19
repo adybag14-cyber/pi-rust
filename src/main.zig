@@ -275,24 +275,45 @@ fn start(init: std.process.Init) !void {
 
     // Catalogs are opt-in data, not credential or command sources. Only
     // an explicit CLI provider can select a configured custom destination.
+    const native_ant_ling = try ai.ant_ling.explicitProvider(cli.provider);
     const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
     if (cli.provider) |p| cli.provider = catalog.providerName(p) orelse return error.UnknownProvider;
-    if (cli.model) |model_id| {
+    if (native_ant_ling) {
+        if (cli.model) |model_id| cli.model = (try ai.ant_ling.cliModel(model_id)).id();
+    } else if (cli.model) |model_id| {
         const known_full_id = if (cli.provider) |p| catalog.treatsAsLocalId(p, model_id) else false;
         if (!known_full_id) if (catalog.qualified(model_id)) |ref| {
             if (cli.provider) |p| if (!std.mem.eql(u8, p, ref.provider)) return error.ProviderMismatch;
+            if (ai.ant_ling.matchesName(ref.provider) and ai.ant_ling.TextModel.fromId(ref.id) != null)
+                return error.AntLingRequiresExplicitProvider;
             cli.provider = ref.provider;
             cli.model = ref.id;
         };
     }
     const chosen_provider = cli.provider orelse settings.provider orelse environ.get(config.ENV_PROVIDER);
-    const endpoint = if (chosen_provider) |p| catalog.endpointFor(p) else null;
+    const endpoint = if (native_ant_ling) null else if (chosen_provider) |p| catalog.endpointFor(p) else null;
     if (chosen_provider) |p| if (catalog.providerName(p) == null) return error.UnknownProvider;
     if (endpoint != null and cli.provider == null) return error.CustomProviderRequiresExplicitSelection;
-    if (endpoint != null and (cli.base_url != null or cli.api != null)) return error.ConflictingEndpoint;
+    if (endpoint) |ep| {
+        if (ai.ant_ling.matchesName(ep.provider) and
+            std.ascii.eqlIgnoreCase(cli.key_env orelse "", ai.ant_ling.credential_env)) return error.AntLingRequiresCanonicalEndpoint;
+        if (cli.base_url != null or cli.api != null) return error.ConflictingEndpoint;
+    }
     var provider = if (endpoint) |ep| ep.backend else ai.resolveProvider(chosen_provider, environ);
     if (cli.mock_script == null) cli.mock_script = environ.get(config.ENV_MOCK_SCRIPT);
+    if (native_ant_ling) {
+        const gate: ai.ant_ling.Launch = .{
+            .offline = cli.offline or cli.mock_script != null,
+            .endpoint_override = cli.base_url != null,
+            .tools_disabled = cli.no_tools or cli.no_builtin_tools,
+            .tools_requested = cli.tools != null,
+            .rpc_shell = cli.rpc_shell,
+            .output_cap = cli.max_output_tokens != null or settings.max_output_tokens != null,
+        };
+        try gate.validate();
+    }
     if (cli.mock_script != null) provider = .mock;
+    if (provider == .ant_ling and !native_ant_ling) return error.AntLingRequiresExplicitProvider;
     if ((cli.offline or provider == .mock) and cli.mock_script == null) return error.ExpectedMockScript;
     const deepseek_text = provider == .deepseek;
     const scoped_responses = provider.scopedTextResponses();
@@ -304,7 +325,7 @@ fn start(init: std.process.Init) !void {
 
     const vendor = if (provider == .mock) provider.name() else if (endpoint) |ep| ep.provider else provider.name();
     var provider_name: ?[]const u8 = vendor;
-    const available = try catalog.providerModels(arena, vendor);
+    const available = if (native_ant_ling) try coding.models.nativeAntLingModels(arena) else try catalog.providerModels(arena, vendor);
     const has_custom = endpoint != null and provider != .mock;
     const custom_base = if (endpoint) |ep| ep.base else cli.base_url orelse if (provider == .openai) environ.get(config.ENV_OPENAI_BASE) else null;
     const responses_api = if (endpoint) |ep| std.mem.eql(u8, ep.api, "openai-responses") else if (cli.api) |api| blk: {
@@ -328,7 +349,7 @@ fn start(init: std.process.Init) !void {
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
-        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax => "openai-completions",
+        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax, .ant_ling => "openai-completions",
         .xai => "openai-responses",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
@@ -350,7 +371,9 @@ fn start(init: std.process.Init) !void {
         choices[0].model.id
     else
         settings.model orelse environ.get(config.ENV_MODEL) orelse ai.providers.defaultModel(provider);
-    const ref = if (coding.models.find(available, selected_id) != null)
+    const ref = if (native_ant_ling)
+        coding.models.Reference{ .id = (try ai.ant_ling.cliModel(selected_id)).id() }
+    else if (coding.models.find(available, selected_id) != null)
         coding.models.Reference{ .id = selected_id }
     else
         coding.models.reference(selected_id);
@@ -384,12 +407,19 @@ fn start(init: std.process.Init) !void {
         if (cli.key_env != null and cli.provider == null) return error.KeyVariableRequiresExplicitProvider;
         if (cli.key_env != null and custom_base != null and !has_custom and cli.base_url == null) return error.KeyVariableRequiresExplicitBase;
     }
-    const explicit_key = if (provider == .mock) null else if (cli.key_env) |name| environ.get(name) orelse return error.MissingKeyVariable else cli.api_key;
+    const explicit_key = if (provider == .mock)
+        null
+    else if (native_ant_ling)
+        try ai.ant_ling.explicitKey(environ, cli.key_env, cli.api_key != null)
+    else if (cli.key_env) |name|
+        environ.get(name) orelse return error.MissingKeyVariable
+    else
+        cli.api_key;
     if (provider != .mock and custom_base != null and explicit_key == null) return error.CustomBaseRequiresExplicitKey;
     var api_key = if (provider == .mock) null else ai.resolveApiKey(provider, explicit_key, environ);
     // credentials file fallback
     if (provider != .mock and api_key == null and agent_dir != null) {
-        const key_name = switch (provider) {
+        const key_name: ?[]const u8 = switch (provider) {
             .openai => "OPENAI_API_KEY",
             .anthropic => "ANTHROPIC_API_KEY",
             .google => "GOOGLE_API_KEY",
@@ -407,10 +437,11 @@ fn start(init: std.process.Init) !void {
             .baseten => config.ENV_BASETEN_KEY,
             .minimax => config.ENV_MINIMAX_KEY,
             .mock => "PI_API_KEY",
+            .ant_ling => null,
         };
-        if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
+        if (key_name) |name| if (try coding.settings.loadCredential(arena, io, agent_dir.?, name)) |k| {
             api_key = k;
-        }
+        };
     }
 
     const base_url = custom_base orelse ai.providers.defaultBaseUrl(provider);
@@ -560,7 +591,13 @@ fn start(init: std.process.Init) !void {
             input_field = &google_storage.?.input_limits;
             break :blk google_storage.?.client();
         } else if (api_key) |key| {
-            openai_storage = .{
+            openai_storage = if (native_ant_ling)
+                try ai.openai.OpenAIClient.forAntLing(gpa, io, .{
+                    .api_key = key,
+                    .model = model.?,
+                    .http_idle_timeout_ms = settings.http_idle_timeout_ms,
+                })
+            else .{
                 .api = if (responses_api) .responses else .chat,
                 .deepseek_text = deepseek_text,
                 .scoped_text = scoped_text and !scoped_responses,
@@ -1330,12 +1367,15 @@ fn selectSession(
 }
 
 fn listModels(arena: std.mem.Allocator, io: Io, cli: coding.args.Args) !void {
+    const native_ant_ling = try ai.ant_ling.explicitProvider(cli.provider);
     const catalog = try coding.models.Catalog.load(arena, io, cli.models_file);
+    const native_list: ?[]coding.models.Model = if (native_ant_ling) try coding.models.nativeAntLingModels(arena) else null;
     if (cli.explain_model) |reference| {
-        return coding.model_listing.explain(arena, io, catalog.models, reference, cli.provider, cli.mode == .json);
+        const source: []const coding.models.Model = if (native_list) |items| items else catalog.models;
+        return coding.model_listing.explain(arena, io, source, reference, cli.provider, cli.mode == .json);
     }
     const provider = if (cli.provider) |name| catalog.providerName(name) orelse return error.UnknownProvider else null;
-    const list = try catalog.providerModels(arena, provider);
+    const list = native_list orelse try catalog.providerModels(arena, provider);
     const choices = try coding.models.scope(arena, list, cli.models);
     if (cli.model_search) |style| {
         return coding.model_listing.show(arena, io, choices, style, cli.list_models_query orelse "", cli.mode == .json);

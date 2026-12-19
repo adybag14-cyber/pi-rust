@@ -363,6 +363,21 @@ pub const Catalog = struct {
     }
 };
 
+pub fn nativeAntLingModels(arena: Allocator) ![]Model {
+    const result = try arena.alloc(Model, ai.providers.ant_ling_models.len);
+    for (ai.providers.ant_ling_models, result) |preset, *model| {
+        model.* = .{
+            .provider = preset.provider.name(),
+            .id = preset.id,
+            .name = preset.display,
+            .api = "openai-completions",
+            .input = &.{"text"},
+            .reasoning = false,
+        };
+    }
+    return result;
+}
+
 pub fn find(models: []const Model, id: []const u8) ?Model {
     for (models) |m| if (eq(m.id, id)) return m;
     return null;

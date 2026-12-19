@@ -1,6 +1,7 @@
 //! Provider catalog and API key resolution from environment.
 const std = @import("std");
 const config = @import("../config.zig");
+const ant_ling = @import("ant_ling.zig");
 
 pub const Provider = enum {
     openai,
@@ -20,6 +21,7 @@ pub const Provider = enum {
     xiaomi,
     baseten,
     minimax,
+    ant_ling,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -38,6 +40,7 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "xiaomi")) return .xiaomi;
         if (std.mem.eql(u8, s, "baseten")) return .baseten;
         if (std.mem.eql(u8, s, "minimax")) return .minimax;
+        if (std.mem.eql(u8, s, ant_ling.provider_name)) return .ant_ling;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -60,6 +63,7 @@ pub const Provider = enum {
             .xiaomi => "xiaomi",
             .baseten => "baseten",
             .minimax => "minimax",
+            .ant_ling => ant_ling.provider_name,
             .mock => "mock",
         };
     }
@@ -68,7 +72,7 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax, .ant_ling => true,
             else => false,
         };
     }
@@ -86,6 +90,11 @@ pub const ModelInfo = struct {
     provider: Provider,
     id: []const u8,
     display: []const u8,
+};
+
+pub const ant_ling_models = [_]ModelInfo{
+    .{ .provider = .ant_ling, .id = ant_ling.TextModel.ling_3_2_flash.id(), .display = "Ling 3.2 Flash (Ant Ling text route)" },
+    .{ .provider = .ant_ling, .id = ant_ling.TextModel.ling_3_2_air.id(), .display = "Ling 3.2 Air (Ant Ling text route)" },
 };
 
 /// Built-in presets are not a claim of API entitlement. Additional custom IDs
@@ -127,7 +136,7 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .baseten, .id = "meta-models/muse-spark-open", .display = "Muse Spark Open (Baseten text route)" },
     .{ .provider = .minimax, .id = "MiniMax-M4", .display = "MiniMax M4 (Global text route)" },
     .{ .provider = .minimax, .id = "MiniMax-M3.1-Flash", .display = "MiniMax M3.1 Flash (Global text route)" },
-};
+} ++ ant_ling_models;
 
 /// Resolve API key for a provider from explicit key or environment.
 pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const std.process.Environ.Map) ?[]const u8 {
@@ -152,7 +161,7 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .xiaomi => environ.get(config.ENV_XIAOMI_KEY),
         .baseten => environ.get(config.ENV_BASETEN_KEY),
         .minimax => environ.get(config.ENV_MINIMAX_KEY),
-        .mock => null,
+        .mock, .ant_ling => null,
     };
 }
 
@@ -161,7 +170,7 @@ pub fn resolveProvider(explicit: ?[]const u8, environ: *const std.process.Enviro
         if (Provider.fromString(p)) |prov| return prov;
     }
     if (environ.get(config.ENV_PROVIDER)) |p| {
-        if (Provider.fromString(p)) |prov| return prov;
+        if (Provider.fromString(p)) |prov| if (prov != .ant_ling) return prov;
     }
     // Prefer whichever key is set
     if (environ.get(config.ENV_OPENAI_KEY) != null) return .openai;
@@ -192,6 +201,7 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .xiaomi => "mimo-v2.6-pro",
         .baseten => "openai/gpt-oss-120b",
         .minimax => "MiniMax-M4",
+        .ant_ling => ant_ling.TextModel.ling_3_2_flash.id(),
         .mock => "mock",
     };
 }
@@ -214,6 +224,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .xiaomi => "https://api.xiaomimimo.com/v1",
         .baseten => "https://inference.baseten.co/v1",
         .minimax => "https://api.minimax.io/v1",
+        .ant_ling => ant_ling.base_url,
         .mock => "",
     };
 }
@@ -390,4 +401,21 @@ test "MiniMax Global text credentials are not accepted from its other region" {
     try t.expectEqual(Provider.openai, resolveProvider(null, &env));
     try t.expect(Provider.minimax.scopedTextChat() and !Provider.minimax.scopedTextResponses());
     try t.expectEqualStrings("https://api.minimax.io/v1", defaultBaseUrl(.minimax));
+}
+
+test "native Ant Ling never selects or reads its credential from ambient state" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_ANT_LING_KEY, "fixture-ant-ling-marker");
+    try env.put(config.ENV_API_KEY, "fixture-generic");
+    try env.put(config.ENV_OPENAI_KEY, "fixture-openai");
+    try env.put(config.ENV_PROVIDER, "ant-ling");
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expectEqual(Provider.ant_ling, resolveProvider("ant-ling", &env));
+    try t.expect(Provider.fromString("ANT-LING") == null);
+    try t.expect(resolveApiKey(.ant_ling, null, &env) == null);
+    try t.expectEqualStrings("fixture-generic", resolveApiKey(.openai, null, &env).?);
+    try t.expectEqualStrings("Ling-3.2-flash", defaultModel(.ant_ling));
+    try t.expectEqualStrings(ant_ling.base_url, defaultBaseUrl(.ant_ling));
 }
