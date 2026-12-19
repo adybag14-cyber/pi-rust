@@ -27,6 +27,14 @@ pub const ToolResult = struct {
     }
 };
 
+/// Lifecycle of one admitted built-in file-read attempt, not a tool grant.
+pub const ReadExecution = enum { started, finished };
+
+pub const ReadExecutionObserver = struct {
+    context: ?*anyopaque = null,
+    receive: *const fn (?*anyopaque, ReadExecution) void,
+};
+
 pub const ToolContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -38,6 +46,7 @@ pub const ToolContext = struct {
     mutation_queue: ?*@import("mutations.zig").Queue = null,
     /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
     fuzzy_edits: bool = false,
+    read_execution: ?ReadExecutionObserver = null,
 };
 
 /// Defense in depth only: a shell running as the current user is not a sandbox.
@@ -227,7 +236,7 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const located = paths.existing(temp.allocator(), ctx.io, ctx.cwd, ctx.tool_home, req.path) catch |err| return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)});
     const full = located.full;
     var total: usize = 0;
-    const data = files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, &total) catch |err| switch (err) {
+    const data = readWithObserver(ctx, full, req, &total) catch |err| switch (err) {
         error.OffsetBeyondEndOfFile => return errMsg(ctx.gpa, "read failed: Offset {d} is beyond end of file ({d} lines total)", .{ req.offset, total }),
         error.FileNotFound => return errMsg(ctx.gpa, "read failed: FileNotFound (ENOENT)", .{}),
         else => return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)}),
@@ -238,6 +247,15 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
         .truncated = data.truncation != null,
         .truncation = data.truncation,
     };
+}
+
+fn readWithObserver(ctx: ToolContext, full: []const u8, req: files.Read, total: *usize) !@import("read_window.zig").Result {
+    // Match the reader's argument guard before publishing an execution mark.
+    // A valid attempt may still fail in the reader; neither mark reports why.
+    if (req.offset == 0 or req.limit == 0) return error.ExpectedPositiveLineNumber;
+    if (ctx.read_execution) |observer| observer.receive(observer.context, .started);
+    defer if (ctx.read_execution) |observer| observer.receive(observer.context, .finished);
+    return files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, total);
 }
 
 fn executeWrite(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
