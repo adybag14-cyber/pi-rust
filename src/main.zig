@@ -887,6 +887,7 @@ fn start(init: std.process.Init) !void {
             .queue_events = cli.rpc_queue_events,
             .tool_call_deltas = cli.tool_call_deltas,
             .wire_deltas = cli.pi_wire_deltas,
+            .retry_attempt_events = cli.pi_retry_attempt_events,
         };
         defer server.deinit();
         if (cli.event_format == .pi) return server.printSequence(arena, prompts);

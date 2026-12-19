@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ai = @import("../ai/root.zig");
 const agent = @import("../agent/root.zig");
+const loop = @import("../agent/loop.zig");
 const session = agent.session;
 const live_state = @import("live_state.zig");
 const resources = @import("resources.zig");
@@ -390,6 +391,15 @@ const QueueReporter = struct {
     }
 };
 
+const RetryObservation = struct {
+    phase: enum { unstarted, open, backoff } = .unstarted,
+    logical_requests: usize = 0,
+    current_adapter: ?usize = null,
+    admitted_adapter: ?usize = null,
+    first_message: usize = 0,
+    eligible: bool = true,
+};
+
 pub const Server = struct {
     live: *live_state.LiveState,
     store: *session.Store,
@@ -408,6 +418,7 @@ pub const Server = struct {
     queue_reporter: QueueReporter = .{},
     tool_call_deltas: bool = false,
     wire_deltas: bool = false,
+    retry_attempt_events: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
     ready: Io.Event = .unset,
@@ -441,12 +452,14 @@ pub const Server = struct {
             self.queue.begin(if (i == 0) active.len else (try sess.branchEntries(scratch.allocator())).len);
             defer self.queue.finish();
             var started = false;
+            var retry: RetryObservation = .{};
+            const observation = self.retryObservation(&retry);
             const images: []const ai.images.Image = if (i == 0) self.live.agent_cfg.input_images else &.{};
-            const used = self.runPrompt(scratch.allocator(), prompt, images, if (self.settled_events) &started else null) catch |err| {
+            const used = self.runPrompt(scratch.allocator(), prompt, images, if (self.settled_events) &started else null, observation) catch |err| {
                 const aborted = started and (self.queue.aborted() or err == error.Aborted);
                 if (started) self.queue.finish();
                 try send(io, .{ .type = "error", .@"error" = @errorName(err) });
-                try self.emitFailedEnd(err);
+                if (shouldCloseFailedRun(observation, started)) try self.emitFailedEnd(err);
                 if (started) try self.emitSettled(aborted, null);
                 return err;
             };
@@ -483,16 +496,30 @@ pub const Server = struct {
         }
         try self.executePrompt(scratch.allocator(), self.current.?.prompt, self.current.?.images, self.current.?.settlement_id);
     }
+    fn retryObservation(self: *Server, state: *RetryObservation) ?*RetryObservation {
+        if (!self.retry_attempt_events or !self.wire_deltas or !self.settled_events or self.live.agent_cfg.request_monitor != null) return null;
+        return state;
+    }
+
+    fn shouldCloseFailedRun(retry: ?*const RetryObservation, started: bool) bool {
+        const state = retry orelse return true; // preserve the existing wire
+        // The preceding run already ended when the retry was admitted.
+        return started and state.phase == .open;
+    }
+
     fn executePrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, settlement_id: ?SettlementRequestId) !void {
         const io = self.live.io;
         var published_start = false;
-        const observe_start: ?*bool = if (settlement_id != null) &published_start else null;
-        _ = self.runPrompt(arena, prompt, images, observe_start) catch |err| {
+        var retry: RetryObservation = .{};
+        const observation = self.retryObservation(&retry);
+        const observe_start: ?*bool = if (settlement_id != null or observation != null) &published_start else null;
+        _ = self.runPrompt(arena, prompt, images, observe_start, observation) catch |err| {
             const aborted = self.queue.aborted() or err == error.Aborted;
             self.queue.finish();
             try send(io, .{ .type = "error", .@"error" = @errorName(err) });
             try self.publishQueue();
-            try self.emitFailedEnd(err);
+            if (shouldCloseFailedRun(observation, published_start)) try self.emitFailedEnd(err);
+            if (observation != null and !published_start) return;
             return self.emitSettled(aborted, if (published_start) settlement_id else null);
         };
         return self.emitSettled(self.queue.aborted(), if (published_start) settlement_id else null);
@@ -1256,13 +1283,14 @@ pub const Server = struct {
         if (!eq(before, level)) try send(self.live.io, .{ .type = "thinking_level_changed", .level = level });
     }
 
-    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, published_start: ?*bool) !usize {
+    fn runPrompt(self: *Server, arena: Allocator, prompt: []const u8, images: []const ai.images.Image, published_start: ?*bool, observation: ?*RetryObservation) !usize {
         const io = self.live.io;
         var events = Events{
             .stream_enabled = self.live.agent_cfg.stream,
             .own_messages = self.live.agent_cfg.auto_compact and self.live.agent_cfg.compaction.window() != null,
             .tool_call_deltas = self.tool_call_deltas,
             .wire_deltas = self.wire_deltas,
+            .retry = observation,
             .arena = arena,
             .io = io,
             .queue = &self.queue,
@@ -1274,14 +1302,16 @@ pub const Server = struct {
         defer events.partial.deinit(events.queue.gpa);
         try send(io, .{ .type = "agent_start" });
         if (published_start) |started| started.* = true;
+        if (observation) |state| state.phase = .open;
         try send(io, .{ .type = "turn_start" });
         var cfg = self.live.agent_cfg.*;
         cfg.inbox = &self.queue;
         cfg.input_images = images;
         cfg.before_request = Events.beforeRequest;
-        var result = agent.runStored(self.live.gpa, io, self.live.cwd, self.client, self.store, prompt, cfg, Events.accept, &events) catch |err| {
+        const observe: ?loop.AdapterObserver = if (observation != null) Events.observeAdapter else null;
+        var result = loop.runStoredWithAdapterObservation(self.live.gpa, io, self.live.cwd, self.client, self.store, prompt, cfg, Events.accept, &events, observe) catch |err| {
             if (events.err) |wire_error| return wire_error;
-            try events.failed(err);
+            if (shouldCloseFailedRun(observation, true)) try events.failed(err);
             return err;
         };
         defer result.deinit(self.live.gpa);
@@ -1293,7 +1323,8 @@ pub const Server = struct {
         if (self.wire_deltas) {
             // runStored has already completed any native automatic retry or
             // queued turns at this boundary. This is not a retry promise.
-            try send(io, .{ .type = "agent_end", .messages = events.messages.items, .willRetry = false });
+            const first = if (observation) |state| state.first_message else 0;
+            try send(io, .{ .type = "agent_end", .messages = events.messages.items[first..], .willRetry = false });
         } else {
             try send(io, .{ .type = "agent_end", .messages = events.messages.items });
         }
@@ -1315,6 +1346,7 @@ const Events = struct {
     tool_call_deltas: bool = false,
     wire_deltas: bool = false,
     streaming: bool = false,
+    retry: ?*RetryObservation = null,
     api: []const u8,
     provider: []const u8,
     model: []const u8,
@@ -1449,6 +1481,56 @@ const Events = struct {
         };
     }
 
+    fn observeAdapter(ctx: ?*anyopaque, attempt: usize) !void {
+        const self: *Events = @ptrCast(@alignCast(ctx.?));
+        const retry = self.retry orelse return;
+        if (self.err != null) return error.RetryObservationOutput;
+        if (retry.phase == .backoff) {
+            self.openObservedRetry(retry, attempt) catch |err| {
+                self.err = err;
+                _ = self.queue.abort();
+                return error.RetryObservationOutput;
+            };
+        }
+        retry.current_adapter = attempt;
+    }
+
+    fn openObservedRetry(self: *Events, retry: *RetryObservation, attempt: usize) !void {
+        if (retry.admitted_adapter != attempt or retry.logical_requests != 1) return error.InvalidRetryObservation;
+        try send(self.io, .{ .type = "agent_start" });
+        try send(self.io, .{ .type = "turn_start" });
+        retry.admitted_adapter = null;
+        retry.phase = .open;
+    }
+
+    fn closeForAdmittedRetry(self: *Events, event: agent.AgentEvent) !void {
+        const retry = self.retry orelse return;
+        const current = retry.current_adapter orelse return;
+        // Only a real retry admission of the first, pre-output request.
+        if (!retry.eligible or retry.logical_requests != 1 or retry.phase != .open or
+            self.streaming or self.previous != null or self.next_turn_pending or event.attempt != current + 1) return;
+        if (!eq(event.text, "ProviderRateLimited") and !eq(event.text, "ProviderUnavailable")) return;
+
+        // The adapter failed without assistant output. Report that actual
+        // error on the open turn; introduce no synthetic message starts.
+        const failure = .{
+            .role = "assistant",
+            .content = [_]Block{},
+            .stopReason = "error",
+            .errorMessage = event.text,
+            .api = self.api,
+            .model = self.model,
+            .provider = self.provider,
+            .timestamp = self.started_ms orelse Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        };
+        try send(self.io, .{ .type = "turn_end", .message = failure, .toolResults = [_]Message{} });
+        try send(self.io, .{ .type = "agent_end", .messages = self.messages.items[retry.first_message..], .willRetry = true });
+        retry.first_message = self.messages.items.len;
+        retry.admitted_adapter = event.attempt;
+        retry.current_adapter = null;
+        retry.phase = .backoff;
+    }
+
     fn beforeRequest(ctx: ?*anyopaque) !void {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
         if (self.err) |err| return err;
@@ -1460,6 +1542,10 @@ const Events = struct {
             self.err = err;
             return err;
         };
+        if (self.retry) |retry| {
+            retry.logical_requests +|= 1;
+            retry.current_adapter = null;
+        }
     }
 
     // Close the earlier tool turn even when the next provider call fails
@@ -1508,6 +1594,7 @@ const Events = struct {
 
     fn receive(self: *Events, event: agent.AgentEvent) !void {
         if (event.kind == .compaction_start) {
+            if (self.retry) |retry| retry.eligible = false;
             if (event.after_tool_batch and self.previous != null) {
                 try self.endTurn();
                 self.next_turn_pending = true;
@@ -1523,6 +1610,7 @@ const Events = struct {
             .errorMessage = if (event.is_error) event.text else null,
         });
         if (event.kind == .auto_retry_start) {
+            try self.closeForAdmittedRetry(event);
             try send(self.io, .{
                 .type = "auto_retry_start",
                 .attempt = event.attempt,
