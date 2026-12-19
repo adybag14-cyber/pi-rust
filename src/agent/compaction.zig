@@ -46,7 +46,7 @@ const Focus = struct {
         if (self.count == 0) return 0;
         var hits = [_]Hit{.{}} ** 6;
         for (older, 0..) |entry, i| {
-            if (entry.hiddenCustom()) continue;
+            if (entry.hiddenCustom() or entry.terminalDiagnostic()) continue;
             var next = self.match(entry.content, i);
             if (next.score == 0) continue;
             for (&hits) |*previous| {
@@ -75,7 +75,9 @@ const Focus = struct {
 fn excerpt(w: *std.Io.Writer, e: *const Entry, offset: usize) !void {
     // A summary is displayed and exported. Never turn a hidden extension
     // message into visible text through a normal or focused excerpt.
-    if (e.hiddenCustom()) return;
+    // An explicitly failed assistant record is displayable only as a
+    // diagnostic, never a context excerpt even though it has local text.
+    if (e.hiddenCustom() or e.terminalDiagnostic()) return;
     var begin = offset -| 60;
     while (begin > 0 and begin < e.content.len and e.content[begin] & 0xc0 == 0x80) begin -= 1;
     var end = @min(begin + 200, e.content.len);
@@ -139,7 +141,7 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
         const e = branch[begin - 1];
         // Hidden context contributes to the model budget, but must not
         // change which readable excerpts are shown in a visible summary.
-        if (e.hiddenCustom()) {
+        if (e.hiddenCustom() or e.terminalDiagnostic()) {
             begin -= 1;
             continue;
         }
@@ -150,7 +152,7 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
     const extra = try focus.writeEarlier(writer, branch[0..begin]);
     var older_visible: usize = 0;
     for (branch[0..begin]) |entry| {
-        if (!entry.hiddenCustom()) older_visible += 1;
+        if (!entry.hiddenCustom() and !entry.terminalDiagnostic()) older_visible += 1;
     }
     if (older_visible > extra) try writer.print("({d} older messages omitted)\n", .{older_visible - extra});
     for (branch[begin..cut]) |e| try excerpt(writer, e, focus.match(e.content, 0).offset);
@@ -229,6 +231,32 @@ test "hidden context cannot change visible compaction excerpts or omission count
         try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "older messages omitted") != null);
         try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "concealed-fixture") == null);
         if (keyword.len != 0) try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "visible-plan selected earlier") != null);
+    }
+}
+
+test "terminal diagnostics do not change the visible or focused compaction summary" {
+    const t = std.testing;
+    const visible: Entry = .{ .id = "visible", .parent_id = null, .role = "user", .content = "case marker keep this visible history" ++ ("x" ** 178) };
+    const partial: Entry = .{ .id = "partial", .parent_id = null, .role = "assistant", .content = "case marker omit fictional partial data" ++ ("s" ** 923), .stop_reason = .aborted, .is_error = true };
+    const failed: Entry = .{ .id = "failed", .parent_id = null, .role = "assistant", .content = "case marker omit fictional failure data", .stop_reason = .@"error", .is_error = true };
+    const clean_path = [_]*const Entry{&visible} ** 64;
+    var mixed: [66]*const Entry = undefined;
+    mixed[0] = &partial;
+    @memcpy(mixed[1..65], &clean_path);
+    mixed[65] = &failed;
+
+    for ([_][]const u8{ "", "case marker" }) |keyword| {
+        var clean: std.Io.Writer.Allocating = .init(t.allocator);
+        defer clean.deinit();
+        var with_failure: std.Io.Writer.Allocating = .init(t.allocator);
+        defer with_failure.deinit();
+        const opts: CompactOptions = .{ .focus = keyword };
+        const focus = try Focus.parse(keyword);
+        try writeSummary(&clean.writer, &clean_path, clean_path.len, opts, focus);
+        try writeSummary(&with_failure.writer, &mixed, mixed.len, opts, focus);
+        try t.expectEqualStrings(clean.written(), with_failure.written());
+        try t.expect(std.mem.indexOf(u8, with_failure.written(), "omit fictional") == null);
+        try t.expect(std.mem.indexOf(u8, with_failure.written(), "keep this visible history") != null);
     }
 }
 

@@ -699,6 +699,45 @@ fn serializeToolCallsOpenAI(gpa: std.mem.Allocator, tcs: []const ai.ToolCall) ![
     return try aw.toOwnedSlice();
 }
 
+test "terminal diagnostics remain local and do not enter replay or the context token estimate" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var sess = try session_mod.Session.init(t.allocator, "terminal-diagnostics", ".");
+    defer sess.deinit();
+    const u = try sess.appendMessage(null, "user", "fictional admitted prompt", null, null);
+    const previous = try sess.appendMessage(u, "assistant", "fictional ordinary reply", null, null);
+    const partial = try sess.append(.{
+        .id = "", .parent_id = previous, .role = "assistant",
+        .content = "fictional partial local result", .stop_reason = .aborted, .is_error = true,
+    });
+    const failed = try sess.append(.{
+        .id = "", .parent_id = partial, .role = "assistant",
+        .content = "   ", .stop_reason = .@"error", .is_error = true,
+    });
+    try t.expectEqualStrings("fictional partial local result", sess.lastAssistantText().?);
+    try t.expectError(error.InvalidStopReason, sess.append(.{
+        .id = "", .parent_id = failed, .role = "assistant",
+        .content = "must never replay an unflagged failure", .stop_reason = .@"error",
+    }));
+    try t.expectEqualStrings(failed, sess.lastEntryId().?);
+    const media: Attachments = .{ .arena = a, .blocked = true };
+    const options: AgentConfig = .{ .system_prompt = "fictional system" };
+    const projected = try buildChatMessages(a, &sess, options, &media);
+    try t.expectEqual(@as(usize, 3), projected.len);
+    try t.expectEqualStrings("fictional system", projected[0].content);
+    try t.expectEqualStrings("fictional admitted prompt", projected[1].content);
+    try t.expectEqualStrings("fictional ordinary reply", projected[2].content);
+    const path = try sess.branchEntries(a);
+    try t.expectEqual(@as(usize, 4), path.len);
+    try t.expectEqual(options.usage(path[0..2], "").tokens, options.usage(path, "").tokens);
+    try t.expectEqual(
+        try context_budget.projectedTokens(a, sess.entries.items[0..2]),
+        try context_budget.projectedTokens(a, sess.entries.items),
+    );
+}
+
 test "agent loop executes tool then finishes with mock model" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

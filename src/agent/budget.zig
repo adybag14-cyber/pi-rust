@@ -107,6 +107,7 @@ pub fn pendingTokens(message: []const u8, images: usize) usize {
 }
 
 pub fn entryTokens(entry: *const Entry) usize {
+    if (entry.terminalDiagnostic()) return 0;
     const calls = if (entry.tool_calls_json) |v| units(v) else 0;
     return tokens(units(entry.content) +| calls);
 }
@@ -119,6 +120,7 @@ pub fn projectedTokens(gpa: std.mem.Allocator, entries: []const Entry) !?usize {
     const wire = @import("../ai/wire.zig");
     var total: usize = 0;
     for (entries) |*entry| {
+        if (entry.terminalDiagnostic()) continue;
         var chars = units(entry.content);
         if (entry.tool_calls_json) |raw| {
             if (raw.len > 1024 * 1024) return null;
@@ -167,6 +169,7 @@ pub fn estimate(path: []const *const Entry, config: Inputs) Usage {
     while (i != 0) {
         i -= 1;
         const entry = path[i];
+        if (entry.terminalDiagnostic()) continue;
         if (entry.context_reset or entry.kind == .summary) reset = true;
         if (!reset) if (anchor(entry, config)) |observed| {
             reported = observed;
