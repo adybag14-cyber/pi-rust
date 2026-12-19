@@ -267,6 +267,10 @@ pub fn runIdleComposer(ctx: *Case, options: Options, initial_frame: []const u8, 
     if (options.stages.len != 3 or options.keys.len != 0 or frames.len == 0 or
         frames.len > 3 or initial_frame.len == 0 or initial_frame.len > 1024)
         return error.InvalidIdleComposerFixture;
+    // This fixture waits for the complete software-caret prompt, not the
+    // legacy bare-prompt suffix. Its first key still requires actual raw mode.
+    const startup = options.stages[0].wait_for;
+    if (startup != .saw or startup.saw.len == 0 or startup.saw.len > 256) return error.InvalidIdleComposerFixture;
     for (options.stages) |stage| {
         if (stage.resize != null or stage.confirm_windows_resize or stage.release != null) return error.InvalidIdleComposerFixture;
     }
@@ -342,6 +346,14 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
                 .saw => false,
             });
         const raw = if (!revokes_slave or needs_raw) try isRaw(pty.slave.handle) else false;
+        if (idle != null and drive.index == 0 and !drive.started) {
+            const startup = options.stages[0].wait_for.saw;
+            const view = output.items[drive.cursor..];
+            if (!raw or std.mem.indexOf(u8, view, "session entries") == null or !std.mem.endsWith(u8, view, startup)) {
+                if (chunk == null) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+                continue;
+            }
+        }
         const ready = drive.next(ctx.io, output.items, raw, false) catch |reason| {
             if (job and reason == error.PtyStepTimeout) {
                 // Report only fixed markers from the owned fake session, not

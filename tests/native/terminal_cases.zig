@@ -1120,6 +1120,7 @@ fn idleComposerResizes(ctx: *Case) !void {
     // frame saves its position, draws the reverse cell, and restores it.
     const caret = "\x1b7\x1b[7m\u{00e9}\x1b[27m\x1b8";
     const edge_caret = "\x1b7\x1b[7m>\x1b[27m\x1b8";
+    const startup = "\r\x1b[2K> \x1b7\x1b[7m \x1b[27m\x1b8";
     const initial = "\r\x1b[2K| abcdefghijklmnopqrstuvwx" ++ caret;
     // On the fresh relative line, row zero has the first twenty draft
     // cells; row one owns the remaining four and the unchanged caret.
@@ -1146,7 +1147,7 @@ fn idleComposerResizes(ctx: *Case) !void {
         .fixture_url = address,
         .timeout_ms = 16000,
         .stages = &.{
-            .{ .keys = "\x1b[200~" ++ draft ++ "\x1b[201~\x1b[D" },
+            .{ .wait_for = .{ .saw = startup }, .keys = "\x1b[200~" ++ draft ++ "\x1b[201~\x1b[D" },
             .{ .wait_for = .{ .saw = edge_caret }, .keys = "\x03/session\r" },
             .{ .wait_for = .{ .saw = "session id=idle-size" }, .keys = "/quit\r" },
         },
