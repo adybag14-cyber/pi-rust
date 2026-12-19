@@ -206,9 +206,15 @@ pub const Registry = struct {
                 return std.mem.lessThan(u8, x, y);
             }
         }.less);
-        for (files.items) |file| self.loadFile(io, dir, file, origin) catch |err| {
+        for (files.items) |file| self.loadDirectoryChild(io, dir, file, origin) catch |err| {
             if (origin == .explicit or err == error.OutOfMemory or err == error.Canceled) return err;
         };
+    }
+
+    fn loadDirectoryChild(self: *Registry, io: Io, dir: Io.Dir, leaf: []const u8, origin: Origin) !void {
+        try self.reserveFile();
+        const bytes = (try @import("../coding_agent/configured_files.zig").readOrdinaryChild(self.arena, io, dir, leaf, max_file_size, false)) orelse unreachable;
+        try self.applyFile(bytes, origin);
     }
 
     fn discover(self: *Registry, io: Io, base: []const u8, project: bool) !void {

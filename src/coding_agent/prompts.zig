@@ -53,22 +53,30 @@ pub fn scanDir(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, out: *std.A
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
         if (out.items.len >= 512) return error.TooManyTemplates;
+        const content = (@import("configured_files.zig").readOrdinaryChild(gpa, io, dir, entry.name, 512 * 1024, true) catch |err| switch (err) {
+            error.ExpectedOrdinaryResourceLeaf => continue,
+            else => return err,
+        }) orelse continue;
+        errdefer gpa.free(content);
         const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
         defer gpa.free(full);
         try out.ensureUnusedCapacity(gpa, 1);
-        out.appendAssumeCapacity(try loadFile(gpa, io, full));
+        out.appendAssumeCapacity(try templateFromBytes(gpa, full, content));
     }
 }
 
 pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !PromptTemplate {
     if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
+    const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
+    errdefer gpa.free(content);
+    return templateFromBytes(gpa, path, content);
+}
+
+fn templateFromBytes(gpa: Allocator, path: []const u8, content: []const u8) !PromptTemplate {
+    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidMarkdown;
     const name = try gpa.dupe(u8, std.fs.path.stem(path));
     errdefer gpa.free(name);
     const full = try gpa.dupe(u8, path);
-    errdefer gpa.free(full);
-    const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
-    errdefer gpa.free(content);
-    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidMarkdown;
     return .{ .name = name, .path = full, .content = content };
 }
 

@@ -143,6 +143,20 @@ fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool
     return listed orelse !pattern_excluded;
 }
 
+/// For a basename from an admitted discovery directory. No re-resolution
+/// of the display path and no links, roots, alternate streams or traversal.
+pub fn readOrdinaryChild(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\:\x00") != null or
+        std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.ExpectedOrdinaryResourceLeaf;
+    return readConfigured(gpa, io, dir, name, limit, optional);
+}
+
+fn sameOrdinaryFile(expected: Io.File.Stat, observed: Io.File.Stat) bool {
+    return observed.kind == .file and expected.inode == observed.inode and expected.nlink == observed.nlink and
+        expected.size == observed.size and expected.mtime.toNanoseconds() == observed.mtime.toNanoseconds() and
+        expected.ctime.toNanoseconds() == observed.ctime.toNanoseconds();
+}
+
 /// Open the same ordinary file that is read. Neither directory hops nor
 /// the leaf are followed, and a descriptor is checked before reading.
 fn readConfigured(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {
@@ -161,10 +175,14 @@ fn readConfigured(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: 
     if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
     const opened = try file.stat(io);
     if (opened.kind != .file) return error.ConfiguredResourceNotOrdinaryFile;
+    if (!sameOrdinaryFile(entry, opened)) return error.ConfiguredResourceChanged;
     if (opened.size > limit) return error.ConfiguredResourceTooLarge;
     var buffer: [8192]u8 = undefined;
     var reader: Io.File.Reader = .init(file, io, &buffer);
-    return try reader.interface.allocRemaining(gpa, .limited(limit));
+    const bytes = try reader.interface.allocRemaining(gpa, .limited(limit));
+    errdefer gpa.free(bytes);
+    if (bytes.len != opened.size or !sameOrdinaryFile(opened, try file.stat(io))) return error.ConfiguredResourceChanged;
+    return bytes;
 }
 
 const Collector = struct {
@@ -459,6 +477,26 @@ test "settings resource filters run before reads and do not grant new discovery"
     try t.expectEqualStrings("skills/review/SKILL.md", skills[0].bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"prompts\":[\"notes\",\"!notes/*/*\"]}" });
     try t.expectError(error.InvalidConfiguredPromptPath, load(t.allocator, io, root, .prompt, 4));
+}
+
+test "ordinary discovery reads only one named child through an admitted handle" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ordinary");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ordinary/here.md", .data = "ordinary approved fixture" });
+    const dir = try tmp.dir.openDir(io, "ordinary", .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const bytes = (try readOrdinaryChild(t.allocator, io, dir, "here.md", 64, false)).?;
+    defer t.allocator.free(bytes);
+    try t.expectEqualStrings("ordinary approved fixture", bytes);
+    try t.expect((try readOrdinaryChild(t.allocator, io, dir, "missing.md", 64, true)) == null);
+    try t.expectError(error.ConfiguredResourceMissing, readOrdinaryChild(t.allocator, io, dir, "missing.md", 64, false));
+    try t.expectError(error.ConfiguredResourceTooLarge, readOrdinaryChild(t.allocator, io, dir, "here.md", 2, false));
+    for ([_][]const u8{ "", ".", "..", "a/b.md", "a\\b.md", "a:b.md", "a\x00b.md" }) |name| {
+        try t.expectError(error.ExpectedOrdinaryResourceLeaf, readOrdinaryChild(t.allocator, io, dir, name, 64, false));
+    }
 }
 
 test "configured theme paths use exact JSON files and no patterns" {
