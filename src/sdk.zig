@@ -183,6 +183,16 @@ pub const Model = struct {
         return copy;
     }
 
+    fn declaredThinkingDefault(self: Model) ?ThinkingLevel {
+        const hint = self.thinking_level orelse return null;
+        const levels = self.declared_thinking_levels orelse return null;
+        const exact = std.meta.stringToEnum(ThinkingLevel, hint) orelse return null;
+        for (levels) |level| {
+            if (level == exact) return exact;
+        }
+        return null;
+    }
+
     fn identity(self: Model) ModelIdentity {
         return .{ .provider = self.provider, .api = self.api, .model = self.model };
     }
@@ -596,6 +606,29 @@ const CallListener = union(enum) {
 
 /// Opaque ID scoped to the AgentSession that created it.
 pub const Subscription = enum(u64) { _ };
+const SubscriptionIssuer = struct {
+    next_number: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+
+    fn exhausted(self: *const SubscriptionIssuer) bool {
+        return self.next_number.load(.monotonic) == std.math.maxInt(u64);
+    }
+
+    fn issue(self: *SubscriptionIssuer) error{TooManyListeners}!Subscription {
+        const limit = std.math.maxInt(u64);
+        var next = self.next_number.load(.monotonic);
+        while (next < limit) {
+            if (self.next_number.cmpxchgStrong(next, next + 1, .monotonic, .monotonic)) |observed| {
+                next = observed;
+                continue;
+            }
+            return @enumFromInt(next);
+        }
+        return error.TooManyListeners;
+    }
+};
+
+var subscription_issuer: SubscriptionIssuer = .{};
+
 const ObserverSlot = struct {
     key: Subscription,
     listener: ?Listener,
@@ -1224,6 +1257,7 @@ pub const AgentSession = struct {
     memory: std.heap.ArenaAllocator,
     model_memory: std.heap.ArenaAllocator,
     declared_thinking_levels: ?[]const ThinkingLevel = null,
+    declared_thinking_default: ?ThinkingLevel = null,
     scope: ?Scope = null,
     granted_tools: ToolSet,
     retry_granted: bool,
@@ -1236,7 +1270,6 @@ pub const AgentSession = struct {
     queue: agent.inbox.Inbox,
     running: bool = false,
     observers: std.ArrayList(ObserverSlot) = .empty,
-    next_subscription: u64 = 1,
     native_extension: ?NativeExtensionLease = null,
 
     pub fn deinit(self: *AgentSession) void {
@@ -1266,11 +1299,10 @@ pub const AgentSession = struct {
     /// unsubscribe or deinit. Subscriptions span changes of session/model.
     pub fn subscribe(self: *AgentSession, listener: Listener) !Subscription {
         if (self.running) return error.AgentBusy;
-        if (self.observers.items.len >= 64 or self.next_subscription == std.math.maxInt(u64))
-            return error.TooManyListeners;
-        const key: Subscription = @enumFromInt(self.next_subscription);
-        try self.observers.append(self.gpa, .{ .key = key, .listener = listener });
-        self.next_subscription += 1;
+        if (self.observers.items.len >= 64 or subscription_issuer.exhausted()) return error.TooManyListeners;
+        try self.observers.ensureUnusedCapacity(self.gpa, 1);
+        const key = try subscription_issuer.issue();
+        self.observers.appendAssumeCapacity(.{ .key = key, .listener = listener });
         return key;
     }
 
@@ -1460,6 +1492,12 @@ pub const AgentSession = struct {
             .steering = if (kind == .steer) texts else &.{},
             .follow_up = if (kind == .followUp) texts else &.{},
         };
+    }
+
+    /// Discard only queued drafts in this lane, never an already claimed
+    /// batch or the active turn. Safe from a listener; no payload is returned.
+    pub fn discardPendingLane(self: *AgentSession, kind: QueueKind) usize {
+        return self.queue.discardPendingLane(kind);
     }
 
     pub fn abort(self: *AgentSession) bool {
@@ -1760,6 +1798,14 @@ pub const AgentSession = struct {
         return error.UnsupportedDeclaredThinkingLevel;
     }
 
+    /// Restore the bound model's existing declared guidance without rebinding.
+    pub fn restoreDeclaredThinkingDefault(self: *AgentSession) !ThinkingLevel {
+        try self.ensureSwitchable();
+        const level = self.declared_thinking_default orelse return error.NoDeclaredThinkingDefault;
+        try self.setDeclaredThinkingLevel(level);
+        return level;
+    }
+
     pub fn cycleDeclaredThinkingLevel(self: *AgentSession, direction: CycleDirection) !ThinkingLevel {
         try self.ensureSwitchable();
         const levels = try self.selectableDeclaredThinkingLevels();
@@ -1809,6 +1855,7 @@ pub const AgentSession = struct {
         self.config = cfg;
         self.client = selected.client;
         self.declared_thinking_levels = selected.declared_thinking_levels;
+        self.declared_thinking_default = selected.declaredThinkingDefault();
         self.model_memory.deinit();
         self.model_memory = next;
     }
@@ -2418,6 +2465,106 @@ test "SDK owns declared thinking controls without borrowing scope or changing le
     try t.expectEqualStrings("xhigh", session.state().thinking_level);
 }
 
+test "SDK restores only the bound declared guidance default without switching clients" {
+    const t = std.testing;
+    const a = t.allocator;
+    var original_client = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer original_client.deinit(a);
+    var replacement_client = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer replacement_client.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = original_client.client(),
+        .id = "owned-guidance-default",
+        .system = "fixture local guidance base",
+    });
+    defer live.deinit();
+
+    try t.expectError(error.NoDeclaredThinkingDefault, live.restoreDeclaredThinkingDefault());
+    var available = [_]ThinkingLevel{ .medium, .low };
+    const first: Model = .{
+        .client = original_client.client(),
+        .provider = "fixture",
+        .model = "bound",
+        .api = "mock",
+        .thinking_level = "medium",
+        .declared_thinking_levels = &available,
+        .model_window = 4096,
+    };
+    try live.setModel(first);
+    const original_guidance = try a.dupe(u8, live.config.system_prompt);
+    defer a.free(original_guidance);
+    available[0] = .high;
+
+    const stored = &live.store.session;
+    const keep = try stored.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "",
+        .continuation = "fictional inert marker",
+    });
+    const retained_marker = stored.entry(keep).?.continuation.?.ptr;
+    stored.dirty = false;
+    try live.setDeclaredThinkingLevel(.low);
+    try t.expectEqualStrings("low", live.state().thinking_level);
+
+    const same_tuple: Model = .{
+        .client = replacement_client.client(),
+        .provider = first.provider,
+        .model = first.model,
+        .api = first.api,
+        .thinking_level = "off",
+        .declared_thinking_levels = &.{ .off, .max },
+        .model_window = 8192,
+    };
+    try live.setScopedModels(&.{same_tuple});
+    var duplicate = same_tuple;
+    duplicate.declared_thinking_levels = &.{ .off, .off };
+    try t.expectError(error.DuplicateDeclaredThinkingLevel, live.setModel(duplicate));
+    try t.expect(live.client.ptr == first.client.ptr);
+    try t.expectEqualStrings("low", live.state().thinking_level);
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        try t.expectError(error.AgentBusy, live.restoreDeclaredThinkingDefault());
+    }
+    try live.queue.push(.followUp, "fictional pending draft", false);
+    try t.expectError(error.PendingMessages, live.restoreDeclaredThinkingDefault());
+    try t.expectEqual(@as(usize, 1), live.pending());
+    try live.clearQueue();
+
+    try t.expectEqual(.medium, try live.restoreDeclaredThinkingDefault());
+    try t.expectEqualStrings("medium", live.state().thinking_level);
+    try t.expectEqualStrings(original_guidance, live.config.system_prompt);
+    try t.expect(live.client.ptr == first.client.ptr);
+    try t.expectEqual(@as(?usize, 4096), live.config.compaction.model_window);
+    try t.expect(stored.entry(keep).?.continuation.?.ptr == retained_marker);
+    try t.expectEqualStrings(keep, live.state().active_leaf.?);
+    try t.expect(live.store.path == null and !stored.dirty);
+
+    _ = try live.selectScopedModel(same_tuple.identity());
+    try t.expect(live.client.ptr == same_tuple.client.ptr);
+    try t.expect(stored.entry(keep).?.continuation == null);
+    try live.setDeclaredThinkingLevel(.max);
+    try t.expectEqual(.off, try live.restoreDeclaredThinkingDefault());
+    try t.expectEqualStrings("off", live.state().thinking_level);
+    try t.expectEqual(@as(?usize, 8192), live.config.compaction.model_window);
+
+    var outside = same_tuple;
+    outside.thinking_level = "high";
+    try live.setModel(outside);
+    try t.expectError(error.NoDeclaredThinkingDefault, live.restoreDeclaredThinkingDefault());
+    try t.expectEqualStrings("high", live.state().thinking_level);
+    outside.thinking_level = null;
+    try live.setModel(outside);
+    try t.expectError(error.NoDeclaredThinkingDefault, live.restoreDeclaredThinkingDefault());
+    try t.expectEqualStrings("high", live.state().thinking_level);
+    try t.expectEqual(@as(usize, 0), original_client.index);
+    try t.expectEqual(@as(usize, 0), replacement_client.index);
+}
+
 test "SDK guidance is copied, non-stacking, reversible and follows scoped model switches" {
     const a = std.testing.allocator;
     var mock = try ai.mock.MockModel.loadFromJson(a,
@@ -2865,6 +3012,81 @@ test "SDK pulls plain text from one queue lane without losing images or the acti
     try t.expectEqual(@as(usize, 0), session.pending());
     try t.expectEqual(@as(usize, 0), fixture.ownedBytes());
     try t.expectEqualStrings("image-only kept", reply.final_text);
+}
+
+test "SDK discards one pending lane without revoking an already claimed batch" {
+    const t = std.testing;
+    const a = t.allocator;
+    const FixtureAccounting = struct {
+        fn bytes(owner: *AgentSession) usize {
+            const queue = &owner.queue;
+            queue.mu.lockUncancelable(queue.io);
+            defer queue.mu.unlock(queue.io);
+            return queue.bytes;
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-lane-discard",
+        .allow_images = true,
+    });
+    defer live.deinit();
+
+    live.setQueueMode(.steer, .@"one-at-a-time");
+    live.setQueueMode(.followUp, .all);
+    live.running = true;
+    defer {
+        live.running = false;
+    }
+    live.queue.begin(1);
+    defer live.queue.finish();
+
+    const image = "GIF89a0000";
+    try live.queueInput(.steer, .{ .text = "claimed fixture", .images = &.{image} });
+    try live.steer("discarded plain draft");
+    try live.queueInput(.steer, .{ .text = "discarded picture draft", .images = &.{image} });
+    try live.followUp("other first");
+    try live.queueInput(.followUp, .{ .text = "other second", .images = &.{image} });
+    const claimed = (try live.queue.pop(false)) orelse return error.MissingClaimedFixture;
+    defer claimed.deinit();
+    try t.expectEqual(@as(usize, 1), claimed.items.len);
+    try t.expectEqual(@as(usize, 1), claimed.items[0].images.len);
+    const image_bytes = ai.images.encodedSize(claimed.items[0].images);
+
+    const before = live.inspectPendingQueue(null) orelse return error.MissingQueueInventory;
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 1, .with_attachments = 1 }, before.steering);
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 1, .with_attachments = 1 }, before.follow_up);
+    const follow_bytes = "other first".len + "other second".len + image_bytes;
+    const steer_bytes = "discarded plain draft".len + "discarded picture draft".len + image_bytes;
+    try t.expectEqual(follow_bytes + steer_bytes, FixtureAccounting.bytes(&live));
+    try t.expectError(error.AgentBusy, live.clearQueue());
+
+    try t.expectEqual(@as(usize, 2), live.discardPendingLane(.steer));
+    const after = live.inspectPendingQueue(before.revision) orelse return error.MissingQueueInventory;
+    try t.expectEqual(before.revision + 1, after.revision);
+    try t.expectEqualDeep(QueueLaneInventory{ .text_only = 0, .with_attachments = 0 }, after.steering);
+    try t.expectEqualDeep(before.follow_up, after.follow_up);
+    try t.expectEqual(follow_bytes, FixtureAccounting.bytes(&live));
+    try t.expectEqualStrings("claimed fixture", claimed.items[0].text);
+    try t.expectEqual(image_bytes, ai.images.encodedSize(claimed.items[0].images));
+    try t.expect(live.state().running and live.queue.busy() and !live.queue.aborted() and !live.isRetrying());
+    try t.expectEqual(.@"one-at-a-time", live.queueMode(.steer));
+    try t.expectEqual(.all, live.queueMode(.followUp));
+
+    try t.expectEqual(@as(usize, 0), live.discardPendingLane(.steer));
+    try t.expect(live.inspectPendingQueue(after.revision) == null);
+    const surviving = (try live.queue.pop(true)) orelse return error.MissingSurvivingFixture;
+    defer surviving.deinit();
+    try t.expectEqual(@as(usize, 2), surviving.items.len);
+    try t.expectEqualStrings("other first", surviving.items[0].text);
+    try t.expectEqualStrings("other second", surviving.items[1].text);
+    try t.expectEqual(@as(usize, 1), surviving.items[1].images.len);
+    try t.expectEqual(@as(usize, 0), FixtureAccounting.bytes(&live));
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expect(live.store.path == null);
 }
 
 test "SDK queue inventory reports lane and attachment counts without taking drafts" {
@@ -3496,6 +3718,69 @@ test "imported SDK history is discoverable only under its local project" {
     try t.expectEqualStrings("m1", location.entryId.?);
     try t.expect(!hits.truncated and hits.skipped == 0);
     try t.expectEqual(0, mock.index);
+}
+
+test "SDK subscription ownership survives unrelated sessions and issuer saturation" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Ignore = struct {
+        fn receive(_: ?*anyopaque, _: Event) void {}
+    };
+    const listener: Listener = .{ .receive = Ignore.receive };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{ .client = mock.client(), .id = "same-fictional-session-label" };
+    var left = try createAgentSession(a, t.io, options);
+    defer left.deinit();
+    var right = try createAgentSession(a, t.io, options);
+    defer right.deinit();
+    const left_first = try left.subscribe(listener);
+    const right_first = try right.subscribe(listener);
+    const left_second = try left.subscribe(listener);
+    try t.expect(left_first != right_first and left_first != left_second and right_first != left_second);
+    try t.expect(!left.unsubscribe(right_first) and !right.unsubscribe(left_first));
+    try t.expectEqual(left_first, left.observers.items[0].key);
+    try t.expectEqual(left_second, left.observers.items[1].key);
+    try t.expectEqual(right_first, right.observers.items[0].key);
+    try t.expect(left.observers.items[0].listener != null and right.observers.items[0].listener != null);
+
+    {
+        left.running = true;
+        defer left.finishDelivery();
+        try t.expectError(error.AgentBusy, left.subscribe(listener));
+        try t.expect(!left.unsubscribe(right_first));
+        try t.expect(left.unsubscribe(left_first));
+        try t.expect(left.observers.items[0].listener == null);
+        try t.expect(!left.unsubscribe(left_first));
+        try t.expectEqual(left_second, left.observers.items[1].key);
+    }
+    try t.expectEqual(@as(usize, 1), left.observers.items.len);
+    try t.expectEqual(left_second, left.observers.items[0].key);
+    try t.expect(left.unsubscribe(left_second) and right.unsubscribe(right_first));
+
+    const retired = blk: {
+        var temporary = try createAgentSession(a, t.io, options);
+        defer temporary.deinit();
+        break :blk try temporary.subscribe(listener);
+    };
+    var replacement = try createAgentSession(a, t.io, options);
+    defer replacement.deinit();
+    const new_token = try replacement.subscribe(listener);
+    try t.expect(new_token != retired and !replacement.unsubscribe(retired));
+    try t.expect(replacement.unsubscribe(new_token));
+
+    const last = std.math.maxInt(u64);
+    var dedicated: SubscriptionIssuer = .{ .next_number = std.atomic.Value(u64).init(last - 1) };
+    try t.expect(!dedicated.exhausted());
+    try t.expectEqual(@as(u64, last - 1), @intFromEnum(try dedicated.issue()));
+    try t.expect(dedicated.exhausted());
+    try t.expectError(error.TooManyListeners, dedicated.issue());
+    try t.expectError(error.TooManyListeners, dedicated.issue());
+    try t.expectEqual(@as(u64, last), dedicated.next_number.load(.monotonic));
+
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expect(left.store.path == null and right.store.path == null and replacement.store.path == null);
 }
 
 test "SDK ordered subscriptions support immediate removal, callback status and single-call listeners" {
