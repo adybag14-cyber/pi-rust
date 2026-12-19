@@ -362,6 +362,7 @@ pub const Edit = enum {
     @"app.message.followUp",
     @"app.message.dequeue",
     @"app.suspend",
+    @"app.editor.external",
 };
 
 const keys = std.meta.tags(Key);
@@ -726,6 +727,12 @@ pub const Bindings = struct {
         };
     }
 
+    pub fn opensExternalEditor(self: *const Bindings, key: Key) bool {
+        if (self.gesture(key)) |bound| return bound == .@"app.editor.external";
+        return key == .@"ctrl+g" and self.lookup(key) == null and
+            !self.explicit_editor_actions[@intFromEnum(Edit.@"app.editor.external")];
+    }
+
     pub fn suspends(self: *const Bindings, key: Key) bool {
         if (self.gesture(key)) |bound| return bound == .@"app.suspend";
         if (self.lookup(key) != null or self.explicit_editor_actions[@intFromEnum(Edit.@"app.suspend")]) return false;
@@ -1017,7 +1024,12 @@ pub const Bindings = struct {
                     continue;
                 }
                 if (edit) |edit_action| {
-                    if (edit_action == .@"app.suspend") {
+                    if (edit_action == .@"app.editor.external") {
+                        switch (key) {
+                            .@"ctrl+g", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownEditorKey,
+                        }
+                    } else if (edit_action == .@"app.suspend") {
                         switch (key) {
                             .@"ctrl+z", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                             else => return error.UnknownEditorKey,
@@ -1065,6 +1077,22 @@ pub const Bindings = struct {
         return result;
     }
 };
+
+test "external editor alias is distinct from cancel, submission and empty-input commands" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const original: Bindings = .{};
+    try t.expect(original.opensExternalEditor(.@"ctrl+g"));
+    const alias = try Bindings.parse(a, "{\"app.editor.external\":\"f9\"}");
+    try t.expect(alias.opensExternalEditor(.f9) and !alias.opensExternalEditor(.@"ctrl+g"));
+    try t.expect(alias.lookup(.f9) == null);
+    const removed = try Bindings.parse(a, "{\"app.editor.external\":[]}");
+    try t.expect(!removed.opensExternalEditor(.@"ctrl+g"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.editor.external\":\"ctrl+c\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.editor.external\":\"f9\",\"app.suspend\":\"f9\"}"));
+}
 
 test "foreground suspend honours exact remap, unbinding and normal editor conflicts" {
     const t = std.testing;
@@ -1348,7 +1376,7 @@ test "keymap editing changes only named non-executable actions and cannot mask c
 fn isScopedComposerGesture(action: Edit) bool {
     return switch (action) {
         .@"tui.input.tab", .@"tui.input.submit", .@"tui.input.copy", .@"app.clear", .@"app.exit",
-        .@"app.message.followUp", .@"app.message.dequeue",
+        .@"app.message.followUp", .@"app.message.dequeue", .@"app.suspend", .@"app.editor.external",
         => true,
         else => false,
     };

@@ -69,6 +69,13 @@ pub const DraftPreferences = struct {
     draft_clipboard: bool = false,
     draft_copy_on_select: bool = false,
     fullscreen_ownership: ?FullscreenOwnership = null,
+    external_editor: ?ExternalEditor = null,
+};
+
+pub const ExternalEditor = struct {
+    profile: []const u8,
+    program: []const u8,
+    environment: *const std.process.Environ.Map,
 };
 
 /// Supplied only by the actual fullscreen REPL. These bits keep its outer
@@ -94,6 +101,30 @@ pub const ComposerJob = struct {
                 "Suspend needs a separate foreground job; draft kept.");
             return;
         }
+        try self.leave(io);
+        const resumed = terminal.suspendComposer();
+        // A shell's background continuation does not grant terminal I/O.
+        if (!terminal.canSuspendComposer()) return error.TerminalForegroundLost;
+        try self.enter(io, software_caret);
+        try render.printLine(io, if (resumed)
+            "Composer resumed. /session search shows the active transcript."
+        else
+            "Suspend was not available; draft kept.");
+    }
+
+    pub fn external(self: ComposerJob, a: Allocator, io: Io, choice: ExternalEditor, draft: []const u8, software_caret: bool) !?[]u8 {
+        try self.leave(io);
+        const edited = @import("draft_exchange.zig").run(a, io, choice.profile, choice.program, draft, choice.environment) catch null;
+        errdefer if (edited) |accepted| a.free(accepted);
+        try self.enter(io, software_caret);
+        try render.printLine(io, if (edited != null)
+            "Returned from external editor. Review this literal draft before sending."
+        else
+            "No valid edit returned; draft kept.");
+        return edited;
+    }
+
+    fn leave(self: ComposerJob, io: Io) !void {
         if (!self.ownership.screen.* or !self.ownership.paste.* or !self.raw.*)
             return error.TerminalForegroundLost;
         try self.keyboard.restore();
@@ -104,9 +135,9 @@ pub const ComposerJob = struct {
         self.ownership.paste.* = false;
         try render.writeAll(io, "\x1b[?1049l");
         self.ownership.screen.* = false;
-        const resumed = terminal.suspendComposer();
-        // A shell's background continuation does not grant terminal I/O.
-        if (!terminal.canSuspendComposer()) return error.TerminalForegroundLost;
+    }
+
+    fn enter(self: ComposerJob, io: Io, software_caret: bool) !void {
         self.keyboard.* = Keyboard.enter(io) orelse return error.TerminalRestoreFailed;
         self.raw.* = true;
         try render.writeAll(io, "\x1b[?1049h\x1b[H");
@@ -117,10 +148,6 @@ pub const ComposerJob = struct {
             try render.writeAll(io, "\x1b[?25l");
             self.hidden.* = true;
         }
-        try render.printLine(io, if (resumed)
-            "Composer resumed. /session search shows the active transcript."
-        else
-            "Suspend was not available; draft kept.");
     }
 };
 
@@ -160,6 +187,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .draft_clipboard = prefs.draft_clipboard,
         .draft_copy_on_select = prefs.draft_copy_on_select,
         .composer_job = if (job) |*control| control else null,
+        .external_editor = prefs.external_editor,
         .intent = &intent,
     });
     errdefer a.free(message.text);

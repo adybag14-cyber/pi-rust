@@ -26,6 +26,23 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
 
+test "an external editor is opt-in and trusted projects cannot select it" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    const absolute = if (@import("builtin").os.tag == .windows) "C:\\\\Apps\\\\editor.exe" else "/opt/apps/editor";
+    const document = try std.fmt.allocPrint(t.allocator, "{{\"externalEditor\":\"{s}\"}}", .{absolute});
+    defer t.allocator.free(document);
+    try layerScoped(t.allocator, &s, document, false);
+    try t.expect(s.external_editor == null);
+    try layerScoped(t.allocator, &s, document, true);
+    try t.expect(s.external_editor != null);
+    try layerScoped(t.allocator, &s, "{\"externalEditor\":null}", false);
+    try t.expect(s.external_editor != null);
+    try layerScoped(t.allocator, &s, "{\"externalEditor\":\"editor --wait\"}", true);
+    try t.expect(s.external_editor == null);
+}
+
 test "fullscreen copy on select is profile-owned and uses a strict boolean" {
     const t = std.testing;
     var s: Settings = .{};
@@ -43,6 +60,7 @@ pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
     theme: ?[]const u8 = null,
+    external_editor: ?[]const u8 = null,
     true_color: ?bool = null,
     terminal_progress: bool = false,
     notices: NoticeSettings = .{},
@@ -123,6 +141,7 @@ pub const Settings = struct {
     pub fn deinit(self: *Settings, gpa: Allocator) void {
         if (self.model) |m| gpa.free(m);
         if (self.theme) |n| gpa.free(n);
+        if (self.external_editor) |path| gpa.free(path);
         if (self.session_dir) |d| gpa.free(d);
         if (self.provider) |p| gpa.free(p);
         if (self.tools) |t| gpa.free(t);
@@ -298,6 +317,16 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
             }
         }
     }
+    if (profile_deadline) if (obj.get("externalEditor")) |value| {
+        if (value != .string and value != .null) return error.InvalidExternalEditorSetting;
+        // An unsupported command string never becomes a shell invocation.
+        const name = if (value == .string and @import("../tui/draft_exchange.zig").validProgram(value.string))
+            try gpa.dupe(u8, value.string)
+        else
+            null;
+        if (s.external_editor) |old| gpa.free(old);
+        s.external_editor = name;
+    };
     if (obj.get("theme")) |v| {
         const name = try gpa.dupe(u8, try string(v));
         if (s.theme) |old| gpa.free(old);

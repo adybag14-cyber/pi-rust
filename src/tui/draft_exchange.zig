@@ -141,6 +141,11 @@ pub fn run(a: Allocator, io: Io, profile: []const u8, program: []const u8, origi
         .argv = &.{ program, leaf },
         .cwd = .{ .dir = staged.directory },
         .environ_map = &child_env,
+        // First support editors with their own window and wait semantics.
+        // No child inherits the active composer's interactive byte stream.
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
     });
     defer child.kill(io);
     const term = try child.wait(io);

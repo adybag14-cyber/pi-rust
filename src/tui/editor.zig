@@ -87,6 +87,7 @@ pub const Options = struct {
     draft_clipboard: bool = false,
     draft_copy_on_select: bool = false,
     composer_job: ?*const input.ComposerJob = null,
+    external_editor: ?input.ExternalEditor = null,
     intent: ?*input.Intent = null,
 
     fn suggestionCapacity(self: Options) usize {
@@ -782,7 +783,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.input.newLine" => .literal_newline,
         .@"tui.input.copy" => .copy_selection,
         .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit",
-        .@"app.message.followUp", .@"app.message.dequeue", .@"app.suspend",
+        .@"app.message.followUp", .@"app.message.dequeue", .@"app.suspend", .@"app.editor.external",
         => .ignore, // Routed through physical key paths only when in scope.
     };
 }
@@ -1006,6 +1007,34 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         var shortcut = keys.Key.editorControl(raw);
         const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
         if (!block and !buf.masked and jump == null) if (shortcut) |key| {
+            if (opts.bindings.opensExternalEditor(key) and reader.bufferedLen() == 0) if (opts.external_editor) |choice| {
+                if (opts.composer_job) |control| if (io) |channel| {
+                    if (try control.external(a, channel, choice, buf.bytes.items, opts.software_caret)) |edited| {
+                        if (edited.len <= budget and validDraft(edited)) {
+                            buf.bytes.deinit(a);
+                            buf.bytes = .fromOwnedSlice(edited);
+                            buf.literal = true;
+                            buf.cursor = edited.len;
+                            buf.selection_anchor = null;
+                            buf.preferred_column = null;
+                            buf.recalled = 0;
+                            buf.selected = 0;
+                            buf.suggestions.clearRetainingCapacity();
+                            edits.clear(a);
+                        } else {
+                            a.free(edited);
+                            try render.printLine(channel, "External draft did not fit here; original kept.");
+                        }
+                    }
+                    frame = .{};
+                    if (terminal.viewport(channel)) |size| {
+                        opts.columns = size.columns;
+                        opts.rows = size.rows;
+                    }
+                    try frame.paint(io, &buf, opts, block, false);
+                    continue;
+                };
+            };
             if (opts.bindings.suspends(key)) if (opts.composer_job) |control| if (io) |channel| {
                 // Retain the exact buffer, selection, and caret in memory.
                 try control.pause(channel, opts.software_caret);
@@ -1408,6 +1437,10 @@ test "mapped editing gestures match native draft, history and literal operations
         .{ .@"tui.input.copy", "\x1bOR" }, // Legacy inert F3: no terminal clipboard.
         .{ .@"app.clear", "\x03" },
         .{ .@"app.exit", "\x04" },
+        .{ .@"app.message.followUp", "\x1bOR" },
+        .{ .@"app.message.dequeue", "\x1bOR" },
+        .{ .@"app.suspend", "\x1bOR" },
+        .{ .@"app.editor.external", "\x1bOR" },
     };
     try t.expectEqual(std.meta.tags(keys.Edit).len, translations.len);
     var covered: std.enums.EnumSet(keys.Edit) = .initEmpty();
