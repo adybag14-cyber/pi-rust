@@ -78,6 +78,8 @@ pub const cases = .{
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
+    .{ "test_fullscreen_direct_tree_filters_toggle_back_to_default_without_selecting", directTreeFilterToggles },
+    .{ "test_fullscreen_direct_tree_filters_replace_bindings_and_disable_cleanly", directTreeFilterBindings },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
@@ -639,6 +641,111 @@ fn treeFilterKeys(ctx: *Case) !void {
     try std.testing.expect(std.mem.count(u8, filtered, "users Filter:") >= 2);
     try Case.absent(filtered, "Branch selected.");
     try std.testing.expectEqualStrings(fixture, try ctx.read("tree-keys.jsonl"));
+}
+
+const direct_tree_fixture_file = "direct-tree-filters.jsonl";
+const direct_tree_fixture =
+    \\{"type":"header","id":"tree-df","cwd":".","tipId":"a2","next_seq":8}
+    \\{"type":"message","id":"u1","parentId":null,"role":"user","content":"probe root"}
+    \\{"type":"message","id":"a1","parentId":"u1","role":"assistant","content":"probe labeled","piZigLabel":"kept"}
+    \\{"type":"message","id":"t1","parentId":"a1","role":"tool","content":"probe tool","toolCallId":"owned"}
+    \\{"type":"message","id":"c1","parentId":"a1","role":"custom","content":"SYNTHETIC-HIDDEN-TREE-MARKER","customType":"owned","display":false}
+    \\{"type":"message","id":"e1","parentId":"a1","role":"assistant","content":"","piZigLabel":"probe empty"}
+    \\{"type":"message","id":"u2","parentId":"t1","role":"user","content":"other user"}
+    \\{"type":"message","id":"a2","parentId":"u2","role":"assistant","content":"active reply"}
+    \\
+;
+
+fn prepareDirectTreeFixture(ctx: *Case) !void {
+    try ctx.write(direct_tree_fixture_file, direct_tree_fixture);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+}
+
+fn expectDirectTreeReadOnly(ctx: *Case, output: []const u8) !void {
+    try Case.contains(output, "session id=tree-df");
+    try Case.contains(output, "tip=a2");
+    try Case.absent(output, "Branch selected.");
+    try Case.absent(output, "SYNTHETIC-HIDDEN-TREE-MARKER");
+    try std.testing.expectEqualStrings(direct_tree_fixture, try ctx.read(direct_tree_fixture_file));
+}
+
+fn directTreeFilterToggles(ctx: *Case) !void {
+    try prepareDirectTreeFixture(ctx);
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = direct_tree_fixture_file,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "probe" },
+            .{ .wait_for = .{ .saw = "[1/4] all Filter: probe" }, .keys = "\x14" },
+            .{ .wait_for = .{ .saw = "[1/2] no_tools Filter: probe" }, .keys = "\x14" },
+            .{ .wait_for = .{ .saw = "[1/3] default Filter: probe" }, .keys = "\x0c" },
+            .{ .wait_for = .{ .saw = "[1/1] labeled Filter: probe" }, .keys = "\x0c" },
+            .{ .wait_for = .{ .saw = "default Filter: probe" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[1/5] default Filter:" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-df" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "[1/2] no_tools Filter: probe");
+    try Case.contains(output, "[1/1] labeled Filter: probe");
+    try Case.contains(output, "[1/5] default Filter:");
+    try Case.absent(output, "users Filter:");
+    try expectDirectTreeReadOnly(ctx, output);
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+}
+
+fn directTreeFilterBindings(ctx: *Case) !void {
+    try prepareDirectTreeFixture(ctx);
+    try ctx.write("direct-tree-keys.json",
+        \\{"app.tree.filter.noTools":["f2","f3"],"app.tree.filter.labeledOnly":["f5","f6"],"pi.help":"f2"}
+    );
+    try ctx.write("direct-tree-disabled.json",
+        \\{"app.tree.filter.noTools":[],"app.tree.filter.labeledOnly":[]}
+    );
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+    const remapped = try checkTerm(try terminal.run(ctx, .{
+        .session = direct_tree_fixture_file,
+        .fixture_url = address,
+        .flags = &.{ "--keybindings", "direct-tree-keys.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x14\x0c\x1b[200~f2 f5\r/quit\r\x1b[201~probe" },
+            .{ .wait_for = .{ .saw = "[1/4] all Filter: probe" }, .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "[1/2] no_tools Filter: probe" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "[1/3] default Filter: probe" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[1/1] labeled Filter: probe" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "default Filter: probe" }, .keys = "\x03\x1b[12~" },
+            .{ .wait_for = .{ .saw = "/session [models|history|browse|usage]" }, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-df" }, .keys = "/quit\r" },
+        },
+    }));
+    try expectDirectTreeReadOnly(ctx, remapped);
+
+    const disabled = try checkTerm(try terminal.run(ctx, .{
+        .session = direct_tree_fixture_file,
+        .fixture_url = address,
+        .flags = &.{ "--keybindings", "direct-tree-disabled.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x14\x0c\x1b[12~\x1b[17~probe" },
+            .{ .wait_for = .{ .saw = "[1/4] all Filter: probe" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[1/7] all Filter:" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-df" }, .keys = "/quit\r" },
+        },
+    }));
+    for ([_][]const u8{ "no_tools Filter:", "labeled Filter:", "default Filter:", "users Filter:" }) |marker|
+        try Case.absent(disabled, marker);
+    try expectDirectTreeReadOnly(ctx, disabled);
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
 }
 
 fn treeLabelTimes(ctx: *Case) !void {

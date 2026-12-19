@@ -216,6 +216,8 @@ const Menu = struct {
     mode: Filter = .all,
     initial_mode: Filter = .all,
     configured_tree: bool = false,
+    direct_tree_filter_toggles: bool = false,
+    direct_tree_filter_active: bool = false,
     show_label_times: bool = false,
     checked: ?[]bool = null,
     order: ?[]usize = null,
@@ -279,7 +281,8 @@ const Menu = struct {
             if (i < hidden_until) continue;
             // Search the entire transcript, including collapsed branches.
             if (self.tree) |nodes| {
-                if (!self.mode.includes(nodes[i], self.configured_tree)) continue;
+                const strict_rows = self.configured_tree or self.direct_tree_filter_active;
+                if (!self.mode.includes(nodes[i], strict_rows)) continue;
                 if (self.len == 0 and self.canFold() and nodes[i].folded) hidden_until = nodes[i].end;
             }
             if (self.saved) |rows| if (self.named_only and !rows[i].named) continue;
@@ -358,9 +361,18 @@ const Menu = struct {
     }
 
     fn filterTree(self: *Menu, mode: Filter) void {
-        if (self.tree == null) return;
+        self.applyTreeFilter(mode, false);
+    }
+
+    fn applyTreeFilter(self: *Menu, mode: Filter, direct: bool) void {
+        const nodes = self.tree orelse return;
         const row = if (self.count > 0) self.matches[self.pos] else 0;
+        if (direct) {
+            // These two explicit tree toggles expand only the current view.
+            for (nodes) |*node| node.folded = false;
+        }
         self.mode = mode;
+        self.direct_tree_filter_active = direct;
         self.filter();
         // Keep the original row when possible, otherwise move to the
         // nearest remaining row at or after it (or the new last row).
@@ -568,6 +580,17 @@ const Menu = struct {
                     return true;
                 },
                 else => {},
+            }
+            if (self.direct_tree_filter_toggles) {
+                const target: ?Filter = switch (action) {
+                    .@"app.tree.filter.noTools" => .no_tools,
+                    .@"app.tree.filter.labeledOnly" => .labeled,
+                    else => null,
+                };
+                if (target) |mode| {
+                    self.applyTreeFilter(if (self.mode == mode) .default else mode, true);
+                    return true;
+                }
             }
             const mode: ?Filter = switch (action) {
                 .@"app.tree.filter.default" => .default,
@@ -787,6 +810,7 @@ const Menu = struct {
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
         self.mode = self.initial_mode;
+        self.direct_tree_filter_active = false;
         self.named_only = false;
         self.show_paths = false;
         self.show_label_times = false;
@@ -1013,6 +1037,7 @@ pub const PickerKeys = struct {
     startup_save: ?StartupSaveGesture = null,
     tree_copy: ?TreeCopyGesture = null,
     tree: keymap.TreeBindings = .{},
+    direct_tree_filter_toggles: bool = false,
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -1043,6 +1068,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .tree_with_filter => |selection| selection.nodes,
         else => null,
     };
+    if (bindings.direct_tree_filter_toggles and tree == null) return error.InvalidPickerSelection;
     if (bindings.tree_copy) |copy| {
         if (tree == null) return error.InvalidPickerSelection;
         copy.selected.* = false;
@@ -1107,6 +1133,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .saved = saved,
         .resume_keys = if (layout == .saved) layout.saved.keys else .{},
         .tree_keys = bindings.tree,
+        .direct_tree_filter_toggles = bindings.direct_tree_filter_toggles,
         .editable_tree = bindings.editable_tree,
         .picker_moves = bindings.moves,
         .transcript_moves = bindings.transcript,
@@ -1168,6 +1195,68 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     restore = false;
     try render.writeAll(io, "\n");
     return choice;
+}
+
+test "native direct tree filters reset folds toggle to default and keep original rows" {
+    const t = std.testing;
+    const labels = [_][]const u8{ "root", "tool", "labeled", "metadata", "empty", "user", "active" };
+    const original = [_]Node{
+        .{ .parent = null, .end = 6, .folded = true, .user_turn = true },
+        .{ .parent = 0, .end = 2, .tool_result = true },
+        .{ .parent = 0, .end = 3, .labeled = true },
+        .{ .parent = 0, .end = 4, .bookkeeping = true },
+        .{ .parent = 0, .end = 5, .labeled = true, .empty_assistant = true },
+        .{ .parent = 0, .end = 6, .user_turn = true },
+        .{ .parent = null, .end = 7 },
+    };
+    var nodes = original;
+    var matches: [labels.len]usize = undefined;
+    var menu: Menu = .{ .labels = &labels, .matches = &matches, .tree = &nodes, .direct_tree_filter_toggles = true };
+    menu.filter();
+    try t.expectEqualSlices(usize, &.{ 0, 6 }, menu.matches[0..menu.count]);
+
+    try t.expect(menu.treeShortcut(.@"ctrl+t"));
+    try t.expectEqual(Filter.no_tools, menu.mode);
+    try t.expectEqualSlices(usize, &.{ 0, 2, 5, 6 }, menu.matches[0..menu.count]);
+    menu.pos = 1; // The original labeled row, not its filtered index.
+    try t.expect(menu.treeShortcut(.@"ctrl+t"));
+    try t.expectEqual(Filter.default, menu.mode);
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 5, 6 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 2), menu.matches[menu.pos]);
+
+    nodes[0].folded = true;
+    try t.expect(menu.treeShortcut(.@"ctrl+l"));
+    try t.expectEqual(Filter.labeled, menu.mode);
+    try t.expectEqualSlices(usize, &.{2}, menu.matches[0..menu.count]);
+    try t.expect(menu.treeShortcut(.@"ctrl+l"));
+    try t.expectEqual(Filter.default, menu.mode);
+    try t.expectEqualSlices(usize, &.{ 0, 1, 2, 5, 6 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 2), menu.matches[menu.pos]);
+    for (nodes, original) |row, prior| {
+        var expected = prior;
+        expected.folded = false;
+        try t.expectEqualDeep(expected, row);
+    }
+
+    // Existing direct User Only is not one of the two pinned toggles.
+    try t.expect(menu.treeShortcut(.@"ctrl+u"));
+    try t.expectEqual(Filter.users, menu.mode);
+    try t.expect(!menu.direct_tree_filter_active);
+    try t.expect(menu.treeShortcut(.@"ctrl+u"));
+    try t.expectEqual(Filter.users, menu.mode);
+
+    var legacy_nodes = original;
+    var legacy_matches: [labels.len]usize = undefined;
+    var legacy: Menu = .{ .labels = &labels, .matches = &legacy_matches, .tree = &legacy_nodes };
+    legacy.filter();
+    try t.expect(legacy.treeShortcut(.@"ctrl+l"));
+    try t.expect(legacy.treeShortcut(.@"ctrl+l"));
+    try t.expectEqual(Filter.labeled, legacy.mode);
+    try t.expect(legacy_nodes[0].folded);
+
+    var flat: Menu = .{ .labels = &labels, .matches = &legacy_matches };
+    try t.expect(!flat.treeShortcut(.@"ctrl+t"));
+    try t.expect(!flat.treeShortcut(.@"ctrl+l"));
 }
 
 test "label timestamps use validated display-only UTC text and fit narrow views" {

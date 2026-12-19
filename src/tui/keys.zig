@@ -1408,6 +1408,51 @@ test "resume shortcuts override defaults only in their own menu and preserve pro
     ));
 }
 
+test "direct tree filter bindings replace defaults without changing User Only or other views" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ordinary = try Bindings.parse(a, "{}");
+    try t.expectEqual(TreeAction.@"app.tree.filter.noTools", ordinary.tree_keys.get(.@"ctrl+t").?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.labeledOnly", ordinary.tree_keys.get(.@"ctrl+l").?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.userOnly", ordinary.tree_keys.get(.@"ctrl+u").?);
+
+    const single = try Bindings.parse(a,
+        \\{"app.tree.filter.noTools":"f2","app.tree.filter.labeledOnly":"f5"}
+    );
+    try t.expectEqual(TreeAction.@"app.tree.filter.noTools", single.tree_keys.get(.f2).?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.labeledOnly", single.tree_keys.get(.f5).?);
+    try t.expect(single.tree_keys.get(.@"ctrl+t") == null);
+    try t.expect(single.tree_keys.get(.@"ctrl+l") == null);
+
+    const remapped = try Bindings.parse(a,
+        \\{"app.tree.filter.noTools":["f2","f3"],"app.tree.filter.labeledOnly":["f5","f6"],"pi.help":"f2"}
+    );
+    try t.expectEqual(TreeAction.@"app.tree.filter.noTools", remapped.tree_keys.get(.f2).?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.noTools", remapped.tree_keys.get(.f3).?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.labeledOnly", remapped.tree_keys.get(.f5).?);
+    try t.expectEqual(TreeAction.@"app.tree.filter.labeledOnly", remapped.tree_keys.get(.f6).?);
+    try t.expect(remapped.tree_keys.get(.@"ctrl+t") == null);
+    try t.expect(remapped.tree_keys.get(.@"ctrl+l") == null);
+    try t.expectEqual(TreeAction.@"app.tree.filter.userOnly", remapped.tree_keys.get(.@"ctrl+u").?);
+    try t.expectEqualStrings("/help", remapped.lookup(.f2).?);
+    try t.expect(remapped.resume_keys.get(.f2) == null);
+
+    const disabled = try Bindings.parse(a,
+        \\{"app.tree.filter.noTools":[],"app.tree.filter.labeledOnly":[]}
+    );
+    try t.expect(disabled.tree_keys.get(.@"ctrl+t") == null);
+    try t.expect(disabled.tree_keys.get(.@"ctrl+l") == null);
+    try t.expectEqual(TreeAction.@"app.tree.filter.userOnly", disabled.tree_keys.get(.@"ctrl+u").?);
+    try t.expectError(error.DuplicateTreeFilterKey, Bindings.parse(a,
+        \\{"app.tree.filter.noTools":"f2","app.tree.filter.labeledOnly":"f2"}
+    ));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+        \\{"app.tree.filter.noTools":"ctrl+c"}
+    ));
+}
+
 test "keymap editing changes only named non-executable actions and cannot mask cancel" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
