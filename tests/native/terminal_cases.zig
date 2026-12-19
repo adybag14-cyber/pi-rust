@@ -2122,8 +2122,9 @@ fn reportCollectedReportEndingMismatch(
     std.debug.print(
         "report-pad-ending scenario={d} row={d} lf=0 crlf=0 body={d} left={} suffix={} before={d} after0={d} after1={d}\n",
         .{
-            @intFromEnum(witness.scenario), @intFromEnum(witness.row), @intFromEnum(body),
-            left_matches, suffix_matches, @intFromEnum(before), @intFromEnum(after_first), @intFromEnum(after_second),
+            @intFromEnum(witness.scenario), @intFromEnum(witness.row),  @intFromEnum(body),
+            left_matches,                   suffix_matches,             @intFromEnum(before),
+            @intFromEnum(after_first),      @intFromEnum(after_second),
         },
     );
 }
