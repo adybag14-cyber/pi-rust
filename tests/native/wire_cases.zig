@@ -311,7 +311,7 @@ fn visibleForkReads(ctx: *Case) !void {
 
     const empty_fixture = "visible-fork-empty-root.jsonl";
     const empty_source =
-        \\{"type":"header","id":"visible-fork-empty-root","cwd":".","tipId":null}
+        \\{"type":"header","id":"visible-fork-empty-root","cwd":".","tipId":{"emptyRoot":true}}
         \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"stored outside active root"}
         \\
     ;
