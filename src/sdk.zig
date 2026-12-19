@@ -3511,6 +3511,23 @@ test "trusted session markers follow only committed native changes" {
             }
         }
     };
+    const QueueWitness = struct {
+        session: *AgentSession,
+        assistant_callbacks: usize = 0,
+        failure: ?anyerror = null,
+
+        const draft_text = "pending fictional input";
+
+        fn receive(context: ?*anyopaque, event: Event) void {
+            if (event.kind != .assistant) return;
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.assistant_callbacks += 1;
+            if (self.assistant_callbacks != 1) return;
+            self.session.steer(draft_text) catch |reason| {
+                self.failure = reason;
+            };
+        }
+    };
     var temp = t.tmpDir(.{});
     defer temp.cleanup();
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -3523,6 +3540,7 @@ test "trusted session markers follow only committed native changes" {
         .id = "literal.jsonl",
         .model = "offline",
         .directory = dir,
+        .max_turns = 1,
         .native_extension = .{
             .id = "owned.fixture",
             .manifest = "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
@@ -3541,13 +3559,36 @@ test "trusted session markers follow only committed native changes" {
         try t.expectError(error.InvalidSessionName, live.setSessionName("bad\x1b"));
         try live.setSessionName("Fictional dispatch");
         try live.setSessionName("Fictional dispatch");
-        try live.steer("pending fictional input");
+        try t.expectError(error.TurnAlreadyFinished, live.steer(QueueWitness.draft_text));
+        try t.expectEqual(@as(usize, 0), live.pending());
+
+        // Queue during the actual public assistant callback. The one-turn
+        // limit leaves the draft pending rather than delivering it as history.
+        var witness: QueueWitness = .{ .session = &live };
+        var first = try live.prompt("first request", .{ .context = &witness, .receive = QueueWitness.receive });
+        defer first.deinit(a);
+        if (witness.failure) |reason| return reason;
+        try t.expectEqual(@as(usize, 1), witness.assistant_callbacks);
+        try t.expect(first.hit_turn_limit);
+        try t.expectEqualStrings("first", first.final_text);
+        try t.expectEqual(@as(usize, 2), try live.getEntryCount());
+        try t.expectEqual(@as(usize, 1), live.pending());
+        var pending = try live.getQueue(a);
+        defer pending.deinit();
+        try t.expectEqual(@as(usize, 1), pending.steering.len);
+        try t.expectEqualStrings(QueueWitness.draft_text, pending.steering[0]);
+        try t.expectEqual(@as(usize, 0), pending.follow_up.len);
+
         try t.expectError(error.PendingMessages, live.cloneSession());
+        try t.expectEqual(@as(usize, 1), live.pending());
         try live.clearQueue();
-        for ([_][]const u8{ "first request", "second request" }) |prompt| {
-            var answer = try live.prompt(prompt, null);
-            answer.deinit(a);
-        }
+        try t.expectEqual(@as(usize, 0), live.pending());
+
+        var second = try live.prompt("second request", null);
+        defer second.deinit(a);
+        try t.expect(!second.hit_turn_limit);
+        try t.expectEqualStrings("second", second.final_text);
+        try t.expectEqual(@as(usize, 2), mock.index);
         try t.expectError(error.UnknownEntry, live.selectLeaf("missing"));
         try live.selectLeaf("m2");
         try live.selectLeaf("m2");
