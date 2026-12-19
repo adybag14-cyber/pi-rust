@@ -46,6 +46,7 @@ pub const cases = .{
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
+    .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -2249,6 +2250,29 @@ fn conversationPresets(ctx: *Case) !void {
     try std.testing.expect(budget.get("enabled").?.bool);
     try std.testing.expectEqual(@as(i64, 32768), budget.get("contextWindow").?.integer);
     try std.testing.expectEqual(@as(i64, 8192), budget.get("reserveTokens").?.integer);
+}
+
+fn heldFollowUps(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json", "{\"app.message.followUp\":\"f9\",\"app.message.dequeue\":\"f10\"}");
+    try ctx.answers(&.{ "first dispatch reply", "restored review reply" });
+    const archive = "follow-up-review.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "first-held\x1b[20~" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "/tree\x1b[20~" },
+            .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "/follow-up send\r" },
+            .{ .wait_for = .{ .saw = "first dispatch reply" }, .keys = "\x1b[21~" },
+            .{ .wait_for = .{ .saw = "| /tree" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "restored review reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
+    try Case.contains(output, "Recovered follow-up draft for review.");
+    try ctx.expectUsers(archive, &.{ "first-held", "/tree" });
 }
 
 fn modelThinkingAndTheme(ctx: *Case) !void {

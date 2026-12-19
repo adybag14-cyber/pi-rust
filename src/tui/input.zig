@@ -16,9 +16,12 @@ pub const start = "\x1b[200~";
 pub const end = "\x1b[201~";
 const limit = 8 * 1024 * 1024;
 
+pub const Intent = enum { submit, hold_follow_up, restore_follow_up };
+
 pub const Message = struct {
     text: []u8,
     literal: bool,
+    intent: Intent = .submit,
 };
 
 pub fn line(reader: *Io.Reader, a: Allocator) ![]u8 {
@@ -80,6 +83,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     const padding = editor.horizontalPadding(keyboard.columns, prefs.editor_padding_x);
     try render.writeAll(io, "   "[0..padding]);
     try render.prompt(io);
+    var intent: Intent = .submit;
     const message = try readBounded(reader, a, io, limit, .{
         .history = history,
         .bindings = bindings,
@@ -95,6 +99,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .clear_on_shrink = prefs.clear_on_shrink,
         .escape_timeout_ms = prefs.escape_timeout_ms,
         .draft_clipboard = prefs.draft_clipboard,
+        .intent = &intent,
     });
     errdefer a.free(message.text);
     if (cursor_hidden) {
@@ -103,7 +108,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     }
     try keyboard.restore();
     restore = false;
-    try history.remember(a, message);
+    if (message.intent == .submit) try history.remember(a, message);
     return message;
 }
 
@@ -132,6 +137,12 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?edi
             else => return err,
         };
         defer a.free(raw);
+        if (opts) |configuration| if (configuration.intent) |received| {
+            if (received.* != .submit) {
+                if (block or open or !first or !editor.validDraft(raw)) return error.InvalidInput;
+                return .{ .text = try a.dupe(u8, raw), .literal = true, .intent = received.* };
+            }
+        };
         if (!block and !open and std.mem.eql(u8, std.mem.trim(u8, raw, " \t"), "/paste")) {
             block = true;
             if (io) |channel| try render.printLine(channel, "Paste mode: enter /send on a line by itself or /cancel to discard.");

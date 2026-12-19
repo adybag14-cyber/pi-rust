@@ -85,6 +85,7 @@ pub const Options = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    intent: ?*input.Intent = null,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -778,7 +779,9 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.editor.undo" => .undo,
         .@"tui.input.newLine" => .literal_newline,
         .@"tui.input.copy" => .copy_selection,
-        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit" => .ignore, // Routed through physical key paths only when in scope.
+        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit",
+        .@"app.message.followUp", .@"app.message.dequeue",
+        => .ignore, // Routed through physical key paths only when in scope.
     };
 }
 
@@ -1011,6 +1014,20 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                     if (gesture == .@"tui.input.submit" and jump == null and buf.bytes.items.len != 0) break :logical '\r';
                     if (gesture == .@"app.clear" and jump == null and buf.bytes.items.len != 0) break :logical 0x03;
                     if (gesture == .@"app.exit" and jump == null and buf.bytes.items.len == 0) break :logical 0x04;
+                    if (opts.intent) |received| {
+                        if (jump == null and buf.suggestions.items.len == 0) {
+                            if (gesture == .@"app.message.followUp" and buf.bytes.items.len != 0 and
+                                std.mem.trim(u8, buf.bytes.items, " \t\r\n").len != 0 and validDraft(buf.bytes.items))
+                            {
+                                received.* = .hold_follow_up;
+                                break :logical '\r';
+                            }
+                            if (gesture == .@"app.message.dequeue" and buf.bytes.items.len == 0) {
+                                received.* = .restore_follow_up;
+                                break :logical '\r';
+                            }
+                        }
+                    }
                 }
             }
             break :logical raw;

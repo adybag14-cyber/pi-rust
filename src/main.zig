@@ -819,6 +819,8 @@ fn start(init: std.process.Init) !void {
 
     var next_draft: ?[]u8 = null;
     defer if (next_draft) |draft| gpa.free(draft);
+    var follow_up_drafts: coding.followup_drafts.Queue = .{};
+    defer follow_up_drafts.deinit(gpa);
     var history: tui.editor.History = .{};
     defer history.clear(gpa);
     var command_names: [coding.resources.builtins.len + coding.resources.max_commands][]const u8 = undefined;
@@ -836,6 +838,8 @@ fn start(init: std.process.Init) !void {
             const active = try agent_cfg.contextUsage(gpa, sess);
             try tui.render.sessionUsage(io, active, sess.usageTotals());
         }
+        if (follow_up_drafts.sync(gpa, sess.id, sess.tip_id))
+            try tui.render.printLine(io, "Held follow-up drafts cleared because the active conversation changed.");
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
@@ -848,8 +852,48 @@ fn start(init: std.process.Init) !void {
             else => return err,
         };
         defer gpa.free(input.text);
+        switch (input.intent) {
+            .submit => {},
+            .hold_follow_up => {
+                follow_up_drafts.stage(gpa, input.text, sess.id, sess.tip_id) catch |err| switch (err) {
+                    error.FollowUpDraftQueueFull, error.InvalidFollowUpDraft, error.FollowUpDraftContextChanged => {
+                        next_draft = try gpa.dupe(u8, input.text);
+                        try tui.render.printLine(io, "Follow-up draft was not queued; it is back in the editor for review.");
+                        continue;
+                    },
+                    else => return err,
+                };
+                try tui.render.printLine(io, "Follow-up draft held locally; not sent.");
+                continue;
+            },
+            .restore_follow_up => {
+                next_draft = follow_up_drafts.take(gpa, true);
+                try tui.render.printLine(io, if (next_draft != null)
+                    "Recovered follow-up draft for review."
+                else
+                    "No follow-up draft is queued.");
+                continue;
+            },
+        }
         const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
+        const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+        if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/follow-up")) {
+            if (fullscreen and std.mem.eql(u8, std.mem.trim(u8, trimmed[command_end..], " \t"), "send")) {
+                if (follow_up_drafts.take(gpa, false)) |held| {
+                    defer gpa.free(held);
+                    // The held text is data; never reparse a slash command
+                    // or automatically replay an attempted provider message.
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
+                    try store.save(io);
+                    try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
+                } else try tui.render.printLine(io, "No follow-up draft is queued.");
+            } else if (fullscreen and command_end == trimmed.len) {
+                var label: [112]u8 = undefined;
+                try tui.render.printLine(io, try std.fmt.bufPrint(&label, "{d} follow-up drafts held; use /follow-up send to send the oldest.", .{follow_up_drafts.len()}));
+            } else try tui.render.printLine(io, "Use /follow-up send in fullscreen to send one held draft.");
+            continue;
+        }
 
         const expanded = if (input.literal) null else snapshot.expand(gpa, trimmed, model orelse "", vendor) catch |err| {
             try tui.render.printLine(io, @errorName(err));

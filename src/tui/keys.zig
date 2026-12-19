@@ -359,6 +359,8 @@ pub const Edit = enum {
     @"tui.input.copy",
     @"app.clear",
     @"app.exit",
+    @"app.message.followUp",
+    @"app.message.dequeue",
 };
 
 const keys = std.meta.tags(Key);
@@ -1312,7 +1314,9 @@ test "keymap editing changes only named non-executable actions and cannot mask c
 
 fn isScopedComposerGesture(action: Edit) bool {
     return switch (action) {
-        .@"tui.input.tab", .@"tui.input.submit", .@"tui.input.copy", .@"app.clear", .@"app.exit" => true,
+        .@"tui.input.tab", .@"tui.input.submit", .@"tui.input.copy", .@"app.clear", .@"app.exit",
+        .@"app.message.followUp", .@"app.message.dequeue",
+        => true,
         else => false,
     };
 }
