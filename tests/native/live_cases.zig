@@ -446,9 +446,9 @@ fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome) !void {
     defer endpoint.destroy();
     var live: Live = undefined;
     try start(&live, ctx, url, &.{
-        "--stream", "--no-session", "--no-tools", "--retries", "1",
-        "--retry-delay-ms", if (outcome == .recovered) "10" else "10000",
-        "--pi-wire-deltas", "--rpc-settled-events", "--pi-retry-attempt-events", "--pi-all-request-retry-events",
+        "--stream",                      "--no-session",                               "--no-tools",       "--retries",            "1",
+        "--retry-delay-ms",              if (outcome == .recovered) "10" else "10000", "--pi-wire-deltas", "--rpc-settled-events", "--pi-retry-attempt-events",
+        "--pi-all-request-retry-events",
     });
     defer live.release();
     defer gate.release();
