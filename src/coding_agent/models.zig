@@ -261,8 +261,6 @@ pub const Catalog = struct {
             .provider = model.provider.name(),
             .id = model.id,
             .name = model.display,
-            .input = if (model.provider == .deepseek) &.{"text"} else null,
-            .reasoning = if (model.provider == .deepseek) false else null,
         });
         // Preserve the native preset order and older explicit defaults,
         // then append all additional chat IDs from the pinned Pi release.
@@ -278,6 +276,14 @@ pub const Catalog = struct {
                 entry.* = model;
                 break;
             } else try list.append(arena, model);
+        }
+        for (list.items) |*model| {
+            const provider = ai.Provider.fromString(model.provider) orelse continue;
+            if (!provider.scopedText()) continue;
+            model.api = if (provider.scopedTextResponses()) "openai-responses" else "openai-completions";
+            model.input = &.{"text"};
+            model.reasoning = false;
+            model.thinkingLevelMap = null;
         }
         if (source) |raw| {
             try @import("../ai/wire.zig").checkJson(arena, raw);

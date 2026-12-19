@@ -13,6 +13,7 @@ const not = Case.absent;
 
 pub const cases = .{
     .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
+    .{ "test_scoped_model_listing_shows_local_text_limits_without_rewriting_custom_aliases", scopedCapabilityListing },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
     .{ "test_per_model_local_defaults_are_bounded_and_trust_gated", perModelDefaults },
     .{ "test_rpc_opt_in_thinking_state_events_follow_actual_changes", thinkingStateEvents },
@@ -91,6 +92,42 @@ fn explanation(ctx: *Case) !void {
     try expect((try fixture.finish()).len == 0);
     try expect(!(try ctx.exists("sessions")));
     try expect(!(try ctx.exists("agent")));
+}
+
+fn scopedCapabilityListing(ctx: *Case) !void {
+    const providers = [_][]const u8{ "deepseek", "xai", "openrouter", "huggingface", "xiaomi", "minimax" };
+    for (providers) |provider| {
+        const output = try ctx.pi(&.{ "--list-models", "--mode", "json", "--provider", provider }, .{ .mock = false });
+        const rows = try ctx.jsonLines(output.stdout);
+        try expect(rows.len > 0);
+        for (rows) |row| {
+            try eql(provider, try text(row, "provider"));
+            const api: []const u8 = if (std.mem.eql(u8, provider, "xai")) "openai-responses" else "openai-completions";
+            try eql(api, try text(row, "api"));
+            try expect(!try truth(row, "reasoning"));
+            const input = (try field(row, "input")).array.items;
+            try expect(input.len == 1);
+            try eql("text", input[0].string);
+            try expect(row.object.get("thinkingLevelMap") == null);
+        }
+    }
+
+    var fixture: Endpoint = undefined;
+    const address = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const raw = try serialize(ctx, .{ .providers = .{ .minimax = .{
+        .api = "openai-responses",
+        .baseUrl = address,
+        .models = &.{.{ .id = "local-capability-fixture", .input = &.{ "text", "image" }, .reasoning = true }},
+    } } });
+    try ctx.write("scoped-listing-fixture.json", raw);
+    const output = try ctx.pi(&.{ "--list-models", "--mode", "json", "--provider", "minimax", "--models-file", "scoped-listing-fixture.json" }, .{ .mock = false });
+    const rows = try ctx.jsonLines(output.stdout);
+    try expect(rows.len == 1);
+    try ctx.expectJson("{\"provider\":\"minimax\",\"id\":\"local-capability-fixture\",\"api\":\"openai-responses\",\"input\":[\"text\",\"image\"],\"reasoning\":true,\"catalogSource\":\"local\"}", rows[0]);
+    try not(output.stdout, address);
+    try not(output.stderr, address);
+    try expect((try fixture.finish()).len == 0);
 }
 
 fn patterns(ctx: *Case) !void {
