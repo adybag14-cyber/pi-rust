@@ -84,6 +84,14 @@ pub fn choiceLabel(a: Allocator, value: Choice) ![]const u8 {
 }
 
 pub fn spec(field: Field) Spec {
+    // A runtime anonymous array in a switch arm would make choices point into
+    // this call's stack. Materialize every descriptor before any menu can use it.
+    return switch (field) {
+        inline else => |tag| comptime fieldSpec(tag),
+    };
+}
+
+fn fieldSpec(comptime field: Field) Spec {
     return switch (field) {
         .quiet_startup => .{ .label = "Startup detail", .key = "quietStartup", .choices = &.{ .{ .label = "Full", .value = .{ .bool = false } }, text("Header only", "header"), .{ .label = "Quiet", .value = .{ .bool = true } }, inherit } },
         .terminal_mode => .{ .label = "Startup terminal mode", .key = "tuiMode", .choices = &.{ text("Regular", "regular"), text("Fullscreen", "fullscreen"), inherit } },
@@ -521,6 +529,20 @@ test "profile presets support full numeric ranges and reflect the saved value wi
     const cleared = try Snapshot.open(a, io, root);
     try t.expectEqual(@as(usize, 0), try cleared.currentChoice(a, .wheel));
     try t.expect((try parse(a, cleared.original.?)).object.get("fullscreenWheelScrollLines") == null);
+}
+
+test "preset choice slices survive looking up other settings" {
+    const t = std.testing;
+    const fields = [_]Field{ .steer_policy, .follow_up_policy, .compaction_reserve };
+    var held: [fields.len]Spec = undefined;
+    for (fields, &held) |field, *slot| slot.* = spec(field);
+    for (display_fields) |field| try t.expect(spec(field).choices.len != 0);
+    try t.expectEqualStrings("One at a time", held[0].choices[1].label);
+    try t.expectEqualStrings("one-at-a-time", held[0].choices[1].value.?.string);
+    try t.expectEqualStrings("All pending", held[1].choices[2].label);
+    try t.expectEqualStrings("all", held[1].choices[2].value.?.string);
+    try t.expectEqualStrings("8,192 tokens", held[2].choices[3].label);
+    try t.expectEqual(@as(i64, 8192), held[2].choices[3].value.?.integer);
 }
 
 test "explicit profile conversation presets preserve queue and compaction policy boundaries" {
