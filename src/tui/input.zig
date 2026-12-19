@@ -67,10 +67,64 @@ pub const DraftPreferences = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    fullscreen_ownership: ?FullscreenOwnership = null,
+};
+
+/// Supplied only by the actual fullscreen REPL. These bits keep its outer
+/// cleanup from writing to a terminal Pi no longer owns after a resume.
+pub const FullscreenOwnership = struct {
+    screen: *bool,
+    paste: *bool,
+};
+
+pub const ComposerJob = struct {
+    ownership: FullscreenOwnership,
+    keyboard: *Keyboard,
+    raw: *bool,
+    hidden: *bool,
+
+    pub fn pause(self: ComposerJob, io: Io, software_caret: bool) !void {
+        const terminal = @import("terminal.zig");
+        if (!terminal.canSuspendComposer()) {
+            try render.writeAll(io, "\r\n");
+            try render.printLine(io, if (@import("builtin").os.tag == .windows)
+                "Suspend is unavailable on Windows; draft kept."
+            else
+                "Suspend needs a separate foreground job; draft kept.");
+            return;
+        }
+        if (!self.ownership.screen.* or !self.ownership.paste.* or !self.raw.*)
+            return error.TerminalForegroundLost;
+        try self.keyboard.restore();
+        self.raw.* = false;
+        try render.writeAll(io, "\x1b[?25h");
+        self.hidden.* = false;
+        try render.writeAll(io, disable_paste);
+        self.ownership.paste.* = false;
+        try render.writeAll(io, "\x1b[?1049l");
+        self.ownership.screen.* = false;
+        const resumed = terminal.suspendComposer();
+        // A shell's background continuation does not grant terminal I/O.
+        if (!terminal.canSuspendComposer()) return error.TerminalForegroundLost;
+        self.keyboard.* = Keyboard.enter(io) orelse return error.TerminalRestoreFailed;
+        self.raw.* = true;
+        try render.writeAll(io, "\x1b[?1049h\x1b[H");
+        self.ownership.screen.* = true;
+        try render.writeAll(io, enable_paste);
+        self.ownership.paste.* = true;
+        if (software_caret) {
+            try render.writeAll(io, "\x1b[?25l");
+            self.hidden.* = true;
+        }
+        try render.printLine(io, if (resumed)
+            "Composer resumed. /session search shows the active transcript."
+        else
+            "Suspend was not available; draft kept.");
+    }
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
-    const keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
+    var keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
         if (initial_literal != null) try render.printLine(io, "Cannot edit here; no draft was sent.");
         try render.prompt(io);
         return read(reader, a, io);
@@ -84,6 +138,10 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     try render.writeAll(io, "   "[0..padding]);
     try render.prompt(io);
     var intent: Intent = .submit;
+    const job: ?ComposerJob = if (prefs.fullscreen_ownership) |ownership|
+        .{ .ownership = ownership, .keyboard = &keyboard, .raw = &restore, .hidden = &cursor_hidden }
+    else
+        null;
     const message = try readBounded(reader, a, io, limit, .{
         .history = history,
         .bindings = bindings,
@@ -99,6 +157,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .clear_on_shrink = prefs.clear_on_shrink,
         .escape_timeout_ms = prefs.escape_timeout_ms,
         .draft_clipboard = prefs.draft_clipboard,
+        .composer_job = if (job) |*control| control else null,
         .intent = &intent,
     });
     errdefer a.free(message.text);

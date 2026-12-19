@@ -85,6 +85,7 @@ pub const Options = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    composer_job: ?*const input.ComposerJob = null,
     intent: ?*input.Intent = null,
 
     fn suggestionCapacity(self: Options) usize {
@@ -780,7 +781,7 @@ fn fromBinding(gesture: keys.Edit) Action {
         .@"tui.input.newLine" => .literal_newline,
         .@"tui.input.copy" => .copy_selection,
         .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit",
-        .@"app.message.followUp", .@"app.message.dequeue",
+        .@"app.message.followUp", .@"app.message.dequeue", .@"app.suspend",
         => .ignore, // Routed through physical key paths only when in scope.
     };
 }
@@ -1003,6 +1004,19 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         }
         var shortcut = keys.Key.editorControl(raw);
         const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
+        if (!block and !buf.masked and jump == null) if (shortcut) |key| {
+            if (opts.bindings.suspends(key)) if (opts.composer_job) |control| if (io) |channel| {
+                // Retain the exact buffer, selection, and caret in memory.
+                try control.pause(channel, opts.software_caret);
+                frame = .{};
+                if (terminal.viewport(channel)) |size| {
+                    opts.columns = size.columns;
+                    opts.rows = size.rows;
+                }
+                try frame.paint(io, &buf, opts, block, false);
+                continue;
+            };
+        };
         // Explicit aliases reuse existing physical commands only in the
         // normal editor. Bracketed paste, literal, masked and block drafts
         // retain their existing controls and never activate these aliases.

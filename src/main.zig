@@ -844,7 +844,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");

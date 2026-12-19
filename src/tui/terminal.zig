@@ -14,6 +14,25 @@ const supported_posix = switch (os) {
 pub const Keyboard = if (os == .windows) Windows else if (supported_posix) Posix else Unsupported;
 pub const Viewport = struct { columns: usize, rows: usize };
 
+/// Job control is only safe when the composer owns a separate foreground
+/// group. A redirected descriptor, an ordinary PTY fixture without a
+/// controlling terminal, and a shared pipeline group are never stopped.
+pub fn canSuspendComposer() bool {
+    if (comptime supported_posix) {
+        const pid = std.c.getpid();
+        return pid > 0 and Posix.getpgrp() == pid and Posix.tcgetpgrp(Io.File.stdin().handle) == pid;
+    } else return false;
+}
+
+pub fn suspendComposer() bool {
+    if (comptime supported_posix) {
+        if (!canSuspendComposer()) return false;
+        // POSIX job-control signal directed at this process only. The
+        // caller restores its terminal modes before arriving here.
+        return std.c.raise(.TSTP) == 0;
+    } else return false;
+}
+
 fn consumeInterrupt(reader: *Io.Reader, bindings: InterruptBindings) bool {
     const length = bindings.prefix(reader.buffered()) orelse return false;
     reader.toss(length);
@@ -92,6 +111,9 @@ const Darwin = struct {
 };
 
 const Posix = struct {
+    extern "c" fn getpgrp() std.c.pid_t;
+    extern "c" fn tcgetpgrp(fd: c_int) std.c.pid_t;
+
     saved: std.posix.termios,
     columns: usize,
     rows: usize,

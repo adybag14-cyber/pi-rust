@@ -361,6 +361,7 @@ pub const Edit = enum {
     @"app.exit",
     @"app.message.followUp",
     @"app.message.dequeue",
+    @"app.suspend",
 };
 
 const keys = std.meta.tags(Key);
@@ -725,6 +726,15 @@ pub const Bindings = struct {
         };
     }
 
+    pub fn suspends(self: *const Bindings, key: Key) bool {
+        if (self.gesture(key)) |bound| return bound == .@"app.suspend";
+        if (self.lookup(key) != null or self.explicit_editor_actions[@intFromEnum(Edit.@"app.suspend")]) return false;
+        return key == .@"ctrl+z" and switch (@import("builtin").os.tag) {
+            .linux, .macos, .freebsd, .openbsd, .netbsd => true,
+            else => false,
+        };
+    }
+
     pub fn copiesMessage(self: *const Bindings, key: Key) bool {
         return self.bindings[@intFromEnum(key)] == .@"app.message.copy";
     }
@@ -745,6 +755,7 @@ pub const Bindings = struct {
         var first = true;
         for (keys) |key| {
             const action = self.gesture(key) orelse fallback: {
+                if (self.suspends(key)) break :fallback .@"app.suspend";
                 const physical = self.stableDefault(key) orelse continue;
                 if (self.replaces(physical)) continue;
                 break :fallback physical;
@@ -1006,7 +1017,12 @@ pub const Bindings = struct {
                     continue;
                 }
                 if (edit) |edit_action| {
-                    if (isScopedComposerGesture(edit_action)) {
+                    if (edit_action == .@"app.suspend") {
+                        switch (key) {
+                            .@"ctrl+z", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownEditorKey,
+                        }
+                    } else if (isScopedComposerGesture(edit_action)) {
                         switch (key) {
                             .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                             else => return error.UnknownEditorKey,
@@ -1049,6 +1065,23 @@ pub const Bindings = struct {
         return result;
     }
 };
+
+test "foreground suspend honours exact remap, unbinding and normal editor conflicts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const native: Bindings = .{};
+    try t.expect(!native.suspends(.f8));
+    if (@import("builtin").os.tag == .windows) try t.expect(!native.suspends(.@"ctrl+z"));
+    const alias = try Bindings.parse(a, "{\"app.suspend\":\"f8\"}");
+    try t.expect(alias.suspends(.f8));
+    try t.expect(!alias.suspends(.@"ctrl+z"));
+    const removed = try Bindings.parse(a, "{\"app.suspend\":[]}");
+    try t.expect(!removed.suspends(.@"ctrl+z"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.suspend\":\"ctrl+p\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.suspend\":\"f8\",\"tui.input.copy\":\"f8\"}"));
+}
 
 test "tree label shortcut is isolated to encoded Shift+L or function keys" {
     const t = std.testing;

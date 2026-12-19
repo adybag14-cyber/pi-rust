@@ -40,6 +40,7 @@ pub const cases = .{
     .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", posixExitedTail },
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
+    .{ "test_fullscreen_suspend_without_foreground_job_keeps_draft_and_caret", suspendUnavailable },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
@@ -255,6 +256,28 @@ fn redirectedTerminal(ctx: *Case) !void {
 fn posixExitedTail(ctx: *Case) !void {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try terminal.testAlreadyExited(ctx);
+}
+
+fn suspendUnavailable(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/keybindings.json", "{\"app.suspend\":\"f8\"}");
+    try ctx.answers(&.{"kept draft response"});
+    const unavailable = if (comptime builtin.os.tag == .windows)
+        "Suspend is unavailable on Windows; draft kept."
+    else
+        "Suspend needs a separate foreground job; draft kept.";
+    const archive = "suspend-unavailable.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "prefix\x1b[D\x1b[19~" },
+            .{ .wait_for = .{ .saw = unavailable }, .keys = "Z\r" },
+            .{ .wait_for = .{ .saw = "kept draft response" }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, unavailable));
+    try ctx.expectUsers(archive, &.{"prefiZx"});
 }
 
 fn conptyUnicode(ctx: *Case) !void {
