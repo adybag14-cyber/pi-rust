@@ -42,6 +42,7 @@ const Expectation = struct {
     message_count: ?usize = null,
     streaming: ?bool = null,
     system_contains: ?[]const u8 = null,
+    system_equals: ?[]const u8 = null,
     continuations: ?usize = null,
     last_contains: ?[]const u8 = null,
     last_tool_call_id: ?[]const u8 = null,
@@ -55,6 +56,10 @@ const Expectation = struct {
         if (self.system_contains) |part| {
             if (messages.len == 0 or !std.mem.eql(u8, messages[0].role, "system") or
                 std.mem.indexOf(u8, messages[0].content, part) == null) return error.MockSystemMismatch;
+        }
+        if (self.system_equals) |expected| {
+            if (messages.len == 0 or !std.mem.eql(u8, messages[0].role, "system") or
+                !std.mem.eql(u8, messages[0].content, expected)) return error.MockSystemMismatch;
         }
         if (self.continuations) |count| {
             var found: usize = 0;
@@ -218,6 +223,15 @@ test "script lifetime and independent complete versus stream responses" {
     try std.testing.expectEqualStrings("cd", two.content);
     try std.testing.expectEqualStrings("[c][d]", out.written());
     try std.testing.expectError(error.ProviderRateLimited, client.complete(gpa, &.{}, "[]"));
+}
+
+test "mock exact system expectation refuses unexpected context" {
+    const gpa = std.testing.allocator;
+    const expect: Expectation = .{ .system_equals = "owned fixture instructions" };
+    try expect.check(gpa, &.{.{ .role = "system", .content = "owned fixture instructions" }}, "[]", false);
+    try std.testing.expectError(error.MockSystemMismatch, expect.check(gpa, &.{.{ .role = "system", .content = "owned fixture instructions\n\nunexpected context" }}, "[]", false));
+    try std.testing.expectError(error.MockSystemMismatch, expect.check(gpa, &.{.{ .role = "user", .content = "owned fixture instructions" }}, "[]", false));
+    try std.testing.expectError(error.MockSystemMismatch, expect.check(gpa, &.{}, "[]", false));
 }
 
 test "reject duplicate calls before a valid earlier action can execute" {

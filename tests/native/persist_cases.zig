@@ -23,6 +23,8 @@ pub const cases = .{
     .{ "test_session_clone_active_repl_does_not_duplicate_inactive_siblings", cloneActive },
     .{ "test_session_parent_is_metadata_not_an_open_or_share_instruction", parentMeta },
     .{ "test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive", trimmedNames },
+    .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
+    .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
     .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
@@ -440,6 +442,134 @@ fn trimmedNames(ctx: *Case) !void {
     try eql(untampered, try text(try at(try field(last, "content"), 0), "text"));
     try expect(try truth(rows[8], "success"));
     try expect(try field(try Case.data(rows[9]), "text") == .null);
+}
+
+fn expectLastAssistantProjection(ctx: *Case, archive: []const u8, original: []const u8, answer: []const u8) !void {
+    try ctx.write(archive, original);
+    const replies = try ctx.rpc("{\"type\":\"get_last_assistant_text\",\"id\":\"last\"}\n", &.{
+        "--no-session", "--session", archive, "--no-tools",
+    });
+    try expect(replies.len == 1);
+    const expected = try std.fmt.allocPrint(ctx.a, "{{\"id\":\"last\",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{{\"text\":{s}}}}}", .{answer});
+    try ctx.expectJson(expected, replies[0]);
+    try eql(original, try ctx.read(archive));
+}
+
+fn lastAssistantProjection(ctx: *Case) !void {
+    const prefix =
+        \\{"type":"session","version":3,"id":"selection","cwd":"."}
+        \\{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"fictional prompt"}}
+        \\{"type":"message","id":"sibling","parentId":"u","message":{"role":"assistant","stopReason":"stop","content":"fictional inactive sibling"}}
+        \\{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"fictional hidden explanation"},{"type":"text","text":"\u00a0first "},{"type":"redacted_thinking","data":"fictional hidden redaction"},{"type":"text","text":"answer\u3000"}]}}
+        \\
+    ;
+    try ctx.answers(&.{});
+    const scenarios = [_]struct { tail: []const u8, value: []const u8 }{
+        .{
+            .tail =
+            \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"t","name":"read","arguments":{"path":"do-not-open"}}]}}
+            \\
+            ,
+            .value = "\"first answer\"",
+        },
+        .{
+            .tail =
+            \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"fictional empty normal reply"}]}}
+            \\
+            ,
+            .value = "null",
+        },
+    };
+    for (scenarios, 0..) |scenario, i| {
+        const archive = try std.fmt.allocPrint(ctx.a, "assistant-foreign-projection-{d}.jsonl", .{i});
+        const original = try std.mem.concat(ctx.a, u8, &.{ prefix, scenario.tail });
+        try expectLastAssistantProjection(ctx, archive, original, scenario.value);
+    }
+
+    // A foreign importer deliberately discards failed and aborted replies.
+    // Test their typed text semantics on already admitted native records,
+    // without weakening source import or sending any prompt.
+    const native_prefix =
+        \\{"type":"header","id":"native-selection","cwd":".","tipId":"b","next_seq":4}
+        \\{"type":"message","id":"a","parentId":null,"role":"assistant","content":"first answer","stopReason":"stop"}
+        \\
+    ;
+    const native = [_]struct { tail: []const u8, value: []const u8 }{
+        .{
+            .tail =
+            \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":"\u0009\u00a0","stopReason":"aborted","isError":true}
+            \\
+            ,
+            .value = "\"first answer\"",
+        },
+        .{
+            .tail =
+            \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":"","stopReason":"error","isError":true}
+            \\
+            ,
+            .value = "\"first answer\"",
+        },
+        .{
+            .tail =
+            \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":" partial reply ","stopReason":"error","isError":true}
+            \\
+            ,
+            .value = "\"partial reply\"",
+        },
+    };
+    for (native, 0..) |scenario, i| {
+        const archive = try std.fmt.allocPrint(ctx.a, "assistant-native-projection-{d}.jsonl", .{i});
+        const original = try std.mem.concat(ctx.a, u8, &.{ native_prefix, scenario.tail });
+        try expectLastAssistantProjection(ctx, archive, original, scenario.value);
+    }
+    const no_selection =
+        \\{"type":"header","id":"empty-selection","cwd":".","tipId":{"emptyRoot":true},"next_seq":2}
+        \\{"type":"message","id":"a","parentId":null,"role":"assistant","content":"fictional outside the active branch"}
+        \\
+    ;
+    try expectLastAssistantProjection(ctx, "assistant-empty-selection.jsonl", no_selection, "null");
+}
+
+fn normalizedTitles(ctx: *Case) !void {
+    try ctx.answers(&.{});
+    const archive = "normalized-title.jsonl";
+    const original =
+        \\{"type":"header","id":"title-fixture","cwd":".","name":"original","tipId":"u","next_seq":3}
+        \\{"type":"message","id":"u","parentId":null,"role":"user","content":"fictional original content"}
+        \\
+    ;
+    try ctx.write(archive, original);
+    const lines = try ctx.rpc(
+        \\{"type":"set_session_name","id":"change","name":"\u00a0 Alpha\r\n\rBeta\n\nGamma \u3000"}
+        \\{"type":"set_session_name","id":"same","name":"Alpha\nBeta\rGamma"}
+        \\{"type":"set_session_name","id":"reject","name":"Bad\n\u001b control"}
+        \\{"type":"set_session_name","id":"empty","name":"\u2028\r\n\u3000"}
+        \\{"type":"get_state","id":"state"}
+        \\
+    , &.{ "--session", archive, "--rpc-state-events", "--no-tools" });
+    try expect(lines.len == 6);
+    try ctx.expectJson("{\"type\":\"session_info_changed\",\"name\":\"Alpha Beta Gamma\"}", lines[0]);
+    try ctx.expectJson("{\"id\":\"change\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":true}", lines[1]);
+    try ctx.expectJson("{\"id\":\"same\",\"type\":\"response\",\"command\":\"set_session_name\",\"success\":true}", lines[2]);
+    for (lines[3..5], [_][]const u8{ "reject", "empty" }) |row, id| {
+        try eql(id, try text(row, "id"));
+        try expect(!try truth(row, "success"));
+        try eql("InvalidSessionName", try text(row, "error"));
+    }
+    try eql("Alpha Beta Gamma", try text(try Case.data(lines[5]), "sessionName"));
+    const saved = try ctx.read(archive);
+    const before = try ctx.jsonLines(original);
+    const after = try ctx.jsonLines(saved);
+    try expect(before.len == 2 and after.len == 2);
+    try eql("u", try text(after[0], "tipId"));
+    try eql("Alpha Beta Gamma", try text(after[0], "name"));
+    try eql(try text(before[1], "id"), try text(after[1], "id"));
+    try eql(try text(before[1], "content"), try text(after[1], "content"));
+    try not(saved, "Bad");
+    const reopened = try ctx.rpc("{\"type\":\"get_state\"}\n", &.{ "--session", archive, "--no-tools" });
+    try expect(reopened.len == 1);
+    try eql("Alpha Beta Gamma", try text(try Case.data(reopened[0]), "sessionName"));
+    try eql(saved, try ctx.read(archive));
 }
 
 fn sessionStateEvents(ctx: *Case) !void {

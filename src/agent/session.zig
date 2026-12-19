@@ -88,6 +88,12 @@ pub const StopReason = enum {
     stop,
     length,
     toolUse,
+    aborted,
+    @"error",
+
+    pub fn failure(self: StopReason) bool {
+        return self == .aborted or self == .@"error";
+    }
 
     pub fn parse(raw: []const u8) !StopReason {
         if (std.mem.eql(u8, raw, "pending") or std.mem.eql(u8, raw, "deferred")) return error.IncompleteProviderSession;
@@ -156,6 +162,12 @@ pub const SessionEntry = struct {
     pub fn stopReason(self: *const SessionEntry) ?StopReason {
         if (!std.mem.eql(u8, self.role, "assistant")) return null;
         return self.stop_reason orelse if (self.tool_calls_json != null) StopReason.toolUse else StopReason.stop;
+    }
+
+    /// An explicitly typed assistant failure is readable locally, but
+    /// never a prompt context record or a compaction excerpt.
+    pub fn terminalDiagnostic(self: *const SessionEntry) bool {
+        return if (self.stop_reason) |reason| reason.failure() else false;
     }
 
     fn clone(self: SessionEntry, gpa: std.mem.Allocator) !SessionEntry {
@@ -535,6 +547,11 @@ pub const Session = struct {
         } else if (source.custom_type != null or source.display) return error.InvalidSession;
         if (source.stop_reason) |reason| {
             if (!std.mem.eql(u8, source.role, "assistant") or ((reason == .toolUse) != (source.tool_calls_json != null))) return error.InvalidStopReason;
+            // Replay already drops failed assistant records. Require that
+            // invariant when admitting these two exact native outcomes;
+            // diagnostics cannot carry a tool result or provider continuation.
+            if (reason.failure() and (!source.is_error or source.kind == .summary or
+                source.tool_call_id != null or source.tool_name != null or source.continuation != null)) return error.InvalidStopReason;
         }
         if (source.duration_ms) |ms| if (!std.math.isFinite(ms) or ms < 0 or !std.mem.eql(u8, source.role, "assistant")) return error.InvalidDuration;
         if (source.source_stamp) |stamp| if (isoTimestamp(&stamp) == null) return error.InvalidTimestamp;

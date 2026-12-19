@@ -697,6 +697,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             null;
         const chosen = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, .{
             .tree = tree_keys,
+            .direct_tree_filter_toggles = true,
             .moves = profileMoves(ctx),
             .tree_copy = copy,
             .editable_tree = if (edit_enabled) .{

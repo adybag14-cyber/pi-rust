@@ -15,6 +15,7 @@ const not = Case.absent;
 
 pub const cases = .{
     .{ "test_session_usage_evidence_reports_typed_receipts_without_transcript_or_write", usageEvidence },
+    .{ "test_session_usage_active_only_reports_selected_original_receipts", activeUsageEvidence },
     .{ "test_text_view_is_a_read_only_selected_ancestry_without_private_tool_fields", textView },
     .{ "test_transcript_history_and_search_suppress_local_command_lines_and_shell_records", transcript },
     .{ "test_session_discovery_is_opt_in_searchable_and_never_sends_the_query", discovery },
@@ -460,4 +461,57 @@ fn usageEvidence(ctx: *Case) !void {
         "fictional inactive branch output", "unexpected usage evidence provider request",
     }) |forbidden| try Case.absent(result.stdout, forbidden);
     try eql(original, try ctx.read(archive));
+}
+
+fn activeUsageEvidence(ctx: *Case) !void {
+    const tail =
+        \\
+        \\{"type":"message","id":"u1","parentId":null,"role":"user","content":"fictional active usage private prompt"}
+        \\{"type":"message","id":"a1","parentId":"u1","role":"assistant","content":"fictional active usage private answer","usage":{"input":9,"output":4,"cacheRead":0,"reasoning":0}}
+        \\{"type":"message","id":"a2","parentId":"a1","role":"assistant","content":"fictional active usage absent receipt"}
+        \\{"type":"message","id":"s1","parentId":"u1","role":"assistant","content":"fictional inactive usage private answer","usage":{"input":2,"output":3,"cacheRead":1}}
+        \\
+    ;
+    const active_header = "{\"type\":\"header\",\"id\":\"usage-active-fictional\",\"cwd\":\".\",\"tipId\":\"a2\",\"next_seq\":5}";
+    const empty_header = "{\"type\":\"header\",\"id\":\"usage-empty-fictional\",\"cwd\":\".\",\"tipId\":{\"emptyRoot\":true},\"next_seq\":5}";
+    const retained_heading = "Stored usage evidence: 2/3 eligible rows report usage. Not a bill or a context estimate.";
+    const active_title = "Active branch usage evidence: ";
+    try ctx.write("agent/prompts/session.md", "fictional shadow template must never expand");
+    try ctx.answers(&.{});
+    for ([_]struct { file: []const u8, original: []const u8, empty: bool }{
+        .{ .file = "usage-active.jsonl", .original = active_header ++ tail, .empty = false },
+        .{ .file = "usage-empty.jsonl", .original = empty_header ++ tail, .empty = true },
+    }) |scenario| {
+        try ctx.write(scenario.file, scenario.original);
+        const result = try ctx.pi(&.{ "--session", scenario.file, "-i" }, .{
+            .input = "/session usage active\n/session usage\n/session usage\tactive\n/session usage active=extra\n/quit\n",
+        });
+        const active_at = std.mem.indexOf(u8, result.stdout, active_title) orelse return error.MissingActiveUsage;
+        const stored_at = std.mem.indexOf(u8, result.stdout, retained_heading) orelse return error.MissingStoredUsage;
+        try expect(active_at < stored_at);
+        const active = result.stdout[active_at..stored_at];
+        const retained = result.stdout[stored_at..];
+        if (scenario.empty) {
+            try Case.contains(active, "Active branch usage evidence: 0/0 eligible rows report usage.");
+            try Case.contains(active, "input: unavailable (0/0 observed; 0 ambiguous zeros; 0 invalid subsets)");
+            try Case.contains(active, "output: unavailable (0/0 observed; 0 ambiguous zeros; 0 invalid subsets)");
+        } else {
+            try Case.contains(active, "Active branch usage evidence: 1/2 eligible rows report usage.");
+            try Case.contains(active, "input: 9 observed tokens (1/2 observed; 0 ambiguous zeros; 0 invalid subsets)");
+            try Case.contains(active, "output: 4 observed tokens (1/2 observed; 0 ambiguous zeros; 0 invalid subsets)");
+            try Case.contains(active, "cache read: unavailable (0/2 observed; 1 ambiguous zeros; 0 invalid subsets)");
+            try Case.contains(active, "reasoning subset: 0 observed tokens (1/2 observed; 0 ambiguous zeros; 0 invalid subsets)");
+        }
+        try Case.contains(retained, "input: 11 observed tokens (2/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+        try Case.contains(retained, "output: 7 observed tokens (2/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+        try expect(std.mem.count(u8, result.stdout, active_title) == 1);
+        try expect(std.mem.count(u8, result.stdout, retained_heading) == 1);
+        try expect(std.mem.count(u8, result.stdout, "Usage: /session usage") == 2);
+        try Case.absent(result.stdout, "fictional ");
+        try Case.absent(result.stdout, "usage-active-fictional");
+        try Case.absent(result.stdout, "usage-empty-fictional");
+        try Case.absent(result.stdout, "MockExhausted");
+        try eql("", result.stderr);
+        try eql(scenario.original, try ctx.read(scenario.file));
+    }
 }
