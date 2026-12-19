@@ -24,6 +24,7 @@ pub const cases = .{
     .{ "test_rpc_jsonl_exports_inactive_ancestry_and_keeps_metadata_on_its_tip", rpcBranchJsonl },
     .{ "test_rpc_jsonl_can_omit_hidden_custom_rows_without_breaking_branch_links", rpcJsonlOmitHidden },
     .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
+    .{ "test_cli_jsonl_export_stdout_is_only_the_selected_branch", cliJsonlStdout },
 };
 
 fn tags(ctx: *Case, source: []const u8) !void {
@@ -471,6 +472,41 @@ fn rpcJsonlOmitHidden(ctx: *Case) !void {
     const state = try ctx.pick(replies, "id", "state");
     try expect(state.len == 1);
     try eql("active", try text(try Case.data(state[0]), "leafId"));
+    try eql(input, try ctx.read(source));
+}
+
+fn cliJsonlStdout(ctx: *Case) !void {
+    const source = "pipe-source.jsonl";
+    const input =
+        \\{"type":"header","id":"pipe-source","cwd":".","tipId":"sibling"}
+        \\{"type":"message","id":"question","role":"user","content":"shared stdout prompt"}
+        \\{"type":"message","id":"secret","parentId":"question","role":"custom","display":false,"content":"private stdout fixture"}
+        \\{"type":"message","id":"chosen","parentId":"secret","role":"assistant","content":"chosen stdout reply"}
+        \\{"type":"message","id":"sibling","parentId":"question","role":"assistant","content":"other stdout branch"}
+        \\
+    ;
+    try ctx.write(source, input);
+    const legacy = try ctx.pi(&.{ "--export-jsonl", source, "-", "--session-leaf", "chosen", "--offline" }, .{ .mock = false });
+    try eql("", legacy.stderr);
+    try has(legacy.stdout, "private stdout fixture");
+    try not(legacy.stdout, "other stdout branch");
+    try expect((try ctx.jsonLines(legacy.stdout)).len == 4);
+
+    const redacted = try ctx.pi(&.{ "--export-jsonl", source, "-", "--session-leaf", "chosen", "--export-omit-hidden-custom", "--offline" }, .{ .mock = false });
+    try eql("", redacted.stderr);
+    try expect(std.mem.endsWith(u8, redacted.stdout, "\n"));
+    const rows = try ctx.jsonLines(redacted.stdout);
+    try expect(rows.len == 3);
+    try eql("session", try text(rows[0], "type"));
+    try expect(try num(rows[0], "version") == 3);
+    try eql("chosen", try text(rows[2], "id"));
+    try eql("question", try text(rows[2], "parentId"));
+    try has(redacted.stdout, "chosen stdout reply");
+    try not(redacted.stdout, "private stdout fixture");
+    try not(redacted.stdout, "other stdout branch");
+    const forbidden = try ctx.pi(&.{ "--convert-tree", source, "-", "--offline" }, .{ .mock = false, .success = false });
+    try eql("", forbidden.stdout);
+    try expect(!(try ctx.exists("-")));
     try eql(input, try ctx.read(source));
 }
 

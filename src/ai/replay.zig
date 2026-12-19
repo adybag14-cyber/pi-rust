@@ -9,6 +9,12 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// Old archives can contain local system rows. Only the exact legacy
+/// compaction marker is replayed, as historical user text, not authority.
+pub fn ignoresArchiveSystemRow(role: []const u8, content: []const u8) bool {
+    return eq(role, "system") and !std.mem.startsWith(u8, content, "[Compacted conversation summary]\n");
+}
+
 /// All slices are borrowed or allocated in the current request's arena.
 /// Only the active runtime is trusted to provide system instructions.
 pub const History = struct {
@@ -43,7 +49,7 @@ pub const History = struct {
         if (eq(message.role, "system")) {
             // Early native versions stored local summaries as system records.
             // Preserve those summaries as historical data, not authority.
-            if (std.mem.startsWith(u8, message.content, "[Compacted conversation summary]\n")) {
+            if (!ignoresArchiveSystemRow(message.role, message.content)) {
                 try self.closeBatch();
                 try self.out.append(self.arena, .{ .role = "user", .content = message.content });
             }

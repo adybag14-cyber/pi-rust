@@ -1,6 +1,7 @@
 //! Compact older messages into a single summary, keep recent N.
 const std = @import("std");
 const session_mod = @import("session.zig");
+const replay = @import("../ai/replay.zig");
 
 pub const CompactOptions = struct {
     /// Keep this many most recent messages on the active branch (default 6).
@@ -224,6 +225,30 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
     return !bounded.clipped;
 }
 
+fn isToolResult(entry: *const Entry) bool {
+    return std.mem.eql(u8, entry.role, "tool");
+}
+
+/// Legacy system rows discarded by the provider projection do not split a
+/// complete tool exchange. Preserve the entire existing batch if the first
+/// replayed record behind the requested boundary is one of its results.
+fn keepToolExchangeStart(branch: []const *const Entry, wanted: usize) usize {
+    var first_replayed = wanted;
+    while (first_replayed < branch.len and replay.ignoresArchiveSystemRow(
+        branch[first_replayed].role,
+        branch[first_replayed].content,
+    )) : (first_replayed += 1) {}
+    if (first_replayed == branch.len or !isToolResult(branch[first_replayed])) return wanted;
+
+    var start = wanted;
+    while (start > 0) {
+        start -= 1;
+        const prior = branch[start];
+        if (!isToolResult(prior) and !replay.ignoresArchiveSystemRow(prior.role, prior.content)) break;
+    }
+    return start;
+}
+
 fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?*?usize) !void {
     const gpa = sess.gpa;
     const focus = try Focus.parse(opts.focus);
@@ -231,8 +256,7 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
     const branch = try sess.branchEntries(gpa);
     defer gpa.free(branch);
     if (branch.len <= opts.keep_recent) return;
-    var cut = branch.len - opts.keep_recent;
-    while (cut > 0 and cut < branch.len and std.mem.eql(u8, branch[cut].role, "tool")) cut -= 1;
+    const cut = keepToolExchangeStart(branch, branch.len - opts.keep_recent);
     if (cut <= 1) return;
     var summary: std.Io.Writer.Allocating = .init(gpa);
     defer summary.deinit();
@@ -378,6 +402,71 @@ test "compact never splits tool exchanges or discards a sibling" {
     try std.testing.expectEqualStrings("call-1", branch[2].tool_call_id.?);
     try s.setTip("m2");
     try std.testing.expectEqualStrings("other", s.lastAssistantText().?);
+}
+
+test "compact keeps a tool batch together across inert legacy system rows" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var s = try session_mod.Session.init(gpa, "legacy-exchange", ".");
+    defer s.deinit();
+
+    const root = try s.appendMessage(null, "user", "earlier user", null, null);
+    const sibling = try s.appendMessage(root, "assistant", "inactive sibling", null, null);
+    const sibling_id = try gpa.dupe(u8, sibling);
+    defer gpa.free(sibling_id);
+    const older = try s.appendMessage(root, "assistant", "earlier reply", null, null);
+    const user = try s.appendMessage(older, "user", "compare two notes", null, null);
+    const calls =
+        \\[{"id":"first","function":{"name":"inspect","arguments":"{}"}},
+        \\ {"id":"second","function":{"name":"inspect","arguments":"{}"}}]
+    ;
+    const request = try s.appendMessage(user, "assistant", "", null, calls);
+    const first = try s.appendMessage(request, "tool", "first note", "first", null);
+    const inert = try s.appendMessage(first, "system", "owned inert archive marker", null, null);
+    const second = try s.appendMessage(inert, "tool", "second note", "second", null);
+    const original = try s.appendMessage(second, "assistant", "done", null, null);
+    const original_id = try gpa.dupe(u8, original);
+    defer gpa.free(original_id);
+
+    {
+        const before = try s.branchEntries(gpa);
+        defer gpa.free(before);
+        try t.expectEqual(@as(usize, 3), keepToolExchangeStart(before, 5));
+        try t.expectEqual(@as(usize, 3), keepToolExchangeStart(before, 6));
+        try t.expectEqual(@as(usize, 7), keepToolExchangeStart(before, 7));
+    }
+
+    try compact(&s, .{ .keep_recent = 2 });
+    const active = try s.branchEntries(gpa);
+    defer gpa.free(active);
+    try t.expectEqual(@as(usize, 6), active.len);
+    try t.expectEqualStrings("system", active[3].role);
+    try t.expect(std.mem.indexOf(u8, active[0].content, "owned inert archive marker") == null);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var history = try replay.History.init(arena.allocator(), "runtime system");
+    for (active) |entry| try history.append(.{
+        .role = entry.role,
+        .content = entry.content,
+        .tool_call_id = entry.tool_call_id,
+        .tool_calls_json = entry.tool_calls_json,
+    });
+    const model_view = try history.finish();
+    try t.expectEqual(@as(usize, 6), model_view.len);
+    try t.expectEqualStrings(calls, model_view[2].tool_calls_json.?);
+    try t.expectEqualStrings("first", model_view[3].tool_call_id.?);
+    try t.expectEqualStrings("first note", model_view[3].content);
+    try t.expectEqualStrings("second", model_view[4].tool_call_id.?);
+    try t.expectEqualStrings("second note", model_view[4].content);
+
+    try s.setTip(original_id);
+    const retained = try s.branchEntries(gpa);
+    defer gpa.free(retained);
+    try t.expectEqual(@as(usize, 8), retained.len);
+    try t.expectEqualStrings("owned inert archive marker", retained[5].content);
+    try s.setTip(sibling_id);
+    try t.expectEqualStrings("inactive sibling", s.lastAssistantText().?);
 }
 
 test "focus keeps older matches and UTF-8 excerpts without storing instructions" {

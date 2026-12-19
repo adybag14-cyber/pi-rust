@@ -167,6 +167,14 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
     return renderAt(gpa, sess, now, null, false);
 }
 
+/// The CLI has already chosen the exact branch and required redirected
+/// stdout. Serialize fully before the first byte leaves the process.
+pub fn writeActiveStdout(gpa: Allocator, io: Io, sess: *const session.Session, omit_hidden_custom: bool) !void {
+    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), null, omit_hidden_custom);
+    defer gpa.free(bytes);
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+}
+
 fn renderAt(gpa: Allocator, sess: *const session.Session, now: i64, from: ?[]const u8, omit_hidden_custom: bool) ![]u8 {
     const active = try sess.branchEntriesAt(gpa, from);
     defer gpa.free(active);
