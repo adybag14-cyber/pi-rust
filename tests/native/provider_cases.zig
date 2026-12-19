@@ -13,6 +13,8 @@ pub const cases = .{
     .{ "test_profile_provider_attempt_deadline_precedes_project_but_not_cli", profileDeadline },
     .{ "test_explicit_deepseek_text_route_confines_credentials_and_keeps_custom_catalogs", deepseekText },
     .{ "test_cerebras_and_nvidia_nim_routes_preserve_explicit_text_only_scope", hardwareTextRoutes },
+    .{ "test_openrouter_scopes_credentials_and_preserves_full_vendor_model_id", openRouterTextRoute },
+    .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
@@ -405,6 +407,75 @@ fn hardwareTextRoutes(ctx: *Case) !void {
         .{ .provider = "cerebras", .key = "CEREBRAS_API_KEY", .model = "gpt-oss-120b", .limit_field = "max_completion_tokens" },
         .{ .provider = "nvidia", .key = "NVIDIA_API_KEY", .model = "meta/llama-3.1-8b-instruct" },
     });
+}
+
+fn openRouterTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "openrouter", .key = "OPENROUTER_API_KEY", .model = "openai/gpt-oss-20b" }});
+}
+
+fn xaiTextResponses(ctx: *Case) !void {
+    const t = std.testing;
+    const model = "grok-4.7";
+    try ctx.env.put("PI_API_KEY", "generic-test-marker");
+    try ctx.env.put("OPENAI_API_KEY", "other-test-marker");
+    const auth = &.{ "auth", "check", "--provider", "xai", "--model", model, "--json" };
+    const offline = try ctx.pi(auth, .{ .mock = false, .success = false });
+    try Case.contains(offline.stdout, "credentials_not_configured");
+    try ctx.env.put("XAI_API_KEY", "fictitious-xai-test-marker");
+    defer _ = ctx.env.swapRemove("XAI_API_KEY");
+    const ready = try ctx.pi(auth, .{ .mock = false });
+    try Case.contains(ready.stdout, "\"status\":\"ready\"");
+    try Case.absent(ready.stdout, "fictitious-xai-test-marker");
+    try Case.absent(ready.stderr, "fictitious-xai-test-marker");
+
+    const reply = "{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"plain fixture answer\"}]}";
+    const final = "{\"status\":\"completed\",\"output\":[" ++ reply ++ "]}";
+    const unsolicited = "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"reply-fixture\",\"status\":\"completed\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"xai-no-effect.txt\\\",\\\"content\\\":\\\"fixture\\\"}\"}]}";
+    const wire = @import("wire_stream_cases.zig");
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{
+        .{ .body = final },
+        try wire.stream(ctx, &.{
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"plain \"}",
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"fixture answer\"}",
+            "{\"type\":\"response.completed\",\"response\":" ++ final ++ "}",
+        }),
+        .{ .body = unsolicited },
+        try wire.stream(ctx, &.{"{\"type\":\"response.completed\",\"response\":" ++ unsolicited ++ "}"}),
+    });
+    defer server.destroy();
+    const common: []const []const u8 = &.{ "--provider", "xai", "--model", model, "--base-url", url, "--no-tools", "--no-session" };
+    const no_key = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "ambient rejected" } }), .{ .mock = false, .success = false });
+    try Case.contains(no_key.stderr, "CustomBaseRequiresExplicitKey");
+    const safe = try concat(ctx, &.{ common, &.{ "--api-key", "fixture-only" } });
+    const bad_api = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--api", "openai-completions", "-p", "wrong wire" } }), .{ .mock = false, .success = false });
+    try Case.contains(bad_api.stderr, "ProviderTextRequiresResponses");
+    const bad_reasoning = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--thinking", "high", "-p", "out of scope" } }), .{ .mock = false, .success = false });
+    try Case.contains(bad_reasoning.stderr, "ProviderTextRequiresThinkingOff");
+    const collected = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--max-output-tokens", "77", "-p", "collect" } }), .{ .mock = false });
+    const streamed = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--stream", "-p", "stream" } }), .{ .mock = false });
+    try Case.contains(collected.stdout, "plain fixture answer");
+    try Case.contains(streamed.stdout, "plain fixture answer");
+    for ([_][]const []const u8{ &.{ "-p", "inert" }, &.{ "--stream", "-p", "inert" } }) |mode| {
+        const denied = try ctx.pi(try concat(ctx, &.{ safe, mode }), .{ .mock = false, .success = false });
+        try Case.contains(denied.stderr, "ProviderUnexpectedToolCall");
+        try Case.absent(denied.stdout, "fixture-only");
+        try t.expect(!(try ctx.exists("xai-no-effect.txt")));
+    }
+    const posts = try server.finish();
+    try t.expectEqual(@as(usize, 4), posts.len);
+    for (posts) |post| {
+        try t.expectEqualStrings("/responses", post.target);
+        try t.expectEqualStrings("Bearer fixture-only", post.header("authorization") orelse return error.MissingHeader);
+        try t.expectEqualStrings(model, try Case.text(post.body, "model"));
+        try t.expect(!(try Case.truth(post.body, "store")));
+        try t.expect(post.body.object.get("previous_response_id") == null);
+        try t.expect(post.body.object.get("tools") == null);
+        try Case.absent(post.bytes, "fictitious-xai-test-marker");
+        try Case.absent(post.bytes, "generic-test-marker");
+    }
+    try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, "max_output_tokens"));
+    try t.expect(try Case.truth(posts[1].body, "stream"));
 }
 
 fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {

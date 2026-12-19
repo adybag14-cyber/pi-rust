@@ -667,6 +667,8 @@ pub fn credentialKey(provider: []const u8) ![]const u8 {
     if (std.mem.eql(u8, provider, "deepseek")) return "DEEPSEEK_API_KEY";
     if (std.mem.eql(u8, provider, "cerebras")) return "CEREBRAS_API_KEY";
     if (std.mem.eql(u8, provider, "nvidia")) return "NVIDIA_API_KEY";
+    if (std.mem.eql(u8, provider, "openrouter")) return "OPENROUTER_API_KEY";
+    if (std.mem.eql(u8, provider, "xai")) return "XAI_API_KEY";
     return error.UnknownProvider;
 }
 

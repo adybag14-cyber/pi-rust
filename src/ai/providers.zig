@@ -10,6 +10,8 @@ pub const Provider = enum {
     deepseek,
     cerebras,
     nvidia,
+    openrouter,
+    xai,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -18,6 +20,8 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "deepseek")) return .deepseek;
         if (std.mem.eql(u8, s, "cerebras")) return .cerebras;
         if (std.mem.eql(u8, s, "nvidia")) return .nvidia;
+        if (std.mem.eql(u8, s, "openrouter")) return .openrouter;
+        if (std.mem.eql(u8, s, "xai")) return .xai;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -30,6 +34,8 @@ pub const Provider = enum {
             .deepseek => "deepseek",
             .cerebras => "cerebras",
             .nvidia => "nvidia",
+            .openrouter => "openrouter",
+            .xai => "xai",
             .mock => "mock",
         };
     }
@@ -38,9 +44,17 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia => true,
+            .deepseek, .cerebras, .nvidia, .openrouter => true,
             else => false,
         };
+    }
+
+    pub fn scopedTextResponses(self: Provider) bool {
+        return self == .xai;
+    }
+
+    pub fn scopedText(self: Provider) bool {
+        return self.scopedTextChat() or self.scopedTextResponses();
     }
 };
 
@@ -75,6 +89,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .deepseek, .id = "deepseek-v4-pro", .display = "DeepSeek V4 Pro" },
     .{ .provider = .cerebras, .id = "gpt-oss-120b", .display = "GPT-OSS 120B (Cerebras text route)" },
     .{ .provider = .nvidia, .id = "meta/llama-3.1-8b-instruct", .display = "Llama 3.1 8B (NVIDIA NIM text route)" },
+    .{ .provider = .openrouter, .id = "openai/gpt-oss-20b", .display = "GPT-OSS 20B (OpenRouter text route)" },
+    .{ .provider = .xai, .id = "grok-4.7", .display = "Grok 4.7 (xAI text Responses route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -82,7 +98,7 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
     if (explicit) |k| return k;
     // The new first-party route never takes an ambient generic or other
     // provider's key. Explicit CLI credentials remain explicit.
-    if (!provider.scopedTextChat()) if (environ.get(config.ENV_API_KEY)) |k| return k;
+    if (!provider.scopedText()) if (environ.get(config.ENV_API_KEY)) |k| return k;
     return switch (provider) {
         .openai => environ.get(config.ENV_OPENAI_KEY),
         .anthropic => environ.get(config.ENV_ANTHROPIC_KEY),
@@ -90,6 +106,8 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .deepseek => environ.get(config.ENV_DEEPSEEK_KEY),
         .cerebras => environ.get(config.ENV_CEREBRAS_KEY),
         .nvidia => environ.get(config.ENV_NVIDIA_KEY),
+        .openrouter => environ.get(config.ENV_OPENROUTER_KEY),
+        .xai => environ.get(config.ENV_XAI_KEY),
         .mock => null,
     };
 }
@@ -116,6 +134,8 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .deepseek => "deepseek-flash",
         .cerebras => "gpt-oss-120b",
         .nvidia => "meta/llama-3.1-8b-instruct",
+        .openrouter => "openai/gpt-oss-20b",
+        .xai => "grok-4.7",
         .mock => "mock",
     };
 }
@@ -128,6 +148,8 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .deepseek => "https://api.deepseek.com",
         .cerebras => "https://api.cerebras.ai/v1",
         .nvidia => "https://integrate.api.nvidia.com/v1",
+        .openrouter => "https://openrouter.ai/api/v1",
+        .xai => "https://api.x.ai/v1",
         .mock => "",
     };
 }
@@ -179,4 +201,25 @@ test "scoped Cerebras and NVIDIA text routes use only their corresponding ambien
     try t.expectEqualStrings("dummy", resolveApiKey(.cerebras, null, &env).?);
     try t.expectEqualStrings("https://api.cerebras.ai/v1", defaultBaseUrl(.cerebras));
     try t.expectEqualStrings("https://integrate.api.nvidia.com/v1", defaultBaseUrl(.nvidia));
+}
+
+test "OpenRouter and xAI use isolated keys and never implicitly select themselves" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "generic-test-marker");
+    try env.put(config.ENV_OPENAI_KEY, "other-test-marker");
+    try t.expect(resolveApiKey(.openrouter, null, &env) == null);
+    try t.expect(resolveApiKey(.xai, null, &env) == null);
+    try env.put(config.ENV_OPENROUTER_KEY, "openrouter-test-marker");
+    try t.expect(resolveApiKey(.xai, null, &env) == null);
+    try env.put(config.ENV_XAI_KEY, "xai-test-marker");
+    try t.expectEqualStrings("openrouter-test-marker", resolveApiKey(.openrouter, null, &env).?);
+    try t.expectEqualStrings("xai-test-marker", resolveApiKey(.xai, null, &env).?);
+    try t.expectEqualStrings("explicit-test-marker", resolveApiKey(.xai, "explicit-test-marker", &env).?);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expect(Provider.openrouter.scopedTextChat() and !Provider.openrouter.scopedTextResponses());
+    try t.expect(Provider.xai.scopedTextResponses() and !Provider.xai.scopedTextChat());
+    try t.expectEqualStrings("https://openrouter.ai/api/v1", defaultBaseUrl(.openrouter));
+    try t.expectEqualStrings("https://api.x.ai/v1", defaultBaseUrl(.xai));
 }

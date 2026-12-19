@@ -16,6 +16,7 @@ pub const OpenAIClient = struct {
     api: enum { chat, responses } = .chat,
     deepseek_text: bool = false,
     scoped_text: bool = false,
+    scoped_responses_text: bool = false,
     scoped_completion_limit: bool = false,
 
     pub fn client(self: *OpenAIClient) ai.ModelClient {
@@ -38,6 +39,11 @@ pub const OpenAIClient = struct {
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
+        if (self.scoped_responses_text) {
+            if (self.api != .responses) return error.ProviderTextRequiresResponses;
+            if (!std.mem.eql(u8, tools_json, "[]")) return error.ProviderTextRequiresNoTools;
+            try requireTextTranscript(messages, error.ProviderTextOnlyTranscript);
+        }
         const flavor: ChatFlavor = if (self.deepseek_text)
             .deepseek
         else if (self.scoped_text)
@@ -69,7 +75,7 @@ pub const OpenAIClient = struct {
         errdefer output.deinit(gpa);
         if (output.tool_calls.len != 0) {
             if (self.deepseek_text) return error.DeepSeekUnexpectedToolCall;
-            if (self.scoped_text) return error.ProviderUnexpectedToolCall;
+            if (self.scoped_text or self.scoped_responses_text) return error.ProviderUnexpectedToolCall;
         }
         return output;
     }
@@ -128,14 +134,17 @@ pub fn buildRequestBody(
 }
 const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion };
 
+fn requireTextTranscript(messages: []const ai.ChatMessage, issue: anyerror) !void {
+    for (messages) |msg| {
+        if (msg.images.len != 0 or msg.tool_call_id != null or msg.tool_calls_json != null or std.mem.eql(u8, msg.role, "tool")) return issue;
+    }
+}
+
 fn requestBody(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, tools_json: []const u8, streaming: bool, max_output: ?usize, flavor: ChatFlavor) ![]u8 {
     if (flavor != .standard) {
-        if (tools_json.len > 2)
+        if (!std.mem.eql(u8, tools_json, "[]"))
             return if (flavor == .deepseek) error.DeepSeekTextRequiresNoTools else error.ProviderTextRequiresNoTools;
-        for (messages) |msg| {
-            if (msg.images.len != 0 or msg.tool_call_id != null or msg.tool_calls_json != null or std.mem.eql(u8, msg.role, "tool"))
-                return if (flavor == .deepseek) error.DeepSeekTextOnlyTranscript else error.ProviderTextOnlyTranscript;
-        }
+        try requireTextTranscript(messages, if (flavor == .deepseek) error.DeepSeekTextOnlyTranscript else error.ProviderTextOnlyTranscript);
     }
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();

@@ -72,14 +72,16 @@ const Result = struct {
 /// custom base URL, or execution of a command from an untrusted models.json.
 fn forModel(arena: Allocator, raw: []const u8, filter: ?Provider) !?Provider {
     const catalog = try models.Catalog.parse(arena, null);
-    var id = models.reference(raw).id;
     var wanted = filter;
-    if (catalog.qualified(id)) |q| {
+    const exact = if (filter) |p| catalog.includesModel(p.name(), raw) else false;
+    var id = if (exact) raw else models.reference(raw).id;
+    const local_id = if (filter) |p| catalog.includesModel(p.name(), id) else false;
+    if (!local_id) if (catalog.qualified(id)) |q| {
         const p = Provider.fromString(q.provider) orelse return null;
         if (wanted != null and wanted.? != p) return null;
         wanted = p;
         id = q.id;
-    }
+    };
     var match: ?Provider = null;
     for (catalog.models) |m| {
         if (!eq(m.id, id)) continue;
