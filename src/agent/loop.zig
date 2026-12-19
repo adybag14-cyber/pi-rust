@@ -166,6 +166,9 @@ pub const AgentEvent = struct {
 
 pub const EventHandler = *const fn (ctx: ?*anyopaque, event: AgentEvent) void;
 
+/// Internal wire observation, not an AgentEvent or a request policy hook.
+pub const AdapterObserver = *const fn (?*anyopaque, usize) anyerror!void;
+
 const DeltaBridge = struct {
     started_ms: ?i64 = null,
     duration_ms: ?f64 = null,
@@ -173,10 +176,25 @@ const DeltaBridge = struct {
     handler: ?EventHandler,
     inbox: ?*Inbox,
     ctx: ?*anyopaque,
+    observer: ?AdapterObserver = null,
+    attempt: usize = 0,
+    adapter_entered: bool = false,
+    adapter_reported: bool = false,
+
+    fn reportAdapter(self: *DeltaBridge) !void {
+        const observe = self.observer orelse return;
+        if (!self.adapter_entered or self.adapter_reported) return;
+        self.adapter_reported = true;
+        try observe(self.ctx, self.attempt);
+    }
+
     fn receive(raw: ?*anyopaque, part: []const u8) anyerror!void {
         const self: *DeltaBridge = @ptrCast(@alignCast(raw.?));
         if (self.inbox) |q| if (q.aborted()) return error.Aborted;
         self.started = true;
+        // A callback here is already inside the actual adapter. Publish the
+        // retry start before its first delta, not while waiting for backoff.
+        try self.reportAdapter();
         emit(self.handler, self.ctx, .{ .kind = .text_delta, .text = part, .request_timestamp_ms = self.started_ms });
     }
 };
@@ -197,6 +215,7 @@ const Request = struct {
     fn perform(self: *Request) anyerror!ai.ModelResponse {
         defer self.wake.set(self.io);
         if (self.bridge.inbox) |q| if (q.aborted()) return error.Aborted;
+        self.bridge.adapter_entered = true;
         if (self.stream) return self.client.stream(self.gpa, self.chat, self.schemas, .{
             .ptr = self,
             .emitFn = emitPart,
@@ -244,6 +263,7 @@ const Request = struct {
         monitor: ?RequestMonitor,
     ) anyerror!ai.ModelResponse {
         if (monitor == null and !config.interruptible_requests and config.request_timeout_ms == null) {
+            bridge.adapter_entered = true;
             if (config.stream) return client.stream(gpa, chat, schemas, .{ .ptr = bridge, .emitFn = DeltaBridge.receive });
             return client.complete(gpa, chat, schemas);
         }
@@ -319,7 +339,20 @@ fn complete(
         // Measure the successful attempt, not retry backoff or tool time.
         bridge.started_ms = Io.Timestamp.now(io, .real).toMilliseconds();
         const start = Io.Timestamp.now(io, .awake);
-        const response = Request.submit(gpa, io, config, client, chat, schemas, bridge) catch |err| {
+        bridge.attempt = attempt;
+        bridge.adapter_entered = false;
+        bridge.adapter_reported = false;
+        const outcome = Request.submit(gpa, io, config, client, chat, schemas, bridge);
+        // For a silent adapter, report only after its real invocation returns
+        // or joins. A refused dispatch never reaches either entry marker.
+        bridge.reportAdapter() catch |wire_error| {
+            if (outcome) |value| {
+                var owned = value;
+                owned.deinit(gpa);
+            } else |_| {}
+            return @as(anyerror!ai.ModelResponse, wire_error);
+        };
+        const response = outcome catch |err| {
             if (!policy.enabled or bridge.started or attempt >= budget)
                 return @as(anyerror!ai.ModelResponse, err);
             if (err != error.ProviderRateLimited and err != error.ProviderUnavailable) return @as(anyerror!ai.ModelResponse, err);
@@ -420,10 +453,25 @@ pub fn runStored(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
+    return runStoredWithAdapterObservation(gpa, io, cwd, client, store, user_message, config, on_event, event_ctx, null);
+}
+
+pub fn runStoredWithAdapterObservation(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: ai.ModelClient,
+    store: *session_mod.Store,
+    user_message: []const u8,
+    config: AgentConfig,
+    on_event: ?EventHandler,
+    event_ctx: ?*anyopaque,
+    observer: ?AdapterObserver,
+) !RunResult {
     const before = store.session.next_seq;
     var cfg = config;
     cfg.checkpoint = store;
-    var result = run(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx) catch |err| {
+    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, observer) catch |err| {
         if (store.session.next_seq > before +| 1) try store.save(io);
         return err;
     };
@@ -442,6 +490,21 @@ pub fn run(
     config: AgentConfig,
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
+) !RunResult {
+    return runObserved(gpa, io, cwd, client, sess, user_message, config, on_event, event_ctx, null);
+}
+
+fn runObserved(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: ai.ModelClient,
+    sess: *session_mod.Session,
+    user_message: []const u8,
+    config: AgentConfig,
+    on_event: ?EventHandler,
+    event_ctx: ?*anyopaque,
+    observer: ?AdapterObserver,
 ) !RunResult {
     if (config.checkpoint) |store| {
         if (&store.session != sess) return error.InvalidSessionCheckpoint;
@@ -482,7 +545,7 @@ pub fn run(
         defer request.deinit();
         const chat = try buildChatMessages(request.allocator(), sess, config, &media);
 
-        var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox };
+        var bridge = DeltaBridge{ .handler = on_event, .ctx = event_ctx, .inbox = config.inbox, .observer = observer };
         var response = try complete(gpa, io, config, client, chat, schemas, &bridge, &turns);
         defer response.deinit(gpa);
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;

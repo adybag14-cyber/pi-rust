@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_pi_json_settles_each_started_prompt_after_its_agent_end", jsonSettled },
     .{ "test_pi_json_settles_a_started_failure_but_never_a_rejected_prompt", jsonSettledFailure },
     .{ "test_pi_wire_final_failure_reports_no_retry_in_rpc_and_json", finalFailureRetryShape },
+    .{ "test_pi_wire_observes_admitted_first_request_retry_in_rpc_and_json", retryAttemptWire },
     .{ "test_chat_stream_releases_text_before_server_finishes", releasesEarly },
 };
 
@@ -424,6 +425,80 @@ fn finalFailureRetryShape(ctx: *Case) !void {
         try expectFinalFailureRetryShape(ctx, try ctx.jsonLines(cli.stdout), wire_deltas);
     }
     try expect(!(try ctx.exists("sessions")));
+}
+
+fn retryAttemptWire(ctx: *Case) !void {
+    const scenarios = [_]struct { chunks: []const []const u8, retries: []const u8, recovers: bool }{
+        .{ .chunks = &.{}, .retries = "1", .recovers = true },
+        .{ .chunks = &.{"fictional partial"}, .retries = "1", .recovers = false },
+        .{ .chunks = &.{}, .retries = "0", .recovers = false },
+    };
+    for (scenarios) |scenario| {
+        try ctx.answersValue(.{
+            .{ .chunks = scenario.chunks, .failure = "unavailable" },
+            .{ .chunks = .{"fictional recovered reply"} },
+        });
+        const common = &[_][]const u8{
+            "--no-session", "--no-tools",     "--stream",         "--pi-wire-deltas",
+            "--retries",    scenario.retries, "--retry-delay-ms", "10",
+        };
+        for ([_]bool{ false, true }) |observed| {
+            const mode: []const []const u8 = if (observed) &.{"--pi-retry-attempt-events"} else &.{};
+            const rpc_flags = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{"--rpc-settled-events"}, mode });
+            const rpc = try ctx.rpc(request, rpc_flags);
+            try eql("response", try text(rpc[0], "type"));
+            try eql("started", try text(try Case.data(rpc[0]), "disposition"));
+            try expectRetryAttempts(ctx, rpc, observed and scenario.recovers, scenario.recovers);
+
+            const json_args = try std.mem.concat(ctx.a, []const u8, &.{
+                &.{ "--mode", "json", "--event-format", "pi", "--json-settled-events" },
+                common,
+                mode,
+                &.{"fictional request"},
+            });
+            const run = try ctx.pi(json_args, .{ .success = scenario.recovers });
+            const rows = try ctx.jsonLines(run.stdout);
+            try eql("session", try text(rows[0], "type"));
+            try expectRetryAttempts(ctx, rows, observed and scenario.recovers, scenario.recovers);
+        }
+    }
+    const refused = try ctx.pi(&.{ "--pi-retry-attempt-events", "fictional input" }, .{ .success = false });
+    try has(refused.stderr, "ExpectedPiRetryAttemptStream");
+    try eql("", refused.stdout);
+    try expect(!(try ctx.exists("sessions")));
+}
+
+fn expectRetryAttempts(ctx: *Case, rows: []const Json, split: bool, recovers: bool) !void {
+    const starts = try ctx.pick(rows, "type", "agent_start");
+    const ends = try ctx.pick(rows, "type", "agent_end");
+    const turns_started = try ctx.pick(rows, "type", "turn_start");
+    const turns_ended = try ctx.pick(rows, "type", "turn_end");
+    const admitted = try ctx.pick(rows, "type", "auto_retry_start");
+    const retries_ended = try ctx.pick(rows, "type", "auto_retry_end");
+    const settled = try ctx.pick(rows, "type", "agent_settled");
+    const expected: usize = if (split) 2 else 1;
+    try expect(starts.len == expected and ends.len == expected);
+    try expect(turns_started.len == expected and turns_ended.len == expected);
+    try expect(admitted.len == @as(usize, if (recovers) 1 else 0) and retries_ended.len == admitted.len);
+    try expect(settled.len == 1);
+    try expect(!(try truth(ends[expected - 1], "willRetry")));
+    try expectSettled(rows[rows.len - 1]);
+    if (split) {
+        try expect(try truth(ends[0], "willRetry"));
+        const first_end = try nextRetryFrame(rows, 0, "agent_end");
+        const retry = try nextRetryFrame(rows, first_end + 1, "auto_retry_start");
+        const entered = try nextRetryFrame(rows, retry + 1, "agent_start");
+        _ = try nextRetryFrame(rows, entered + 1, "message_update");
+        try eql("ProviderUnavailable", try text(admitted[0], "errorMessage"));
+        try expect(try truth(retries_ended[0], "success"));
+    }
+}
+
+fn nextRetryFrame(rows: []const Json, start_at: usize, kind: []const u8) !usize {
+    for (rows[start_at..], start_at..) |row, i| {
+        if (Case.eql(kind, try text(row, "type"))) return i;
+    }
+    return error.MissingFixture;
 }
 
 fn epochMillis(stamp: []const u8) !i64 {
