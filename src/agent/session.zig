@@ -1102,8 +1102,8 @@ pub const Session = struct {
     fn projectUsageEvidence(entries: []const SessionEntry) !usage_evidence.Recorded {
         if (entries.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
         var result: usage_evidence.Builder = .{};
-        for (entries) |*entry| {
-            if (entry.usageSource() != null) try result.add(entry.usage);
+        for (entries) |*usage_row| {
+            if (usage_row.usageSource() != null) try result.add(usage_row.usage);
         }
         return result.finish();
     }

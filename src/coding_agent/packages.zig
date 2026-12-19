@@ -736,7 +736,7 @@ pub fn previewResourceFilter(
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const manifest = try boundedManifest(a, raw_manifest);
+    const parsed_manifest = try boundedManifest(a, raw_manifest);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var inventory: std.ArrayList([]const u8) = .empty;
     for (supplied) |key| {
@@ -751,7 +751,7 @@ pub fn previewResourceFilter(
 
     var mode: FileSelectionMode = .conventional_default;
     var declarations: FilterPlan = .{};
-    if (manifest.pi) |pi| {
+    if (parsed_manifest.pi) |pi| {
         mode = .omitted_category;
         if (pi.object.get(@tagName(category))) |entries| {
             if (entries != .array or entries.array.items.len > max_preview_rules) return error.BadPackageManifest;
@@ -796,7 +796,7 @@ pub fn previewResourceFilter(
 
 test "package filter preview narrows the declared caller inventory and counts four inert categories" {
     const t = std.testing;
-    const manifest =
+    const fixture_manifest =
         \\{"name":"owned","pi":{
         \\ "prompts":["./notes/**/*.md","!notes/private/**","+notes/private/kept.md","-notes/drop.md"],
         \\ "skills":[],
@@ -804,7 +804,7 @@ test "package filter preview narrows the declared caller inventory and counts fo
         \\ "extensions":["extensions/*.ts","extensions/only.js"]
         \\}}
     ;
-    const prompts = try previewResourceFilter(t.allocator, manifest, .prompts, &.{
+    const prompts = try previewResourceFilter(t.allocator, fixture_manifest, .prompts, &.{
         "notes/start.md", "notes/nested/real.md", "notes/private/kept.md", "notes/private/no.md",
         "notes/drop.md", "foreign/inert.md", "notes/start.md",
     }, &.{ "notes/*.md", "!notes/start.md", "+notes/private/kept.md", "+foreign/inert.md" });
@@ -817,16 +817,16 @@ test "package filter preview narrows the declared caller inventory and counts fo
         .tally = ResourceFilterTally{ .manifest_matches = 5, .manifest_admitted = 3, .selected = 1 },
     }, prompts);
 
-    const skills = try previewResourceFilter(t.allocator, manifest, .skills, &.{"skills/review/SKILL.md"}, &.{"+skills/review/SKILL.md"});
+    const skills = try previewResourceFilter(t.allocator, fixture_manifest, .skills, &.{"skills/review/SKILL.md"}, &.{"+skills/review/SKILL.md"});
     try t.expectEqual(.explicit_empty, skills.mode);
     try t.expectEqualDeep(ResourceFilterTally{}, skills.tally.?);
     const only_override = try previewResourceFilter(t.allocator,
         \\{"pi":{"prompts":["+notes/start.md"]}}
     , .prompts, &.{"notes/start.md"}, null);
     try t.expectEqualDeep(ResourceFilterTally{}, only_override.tally.?);
-    const themes = try previewResourceFilter(t.allocator, manifest, .themes, &.{ "themes/main.json", "themes/sub/alt.json" }, null);
+    const themes = try previewResourceFilter(t.allocator, fixture_manifest, .themes, &.{ "themes/main.json", "themes/sub/alt.json" }, null);
     try t.expectEqualDeep(ResourceFilterTally{ .manifest_matches = 1, .manifest_admitted = 1, .selected = 1 }, themes.tally.?);
-    const extensions = try previewResourceFilter(t.allocator, manifest, .extensions, &.{
+    const extensions = try previewResourceFilter(t.allocator, fixture_manifest, .extensions, &.{
         "extensions/source.ts", "extensions/only.js", "extensions/outside.js",
     }, &.{});
     try t.expectEqualDeep(ResourceFilterTally{ .manifest_matches = 2, .manifest_admitted = 2, .selected = 0 }, extensions.tally.?);
