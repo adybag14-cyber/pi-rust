@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const models = @import("models.zig");
 const resources = @import("resources.zig");
+const theme_mod = @import("../tui/theme.zig");
 const ScopeEntry = @import("live_state.zig").ScopeEntry;
 const max_bytes = 1024 * 1024;
 
@@ -204,6 +205,10 @@ pub const Snapshot = struct {
     /// Model and scope defaults are exact IDs from the current catalog. They
     /// never persist an override to the user's already pinned provider.
     pub fn saveStartup(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, choice: StartupChoice) !bool {
+        return self.saveStartupWithThemes(a, io, provider, available, null, choice);
+    }
+
+    pub fn saveStartupWithThemes(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, theme_registry: ?*const theme_mod.Registry, choice: StartupChoice) !bool {
         var document = try parse(a, self.original orelse "{}");
         const object = &document.object;
         if (choice == .model or choice == .scope or choice == .model_thinking) {
@@ -247,8 +252,9 @@ pub const Snapshot = struct {
             .model_thinking => unreachable,
             .theme => |maybe| value: {
                 const name = maybe orelse unreachable;
-                if (!std.mem.eql(u8, name, "dark") and !std.mem.eql(u8, name, "light") and
-                    !std.mem.eql(u8, name, "system") and !std.mem.eql(u8, name, "light/dark"))
+                const fixed = std.mem.eql(u8, name, "dark") or std.mem.eql(u8, name, "light") or
+                    std.mem.eql(u8, name, "system") or std.mem.eql(u8, name, "light/dark");
+                if (!fixed and !(if (theme_registry) |known| known.canSaveProfileChoice(name) else false))
                     return error.UnavailableStartupTheme;
                 break :value .{ .string = name };
             },

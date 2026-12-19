@@ -56,6 +56,7 @@ pub const cases = .{
     .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
     .{ "test_conversation_presets_save_individual_queue_and_local_compaction_defaults", conversationPresets },
     .{ "test_startup_profile_persists_independent_per_model_thinking_and_theme", modelThinkingAndTheme },
+    .{ "test_startup_theme_pairs_save_only_selected_profile_palettes_after_confirmation", saveProfileThemePair },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
@@ -2311,6 +2312,32 @@ fn modelThinkingAndTheme(ctx: *Case) !void {
     const levels = file.object.get("modelThinkingLevels").?.object;
     try std.testing.expectEqualStrings("high", levels.get("openai/gpt-4o").?.string);
     try std.testing.expectEqualStrings("minimal", levels.get("openai/gpt-4o-mini").?.string);
+}
+
+fn saveProfileThemePair(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"unchanged\":\"retain\"}");
+    try ctx.write("agent/themes/read-light.json", "{\"name\":\"read-light\",\"colors\":{\"accent\":29}}");
+    try ctx.write("agent/themes/read-dark.json", "{\"name\":\"read-dark\",\"colors\":{\"accent\":34}}");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "startup color theme\r" },
+            .{ .wait_for = .{ .saw = "Choose a startup color theme" }, .keys = "choose two profile palettes\r" },
+            .{ .wait_for = .{ .saw = "Palette on a light terminal" }, .keys = "read-light\r" },
+            .{ .wait_for = .{ .saw = "Palette on a dark terminal" }, .keys = "read-dark\r" },
+            .{ .wait_for = .{ .saw = "Save startup theme: read-light/read-dark?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "Startup choice saved to your user profile.");
+    const profile = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    try std.testing.expectEqualStrings("read-light/read-dark", profile.object.get("theme").?.string);
+    try std.testing.expectEqualStrings("retain", profile.object.get("unchanged").?.string);
 }
 
 fn modelStartupSaveKeys(ctx: *Case) !void {
