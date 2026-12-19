@@ -392,12 +392,20 @@ const QueueReporter = struct {
 };
 
 const RetryObservation = struct {
+    const Attempt = struct { request: usize, index: usize };
+
     phase: enum { unstarted, open, backoff } = .unstarted,
     logical_requests: usize = 0,
-    current_adapter: ?usize = null,
-    admitted_adapter: ?usize = null,
+    current_adapter: ?Attempt = null,
+    admitted_adapter: ?Attempt = null,
     first_message: usize = 0,
     eligible: bool = true,
+    all_requests: bool = false,
+
+    fn observesRequest(self: RetryObservation) bool {
+        return self.eligible and self.logical_requests != 0 and
+            (self.logical_requests == 1 or self.all_requests);
+    }
 };
 
 pub const Server = struct {
@@ -419,6 +427,7 @@ pub const Server = struct {
     tool_call_deltas: bool = false,
     wire_deltas: bool = false,
     retry_attempt_events: bool = false,
+    all_request_retry_events: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
     worker: ?Io.Future(anyerror!void) = null,
     ready: Io.Event = .unset,
@@ -498,6 +507,7 @@ pub const Server = struct {
     }
     fn retryObservation(self: *Server, state: *RetryObservation) ?*RetryObservation {
         if (!self.retry_attempt_events or !self.wire_deltas or !self.settled_events or self.live.agent_cfg.request_monitor != null) return null;
+        state.all_requests = self.all_request_retry_events;
         return state;
     }
 
@@ -1485,18 +1495,21 @@ const Events = struct {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
         const retry = self.retry orelse return;
         if (self.err != null) return error.RetryObservationOutput;
+        const actual: RetryObservation.Attempt = .{ .request = retry.logical_requests, .index = attempt };
         if (retry.phase == .backoff) {
-            self.openObservedRetry(retry, attempt) catch |err| {
+            self.openObservedRetry(retry, actual) catch |err| {
                 self.err = err;
                 _ = self.queue.abort();
                 return error.RetryObservationOutput;
             };
         }
-        retry.current_adapter = attempt;
+        retry.current_adapter = actual;
     }
 
-    fn openObservedRetry(self: *Events, retry: *RetryObservation, attempt: usize) !void {
-        if (retry.admitted_adapter != attempt or retry.logical_requests != 1) return error.InvalidRetryObservation;
+    fn openObservedRetry(self: *Events, retry: *RetryObservation, actual: RetryObservation.Attempt) !void {
+        const admitted = retry.admitted_adapter orelse return error.InvalidRetryObservation;
+        if (!retry.observesRequest() or admitted.request != actual.request or admitted.index != actual.index)
+            return error.InvalidRetryObservation;
         try send(self.io, .{ .type = "agent_start" });
         try send(self.io, .{ .type = "turn_start" });
         retry.admitted_adapter = null;
@@ -1506,9 +1519,10 @@ const Events = struct {
     fn closeForAdmittedRetry(self: *Events, event: agent.AgentEvent) !void {
         const retry = self.retry orelse return;
         const current = retry.current_adapter orelse return;
-        // Only a real retry admission of the first, pre-output request.
-        if (!retry.eligible or retry.logical_requests != 1 or retry.phase != .open or
-            self.streaming or self.previous != null or self.next_turn_pending or event.attempt != current + 1) return;
+        // Queued input, tool results and a new logical request are not retries.
+        // Require the engine's admission for this actual pre-output adapter.
+        if (!retry.observesRequest() or retry.phase != .open or current.request != retry.logical_requests or
+            self.streaming or self.previous != null or self.next_turn_pending or event.attempt != current.index + 1) return;
         if (!eq(event.text, "ProviderRateLimited") and !eq(event.text, "ProviderUnavailable")) return;
 
         // The adapter failed without assistant output. Report that actual
@@ -1526,7 +1540,7 @@ const Events = struct {
         try send(self.io, .{ .type = "turn_end", .message = failure, .toolResults = [_]Message{} });
         try send(self.io, .{ .type = "agent_end", .messages = self.messages.items[retry.first_message..], .willRetry = true });
         retry.first_message = self.messages.items.len;
-        retry.admitted_adapter = event.attempt;
+        retry.admitted_adapter = .{ .request = current.request, .index = event.attempt };
         retry.current_adapter = null;
         retry.phase = .backoff;
     }
@@ -1534,6 +1548,10 @@ const Events = struct {
     fn beforeRequest(ctx: ?*anyopaque) !void {
         const self: *Events = @ptrCast(@alignCast(ctx.?));
         if (self.err) |err| return err;
+        if (self.retry) |retry| {
+            // A new engine request must not borrow a pending retry admission.
+            if (retry.phase != .open or retry.admitted_adapter != null) return error.InvalidRetryObservation;
+        }
         if (self.queue_reporter) |reporter| reporter.publish(self.queue) catch |err| {
             self.err = err;
             return err;

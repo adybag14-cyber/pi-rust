@@ -29,6 +29,7 @@ pub const cases = .{
     .{ "test_pi_json_settles_a_started_failure_but_never_a_rejected_prompt", jsonSettledFailure },
     .{ "test_pi_wire_final_failure_reports_no_retry_in_rpc_and_json", finalFailureRetryShape },
     .{ "test_pi_wire_observes_admitted_first_request_retry_in_rpc_and_json", retryAttemptWire },
+    .{ "test_pi_wire_observes_admitted_later_tool_retry_in_rpc_and_json", laterToolRetryWire },
     .{ "test_chat_stream_releases_text_before_server_finishes", releasesEarly },
 };
 
@@ -499,6 +500,171 @@ fn nextRetryFrame(rows: []const Json, start_at: usize, kind: []const u8) !usize 
         if (Case.eql(kind, try text(row, "type"))) return i;
     }
     return error.MissingFixture;
+}
+
+pub fn expectRetryLifecycle(rows: []const Json, expected: []const []const u8) !void {
+    const tags = [_][]const u8{
+        "agent_start", "turn_start", "tool_execution_start", "tool_execution_end", "turn_end",
+        "agent_end", "auto_retry_start", "auto_retry_end", "error", "agent_settled",
+    };
+    var seen: usize = 0;
+    for (rows) |row| {
+        const actual = try text(row, "type");
+        for (tags) |tag| {
+            if (!Case.eql(actual, tag)) continue;
+            try expect(seen < expected.len);
+            try eql(expected[seen], actual);
+            seen += 1;
+            break;
+        }
+    }
+    try expect(seen == expected.len);
+}
+
+const later_tool_prefix = [_][]const u8{
+    "agent_start", "turn_start", "tool_execution_start", "tool_execution_end", "turn_end", "turn_start",
+};
+
+fn laterToolRetryWire(ctx: *Case) !void {
+    const Scope = enum { ordinary, first, all };
+    const cases_to_run = [_]struct {
+        scope: Scope = .all,
+        partial: bool = false,
+        allowed: bool = true,
+        replay_fails_silently: bool = false,
+    }{
+        .{ .scope = .ordinary },
+        .{ .scope = .first },
+        .{},
+        .{ .partial = true },
+        .{ .allowed = false },
+        .{ .replay_fails_silently = true },
+    };
+    const history = .{
+        .roles = .{ "user", "assistant", "tool" },
+        .last_tool_call_id = "owned-tool",
+        .last_is_error = true,
+        .tools = [_][]const u8{},
+        .streaming = true,
+    };
+    const old_flag: []const []const u8 = &.{"--pi-retry-attempt-events"};
+    const new_flags: []const []const u8 = &.{ "--pi-retry-attempt-events", "--pi-all-request-retry-events" };
+    for (cases_to_run) |scenario| {
+        const chunks: []const []const u8 = if (scenario.partial) &.{"fictional unfinished reply"} else &.{};
+        const replay_chunks: []const []const u8 = if (scenario.replay_fails_silently) &.{} else &.{"fictional later recovery"};
+        const replay_error: ?[]const u8 = if (scenario.replay_fails_silently) "interrupted" else null;
+        try ctx.answersValue(.{
+            .{ .chunks = .{"fictional tool turn"}, .tool_calls = .{
+                .{ .id = "owned-tool", .name = "read", .arguments = .{ .path = "not-opened-by-fixture.txt" } },
+            } },
+            .{ .chunks = chunks, .failure = "unavailable", .expect = history },
+            .{ .chunks = replay_chunks, .failure = replay_error, .expect = history },
+        });
+        const common = &[_][]const u8{
+            "--no-session", "--no-tools", "--stream", "--pi-wire-deltas", "--retry-delay-ms", "10",
+            "--retries", if (scenario.allowed) "1" else "0",
+        };
+        const selection: []const []const u8 = switch (scenario.scope) {
+            .ordinary => &.{},
+            .first => old_flag,
+            .all => new_flags,
+        };
+        const admitted = scenario.allowed and !scenario.partial;
+        const recover = admitted and !scenario.replay_fails_silently;
+        const split = admitted and scenario.scope == .all;
+        const rpc_flags = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{"--rpc-settled-events"}, selection });
+        const rpc = try ctx.rpc(request, rpc_flags);
+        try eql("started", try text(try Case.data(rpc[0]), "disposition"));
+        try expectLaterToolRetry(ctx, rpc, recover, split);
+        const json_args = try std.mem.concat(ctx.a, []const u8, &.{
+            &.{ "--mode", "json", "--event-format", "pi", "--json-settled-events" },
+            common,
+            selection,
+            &.{"fictional later request"},
+        });
+        const run = try ctx.pi(json_args, .{ .success = recover });
+        const rows = try ctx.jsonLines(run.stdout);
+        try eql("session", try text(rows[0], "type"));
+        try expectLaterToolRetry(ctx, rows, recover, split);
+    }
+    const rejected = try ctx.pi(&.{
+        "--mode", "json", "--event-format", "pi", "--json-settled-events", "--stream", "--pi-wire-deltas",
+        "--pi-all-request-retry-events", "no request with the extension alone",
+    }, .{ .success = false });
+    try has(rejected.stderr, "ExpectedPiRetryAttemptStream");
+    try eql("", rejected.stdout);
+    try expect(!(try ctx.exists("not-opened-by-fixture.txt")));
+    try expect(!(try ctx.exists("sessions")));
+}
+
+fn expectLaterToolRetry(ctx: *Case, rows: []const Json, recover: bool, split: bool) !void {
+    if (split and recover) {
+        try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
+            "turn_end", "agent_end", "auto_retry_start", "agent_start", "turn_start",
+            "auto_retry_end", "turn_end", "agent_end", "agent_settled",
+        }));
+    } else if (split) {
+        try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
+            "turn_end", "agent_end", "auto_retry_start", "agent_start", "turn_start",
+            "auto_retry_end", "turn_end", "error", "agent_end", "agent_settled",
+        }));
+    } else if (recover) {
+        try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
+            "auto_retry_start", "auto_retry_end", "turn_end", "agent_end", "agent_settled",
+        }));
+    } else {
+        try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
+            "turn_end", "error", "agent_end", "agent_settled",
+        }));
+    }
+
+    const tool_ends = try ctx.pick(rows, "type", "tool_execution_end");
+    try expect(tool_ends.len == 1 and try truth(tool_ends[0], "isError"));
+    try eql("owned-tool", try text(tool_ends[0], "toolCallId"));
+    const turns = try ctx.pick(rows, "type", "turn_end");
+    const tool_results = try field(turns[0], "toolResults");
+    try expect(tool_results == .array and tool_results.array.items.len == 1);
+    try eql("owned-tool", try text(tool_results.array.items[0], "toolCallId"));
+    const ends = try ctx.pick(rows, "type", "agent_end");
+    const terminal = ends[ends.len - 1];
+    try expect(!(try truth(terminal, "willRetry")));
+    if (split) {
+        try expect(try truth(ends[0], "willRetry"));
+        const committed = try field(ends[0], "messages");
+        try expect(committed == .array and committed.array.items.len == 3);
+        try eql("user", try text(committed.array.items[0], "role"));
+        try eql("assistant", try text(committed.array.items[1], "role"));
+        try eql("owned-tool", try text(committed.array.items[2], "toolCallId"));
+        const failed = try field(turns[1], "message");
+        try eql("ProviderUnavailable", try text(failed, "errorMessage"));
+        try ctx.expectJson("[]", try field(turns[1], "toolResults"));
+        const resumed = try field(terminal, "messages");
+        const ended = try index(rows, 0, "agent_end");
+        const admitted = try index(rows, ended + 1, "auto_retry_start");
+        const entered = try index(rows, admitted + 1, "agent_start");
+        const retry_end = try index(rows, entered + 1, "auto_retry_end");
+        if (recover) {
+            try expect(resumed == .array and resumed.array.items.len == 1);
+            try eql("fictional later recovery", try firstText(resumed.array.items[0]));
+            const delta = try index(rows, entered + 1, "message_update");
+            try expect(delta < retry_end);
+        } else {
+            // A silent adapter really entered and returned, unlike a
+            // canceled backoff: it owns a failed run but no message delta.
+            try ctx.expectJson("[]", resumed);
+            try eql("IncompleteStream", try text(terminal, "error"));
+            try expect(!(try truth(rows[retry_end], "success")));
+            try eql("IncompleteStream", try text(rows[retry_end], "finalError"));
+            try std.testing.expectError(error.NoEvent, index(rows, entered + 1, "message_update"));
+        }
+    } else if (recover) {
+        const messages = try field(terminal, "messages");
+        try expect(messages == .array and messages.array.items.len == 4);
+        try eql("fictional later recovery", try firstText(messages.array.items[3]));
+    } else {
+        try eql("ProviderUnavailable", try text(terminal, "error"));
+    }
+    try expectSettled(rows[rows.len - 1]);
 }
 
 fn epochMillis(stamp: []const u8) !i64 {
