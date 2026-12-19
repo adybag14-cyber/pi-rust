@@ -8,12 +8,16 @@ pub const Provider = enum {
     google,
     mock,
     deepseek,
+    cerebras,
+    nvidia,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
         if (std.mem.eql(u8, s, "anthropic")) return .anthropic;
         if (std.mem.eql(u8, s, "google") or std.mem.eql(u8, s, "gemini")) return .google;
         if (std.mem.eql(u8, s, "deepseek")) return .deepseek;
+        if (std.mem.eql(u8, s, "cerebras")) return .cerebras;
+        if (std.mem.eql(u8, s, "nvidia")) return .nvidia;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -24,7 +28,18 @@ pub const Provider = enum {
             .anthropic => "anthropic",
             .google => "google",
             .deepseek => "deepseek",
+            .cerebras => "cerebras",
+            .nvidia => "nvidia",
             .mock => "mock",
+        };
+    }
+
+    /// New first-party chat clients must opt in and use only their own
+    /// ambient credential. This does not describe generic custom endpoints.
+    pub fn scopedTextChat(self: Provider) bool {
+        return switch (self) {
+            .deepseek, .cerebras, .nvidia => true,
+            else => false,
         };
     }
 };
@@ -58,6 +73,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .mock, .id = "mock", .display = "Mock (scripted)" },
     .{ .provider = .deepseek, .id = "deepseek-flash", .display = "DeepSeek Flash" },
     .{ .provider = .deepseek, .id = "deepseek-v4-pro", .display = "DeepSeek V4 Pro" },
+    .{ .provider = .cerebras, .id = "gpt-oss-120b", .display = "GPT-OSS 120B (Cerebras text route)" },
+    .{ .provider = .nvidia, .id = "meta/llama-3.1-8b-instruct", .display = "Llama 3.1 8B (NVIDIA NIM text route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -65,12 +82,14 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
     if (explicit) |k| return k;
     // The new first-party route never takes an ambient generic or other
     // provider's key. Explicit CLI credentials remain explicit.
-    if (provider != .deepseek) if (environ.get(config.ENV_API_KEY)) |k| return k;
+    if (!provider.scopedTextChat()) if (environ.get(config.ENV_API_KEY)) |k| return k;
     return switch (provider) {
         .openai => environ.get(config.ENV_OPENAI_KEY),
         .anthropic => environ.get(config.ENV_ANTHROPIC_KEY),
         .google => environ.get(config.ENV_GOOGLE_KEY) orelse environ.get(config.ENV_GEMINI_KEY),
         .deepseek => environ.get(config.ENV_DEEPSEEK_KEY),
+        .cerebras => environ.get(config.ENV_CEREBRAS_KEY),
+        .nvidia => environ.get(config.ENV_NVIDIA_KEY),
         .mock => null,
     };
 }
@@ -95,6 +114,8 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .anthropic => "claude-sonnet-4-20250514",
         .google => "gemini-2.0-flash",
         .deepseek => "deepseek-flash",
+        .cerebras => "gpt-oss-120b",
+        .nvidia => "meta/llama-3.1-8b-instruct",
         .mock => "mock",
     };
 }
@@ -105,6 +126,8 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .anthropic => "https://api.anthropic.com",
         .google => "https://generativelanguage.googleapis.com/v1beta",
         .deepseek => "https://api.deepseek.com",
+        .cerebras => "https://api.cerebras.ai/v1",
+        .nvidia => "https://integrate.api.nvidia.com/v1",
         .mock => "",
     };
 }
@@ -138,4 +161,22 @@ test "resolveApiKey prefers explicit" {
     defer env.deinit();
     const k = resolveApiKey(.openai, "sk-test", &env);
     try std.testing.expectEqualStrings("sk-test", k.?);
+}
+
+test "scoped Cerebras and NVIDIA text routes use only their corresponding ambient key" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "dummy");
+    try env.put(config.ENV_OPENAI_KEY, "NOT-A-KEY");
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expect(resolveApiKey(.cerebras, null, &env) == null);
+    try t.expect(resolveApiKey(.nvidia, null, &env) == null);
+    try env.put(config.ENV_NVIDIA_KEY, "NOT-A-KEY");
+    try t.expectEqualStrings("NOT-A-KEY", resolveApiKey(.nvidia, null, &env).?);
+    try t.expect(resolveApiKey(.cerebras, null, &env) == null);
+    try env.put(config.ENV_CEREBRAS_KEY, "dummy");
+    try t.expectEqualStrings("dummy", resolveApiKey(.cerebras, null, &env).?);
+    try t.expectEqualStrings("https://api.cerebras.ai/v1", defaultBaseUrl(.cerebras));
+    try t.expectEqualStrings("https://integrate.api.nvidia.com/v1", defaultBaseUrl(.nvidia));
 }
