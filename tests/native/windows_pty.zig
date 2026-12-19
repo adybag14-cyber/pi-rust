@@ -75,9 +75,7 @@ extern "kernel32" fn PeekConsoleInputW(handle: H, records: [*]InputRecord, count
 extern "kernel32" fn GetConsoleScreenBufferInfo(handle: H, info: *ConsoleScreenBufferInfo) callconv(.winapi) i32;
 const ConsoleCell = extern struct { unit: u16, attributes: u16 };
 extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*const anyopaque, creation: u32, flags: u32, template: ?H) callconv(.winapi) H;
-const ConsoleCursorInfo = extern struct { size: u32, visible: i32 };
 extern "kernel32" fn ReadConsoleOutputW(handle: H, cells: [*]ConsoleCell, size: Coord, origin: Coord, region: *WindowRect) callconv(.winapi) i32;
-extern "kernel32" fn GetConsoleCursorInfo(handle: H, info: *ConsoleCursorInfo) callconv(.winapi) i32;
 extern "kernel32" fn SwitchToThread() callconv(.winapi) i32;
 extern "kernel32" fn ExitProcess(exit_code: u32) callconv(.winapi) noreturn;
 extern "kernel32" fn SetStdHandle(handle: u32, value: ?H) callconv(.winapi) i32;
@@ -326,6 +324,10 @@ const CloseTask = struct {
 };
 
 fn closeAndDrain(ctx: *Case, console: H, output_pipe: *?H, output: *std.ArrayList(u8), retain: bool) !void {
+    return closeAndDrainWithEof(ctx, console, output_pipe, output, retain, false);
+}
+
+fn closeAndDrainWithEof(ctx: *Case, console: H, output_pipe: *?H, output: *std.ArrayList(u8), retain: bool, require_eof: bool) !void {
     var task: CloseTask = .{ .console = console };
     const thread = std.Thread.spawn(.{}, CloseTask.run, .{&task}) catch |err| {
         drop(output_pipe);
@@ -337,7 +339,17 @@ fn closeAndDrain(ctx: *Case, console: H, output_pipe: *?H, output: *std.ArrayLis
     const deadline = proc.now(ctx.io, 2000);
     while (!proc.expired(ctx.io, deadline)) {
         const chunk = try drain(ctx, output_pipe.*.?, output, !retain);
-        if (!chunk and task.done.load(.acquire)) return;
+        if (!chunk and task.done.load(.acquire)) {
+            if (!require_eof) return;
+            // A temporarily empty pipe or ERROR_NO_DATA is not EOF.
+            if (PeekNamedPipe(output_pipe.*.?, null, 0, null, null, null) == 0) {
+                switch (GetLastError()) {
+                    broken_pipe => return,
+                    no_data => {},
+                    else => return error.PseudoConsolePeekFailed,
+                }
+            }
+        }
         if (!chunk) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
     }
     return error.PseudoConsoleTailTimeout;
@@ -356,7 +368,6 @@ const ComposerModeFailure = enum(u8) {
     output_mode,
     input_mode_range,
     output_mode_range,
-    cursor_info,
 };
 
 fn exitComposerModeFailure(operation: ComposerModeFailure, detail: u32) noreturn {
@@ -437,13 +448,11 @@ fn currentComposerFrame(input: H, output: H, shape: ComposerShape) !bool {
     var delivered = requested;
     var cells: [200]ConsoleCell = undefined; // at most two exact rows of at most 100 cells
     if (ReadConsoleOutputW(output, &cells, .{ .x = shape.columns, .y = if (two_rows) 2 else 1 }, .{ .x = 0, .y = 0 }, &delivered) == 0)
-        return error.FixtureObserverCannotReadComposerCells;
+        ExitProcess(0x4353_0000 | @min(GetLastError(), 0xffff));
     var after: ConsoleScreenBufferInfo = undefined;
-    var cursor: ConsoleCursorInfo = undefined;
-    if (GetConsoleScreenBufferInfo(output, &after) == 0 or GetConsoleCursorInfo(output, &cursor) == 0)
-        return error.FixtureObserverCannotReadViewport;
+    if (GetConsoleScreenBufferInfo(output, &after) == 0) return error.FixtureObserverCannotReadViewport;
     if (!std.meta.eql(requested, delivered) or !std.meta.eql(before.window, after.window) or
-        !std.meta.eql(before.cursor, after.cursor) or cursor.visible != 0) return false;
+        !std.meta.eql(before.cursor, after.cursor)) return false;
     const mode = try actualConsoleMode(input);
     if (mode & 7 != 0 or mode & 0x0200 == 0) return false;
     const cols: usize = @intCast(shape.columns);
@@ -505,9 +514,7 @@ pub fn observeIdleComposer(io: Io, phase: []const u8, pi_arg: []const u8) !void 
         if (GetConsoleMode(output, &out_mode) == 0) exitComposerModeFailure(.output_mode, GetLastError());
         if (in_mode > 0x7ff) exitComposerModeFailure(.input_mode_range, in_mode);
         if (out_mode > 0x7ff) exitComposerModeFailure(.output_mode_range, out_mode);
-        var cursor: ConsoleCursorInfo = undefined;
-        if (GetConsoleCursorInfo(output, &cursor) == 0) exitComposerModeFailure(.cursor_info, GetLastError());
-        ExitProcess(0x4600_0000 | in_mode | (out_mode << 11) | (@as(u32, @intFromBool(cursor.visible != 0)) << 22));
+        ExitProcess(0x4600_0000 | in_mode | (out_mode << 11));
     }
     const shape = composerShape(which);
     const deadline = proc.now(io, 4000);
@@ -541,13 +548,16 @@ fn waitComposerObserver(ctx: *Case, console: H, pipe: H, capture: *std.ArrayList
                     return error.PseudoConsoleStatusFailed;
                 }
                 if (which == .mode) {
-                    if (code & 0xff80_0000 != 0x4600_0000) {
+                    if (code & 0xffc0_0000 != 0x4600_0000) {
                         reportComposerModeFailure(code);
                         return error.FixtureObserverCannotReadOwnedMode;
                     }
                 } else {
+                    if (code & 0xffff_0000 == 0x4353_0000) {
+                        std.debug.print("ConPTY composer frame observer: read_cells detail16={d}\n", .{code & 0xffff});
+                        return error.FixtureObserverCannotReadComposerCells;
+                    }
                     if (code != composerFrameReceipt(which)) return error.FixtureObserverNeverSawCurrentComposerFrame;
-                    std.debug.print("ConPTY composer current {s}: exact cells and caret\n", .{@tagName(which)});
                 }
                 return code;
             },
@@ -557,6 +567,116 @@ fn waitComposerObserver(ctx: *Case, console: H, pipe: H, capture: *std.ArrayList
         if (!chunk) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
     }
     return error.FixtureComposerObserverTimedOut;
+}
+
+// A bounded passive decoder for the fixture's owned ConPTY output. Only
+// complete 7-bit control tokens can change state; no payload is logged.
+const ComposerWire = struct {
+    offset: usize = 0,
+    alternate: Mode = .{},
+    paste: Mode = .{},
+    shown: Mode = .{},
+
+    const Mode = struct {
+        value: ?bool = null,
+        at: usize = 0,
+
+        fn has(self: Mode, expected: bool, since: usize) bool {
+            return (self.value orelse return false) == expected and self.at >= since;
+        }
+    };
+
+    fn matches(self: ComposerWire, active: bool, since: usize) bool {
+        return self.alternate.has(active, since) and self.paste.has(active, since) and self.shown.has(!active, since);
+    }
+
+    fn observeCsi(self: *ComposerWire, body: []const u8, final: u8, at: usize) !void {
+        if (final == 'p' and std.mem.eql(u8, body, "!")) return error.UnexpectedOwnedComposerWire;
+        if (body.len == 0 or body[0] != '?') return;
+        if (final != 'h' and final != 'l' and final != 's' and final != 'r') return;
+        var params = std.mem.splitScalar(u8, body[1..], ';');
+        const next: Mode = .{ .value = final == 'h', .at = at };
+        while (params.next()) |word| {
+            if (word.len == 0) return error.UnexpectedOwnedComposerWire;
+            for (word) |byte| if (byte < '0' or byte > '9') return error.UnexpectedOwnedComposerWire;
+            const mode = std.fmt.parseInt(u16, word, 10) catch return error.UnexpectedOwnedComposerWire;
+            switch (mode) {
+                47, 1047 => return error.UnexpectedOwnedComposerWire,
+                25, 1049, 2004 => {
+                    if (final != 'h' and final != 'l') return error.UnexpectedOwnedComposerWire;
+                    switch (mode) {
+                        25 => self.shown = next,
+                        1049 => {
+                            // Even a repeated 1049 set creates a new alternate screen.
+                            if (final == 'h' or self.alternate.value != next.value) self.shown = .{};
+                            self.alternate = next;
+                        },
+                        2004 => self.paste = next,
+                        else => unreachable,
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn scan(self: *ComposerWire, bytes: []const u8) !bool {
+        while (std.mem.indexOfScalar(u8, bytes[self.offset..], 0x1b)) |skipped| {
+            self.offset += skipped;
+            var at = self.offset + 1;
+            if (at == bytes.len) return false;
+            switch (bytes[at]) {
+                '[' => {
+                    at += 1;
+                    const body = at;
+                    while (at < bytes.len and bytes[at] >= 0x20 and bytes[at] <= 0x3f) : (at += 1) {
+                        if (at - body >= 64) return error.UnexpectedOwnedComposerWire;
+                    }
+                    if (at == bytes.len) return false;
+                    if (bytes[at] < 0x40 or bytes[at] > 0x7e) return error.UnexpectedOwnedComposerWire;
+                    try self.observeCsi(bytes[body..at], bytes[at], self.offset);
+                },
+                ']', 'P', 'X', '^', '_' => {
+                    const osc = bytes[at] == ']';
+                    at += 1;
+                    while (at < bytes.len) : (at += 1) {
+                        if (osc and bytes[at] == 7) break;
+                        if (bytes[at] == 0x1b) {
+                            at += 1;
+                            if (at == bytes.len) return false;
+                            if (bytes[at] != '\\') return error.UnexpectedOwnedComposerWire;
+                            break;
+                        }
+                    } else return false;
+                },
+                'c' => return error.UnexpectedOwnedComposerWire,
+                else => {
+                    while (at < bytes.len and bytes[at] >= 0x20 and bytes[at] <= 0x2f) : (at += 1) {}
+                    if (at == bytes.len) return false;
+                    if (bytes[at] < 0x30 or bytes[at] > 0x7e) return error.UnexpectedOwnedComposerWire;
+                },
+            }
+            self.offset = at + 1;
+        }
+        self.offset = bytes.len;
+        return true;
+    }
+};
+
+fn waitComposerWire(ctx: *Case, pipe: H, capture: *std.ArrayList(u8), overall: Io.Clock.Timestamp, wire: *ComposerWire, active: bool, since: usize) !void {
+    const local = proc.now(ctx.io, 4000);
+    while (!proc.expired(ctx.io, local) and !proc.expired(ctx.io, overall)) {
+        if (try drain(ctx, pipe, capture, false)) continue;
+        if ((try wire.scan(capture.items)) and wire.matches(active, since)) return;
+        try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+    }
+    return if (active) error.FixtureComposerCursorNotHidden else error.FixtureComposerWireNotRestored;
+}
+
+fn waitComposerFrame(ctx: *Case, console: H, pipe: H, capture: *std.ArrayList(u8), overall: Io.Clock.Timestamp, wire: *ComposerWire, since: usize, which: ComposerObservation, pi_pid: u32) !void {
+    _ = try waitComposerObserver(ctx, console, pipe, capture, overall, which, pi_pid);
+    try waitComposerWire(ctx, pipe, capture, overall, wire, true, since);
+    std.debug.print("ConPTY composer current {s}: exact cells and caret; outgoing cursor hidden\n", .{@tagName(which)});
 }
 
 fn waitComposerResize(ctx: *Case, console: H, pipe: H, capture: *std.ArrayList(u8), overall: Io.Clock.Timestamp, size: driving.Size) !void {
@@ -632,6 +752,8 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
         try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .mode, 0)
     else
         null;
+    var wire: ComposerWire = .{};
+    const composer_start = capture.items.len;
 
     const child = try launch(ctx, console, options);
     defer _ = CloseHandle(child.thread);
@@ -656,25 +778,25 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                 1 => {
                     if (idle_axes_observed or !std.mem.eql(u8, keys, idle_unicode_keys))
                         return error.InvalidOwnedIdleComposerSequence;
-                    _ = try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .wide, child.pid);
+                    try waitComposerFrame(ctx, console, output.read.?, &capture, deadline, &wire, composer_start, .wide, child.pid);
                     // Every operation in this block is output observation
                     // or resize control. The input pipe is not passed in.
                     try waitComposerResize(ctx, console, output.read.?, &capture, deadline, .{ .columns = 25, .rows = 30 });
                     if (type_of_proof == .repaint)
-                        _ = try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .narrow, child.pid);
+                        try waitComposerFrame(ctx, console, output.read.?, &capture, deadline, &wire, composer_start, .narrow, child.pid);
                     try waitComposerResize(ctx, console, output.read.?, &capture, deadline, .{ .columns = 25, .rows = 7 });
                     if (type_of_proof == .repaint)
-                        _ = try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .short, child.pid);
+                        try waitComposerFrame(ctx, console, output.read.?, &capture, deadline, &wire, composer_start, .short, child.pid);
                     idle_axes_observed = true;
                 },
                 3 => {
                     if (std.mem.indexOf(u8, capture.items[drive.cursor..], "^C") == null)
                         return error.InvalidOwnedIdleComposerSequence;
-                    _ = try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .empty, child.pid);
+                    try waitComposerFrame(ctx, console, output.read.?, &capture, deadline, &wire, composer_start, .empty, child.pid);
                     cancelled_from = capture.items.len;
                 },
                 4 => {
-                    _ = try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .empty, child.pid);
+                    try waitComposerFrame(ctx, console, output.read.?, &capture, deadline, &wire, composer_start, .empty, child.pid);
                     const after_cancel = capture.items[(cancelled_from orelse return error.InvalidOwnedIdleComposerSequence)..];
                     if (std.mem.indexOf(u8, after_cancel, "efghijklmnopqrstuvwx") != null or
                         std.mem.indexOf(u8, after_cancel, idle_unicode_receipt) != null)
@@ -710,13 +832,21 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                 if (initial_mode) |saved| {
                     if (!idle_axes_observed or cancelled_from == null or code != 0)
                         return error.InvalidOwnedIdleComposerSequence;
+                    // The post-exit observer's attachment and ConPTY teardown
+                    // cannot supply the first outgoing restoration receipt.
+                    try waitComposerWire(ctx, output.read.?, &capture, deadline, &wire, false, drive.cursor);
                     const restored = try waitComposerObserver(ctx, console, output.read.?, &capture, deadline, .mode, 0);
                     if (restored != saved) return error.FixtureOwnedComposerModeNotRestored;
-                    std.debug.print("ConPTY composer owned input, output and cursor state restored after exit\n", .{});
+                    try waitComposerWire(ctx, output.read.?, &capture, deadline, &wire, false, drive.cursor);
                 }
                 drop(&input.write);
                 needs_close = false;
-                try closeAndDrain(ctx, console, &output.read, &capture, true);
+                try closeAndDrainWithEof(ctx, console, &output.read, &capture, true, initial_mode != null);
+                if (initial_mode != null) {
+                    if (!(try wire.scan(capture.items)) or !wire.matches(false, drive.cursor))
+                        return error.FixtureComposerWireNotRestored;
+                    std.debug.print("ConPTY composer: input/output modes restored; outgoing cursor shown, paste and alternate off through EOF\n", .{});
+                }
                 const term: std.process.Child.Term = if (code <= 255) .{ .exited = @intCast(code) } else .{ .unknown = code };
                 return .{ .output = capture.items, .term = term };
             },
