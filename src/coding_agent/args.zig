@@ -100,6 +100,11 @@ pub const Args = struct {
     /// Non-prompt command, dispatched before loading project resources.
     command: ?[]const u8 = null,
     command_args: std.ArrayList([]const u8) = .empty,
+
+    pub fn archiveStdout(self: *const Args) bool {
+        return self.archive_path != null and !self.convert_tree and self.messages.items.len == 1 and
+            std.mem.eql(u8, self.messages.items[0], "-");
+    }
 };
 
 // A global profile selector can precede or follow a subcommand. Consume it
@@ -498,6 +503,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.mock_script = arg["--mock-script=".len..];
         } else if (std.mem.startsWith(u8, arg, "@")) {
             try result.file_args.append(arena, arg[1..]);
+        } else if (std.mem.eql(u8, arg, "-") and result.archive_path != null and !result.convert_tree) {
+            if (result.messages.items.len != 0) return error.ExpectedSingleOutputPath;
+            try appendPromptWord(arena, &result, arg);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownOption;
         } else {
@@ -531,6 +539,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if ((result.rpc_async or result.rpc_shell or result.rpc_state_events or result.rpc_settled_events or result.rpc_queue_events) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.json_settled_events and (result.mode != .json or result.event_format != .pi or
         result.list_models or result.list_sessions or result.search_sessions != null or result.session_previews or result.resume_session)) return error.ExpectedPiJsonPrompt;
+    if (result.archiveStdout() and (result.command != null or result.migrate_source != null or
+        result.list_models or result.list_sessions or result.resume_session or result.prompt_templates.items.len != 0))
+        return error.ConflictingExport;
     if (result.export_omit_hidden_custom) {
         if (result.convert_tree or result.migrate_source != null or result.command != null or
             result.print or result.interactive or result.mode != .text or result.list_models or result.list_sessions or
@@ -539,7 +550,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
 
         if (result.archive_path != null) {
             if (result.export_path != null or result.messages.items.len != 1) return error.ExpectedSingleBranchJsonlExport;
-            if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(result.messages.items[0]), ".jsonl")) return error.ExpectedJsonlPath;
+            if (!result.archiveStdout() and !std.ascii.eqlIgnoreCase(std.fs.path.extension(result.messages.items[0]), ".jsonl"))
+                return error.ExpectedJsonlPath;
         } else {
             const export_arg = result.export_path orelse return error.ExpectedSingleBranchJsonlExport;
             const selects_saved = result.session != null or result.continue_session;

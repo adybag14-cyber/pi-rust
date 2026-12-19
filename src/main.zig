@@ -195,8 +195,14 @@ fn start(init: std.process.Init) !void {
             });
             return;
         }
+        const archive_stdout = cli.archiveStdout();
+        if (archive_stdout and try Io.File.stdout().isTty(io)) return error.RedirectArchiveOutput;
         var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
+        if (archive_stdout) {
+            try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
+            return;
+        }
         if (cli.export_omit_hidden_custom) {
             try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, cli.messages.items[0], null);
         } else try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
