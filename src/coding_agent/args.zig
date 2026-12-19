@@ -75,6 +75,7 @@ pub const Args = struct {
     prompt_templates: std.ArrayList([]const u8) = .empty,
     no_prompt_templates: bool = false,
     project_package_member_filters: bool = false,
+    prefer_configured_resources: bool = false,
     themes: std.ArrayList([]const u8) = .empty,
     use_theme: ?[]const u8 = null,
     no_themes: bool = false,
@@ -465,6 +466,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.no_prompt_templates = true;
         } else if (std.mem.eql(u8, arg, "--project-package-member-filters")) {
             result.project_package_member_filters = true;
+        } else if (std.mem.eql(u8, arg, "--prefer-configured-resources")) {
+            result.prefer_configured_resources = true;
         } else if (std.mem.eql(u8, arg, "--no-context-files") or std.mem.eql(u8, arg, "-nc")) {
             result.no_context_files = true;
         } else if (std.mem.eql(u8, arg, "--model-search")) {
@@ -599,6 +602,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.project_package_member_filters and
         (!result.interactive or result.print or result.mode != .text or result.list_models or result.register_model_alias != null))
         return error.ProjectPackageMemberFiltersRequireInteractive;
+    if (result.prefer_configured_resources and
+        (!result.interactive or result.print or result.mode != .text or result.list_models or result.register_model_alias != null))
+        return error.ConfiguredResourcePrecedenceRequiresInteractive;
     if (result.session_relevance and !result.selector_query) return error.ExpectedSelectorQuery;
     if (result.named_only and result.search_sessions == null and !result.session_previews) return error.ExpectedSearchQuery;
     if (result.search_sessions != null or result.session_previews) {
@@ -744,6 +750,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  -np, --no-prompt-templates Disable prompt templates
         \\  --project-package-member-filters
         \\                            Narrow admitted project Markdown packages (-i, with --approve)
+        \\  --prefer-configured-resources
+        \\                            Prefer configured local Markdown for name collisions (-i)
         \\  -nc, --no-context-files    Skip AGENTS.md / CLAUDE.md
         \\  --list-models [query]      List known models
         \\  --model-search STYLE       With --list-models: list (table), selector or scope (ranked)
@@ -826,6 +834,32 @@ test "conventional append opt-out is a foreground text flag" {
 
     const literal = try parseArgs(alloc, &.{ "pi", "--", flag });
     try t.expect(!literal.no_default_append_system_prompt);
+    try t.expectEqualStrings(flag, literal.messages.items[0]);
+}
+
+test "configured resource precedence requires explicit foreground selection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flag = "--prefer-configured-resources";
+
+    const ordinary = try parseArgs(a, &.{ "pi", "-i", "--approve" });
+    try t.expect(!ordinary.prefer_configured_resources);
+    const opted = try parseArgs(a, &.{ "pi", "-i", flag, "--no-approve", "-ns", "-np" });
+    try t.expect(opted.interactive and opted.prefer_configured_resources and opted.no_skills and opted.no_prompt_templates);
+    try t.expectEqual(@as(?bool, false), opted.approve);
+    try t.expect(!opted.project_package_member_filters);
+    for ([_][]const []const u8{
+        &.{ "pi", flag },
+        &.{ "pi", flag, "--approve" },
+        &.{ "pi", flag, "-p", "offline control" },
+        &.{ "pi", flag, "--mode", "json" },
+        &.{ "pi", flag, "--mode", "rpc" },
+        &.{ "pi", "-i", flag, "--list-models" },
+    }) |args| try t.expectError(error.ConfiguredResourcePrecedenceRequiresInteractive, parseArgs(a, args));
+    const literal = try parseArgs(a, &.{ "pi", "-i", "--", flag });
+    try t.expect(!literal.prefer_configured_resources);
     try t.expectEqualStrings(flag, literal.messages.items[0]);
 }
 

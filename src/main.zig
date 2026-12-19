@@ -588,6 +588,7 @@ fn start(init: std.process.Init) !void {
         .skill_reader = if (tool_filter.isEnabled("read")) .read else if (tool_filter.isEnabled("bash")) .bash else null,
         .no_prompt_templates = cli.no_prompt_templates,
         .project_package_member_filters = cli.project_package_member_filters,
+        .prefer_configured_resources = cli.prefer_configured_resources,
         .skill_args = cli.skills.items,
         .template_args = cli.prompt_templates.items,
         .system_prompt = cli.system_prompt,

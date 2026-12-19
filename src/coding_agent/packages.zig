@@ -120,8 +120,21 @@ pub const Package = struct {
         const excluded = self.exclusions(category);
         if (excluded.len == 0) return true;
         const relative = resourceRelative(self.path, absolute) orelse return false;
-        for (excluded) |item| if (sameResourcePath(item, relative)) return false;
-        return true;
+        return !isExcludedMember(excluded, relative);
+    }
+
+    /// Only prove absence from already admitted typed member requests. An
+    /// untyped or unexpected request must still take the existing loader.
+    pub fn mayContribute(self: Package, category: Category, selected: ?[]const []const u8) bool {
+        const members = selected orelse return true;
+        const limit: usize = if (category == .skills) max_skill_members else max_prompt_members;
+        if (members.len > limit) return true;
+        const excluded = self.exclusions(category);
+        for (members) |entry| {
+            const literal = literalMarkdownPath(entry) orelse return true;
+            if (!isExcludedMember(excluded, literal)) return true;
+        }
+        return false;
     }
 
     pub fn deinit(self: *Package, gpa: Allocator) void {
@@ -206,6 +219,13 @@ fn sameResourcePath(left: []const u8, right: []const u8) bool {
         } else if (a != b) return false;
     }
     return true;
+}
+
+fn isExcludedMember(excluded: []const []const u8, literal: []const u8) bool {
+    for (excluded) |entry| {
+        if (sameResourcePath(entry, literal)) return true;
+    }
+    return false;
 }
 
 fn resourceRelative(root: []const u8, absolute: []const u8) ?[]const u8 {
@@ -1302,7 +1322,7 @@ fn matchMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const 
     const name = literalMarkdownPath(selector.relative) orelse return null;
     // Use the existing registry member identity, not the settings spelling,
     // so explicitly selecting an excluded member can't cause even a stat.
-    for (excluded) |entry| if (sameResourcePath(entry, name)) return null;
+    if (isExcludedMember(excluded, name)) return null;
     for (allow) |entry| {
         if (eq(name, literalMarkdownPath(entry) orelse continue)) return name;
     }
@@ -1702,6 +1722,23 @@ test "inert package manifest summary validates bounded structure before returnin
     defer t.allocator.free(large);
     @memset(large, ' ');
     try t.expectError(error.PackageManifestTooLarge, inspectManifest(t.allocator, large));
+}
+
+test "typed package viability keeps unknown selections and uses the native exclusion identity" {
+    const t = std.testing;
+    const row: Package = .{
+        .name = "fictional",
+        .path = if (@import("builtin").os.tag == .windows) "C:\\Owned\\fictional" else "/Owned/fictional",
+        .excluded_skills = &.{"skills/hidden.md"},
+        .excluded_prompts = &.{"prompts/blocked.md"},
+    };
+    try t.expect(row.mayContribute(.skills, null));
+    try t.expect(!row.mayContribute(.skills, &.{}));
+    try t.expect(!row.mayContribute(.skills, &.{"./skills/hidden.md"}));
+    try t.expect(!row.mayContribute(.prompts, &.{"prompts/blocked.md"}));
+    try t.expect(row.mayContribute(.prompts, &.{ "prompts/blocked.md", "prompts/survivor.md" }));
+    try t.expect(row.mayContribute(.skills, &.{"../unvalidated.md"}));
+    try t.expectEqual(@import("builtin").os.tag != .windows, row.mayContribute(.prompts, &.{"prompts/Blocked.md"}));
 }
 
 test "package config parses only named category operations" {

@@ -113,14 +113,28 @@ pub const RegisteredPlan = struct {
     }
 };
 
-/// The optional project path is supplied only after project trust. Neither
-/// registry selector nor this planner acquires a package-root capability.
-pub fn loadRegistered(a: Allocator, io: std.Io, profile: ?[]const u8, trusted_project: ?[]const u8) !RegisteredPlan {
+pub const RegisteredRows = struct {
+    project: []const packages.Package = &.{},
+    user: []const packages.Package = &.{},
+
+    pub fn select(self: RegisteredRows, a: Allocator, policy: Policy) !RegisteredPlan {
+        return selectRegistered(a, self.project, self.user, policy);
+    }
+};
+
+/// Read only the existing registry rows. The optional project path is
+/// supplied only after project trust; no package-root capability is acquired.
+pub fn loadRegisteredRows(a: Allocator, io: std.Io, profile: ?[]const u8, trusted_project: ?[]const u8) !RegisteredRows {
     const project: []const packages.Package = if (trusted_project) |dir| try packages.list(a, io, dir) else &.{};
     const user: []const packages.Package = if (profile) |dir| try packages.list(a, io, dir) else &.{};
-    const policy: Policy = if (user.len == 0) .unchanged else try loadProfile(a, io, profile.?);
+    return .{ .project = project, .user = user };
+}
+
+pub fn loadRegistered(a: Allocator, io: std.Io, profile: ?[]const u8, trusted_project: ?[]const u8) !RegisteredPlan {
+    const rows = try loadRegisteredRows(a, io, profile, trusted_project);
+    const policy: Policy = if (rows.user.len == 0) .unchanged else try loadProfile(a, io, profile.?);
     defer policy.deinit(a);
-    return selectRegistered(a, project, user, policy);
+    return rows.select(a, policy);
 }
 
 fn selectRegistered(a: Allocator, project: []const packages.Package, user: []const packages.Package, policy: Policy) !RegisteredPlan {
@@ -204,7 +218,17 @@ pub fn loadProfile(a: Allocator, io: std.Io, profile: []const u8) !Policy {
     defer a.free(data);
     const decoded = try decode(a, data);
     defer decoded.deinit();
-    const declared = (try sourceList(decoded.value)) orelse return .unchanged;
+    return profilePolicyForCaptured(a, io, dir, decoded.value);
+}
+
+/// Select only previously registered personal packages against the same
+/// ordinary profile settings capture used to load configured Markdown.
+pub fn profilePolicyFromSettings(a: Allocator, scope: *const grammar.ScopeSettings) !Policy {
+    return profilePolicyForCaptured(a, scope.io, scope.dir, scope.parsed.value);
+}
+
+fn profilePolicyForCaptured(a: Allocator, io: std.Io, dir: std.Io.Dir, settings: std.json.Value) !Policy {
+    const declared = (try sourceList(settings)) orelse return .unchanged;
     if (declared.len == 0) return .{ .only = &.{} };
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try dir.realPath(io, &buffer);
@@ -296,21 +320,12 @@ pub fn projectMemberFilters(selected: []const ProjectMembers, canonical: []const
     return null;
 }
 
-/// Called only for the already trusted project, after its registry has been
-/// admitted. This policy owns no roots; a setting is only a registry key.
-/// Results belong to the caller's snapshot arena.
-pub fn loadProjectMembers(a: Allocator, io: std.Io, project: []const u8, registered: []const packages.Package) ![]const ProjectMembers {
+/// Compile only the trusted project's already captured settings generation.
+/// This policy owns no roots; a setting is only a registry key. Selected
+/// member strings are copied into the caller's snapshot arena.
+pub fn projectMembersFromSettings(a: Allocator, settings: std.json.Value, registered: []const packages.Package) ![]const ProjectMembers {
     if (registered.len == 0) return &.{};
-    const directory = std.Io.Dir.cwd().openDir(io, project, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound, error.SymLinkLoop => return &.{},
-        else => return err,
-    };
-    defer directory.close(io);
-    const bytes = (try grammar.readOrdinaryChild(a, io, directory, "settings.json", max_settings_bytes, true)) orelse return &.{};
-    defer a.free(bytes);
-    const decoded = try decode(a, bytes);
-    defer decoded.deinit();
-    const entries = (try sourceList(decoded.value)) orelse return &.{};
+    const entries = (try sourceList(settings)) orelse return &.{};
     var seen: [max_sources][]const u8 = undefined;
     var matching: std.ArrayList(ProjectMembers) = .empty;
     for (entries, 0..) |entry, i| {

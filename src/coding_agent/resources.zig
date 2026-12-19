@@ -19,6 +19,7 @@ pub const Options = struct {
     skill_reader: ?skills.Reader = null,
     no_prompt_templates: bool = false,
     project_package_member_filters: bool = false,
+    prefer_configured_resources: bool = false,
     skill_args: []const []const u8 = &.{},
     template_args: []const []const u8 = &.{},
     system_prompt: ?[]const u8 = null,
@@ -102,46 +103,166 @@ fn validPromptCommandName(name: []const u8) bool {
     return !reserved(name) and name.len != 0 and prompts.nameLength(name) == name.len;
 }
 
+// Source tags describe an already admitted and validated Markdown item. They
+// never resolve a path, change project trust, or make a denied item eligible.
+const ResourceSource = union(enum) {
+    temporary,
+    configured_project,
+    conventional_project,
+    configured_profile,
+    conventional_profile,
+    project_package: []const u8,
+    profile_package: []const u8,
+
+    fn rank(self: ResourceSource) u8 {
+        return switch (self) {
+            .temporary => 6,
+            .configured_project => 5,
+            .conventional_project => 4,
+            .configured_profile => 3,
+            .conventional_profile => 2,
+            .project_package, .profile_package => 1,
+        };
+    }
+
+    fn scopeName(self: ResourceSource) []const u8 {
+        return switch (self) {
+            .temporary => "temporary",
+            .configured_project, .conventional_project, .project_package => "project",
+            .configured_profile, .conventional_profile, .profile_package => "user",
+        };
+    }
+
+    fn packageName(self: ResourceSource) ?[]const u8 {
+        return switch (self) {
+            .project_package, .profile_package => |name| name,
+            else => null,
+        };
+    }
+};
+
+const Candidate = struct {
+    const Payload = union(enum) { skill: skills.Skill, prompt: prompts.PromptTemplate };
+
+    source: ResourceSource,
+    payload: Payload,
+
+    fn name(self: Candidate) []const u8 {
+        return switch (self.payload) {
+            inline else => |item| item.name,
+        };
+    }
+
+    fn path(self: Candidate) []const u8 {
+        return switch (self.payload) {
+            inline else => |item| item.path,
+        };
+    }
+
+    fn command(self: Candidate, a: Allocator) !Command {
+        const is_skill = self.payload == .skill;
+        const label = if (is_skill) try std.mem.concat(a, u8, &.{ "skill:", self.name() }) else self.name();
+        const content = switch (self.payload) {
+            inline else => |item| item.content,
+        };
+        const doc = markdown.parse(content);
+        const file = self.path();
+        const package = self.source.packageName();
+        return .{
+            .name = label,
+            .description = if (is_skill and !doc.has_description) "" else try doc.describe(a, 4096),
+            .argumentHint = if (doc.argument_hint) |hint| if (hint.len <= 512) hint else null else null,
+            .source = if (is_skill) "skill" else "prompt",
+            .sourceInfo = .{
+                .path = file,
+                .source = package orelse if (self.source == .temporary) "cli" else "local",
+                .scope = self.source.scopeName(),
+                .origin = if (package != null) "package" else "top-level",
+                .baseDir = std.fs.path.dirname(file),
+            },
+        };
+    }
+};
+
+const SelectionPlan = struct {
+    // One bounded slot owns the payload and its provenance. A better ranked
+    // collision replaces that whole slot without moving its catalog position.
+    slots: std.ArrayList(Candidate) = .empty,
+
+    fn accept(self: *SelectionPlan, a: Allocator, incoming: Candidate, prefer_configured: bool) !void {
+        for (self.slots.items) |*current| {
+            if ((current.payload == .skill) != (incoming.payload == .skill) or !eq(current.name(), incoming.name())) continue;
+            // Preserve the first attribution when a literal file is seen
+            // through two lanes. No case folding or filesystem alias probes.
+            if (prefer_configured and !eq(current.path(), incoming.path()) and incoming.source.rank() > current.source.rank())
+                current.* = incoming;
+            return;
+        }
+        if (self.slots.items.len >= max_commands) return error.TooManyResources;
+        try self.slots.append(a, incoming);
+    }
+
+    const Projection = struct {
+        commands: []const Command,
+        templates: []const prompts.PromptTemplate,
+        found: []const skills.Skill,
+    };
+
+    fn project(self: SelectionPlan, a: Allocator) !Projection {
+        var skill_count: usize = 0;
+        for (self.slots.items) |slot| {
+            if (slot.payload == .skill) skill_count += 1;
+        }
+        const commands = try a.alloc(Command, self.slots.items.len);
+        const found = try a.alloc(skills.Skill, skill_count);
+        const templates = try a.alloc(prompts.PromptTemplate, self.slots.items.len - skill_count);
+        var si: usize = 0;
+        var pi: usize = 0;
+        for (self.slots.items, commands) |slot, *command| {
+            command.* = try slot.command(a);
+            switch (slot.payload) {
+                .skill => |item| {
+                    found[si] = item;
+                    si += 1;
+                },
+                .prompt => |item| {
+                    templates[pi] = item;
+                    pi += 1;
+                },
+            }
+        }
+        return .{ .commands = commands, .templates = templates, .found = found };
+    }
+};
+
 const Inventory = struct {
     a: Allocator,
     io: Io,
     opts: Options,
-    commands: std.ArrayList(Command) = .empty,
-    templates: std.ArrayList(prompts.PromptTemplate) = .empty,
-    found: std.ArrayList(skills.Skill) = .empty,
+    selection: SelectionPlan = .{},
     package_filter: ?packages.Package = null,
     named_skills: std.ArrayList([]const u8) = .empty,
     bare_template_paths: std.ArrayList([]const u8) = .empty,
 
-    fn add(self: *Inventory, item: anytype, scope: []const u8, pkg: ?[]const u8) !void {
+    fn add(self: *Inventory, item: anytype, source: ResourceSource) !void {
         const is_skill = @TypeOf(item) == skills.Skill;
-        if (pkg != null) {
+        if (source.packageName() != null) {
             if (self.package_filter) |filter| {
                 if (!filter.includesFile(if (is_skill) .skills else .prompts, item.path)) return;
             }
         }
         if (!is_skill and !validPromptCommandName(item.name)) return;
-        if (is_skill and !eq(scope, "temporary") and self.named_skills.items.len != 0) {
+        if (is_skill and source != .temporary and self.named_skills.items.len != 0) {
             for (self.named_skills.items) |name| {
                 if (eq(name, item.name)) break;
             } else return;
         }
-        const name = if (is_skill) try std.mem.concat(self.a, u8, &.{ "skill:", item.name }) else item.name;
-        for (self.commands.items) |other| if (eq(name, other.name)) return;
-        if (self.commands.items.len >= max_commands) return error.TooManyResources;
-        const doc = markdown.parse(item.content);
-        try self.commands.append(self.a, .{
-            .name = name,
-            .description = if (is_skill and !doc.has_description) "" else try doc.describe(self.a, 4096),
-            .argumentHint = if (doc.argument_hint) |hint| if (hint.len <= 512) hint else null else null,
-            .source = if (is_skill) "skill" else "prompt",
-            .sourceInfo = .{ .path = item.path, .source = pkg orelse if (eq(scope, "temporary")) "cli" else "local", .scope = scope, .origin = if (pkg != null) "package" else "top-level", .baseDir = std.fs.path.dirname(item.path) },
-        });
-        if (is_skill) try self.found.append(self.a, item) else try self.templates.append(self.a, item);
+        const payload: Candidate.Payload = if (is_skill) .{ .skill = item } else .{ .prompt = item };
+        try self.selection.accept(self.a, .{ .source = source, .payload = payload }, self.opts.prefer_configured_resources);
     }
 
-    fn scan(self: *Inventory, dir: []const u8, scope: []const u8, pkg: ?[]const u8, comptime skill: bool) !void {
-        const gate: ?configured_files.MemberGate = if (pkg != null and self.package_filter != null) .{
+    fn scan(self: *Inventory, dir: []const u8, source: ResourceSource, comptime skill: bool) !void {
+        const gate: ?configured_files.MemberGate = if (source.packageName() != null and self.package_filter != null) .{
             .context = self,
             .allowsFn = struct {
                 fn check(opaque_context: *const anyopaque, path: []const u8) bool {
@@ -154,28 +275,28 @@ const Inventory = struct {
         if (skill) {
             var entries: std.ArrayList(skills.Skill) = .empty;
             try skills.scanFilteredDir(self.a, self.io, dir, &entries, gate);
-            for (entries.items) |item| try self.add(item, scope, pkg);
+            for (entries.items) |item| try self.add(item, source);
         } else {
             var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
             try prompts.scanFilteredDir(self.a, self.io, dir, &entries, gate);
-            try self.addTemplates(entries.items, scope, pkg);
+            try self.addTemplates(entries.items, source);
         }
     }
 
-    fn addTemplates(self: *Inventory, entries: []prompts.PromptTemplate, scope: []const u8, pkg: ?[]const u8) !void {
+    fn addTemplates(self: *Inventory, entries: []prompts.PromptTemplate, source: ResourceSource) !void {
         std.mem.sort(prompts.PromptTemplate, entries, {}, struct {
             fn lt(_: void, a: prompts.PromptTemplate, b: prompts.PromptTemplate) bool {
                 return std.mem.lessThan(u8, a.name, b.name);
             }
         }.lt);
-        for (entries) |item| try self.add(item, scope, pkg);
+        for (entries) |item| try self.add(item, source);
     }
 
-    fn scanBase(self: *Inventory, base: []const u8, scope: []const u8, pkg: ?[]const u8) !void {
-        if (!self.opts.no_skills) try self.scan(try std.fs.path.join(self.a, &.{ base, "skills" }), scope, pkg, true);
-        if (!self.opts.no_prompt_templates) try self.scan(try std.fs.path.join(self.a, &.{ base, "prompts" }), scope, pkg, false);
+    fn scanBase(self: *Inventory, base: []const u8, source: ResourceSource) !void {
+        if (!self.opts.no_skills) try self.scan(try std.fs.path.join(self.a, &.{ base, "skills" }), source, true);
+        if (!self.opts.no_prompt_templates) try self.scan(try std.fs.path.join(self.a, &.{ base, "prompts" }), source, false);
     }
-    fn addHeldPackageMember(self: *Inventory, root: Io.Dir, resource: packages.Resource, literal: []const u8, scope: []const u8, name: []const u8, comptime skill: bool) !void {
+    fn addHeldPackageMember(self: *Inventory, root: Io.Dir, resource: packages.Resource, literal: []const u8, source: ResourceSource, comptime skill: bool) !void {
         const parent = try packages.openProjectMarkdownParent(self.io, root, literal);
         defer if (parent) |directory| directory.close(self.io);
         const directory = parent orelse root;
@@ -187,11 +308,17 @@ const Inventory = struct {
             try skills.loadOrdinaryChild(self.a, self.io, directory, resource.path)
         else
             try prompts.loadOrdinaryChild(self.a, self.io, directory, resource.path);
-        try self.add(item, scope, name);
+        try self.add(item, source);
     }
 
-    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: []const u8, personal: ?package_selection.RegisteredPlan, project_members: []const package_selection.ProjectMembers) !void {
+    const PackageScope = enum { project, profile };
+
+    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: PackageScope, personal: ?package_selection.RegisteredPlan, project_members: []const package_selection.ProjectMembers) !void {
         for (registered) |pkg| {
+            const source: ResourceSource = switch (scope) {
+                .project => .{ .project_package = pkg.name },
+                .profile => .{ .profile_package = pkg.name },
+            };
             const project = package_selection.projectMemberFilters(project_members, pkg.path);
             const filters: packages.MemberFilters = project orelse if (personal) |plan| .{
                 .skills = plan.personalSkillMembers(pkg.path),
@@ -201,7 +328,14 @@ const Inventory = struct {
                 (if (filters.skills) |members| members.len != 0 else true);
             const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts) and
                 (if (filters.prompts) |members| members.len != 0 else true);
-            if (!load_skills and !load_prompts) continue;
+            // Registry selection already fixed the whole-row winner. If
+            // no enabled category can contribute, don't open that winner
+            // or revive a shadowed personal registration.
+            const viable_skills = load_skills and pkg.mayContribute(.skills, filters.skills);
+            const viable_prompts = load_prompts and pkg.mayContribute(.prompts, filters.prompts);
+            if (!viable_skills and !viable_prompts) continue;
+            // Keep the original manifest validation flags when anything can
+            // contribute, including typed name binding before member I/O.
             const held_root: ?Io.Dir = if (project != null) try packages.openProjectMarkdownRoot(self.io, pkg) else null;
             defer if (held_root) |root| root.close(self.io);
             const info = if (held_root) |root|
@@ -214,18 +348,18 @@ const Inventory = struct {
             if (load_skills) for (info.skills) |skill| {
                 if (skill.held_member) |literal| {
                     const root = held_root orelse return error.PackageMarkdownIdentityChanged;
-                    try self.addHeldPackageMember(root, skill, literal, scope, pkg.name, true);
+                    try self.addHeldPackageMember(root, skill, literal, source, true);
                 } else if (skill.file) {
-                    if (pkg.includesFile(.skills, skill.path)) try self.add(try skills.loadFile(self.a, self.io, skill.path), scope, pkg.name);
-                } else try self.scan(skill.path, scope, pkg.name, true);
+                    if (pkg.includesFile(.skills, skill.path)) try self.add(try skills.loadFile(self.a, self.io, skill.path), source);
+                } else try self.scan(skill.path, source, true);
             };
             if (load_prompts) for (info.prompts) |template| {
                 if (template.held_member) |literal| {
                     const root = held_root orelse return error.PackageMarkdownIdentityChanged;
-                    try self.addHeldPackageMember(root, template, literal, scope, pkg.name, false);
+                    try self.addHeldPackageMember(root, template, literal, source, false);
                 } else if (template.file) {
-                    if (pkg.includesFile(.prompts, template.path)) try self.add(try prompts.loadFile(self.a, self.io, template.path), scope, pkg.name);
-                } else try self.scan(template.path, scope, pkg.name, false);
+                    if (pkg.includesFile(.prompts, template.path)) try self.add(try prompts.loadFile(self.a, self.io, template.path), source);
+                } else try self.scan(template.path, source, false);
             };
             if (held_root) |root| try packages.verifyProjectMarkdownRoot(self.io, root, pkg);
         }
@@ -237,14 +371,14 @@ const Inventory = struct {
             var entries: std.ArrayList(skills.Skill) = .empty;
             try skills.scanOpenedDir(self.a, self.io, directory, display, &entries);
             if (entries.items.len == 0) return error.NoResourcesAtPath;
-            for (entries.items) |item| try self.add(item, "temporary", null);
+            for (entries.items) |item| try self.add(item, .temporary);
         } else {
             var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
             try prompts.scanOpenedDir(self.a, self.io, directory, display, &entries);
             for (entries.items) |item| {
                 if (validPromptCommandName(item.name)) break;
             } else return error.NoResourcesAtPath;
-            try self.addTemplates(entries.items, "temporary", null);
+            try self.addTemplates(entries.items, .temporary);
         }
     }
 
@@ -286,7 +420,7 @@ const Inventory = struct {
                         try skills.loadOrdinaryChild(self.a, self.io, directory, entry_path)
                     else
                         try prompts.loadOrdinaryChild(self.a, self.io, directory, entry_path);
-                    try self.add(item, "temporary", null);
+                    try self.add(item, .temporary);
                     return true;
                 },
                 else => return error.ExpectedOrdinaryResourceLeaf,
@@ -294,6 +428,62 @@ const Inventory = struct {
         }
         try self.scanExplicitOpened(directory, display, skill);
         return true;
+    }
+
+    fn loadAmbient(self: *Inventory, cwd: []const u8, agent_dir: ?[]const u8) !void {
+        const a = self.a;
+        const io = self.io;
+        const opts = self.opts;
+        const project_dir: ?[]const u8 = if (opts.trusted) try std.fs.path.join(a, &.{ cwd, ".pi" }) else null;
+        const registered = try package_selection.loadRegisteredRows(a, io, agent_dir, project_dir);
+
+        // If personal registry selection needs settings before discovery,
+        // keep that result, even when absent. Otherwise capture only when
+        // the configured profile readers would first need the file.
+        var profile_scope: ?configured_files.ScopeSettings = if (registered.user.len != 0)
+            try configured_files.ScopeSettings.open(a, io, agent_dir.?)
+        else
+            null;
+        defer if (profile_scope) |scope| scope.deinit(a);
+        const planned: package_selection.RegisteredPlan = plan: {
+            const policy: package_selection.Policy = if (profile_scope) |*scope|
+                try package_selection.profilePolicyFromSettings(a, scope)
+            else
+                .unchanged;
+            defer policy.deinit(a);
+            break :plan try registered.select(a, policy);
+        };
+
+        if (project_dir) |project| {
+            try self.scanBase(project, .conventional_project);
+            var members: []const package_selection.ProjectMembers = &.{};
+            if (opts.project_package_member_filters) {
+                // Keep the configured resources and registered Markdown
+                // restrictions on one admitted settings generation.
+                if (!opts.no_skills or !opts.no_prompt_templates) {
+                    if (try configured_files.ScopeSettings.open(a, io, project)) |scope| {
+                        defer scope.deinit(a);
+                        if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
+                        if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
+                        members = try package_selection.projectMembersFromSettings(a, scope.parsed.value, planned.project);
+                    }
+                }
+            } else {
+                if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
+                if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
+            }
+            try self.loadPackages(planned.project, .project, null, members);
+            if (!opts.no_skills) try self.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), .conventional_project, true);
+        }
+        if (agent_dir) |dir| {
+            try self.scanBase(dir, .conventional_profile);
+            if (registered.user.len == 0) profile_scope = try configured_files.ScopeSettings.open(a, io, dir);
+            if (profile_scope) |*scope| {
+                if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_profile);
+                if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_profile);
+            }
+            try self.loadPackages(planned.user, .profile, planned, &.{});
+        }
     }
 
     fn explicit(self: *Inventory, cwd: []const u8, comptime skill: bool) !void {
@@ -312,11 +502,11 @@ const Inventory = struct {
             const path = try std.fs.path.resolve(self.a, &.{ cwd, arg });
             if (std.mem.endsWith(u8, path, ".md")) {
                 const item = if (skill) try skills.loadFile(self.a, self.io, path) else try prompts.loadFile(self.a, self.io, path);
-                try self.add(item, "temporary", null);
+                try self.add(item, .temporary);
             } else {
-                const before = self.commands.items.len;
-                try self.scan(path, "temporary", null, skill);
-                if (self.commands.items.len == before) return error.NoResourcesAtPath;
+                const before = self.selection.slots.items.len;
+                try self.scan(path, .temporary, skill);
+                if (self.selection.slots.items.len == before) return error.NoResourcesAtPath;
             }
         }
     }
@@ -359,30 +549,10 @@ pub const Snapshot = struct {
         // Explicit paths work even with automatic discovery disabled.
         try inv.explicit(cwd, true);
         try inv.explicit(cwd, false);
-        const project_dir: ?[]const u8 = if (opts.trusted) try std.fs.path.join(a, &.{ cwd, ".pi" }) else null;
-        const planned: package_selection.RegisteredPlan = if (opts.no_skills and opts.no_prompt_templates)
-            .{}
-        else
-            try package_selection.loadRegistered(a, io, agent_dir, project_dir);
-        if (project_dir) |project| {
-            try inv.scanBase(project, "project", null);
-            if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
-            if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
-            const members: []const package_selection.ProjectMembers = if (opts.project_package_member_filters)
-                try package_selection.loadProjectMembers(a, io, project, planned.project)
-            else
-                &.{};
-            try inv.loadPackages(planned.project, "project", null, members);
-            if (!opts.no_skills) try inv.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), "project", null, true);
-        }
-        if (agent_dir) |dir| {
-            try inv.scanBase(dir, "user", null);
-            if (!opts.no_skills) for (try skills.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
-            if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
-            try inv.loadPackages(planned.user, "user", planned, &.{});
-        }
+        if (!opts.no_skills or !opts.no_prompt_templates) try inv.loadAmbient(cwd, agent_dir);
+        const selected = try inv.selection.project(a);
         for (inv.named_skills.items) |arg| {
-            for (inv.found.items) |skill| {
+            for (selected.found) |skill| {
                 if (eq(arg, skill.name)) break;
             } else return error.UnknownSkill;
         }
@@ -409,16 +579,16 @@ pub const Snapshot = struct {
             .system_override = override,
             .append_system = bundle.append_system,
             .extra_appends = extra,
-            .skills_summary = if (opts.skill_reader) |reader| try skills.summarizeFor(a, inv.found.items, reader) else "",
+            .skills_summary = if (opts.skill_reader) |reader| try skills.summarizeFor(a, selected.found, reader) else "",
         });
         return .{
             .arena = arena,
             .opts = opts,
             .cwd = cwd,
             .agent_dir = agent_dir,
-            .commands = inv.commands.items,
-            .templates = inv.templates.items,
-            .found = inv.found.items,
+            .commands = selected.commands,
+            .templates = selected.templates,
+            .found = selected.found,
             .context_count = bundle.files.len,
             .context_prompt = ctx,
             .base = base,
