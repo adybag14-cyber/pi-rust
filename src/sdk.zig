@@ -3589,7 +3589,7 @@ test "native read execution brackets admitted file attempts but not denial or ma
     var path: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = path[0..try temporary.dir.realPath(t.io, &path)];
     inline for (cases) |case| {
-        const script = "[" ++ case.steps("read-first") ++
+        const script = comptime "[" ++ case.steps("read-first") ++
             (if (case.check_detach) "," ++ case.steps("read-detached") else "") ++ "]";
         var mock = try ai.mock.MockModel.loadFromJson(a, script);
         defer mock.deinit(a);

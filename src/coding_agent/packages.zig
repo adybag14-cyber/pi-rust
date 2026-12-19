@@ -726,7 +726,7 @@ fn snapshotManifestBytes(gpa: Allocator, io: Io, directory: Io.Dir) ![]u8 {
         else => return reason,
     };
     try checkManifestStat(named_before);
-    const file = directory.openFile(io, manifest_leaf, .{
+    const handle = directory.openFile(io, manifest_leaf, .{
         .mode = .read_only,
         .allow_directory = false,
         .follow_symlinks = false,
@@ -735,6 +735,18 @@ fn snapshotManifestBytes(gpa: Allocator, io: Io, directory: Io.Dir) ![]u8 {
         error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.PackageManifestChanged,
         else => return reason,
     };
+    // Zig 0.16.0 Threaded opens no-follow files asynchronously on Windows
+    // but reports a synchronous File flag. Match only that native backend
+    // and keep the same handle, identity, and read policy.
+    const target = @import("builtin");
+    const file = if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) native: {
+        const threaded = Io.Threaded.global_single_threaded.io().vtable;
+        if (io.vtable.dirOpenFile != threaded.dirOpenFile or io.vtable.fileReadPositional != threaded.fileReadPositional)
+            break :native handle;
+        var adjusted = handle;
+        adjusted.flags.nonblocking = true;
+        break :native adjusted;
+    } else handle;
     defer file.close(io);
     if (!sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
 
