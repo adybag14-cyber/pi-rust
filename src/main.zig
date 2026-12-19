@@ -779,7 +779,7 @@ fn start(init: std.process.Init) !void {
             .concurrent = cli.rpc_async,
             .allow_shell = cli.rpc_shell,
             .state_events = cli.rpc_state_events,
-            .settled_events = cli.rpc_settled_events,
+            .settled_events = cli.rpc_settled_events or cli.json_settled_events,
             .queue_events = cli.rpc_queue_events,
             .tool_call_deltas = cli.tool_call_deltas,
             .wire_deltas = cli.pi_wire_deltas,

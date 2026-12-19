@@ -25,6 +25,8 @@ pub const cases = .{
     .{ "test_scripted_batch_is_validated_entirely_before_first_write", preflight },
     .{ "test_offline_script_checks_denied_tool_status_and_roles", scriptExpect },
     .{ "test_typed_json_lifecycle_and_streamed_message", lifecycle },
+    .{ "test_pi_json_settles_each_started_prompt_after_its_agent_end", jsonSettled },
+    .{ "test_pi_json_settles_a_started_failure_but_never_a_rejected_prompt", jsonSettledFailure },
     .{ "test_chat_stream_releases_text_before_server_finishes", releasesEarly },
 };
 
@@ -318,6 +320,73 @@ fn lifecycle(ctx: *Case) !void {
     try expect((try ctx.pick(rows, "type", "response")).len == 0);
     try expect(!(try ctx.exists("sessions")));
     _ = try ctx.pi(&.{ "--event-format", "pi", "hello" }, .{ .success = false });
+}
+
+fn expectSettled(row: Json) !void {
+    try eql("agent_settled", try text(row, "type"));
+    try expect(row == .object and row.object.count() == 2);
+    try expect(!(try truth(row, "aborted")));
+}
+
+fn jsonSettled(ctx: *Case) !void {
+    try ctx.answersValue(.{
+        .{ .expect = .{ .last_contains = "first fictional question" }, .content = "first fictional answer" },
+        .{ .expect = .{ .last_contains = "second fictional question" }, .content = "second fictional answer" },
+    });
+    const capture = try ctx.pi(&.{
+        "--mode",    "json",             "--event-format",    "pi",           "--no-tools",
+        "--session", "settled.jsonl",    "--max-turns",       "2",            "--json-settled-events",
+        "--prompt-sequence", "first fictional question", "second fictional question",
+    }, .{});
+    const rows = try ctx.jsonLines(capture.stdout);
+    try expect((try ctx.pick(rows, "type", "session")).len == 1);
+    try expect((try ctx.pick(rows, "type", "agent_start")).len == 2);
+    try expect((try ctx.pick(rows, "type", "agent_end")).len == 2);
+    try expect((try ctx.pick(rows, "type", "agent_settled")).len == 2);
+    try expect((try ctx.pick(rows, "type", "response")).len == 0);
+    try eql("session", try text(rows[0], "type"));
+    const first = try index(rows, 0, "agent_end");
+    try expectSettled(rows[first + 1]);
+    try eql("agent_start", try text(rows[first + 2], "type"));
+    const second = try index(rows, first + 2, "agent_end");
+    try expect(second + 2 == rows.len);
+    try expectSettled(rows[second + 1]);
+    const stored = try ctx.jsonLines(try ctx.read("settled.jsonl"));
+    try expect(stored.len >= 5);
+    try eql("second fictional answer", try text(stored[stored.len - 1], "content"));
+}
+
+fn jsonSettledFailure(ctx: *Case) !void {
+    try ctx.answersValue(.{
+        .{ .chunks = .{"provisional fictional text"}, .failure = "unavailable" },
+    });
+    const capture = try ctx.pi(&.{
+        "--mode", "json", "--event-format", "pi", "--json-settled-events", "--stream", "--retries", "0",
+        "--no-session", "--no-tools", "fictional request",
+    }, .{ .success = false });
+    const rows = try ctx.jsonLines(capture.stdout);
+    try expect((try ctx.pick(rows, "type", "agent_start")).len == 1);
+    try expect((try ctx.pick(rows, "type", "agent_end")).len == 1);
+    try expect((try ctx.pick(rows, "type", "agent_settled")).len == 1);
+    try expect(rows.len >= 4);
+    const final_error = rows[rows.len - 3];
+    try eql("error", try text(final_error, "type"));
+    try eql("ProviderUnavailable", try text(final_error, "error"));
+    try eql("agent_end", try text(rows[rows.len - 2], "type"));
+    try eql("ProviderUnavailable", try text(rows[rows.len - 2], "error"));
+    try expectSettled(rows[rows.len - 1]);
+    try expect(!(try ctx.exists("sessions")));
+    const refused = [_][]const []const u8{
+        &.{ "--json-settled-events", "not Pi JSON" },
+        &.{ "--mode", "json", "--json-settled-events", "compact JSON" },
+        &.{ "--mode", "rpc", "--json-settled-events" },
+        &.{ "--mode", "json", "--event-format", "pi", "--json-settled-events", "--list-models" },
+        &.{ "--mode", "json", "--event-format", "pi", "--json-settled-events", "--max-turns", "1", "--prompt-sequence", "first", "second" },
+    };
+    for (refused) |args| {
+        const rejected = try ctx.pi(args, .{ .success = false });
+        try eql("", rejected.stdout);
+    }
 }
 
 fn epochMillis(stamp: []const u8) !i64 {

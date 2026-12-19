@@ -89,6 +89,7 @@ pub const Args = struct {
     rpc_shell: bool = false,
     rpc_state_events: bool = false,
     rpc_settled_events: bool = false,
+    json_settled_events: bool = false,
     rpc_queue_events: bool = false,
     approve: ?bool = null,
     mock_script: ?[]const u8 = null,
@@ -460,6 +461,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.rpc_state_events = true;
         } else if (std.mem.eql(u8, arg, "--rpc-settled-events")) {
             result.rpc_settled_events = true;
+        } else if (std.mem.eql(u8, arg, "--json-settled-events")) {
+            result.json_settled_events = true;
         } else if (std.mem.eql(u8, arg, "--rpc-queue-events")) {
             result.rpc_queue_events = true;
         } else if (std.mem.eql(u8, arg, "--tool-call-deltas")) {
@@ -515,6 +518,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if ((result.tool_call_deltas or result.pi_wire_deltas) and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
         return error.ExpectedPiStream;
     if ((result.rpc_async or result.rpc_shell or result.rpc_state_events or result.rpc_settled_events or result.rpc_queue_events) and result.mode != .rpc) return error.ExpectedRpcMode;
+    if (result.json_settled_events and (result.mode != .json or result.event_format != .pi or
+        result.list_models or result.list_sessions or result.search_sessions != null or result.session_previews or result.resume_session)) return error.ExpectedPiJsonPrompt;
     if (result.convert_tree and (result.session_leaf != null or result.list_models)) return error.ConflictingExport;
     if (result.archive_path != null and (result.export_path != null or result.session != null or result.continue_session or result.file_args.items.len != 0 or result.print)) return error.ConflictingExport;
     if ((result.archive_path != null or result.export_path != null) and (result.fork != null or result.interactive or result.mode != .text)) return error.ConflictingExport;
@@ -662,6 +667,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --rpc-async                Live RPC steering, follow-up and cooperative abort
         \\  --rpc-state-events         Emit effective thinking-level changes before RPC responses
         \\  --rpc-settled-events       Emit one final settlement event for a started RPC prompt
+        \\  --json-settled-events      Emit final settlement for started Pi JSON prompts
         \\  --rpc-queue-events         Emit text-only queue changes on a local RPC stream
         \\  --verbose                  Verbose tool output
         \\  --offline                  Require --mock-script / PI_MOCK_SCRIPT
