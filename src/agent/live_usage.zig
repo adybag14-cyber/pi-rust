@@ -103,19 +103,19 @@ pub const Ledger = struct {
         errdefer prefix.deinit(a);
         var before = self.nodes.items.len;
         var current = selected.tail;
-        while (current) |at| {
-            if (at >= before or prefix.source_ordinals.items.len >= numeric.max_entries) return error.InvalidSession;
-            try prefix.source_ordinals.append(a, at);
-            before = at;
-            current = self.nodes.items[at].previous;
+        while (current) |source_index| {
+            if (source_index >= before or prefix.source_ordinals.items.len >= numeric.max_entries) return error.InvalidSession;
+            try prefix.source_ordinals.append(a, source_index);
+            before = source_index;
+            current = self.nodes.items[source_index].previous;
         }
         std.mem.reverse(usize, prefix.source_ordinals.items);
         try prefix.owned.nodes.ensureTotalCapacity(a, prefix.source_ordinals.items.len);
         try prefix.owned.anchors.ensureTotalCapacity(a, @intCast(rows));
-        for (prefix.source_ordinals.items, 0..) |at, index| {
+        for (prefix.source_ordinals.items, 0..) |source_index, index| {
             prefix.owned.nodes.appendAssumeCapacity(.{
                 .previous = if (index == 0) null else index - 1,
-                .receipt = self.nodes.items[at].receipt,
+                .receipt = self.nodes.items[source_index].receipt,
             });
         }
         return prefix;
