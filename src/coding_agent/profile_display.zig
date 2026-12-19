@@ -27,6 +27,7 @@ pub const Field = enum {
     collected_padding,
     hyperlink_targets,
     code_indent,
+    mermaid_mode,
     cache_notice,
     compaction_notice,
     draft_copy,
@@ -37,10 +38,13 @@ pub const Field = enum {
     compaction_reserve,
     compaction_recent,
     compaction_context,
+    resize_png,
+    block_images,
 };
 
 pub const display_fields = std.meta.tags(Field)[0..@intFromEnum(Field.steer_policy)];
-pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..];
+pub const conversation_fields = std.meta.tags(Field)[@intFromEnum(Field.steer_policy)..@intFromEnum(Field.resize_png)];
+pub const image_fields = std.meta.tags(Field)[@intFromEnum(Field.resize_png)..];
 
 pub const Choice = struct {
     label: []const u8,
@@ -115,6 +119,9 @@ fn fieldSpec(comptime field: Field) Spec {
         .code_indent => .{ .label = "Markdown code indentation", .key = "codeBlockIndent", .section = "markdown", .choices = &.{
             inherit, text("No indentation", ""), text("Two spaces", "  "), text("Four spaces", "    "), text("Vertical bar", "| "),
         } },
+        .mermaid_mode => .{ .label = "Markdown Mermaid diagrams", .key = "mermaid", .section = "markdown", .choices = &.{
+            text("Off", "off"), text("At the end of a collected answer", "final"), text("While streaming", "streaming"), inherit,
+        } },
         .cache_notice => .{ .label = "Reported cache-drop notices", .key = "cacheMisses", .section = "notices", .choices = &on_off },
         .compaction_notice => .{ .label = "Local compaction notices", .key = "compactionCosts", .section = "notices", .choices = &on_off },
         .draft_copy => .{ .label = "Copy selected draft text (if clipboard enabled)", .key = "fullscreenCopyOnSelect", .choices = &on_off },
@@ -138,6 +145,8 @@ fn fieldSpec(comptime field: Field) Spec {
             inherit,                        number("8,192 tokens", 8192),     number("16,384 tokens", 16384), number("32,768 tokens", 32768),
             number("65,536 tokens", 65536), number("131,072 tokens", 131072),
         } },
+        .resize_png => .{ .label = "Resize explicit PNG attachments", .key = "autoResize", .section = "images", .choices = &on_off },
+        .block_images => .{ .label = "Block outgoing image attachments", .key = "blockImages", .section = "images", .choices = &on_off },
     };
 }
 
@@ -485,6 +494,44 @@ test "confirmed display choices round trip through the actual startup settings r
     try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
     try t.expect(settings.double_escape == .tree);
     try t.expect(settings.collapse_changelog);
+}
+
+test "confirmed Mermaid and image preferences preserve sibling leaves independently" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"markdown\":{\"mermaid\":\"final\",\"codeBlockIndent\":\"| \"},\"images\":{\"blockImages\":true,\"retained\":42}}",
+    });
+    var snapshot = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 1), try snapshot.currentChoice(a, .mermaid_mode));
+    try t.expect(try snapshot.save(a, io, .mermaid_mode, 2));
+    snapshot = try Snapshot.open(a, io, root);
+    try t.expect(try snapshot.save(a, io, .resize_png, 1));
+    snapshot = try Snapshot.open(a, io, root);
+    try t.expectEqual(@as(usize, 1), try snapshot.currentChoice(a, .block_images));
+    var configured = try config.parse(a, snapshot.original.?);
+    defer configured.deinit(a);
+    try t.expect(configured.markdown_mermaid_streaming and !configured.markdown_mermaid_final);
+    try t.expect(configured.resize_explicit_png and configured.block_images);
+    const parsed = try parse(a, snapshot.original.?);
+    try t.expectEqualStrings("| ", parsed.object.get("markdown").?.object.get("codeBlockIndent").?.string);
+    try t.expectEqual(@as(i64, 42), parsed.object.get("images").?.object.get("retained").?.integer);
+
+    try t.expect(try snapshot.save(a, io, .resize_png, 2));
+    snapshot = try Snapshot.open(a, io, root);
+    const inherited = try parse(a, snapshot.original.?);
+    try t.expect(inherited.object.get("images").?.object.get("autoResize") == null);
+    try t.expect(inherited.object.get("images").?.object.get("blockImages").?.bool);
+    try t.expectEqualStrings("streaming", inherited.object.get("markdown").?.object.get("mermaid").?.string);
 }
 
 test "profile presets support full numeric ranges and reflect the saved value without changing inherited keys" {

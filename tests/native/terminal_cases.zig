@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
+    .{ "test_profile_mermaid_and_explicit_png_defaults_require_confirmation", profileMermaidAndImages },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
@@ -2562,6 +2563,53 @@ fn mermaidStreaming(ctx: *Case) !void {
     try Case.contains(literal, "sequenceDiagram");
     try Case.contains(literal, "E --> F");
     try Case.absent(literal, "[C] --> [D]");
+}
+
+fn profileMermaidAndImages(ctx: *Case) !void {
+    const original = "{\"markdown\":{\"codeBlockIndent\":\"| \"},\"images\":{\"blockImages\":true,\"local\":17}}";
+    try ctx.write("agent/settings.json", original);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const cancel = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "markdown mermaid diagrams\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Markdown Mermaid diagrams" }, .keys = "while streaming\r" },
+            .{ .wait_for = .{ .saw = "Save Markdown Mermaid diagrams: While streaming?" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "Profile unchanged." }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(cancel, "Profile unchanged.");
+    try std.testing.expectEqualStrings(original, try ctx.read("agent/settings.json"));
+
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "markdown mermaid diagrams\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Markdown Mermaid diagrams" }, .keys = "while streaming\r" },
+            .{ .wait_for = .{ .saw = "Save Markdown Mermaid diagrams: While streaming?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "image attachment preferences\r" },
+            .{ .wait_for = .{ .saw = "Image attachment defaults (user profile)" }, .keys = "resize explicit png attachments\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Resize explicit PNG attachments" }, .keys = "on\r" },
+            .{ .wait_for = .{ .saw = "Save Resize explicit PNG attachments: On?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Saved to your user profile for future starts." }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Saved to your user profile for future starts."));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    const md = parsed.object.get("markdown").?.object;
+    const images = parsed.object.get("images").?.object;
+    try std.testing.expectEqualStrings("streaming", md.get("mermaid").?.string);
+    try std.testing.expectEqualStrings("| ", md.get("codeBlockIndent").?.string);
+    try std.testing.expect(images.get("autoResize").?.bool and images.get("blockImages").?.bool);
+    try std.testing.expectEqual(@as(i64, 17), images.get("local").?.integer);
 }
 
 fn modelStartupSaveKeys(ctx: *Case) !void {
