@@ -1,5 +1,6 @@
-//! Explicit, read-only MCP diagnostics. No subprocesses, model tools,
-//! resource reads, credential expansion, external hosts or redirects.
+//! Explicit, read-only MCP diagnostics. Optional bounded resource counts,
+//! without resource reads, subprocesses, model tools, external hosts,
+//! redirects or credential expansion.
 //! Streamable HTTP subset: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
 const std = @import("std");
 const Io = std.Io;
@@ -10,11 +11,15 @@ const render = @import("../tui/render.zig");
 
 const max_bytes = 256 * 1024;
 const max_tools = 256;
+const max_resources = 256;
 const max_pages = 8;
 const protocol = "2025-11-25";
 const Kind = enum { stdio, http, loopback, override };
 const Server = struct { name: []const u8, enabled: bool, kind: Kind, port: ?u16 = null };
 const Probe = struct { name: []const u8, port: u16, protocolVersion: []const u8, tools: []const []const u8 };
+const ResourceSummary = struct { advertised: bool = false, count: usize = 0, pages: usize = 0 };
+const Inventory = struct { tools: []const []const u8, resourceSummary: ?ResourceSummary = null };
+const ProbeResult = struct { report: Probe, resourceSummary: ?ResourceSummary };
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -319,8 +324,7 @@ const Client = struct {
         return response(a, try reader.allocRemaining(a, .limited(max_bytes)), id.?);
     }
 
-    fn list(self: *Client) ![]const []const u8 {
-        const a = self.arena;
+    fn list(self: *Client, summary: bool) !Inventory {
         const init = try self.post(1, "initialize", .{
             .protocolVersion = protocol,
             .capabilities = struct {}{},
@@ -332,7 +336,46 @@ const Client = struct {
         const capabilities = try field(init, "capabilities");
         if (capabilities != .object) return error.InvalidMcpResponse;
         _ = try self.post(null, "notifications/initialized", struct {}{});
-        if (!capabilities.object.contains("tools")) return &.{};
+        return .{
+            .tools = if (capabilities.object.contains("tools")) try self.listTools() else &.{},
+            .resourceSummary = if (summary) try self.resources(capabilities.object.get("resources")) else null,
+        };
+    }
+
+    fn resources(self: *Client, capability: ?Value) !ResourceSummary {
+        // Only metadata cardinality crosses this boundary. Never display
+        // or dereference paths/URIs, descriptions, hints or cursor text.
+        const offered = capability orelse return .{};
+        if (offered != .object) return error.InvalidMcpResources;
+        const a = self.arena;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var cursors: std.StringHashMapUnmanaged(void) = .empty;
+        var cursor: ?[]const u8 = null;
+        for (0..max_pages) |page| {
+            const result = try self.post(2 + max_pages + page, "resources/list", .{ .cursor = cursor });
+            const list_value = try field(result, "resources");
+            if (list_value != .array or list_value.array.items.len > max_resources - seen.count()) return error.InvalidMcpResources;
+            for (list_value.array.items) |item| {
+                const uri = try field(item, "uri");
+                const name = try field(item, "name");
+                if (uri != .string or uri.string.len == 0 or uri.string.len > 2048 or
+                    name != .string or name.string.len == 0 or name.string.len > 512)
+                    return error.InvalidMcpResources;
+                for (uri.string) |byte| if (byte <= 0x20 or byte >= 0x7f) return error.InvalidMcpResources;
+                _ = std.Uri.parse(uri.string) catch return error.InvalidMcpResources;
+                if ((try seen.getOrPut(a, uri.string)).found_existing) return error.DuplicateMcpResource;
+            }
+            if (result.object.get("nextCursor")) |next| {
+                if (next != .string or next.string.len == 0 or next.string.len > 2048 or
+                    (try cursors.getOrPut(a, next.string)).found_existing) return error.InvalidMcpCursor;
+                cursor = next.string;
+            } else return .{ .advertised = true, .count = seen.count(), .pages = page + 1 };
+        }
+        return error.TooManyMcpPages;
+    }
+
+    fn listTools(self: *Client) ![]const []const u8 {
+        const a = self.arena;
         var names: std.StringHashMapUnmanaged(void) = .empty;
         var tools: std.ArrayList([]const u8) = .empty;
         var cursors: std.StringHashMapUnmanaged(void) = .empty;
@@ -358,17 +401,18 @@ const Client = struct {
 
 const Task = struct {
     client: Client,
+    summary: bool,
     done: Io.Event = .unset,
-    fn work(self: *Task) anyerror![]const []const u8 {
+    fn work(self: *Task) anyerror!Inventory {
         defer self.done.set(self.client.io);
-        return self.client.list();
+        return self.client.list(self.summary);
     }
 };
 
-fn probe(a: Allocator, io: Io, server: Server, port: u16) !Probe {
+fn probe(a: Allocator, io: Io, server: Server, port: u16, summary: bool) !ProbeResult {
     if (!server.enabled or server.port == null or server.port.? != port) return error.McpProbeNotPermitted;
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port});
-    var task = Task{ .client = .{ .arena = a, .io = io, .url = url } };
+    var task = Task{ .client = .{ .arena = a, .io = io, .url = url }, .summary = summary };
     const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
     const until = timeout.toDeadline(io);
     var future = try io.concurrent(Task.work, .{&task});
@@ -385,8 +429,11 @@ fn probe(a: Allocator, io: Io, server: Server, port: u16) !Probe {
             },
         };
     }
-    const tools = try future.await(io);
-    return .{ .name = server.name, .port = port, .protocolVersion = task.client.version.?, .tools = tools };
+    const items = try future.await(io);
+    return .{
+        .report = .{ .name = server.name, .port = port, .protocolVersion = task.client.version.?, .tools = items.tools },
+        .resourceSummary = items.resourceSummary,
+    };
 }
 
 fn print(a: Allocator, io: Io, json: bool, value: anytype, line: []const u8) !void {
@@ -408,12 +455,18 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     var name: ?[]const u8 = null;
     var port: ?u16 = null;
     var json = false;
+    var resource_summary = false;
     var local_only = offline;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
         if (eq(flag, "--json")) {
             json = true;
+            continue;
+        }
+        if (eq(flag, "--resource-summary")) {
+            if (resource_summary) return error.InvalidMcpArguments;
+            resource_summary = true;
             continue;
         }
         if (eq(flag, "--offline") or eq(flag, "--no-mcp") or eq(flag, "--no-extensions") or eq(flag, "-ne")) {
@@ -434,7 +487,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     }
     if (project) |project_path| {
         // An overlay never activates a project configuration.
-        if (port != null or name != null) return error.McpProbeDisabled;
+        if (port != null or name != null or resource_summary) return error.McpProbeDisabled;
         const base_path = explicit orelse return error.InvalidMcpArguments;
         const base_start = try checkPreviewPath(base_path);
         const project_start = try checkPreviewPath(project_path);
@@ -450,7 +503,8 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         if (rows.len == 0 and !json) try render.printLine(io, "No configured MCP servers in the specified files.");
         return;
     }
-    if ((port == null) != (name == null) or (port != null and explicit == null)) return error.InvalidMcpArguments;
+    if ((port == null) != (name == null) or (port != null and explicit == null) or
+        (resource_summary and name == null)) return error.InvalidMcpArguments;
     if (port != null and local_only) return error.McpProbeDisabled;
     const path = explicit orelse try std.fs.path.join(a, &.{ agent_dir orelse return error.NoAgentDir, "mcp.json" });
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -465,9 +519,26 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     for (servers) |entry| {
         if (name) |which| {
             if (!eq(which, entry.name)) continue;
-            const report = try probe(a, io, entry, port.?);
+            const result = try probe(a, io, entry, port.?, resource_summary);
+            const report = result.report;
             const text = try std.fmt.allocPrint(a, "{s}  MCP {s}  {d} tool(s)", .{ entry.name, report.protocolVersion, report.tools.len });
-            try print(a, io, json, report, text);
+            if (result.resourceSummary) |summary| {
+                if (json) {
+                    try print(a, io, true, .{
+                        .name = report.name,
+                        .port = report.port,
+                        .protocolVersion = report.protocolVersion,
+                        .tools = report.tools,
+                        .resourceSummary = summary,
+                    }, text);
+                } else {
+                    try render.printLine(io, text);
+                    try render.printLine(io, if (summary.advertised)
+                        try std.fmt.allocPrint(a, "{d} resource(s) across {d} page(s), contents not read", .{ summary.count, summary.pages })
+                    else
+                        "Resources were not advertised by this server.");
+                }
+            } else try print(a, io, json, report, text);
             if (!json) for (report.tools) |tool| try render.printLine(io, tool);
             return;
         }

@@ -570,7 +570,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  pi auth logout --provider NAME [--agent-dir DIR]
         \\  pi auth check --model [provider/]ID [--json]  (local status only; no secrets)
         \\  pi install path:./local-pkg [--local]
-        \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N]
+        \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N [--resource-summary]]
         \\  pi list [--local]
         \\  pi update [name] [--local] (local path validation only)
         \\  pi config [--local] [<name> (--enable|--disable) (skills|prompts)]
