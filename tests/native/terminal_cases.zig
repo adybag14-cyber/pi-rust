@@ -2424,7 +2424,7 @@ fn confirmedStartupChoice(ctx: *Case) !void {
             .stages = &.{
                 .{ .keys = "/settings\r" },
                 .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
-                .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "Current default thinking guidance\r" },
                 .{ .wait_for = .{ .saw = "Save startup thinking guidance: high?" }, .keys = if (save) "\x1b[A\r" else "\r" },
                 .{ .wait_for = .{ .saw = if (save) "Startup choice saved to your user profile." else "Profile unchanged." }, .keys = "/quit\r" },
             },
