@@ -261,8 +261,6 @@ pub const Catalog = struct {
             .provider = model.provider.name(),
             .id = model.id,
             .name = model.display,
-            .input = if (model.provider == .deepseek) &.{"text"} else null,
-            .reasoning = if (model.provider == .deepseek) false else null,
         });
         // Preserve the native preset order and older explicit defaults,
         // then append all additional chat IDs from the pinned Pi release.
@@ -278,6 +276,14 @@ pub const Catalog = struct {
                 entry.* = model;
                 break;
             } else try list.append(arena, model);
+        }
+        for (list.items) |*model| {
+            const provider = ai.Provider.fromString(model.provider) orelse continue;
+            if (!provider.scopedText()) continue;
+            model.api = if (provider.scopedTextResponses()) "openai-responses" else "openai-completions";
+            model.input = &.{"text"};
+            model.reasoning = false;
+            model.thinkingLevelMap = null;
         }
         if (source) |raw| {
             try @import("../ai/wire.zig").checkJson(arena, raw);
@@ -368,11 +374,19 @@ pub fn matches(m: Model, text: []const u8) bool {
     return std.ascii.indexOfIgnoreCase(qualified, text) != null or std.ascii.indexOfIgnoreCase(m.name, text) != null;
 }
 
+fn exactScopeRank(m: Model, query: []const u8) u8 {
+    const split = m.provider.len;
+    if (query.len == split + 1 + m.id.len and query[split] == '/' and
+        std.ascii.eqlIgnoreCase(query[0..split], m.provider) and std.ascii.eqlIgnoreCase(query[split + 1 ..], m.id)) return 4;
+    return if (std.ascii.eqlIgnoreCase(query, m.id)) 3 else 0;
+}
+
 fn rank(m: Model, query: []const u8, glob: bool) u8 {
+    const exact = exactScopeRank(m, query);
+    if (exact != 0) return exact;
+    if (!glob) return if (matches(m, query)) 1 else 0;
     var full: [64 + max_id_len + 1]u8 = undefined;
     const qualified = std.fmt.bufPrint(&full, "{s}/{s}", .{ m.provider, m.id }) catch return 0;
-    if (std.ascii.eqlIgnoreCase(query, qualified) or std.ascii.eqlIgnoreCase(query, m.id)) return 3;
-    if (!glob) return if (matches(m, query)) 1 else 0;
     var lower: [64 + max_id_len + 1]u8 = undefined;
     const value = std.ascii.lowerString(&lower, qualified);
     return if (pattern.globMatch(query, value) or pattern.globMatch(query, value[m.provider.len + 1 ..])) 2 else 0;
@@ -390,7 +404,14 @@ pub fn scope(arena: Allocator, models: []const Model, patterns: ?[]const []const
     if (patterns.?.len > 256 or models.len > max_models) return error.ModelScopeTooLarge;
     var seen = [_]bool{false} ** max_models;
     for (patterns.?) |input| {
-        const ref = reference(input);
+        var ref = reference(input);
+        if (ref.thinking != null) {
+            for (models) |m| {
+                if (exactScopeRank(m, input) == 0) continue;
+                ref = .{ .id = input };
+                break;
+            }
+        }
         if (ref.id.len == 0 or ref.id.len > 384) return error.InvalidModelPattern;
         var lower: [384]u8 = undefined;
         const query = std.ascii.lowerString(&lower, ref.id);
@@ -484,4 +505,32 @@ test "catalog pins all published chat IDs and preserves native defaults" {
         const list = try catalog.providerModels(a, provider.name());
         try std.testing.expect(find(list, ai.providers.defaultModel(provider)) != null);
     }
+}
+
+test "model scopes preserve exact literal thinking-shaped IDs before suffix syntax" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const catalog = [_]Model{
+        .{ .provider = "gateway", .id = "vendor/sky:high", .name = "Gateway shadow" },
+        .{ .provider = "vendor", .id = "sky", .name = "Sky" },
+        .{ .provider = "vendor", .id = "sky:high", .name = "Sky High" },
+    };
+    const genuine = try scope(arena, &catalog, &.{"VENDOR/SKY:HIGH"});
+    try std.testing.expectEqual(@as(usize, 1), genuine.len);
+    try std.testing.expectEqualStrings("vendor", genuine[0].model.provider);
+    try std.testing.expectEqualStrings("sky:high", genuine[0].model.id);
+    try std.testing.expect(genuine[0].thinking == null);
+
+    const options = try scope(arena, &catalog, &.{ "vendor/sky:high:low", "vendor/sky:high", "vendor/sky:medium" });
+    try std.testing.expectEqual(@as(usize, 2), options.len);
+    try std.testing.expectEqualStrings("sky:high", options[0].model.id);
+    try std.testing.expectEqualStrings("low", options[0].thinking.?);
+    try std.testing.expectEqualStrings("sky", options[1].model.id);
+    try std.testing.expectEqualStrings("medium", options[1].thinking.?);
+
+    const gateway = try scope(arena, catalog[0..1], &.{"vendor/sky:high"});
+    try std.testing.expectEqual(@as(usize, 1), gateway.len);
+    try std.testing.expectEqualStrings("vendor/sky:high", gateway[0].model.id);
+    try std.testing.expect(gateway[0].thinking == null);
 }

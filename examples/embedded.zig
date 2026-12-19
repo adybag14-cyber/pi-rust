@@ -18,8 +18,27 @@ const View = struct {
     }
 };
 
+const RedactedView = struct {
+    text_updates: usize = 0,
+    prompts_finished: usize = 0,
+    unexpected: bool = false,
+
+    fn observe(context: ?*anyopaque, interest: pi.sdk_inspection.Interest) void {
+        const view: *@This() = @ptrCast(@alignCast(context.?));
+        switch (interest) {
+            .text_updated => view.text_updates += 1,
+            .prompt_finished => view.prompts_finished += 1,
+            else => view.unexpected = true,
+        }
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
+    const lexical_header = try pi.sdk_inspection.inspectPromptMetadata("---\ndescription: Fixture only\nargument-hint: literal argument\n---\nAn in-memory prompt fixture.");
+    if (lexical_header.front_matter != .closed or !lexical_header.declared_description or
+        !lexical_header.declared_argument_hint or lexical_header.manual_only)
+        return error.PromptMetadataMismatch;
     // Search isolated metadata before creating a client or a session.
     const inventory = [_]pi.sdk.ModelSearchItem{
         .{ .provider = "mock", .id = "example-draft", .rank = 4 },
@@ -54,6 +73,10 @@ pub fn main(init: std.process.Init) !void {
 
     var view = View{ .session = &session };
     const subscription = try session.subscribe(.{ .receive = View.observe, .context = &view });
+    const interests = try pi.sdk_inspection.inspectEventInterests(a, "[\"text_updated\",\"prompt_finished\"]");
+    var redacted: RedactedView = .{};
+    const bridge = try pi.sdk_inspection.RedactedObserver.init(interests, &redacted, RedactedView.observe);
+    const redacted_subscription = try session.subscribe(bridge.listener());
     var first = try session.prompt("Say hello.", null);
     defer first.deinit(a);
     if (view.chunks != 2 or view.count_busy != 2 or !std.mem.eql(u8, first.final_text, "Hello Zig")) return error.StreamMismatch;
@@ -64,6 +87,9 @@ pub fn main(init: std.process.Init) !void {
     var second = try session.prompt("How many turns?", null);
     defer second.deinit(a);
     if (!session.unsubscribe(subscription) or view.chunks != 3 or session.state().running) return error.SubscriptionMismatch;
+    if (!session.unsubscribe(redacted_subscription) or redacted.unexpected or
+        redacted.text_updates != 3 or redacted.prompts_finished != 2)
+        return error.RedactedObservationMismatch;
     var added = try session.getEntriesSince(a, cursor.entry.id);
     defer added.deinit();
     if (added.entries.len != 2 or !std.mem.eql(u8, added.entries[1].content, second.final_text)) return error.CursorMismatch;

@@ -2,6 +2,8 @@
 const std = @import("std");
 
 pub const sdk = @import("sdk.zig");
+/// Separate inert metadata and selected redacted observation helpers.
+pub const sdk_inspection = @import("sdk_inspection.zig");
 pub const config = @import("config.zig");
 pub const ai = @import("ai/root.zig");
 pub const agent = @import("agent/root.zig");

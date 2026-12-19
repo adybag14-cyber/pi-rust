@@ -14,11 +14,20 @@ pub const cases = .{
     .{ "test_explicit_deepseek_text_route_confines_credentials_and_keeps_custom_catalogs", deepseekText },
     .{ "test_cerebras_and_nvidia_nim_routes_preserve_explicit_text_only_scope", hardwareTextRoutes },
     .{ "test_openrouter_scopes_credentials_and_preserves_full_vendor_model_id", openRouterTextRoute },
+    .{ "test_huggingface_text_route_preserves_routed_ids_and_token_scope", huggingFaceTextRoute },
+    .{ "test_fireworks_text_route_preserves_account_id_and_key_scope", fireworksTextRoute },
+    .{ "test_together_text_route_preserves_vendor_id_and_key_scope", togetherTextRoute },
+    .{ "test_vercel_gateway_text_route_has_explicit_gateway_key_scope", vercelGatewayTextRoute },
+    .{ "test_opencode_console_text_route_has_no_implicit_plan_switch", openCodeConsoleTextRoute },
+    .{ "test_xiaomi_mimo_text_route_uses_paygo_wire_and_its_own_key", xiaomiTextRoute },
+    .{ "test_baseten_model_api_preserves_text_model_ids_and_key_scope", basetenTextRoute },
+    .{ "test_minimax_global_projects_only_text_and_keeps_region_key_scope", miniMaxTextRoute },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
     .{ "test_openai_chat_completions", openAiChat },
+    .{ "test_chat_collected_only_projects_visible_message_blocks", chatVisibleBlocks },
     .{ "test_openai_responses", openAiResponses },
 };
 
@@ -359,6 +368,27 @@ fn deepseekText(ctx: *Case) !void {
     try t.expectEqualStrings("disabled", try Case.text(try Case.field(got[3].body, "thinking"), "type"));
 }
 
+fn chatVisibleBlocks(ctx: *Case) !void {
+    const collected = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"visible alpha\"},{\"type\":\"reasoning\",\"text\":\"nonvisible fixture marker\"},{\"type\":\"output_text\",\"text\":\"visible beta\"}]},\"finish_reason\":\"stop\"}]}";
+    const hidden_only = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"hidden-only fixture marker\"}]},\"finish_reason\":\"stop\"}]}";
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{ .{ .body = collected }, .{ .body = hidden_only } });
+    defer server.destroy();
+    const args = &.{ "--provider", "openai", "--api", "openai-completions", "--base-url", url, "--api-key", "dummy", "--no-tools", "--no-session", "-p", "inert visible text fixture" };
+    const answer = try ctx.pi(args, .{ .mock = false });
+    try Case.contains(answer.stdout, "visible alpha");
+    try Case.contains(answer.stdout, "visible beta");
+    try Case.absent(answer.stdout, "nonvisible fixture marker");
+    try Case.absent(answer.stderr, "nonvisible fixture marker");
+    const denied = try ctx.pi(args, .{ .mock = false, .success = false });
+    try Case.contains(denied.stderr, "EmptyResponse");
+    try Case.absent(denied.stdout, "hidden-only fixture marker");
+    try Case.absent(denied.stderr, "hidden-only fixture marker");
+    const seen = try server.finish();
+    try std.testing.expectEqual(@as(usize, 2), seen.len);
+    for (seen) |post| try std.testing.expectEqualStrings("/chat/completions", post.target);
+}
+
 fn openAiChat(ctx: *Case) !void {
     const replies = [_]Endpoint.Reply{
         .{ .body =
@@ -400,7 +430,14 @@ fn openAiResponses(ctx: *Case) !void {
     try ctx.expectJson("{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"offline fixture\"}", inputs[inputs.len - 1]);
 }
 
-const NamedTextSpec = struct { provider: []const u8, key: []const u8, model: []const u8, limit_field: []const u8 = "max_tokens" };
+const NamedTextSpec = struct {
+    provider: []const u8,
+    key: []const u8,
+    model: []const u8,
+    limit_field: []const u8 = "max_tokens",
+    disables_thinking: bool = false,
+    separate_reasoning: bool = false,
+};
 
 fn hardwareTextRoutes(ctx: *Case) !void {
     return checkTextRoutes(ctx, &.{
@@ -411,6 +448,52 @@ fn hardwareTextRoutes(ctx: *Case) !void {
 
 fn openRouterTextRoute(ctx: *Case) !void {
     try checkTextRoutes(ctx, &.{.{ .provider = "openrouter", .key = "OPENROUTER_API_KEY", .model = "openai/gpt-oss-20b" }});
+}
+
+fn huggingFaceTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "huggingface", .key = "HF_TOKEN", .model = "zai-org/GLM-5.3" },
+        .{ .provider = "huggingface", .key = "HF_TOKEN", .model = "google/gemma-4-31B-it:cerebras" },
+    });
+}
+
+fn fireworksTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "fireworks", .key = "FIREWORKS_API_KEY", .model = "accounts/fireworks/models/glm-5p3-flash" }});
+}
+
+fn togetherTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "together", .key = "TOGETHER_API_KEY", .model = "meta-models/Muse-Glimmer-30B" }});
+}
+
+fn vercelGatewayTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "vercel-ai-gateway", .key = "AI_GATEWAY_API_KEY", .model = "anthropic/claude-sonnet-5" }});
+}
+
+fn openCodeConsoleTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{.{ .provider = "opencode", .key = "OPENCODE_API_KEY", .model = "glm-5.3" }});
+}
+
+fn xiaomiTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "xiaomi", .key = "XIAOMI_API_KEY", .model = "mimo-v2.6-pro", .limit_field = "max_completion_tokens", .disables_thinking = true },
+        .{ .provider = "xiaomi", .key = "XIAOMI_API_KEY", .model = "mimo-v2.6-flash", .limit_field = "max_completion_tokens", .disables_thinking = true },
+    });
+}
+
+fn basetenTextRoute(ctx: *Case) !void {
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "baseten", .key = "BASETEN_API_KEY", .model = "openai/gpt-oss-120b" },
+        .{ .provider = "baseten", .key = "BASETEN_API_KEY", .model = "meta-models/muse-spark-open" },
+    });
+}
+
+fn miniMaxTextRoute(ctx: *Case) !void {
+    try ctx.env.put("MINIMAX_CN_API_KEY", "dummy");
+    defer _ = ctx.env.swapRemove("MINIMAX_CN_API_KEY");
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "minimax", .key = "MINIMAX_API_KEY", .model = "MiniMax-M4", .limit_field = "max_completion_tokens", .separate_reasoning = true },
+        .{ .provider = "minimax", .key = "MINIMAX_API_KEY", .model = "MiniMax-M3.1-Flash", .limit_field = "max_completion_tokens", .separate_reasoning = true },
+    });
 }
 
 fn xaiTextResponses(ctx: *Case) !void {
@@ -500,7 +583,14 @@ fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
         try Case.absent(present.stderr, "NOT-A-KEY");
 
         var fixture: Endpoint = undefined;
-        const url = try fixture.create(ctx, &.{ success, streamed, emitted, success });
+        const normal = if (spec.separate_reasoning) Endpoint.Reply{ .body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"inert separate marker\",\"content\":\"collected scoped reply\"},\"finish_reason\":\"stop\"}]}" } else success;
+        const chunks = if (spec.separate_reasoning) try @import("wire_stream_cases.zig").stream(ctx, &.{
+            "{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"inert separate marker\"},\"finish_reason\":null}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"streamed \"},\"finish_reason\":null}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"scoped reply\"},\"finish_reason\":\"stop\"}]}",
+            "[DONE]",
+        }) else streamed;
+        const url = try fixture.create(ctx, &.{ normal, chunks, emitted, success });
         defer fixture.destroy();
         const common: []const []const u8 = &.{ "--provider", spec.provider, "--model", spec.model, "--base-url", url, "--no-session", "--no-tools" };
         const implicit = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "no ambient custom key" } }), .{ .mock = false, .success = false });
@@ -515,6 +605,9 @@ fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
         const c = try ctx.pi(try concat(ctx, &.{ valid, &.{ "-p", "inert tool" } }), .{ .mock = false, .success = false });
         try Case.contains(a.stdout, "collected scoped reply");
         try Case.contains(b.stdout, "streamed scoped reply");
+        if (spec.separate_reasoning) {
+            for ([_][]const u8{ a.stdout, a.stderr, b.stdout, b.stderr }) |out| try Case.absent(out, "inert separate marker");
+        }
         try Case.contains(c.stderr, "ProviderUnexpectedToolCall");
         try t.expect(!(try ctx.exists("not-written.txt")));
 
@@ -534,6 +627,10 @@ fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
             try Case.absent(record.target, "test-key");
             try Case.absent(record.bytes, "test-key");
             try Case.absent(record.bytes, "NOT-A-KEY");
+            if (spec.disables_thinking and index != 3) {
+                try t.expectEqualStrings("disabled", try Case.text(try Case.field(record.body, "thinking"), "type"));
+                try t.expect(record.body.object.get("max_tokens") == null);
+            } else try t.expect(record.body.object.get("thinking") == null);
         }
         try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, spec.limit_field));
         try t.expect(try Case.truth(posts[1].body, "stream"));

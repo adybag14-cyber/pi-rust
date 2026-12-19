@@ -7,6 +7,7 @@ pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
+    .{ "test_rpc_visible_message_and_label_reads_omit_hidden_custom_rows", visibleMessageAndLabelReads },
 };
 
 fn visibleEntries(ctx: *Case) !void {
@@ -107,6 +108,144 @@ fn visibleEntries(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 3), try Case.count(messages, "messages"));
     try std.testing.expectEqualStrings("last visible answer", try Case.text(try Case.data(r[10]), "text"));
     try std.testing.expectEqualStrings(source, try ctx.read(fixture));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
+
+fn visibleMessageAndLabelReads(ctx: *Case) !void {
+    const fixture = "visible-message-and-labels.jsonl";
+    const source =
+        \\{"type":"header","id":"visible-message-and-labels","cwd":".","tipId":"m7"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"root prompt","piZigLabel":"root bookmark"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"custom","customType":"private-explicit-type","display":false,"content":"private-explicit-body","piZigLabel":"private-explicit-bookmark","piZigLabelTimestamp":"2026-05-02T00:00:02.000Z"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"custom","customType":"shown-context-type","display":true,"content":"shown active context","piZigLabel":"shown bookmark","piZigLabelTimestamp":"2026-05-02T00:00:03.000Z"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"ordinary assistant text","api":"fixture-api","provider":"fixture-provider","model":"fixture-model","stopReason":"stop"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"custom","customType":"private-implicit-type","content":"private-implicit-body","piZigLabel":"private-implicit-bookmark"}
+        \\{"type":"message","id":"m6","parentId":"m2","role":"custom","customType":"sibling-context-type","display":true,"content":"inactive sibling text","piZigLabel":"sibling bookmark"}
+        \\{"type":"message","id":"m7","parentId":"m5","role":"assistant","content":"active tip","stopReason":"stop"}
+        \\
+    ;
+    try ctx.write(fixture, source);
+    const requests =
+        \\{"type":"get_messages","id":"native-messages"}
+        \\{"type":"get_messages","entryFormat":"native","id":"explicit-native-messages"}
+        \\{"type":"get_labels","id":"native-labels"}
+        \\{"type":"get_labels","entryFormat":"native","id":"explicit-native-labels"}
+        \\{"type":"get_tree","id":"tree-before"}
+        \\{"type":"get_entries","entryFormat":"visible","since":"m2","id":"cursor"}
+        \\{"type":"get_messages","entryFormat":"visible","id":"visible-messages"}
+        \\{"type":"get_labels","entryFormat":"visible","id":"visible-labels"}
+        \\{"type":"get_messages","entryFormat":false,"id":"bad-messages-format"}
+        \\{"type":"get_labels","entryFormat":"invented","id":"bad-labels-format"}
+        \\{"type":"get_tree","id":"tree-after"}
+        \\{"type":"get_messages","id":"messages-after"}
+        \\{"type":"get_labels","id":"labels-after"}
+        \\{"type":"get_entries","entryFormat":"visible","since":"m2","id":"cursor-after"}
+        \\
+    ;
+    const responses = try ctx.rpc(requests, &.{ "--session", fixture, "--no-session" });
+    const ids = [_][]const u8{
+        "native-messages",
+        "explicit-native-messages",
+        "native-labels",
+        "explicit-native-labels",
+        "tree-before",
+        "cursor",
+        "visible-messages",
+        "visible-labels",
+        "bad-messages-format",
+        "bad-labels-format",
+        "tree-after",
+        "messages-after",
+        "labels-after",
+        "cursor-after",
+    };
+    try std.testing.expectEqual(@as(usize, ids.len), responses.len);
+    for (responses, ids, 0..) |frame, id, i| {
+        try std.testing.expectEqualStrings("response", try Case.text(frame, "type"));
+        try std.testing.expectEqualStrings(id, try Case.text(frame, "id"));
+        try std.testing.expectEqual(i != 8 and i != 9, try Case.truth(frame, "success"));
+    }
+    const native_messages = try Case.data(responses[0]);
+    const native_labels = try Case.data(responses[2]);
+    const visible_messages = try Case.data(responses[6]);
+    const visible_labels = try Case.data(responses[7]);
+    for ([_]usize{ 1, 11 }) |i| {
+        try std.testing.expect(Case.jsonEqual(native_messages, try Case.data(responses[i])));
+    }
+    for ([_]usize{ 3, 12 }) |i| {
+        try std.testing.expect(Case.jsonEqual(native_labels, try Case.data(responses[i])));
+    }
+    try std.testing.expect(Case.jsonEqual(try Case.data(responses[4]), try Case.data(responses[10])));
+    for (responses[8..10]) |rejected| try std.testing.expectEqualStrings("InvalidEntryFormat", try Case.text(rejected, "error"));
+
+    try std.testing.expectEqual(@as(usize, 6), try Case.count(native_messages, "messages"));
+    try std.testing.expectEqual(@as(usize, 4), try Case.count(visible_messages, "messages"));
+    const original = try Case.field(native_messages, "messages");
+    const display = try Case.field(visible_messages, "messages");
+    for ([_]usize{ 0, 2, 3, 5 }, 0..) |index, visible_index| {
+        try std.testing.expect(Case.jsonEqual(try Case.at(original, index), try Case.at(display, visible_index)));
+    }
+    const shown = try Case.at(display, 1);
+    try std.testing.expectEqualStrings("shown-context-type", try Case.text(shown, "customType"));
+    try std.testing.expect(try Case.truth(shown, "display"));
+    const answer = try Case.at(display, 2);
+    try std.testing.expectEqualStrings("fixture-provider", try Case.text(answer, "provider"));
+    try std.testing.expectEqualStrings("fixture-model", try Case.text(answer, "model"));
+
+    try std.testing.expectEqual(@as(usize, 5), try Case.count(native_labels, "labels"));
+    try std.testing.expectEqual(@as(usize, 3), try Case.count(visible_labels, "labels"));
+    const all_labels = try Case.field(native_labels, "labels");
+    const shown_labels = try Case.field(visible_labels, "labels");
+    for ([_]usize{ 0, 2, 4 }, 0..) |index, visible_index| {
+        try std.testing.expect(Case.jsonEqual(try Case.at(all_labels, index), try Case.at(shown_labels, visible_index)));
+    }
+    try std.testing.expectEqualStrings("sibling bookmark", try Case.text(try Case.at(shown_labels, 2), "label"));
+
+    const raw_messages = try std.json.Stringify.valueAlloc(ctx.a, native_messages, .{});
+    const raw_labels = try std.json.Stringify.valueAlloc(ctx.a, native_labels, .{});
+    const message_view = try std.json.Stringify.valueAlloc(ctx.a, visible_messages, .{});
+    const label_view = try std.json.Stringify.valueAlloc(ctx.a, visible_labels, .{});
+    for ([_][]const u8{ "private-explicit-body", "private-implicit-body", "private-explicit-type", "private-implicit-type" }) |marker| {
+        try std.testing.expect(std.mem.indexOf(u8, raw_messages, marker) != null);
+        try Case.absent(message_view, marker);
+        try Case.absent(label_view, marker);
+    }
+    for ([_][]const u8{ "private-explicit-bookmark", "private-implicit-bookmark" }) |marker| {
+        try std.testing.expect(std.mem.indexOf(u8, raw_labels, marker) != null);
+        try Case.absent(message_view, marker);
+        try Case.absent(label_view, marker);
+    }
+    try Case.absent(message_view, "inactive sibling text");
+
+    const cursor = try Case.data(responses[5]);
+    const after_hidden = try Case.field(cursor, "entries");
+    try std.testing.expectEqual(@as(usize, 5), try Case.count(cursor, "entries"));
+    try std.testing.expectEqualStrings("m7", try Case.text(cursor, "leafId"));
+    const hidden = try Case.at(after_hidden, 2);
+    try std.testing.expectEqualStrings("m5", try Case.text(hidden, "id"));
+    try std.testing.expectEqualStrings("", try Case.text(hidden, "content"));
+    try std.testing.expect(!hidden.object.contains("message"));
+    try std.testing.expect(Case.jsonEqual(cursor, try Case.data(responses[13])));
+    try std.testing.expectEqualStrings(source, try ctx.read(fixture));
+    try std.testing.expect(!(try ctx.exists("sessions")));
+
+    const all_hidden = "visible-empty.jsonl";
+    const only_hidden =
+        \\{"type":"header","id":"visible-empty","cwd":".","tipId":"h1"}
+        \\{"type":"message","id":"h1","parentId":null,"role":"custom","customType":"private-only-type","content":"private-only-message","piZigLabel":"private-only-bookmark"}
+        \\
+    ;
+    try ctx.write(all_hidden, only_hidden);
+    const empty_requests =
+        \\{"type":"get_messages","entryFormat":"visible"}
+        \\{"type":"get_labels","entryFormat":"visible"}
+        \\
+    ;
+    const empty_views = try ctx.rpc(empty_requests, &.{ "--session", all_hidden, "--no-session" });
+    try std.testing.expectEqual(@as(usize, 2), empty_views.len);
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(empty_views[0]), "messages"));
+    try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(empty_views[1]), "labels"));
+    try std.testing.expectEqualStrings(only_hidden, try ctx.read(all_hidden));
     try std.testing.expect(!(try ctx.exists("sessions")));
 }
 

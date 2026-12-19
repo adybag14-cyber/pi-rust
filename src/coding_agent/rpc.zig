@@ -635,10 +635,16 @@ pub const Server = struct {
             return req.ok(.{ .rows = snapshot.rows });
         }
         if (eq(cmd, "get_messages")) {
+            const format = try EntryFormat.parse(obj);
             const branch = try sess.branchEntries(arena);
             const messages = try arena.alloc(Message, branch.len);
-            for (branch, messages) |e, *message| message.* = try Message.from(arena, e);
-            return req.ok(.{ .messages = messages });
+            var count: usize = 0;
+            for (branch) |e| {
+                if (format.redacts(e)) continue;
+                messages[count] = try Message.from(arena, e);
+                count += 1;
+            }
+            return req.ok(.{ .messages = messages[0..count] });
         }
         if (eq(cmd, "get_entries")) {
             const format = try EntryFormat.parse(obj);
@@ -647,7 +653,21 @@ pub const Server = struct {
             for (suffix, entries) |*e, *item| item.* = try Entry.from(arena, e, format);
             return req.ok(.{ .entries = entries, .leafId = nullable(sess.lastEntryId()) });
         }
-        if (eq(cmd, "get_labels")) return req.ok(.{ .labels = try sess.labels(arena) });
+        if (eq(cmd, "get_labels")) {
+            const format = try EntryFormat.parse(obj);
+            const labels = try sess.labels(arena);
+            if (format == .native) return req.ok(.{ .labels = labels });
+
+            // Compact only the borrowed bookmark list, not the stored entries.
+            var count: usize = 0;
+            for (labels) |label| {
+                const entry = sess.entry(label.entryId) orelse return error.InvalidSession;
+                if (format.redacts(entry)) continue;
+                labels[count] = label;
+                count += 1;
+            }
+            return req.ok(.{ .labels = labels[0..count] });
+        }
         if (eq(cmd, "set_entry_label")) {
             const id = try str(obj, "entryId");
             const text = switch (try field(obj, "label")) {

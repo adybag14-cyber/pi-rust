@@ -47,11 +47,20 @@ pub const McpConfigServer = mcp_config.ConfigServer;
 pub const McpConfigSnapshot = mcp_config.ConfigSnapshot;
 pub const inspectMcpConfig = mcp_config.inspectConfig;
 
+/// Review migration source layout and name conflicts; never emit runnable config.
+pub const McpMigrationSource = mcp_config.MigrationSource;
+pub const McpMigrationSnapshot = mcp_config.MigrationSnapshot;
+pub const inspectMcpMigration = mcp_config.inspectMigration;
+
 /// Inert summary of one caller-supplied package.json. No path or registry.
 const packages = @import("coding_agent/packages.zig");
 pub const PackageManifestSummary = packages.ManifestSummary;
 pub const PackageResourceDeclarations = packages.ResourceDeclarations;
 pub const inspectPackageManifest = packages.inspectManifest;
+
+/// Lexical compatibility counts only; no installed resource discovery.
+pub const PackageSelectorReview = packages.SelectorReview;
+pub const inspectPackageSelectors = packages.inspectSelectors;
 
 /// Pure caller-supplied metadata. Hit indices reference the original
 /// input, not the active session or a configured provider.
@@ -237,6 +246,9 @@ pub const NativeExtension = struct {
     /// Requires lifecycle-prompt-activity and an outcome observer. Synchronous,
     /// trusted host code; no prompt or tool details and no session handle.
     observe_activity: ?*const fn (?*anyopaque, NativePromptActivity) void = null,
+    /// Requires an explicit v2 session-transitions interest. This callback sees
+    /// completed structural changes only and cannot veto or amend a session.
+    observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void = null,
 };
 
 /// Redacted summary of a prompt that entered the engine. No error details,
@@ -274,6 +286,20 @@ pub const NativePromptActivity = enum {
     }
 };
 
+/// An existing operation committed its state in the session facade. A
+/// persistent Store has completed its existing save; an in-memory Store
+/// remains in memory. No path, ID, label, text, tool, provider or handle.
+pub const NativeSessionChange = enum {
+    created,
+    renamed,
+    cloned,
+    forked,
+    switched,
+    imported,
+    tree_moved,
+    compacted,
+};
+
 pub const NativeLifecycleEvent = struct {
     /// Borrowed for this call only. No session identifiers, prompts, paths,
     /// provider details or tools are available through this API.
@@ -281,12 +307,56 @@ pub const NativeLifecycleEvent = struct {
     kind: enum { session_start, shutdown },
 };
 
+const NativeInterest = enum { lifecycle, prompt_outcomes, prompt_activity, session_transitions };
+const NativeInterests = std.enums.EnumSet(NativeInterest);
+
+fn nativeInterestName(name: []const u8) ?NativeInterest {
+    if (std.mem.eql(u8, name, "lifecycle")) return .lifecycle;
+    if (std.mem.eql(u8, name, "prompt-outcomes")) return .prompt_outcomes;
+    if (std.mem.eql(u8, name, "prompt-activity")) return .prompt_activity;
+    if (std.mem.eql(u8, name, "session-transitions")) return .session_transitions;
+    return null;
+}
+
+fn manifestInterests(decoded: std.json.Value, version: i64) !NativeInterests {
+    var flags: NativeInterests = NativeInterests.initEmpty();
+    switch (version) {
+        1 => {
+            const selected = decoded.object.get("capability") orelse return error.InvalidNativeExtensionManifest;
+            if (selected != .string) return error.InvalidNativeExtensionManifest;
+            flags.insert(.lifecycle);
+            if (std.mem.eql(u8, selected.string, "lifecycle")) return flags;
+            flags.insert(.prompt_outcomes);
+            if (std.mem.eql(u8, selected.string, "lifecycle-prompt-outcomes")) return flags;
+            flags.insert(.prompt_activity);
+            if (std.mem.eql(u8, selected.string, "lifecycle-prompt-activity")) return flags;
+            return error.NativeExtensionNotAuthorized;
+        },
+        2 => {
+            const interests = decoded.object.get("capabilities") orelse return error.InvalidNativeExtensionManifest;
+            if (interests != .array or interests.array.items.len == 0 or interests.array.items.len > 4)
+                return error.InvalidNativeExtensionManifest;
+            for (interests.array.items) |item| {
+                if (item != .string) return error.InvalidNativeExtensionManifest;
+                const key = nativeInterestName(item.string) orelse return error.NativeExtensionNotAuthorized;
+                if (flags.contains(key)) return error.InvalidNativeExtensionManifest;
+                flags.insert(key);
+            }
+            if (!flags.contains(.lifecycle) or (flags.contains(.prompt_activity) and !flags.contains(.prompt_outcomes)))
+                return error.NativeExtensionNotAuthorized;
+            return flags;
+        },
+        else => return error.InvalidNativeExtensionManifest,
+    }
+}
+
 const NativeExtensionLease = struct {
     id: []const u8,
     context: ?*anyopaque,
     receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
     observe_prompt: ?*const fn (?*anyopaque, NativePromptOutcome) void,
     observe_activity: ?*const fn (?*anyopaque, NativePromptActivity) void,
+    observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -299,18 +369,12 @@ const NativeExtensionLease = struct {
         if (decoded != .object or decoded.object.count() != 3) return error.InvalidNativeExtensionManifest;
         const id = decoded.object.get("id") orelse return error.InvalidNativeExtensionManifest;
         const version = decoded.object.get("version") orelse return error.InvalidNativeExtensionManifest;
-        const capability = decoded.object.get("capability") orelse return error.InvalidNativeExtensionManifest;
-        if (id != .string or version != .integer or version.integer != 1 or capability != .string)
-            return error.InvalidNativeExtensionManifest;
-        if (extension.observe_activity != null and extension.observe_prompt == null)
-            return error.NativeExtensionNotAuthorized;
-        const required: []const u8 = if (extension.observe_activity != null)
-            "lifecycle-prompt-activity"
-        else if (extension.observe_prompt != null)
-            "lifecycle-prompt-outcomes"
-        else
-            "lifecycle";
-        if (!std.mem.eql(u8, extension.id, id.string) or !std.mem.eql(u8, required, capability.string))
+        if (id != .string or version != .integer) return error.InvalidNativeExtensionManifest;
+        if (!std.mem.eql(u8, extension.id, id.string)) return error.NativeExtensionNotAuthorized;
+        const flags = try manifestInterests(decoded, version.integer);
+        if (flags.contains(.prompt_outcomes) != (extension.observe_prompt != null) or
+            flags.contains(.prompt_activity) != (extension.observe_activity != null) or
+            flags.contains(.session_transitions) != (extension.observe_session != null))
             return error.NativeExtensionNotAuthorized;
         return .{
             .id = try a.dupe(u8, extension.id),
@@ -318,6 +382,7 @@ const NativeExtensionLease = struct {
             .receive = extension.receive,
             .observe_prompt = extension.observe_prompt,
             .observe_activity = extension.observe_activity,
+            .observe_session = extension.observe_session,
         };
     }
 
@@ -1231,10 +1296,23 @@ pub const AgentSession = struct {
         try self.store.commitProjection(self.io, staged);
     }
 
+    fn observeCommitted(self: *AgentSession, change: NativeSessionChange) void {
+        const extension = self.native_extension orelse return;
+        const callback = extension.observe_session orelse return;
+        // Trusted observers may observe, not nest session-mutating operations.
+        // The pending queue and raw event behavior are unchanged.
+        std.debug.assert(!self.running);
+        self.running = true;
+        defer self.finishDelivery();
+        callback(extension.context, change);
+    }
+
     pub fn setSessionName(self: *AgentSession, raw: []const u8) !void {
         if (self.running) return error.AgentBusy;
         const name = try agent.session.displayName(raw, true);
+        const changed = !std.mem.eql(u8, self.store.session.name, name);
         try self.store.rename(self.io, name);
+        if (changed) self.observeCommitted(.renamed);
     }
 
     fn ensureSwitchable(self: *AgentSession) !void {
@@ -1386,7 +1464,9 @@ pub const AgentSession = struct {
 
     pub fn selectLeaf(self: *AgentSession, entry_id: []const u8) !void {
         try self.ensureSwitchable();
+        const changed = if (self.store.session.lastEntryId()) |old| !std.mem.eql(u8, old, entry_id) else true;
         try self.store.selectLeaf(self.io, entry_id);
+        if (changed) self.observeCommitted(.tree_moved);
     }
 
     /// Compute the Pi-style tree target without changing the session.
@@ -1398,14 +1478,21 @@ pub const AgentSession = struct {
 
     /// Recompute the plan and persist the new branch position. A user
     /// or custom target becomes an unsent draft, *not* model input.
-    /// No model call, branch summary or extension dispatch occurs.
+    /// No model call or branch summary. Only an explicitly declared trusted
+    /// after-commit observer can see a structural tree-moved marker.
     pub fn navigateTree(self: *AgentSession, allocator: Allocator, entry_id: []const u8) !TreeNavigation {
         var move = try self.previewTreeNavigation(allocator, entry_id);
         errdefer move.deinit();
-        if (move.new_leaf) |next| {
-            if (move.editor_text == null and move.previous_leaf != null and std.mem.eql(u8, move.previous_leaf.?, next)) return move;
+        const changed = if (move.new_leaf) |next| blk: {
+            const different = if (move.previous_leaf) |old| !std.mem.eql(u8, old, next) else true;
+            if (move.editor_text == null and !different) return move;
             try self.store.selectLeaf(self.io, next);
-        } else try self.store.resetLeaf(self.io);
+            break :blk different;
+        } else blk: {
+            try self.store.resetLeaf(self.io);
+            break :blk move.previous_leaf != null;
+        };
+        if (changed) self.observeCommitted(.tree_moved);
         return move;
     }
 
@@ -1414,12 +1501,14 @@ pub const AgentSession = struct {
     pub fn newSession(self: *AgentSession) !void {
         try self.ensureSwitchable();
         try self.store.switchTo(self.io, .{ .fresh = self.cwd });
+        self.observeCommitted(.created);
     }
 
     /// Copy the whole tree, including alternative branches.
     pub fn cloneSession(self: *AgentSession) !void {
         try self.ensureSwitchable();
         try self.store.switchTo(self.io, .clone);
+        self.observeCommitted(.cloned);
     }
 
     /// Copy ancestors up to (but not including) the selected user message.
@@ -1431,6 +1520,7 @@ pub const AgentSession = struct {
         const draft = try allocator.dupe(u8, entry.content);
         errdefer allocator.free(draft);
         try self.store.switchTo(self.io, .{ .branch = entry.parent_id });
+        self.observeCommitted(.forked);
         return draft;
     }
 
@@ -1463,8 +1553,10 @@ pub const AgentSession = struct {
         var next = try agent.session.Store.open(self.gpa, self.io, self.cwd, self.store.dir, .{ .session_id = id });
         errdefer next.deinit();
         if (!next.exists) return error.SelectedSessionNotFound;
+        const changed = !std.mem.eql(u8, self.store.session.id, next.session.id);
         self.store.deinit();
         self.store = next;
+        if (changed) self.observeCommitted(.switched);
     }
 
     /// Switch to a copy with a generated ID. This never calls the model
@@ -1481,6 +1573,7 @@ pub const AgentSession = struct {
         self.gpa.free(loaded.cwd);
         loaded.cwd = local;
         try self.store.switchTo(self.io, .{ .archive = &loaded });
+        self.observeCommitted(.imported);
     }
 
     /// A local projection. Null means no safe compaction was possible. Like
@@ -1488,7 +1581,9 @@ pub const AgentSession = struct {
     pub fn compact(self: *AgentSession, options: agent.compaction.CompactOptions) !?agent.compaction.Result {
         try self.ensureSwitchable();
         const before = try self.contextUsage();
-        return agent.compaction.compactStored(&self.store, self.io, options, before.tokens);
+        const result = try agent.compaction.compactStored(&self.store, self.io, options, before.tokens);
+        if (result != null) self.observeCommitted(.compacted);
+        return result;
     }
 
     /// A bounded active-branch exchange, not a complete session backup.
@@ -3351,4 +3446,197 @@ test "trusted SDK activity is ordered redacted and cannot enable a tool" {
     try t.expect(tape.lifecycle.exact);
     try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
     try t.expectEqual(.shutdown, tape.lifecycle.sequence[1]);
+}
+
+test "native session observation flags are explicit independent and bounded" {
+    const t = std.testing;
+    const cases = [_]struct {
+        bytes: []const u8,
+        version: i64,
+        mask: ?error{ InvalidNativeExtensionManifest, NativeExtensionNotAuthorized } = null,
+    }{
+        .{ .bytes = "{\"capability\":\"lifecycle\"}", .version = 1 },
+        .{ .bytes = "{\"capability\":\"lifecycle-prompt-activity\"}", .version = 1 },
+        .{ .bytes = "{\"capabilities\":[\"session-transitions\",\"lifecycle\"]}", .version = 2 },
+        .{ .bytes = "{\"capabilities\":[\"lifecycle\",\"prompt-outcomes\",\"prompt-activity\",\"session-transitions\"]}", .version = 2 },
+        .{ .bytes = "{\"capabilities\":[\"lifecycle\",\"lifecycle\"]}", .version = 2, .mask = error.InvalidNativeExtensionManifest },
+        .{ .bytes = "{\"capabilities\":[\"lifecycle\",\"prompt-activity\"]}", .version = 2, .mask = error.NativeExtensionNotAuthorized },
+        .{ .bytes = "{\"capabilities\":[\"session-transitions\"]}", .version = 2, .mask = error.NativeExtensionNotAuthorized },
+        .{ .bytes = "{\"capabilities\":[\"lifecycle\",\"*\",\"session-transitions\"]}", .version = 2, .mask = error.NativeExtensionNotAuthorized },
+        .{ .bytes = "{\"capability\":\"lifecycle\"}", .version = 2, .mask = error.InvalidNativeExtensionManifest },
+    };
+    for (cases, 0..) |case, i| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, case.bytes, .{});
+        defer parsed.deinit();
+        if (case.mask) |reason| {
+            try t.expectError(reason, manifestInterests(parsed.value, case.version));
+            continue;
+        }
+        const got = try manifestInterests(parsed.value, case.version);
+        try t.expect(got.contains(.lifecycle));
+        try t.expectEqual(i == 1 or i == 3, got.contains(.prompt_outcomes));
+        try t.expectEqual(i == 1 or i == 3, got.contains(.prompt_activity));
+        try t.expectEqual(i >= 2, got.contains(.session_transitions));
+    }
+}
+
+test "trusted session markers follow only committed native changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const expected: []const NativeSessionChange = &.{ .renamed, .tree_moved, .tree_moved, .forked, .switched, .compacted, .cloned, .created, .imported };
+    const Tape = struct {
+        lifecycle: NativeLifecycleFixture = .{},
+        kinds: [expected.len]NativeSessionChange = undefined,
+        count: usize = 0,
+        clean: bool = true,
+        owner: ?*AgentSession = null,
+
+        fn life(context: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            NativeLifecycleFixture.record(&self.lifecycle, event);
+        }
+
+        fn did(context: ?*anyopaque, kind: NativeSessionChange) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.count == self.kinds.len) {
+                self.clean = false;
+                return;
+            }
+            self.kinds[self.count] = kind;
+            self.count += 1;
+            if (self.owner.?.newSession()) |_| {
+                self.clean = false;
+            } else |reason| {
+                if (reason != error.AgentBusy) self.clean = false;
+            }
+        }
+    };
+    const QueueWitness = struct {
+        session: *AgentSession,
+        assistant_callbacks: usize = 0,
+        failure: ?anyerror = null,
+
+        const draft_text = "pending fictional input";
+
+        fn receive(context: ?*anyopaque, event: Event) void {
+            if (event.kind != .assistant) return;
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.assistant_callbacks += 1;
+            if (self.assistant_callbacks != 1) return;
+            self.session.steer(draft_text) catch |reason| {
+                self.failure = reason;
+            };
+        }
+    };
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try temp.dir.realPath(t.io, &path_buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"first\"},{\"content\":\"second\"}]");
+    defer mock.deinit(a);
+    var tape: Tape = .{};
+    var options: Options = .{
+        .client = mock.client(),
+        .id = "literal.jsonl",
+        .model = "offline",
+        .directory = dir,
+        .max_turns = 1,
+        .native_extension = .{
+            .id = "owned.fixture",
+            .manifest = "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
+            .context = &tape,
+            .receive = Tape.life,
+            .observe_session = Tape.did,
+        },
+    };
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"owned.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}";
+    {
+        var live = try createAgentSession(a, t.io, options);
+        defer live.deinit();
+        tape.owner = &live;
+        try t.expect((try live.compact(.{ .keep_recent = 2 })) == null);
+        try t.expectError(error.InvalidSessionName, live.setSessionName("bad\x1b"));
+        try live.setSessionName("Fictional dispatch");
+        try live.setSessionName("Fictional dispatch");
+        try t.expectError(error.TurnAlreadyFinished, live.steer(QueueWitness.draft_text));
+        try t.expectEqual(@as(usize, 0), live.pending());
+
+        // Queue during the actual public assistant callback. The one-turn
+        // limit leaves the draft pending rather than delivering it as history.
+        var witness: QueueWitness = .{ .session = &live };
+        var first = try live.prompt("first request", .{ .context = &witness, .receive = QueueWitness.receive });
+        defer first.deinit(a);
+        if (witness.failure) |reason| return reason;
+        try t.expectEqual(@as(usize, 1), witness.assistant_callbacks);
+        try t.expect(first.hit_turn_limit);
+        try t.expectEqualStrings("first", first.final_text);
+        try t.expectEqual(@as(usize, 2), try live.getEntryCount());
+        try t.expectEqual(@as(usize, 1), live.pending());
+        var pending = try live.getQueue(a);
+        defer pending.deinit();
+        try t.expectEqual(@as(usize, 1), pending.steering.len);
+        try t.expectEqualStrings(QueueWitness.draft_text, pending.steering[0]);
+        try t.expectEqual(@as(usize, 0), pending.follow_up.len);
+
+        try t.expectError(error.PendingMessages, live.cloneSession());
+        try t.expectEqual(@as(usize, 1), live.pending());
+        try live.clearQueue();
+        try t.expectEqual(@as(usize, 0), live.pending());
+
+        var second = try live.prompt("second request", null);
+        defer second.deinit(a);
+        try t.expect(!second.hit_turn_limit);
+        try t.expectEqualStrings("second", second.final_text);
+        try t.expectEqual(@as(usize, 2), mock.index);
+        try t.expectError(error.UnknownEntry, live.selectLeaf("missing"));
+        try live.selectLeaf("m2");
+        try live.selectLeaf("m2");
+        var estimate = try live.previewTreeNavigation(a, "m4");
+        estimate.deinit();
+        var move = try live.navigateTree(a, "m4");
+        move.deinit();
+        const draft = try live.forkBefore(a, "m3");
+        defer a.free(draft);
+        try t.expectEqualStrings("second request", draft);
+        try t.expectError(error.SelectedSessionNotFound, live.switchSession("missing"));
+        try live.switchSession("literal.jsonl");
+        try live.switchSession("literal.jsonl");
+        var seed = try live.getEntries(a);
+        defer seed.deinit();
+        try t.expectEqual(@as(usize, 4), seed.entries.len);
+        for (seed.entries) |entry| try t.expectEqual(.message, entry.kind);
+        const archive = try live.exportTreeJsonl(a);
+        defer a.free(archive);
+
+        try t.expect((try live.compact(.{ .keep_recent = 2 })) != null);
+        try live.cloneSession();
+        var before_refusal = try live.getEntries(a);
+        defer before_refusal.deinit();
+        const events_before_refusal = tape.count;
+        const saved_before_refusal = live.store.session.saved_hash;
+        if (live.exportTreeJsonl(a)) |unexpected| {
+            a.free(unexpected);
+            return error.ExpectedTreeProjectionRefusal;
+        } else |reason| {
+            try t.expect(reason == error.TreeRequiresProjection);
+        }
+        var after_refusal = try live.getEntries(a);
+        defer after_refusal.deinit();
+        try t.expectEqualStrings(before_refusal.session_id, after_refusal.session_id);
+        try t.expectEqualStrings(before_refusal.name, after_refusal.name);
+        try t.expectEqualDeep(before_refusal.leaf, after_refusal.leaf);
+        try t.expectEqualDeep(before_refusal.entries, after_refusal.entries);
+        try t.expectEqualDeep(saved_before_refusal, live.store.session.saved_hash);
+        try live.store.ensureCurrent(t.io);
+        try t.expectEqual(events_before_refusal, tape.count);
+
+        try live.newSession();
+        try live.importJsonl(archive, .tree);
+        try t.expectEqual(@as(usize, 4), try live.getEntryCount());
+        try t.expect(tape.clean);
+        try t.expectEqualSlices(NativeSessionChange, expected, tape.kinds[0..tape.count]);
+    }
+    try t.expect(tape.lifecycle.exact);
+    try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
 }

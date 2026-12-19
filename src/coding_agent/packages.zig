@@ -405,20 +405,97 @@ pub fn inspectManifest(gpa: Allocator, raw: []const u8) !ManifestSummary {
     };
 }
 
-/// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
-/// paths, URL schemes, symlink components and unsupported glob constructs.
-fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
+/// Pure declaration preflight; compatible means only that the current
+/// native Markdown selector grammar can express this spelling. It does
+/// not resolve anything or characterize a file's actual kind or safety.
+pub const SelectorCounts = struct {
+    compatible: usize = 0,
+    unsupported_pattern: usize = 0,
+    unsafe_spelling: usize = 0,
+    malformed: usize = 0,
+};
+
+pub const SelectorReview = struct {
+    explicit_pi: bool,
+    skills: ?SelectorCounts,
+    prompts: ?SelectorCounts,
+};
+
+const Selector = struct { relative: []const u8, markdown_glob: bool };
+
+fn splitSelector(spec: []const u8, skill: bool) !Selector {
     try validate(spec);
     if (std.fs.path.isAbsolute(spec) or std.mem.indexOfAny(u8, spec, ":\\") != null) return error.UnsafeResourcePath;
     const glob = !skill and (eq(spec, "*.md") or std.mem.endsWith(u8, spec, "/*.md"));
     const relative = if (glob) spec[0 .. spec.len - 4] else spec;
     if (std.mem.indexOfAny(u8, relative, "*?[]!") != null) return error.UnsupportedResourcePattern;
-    var parts = std.mem.tokenizeScalar(u8, relative, '/');
+    return .{ .relative = relative, .markdown_glob = glob };
+}
+
+fn checkSelectorSegment(part: []const u8) error{UnsafeResourcePath}!void {
+    if (eq(part, ".") or part.len == 0) return;
+    if (eq(part, "..") or std.mem.endsWith(u8, part, " ") or std.mem.endsWith(u8, part, ".")) return error.UnsafeResourcePath;
+}
+
+fn selectorClass(spec: []const u8, skill: bool) enum { compatible, unsupported_pattern, unsafe_spelling, malformed } {
+    const selector = splitSelector(spec, skill) catch |reason| return switch (reason) {
+        error.UnsupportedResourcePattern => .unsupported_pattern,
+        error.UnsafeResourcePath => .unsafe_spelling,
+        else => .malformed,
+    };
+    var parts = std.mem.tokenizeScalar(u8, selector.relative, '/');
+    while (parts.next()) |part| checkSelectorSegment(part) catch return .unsafe_spelling;
+    return .compatible;
+}
+
+fn selectorReviewFor(pi: ?Value, skill: bool) !?SelectorCounts {
+    const value = pi orelse return null;
+    const items = value.object.get(if (skill) "skills" else "prompts") orelse return null;
+    if (items != .array or items.array.items.len > 128) return error.BadPackageManifest;
+    var counts: SelectorCounts = .{};
+    for (items.array.items) |item| {
+        if (item != .string or item.string.len > 4096) {
+            counts.malformed += 1;
+            continue;
+        }
+        switch (selectorClass(item.string, skill)) {
+            .compatible => counts.compatible += 1,
+            .unsupported_pattern => counts.unsupported_pattern += 1,
+            .unsafe_spelling => counts.unsafe_spelling += 1,
+            .malformed => counts.malformed += 1,
+        }
+    }
+    return counts;
+}
+
+/// Count declaration spellings from explicit manifest bytes. No paths or
+/// source contents appear in the answer. This is not a resource loader,
+/// installed-file check, trust/import decision or extension runtime.
+pub fn inspectSelectors(gpa: Allocator, raw: []const u8) !SelectorReview {
+    if (raw.len > max_bytes) return error.PackageManifestTooLarge;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try @import("../ai/wire.zig").checkJson(a, raw);
+    const parsed = try decodeManifest(a, raw);
+    return .{
+        .explicit_pi = parsed.pi != null,
+        .skills = try selectorReviewFor(parsed.pi, true),
+        .prompts = try selectorReviewFor(parsed.pi, false),
+    };
+}
+
+/// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
+/// paths, URL schemes, symlink components and unsupported glob constructs.
+fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
+    const selector = try splitSelector(spec, skill);
+    const glob = selector.markdown_glob;
+    var parts = std.mem.tokenizeScalar(u8, selector.relative, '/');
     var current = base;
     var kind: Io.File.Kind = .directory;
     while (parts.next()) |part| {
         if (eq(part, ".")) continue;
-        if (eq(part, "..") or std.mem.endsWith(u8, part, " ") or std.mem.endsWith(u8, part, ".")) return error.UnsafeResourcePath;
+        try checkSelectorSegment(part);
         current = try std.fs.path.join(a, &.{ current, part });
         const stat = Io.Dir.cwd().statFile(io, current, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return if (optional) null else err,
@@ -746,4 +823,42 @@ test "install list remove package" {
         gpa.free(after);
     }
     try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "package selector review uses the native lexical grammar and returns counts only" {
+    const t = std.testing;
+    const input =
+        \\{"name":"fictional-package","pi":{
+        \\ "prompts":["*.md","prompts/alarms.md","prompts/**/*.md","../beyond.md","never-copy-label\u0000x"],
+        \\ "skills":["skills/example","skills/*.md","C:/private/ignored"],
+        \\ "extensions":["never-loaded.zig"],"themes":["never-loaded.json"]}}
+    ;
+    const review = try inspectSelectors(t.allocator, input);
+    try t.expect(review.explicit_pi);
+    try t.expectEqualDeep(SelectorCounts{
+        .compatible = 2,
+        .unsupported_pattern = 1,
+        .unsafe_spelling = 1,
+        .malformed = 1,
+    }, review.prompts.?);
+    try t.expectEqualDeep(SelectorCounts{
+        .compatible = 1,
+        .unsupported_pattern = 1,
+        .unsafe_spelling = 1,
+    }, review.skills.?);
+    const output = try std.json.Stringify.valueAlloc(t.allocator, review, .{});
+    defer t.allocator.free(output);
+    try t.expect(std.mem.indexOf(u8, output, "never-copy-label") == null);
+    try t.expect(std.mem.indexOf(u8, output, "never-loaded") == null);
+    try t.expect(std.mem.indexOf(u8, output, "C:/") == null);
+}
+
+test "package selector review distinguishes absent from explicitly empty categories" {
+    const t = std.testing;
+    const defaults = try inspectSelectors(t.allocator, "{\"name\":\"fixture\"}");
+    try t.expect(!defaults.explicit_pi and defaults.prompts == null and defaults.skills == null);
+    const explicit = try inspectSelectors(t.allocator, "{\"pi\":{\"prompts\":[]}}");
+    try t.expect(explicit.explicit_pi and explicit.skills == null);
+    try t.expectEqualDeep(SelectorCounts{}, explicit.prompts.?);
+    try t.expectError(error.BadPackageManifest, inspectSelectors(t.allocator, "{\"pi\":{\"skills\":{}}}"));
 }
