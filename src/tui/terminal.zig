@@ -20,7 +20,19 @@ pub const Viewport = struct { columns: usize, rows: usize };
 fn ownedForegroundPid() ?i32 {
     if (comptime supported_posix) {
         const pid = std.posix.system.getpid();
-        return if (pid > 0 and Posix.getpgrp() == pid and Posix.tcgetpgrp(Io.File.stdin().handle) == pid) pid else null;
+        if (pid <= 0) return null;
+        const owns_group = if (comptime os == .linux and !@import("builtin").link_libc)
+            std.os.linux.getpgid(pid) == @as(usize, @intCast(pid))
+        else
+            Posix.getpgrp() == pid;
+        if (!owns_group) return null;
+
+        // An absent, redirected or uncontrolling descriptor is a normal
+        // refusal, including BADF. Read the kernel result without assuming
+        // the descriptor is a live terminal.
+        var foreground: std.posix.pid_t = 0;
+        const result = std.posix.system.tcgetpgrp(Io.File.stdin().handle, &foreground);
+        return if (std.posix.errno(result) == .SUCCESS and foreground == pid) pid else null;
     }
     return null;
 }
@@ -119,7 +131,6 @@ const Darwin = struct {
 
 const Posix = struct {
     extern "c" fn getpgrp() std.c.pid_t;
-    extern "c" fn tcgetpgrp(fd: c_int) std.c.pid_t;
 
     saved: std.posix.termios,
     columns: usize,
