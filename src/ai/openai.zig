@@ -107,6 +107,10 @@ pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
         .string => try out.addText(text.string),
         .array => |arr| for (arr.items) |part| {
             if (part != .object) return error.InvalidResponse;
+            if (part.object.get("type")) |kind| {
+                if (kind != .string) return error.InvalidResponse;
+                if (!std.mem.eql(u8, kind.string, "text") and !std.mem.eql(u8, kind.string, "output_text")) continue;
+            }
             const t = part.object.get("text") orelse continue;
             if (t != .string) return error.InvalidResponse;
             try out.addText(t.string);
@@ -286,4 +290,19 @@ test "MiMo scoped Chat explicitly disables thinking and uses its documented comp
     try t.expect(!parsed.value.object.contains("max_tokens") and !parsed.value.object.contains("tools"));
     try t.expectError(error.InvalidXiaomiTextOutputLimit, requestBody(t.allocator, "mimo-v2.6-pro", &messages, "[]", true, 131073, .mimo));
     try t.expectError(error.ProviderTextRequiresNoTools, requestBody(t.allocator, "mimo-v2.6-pro", &messages, "[{}]", true, 77, .mimo));
+}
+
+test "collected Chat content keeps text and omits declared nonvisible blocks" {
+    const gpa = std.testing.allocator;
+    var answer = try parseOpenAIResponse(gpa,
+        \\{"choices":[{"finish_reason":"stop","message":{"content":[{"type":"text","text":"first"},{"type":"reasoning","text":"nonvisible marker"},{"type":"annotation","text":"metadata marker"},{"type":"output_text","text":"second"},{"text":"legacy"}]}}]}
+    );
+    defer answer.deinit(gpa);
+    try std.testing.expectEqualStrings("first\nsecond\nlegacy", answer.content);
+    try std.testing.expectError(error.EmptyResponse, parseOpenAIResponse(gpa,
+        \\{"choices":[{"finish_reason":"stop","message":{"content":[{"type":"reasoning","text":"nonvisible marker"}]}}]}
+    ));
+    try std.testing.expectError(error.InvalidResponse, parseOpenAIResponse(gpa,
+        \\{"choices":[{"finish_reason":"stop","message":{"content":[{"type":12,"text":"invalid marker"}]}}]}
+    ));
 }

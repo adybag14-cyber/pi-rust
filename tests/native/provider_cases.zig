@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_google_tool_round_trip", google },
     .{ "test_anthropic_parallel_results_and_tool_filter", anthropic },
     .{ "test_openai_chat_completions", openAiChat },
+    .{ "test_chat_collected_only_projects_visible_message_blocks", chatVisibleBlocks },
     .{ "test_openai_responses", openAiResponses },
 };
 
@@ -365,6 +366,27 @@ fn deepseekText(ctx: *Case) !void {
     try t.expect(got[1].body.object.get("thinking") == null);
     try t.expect(try Case.truth(got[3].body, "stream"));
     try t.expectEqualStrings("disabled", try Case.text(try Case.field(got[3].body, "thinking"), "type"));
+}
+
+fn chatVisibleBlocks(ctx: *Case) !void {
+    const collected = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"visible alpha\"},{\"type\":\"reasoning\",\"text\":\"nonvisible fixture marker\"},{\"type\":\"output_text\",\"text\":\"visible beta\"}]},\"finish_reason\":\"stop\"}]}";
+    const hidden_only = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"hidden-only fixture marker\"}]},\"finish_reason\":\"stop\"}]}";
+    var server: Endpoint = undefined;
+    const url = try server.create(ctx, &.{ .{ .body = collected }, .{ .body = hidden_only } });
+    defer server.destroy();
+    const args = &.{ "--provider", "openai", "--api", "openai-completions", "--base-url", url, "--api-key", "dummy", "--no-tools", "--no-session", "-p", "inert visible text fixture" };
+    const answer = try ctx.pi(args, .{ .mock = false });
+    try Case.contains(answer.stdout, "visible alpha");
+    try Case.contains(answer.stdout, "visible beta");
+    try Case.absent(answer.stdout, "nonvisible fixture marker");
+    try Case.absent(answer.stderr, "nonvisible fixture marker");
+    const denied = try ctx.pi(args, .{ .mock = false, .success = false });
+    try Case.contains(denied.stderr, "EmptyResponse");
+    try Case.absent(denied.stdout, "hidden-only fixture marker");
+    try Case.absent(denied.stderr, "hidden-only fixture marker");
+    const seen = try server.finish();
+    try std.testing.expectEqual(@as(usize, 2), seen.len);
+    for (seen) |post| try std.testing.expectEqualStrings("/chat/completions", post.target);
 }
 
 fn openAiChat(ctx: *Case) !void {
