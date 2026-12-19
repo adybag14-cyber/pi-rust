@@ -58,3 +58,11 @@ Effective grades after this evidence: 163 Verified, 353 Partial, 241 Missing and
 - [#116](https://github.com/adybag14-cyber/pi-rust/pull/116) / preview [50530251694](https://github.com/adybag14-cyber/pi-rust/actions/runs/50530251694) and direct [50530931636](https://github.com/adybag14-cyber/pi-rust/actions/runs/50530931636): the named CLI cases cover refusing title flags for three offline read modes, validating literal title bytes before normal model setup, same-title byte preservation, and suppressing only automatic name-only saves until the first retained conversation. Explicit paths/IDs and prior read-only `/name` still behave as before. The differing upstream title normalization, append-only metadata and interactive/selector UX keep CLI-012 and CMD-011 Partial.
 
 Effective grades on this later evidence: 164 Verified, 352 Partial, 241 Missing and 14 Not applicable. The original 771 acceptance leaves are still unchanged.
+
+## Archived usage evidence: #117
+
+[PR #117](https://github.com/adybag14-cyber/pi-rust/pull/117) passed the exact [merge preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50531662527) and independent [post-merge check](https://github.com/adybag14-cyber/pi-rust/actions/runs/50532271648) on Windows, macOS and Ubuntu. Four new named archive tests and their controls passed. The SDK now reports numeric completeness for caller-supplied JSONL without returning message bodies, paths or model names. It distinguishes recorded receipt kinds, literal cache-zero fields from ambiguous normalized zeros, and classified stored costs from unclassified, incomplete or overflowing totals. No file is opened, no price is recomputed and no bill is inferred.
+
+**SDK-019 remains Partial.** The new report is about archive bytes, not a complete live receipt source. Compacted-away history and usage/summary receipts need an explicit live provenance channel before they can be counted there. The next independent acceptance batch is a real Windows no-keystroke composer resize with owned reader handoff and reliable paste, cancel and restore; transcript repaint still needs a separate current-frame proof. Broader resource precedence and package selection should not widen permission or change defaults just to match upstream.
+
+The same 771 leaves remain 164 Verified, 352 Partial, 241 Missing and 14 Not applicable.
