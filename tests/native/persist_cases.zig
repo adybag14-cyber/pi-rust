@@ -23,8 +23,8 @@ pub const cases = .{
     .{ "test_session_clone_active_repl_does_not_duplicate_inactive_siblings", cloneActive },
     .{ "test_session_parent_is_metadata_not_an_open_or_share_instruction", parentMeta },
     .{ "test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive", trimmedNames },
-    .{ "test_rpc_last_assistant_text_skips_private_blocks_and_unsaid_replies", lastAssistantProjection },
-    .{ "test_rpc_display_title_normalizes_line_break_runs_without_relaxing_label_safety", normalizedTitles },
+    .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
+    .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
     .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
@@ -450,9 +450,7 @@ fn expectLastAssistantProjection(ctx: *Case, archive: []const u8, original: []co
         "--no-session", "--session", archive, "--no-tools",
     });
     try expect(replies.len == 1);
-    const expected = try std.fmt.allocPrint(ctx.a,
-        "{{\"id\":\"last\",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{{\"text\":{s}}}}}",
-        .{answer});
+    const expected = try std.fmt.allocPrint(ctx.a, "{{\"id\":\"last\",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{{\"text\":{s}}}}}", .{answer});
     try ctx.expectJson(expected, replies[0]);
     try eql(original, try ctx.read(archive));
 }
@@ -469,15 +467,15 @@ fn lastAssistantProjection(ctx: *Case) !void {
     const scenarios = [_]struct { tail: []const u8, value: []const u8 }{
         .{
             .tail =
-                \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"t","name":"read","arguments":{"path":"do-not-open"}}]}}
-                \\
+            \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"t","name":"read","arguments":{"path":"do-not-open"}}]}}
+            \\
             ,
             .value = "\"first answer\"",
         },
         .{
             .tail =
-                \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"fictional empty normal reply"}]}}
-                \\
+            \\{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"fictional empty normal reply"}]}}
+            \\
             ,
             .value = "null",
         },
@@ -499,22 +497,22 @@ fn lastAssistantProjection(ctx: *Case) !void {
     const native = [_]struct { tail: []const u8, value: []const u8 }{
         .{
             .tail =
-                \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":"\u0009\u00a0","stopReason":"aborted","isError":true}
-                \\
+            \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":"\u0009\u00a0","stopReason":"aborted","isError":true}
+            \\
             ,
             .value = "\"first answer\"",
         },
         .{
             .tail =
-                \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":"","stopReason":"error","isError":true}
-                \\
+            \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":"","stopReason":"error","isError":true}
+            \\
             ,
             .value = "\"first answer\"",
         },
         .{
             .tail =
-                \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":" partial reply ","stopReason":"error","isError":true}
-                \\
+            \\{"type":"message","id":"b","parentId":"a","role":"assistant","content":" partial reply ","stopReason":"error","isError":true}
+            \\
             ,
             .value = "\"partial reply\"",
         },

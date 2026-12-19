@@ -13,7 +13,7 @@ const num = Case.number;
 
 pub const cases = .{
     .{ "test_live_rpc_steering_and_follow_up", steering },
-    .{ "test_live_rpc_clear_queue_drains_both_queues_without_reissuing", clearRunningQueue },
+    .{ "test_rpc_closeout_clear_running_queues_before_reply", clearRunningQueue },
     .{ "test_live_rpc_cooperative_abort", abort },
     .{ "test_live_rpc_settled_marks_complete_queue_or_abort_only_once", settlement },
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
