@@ -1,6 +1,6 @@
 //! Bounded local PNG downscaling for explicit image preparation.
 //! First slice: one non-interlaced 8-bit RGB/RGBA raster; no external codecs,
-//! palette, animation, colour transforms, metadata projection or file I/O.
+//! palette, animation, embedded ICC or EXIF decoding, transforms or file I/O.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -37,6 +37,60 @@ const Chunk = struct {
     kind: *const [4]u8,
     body: []const u8,
 };
+
+/// Only geometry-neutral, self-contained standard PNG fields are kept.
+/// Non-rendering text and time are intentionally not forwarded after resize.
+const ColorFields = struct {
+    chromaticity: ?[]const u8 = null,
+    gamma: ?[]const u8 = null,
+    srgb: ?[]const u8 = null,
+    density: ?[]const u8 = null,
+
+    fn admit(self: *ColorFields, item: Chunk) !void {
+        const dst: *?[]const u8 = if (eq(item.kind, "cHRM")) entry: {
+            if (item.body.len != 32) return error.InvalidPng;
+            break :entry &self.chromaticity;
+        } else if (eq(item.kind, "gAMA")) entry: {
+            if (item.body.len != 4 or std.mem.readInt(u32, item.body[0..4], .big) == 0)
+                return error.InvalidPng;
+            break :entry &self.gamma;
+        } else if (eq(item.kind, "sRGB")) entry: {
+            if (item.body.len != 1 or item.body[0] > 3) return error.InvalidPng;
+            break :entry &self.srgb;
+        } else if (eq(item.kind, "pHYs")) entry: {
+            if (item.body.len != 9 or item.body[8] > 1 or
+                std.mem.readInt(u32, item.body[0..4], .big) == 0 or
+                std.mem.readInt(u32, item.body[4..8], .big) == 0)
+                return error.InvalidPng;
+            break :entry &self.density;
+        } else return error.UnsupportedPng;
+        if (dst.* != null) return error.InvalidPng;
+        dst.* = item.body;
+    }
+
+    fn overhead(self: ColorFields) usize {
+        var n: usize = 0;
+        for ([_]?[]const u8{ self.chromaticity, self.gamma, self.srgb, self.density }) |field| {
+            if (field) |bytes| n += 12 + bytes.len;
+        }
+        return n;
+    }
+
+    fn write(self: ColorFields, writer: *Io.Writer) !void {
+        for ([_]*const [4]u8{ "cHRM", "gAMA", "sRGB", "pHYs" },
+            [_]?[]const u8{ self.chromaticity, self.gamma, self.srgb, self.density }) |tag, field|
+        {
+            if (field) |value| try writeChunk(writer, tag, value);
+        }
+    }
+};
+
+fn discardedMetadata(kind: *const [4]u8) bool {
+    for ([_]*const [4]u8{ "tEXt", "zTXt", "iTXt", "tIME" }) |ignored| {
+        if (eq(kind, ignored)) return true;
+    }
+    return false;
+}
 
 fn checksum(kind: *const [4]u8, data: []const u8) u32 {
     var crc = std.hash.Crc32.init();
@@ -119,12 +173,15 @@ fn unfilter(scan: []u8, shape: Shape) !void {
     }
 }
 
-fn decode(a: Allocator, bytes: []const u8) !struct { shape: Shape, raster: []u8 } {
+fn decode(a: Allocator, bytes: []const u8) !struct { shape: Shape, raster: []u8, color: ColorFields } {
     var pos: usize = signature.len;
     const shape = try header(bytes, &pos);
     var packed_bytes: std.ArrayList(u8) = .empty;
     defer packed_bytes.deinit(a);
     var count: usize = 0;
+    var seen_pixels = false;
+    var closed_pixels = false;
+    var color: ColorFields = .{};
     while (true) {
         const item = try chunk(bytes, &pos);
         count += 1;
@@ -133,8 +190,17 @@ fn decode(a: Allocator, bytes: []const u8) !struct { shape: Shape, raster: []u8 
             if (item.body.len != 0 or pos != bytes.len or packed_bytes.items.len == 0) return error.InvalidPng;
             break;
         }
-        if (!eq(item.kind, "IDAT")) return error.UnsupportedPng;
-        try packed_bytes.appendSlice(a, item.body);
+        if (eq(item.kind, "IDAT")) {
+            if (closed_pixels) return error.InvalidPng;
+            seen_pixels = true;
+            try packed_bytes.appendSlice(a, item.body);
+            continue;
+        }
+        if (seen_pixels) closed_pixels = true;
+        // No reading or unpacking these chunks, even when compressed.
+        if (discardedMetadata(item.kind)) continue;
+        if (seen_pixels) return error.UnsupportedPng;
+        try color.admit(item);
     }
     const window = try a.alloc(u8, flate.max_window_len);
     defer a.free(window);
@@ -144,7 +210,7 @@ fn decode(a: Allocator, bytes: []const u8) !struct { shape: Shape, raster: []u8 
     errdefer a.free(raster);
     if (input.bufferedLen() != 0 or raster.len != shape.rasterBytes()) return error.InvalidPng;
     try unfilter(raster, shape);
-    return .{ .shape = shape, .raster = raster };
+    return .{ .shape = shape, .raster = raster, .color = color };
 }
 
 fn writeChunk(writer: *Io.Writer, kind: *const [4]u8, data: []const u8) !void {
@@ -157,8 +223,9 @@ fn writeChunk(writer: *Io.Writer, kind: *const [4]u8, data: []const u8) !void {
     try writer.writeAll(&number);
 }
 
-fn encode(a: Allocator, shape: Shape, raster: []const u8) ![]u8 {
-    const packed_storage = try a.alloc(u8, byte_limit - framing_bytes);
+fn encode(a: Allocator, shape: Shape, raster: []const u8, color: ColorFields) ![]u8 {
+    const framing = framing_bytes + color.overhead();
+    const packed_storage = try a.alloc(u8, byte_limit - framing);
     defer a.free(packed_storage);
     const window = try a.alloc(u8, flate.max_window_len);
     defer a.free(window);
@@ -173,11 +240,12 @@ fn encode(a: Allocator, shape: Shape, raster: []const u8) ![]u8 {
     std.mem.writeInt(u32, head[4..8], @intCast(shape.h), .big);
     head[8] = 8;
     head[9] = if (shape.components == 3) 2 else 6;
-    const out = try a.alloc(u8, framing_bytes + packed_bytes.len);
+    const out = try a.alloc(u8, framing + packed_bytes.len);
     errdefer a.free(out);
     var writer: Io.Writer = .fixed(out);
     try writer.writeAll(signature);
     try writeChunk(&writer, "IHDR", &head);
+    try color.write(&writer);
     try writeChunk(&writer, "IDAT", packed_bytes);
     try writeChunk(&writer, "IEND", "");
     std.debug.assert(writer.buffered().len == out.len);
@@ -210,7 +278,7 @@ pub fn downscale(a: Allocator, bytes: []const u8, edge: usize) !?Result {
             @memcpy(resized[to..][0..shape.components], decoded.raster[from..][0..shape.components]);
         }
     }
-    return .{ .bytes = try encode(a, shape, resized), .width = shape.w, .height = shape.h };
+    return .{ .bytes = try encode(a, shape, resized, decoded.color), .width = shape.w, .height = shape.h };
 }
 
 test "all five PNG row filters recover deterministic RGB bytes" {
@@ -235,6 +303,29 @@ test "all five PNG row filters recover deterministic RGB bytes" {
     }
 }
 
+test "PNG reduction preserves simple color declarations but does not forward private text" {
+    const t = std.testing;
+    const a = t.allocator;
+    const shape: Shape = .{ .w = 2, .h = 1, .components = 3 };
+    const gamma = [_]u8{ 0, 0, 0xb1, 0x8f };
+    const intent = [_]u8{0};
+    const original = try encode(a, shape, &.{ 0, 1, 2, 3, 4, 5, 6 }, .{ .srgb = &intent, .gamma = &gamma });
+    defer a.free(original);
+    var fixture: Io.Writer.Allocating = .init(a);
+    defer fixture.deinit();
+    try fixture.writer.writeAll(original[0..33]);
+    try writeChunk(&fixture.writer, "tEXt", "Comment\x00fictional private text");
+    try fixture.writer.writeAll(original[33..]);
+    const result = (try downscale(a, fixture.writer.buffered(), 1)) orelse return error.ExpectedNativeResize;
+    defer a.free(result.bytes);
+    try t.expect(std.mem.indexOf(u8, result.bytes, "fictional private text") == null);
+    const rechecked = try decode(a, result.bytes);
+    defer a.free(rechecked.raster);
+    try t.expectEqualSlices(u8, &gamma, rechecked.color.gamma.?);
+    try t.expectEqualSlices(u8, &intent, rechecked.color.srgb.?);
+    try t.expectEqualSlices(u8, &.{ 0, 1, 2, 3 }, rechecked.raster);
+}
+
 test "owned RGBA raster reduces proportionally; alpha and exact sampled pixels survive" {
     const t = std.testing;
     const a = t.allocator;
@@ -243,7 +334,7 @@ test "owned RGBA raster reduces proportionally; alpha and exact sampled pixels s
         0, 9, 10, 11, 12, 40, 41, 42, 43, 50, 51, 52, 53, 70, 71, 72, 73,
         0, 2,  3,  4,  5, 90, 91, 92, 93, 99, 98, 97, 96,  6,  6,  8,  9,
     };
-    const input = try encode(a, shape, &rows);
+    const input = try encode(a, shape, &rows, .{});
     defer a.free(input);
     try t.expect((try downscale(a, input, 4)) == null);
     const small = (try downscale(a, input, 2)) orelse return error.ExpectedNativeResize;
