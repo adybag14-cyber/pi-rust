@@ -760,12 +760,12 @@ const Frame = struct {
     /// zero prior rows means draw can move only within this new frame.
     fn paintAtIdleResize(self: *Frame, io: Io, buf: *const Buffer, opts: Options) !bool {
         var storage: [8192]u8 = undefined;
-        const paint = (try prepareIdleResize(&storage, buf, opts)) orelse return false;
+        const prepared = (try prepareIdleResize(&storage, buf, opts)) orelse return false;
         // Check again after composing, before writing with these dimensions.
         const measured = @import("terminal.zig").viewport(io) orelse return false;
         if (measured.columns != opts.columns or measured.rows != opts.rows) return false;
-        try render.writeAll(io, storage[0..paint.len]);
-        self.* = paint.frame;
+        try render.writeAll(io, storage[0..prepared.len]);
+        self.* = prepared.frame;
         return true;
     }
 

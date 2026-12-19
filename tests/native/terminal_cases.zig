@@ -1182,9 +1182,9 @@ fn idleComposerWindowsWithProof(ctx: *Case, pilot: bool) !void {
         \\{"type":"message","id":"first","role":"user","content":"already saved"}
         \\
     ;
-    const settings = "{\"editorPaddingX\":0,\"showHardwareCursor\":false}";
+    const fixture_settings = "{\"editorPaddingX\":0,\"showHardwareCursor\":false}";
     try ctx.write(archive, snapshot);
-    try ctx.write("agent/settings.json", settings);
+    try ctx.write("agent/settings.json", fixture_settings);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
     try ctx.env.put("PI_HARDWARE_CURSOR", "0");
@@ -1198,7 +1198,7 @@ fn idleComposerWindowsWithProof(ctx: *Case, pilot: bool) !void {
     try Case.contains(out, "\x1b[?2004l");
     try Case.contains(out, "\x1b[?1049l");
     try std.testing.expectEqualStrings(snapshot, try ctx.read(archive));
-    try std.testing.expectEqualStrings(settings, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(fixture_settings, try ctx.read("agent/settings.json"));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
     try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
 }

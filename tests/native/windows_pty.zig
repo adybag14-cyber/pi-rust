@@ -365,7 +365,7 @@ fn composerShape(which: ComposerObservation) ComposerShape {
 }
 
 fn composerFrameReceipt(which: ComposerObservation) u32 {
-    return 0x4352_0000 | @intFromEnum(which);
+    return 0x4352_0000 | @as(u32, @intFromEnum(which));
 }
 
 fn reversedColors(colors: u8) u8 {
