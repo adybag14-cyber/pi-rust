@@ -448,7 +448,7 @@ fn currentComposerFrame(input: H, output: H, shape: ComposerShape) !bool {
     var delivered = requested;
     var cells: [200]ConsoleCell = undefined; // at most two exact rows of at most 100 cells
     if (ReadConsoleOutputW(output, &cells, .{ .x = shape.columns, .y = if (two_rows) 2 else 1 }, .{ .x = 0, .y = 0 }, &delivered) == 0)
-        ExitProcess(0x4353_0000 | @min(GetLastError(), 0xffff));
+        ExitProcess(0x4353_0000 | @as(u32, @min(GetLastError(), 0xffff)));
     var after: ConsoleScreenBufferInfo = undefined;
     if (GetConsoleScreenBufferInfo(output, &after) == 0) return error.FixtureObserverCannotReadViewport;
     if (!std.meta.eql(requested, delivered) or !std.meta.eql(before.window, after.window) or
