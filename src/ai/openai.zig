@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const ai = @import("root.zig");
 const responses = @import("responses.zig");
+const ant_ling = @import("ant_ling.zig");
 
 pub const OpenAIClient = struct {
     gpa: std.mem.Allocator,
@@ -21,6 +22,29 @@ pub const OpenAIClient = struct {
     scoped_mimo_text: bool = false,
     scoped_ant_ling_text: bool = false,
 
+    pub const AntLingOptions = struct {
+        api_key: []const u8,
+        model: []const u8,
+        input_limits: ai.transport.InputLimits = .{},
+        http_idle_timeout_ms: ?usize = null,
+    };
+
+    pub fn forAntLing(gpa: std.mem.Allocator, io: Io, options: AntLingOptions) !OpenAIClient {
+        const preset = try ant_ling.validateDestination(ant_ling.base_url, options.model);
+        try ant_ling.validateBearer(options.api_key);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .api_key = options.api_key,
+            .base_url = ant_ling.base_url,
+            .model = preset.id(),
+            .input_limits = options.input_limits,
+            .http_idle_timeout_ms = options.http_idle_timeout_ms,
+            .scoped_text = true,
+            .scoped_ant_ling_text = true,
+        };
+    }
+
     pub fn client(self: *OpenAIClient) ai.ModelClient {
         return .{
             .ptr = self,
@@ -38,10 +62,18 @@ pub const OpenAIClient = struct {
         return self.request(gpa, messages, tools_json, sink);
     }
 
+    fn checkedAntLing(self: *const OpenAIClient) !void {
+        if (!self.scoped_text or self.api != .chat or self.deepseek_text or
+            self.scoped_responses_text or self.scoped_mimo_text or self.scoped_completion_limit)
+            return error.ProviderTextRequiresChatCompletions;
+        _ = try ant_ling.validateDestination(self.base_url, self.model);
+        try ant_ling.validateBearer(self.api_key);
+    }
+
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
         if (self.scoped_text and self.api != .chat) return error.ProviderTextRequiresChatCompletions;
-        if (self.scoped_ant_ling_text and (!self.scoped_text or self.api != .chat)) return error.ProviderTextRequiresChatCompletions;
+        if (self.scoped_ant_ling_text) try self.checkedAntLing();
         if (self.scoped_mimo_text) {
             if (!self.scoped_text or self.api != .chat) return error.ProviderTextRequiresChatCompletions;
             try ai.providers.requireXiaomiPaygoKey(self.api_key);
@@ -338,4 +370,58 @@ test "Ant Ling text wire disables reasoning and server search without unsupporte
     try std.testing.expectError(error.ProviderTextRequiresNoTools, requestBody(gpa, "Ling-3.2-flash", &messages, "[{}]", false, null, .ant_ling));
     try std.testing.expectError(error.ProviderTextOnlyTranscript, requestBody(gpa, "Ling-3.2-flash",
         &.{.{ .role = "developer", .content = "unsupported local fixture" }}, "[]", false, null, .ant_ling));
+}
+
+test "Ant Ling factory and request preflight do not admit another host or mutable generic flavor" {
+    const t = std.testing;
+    var client_data = try OpenAIClient.forAntLing(t.allocator, t.io, .{
+        .api_key = "test-key",
+        .model = "Ling-3.2-air",
+        .http_idle_timeout_ms = 2000,
+    });
+    try client_data.checkedAntLing();
+    try t.expectEqualStrings("https://api.ant-ling.com/v1", client_data.base_url);
+    try t.expectEqualStrings("Ling-3.2-air", client_data.model);
+    try t.expectEqual(@as(?usize, 2000), client_data.http_idle_timeout_ms);
+    client_data.base_url = "https://example.invalid/v1";
+    try t.expectError(error.AntLingRequiresCanonicalEndpoint, client_data.checkedAntLing());
+    client_data.base_url = ant_ling.base_url;
+    client_data.model = "unlisted-fixture";
+    try t.expectError(error.UnknownAntLingTextModel, client_data.checkedAntLing());
+    client_data.model = "Ling-3.2-flash";
+    client_data.scoped_mimo_text = true;
+    try t.expectError(error.ProviderTextRequiresChatCompletions, client_data.checkedAntLing());
+    client_data.scoped_mimo_text = false;
+    client_data.api = .responses;
+    try t.expectError(error.ProviderTextRequiresChatCompletions, client_data.checkedAntLing());
+    try t.expectError(error.EmptyApiKey, OpenAIClient.forAntLing(t.allocator, t.io, .{ .api_key = "", .model = "Ling-3.2-air" }));
+}
+
+test "Ant Ling collected and streamed Chat accounting stays token-only and omits reasoning fields" {
+    const t = std.testing;
+    const collected =
+        \\{"choices":[{"message":{"role":"assistant","content":"plain answer","reasoning_content":"inert private fixture"},"finish_reason":"stop"}],"usage":{"prompt_tokens":25,"completion_tokens":9,"total_tokens":34,"prompt_tokens_details":{"cached_tokens":24}}}
+    ;
+    var result = try parseOpenAIResponse(t.allocator, collected);
+    defer result.deinit(t.allocator);
+    const raw = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"inert private fixture\",\"content\":\"plain \"}}]}\r\n\r\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\r\n\r\n" ++
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":9,\"total_tokens\":34,\"prompt_tokens_details\":{\"cached_tokens\":24}}}\r\n\r\n";
+    var bytes = Io.Reader.fixed(raw);
+    var streamed = try ai.sse.read(t.allocator, &bytes, .{ .protocol = .chat, .sink = .{}, .chat_terminal_usage_at_eof = true });
+    defer streamed.deinit(t.allocator);
+    for ([_]ai.ModelResponse{ result, streamed }) |item| {
+        try t.expectEqualStrings("plain answer", item.content);
+        try t.expectEqual(@as(usize, 0), item.tool_calls.len);
+        const usage = item.usage orelse return error.MissingFixtureUsage;
+        try t.expectEqual(@as(u64, 1), usage.input);
+        try t.expectEqual(@as(u64, 24), usage.cacheRead);
+        try t.expectEqual(@as(u64, 9), usage.output);
+        try t.expectEqual(@as(u64, 34), usage.totalTokens);
+        try t.expect(usage.cost == null);
+    }
+}
+
+test {
+    _ = ant_ling;
 }
