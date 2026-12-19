@@ -1,7 +1,8 @@
 //! A fixture consumer compiled from this standalone package. It depends on
 //! the public pi_zig module only, with no provider, tools or filesystem.
 const std = @import("std");
-const sdk = @import("pi_zig").sdk;
+const pi = @import("pi_zig");
+const sdk = pi.sdk;
 const eq = std.mem.eql;
 
 const first_line =
@@ -87,8 +88,47 @@ fn validateMigration(a: std.mem.Allocator) !void {
         return error.InvalidUpgradedView;
 }
 
+const NativeHook = struct {
+    value: u8 = 0,
+
+    fn receive(ctx: ?*anyopaque, event: sdk.NativeLifecycleEvent) void {
+        const self: *NativeHook = @ptrCast(@alignCast(ctx.?));
+        if (!eq(u8, event.extension_id, "archive.hook")) {
+            self.value = 99;
+            return;
+        }
+        self.value = switch (event.kind) {
+            .session_start => if (self.value == 0) 1 else 99,
+            .shutdown => if (self.value == 1) 2 else 99,
+        };
+    }
+
+    fn noModel(_: *anyopaque, _: std.mem.Allocator, _: []const pi.ai.ChatMessage, _: []const u8) anyerror!pi.ai.ModelResponse {
+        return error.UnexpectedModelCall;
+    }
+
+    fn verify(init: std.process.Init) !void {
+        var hook: NativeHook = .{};
+        {
+            var session = try sdk.createAgentSession(init.gpa, init.io, .{
+                .client = .{ .ptr = &hook, .completeFn = noModel },
+                .native_extension = .{
+                    .id = "archive.hook",
+                    .manifest = "{\"id\":\"archive.hook\",\"version\":1,\"capability\":\"lifecycle\"}",
+                    .context = &hook,
+                    .receive = receive,
+                },
+            });
+            defer session.deinit();
+            if (hook.value != 1 or !(try session.detachNativeExtension()) or try session.detachNativeExtension()) return error.LifecycleScope;
+        }
+        if (hook.value != 2) return error.DuplicateShutdown;
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     try validate(init.gpa);
     try validateMigration(init.gpa);
+    try NativeHook.verify(init);
     try std.Io.File.stdout().writeStreamingAll(init.io, "Independent archive SDK contract passed\n");
 }

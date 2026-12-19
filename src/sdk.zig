@@ -210,9 +210,59 @@ pub const QueueSnapshot = struct {
     }
 };
 
+/// A compile-time host callback selected by an explicit inert manifest. The
+/// runtime never imports code from the manifest, searches paths, or assigns
+/// tools or data permissions. A callback is trusted native application code.
+pub const NativeExtension = struct {
+    id: []const u8,
+    manifest: []const u8,
+    context: ?*anyopaque = null,
+    receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
+};
+
+pub const NativeLifecycleEvent = struct {
+    /// Borrowed for this call only. No session identifiers, prompts, paths,
+    /// provider details or tools are available through this API.
+    extension_id: []const u8,
+    kind: enum { session_start, shutdown },
+};
+
+const NativeExtensionLease = struct {
+    id: []const u8,
+    context: ?*anyopaque,
+    receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
+
+    fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
+        if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
+            return error.InvalidNativeExtensionManifest;
+        for (extension.id) |c| {
+            if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-' and c != '.') return error.InvalidNativeExtensionManifest;
+        }
+        @import("ai/wire.zig").checkJson(a, extension.manifest) catch |err| return if (err == error.OutOfMemory) err else error.InvalidNativeExtensionManifest;
+        const decoded = std.json.parseFromSliceLeaky(std.json.Value, a, extension.manifest, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidNativeExtensionManifest;
+        if (decoded != .object or decoded.object.count() != 3) return error.InvalidNativeExtensionManifest;
+        const id = decoded.object.get("id") orelse return error.InvalidNativeExtensionManifest;
+        const version = decoded.object.get("version") orelse return error.InvalidNativeExtensionManifest;
+        const capability = decoded.object.get("capability") orelse return error.InvalidNativeExtensionManifest;
+        if (id != .string or version != .integer or version.integer != 1 or capability != .string)
+            return error.InvalidNativeExtensionManifest;
+        if (!std.mem.eql(u8, extension.id, id.string) or !std.mem.eql(u8, "lifecycle", capability.string))
+            return error.NativeExtensionNotAuthorized;
+        return .{ .id = try a.dupe(u8, extension.id), .context = extension.context, .receive = extension.receive };
+    }
+
+    fn notify(self: NativeExtensionLease, kind: @FieldType(NativeLifecycleEvent, "kind")) void {
+        self.receive(self.context, .{ .extension_id = self.id, .kind = kind });
+    }
+};
+
 pub const Options = struct {
     /// Borrowed until model replacement or session deinit. Its transport is the caller's choice.
     client: ai.ModelClient,
+    /// The host explicitly attaches one trusted native lifecycle callback.
+    /// Only context is borrowed until detach/deinit. Keep it valid, and do
+    /// not call back into this session from the lifecycle callback.
+    native_extension: ?NativeExtension = null,
     /// Other option strings are copied. No transcript is saved by default.
     cwd: []const u8 = ".",
     directory: ?[]const u8 = null,
@@ -657,6 +707,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     errdefer owned.deinit();
     const a = owned.allocator();
     if (!options.retry.valid()) return error.InvalidRetryPolicy;
+    const native_extension = if (options.native_extension) |ex| try NativeExtensionLease.open(a, ex) else null;
     var model_memory = std.heap.ArenaAllocator.init(gpa);
     errdefer model_memory.deinit();
     const ma = model_memory.allocator();
@@ -689,10 +740,11 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .tool_filter = .{ .allow = toolNames(names, granted), .read_only = true },
         .tool_home = try copied(a, options.tool_home),
     };
-    return .{
+    const result: AgentSession = .{
         .gpa = gpa,
         .io = io,
         .memory = owned,
+        .native_extension = native_extension,
         .model_memory = model_memory,
         .base_system = base,
         .base_compaction = options.compaction,
@@ -713,6 +765,8 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
             .follow = .{ .mode = options.follow_up_mode },
         },
     };
+    if (native_extension) |extension| extension.notify(.session_start);
+    return result;
 }
 
 /// One owner. Do not copy, move or deinitialize while running. This synchronous
@@ -741,9 +795,11 @@ pub const AgentSession = struct {
     running: bool = false,
     observers: std.ArrayList(ObserverSlot) = .empty,
     next_subscription: u64 = 1,
+    native_extension: ?NativeExtensionLease = null,
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
+        _ = self.detachNativeExtension() catch unreachable;
         self.observers.deinit(self.gpa);
         if (self.guided_system) |system| self.gpa.free(system);
         if (self.scope) |*scope| scope.memory.deinit();
@@ -752,6 +808,16 @@ pub const AgentSession = struct {
         self.model_memory.deinit();
         self.memory.deinit();
         self.* = undefined;
+    }
+
+    /// Detach only between prompts; emits shutdown exactly once if active.
+    /// After success, the host can release the extension context.
+    pub fn detachNativeExtension(self: *AgentSession) !bool {
+        if (self.running) return error.AgentBusy;
+        const extension = self.native_extension orelse return false;
+        self.native_extension = null;
+        extension.notify(.shutdown);
+        return true;
     }
 
     /// Register between prompts. Keep listener.context alive through
@@ -2974,4 +3040,73 @@ test "SDK model context budgets are explicit, bounded, and not sticky" {
     try t.expect(session.getGrantedTools().contains(.read));
     try t.expectEqual(0, try session.getEntryCount());
     try t.expectEqual(0, left.index + right.index);
+}
+
+const NativeLifecycleFixture = struct {
+    sequence: [4]@FieldType(NativeLifecycleEvent, "kind") = undefined,
+    count: usize = 0,
+    exact: bool = true,
+
+    const manifest = "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle\"}";
+
+    fn record(ctx: ?*anyopaque, value: NativeLifecycleEvent) void {
+        const self: *NativeLifecycleFixture = @ptrCast(@alignCast(ctx.?));
+        if (self.count >= self.sequence.len or !std.mem.eql(u8, value.extension_id, "owned.fixture")) {
+            self.exact = false;
+            return;
+        }
+        self.sequence[self.count] = value.kind;
+        self.count += 1;
+    }
+
+    fn noModel(_: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+        return error.UnexpectedModelCall;
+    }
+
+    fn options(self: *NativeLifecycleFixture, id: []const u8, data: []const u8) Options {
+        return .{
+            .client = .{ .ptr = self, .completeFn = noModel },
+            .native_extension = .{ .id = id, .manifest = data, .context = self, .receive = record },
+        };
+    }
+};
+
+test "explicit native SDK lifecycle fires once per phase and owns its identity" {
+    const t = std.testing;
+    var fixture: NativeLifecycleFixture = .{};
+    var id = "owned.fixture".*;
+    var manifest = NativeLifecycleFixture.manifest.*;
+    {
+        var session = try createAgentSession(t.allocator, t.io, fixture.options(&id, &manifest));
+        defer session.deinit();
+        @memset(&id, 0);
+        @memset(&manifest, 0);
+        try t.expectEqual(@as(usize, 1), fixture.count);
+        try t.expectEqual(.session_start, fixture.sequence[0]);
+        try t.expect(try session.detachNativeExtension());
+        try t.expect(!(try session.detachNativeExtension()));
+        try t.expectEqual(@as(usize, 2), fixture.count);
+        try t.expectEqual(.shutdown, fixture.sequence[1]);
+    }
+    try t.expect(fixture.exact);
+    try t.expectEqual(@as(usize, 2), fixture.count);
+}
+
+test "native SDK manifests are inert bounded data and rejected before lifecycle" {
+    const t = std.testing;
+    var fixture: NativeLifecycleFixture = .{};
+    for ([_]struct { []const u8, anyerror }{
+        .{ "{\"id\":\"another\",\"version\":1,\"capability\":\"lifecycle\"}", error.NativeExtensionNotAuthorized },
+        .{ "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"tools\"}", error.NativeExtensionNotAuthorized },
+        .{ "{\"id\":\"owned.fixture\",\"version\":2,\"capability\":\"lifecycle\"}", error.InvalidNativeExtensionManifest },
+        .{ "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle\",\"load\":\"outside\"}", error.InvalidNativeExtensionManifest },
+        .{ "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle\",\"capability\":\"lifecycle\"}", error.InvalidNativeExtensionManifest },
+        .{ " " ** 4097, error.InvalidNativeExtensionManifest },
+    }) |item| try t.expectError(item[1], createAgentSession(t.allocator, t.io, fixture.options("owned.fixture", item[0])));
+    try t.expectEqual(@as(usize, 0), fixture.count);
+    var defaults = fixture.options("owned.fixture", NativeLifecycleFixture.manifest);
+    defaults.native_extension = null;
+    var muted = try createAgentSession(t.allocator, t.io, defaults);
+    muted.deinit();
+    try t.expectEqual(@as(usize, 0), fixture.count);
 }
