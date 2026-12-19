@@ -2,6 +2,7 @@
 //! user turn as a command. Plain and redirected modes keep command semantics.
 const std = @import("std");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const editor = @import("../tui/editor.zig");
 const picker = @import("../tui/picker.zig");
 const tree_project = @import("tree.zig");
