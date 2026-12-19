@@ -327,8 +327,8 @@ const Action = enum {
     }
 };
 
-/// Editor actions are not macros or clipboard operations. Explicit submit
-/// aliases preserve the physical Enter path; cancel and EOF are not rebound.
+/// Editor actions are not macros. The optional copy gesture cannot replace
+/// physical cancel, EOF or submit; it is scoped to a selected visible draft.
 pub const Edit = enum {
     @"tui.editor.cursorUp",
     @"tui.editor.cursorDown",
@@ -356,6 +356,7 @@ pub const Edit = enum {
     @"tui.input.newLine",
     @"tui.input.tab",
     @"tui.input.submit",
+    @"tui.input.copy",
     @"app.clear",
     @"app.exit",
 };
@@ -1311,9 +1312,21 @@ test "keymap editing changes only named non-executable actions and cannot mask c
 
 fn isScopedComposerGesture(action: Edit) bool {
     return switch (action) {
-        .@"tui.input.tab", .@"tui.input.submit", .@"app.clear", .@"app.exit" => true,
+        .@"tui.input.tab", .@"tui.input.submit", .@"tui.input.copy", .@"app.clear", .@"app.exit" => true,
         else => false,
     };
+}
+
+test "draft copy is a distinct scoped gesture and cannot replace raw cancellation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try Bindings.parse(a, "{\"tui.input.copy\":\"f8\"}");
+    try t.expectEqual(Edit.@"tui.input.copy", map.gesture(.f8).?);
+    try t.expect(map.lookup(.f8) == null);
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"tui.input.copy\":\"ctrl+c\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.input.copy\":\"f8\",\"app.message.copy\":\"f8\"}"));
 }
 
 test "draft clear and empty editor exit aliases keep physical controls reserved" {

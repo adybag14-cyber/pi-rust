@@ -63,6 +63,7 @@ pub const DraftPreferences = struct {
     software_caret: bool = false,
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
+    draft_clipboard: bool = false,
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
@@ -93,6 +94,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .software_caret = prefs.software_caret,
         .clear_on_shrink = prefs.clear_on_shrink,
         .escape_timeout_ms = prefs.escape_timeout_ms,
+        .draft_clipboard = prefs.draft_clipboard,
     });
     errdefer a.free(message.text);
     if (cursor_hidden) {

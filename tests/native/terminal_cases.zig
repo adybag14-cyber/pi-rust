@@ -45,6 +45,7 @@ pub const cases = .{
     .{ "test_escape_timeout_does_not_steal_later_printable_or_immediate_alt_key", escapeTimeoutEditor },
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
+    .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
@@ -2182,6 +2183,33 @@ fn confirmedStartupChoice(ctx: *Case) !void {
             try std.testing.expectEqualStrings("mock", file.object.get("defaultProvider").?.string);
             try std.testing.expect(file.object.get("untouched").?.bool);
         }
+    }
+}
+
+fn draftSelection(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    _ = ctx.env.orderedRemove("PI_CLIPBOARD_OSC52");
+    // A capture-only POSIX PTY is the sole positive clipboard witness.
+    if (comptime builtin.os.tag != .windows) try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    try ctx.write("agent/keybindings.json", "{\"tui.input.copy\":\"f8\"}");
+    try ctx.answers(&.{"selection reply"});
+    const archive = "draft-selection.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "abπz\x1b[D\x1b[1;2D" },
+            .{ .wait_for = .{ .saw = "π" }, .keys = "\x1b[19~X\r" },
+            .{ .wait_for = .{ .saw = "selection reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try ctx.expectUsers(archive, &.{"abXz"});
+    if (comptime builtin.os.tag != .windows) {
+        try Case.contains(output, "\x1b[4mπ\x1b[24m");
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "\x1b]52;c;z4A=\x1b\\"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "\x1b]52;"));
+    } else {
+        try Case.absent(output, "\x1b]52;");
     }
 }
 
