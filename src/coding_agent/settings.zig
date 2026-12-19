@@ -21,6 +21,7 @@ pub const ModelPreference = struct {
 const max_model_preferences = 512;
 
 pub const QuietStartup = enum { full, header, quiet };
+pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
@@ -30,14 +31,19 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     true_color: ?bool = null,
     terminal_progress: bool = false,
+    notices: NoticeSettings = .{},
     // Only a user's profile may explicitly opt into terminal link targets.
     terminal_links: bool = false,
+    terminal_links_explicit: bool = false,
     markdown_code_indent: CodeIndent = CodeIndent.standard,
     output_pad: bool = false,
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
+    transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
+    terminal_clear_on_shrink: ?bool = null,
+    collapse_changelog: bool = false,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
@@ -186,12 +192,45 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (visibility != .string) return error.InvalidFullscreenScrollbar;
         s.transcript_scrollbar = std.meta.stringToEnum(@TypeOf(s.transcript_scrollbar), visibility.string) orelse return error.InvalidFullscreenScrollbar;
     }
+    if (profile_deadline) {
+        // Capturing terminal mouse reports and erase-to-end controls belong
+        // to the user's profile; even a trusted project cannot turn them on.
+        if (obj.get("fullscreenWheelScrollLines")) |value| {
+            s.transcript_wheel = switch (value) {
+                .string => if (std.mem.eql(u8, value.string, "auto")) .auto else return error.InvalidFullscreenWheelLines,
+                .integer => if (value.integer >= 1 and value.integer <= 100)
+                    .{ .lines = @intCast(value.integer) }
+                else
+                    return error.InvalidFullscreenWheelLines,
+                else => return error.InvalidFullscreenWheelLines,
+            };
+        }
+        if (obj.get("collapseChangelog")) |value| {
+            if (value != .bool) return error.InvalidCollapseChangelog;
+            s.collapse_changelog = value.bool;
+        }
+    }
+    if (profile_deadline) if (obj.get("notices")) |value| {
+        if (value != .object) return error.InvalidNoticeSettings;
+        if (value.object.get("cacheMisses")) |flag| {
+            if (flag != .bool) return error.InvalidNoticeSettings;
+            s.notices.cache_misses = flag.bool;
+        }
+        if (value.object.get("compactionCosts")) |flag| {
+            if (flag != .bool) return error.InvalidNoticeSettings;
+            s.notices.compaction_costs = flag.bool;
+        }
+    };
     if (obj.get("showHardwareCursor")) |value| {
         if (value != .bool) return error.InvalidHardwareCursorSetting;
         s.show_hardware_cursor = value.bool;
     }
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
+            if (profile_deadline) if (terminal.object.get("clearOnShrink")) |value| {
+                if (value != .bool) return error.InvalidTerminalClearOnShrink;
+                s.terminal_clear_on_shrink = value.bool;
+            };
             if (terminal.object.get("showTerminalProgress")) |value| {
                 if (value != .bool) return error.InvalidTerminalProgress;
                 s.terminal_progress = value.bool;
@@ -200,6 +239,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
                 // Detection is not implemented. "auto" and malformed hints
                 // remain inert; only the exact boolean opt-in can add OSC 8.
                 s.terminal_links = value == .bool and value.bool;
+                s.terminal_links_explicit = true;
             }
             if (terminal.object.get("trueColor")) |value| {
                 // "auto" removes a lower-layer preference; an invalid
@@ -562,6 +602,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         // Only the global profile and explicit RPC controls may choose it.
         // Even a trusted project cannot opt its user into clickable output.
         const links = settings.terminal_links;
+        const links_explicit = settings.terminal_links_explicit;
         const steering = settings.steering_mode;
         const follow_up = settings.follow_up_mode;
         try fileLayer(gpa, io, &settings, path, false);
@@ -571,6 +612,7 @@ pub fn loadMergeTrusted(gpa: Allocator, io: Io, agent_dir: ?[]const u8, cwd: []c
         settings.steering_mode = steering;
         settings.follow_up_mode = follow_up;
         settings.terminal_links = links;
+        settings.terminal_links_explicit = links_explicit;
     }
     return settings;
 }
@@ -595,6 +637,13 @@ pub fn formatSettings(gpa: std.mem.Allocator, s: Settings) ![]u8 {
     }
     try out.print(gpa, "retry={} max_retries={d} base_delay_ms={d}\n", .{ s.retry.enabled, s.retry.max_retries, s.retry.base_delay_ms });
     try out.print(gpa, "thinking={s}\nauto_compaction={}\n", .{ s.thinking orelse "off", s.auto_compaction });
+    if (s.transcript_wheel) |wheel| switch (wheel) {
+        .auto => try out.appendSlice(gpa, "fullscreenWheelScrollLines=auto\n"),
+        .lines => |n| try out.print(gpa, "fullscreenWheelScrollLines={d}\n", .{n}),
+    };
+    if (s.terminal_clear_on_shrink) |enabled|
+        try out.print(gpa, "terminal.clearOnShrink={}\n", .{enabled});
+    if (s.collapse_changelog) try out.appendSlice(gpa, "collapseChangelog=true\n");
     {
         const t = s.tools orelse &default_tools;
         try out.appendSlice(gpa, "tools=");
@@ -982,6 +1031,36 @@ test "standalone double Escape is explicitly controlled by the user profile" {
     try t.expectEqual(@as(@TypeOf(s.double_escape), .fork), s.double_escape);
     try layer(t.allocator, &s, "{\"doubleEscapeAction\":\"none\"}");
     try t.expectEqual(@as(@TypeOf(s.double_escape), .none), s.double_escape);
+}
+
+test "only profile settings can opt into transcript mouse, tail erase or condensed changelog" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expect(s.transcript_wheel == null and s.terminal_clear_on_shrink == null and !s.collapse_changelog);
+    const local =
+        \\{"fullscreenWheelScrollLines":4,"terminal":{"clearOnShrink":false},"collapseChangelog":true}
+    ;
+    try layer(t.allocator, &s, local);
+    try t.expectEqual(@as(u8, 4), s.transcript_wheel.?.lines);
+    try t.expectEqual(@as(?bool, false), s.terminal_clear_on_shrink);
+    try t.expect(s.collapse_changelog);
+    try layerScoped(t.allocator, &s,
+        \\{"fullscreenWheelScrollLines":99,"terminal":{"clearOnShrink":true},"collapseChangelog":false}
+    , false);
+    try t.expectEqual(@as(u8, 4), s.transcript_wheel.?.lines);
+    try t.expectEqual(@as(?bool, false), s.terminal_clear_on_shrink);
+    try t.expect(s.collapse_changelog);
+    try layer(t.allocator, &s, "{\"fullscreenWheelScrollLines\":\"auto\"}");
+    try t.expect(s.transcript_wheel.? == .auto);
+    for ([_][]const u8{
+        "{\"fullscreenWheelScrollLines\":0}",
+        "{\"fullscreenWheelScrollLines\":101}",
+        "{\"fullscreenWheelScrollLines\":\"2\"}",
+        "{\"fullscreenWheelScrollLines\":false}",
+    }) |invalid| try t.expectError(error.InvalidFullscreenWheelLines, layer(t.allocator, &s, invalid));
+    try t.expectError(error.InvalidTerminalClearOnShrink, layer(t.allocator, &s, "{\"terminal\":{\"clearOnShrink\":\"yes\"}}"));
+    try t.expectError(error.InvalidCollapseChangelog, layer(t.allocator, &s, "{\"collapseChangelog\":1}"));
 }
 
 test "fullscreen scrollbar accepts only the three configured modes" {

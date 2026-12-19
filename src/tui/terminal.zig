@@ -13,6 +13,21 @@ const supported_posix = switch (os) {
 pub const Keyboard = if (os == .windows) Windows else if (supported_posix) Posix else Unsupported;
 pub const Viewport = struct { columns: usize, rows: usize };
 
+pub fn escapeTimeout(raw: ?[]const u8) ?u16 {
+    const text = raw orelse return null;
+    if (text.len == 0 or text.len > 3) return null;
+    for (text) |b| if (b < '0' or b > '9') return null;
+    const ms = std.fmt.parseInt(u16, text, 10) catch return null;
+    return if (ms >= 1 and ms <= 500) ms else null;
+}
+
+/// Used only while the editor owns its foreground raw console. Peek at
+/// readiness, leaving every input record in place for the original reader.
+pub fn waitEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !bool {
+    if (reader.bufferedLen() != 0) return true;
+    return Keyboard.escapeReady(io, ms);
+}
+
 /// Read the editor's own terminal dimensions; never switch mode, install
 /// a resize handler, send a query escape, or read another input event.
 pub fn viewport(io: Io) ?Viewport {
@@ -123,6 +138,12 @@ const Posix = struct {
         return .{ .columns = size.col, .rows = size.row };
     }
 
+    fn escapeReady(_: Io, ms: u16) !bool {
+        var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&descriptors, @intCast(ms)) == 0) return false;
+        return descriptors[0].revents & std.posix.POLL.IN != 0;
+    }
+
     fn interrupt(reader: *Io.Reader) !bool {
         var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&descriptors, 0) == 0) return false;
@@ -209,6 +230,29 @@ const Windows = struct {
     extern "kernel32" fn PeekConsoleInputW(handle: Handle, events: [*]ConsoleEvent, capacity: u32, count: *u32) callconv(.winapi) i32;
     extern "kernel32" fn ReadConsoleInputW(handle: Handle, events: [*]ConsoleEvent, capacity: u32, count: *u32) callconv(.winapi) i32;
 
+    fn escapeReady(io: Io, ms: u16) !bool {
+        comptime std.debug.assert(@sizeOf(ConsoleEvent) == 20 and @offsetOf(ConsoleEvent, "key") == 4);
+        const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+        const end = duration.toDeadline(io);
+        const handle = Io.File.stdin().handle;
+        while (true) {
+            var events: [32]ConsoleEvent = undefined;
+            var count: u32 = 0;
+            if (PeekConsoleInputW(handle, &events, events.len, &count) == 0) return error.ReadFailed;
+            for (events[0..count]) |event| {
+                if (event.kind != 1 or event.key.down == 0) continue;
+                if (event.key.unit != 0) return true;
+                // Only VT-producing non-text keys can unblock ReadConsoleW.
+                const key = event.key.vkey;
+                if ((key >= 0x21 and key <= 0x28) or key == 0x2d or key == 0x2e or
+                    (key >= 0x70 and key <= 0x87)) return true;
+            }
+            if (end.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return false;
+            const tick: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } };
+            try tick.sleep(io);
+        }
+    }
+
     fn interrupt(_: *Io.Reader) !bool {
         comptime std.debug.assert(@sizeOf(ConsoleEvent) == 20 and @offsetOf(ConsoleEvent, "key") == 4);
         const handle = Io.File.stdin().handle;
@@ -239,6 +283,9 @@ const Unsupported = struct {
     pub fn enter(_: Io) ?Unsupported {
         return null;
     }
+    fn escapeReady(_: Io, _: u16) !bool {
+        return false;
+    }
     fn interrupt(_: *Io.Reader) !bool {
         return false;
     }
@@ -247,6 +294,21 @@ const Unsupported = struct {
     }
     pub fn restore(_: Unsupported) !void {}
 };
+
+test "Escape timeout recognizes only explicit bounded milliseconds and never flushes buffered input" {
+    const t = std.testing;
+    try t.expect(escapeTimeout(null) == null);
+    try t.expect(escapeTimeout("0") == null);
+    try t.expect(escapeTimeout("501") == null);
+    try t.expect(escapeTimeout(" 20") == null);
+    try t.expect(escapeTimeout("10ms") == null);
+    try t.expectEqual(@as(?u16, 10), escapeTimeout("10"));
+    try t.expectEqual(@as(?u16, 500), escapeTimeout("500"));
+
+    var data = Io.Reader.fixed("b");
+    try t.expect(try waitEscapeByte(&data, t.io, 10));
+    try t.expectEqual(@as(u8, 'b'), try data.takeByte());
+}
 
 /// No global signal handler and no background keyboard reader. While waiting
 /// on HTTP, consume a leading Ctrl+C only. Typed-ahead prompts and bracketed

@@ -161,13 +161,10 @@ pub fn scopeOrder(state: *const LiveState, a: std.mem.Allocator) ![]usize {
 
 /// Validate the whole permutation and keep each model's thinking suffix by
 /// identity, not by its new position. The active model remains untouched.
-pub fn chooseOrderedScope(state: *LiveState, enabled: []const bool, order: []const usize) !void {
+pub fn orderedScopeEntries(state: *const LiveState, a: std.mem.Allocator, enabled: []const bool, order: []const usize) ![]ScopeEntry {
     if (enabled.len != state.available.len or order.len != enabled.len) return error.InvalidPickerSelection;
     const count = std.mem.countScalar(bool, enabled, true);
     if (count == 0) return error.NoModelsMatched;
-    var scratch = std.heap.ArenaAllocator.init(state.gpa);
-    defer scratch.deinit();
-    const a = scratch.allocator();
     const selected = try a.alloc(ScopeEntry, count);
     const seen = try a.alloc(bool, order.len);
     @memset(seen, false);
@@ -184,7 +181,13 @@ pub fn chooseOrderedScope(state: *LiveState, enabled: []const bool, order: []con
         selected[used] = .{ .modelId = id, .thinkingLevel = levels.get(id) };
         used += 1;
     }
-    try replaceScope(state, selected);
+    return selected;
+}
+
+pub fn chooseOrderedScope(state: *LiveState, enabled: []const bool, order: []const usize) !void {
+    var scratch = std.heap.ArenaAllocator.init(state.gpa);
+    defer scratch.deinit();
+    try replaceScope(state, try orderedScopeEntries(state, scratch.allocator(), enabled, order));
 }
 
 pub fn chooseScope(state: *LiveState, enabled: []const bool) !void {

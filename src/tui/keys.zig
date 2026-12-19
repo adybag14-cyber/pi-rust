@@ -16,6 +16,13 @@ pub const Key = enum {
     @"shift+tab",
     @"ctrl+shift+p",
     @"ctrl+shift+f",
+    @"ctrl+shift+g",
+    @"ctrl+up",
+    @"ctrl+down",
+    @"ctrl+shift+up",
+    @"ctrl+shift+down",
+    @"ctrl+home",
+    @"ctrl+end",
     f1,
     f2,
     f3,
@@ -115,6 +122,10 @@ pub const Key = enum {
             .{ "3;2~", .@"shift+delete" },  .{ "3;3~", .@"alt+delete" },
             .{ "5;5~", .@"ctrl+pageUp" },   .{ "5^", .@"ctrl+pageUp" },
             .{ "6;5~", .@"ctrl+pageDown" }, .{ "6^", .@"ctrl+pageDown" },
+            .{ "1;5A", .@"ctrl+up" },       .{ "1;5B", .@"ctrl+down" },
+            .{ "1;6A", .@"ctrl+shift+up" }, .{ "1;6B", .@"ctrl+shift+down" },
+            .{ "1;5H", .@"ctrl+home" },     .{ "1;5~", .@"ctrl+home" },
+            .{ "1;5F", .@"ctrl+end" },      .{ "4;5~", .@"ctrl+end" },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -130,6 +141,7 @@ pub const Key = enum {
             .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
             .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
             .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
+            .{ "103;6", .@"ctrl+shift+g" },    .{ "71;6", .@"ctrl+shift+g" },
             .{ "45;5", .@"ctrl+-" },           .{ "93;5", .@"ctrl+]" },
             .{ "93;7", .@"ctrl+alt+]" },
         }) |pair| {
@@ -271,6 +283,10 @@ pub const Key = enum {
         if (std.mem.eql(u8, name, "shift+ctrl+p")) return .@"ctrl+shift+p";
         if (std.mem.eql(u8, name, "shift+ctrl+o")) return .@"ctrl+shift+o";
         if (std.mem.eql(u8, name, "alt+ctrl+]")) return .@"ctrl+alt+]";
+        if (std.mem.eql(u8, name, "shift+ctrl+f")) return .@"ctrl+shift+f";
+        if (std.mem.eql(u8, name, "shift+ctrl+g")) return .@"ctrl+shift+g";
+        if (std.mem.eql(u8, name, "shift+ctrl+up")) return .@"ctrl+shift+up";
+        if (std.mem.eql(u8, name, "shift+ctrl+down")) return .@"ctrl+shift+down";
         return std.meta.stringToEnum(Key, name) orelse error.UnknownEditorKey;
     }
 };
@@ -281,6 +297,7 @@ const Action = enum {
     @"app.model.select",
     @"app.thinking.cycle",
     @"app.tools.expand",
+    @"app.message.copy",
     @"app.session.tree",
     @"app.session.new",
     @"app.session.resume",
@@ -297,6 +314,7 @@ const Action = enum {
             .@"app.model.select" => "/model",
             .@"app.thinking.cycle" => "/thinking next",
             .@"app.tools.expand" => "/tool-output",
+            .@"app.message.copy" => "/copy",
             .@"app.session.tree" => "/tree",
             .@"app.session.new" => "/new",
             .@"app.session.resume" => "/resume",
@@ -504,6 +522,36 @@ pub const ModelScopeBindings = struct {
     }
 };
 
+pub const StartupSave = enum {
+    @"app.models.save",
+    @"app.thinking.save",
+};
+
+pub const StartupSaveBindings = struct {
+    model: [keys.len]bool = @splat(false),
+    thinking: [keys.len]bool = @splat(false),
+
+    pub fn enabled(self: *const StartupSaveBindings, action: StartupSave, key: Key) bool {
+        return switch (action) {
+            .@"app.models.save" => self.model[@intFromEnum(key)],
+            .@"app.thinking.save" => self.thinking[@intFromEnum(key)],
+        };
+    }
+
+    fn assign(self: *StartupSaveBindings, action: StartupSave, key: Key) !void {
+        switch (key) {
+            .@"ctrl+s", .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+            else => return error.UnknownStartupSaveKey,
+        }
+        const entry = switch (action) {
+            .@"app.models.save" => &self.model[@intFromEnum(key)],
+            .@"app.thinking.save" => &self.thinking[@intFromEnum(key)],
+        };
+        if (entry.*) return error.DuplicateStartupSaveKey;
+        entry.* = true;
+    }
+};
+
 pub const PickerMove = enum {
     @"tui.select.up",
     @"tui.select.down",
@@ -558,6 +606,19 @@ const transcript_defaults: TranscriptMap = blk: {
     var values: TranscriptMap = @splat(null);
     const search_key: Key = if (@import("builtin").os.tag == .windows) .@"ctrl+f" else .@"ctrl+shift+f";
     values[@intFromEnum(search_key)] = .@"tui.altScreen.search";
+    values[@intFromEnum(Key.pageUp)] = .@"tui.altScreen.pageUp";
+    values[@intFromEnum(Key.pageDown)] = .@"tui.altScreen.pageDown";
+    values[@intFromEnum(Key.@"ctrl+up")] = .@"tui.altScreen.previousPrompt";
+    values[@intFromEnum(Key.@"ctrl+down")] = .@"tui.altScreen.nextPrompt";
+    if (@import("builtin").os.tag != .windows) {
+        values[@intFromEnum(Key.@"ctrl+shift+up")] = .@"tui.altScreen.previousPrompt";
+        values[@intFromEnum(Key.@"ctrl+shift+down")] = .@"tui.altScreen.nextPrompt";
+    }
+    values[@intFromEnum(Key.@"ctrl+home")] = .@"tui.altScreen.top";
+    values[@intFromEnum(Key.@"ctrl+end")] = .@"tui.altScreen.bottom";
+    values[@intFromEnum(Key.@"ctrl+g")] = .@"tui.altScreen.searchNext";
+    values[@intFromEnum(Key.@"ctrl+shift+g")] = .@"tui.altScreen.searchPrevious";
+    values[@intFromEnum(Key.@"shift+enter")] = .@"tui.altScreen.searchPrevious";
     break :blk values;
 };
 
@@ -566,6 +627,32 @@ pub const TranscriptBindings = struct {
 
     pub fn get(self: TranscriptBindings, key: Key) ?TranscriptMotion {
         return self.values[@intFromEnum(key)];
+    }
+
+    pub fn ownsDefault(key: Key) bool {
+        return transcript_defaults[@intFromEnum(key)] != null;
+    }
+};
+
+/// The implicit keymap belongs only to the selected user profile.
+pub const Source = union(enum) {
+    none,
+    explicit: []const u8,
+    profile: []const u8,
+
+    pub fn choose(a: Allocator, explicit: ?[]const u8, agent_dir: ?[]const u8, fullscreen: bool) !Source {
+        if (explicit) |path| return .{ .explicit = path };
+        if (!fullscreen) return .none;
+        const dir = agent_dir orelse return .none;
+        return .{ .profile = try std.fs.path.join(a, &.{ dir, "keybindings.json" }) };
+    }
+
+    pub fn load(self: Source, gpa: Allocator, io: Io) !Bindings {
+        return switch (self) {
+            .none => .{},
+            .explicit => |path| Bindings.readFile(gpa, io, path, false),
+            .profile => |path| Bindings.readFile(gpa, io, path, true),
+        };
     }
 };
 
@@ -577,6 +664,7 @@ pub const Bindings = struct {
     resume_keys: ResumeBindings = .{},
     tree_keys: TreeBindings = .{},
     scope_keys: ModelScopeBindings = .{},
+    startup_saves: StartupSaveBindings = .{},
     picker_moves: PickerMoveBindings = .{},
     transcript_moves: TranscriptBindings = .{},
 
@@ -598,6 +686,10 @@ pub const Bindings = struct {
         };
     }
 
+    pub fn copiesMessage(self: *const Bindings, key: Key) bool {
+        return self.bindings[@intFromEnum(key)] == .@"app.message.copy";
+    }
+
     pub fn lookup(self: *const Bindings, key: Key) ?[]const u8 {
         const action = self.bindings[@intFromEnum(key)] orelse return null;
         return action.command();
@@ -613,22 +705,69 @@ pub const Bindings = struct {
         }
         var first = true;
         for (keys) |key| {
-            const action = self.gesture(key) orelse continue;
+            const action = self.gesture(key) orelse fallback: {
+                const physical = self.stableDefault(key) orelse continue;
+                if (self.replaces(physical)) continue;
+                break :fallback physical;
+            };
             if (first) try result.writer.writeAll("\n  Editor shortcuts:");
             first = false;
             try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+        }
+        if (self.stable_editor_profile) {
+            try result.writer.writeAll("\n  Transcript shortcuts:");
+            for (keys) |key| {
+                const action = self.transcript_moves.get(key) orelse continue;
+                try result.writer.print("\n    {s} -> {s}", .{ @tagName(key), @tagName(action) });
+            }
         }
         return result.toOwnedSlice();
     }
 
     pub fn load(gpa: Allocator, io: Io, path: ?[]const u8) !Bindings {
-        const file = path orelse return .{};
+        return readFile(gpa, io, path orelse return .{}, false);
+    }
+
+    fn readFile(gpa: Allocator, io: Io, path: []const u8, profile: bool) !Bindings {
+        const max_bytes = 32 * 1024;
+        const dir = Io.Dir.cwd();
+        const named = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => if (profile) return .{} else return err,
+            else => return err,
+        };
+        if (named.kind != .file or named.size > max_bytes) return error.InvalidKeybindings;
+        const handle = try dir.openFile(io, path, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false });
+        // Match the existing native no-follow file reader on Zig 0.16.
+        const target = @import("builtin");
+        const zig_ver = target.zig_version;
+        const file = if (comptime target.os.tag == .windows and zig_ver.major == 0 and zig_ver.minor == 16 and zig_ver.patch == 0) mode: {
+            var adjusted = handle;
+            adjusted.flags.nonblocking = true;
+            break :mode adjusted;
+        } else handle;
+        defer file.close(io);
+        const opened = try file.stat(io);
+        if (opened.kind != .file or opened.inode != named.inode or opened.size != named.size) return error.InvalidKeybindings;
         var store = std.heap.ArenaAllocator.init(gpa);
         defer store.deinit();
         const a = store.allocator();
-        const dir = Io.Dir.cwd();
-        if ((try dir.statFile(io, file, .{ .follow_symlinks = false })).kind != .file) return error.InvalidKeybindings;
-        return parse(a, try dir.readFileAlloc(io, file, a, .limited(32 * 1024)));
+        var bytes: std.ArrayList(u8) = .empty;
+        var buffer: [4096]u8 = undefined;
+        var reader: Io.File.Reader = .init(file, io, &buffer);
+        while (true) {
+            const b = reader.interface.takeByte() catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (bytes.items.len == max_bytes) return error.InvalidKeybindings;
+            try bytes.append(a, b);
+        }
+        const latest = try dir.statFile(io, path, .{ .follow_symlinks = false });
+        if (latest.kind != .file or latest.inode != opened.inode or latest.size != opened.size or latest.size != bytes.items.len)
+            return error.InvalidKeybindings;
+        var result = try parse(a, bytes.items);
+        if (profile) result.stable_editor_profile = true;
+        return result;
     }
 
     pub fn parse(a: Allocator, bytes: []const u8) !Bindings {
@@ -658,9 +797,10 @@ pub const Bindings = struct {
             const resume_action = std.meta.stringToEnum(ResumeAction, field.key_ptr.*);
             const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
             const scope_action = std.meta.stringToEnum(ModelScopeAction, field.key_ptr.*);
+            const startup_save = std.meta.stringToEnum(StartupSave, field.key_ptr.*);
             const picker_move = std.meta.stringToEnum(PickerMove, field.key_ptr.*);
             const transcript = std.meta.stringToEnum(TranscriptMotion, field.key_ptr.*);
-            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
+            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and startup_save == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
             if (transcript) |motion| {
                 for (&result.transcript_moves.values) |*entry| {
                     if (entry.* == motion) entry.* = null;
@@ -705,6 +845,14 @@ pub const Bindings = struct {
                 if (item != .string) return error.InvalidKeybindings;
                 const key = try Key.parse(item.string);
                 const index = @intFromEnum(key);
+                if (action == .@"app.message.copy") switch (key) {
+                    .@"ctrl+x", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                    else => return error.UnknownMessageCopyKey,
+                };
+                if (startup_save) |binding| {
+                    try result.startup_saves.assign(binding, key);
+                    continue;
+                }
                 if (resume_action) |toggle| {
                     // Retain confirmation, cancel/EOF, navigation and the
                     // native Ctrl+T thread view outside configurable bindings.
@@ -767,6 +915,18 @@ pub const Bindings = struct {
                 if (transcript) |movement| {
                     switch (key) {
                         .@"ctrl+f", .@"ctrl+shift+f" => if (movement != .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
+                        .pageUp,
+                        .pageDown,
+                        .@"ctrl+up",
+                        .@"ctrl+down",
+                        .@"ctrl+shift+up",
+                        .@"ctrl+shift+down",
+                        .@"ctrl+home",
+                        .@"ctrl+end",
+                        .@"ctrl+g",
+                        .@"ctrl+shift+g",
+                        .@"shift+enter",
+                        => if (movement == .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
                         .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                         else => return error.UnknownTranscriptMotionKey,
                     }
@@ -817,6 +977,15 @@ pub const Bindings = struct {
         for (scope_selections, &result.scope_keys.values) |action, *dest| {
             if (action) |item| dest.* = item;
         }
+        for (keys, picker_assignments, scope_selections) |key, movement, scope| {
+            const model_save = result.startup_saves.enabled(.@"app.models.save", key);
+            const thinking_save = result.startup_saves.enabled(.@"app.thinking.save", key);
+            if ((movement != null and (model_save or thinking_save)) or (scope != null and model_save))
+                return error.ConflictingStartupSaveKey;
+        }
+        for (keys, picker_assignments, tree_selections) |key, movement, tree_action| {
+            if (result.copiesMessage(key) and (movement != null or tree_action != null)) return error.ConflictingMessageCopyKey;
+        }
         for (picker_assignments, &result.picker_moves.values) |movement, *dest| {
             if (movement) |item| dest.* = item;
         }
@@ -845,6 +1014,40 @@ test "tree label shortcut is isolated to encoded Shift+L or function keys" {
     try t.expect(removed.tree_keys.get(.@"shift+l") == null);
     try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"ctrl+a\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"pi.help\":\"shift+l\"}"));
+}
+
+test "message-copy bindings do not reassign raw cancel, selection or tree actions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults_map: Bindings = .{};
+    try t.expect(!defaults_map.copiesMessage(.@"ctrl+x"));
+    const map = try Bindings.parse(a, "{\"app.message.copy\":[\"f6\",\"ctrl+x\"]}");
+    try t.expect(map.copiesMessage(.f6));
+    try t.expect(map.copiesMessage(.@"ctrl+x"));
+    try t.expectEqualStrings("/copy", map.lookup(.f6).?);
+    try t.expectError(error.UnknownMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"ctrl+p\"}"));
+    try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"f8\",\"tui.select.confirm\":\"f8\"}"));
+    try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"f8\",\"app.message.copy\":\"f8\"}"));
+}
+
+test "startup save bindings are explicit, selector-local, distinct from confirm and cancel" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const default: StartupSaveBindings = .{};
+    try t.expect(!default.enabled(.@"app.models.save", .@"ctrl+s"));
+    const map = try Bindings.parse(a, "{\"app.models.save\":[\"ctrl+s\",\"f8\"],\"app.thinking.save\":\"f8\",\"pi.help\":\"f8\"}");
+    try t.expect(map.startup_saves.enabled(.@"app.models.save", .@"ctrl+s"));
+    try t.expect(!map.startup_saves.enabled(.@"app.thinking.save", .@"ctrl+s"));
+    try t.expect(map.startup_saves.enabled(.@"app.thinking.save", .f8));
+    try t.expectEqualStrings("/help", map.lookup(.f8).?);
+    try t.expectError(error.ConflictingStartupSaveKey, Bindings.parse(a, "{\"app.models.save\":\"f8\",\"app.models.clearAll\":\"f8\"}"));
+    try t.expectError(error.ConflictingStartupSaveKey, Bindings.parse(a, "{\"tui.select.confirm\":\"f7\",\"app.thinking.save\":\"f7\"}"));
+    try t.expectError(error.DuplicateStartupSaveKey, Bindings.parse(a, "{\"app.models.save\":[\"f6\",\"f6\"]}"));
+    try t.expectError(error.UnknownStartupSaveKey, Bindings.parse(a, "{\"app.models.save\":\"down\"}"));
 }
 
 test "picker confirmation and cancellation accept explicit alternate function keys" {
@@ -1053,6 +1256,27 @@ test "draft clear and empty editor exit aliases keep physical controls reserved"
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.clear\":\"ctrl+d\"}"));
 }
 
+test "transcript viewport defaults can be disabled or reassigned without becoming editor actions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults_only = try Bindings.parse(a, "{}");
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.top", defaults_only.transcript_moves.get(Key.editorSequence("1;5H", true).?).?);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.previousPrompt", defaults_only.transcript_moves.get(Key.editorSequence("1;5A", true).?).?);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.searchNext", defaults_only.transcript_moves.get(Key.editorControl(7).?).?);
+    const changed = try Bindings.parse(a,
+        \\{"tui.altScreen.pageUp":[],"tui.altScreen.top":"f2","tui.altScreen.searchNext":"ctrl+shift+g"}
+    );
+    try t.expect(changed.transcript_moves.get(.pageUp) == null);
+    try t.expect(TranscriptBindings.ownsDefault(.pageUp));
+    try t.expect(changed.transcript_moves.get(.@"ctrl+home") == null);
+    try t.expect(changed.transcript_moves.get(.@"ctrl+g") == null);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.searchNext", changed.transcript_moves.get(.@"ctrl+shift+g").?);
+    try t.expect(changed.lookup(.@"ctrl+shift+g") == null and changed.gesture(.@"ctrl+shift+g") == null);
+    try t.expect(Key.editorSequence("103;6:3u", true) == null);
+}
+
 test "stable editor bindings distinguish physical defaults from named overrides" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1076,6 +1300,10 @@ test "stable editor bindings distinguish physical defaults from named overrides"
     try t.expectEqual(TranscriptMotion.@"tui.altScreen.search", map.transcript_moves.get(.f2).?);
     try t.expect(map.transcript_moves.get(.@"ctrl+f") == null and map.transcript_moves.get(.@"ctrl+shift+f") == null);
     try t.expect(map.lookup(.@"ctrl+z") == null);
+    const description = try map.describe(a);
+    try t.expect(std.mem.indexOf(u8, description, "left -> tui.editor.cursorLeft") == null);
+    try t.expect(std.mem.indexOf(u8, description, "right -> tui.editor.cursorRight") != null);
+    try t.expect(std.mem.indexOf(u8, description, "f2 -> tui.altScreen.search") != null);
     try t.expect(!((try Bindings.parse(a, "{\"tui.editor.cursorLeft\":[]}")).replaces(.@"tui.editor.cursorLeft")));
     try t.expectError(error.InvalidKeybindingsSchema, Bindings.parse(a, "{\"$schema\":\"https://example.invalid/schema\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.session.new\":\"ctrl+w\"}"));

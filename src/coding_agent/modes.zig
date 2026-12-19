@@ -3,6 +3,8 @@ const std = @import("std");
 const Io = std.Io;
 const agent_loop = @import("../agent/loop.zig");
 const tui_render = @import("../tui/render.zig");
+const notices = @import("notices.zig");
+const Session = @import("../agent/session.zig").Session;
 
 const Inbox = @import("../agent/inbox.zig").Inbox;
 
@@ -133,6 +135,8 @@ pub const PrintEmitter = struct {
     has_text: bool = false,
     markdown_code_indent: @import("../tui/markdown.zig").CodeIndent = .{},
     output_pad: bool = false,
+    notice_settings: notices.Preferences = .{},
+    notice_session: ?*const Session = null,
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
@@ -153,6 +157,16 @@ pub const PrintEmitter = struct {
                     if (self.has_text) try tui_render.writeAll(self.io, "\n");
                     self.has_text = false;
                 } else if (self.verbose) try tui_render.renderAssistantPresented(self.io, event.text, self.markdown_code_indent, self.output_pad);
+                if (self.notice_settings.cache_misses) if (self.notice_session) |session| {
+                    if (event.entry) |entry| if (notices.cacheDrop(session, entry)) |drop| {
+                        var text: [128]u8 = undefined;
+                        try tui_render.printLine(self.io, try std.fmt.bufPrint(&text, "Cache usage: provider reported {d} → {d} cache-read tokens.", .{ drop.previous, drop.current }));
+                    };
+                };
+            },
+            .compaction_end => {
+                if (self.notice_settings.compaction_costs and event.compacted != null and !event.is_error)
+                    try tui_render.printLine(self.io, notices.compaction_note);
             },
             .tool_call => {
                 if (self.verbose) try tui_render.renderToolCall(self.io, event.name, event.text);

@@ -227,6 +227,7 @@ fn start(init: std.process.Init) !void {
     const interactive_terminal = input_terminal and output_terminal and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
     const fullscreen = interactive_terminal and (cli.tui_mode orelse settings.tui_mode) == .fullscreen;
+    const keybindings_source = try tui.keys.Source.choose(arena, cli.keybindings, agent_dir, fullscreen);
     var console_buffer: [4096]u8 = undefined;
     var wide_console = tui.input.consoleReader(&console_buffer);
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
@@ -259,7 +260,7 @@ fn start(init: std.process.Init) !void {
             if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
             return;
         }
-        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, cli.keybindings) orelse return;
+        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, keybindings_source) orelse return;
     } else if (redirected == .output_only) {
         // A pipeline such as pi "question" > answer.txt is one-shot. Never
         // read or consume a user's terminal just because stdout is redirected.
@@ -684,7 +685,7 @@ fn start(init: std.process.Init) !void {
     }
     tui.render.setPalette(themes.registry.get());
     defer tui.render.setPalette(.{});
-    var keymap = try tui.keys.Bindings.load(gpa, io, cli.keybindings);
+    var keymap = try keybindings_source.load(gpa, io);
     const exit_screen = "\x1b[?1049l";
     var paste_enabled = false;
     if (interactive_terminal) {
@@ -698,6 +699,17 @@ fn start(init: std.process.Init) !void {
         screen_open = true;
     }
     defer if (screen_open) tui.render.writeAll(io, exit_screen) catch {};
+    const program_status: tui.capabilities.ProgramStatus = .{
+        .io = io,
+        .enabled = tui.capabilities.ProgramStatus.allowed(
+            interactive_terminal,
+            environ.get("PI_PROGRAM_STATUS"),
+            environ.get("TERM"),
+            environ.get("TMUX") != null or environ.get("STY") != null,
+        ),
+    };
+    program_status.report(.idle);
+    defer program_status.report(.clear);
     const startup: coding.settings.QuietStartup = if (cli.verbose) .full else settings.quiet_startup;
     switch (startup) {
         .full => try tui.render.renderHeader(io, config.version, snapshot.context_count, snapshot.found.len),
@@ -713,13 +725,30 @@ fn start(init: std.process.Init) !void {
     }
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
+    const clear_shrinking_frame = fullscreen and
+        (settings.terminal_clear_on_shrink orelse std.mem.eql(u8, environ.get("PI_CLEAR_ON_SHRINK") orelse "", "1"));
+    const local_mac_terminal = @import("builtin").os.tag == .macos and
+        environ.get("SSH_CONNECTION") == null and environ.get("SSH_CLIENT") == null;
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
+    const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
+    const terminal_links = interactive_terminal and tui.capabilities.links(
+        if (settings.terminal_links_explicit) settings.terminal_links else null,
+        environ.get("PI_HYPERLINKS"),
+    );
+    const hardware_cursor = tui.capabilities.hardwareCursor(settings.show_hardware_cursor, environ.get("PI_HARDWARE_CURSOR"));
+    const terminal_clipboard = tui.clipboard.allowed(
+        fullscreen,
+        environ.get("PI_CLIPBOARD_OSC52"),
+        environ.get("TERM"),
+        environ.get("SSH_CONNECTION") != null or environ.get("SSH_CLIENT") != null or
+            environ.get("SSH_TTY") != null or environ.get("TMUX") != null or environ.get("STY") != null,
+    );
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, interactive_terminal and settings.terminal_links);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -746,7 +775,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !settings.show_hardware_cursor }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = clear_shrinking_frame, .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")) }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -781,7 +810,12 @@ fn start(init: std.process.Init) !void {
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
                 .transcript_scrollbar = settings.transcript_scrollbar,
-                .keybindings_path = cli.keybindings,
+                .transcript_wheel = settings.transcript_wheel,
+                .transcript_wheel_accelerate = !local_mac_terminal,
+                .collapse_changelog = settings.collapse_changelog,
+                .terminal_clipboard = terminal_clipboard,
+                .local_compaction_notice = usage_notices.compaction_costs,
+                .keybindings_source = keybindings_source,
             };
             if (fullscreen) {
                 const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
@@ -824,7 +858,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, interactive_terminal and settings.terminal_links);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
         try store.save(io);
     }
 
@@ -857,6 +891,8 @@ fn runOne(
     code_indent: tui.markdown.CodeIndent,
     output_pad: bool,
     terminal_links: bool,
+    program_status: tui.capabilities.ProgramStatus,
+    usage_notices: coding.settings.NoticeSettings,
 ) !void {
     if (tui.input.containsLogin(prompt)) {
         try tui.render.printLine(io, "Local login command discarded from prompt.");
@@ -868,13 +904,19 @@ fn runOne(
         .stream = agent_cfg.stream,
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
+        .notice_settings = usage_notices,
+        .notice_session = &store.session,
     };
+    program_status.report(.working);
+    var final_state: tui.capabilities.ProgramState = .failed;
+    defer program_status.report(final_state);
     var progress = tui.render.TurnProgress.begin(io, progress_enabled);
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
+            final_state = .idle;
             if (emitter.has_text) try tui.render.writeAll(io, "\n");
             try tui.render.printLine(io, "Model request cancelled.");
             return;
@@ -895,6 +937,7 @@ fn runOne(
         return;
     }
     if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantWithLinks(io, result.final_text, code_indent, output_pad, terminal_links);
+    final_state = .done;
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
@@ -1050,10 +1093,10 @@ fn selectSession(
     parent_hints: *const agent.session.PickerParentHints,
     arena: std.mem.Allocator,
     fullscreen: bool,
-    keybindings_path: ?[]const u8,
+    keybindings_source: tui.keys.Source,
 ) !?[]const u8 {
     if (fullscreen and sessions.len <= 20000) select: {
-        const keys = try tui.keys.Bindings.load(gpa, io, keybindings_path);
+        const keys = try keybindings_source.load(gpa, io);
         try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
         defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
         const choice = coding.pickers.savedSessionWithMoves(gpa, io, reader, sessions, parent_hints, keys.resume_keys, keys.picker_moves) catch |err| switch (err) {

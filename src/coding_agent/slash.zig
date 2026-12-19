@@ -38,8 +38,22 @@ pub const SlashContext = struct {
     mcp_disabled: bool = false,
     bindings: ?*@import("../tui/keys.zig").Bindings = null,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
-    keybindings_path: ?[]const u8 = null,
+    transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
+    transcript_wheel_accelerate: bool = true,
+    collapse_changelog: bool = false,
+    terminal_clipboard: bool = false,
+    local_compaction_notice: bool = false,
+    keybindings_source: @import("../tui/keys.zig").Source = .none,
 };
+
+pub fn requestTerminalCopy(ctx: SlashContext, text: []const u8) !void {
+    const sent = ctx.terminal_clipboard and !@import("../tui/input.zig").containsLogin(text) and
+        (try @import("../tui/clipboard.zig").send(ctx.gpa, ctx.io, text));
+    try tui_render.printLine(ctx.io, if (sent)
+        "Clipboard request sent to this terminal."
+    else
+        "No eligible plain text copied.");
+}
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (line.len == 0 or line[0] != '/') return .not_command;
@@ -194,7 +208,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         if (ctx.store) |store| {
             _ = try compaction.compactStored(store, ctx.io, .{ .focus = arg }, 0);
         } else try compaction.compact(ctx.sess, .{ .focus = arg });
-        try tui_render.printLine(ctx.io, if (ctx.sess.entries.items.len == before) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
+        const changed = ctx.sess.entries.items.len != before;
+        try tui_render.printLine(ctx.io, if (!changed) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
+        if (changed and ctx.local_compaction_notice) try tui_render.printLine(ctx.io, @import("notices.zig").compaction_note);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "export-jsonl") or (std.mem.eql(u8, cmd, "export") and std.ascii.endsWithIgnoreCase(arg, ".jsonl"))) {
@@ -334,8 +350,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         if (ctx.live) |live| {
             // Stage every resource before changing the live prompt, palette
             // or keymap. A bad file leaves the last good snapshot intact.
-            const keys = @import("../tui/keys.zig");
-            const bindings = if (ctx.bindings != null) try keys.Bindings.load(ctx.gpa, ctx.io, ctx.keybindings_path) else null;
+            const bindings = if (ctx.bindings != null) try ctx.keybindings_source.load(ctx.gpa, ctx.io) else null;
             var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
             defer if (replacement) |*fresh| fresh.deinit();
             const msg = try live_state.applyReload(live);
@@ -396,6 +411,12 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "changelog")) {
+        if (ctx.collapse_changelog) {
+            try tui_render.printLine(ctx.io,
+                \\pi-zig releases: Unreleased (parity work), 0.2.0 (native client), 0.1.0 (initial agent).
+            );
+            return .handled;
+        }
         try tui_render.printLine(ctx.io,
             \\pi-zig changelog (summary):
             \\  Unreleased - branch labels, Pi exchange, context estimates, streaming, RPC, native SDK
@@ -406,7 +427,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "copy")) {
         if (ctx.sess.lastAssistantText()) |t| {
-            try tui_render.printLine(ctx.io, t);
+            if (ctx.terminal_clipboard) try requestTerminalCopy(ctx, t) else try tui_render.printLine(ctx.io, t);
         } else {
             try tui_render.printLine(ctx.io, "(no assistant message yet)");
         }

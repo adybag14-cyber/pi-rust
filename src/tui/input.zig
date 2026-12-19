@@ -8,6 +8,7 @@ const editor = @import("editor.zig");
 const Keyboard = @import("terminal.zig").Keyboard;
 pub const Foreground = @import("terminal.zig").Foreground;
 pub const consoleReader = @import("terminal.zig").consoleReader;
+pub const escapeTimeout = @import("terminal.zig").escapeTimeout;
 
 pub const enable_paste = "\x1b[?2004h";
 pub const disable_paste = "\x1b[?2004l";
@@ -60,6 +61,8 @@ pub const DraftPreferences = struct {
     editor_padding_x: usize = 0,
     double_escape: editor.DoubleEscapeAction = .none,
     software_caret: bool = false,
+    clear_on_shrink: bool = false,
+    escape_timeout_ms: ?u16 = null,
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
@@ -88,6 +91,8 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .editor_padding_x = prefs.editor_padding_x,
         .double_escape = prefs.double_escape,
         .software_caret = prefs.software_caret,
+        .clear_on_shrink = prefs.clear_on_shrink,
+        .escape_timeout_ms = prefs.escape_timeout_ms,
     });
     errdefer a.free(message.text);
     if (cursor_hidden) {

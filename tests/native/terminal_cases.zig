@@ -10,6 +10,10 @@ pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
+    .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
+    .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
+    .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
@@ -21,6 +25,8 @@ pub const cases = .{
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
+    .{ "test_profile_wheel_scopes_motion_and_restores_transcript_input", scopedTranscriptWheel },
+    .{ "test_fullscreen_uses_only_the_user_profile_keymap_unless_an_explicit_file_wins", profileKeymap },
     .{ "test_transcript_browser_motion_aliases_remain_in_active_visible_history", transcriptMotionAliases },
     .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
@@ -34,12 +40,17 @@ pub const cases = .{
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
+    .{ "test_escape_timeout_does_not_steal_later_printable_or_immediate_alt_key", escapeTimeoutEditor },
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
+    .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
+    .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
+    .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
+    .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
@@ -1254,6 +1265,170 @@ fn terminalProgress(ctx: *Case) !void {
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
 }
 
+fn manualProgramStatus(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const status_prefix = "\x1b]7501;";
+    const answer = "private program status fixture reply";
+    const draft = "private program status fixture draft";
+    try ctx.answers(&.{answer});
+    try ctx.env.put("PI_PROGRAM_STATUS", "0");
+    const disabled = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
+    try Case.contains(disabled, answer);
+    try Case.absent(disabled, status_prefix);
+
+    try ctx.env.put("PI_PROGRAM_STATUS", "1");
+    const active = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
+    try Case.contains(active, answer);
+    if (comptime builtin.os.tag != .windows) {
+        const idle = "\x1b]7501;state=idle:app=pi\x1b\\";
+        const working = "\x1b]7501;state=working:app=pi\x1b\\";
+        const done = "\x1b]7501;state=done:app=pi\x1b\\";
+        const clear = "\x1b]7501;state=clear:app=pi\x1b\\";
+        const a = std.mem.indexOf(u8, active, idle) orelse return error.MissingFixture;
+        const b = std.mem.indexOf(u8, active, working) orelse return error.MissingFixture;
+        const c = std.mem.indexOf(u8, active, done) orelse return error.MissingFixture;
+        const d = std.mem.indexOf(u8, active, clear) orelse return error.MissingFixture;
+        try std.testing.expect(a < b and b < c and c < d);
+        try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, active, status_prefix));
+        try Case.absent(active, ":msg=");
+    }
+
+    const redirected = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = draft ++ "\n/quit\n" });
+    try Case.contains(redirected.stdout, answer);
+    try Case.absent(redirected.stdout, status_prefix);
+    try ctx.env.put("TMUX", "inert-fixture");
+    const multiplexed = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
+    try Case.contains(multiplexed, answer);
+    try Case.absent(multiplexed, status_prefix);
+}
+
+fn terminalUsageNotices(ctx: *Case) !void {
+    const item = struct { content: []const u8, usage: struct { input: u64, output: u64 = 4, cacheRead: u64 } };
+    try ctx.answersValue([_]item{
+        .{ .content = "cache warm witness", .usage = .{ .input = 1000, .cacheRead = 1600 } },
+        .{ .content = "cache drop witness", .usage = .{ .input = 2400, .cacheRead = 384 } },
+        .{ .content = "cache unknown witness", .usage = .{ .input = 4000, .cacheRead = 0 } },
+        .{ .content = "cache new witness", .usage = .{ .input = 1800, .cacheRead = 1000 } },
+        .{ .content = "cache same witness", .usage = .{ .input = 2200, .cacheRead = 1000 } },
+    });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const enabled = "{\"notices\":{\"cacheMisses\":true,\"compactionCosts\":true}}";
+    const disabled = "{\"notices\":{\"cacheMisses\":false,\"compactionCosts\":false}}";
+    const notice = "Cache usage: provider reported 1600 → 384 cache-read tokens.";
+    const compacted = "Compaction ran locally; no model request was made for it.";
+    // A project cannot opt the owner into showing usage details.
+    try ctx.write(".pi/settings.json", enabled);
+    for ([_]bool{ false, true }) |opt_in| {
+        try ctx.write("agent/settings.json", if (opt_in) enabled else disabled);
+        const out = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{"--approve"},
+            .timeout_ms = 16000,
+            .stages = &.{
+                .{ .keys = "one\r" },
+                .{ .wait_for = .prompt, .keys = "two\r" },
+                .{ .wait_for = .prompt, .keys = "three\r" },
+                .{ .wait_for = .prompt, .keys = "four\r" },
+                .{ .wait_for = .prompt, .keys = "five\r" },
+                .{ .wait_for = .prompt, .keys = "/compact\r" },
+                .{ .wait_for = .{ .saw = if (opt_in) compacted else "Session compacted." }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(out, "cache same witness");
+        try Case.contains(out, "Session compacted.");
+        if (opt_in) {
+            try Case.contains(out, notice);
+            try Case.contains(out, compacted);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Cache usage:"));
+        } else {
+            try Case.absent(out, "Cache usage:");
+            try Case.absent(out, compacted);
+        }
+    }
+    const plain = try ctx.pi(&.{ "--no-session", "-i" }, .{
+        .input = "one\ntwo\nthree\nfour\nfive\n/compact\n/quit\n",
+    });
+    try Case.contains(plain.stdout, "cache same witness");
+    try Case.absent(plain.stdout, "Cache usage:");
+    try Case.absent(plain.stdout, compacted);
+}
+
+fn terminalClipboardCopy(ctx: *Case) !void {
+    const archive = "clipboard-branches.jsonl";
+    const source =
+        \\{"type":"header","id":"clipboard-fixture","cwd":".","tipId":"m2","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"local clipboard question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"active text π"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"inactive sibling text"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.write("agent/keybindings.json", "{\"app.message.copy\":\"f6\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    // Native PS/ConPTY need not be allowed to interpret an owned test
+    // clipboard request. Only the capture-only POSIX PTY exercises the
+    // positive delivery bytes; every platform tests redirected refusal.
+    if (comptime builtin.os.tag != .windows) {
+        try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .stages = &.{
+                .{ .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = "f6 copy selected message" }, .keys = "\x1b[17~" },
+                .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/copy\r" },
+                .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/quit\r" },
+            },
+        }));
+        const code = "\x1b]52;c;YWN0aXZlIHRleHQgz4A=\x1b\\";
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, code));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b]52;"));
+        try Case.absent(output, "Branch selected.");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+
+        try ctx.env.put("SSH_CONNECTION", "inert-remote-fixture");
+        const remote = try checkTerm(try terminal.run(ctx, .{ .session = archive, .keys = "/copy\r/quit\r" }));
+        try Case.contains(remote, "active text π");
+        try Case.absent(remote, "\x1b]52;");
+        _ = ctx.env.swapRemove("SSH_CONNECTION");
+    }
+
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    const redirected = try ctx.pi(&.{ "--session", archive, "-i" }, .{ .input = "/copy\n/quit\n" });
+    try Case.contains(redirected.stdout, "active text π");
+    try Case.absent(redirected.stdout, "\x1b]52;");
+    try Case.absent(redirected.stdout, "inactive sibling text");
+}
+
+fn terminalEnvironmentFlags(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_HYPERLINKS", "1");
+    const url = "https://terminal-environment.example.invalid/read";
+    const target = "\x1b]8;;" ++ url;
+    const answer = "[visible fixture](" ++ url ++ ")";
+    const selected_profile = "{\"showHardwareCursor\":false}";
+    const blocking_profile = "{\"showHardwareCursor\":false,\"terminal\":{\"hyperlinks\":false}}";
+    try ctx.answers(&.{answer});
+    try ctx.write("agent/settings.json", selected_profile);
+    const enabled = try checkTerm(try terminal.run(ctx, .{ .keys = "fixture\r/quit\r", .no_session = true }));
+    try Case.contains(enabled, "visible fixture");
+    try Case.absent(enabled, "\x1b7\x1b[7m");
+    if (comptime builtin.os.tag != .windows) try Case.contains(enabled, target);
+
+    try ctx.write("agent/settings.json", blocking_profile);
+    const blocked = try checkTerm(try terminal.run(ctx, .{ .keys = "fixture\r/quit\r", .no_session = true }));
+    try Case.contains(blocked, "visible fixture");
+    try Case.absent(blocked, target);
+    try std.testing.expectEqualStrings(blocking_profile, try ctx.read("agent/settings.json"));
+    const redirected = try ctx.pi(&.{ "--no-session", "-i" }, .{ .input = "fixture\n/quit\n" });
+    try Case.absent(redirected.stdout, target);
+}
+
 fn assistantOutputPad(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
@@ -1740,6 +1915,32 @@ fn transcriptMotionAliases(ctx: *Case) !void {
     try std.testing.expectEqualStrings(synthetic.written(), try ctx.read(archive));
 }
 
+fn escapeTimeoutEditor(ctx: *Case) !void {
+    // ConPTY can suppress an identical repaint; the raw POSIX fixture
+    // observes the byte boundary without using an arbitrary delay.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+    try ctx.answers(&.{ "lone escape reply", "deliberate alt reply" });
+    const archive = "escape-timeout.jsonl";
+    const out = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "abc" },
+            .{ .wait_for = .{ .saw = "abc" }, .keys = "\x1b" },
+            // Read the fresh repaint after the lone Escape expired, not an
+            // estimated wall-clock sleep before sending the printable byte.
+            .{ .wait_for = .{ .saw = "abc" }, .keys = "b\r" },
+            .{ .wait_for = .prompt, .keys = "one two\x1bbX\r" },
+            .{ .wait_for = .{ .saw = "deliberate alt reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(out, "lone escape reply");
+    try Case.contains(out, "deliberate alt reply");
+    try ctx.expectUsers(archive, &.{ "abcb", "one Xtwo" });
+}
+
 fn transcriptScrollbar(ctx: *Case) !void {
     const source =
         \\{"type":"header","id":"scrollbar-small","cwd":".","tipId":"m2","next_seq":3}
@@ -1819,6 +2020,193 @@ fn stableEditorRebind(ctx: *Case) !void {
     try Case.contains(output, "second chord fixture reply");
     try Case.contains(output, "third chord fixture reply");
     try ctx.expectUsers(archive, &.{ "!first second", "abX!", "onetwo" });
+}
+
+fn confirmedDisplayPolicy(ctx: *Case) !void {
+    const original = "{\"preserve\":{\"n\":9007199254740993},\"terminal\":{\"trueColor\":\"auto\"}}";
+    try ctx.write("agent/settings.json", original);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]bool{ false, true }) |save| {
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .stages = &.{
+                .{ .keys = "/settings\r" },
+                .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[B\r" },
+                .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = if (save) "\x1b[A\r" else "\r" },
+                .{ .wait_for = .{ .saw = if (save) "Saved to your user profile for future starts." else "Profile unchanged." }, .keys = "/quit\r" },
+            },
+        }));
+        const persisted = try ctx.read("agent/settings.json");
+        if (!save) {
+            try Case.contains(output, "Profile unchanged.");
+            try std.testing.expectEqualStrings(original, persisted);
+        } else {
+            try Case.contains(output, "Saved to your user profile for future starts.");
+            const snapshot = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, persisted, .{ .parse_numbers = false });
+            try std.testing.expect(snapshot.object.get("collapseChangelog").?.bool);
+            try std.testing.expectEqualStrings("9007199254740993", snapshot.object.get("preserve").?.object.get("n").?.number_string);
+            try std.testing.expectEqualStrings("auto", snapshot.object.get("terminal").?.object.get("trueColor").?.string);
+        }
+    }
+}
+
+fn confirmedStartupChoice(ctx: *Case) !void {
+    const start = "{\"defaultProvider\":\"mock\",\"defaultThinkingLevel\":\"low\",\"untouched\":true}";
+    try ctx.write("agent/settings.json", start);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]bool{ false, true }) |save| {
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--thinking", "high" },
+            .stages = &.{
+                .{ .keys = "/settings\r" },
+                .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Save startup thinking guidance: high?" }, .keys = if (save) "\x1b[A\r" else "\r" },
+                .{ .wait_for = .{ .saw = if (save) "Startup choice saved to your user profile." else "Profile unchanged." }, .keys = "/quit\r" },
+            },
+        }));
+        const current = try ctx.read("agent/settings.json");
+        if (!save) {
+            try Case.contains(output, "Profile unchanged.");
+            try std.testing.expectEqualStrings(start, current);
+        } else {
+            try Case.contains(output, "Startup choice saved to your user profile.");
+            const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, current, .{});
+            try std.testing.expectEqualStrings("high", file.object.get("defaultThinkingLevel").?.string);
+            try std.testing.expectEqualStrings("mock", file.object.get("defaultProvider").?.string);
+            try std.testing.expect(file.object.get("untouched").?.bool);
+        }
+    }
+}
+
+fn modelStartupSaveKeys(ctx: *Case) !void {
+    const original = "{\"defaultProvider\":\"openai\",\"unchanged\":true}";
+    try ctx.write("agent/settings.json", original);
+    try ctx.write("agent/keybindings.json", "{\"app.models.save\":\"f8\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const Loopback = @import("loopback.zig");
+    var fixture: Loopback = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .fixture_url = endpoint,
+        .no_session = true,
+        .flags = &.{ "--model", "gpt-4o", "--models", "gpt-4o:high,gpt-4o-mini:low" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/model\r" },
+            .{ .wait_for = .{ .saw = "f8 review startup save" }, .keys = "gpt-4o-mini" },
+            .{ .wait_for = .{ .saw = "Filter: gpt-4o-mini" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "Save model openai/gpt-4o-mini as a startup default?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/scoped-models\r" },
+            .{ .wait_for = .{ .saw = "f8 review startup save" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "Save an ordered startup cycle of 2 openai models?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "model=gpt-4o provider=openai" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "model=gpt-4o provider=openai");
+    try std.testing.expectEqual(@as(usize, 0), (try fixture.finish()).len);
+    const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    try std.testing.expect(file.object.get("unchanged").?.bool);
+    try std.testing.expectEqualStrings("openai", file.object.get("defaultProvider").?.string);
+    try std.testing.expectEqualStrings("gpt-4o-mini", file.object.get("defaultModel").?.string);
+    const scope = file.object.get("enabledModels").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), scope.len);
+    try std.testing.expectEqualStrings("gpt-4o:high", scope[0].string);
+    try std.testing.expectEqualStrings("gpt-4o-mini:low", scope[1].string);
+}
+
+fn thinkingStartupSaveKeys(ctx: *Case) !void {
+    const initial = "{\"defaultThinkingLevel\":\"low\"}";
+    try ctx.write("agent/settings.json", initial);
+    try ctx.write("agent/keybindings.json", "{\"app.thinking.save\":\"f6\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]bool{ false, true }) |save| {
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--thinking", "high" },
+            .stages = &.{
+                .{ .keys = "/thinking\r" },
+                .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "Thinking (prompt guidance): high" }, .keys = "/thinking\r" },
+                .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "\x1b[17~" },
+                .{ .wait_for = .{ .saw = "Save startup thinking guidance: high?" }, .keys = if (save) "\x1b[A\r" else "\r" },
+                .{ .wait_for = .{ .saw = if (save) "Startup choice saved to your user profile." else "Profile unchanged." }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, "Thinking (prompt guidance): high");
+        const current = try ctx.read("agent/settings.json");
+        if (!save) try std.testing.expectEqualStrings(initial, current) else {
+            const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, current, .{});
+            try std.testing.expectEqualStrings("high", file.object.get("defaultThinkingLevel").?.string);
+        }
+    }
+}
+
+fn profileKeymap(ctx: *Case) !void {
+    try ctx.write("agent/keybindings.json", "{\"tui.editor.cursorLeft\":[]}");
+    try ctx.write(".pi/keybindings.json", "{\"tui.editor.cursorLeft\":\"right\"}");
+    try ctx.write("explicit-keymap.json", "{}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]struct { archive: []const u8, flags: []const []const u8, expected: []const u8 }{
+        .{ .archive = "profile-keys.jsonl", .flags = &.{"--approve"}, .expected = "ab!" },
+        .{ .archive = "explicit-keys.jsonl", .flags = &.{ "--approve", "--keybindings", "explicit-keymap.json" }, .expected = "a!b" },
+    }) |item| {
+        try ctx.answers(&.{"keymap profile fixture reply"});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = item.archive,
+            .flags = item.flags,
+            .stages = &.{
+                .{ .keys = "ab\x1b[D!\r" },
+                .{ .wait_for = .{ .saw = "keymap profile fixture reply" }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, "keymap profile fixture reply");
+        try ctx.expectUsers(item.archive, &.{item.expected});
+    }
+}
+
+fn scopedTranscriptWheel(ctx: *Case) !void {
+    const archive = "wheel-only-active.jsonl";
+    const history =
+        \\{"type":"header","id":"wheel-receipt","cwd":".","tipId":"m6","next_seq":7}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"oldest entry"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"second entry"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"third entry"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"fourth entry"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"user","content":"fifth entry"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"assistant","content":"latest entry"}
+        \\
+    ;
+    try ctx.write(archive, history);
+    try ctx.write("agent/settings.json", "{\"fullscreenWheelScrollLines\":2,\"collapseChangelog\":true}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = "[1/6] Filter:" }, .keys = "\x1b[<65;18;4M" },
+            .{ .wait_for = .{ .saw = "[3/6] Filter:" }, .keys = "\x1b[1;5H" },
+            .{ .wait_for = .{ .saw = "[1/6] Filter:" }, .keys = "\x1b[<73;18;4M" },
+            .{ .wait_for = .{ .saw = "[6/6] Filter:" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[m1] user excerpt:" }, .keys = "/changelog\r" },
+            .{ .wait_for = .{ .saw = "pi-zig releases:" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "oldest entry");
+    try Case.absent(output, "pi-zig changelog (summary):");
+    try std.testing.expectEqualStrings(history, try ctx.read(archive));
 }
 
 fn transcriptSearchEntry(ctx: *Case) !void {

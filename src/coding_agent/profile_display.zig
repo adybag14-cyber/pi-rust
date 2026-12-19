@@ -1,0 +1,408 @@
+//! Explicitly confirmed startup choices for the owner-selected profile.
+//! No choice can write credentials, an endpoint, tools or trust, or switch providers.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const models = @import("models.zig");
+const resources = @import("resources.zig");
+const ScopeEntry = @import("live_state.zig").ScopeEntry;
+const max_bytes = 1024 * 1024;
+
+pub const Field = enum {
+    quiet_startup,
+    terminal_mode,
+    hardware_cursor,
+    scrollbar,
+    wheel,
+    clear_tail,
+    color,
+    progress,
+    exit_output,
+    completion_rows,
+    editor_padding,
+    double_escape,
+    collapse_changelog,
+};
+
+pub const Choice = struct {
+    label: []const u8,
+    value: ?Value,
+};
+
+const Spec = struct {
+    label: []const u8,
+    key: []const u8,
+    terminal: bool = false,
+    choices: []const Choice,
+};
+
+const on_off = [_]Choice{
+    .{ .label = "Off", .value = .{ .bool = false } },
+    .{ .label = "On", .value = .{ .bool = true } },
+    .{ .label = "Use defaults", .value = null },
+};
+
+fn text(label: []const u8, value: []const u8) Choice {
+    return .{ .label = label, .value = .{ .string = value } };
+}
+
+fn number(comptime label: []const u8, value: i64) Choice {
+    return .{ .label = label, .value = .{ .integer = value } };
+}
+
+const inherit: Choice = .{ .label = "Use defaults", .value = null };
+
+pub fn spec(field: Field) Spec {
+    return switch (field) {
+        .quiet_startup => .{ .label = "Startup detail", .key = "quietStartup", .choices = &.{ .{ .label = "Full", .value = .{ .bool = false } }, text("Header only", "header"), .{ .label = "Quiet", .value = .{ .bool = true } }, inherit } },
+        .terminal_mode => .{ .label = "Startup terminal mode", .key = "tuiMode", .choices = &.{ text("Regular", "regular"), text("Fullscreen", "fullscreen"), inherit } },
+        .hardware_cursor => .{ .label = "Terminal cursor", .key = "showHardwareCursor", .choices = &.{ .{ .label = "Software caret", .value = .{ .bool = false } }, .{ .label = "Hardware cursor", .value = .{ .bool = true } }, inherit } },
+        .scrollbar => .{ .label = "Transcript scrollbar", .key = "fullscreenScrollbar", .choices = &.{ text("Automatic", "auto"), text("Always", "always"), text("Hidden", "hidden"), inherit } },
+        .wheel => .{ .label = "Transcript mouse wheel", .key = "fullscreenWheelScrollLines", .choices = &.{ inherit, text("Automatic", "auto"), number("One row", 1), number("Three rows", 3), number("Six rows", 6) } },
+        .clear_tail => .{ .label = "Clear shrinking fullscreen drafts", .key = "clearOnShrink", .terminal = true, .choices = &on_off },
+        .color => .{ .label = "Terminal true color", .key = "trueColor", .terminal = true, .choices = &.{ inherit, .{ .label = "Enable", .value = .{ .bool = true } }, .{ .label = "Disable", .value = .{ .bool = false } } } },
+        .progress => .{ .label = "Terminal progress indication", .key = "showTerminalProgress", .terminal = true, .choices = &on_off },
+        .exit_output => .{ .label = "Fullscreen exit output", .key = "fullscreenExitOutput", .choices = &.{ inherit, text("Resume hint", "resume-hint"), text("Print active transcript to normal scrollback", "transcript") } },
+        .completion_rows => .{ .label = "Completion list rows", .key = "autocompleteMaxVisible", .choices = &.{ inherit, number("Four", 4), number("Six", 6), number("Eight", 8) } },
+        .editor_padding => .{ .label = "Editor horizontal padding", .key = "editorPaddingX", .choices = &.{ inherit, number("None", 0), number("One column", 1), number("Two columns", 2), number("Three columns", 3) } },
+        .double_escape => .{ .label = "Empty draft, double Escape", .key = "doubleEscapeAction", .choices = &.{ inherit, text("None", "none"), text("Session tree", "tree"), text("Fork picker", "fork") } },
+        .collapse_changelog => .{ .label = "Condensed changelog", .key = "collapseChangelog", .choices = &on_off },
+    };
+}
+
+pub const StartupChoice = union(enum) {
+    model: []const u8,
+    scope: []const ScopeEntry,
+    thinking: []const u8,
+};
+
+pub const Snapshot = struct {
+    path: []const u8,
+    original: ?[]const u8,
+
+    pub fn open(a: Allocator, io: Io, profile_dir: []const u8) !Snapshot {
+        const path = try std.fs.path.join(a, &.{ profile_dir, "settings.json" });
+        return .{ .path = path, .original = try read(a, io, path) };
+    }
+
+    /// The caller supplies an explicit confirmed choice. Do not overwrite a
+    /// profile if it changed since the menu opened, or if it has an invalid shape.
+    pub fn save(self: Snapshot, a: Allocator, io: Io, field: Field, selection: usize) !bool {
+        const details = spec(field);
+        if (selection >= details.choices.len) return error.InvalidProfileDisplayChoice;
+        const value = details.choices[selection].value;
+        var document = try parse(a, self.original orelse "{}");
+        var object = &document.object;
+        if (details.terminal) {
+            if (object.getPtr("terminal")) |node| {
+                if (node.* != .object) return error.InvalidProfileDisplaySection;
+                object = &node.object;
+            } else {
+                if (value == null) return false;
+                const entry = try object.getOrPut(a, "terminal");
+                entry.value_ptr.* = .{ .object = .empty };
+                object = &entry.value_ptr.object;
+            }
+        }
+        if (value) |replacement| {
+            if (object.get(details.key)) |prior| {
+                if (equal(prior, replacement)) return false;
+            }
+            try object.put(a, details.key, replacement);
+        } else if (!object.orderedRemove(details.key)) return false;
+
+        return self.writeDocument(io, a, document);
+    }
+
+    /// Model and scope defaults are exact IDs from the current catalog. They
+    /// never persist an override to the user's already pinned provider.
+    pub fn saveStartup(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, choice: StartupChoice) !bool {
+        var document = try parse(a, self.original orelse "{}");
+        const object = &document.object;
+        const key: []const u8 = switch (choice) {
+            .model => "defaultModel",
+            .scope => "enabledModels",
+            .thinking => "defaultThinkingLevel",
+        };
+        if (choice != .thinking) {
+            const pinned = object.get("defaultProvider") orelse object.get("provider") orelse return error.ProfileProviderNotPinned;
+            if (pinned != .string or !std.mem.eql(u8, pinned.string, provider))
+                return error.ProfileProviderNotPinned;
+        }
+        const replacement: Value = switch (choice) {
+            .model => |id| value: {
+                try checkModel(available, provider, id);
+                break :value .{ .string = id };
+            },
+            .thinking => |level| .{ .string = try resources.thinkingLevel(level) },
+            .scope => |entries| value: {
+                if (entries.len == 0 or entries.len > 256) return error.InvalidStartupScope;
+                const patterns = try a.alloc([]const u8, entries.len);
+                var list = std.json.Array.init(a);
+                for (patterns, entries) |*pattern, entry| {
+                    try checkModel(available, provider, entry.modelId);
+                    pattern.* = if (entry.thinkingLevel) |level|
+                        try std.fmt.allocPrint(a, "{s}:{s}", .{ entry.modelId, try resources.thinkingLevel(level) })
+                    else
+                        entry.modelId;
+                    try list.append(.{ .string = pattern.* });
+                }
+                // Compare with the real startup resolver. Never turn a
+                // selected literal model into a different or wider pattern.
+                const chosen = models.scope(a, available, patterns) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidStartupScope,
+                };
+                if (chosen.len != entries.len) return error.InvalidStartupScope;
+                for (chosen, entries) |actual, requested| {
+                    if (!std.mem.eql(u8, actual.model.id, requested.modelId) or
+                        !std.mem.eql(u8, actual.model.provider, provider) or
+                        !std.mem.eql(u8, actual.thinking orelse "", requested.thinkingLevel orelse ""))
+                        return error.InvalidStartupScope;
+                }
+                break :value .{ .array = list };
+            },
+        };
+        if (object.get(key)) |prior| if (equal(prior, replacement)) return false;
+        try object.put(a, key, replacement);
+        return self.writeDocument(io, a, document);
+    }
+
+    fn writeDocument(self: Snapshot, io: Io, a: Allocator, document: Value) !bool {
+        const encoded = try std.json.Stringify.valueAlloc(a, document, .{ .whitespace = .indent_2 });
+        const bom = "\xef\xbb\xbf";
+        const preserve_bom = self.original != null and std.mem.startsWith(u8, self.original.?, bom);
+        const offset: usize = if (preserve_bom) bom.len else 0;
+        if (encoded.len + offset >= max_bytes) return error.ProfileDisplayFileTooLarge;
+        var out = try Io.Dir.cwd().createFileAtomic(io, self.path, .{
+            .make_path = true,
+            .replace = self.original != null,
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+        });
+        defer out.deinit(io);
+        if (preserve_bom) try out.file.writePositionalAll(io, bom, 0);
+        try out.file.writePositionalAll(io, encoded, offset);
+        try out.file.writePositionalAll(io, "\n", offset + encoded.len);
+        try out.file.sync(io);
+        if (self.original) |original| {
+            const current = try read(a, io, self.path) orelse return error.ProfileDisplayFileChanged;
+            if (!std.mem.eql(u8, original, current)) return error.ProfileDisplayFileChanged;
+            try out.replace(io);
+        } else try out.link(io);
+        return true;
+    }
+};
+
+fn checkModel(available: []const models.Model, provider: []const u8, id: []const u8) !void {
+    try models.validateId(id);
+    // Compose only from the selected provider's existing in-memory catalog.
+    const model = models.find(available, id) orelse return error.UnknownModel;
+    if (!std.mem.eql(u8, model.provider, provider)) return error.ProfileProviderNotPinned;
+}
+
+fn stringArrayEqual(a: []const Value, b: []const Value) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |lhs, rhs| {
+        if (lhs != .string or rhs != .string or !std.mem.eql(u8, lhs.string, rhs.string)) return false;
+    }
+    return true;
+}
+
+fn equal(a: Value, b: Value) bool {
+    return switch (a) {
+        .bool => b == .bool and a.bool == b.bool,
+        .integer => b == .integer and a.integer == b.integer,
+        .number_string => b == .integer and (std.fmt.parseInt(i64, a.number_string, 10) catch return false) == b.integer,
+        .string => b == .string and std.mem.eql(u8, a.string, b.string),
+        .array => b == .array and stringArrayEqual(a.array.items, b.array.items),
+        else => false,
+    };
+}
+
+fn parse(a: Allocator, bytes: []const u8) !Value {
+    const bom = "\xef\xbb\xbf";
+    const json = if (std.mem.startsWith(u8, bytes, bom)) bytes[bom.len..] else bytes;
+    const value = try std.json.parseFromSliceLeaky(Value, a, json, .{ .parse_numbers = false });
+    if (value != .object) return error.InvalidProfileDisplayFile;
+    return value;
+}
+
+fn read(a: Allocator, io: Io, path: []const u8) !?[]const u8 {
+    const dir = Io.Dir.cwd();
+    const named = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (named.kind != .file or named.size > max_bytes) return error.InvalidProfileDisplayFile;
+    const handle = try dir.openFile(io, path, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false });
+    const target = @import("builtin");
+    const version = target.zig_version;
+    const file = if (comptime target.os.tag == .windows and version.major == 0 and version.minor == 16 and version.patch == 0) mode: {
+        var adjusted = handle;
+        adjusted.flags.nonblocking = true;
+        break :mode adjusted;
+    } else handle;
+    defer file.close(io);
+    const opened = try file.stat(io);
+    if (opened.kind != .file or opened.inode != named.inode or opened.size != named.size) return error.InvalidProfileDisplayFile;
+    var bytes: [4096]u8 = undefined;
+    var reader: Io.File.Reader = .init(file, io, &bytes);
+    const data = try reader.interface.allocRemaining(a, .limited(max_bytes));
+    const after = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (after.kind != .file or after.inode != opened.inode or after.size != opened.size or data.len != after.size)
+        return error.ProfileDisplayFileChanged;
+    return data;
+}
+
+test "presentation saving changes one leaf, retains unknown metadata and refuses a stale snapshot" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"unknown\":{\"keep\":9007199254740993},\"terminal\":{\"trueColor\":\"auto\"}}" });
+    const first = try Snapshot.open(a, io, root);
+    try t.expect(try first.save(a, io, .progress, 1));
+    const green = try Snapshot.open(a, io, root);
+    const value = try parse(a, green.original.?);
+    try t.expectEqualStrings("9007199254740993", value.object.get("unknown").?.object.get("keep").?.number_string);
+    const terminal = value.object.get("terminal").?.object;
+    try t.expectEqualStrings("auto", terminal.get("trueColor").?.string);
+    try t.expect(terminal.get("showTerminalProgress").?.bool);
+    try t.expect(!(try green.save(a, io, .progress, 1)));
+    try t.expectError(error.ProfileDisplayFileChanged, first.save(a, io, .collapse_changelog, 1));
+    try t.expect(try green.save(a, io, .progress, 2));
+    const removed = try parse(a, (try Snapshot.open(a, io, root)).original.?);
+    try t.expect(removed.object.get("terminal").?.object.get("showTerminalProgress") == null);
+}
+
+test "presentation saving creates only the explicit profile and rejects malformed or foreign-shaped data" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const empty = try Snapshot.open(a, io, root);
+    try t.expect(empty.original == null);
+    try t.expect(!(try empty.save(a, io, .progress, 2)));
+    try t.expect(try empty.save(a, io, .editor_padding, 2));
+    const value = try parse(a, (try Snapshot.open(a, io, root)).original.?);
+    try t.expectEqualStrings("1", value.object.get("editorPaddingX").?.number_string);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"terminal\":true,\"safe\":4}" });
+    const invalid = try Snapshot.open(a, io, root);
+    try t.expectError(error.InvalidProfileDisplaySection, invalid.save(a, io, .progress, 1));
+    try t.expectEqualStrings(invalid.original.?, (try Snapshot.open(a, io, root)).original.?);
+}
+
+test "confirmed display choices round trip through the actual startup settings reader" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const bom = "\xef\xbb\xbf";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = bom ++ "{}" });
+    for ([_]struct { Field, usize }{
+        .{ .quiet_startup, 2 },
+        .{ .terminal_mode, 1 },
+        .{ .hardware_cursor, 0 },
+        .{ .scrollbar, 1 },
+        .{ .wheel, 4 },
+        .{ .clear_tail, 1 },
+        .{ .color, 1 },
+        .{ .progress, 1 },
+        .{ .exit_output, 2 },
+        .{ .completion_rows, 3 },
+        .{ .editor_padding, 4 },
+        .{ .double_escape, 2 },
+        .{ .collapse_changelog, 1 },
+    }) |pair| {
+        try t.expect(try (try Snapshot.open(a, io, root)).save(a, io, pair[0], pair[1]));
+    }
+    const persisted = (try Snapshot.open(a, io, root)).original.?;
+    try t.expect(std.mem.startsWith(u8, persisted, bom));
+    var settings = try config.parse(a, persisted);
+    defer settings.deinit(a);
+    try t.expectEqual(config.QuietStartup.quiet, settings.quiet_startup);
+    try t.expect(settings.tui_mode == .fullscreen);
+    try t.expect(!settings.show_hardware_cursor);
+    try t.expect(settings.transcript_scrollbar == .always);
+    try t.expectEqual(@as(u8, 6), settings.transcript_wheel.?.lines);
+    try t.expectEqual(@as(?bool, true), settings.terminal_clear_on_shrink);
+    try t.expectEqual(@as(?bool, true), settings.true_color);
+    try t.expect(settings.terminal_progress);
+    try t.expectEqual(config.FullscreenExitOutput.transcript, settings.fullscreen_exit_output);
+    try t.expectEqual(@as(usize, 8), settings.autocomplete_max_visible);
+    try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
+    try t.expect(settings.double_escape == .tree);
+    try t.expect(settings.collapse_changelog);
+}
+
+test "startup choices store an exact ordered scope without changing the provider or settings boundaries" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const catalog: []const models.Model = &.{
+        .{ .provider = "mock", .id = "mock-alpha", .name = "Alpha" },
+        .{ .provider = "mock", .id = "mock-beta", .name = "Beta" },
+        .{ .provider = "mock", .id = "mock-gamma:high", .name = "Gamma literal" },
+    };
+    const initial = "{\"defaultProvider\":\"mock\",\"defaultTools\":[\"read\"],\"unknown\":{\"n\":9007199254740993}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = initial });
+    const before = try Snapshot.open(a, io, root);
+    try t.expectError(error.ProfileProviderNotPinned, before.saveStartup(a, io, "unknown", catalog, .{ .model = "mock-beta" }));
+    try t.expectError(error.UnknownModel, before.saveStartup(a, io, "mock", catalog, .{ .model = "not-listed" }));
+    try t.expectError(error.InvalidModel, before.saveStartup(a, io, "mock", catalog, .{ .model = "mock-*" }));
+    try t.expectError(error.InvalidStartupScope, before.saveStartup(a, io, "mock", catalog, .{ .scope = &.{} }));
+    try t.expectError(error.InvalidStartupScope, before.saveStartup(a, io, "mock", catalog, .{ .scope = &.{
+        .{ .modelId = "mock-alpha" }, .{ .modelId = "mock-alpha" },
+    } }));
+    try t.expectError(error.InvalidStartupScope, before.saveStartup(a, io, "mock", catalog, .{ .scope = &.{
+        .{ .modelId = "mock-gamma:high" },
+    } }));
+    try t.expectEqualStrings(initial, (try Snapshot.open(a, io, root)).original.?);
+    try t.expect(try before.saveStartup(a, io, "mock", catalog, .{ .model = "mock-beta" }));
+    const ordered: []const ScopeEntry = &.{
+        .{ .modelId = "mock-beta", .thinkingLevel = "medium" },
+        .{ .modelId = "mock-alpha", .thinkingLevel = "off" },
+    };
+    try t.expectError(error.ProfileDisplayFileChanged, before.saveStartup(a, io, "mock", catalog, .{ .scope = ordered }));
+    try t.expect(try (try Snapshot.open(a, io, root)).saveStartup(a, io, "mock", catalog, .{ .scope = ordered }));
+    const current = try Snapshot.open(a, io, root);
+    try t.expect(!(try current.saveStartup(a, io, "mock", catalog, .{ .scope = ordered })));
+    const saved = current.original.?;
+    var settings = try config.parse(a, saved);
+    defer settings.deinit(a);
+    try t.expectEqualStrings("mock", settings.provider.?);
+    try t.expectEqualStrings("mock-beta", settings.model.?);
+    try t.expectEqualStrings("read", settings.tools.?[0]);
+    const parsed = try models.scope(a, catalog, settings.enabled_models);
+    try t.expectEqual(@as(usize, 2), parsed.len);
+    try t.expectEqualStrings("mock-beta", parsed[0].model.id);
+    try t.expectEqualStrings("medium", parsed[0].thinking.?);
+    try t.expectEqualStrings("mock-alpha", parsed[1].model.id);
+    try t.expectEqualStrings("off", parsed[1].thinking.?);
+    const doc = try parse(a, saved);
+    try t.expectEqualStrings("9007199254740993", doc.object.get("unknown").?.object.get("n").?.number_string);
+}
