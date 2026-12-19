@@ -39,6 +39,22 @@ pub fn main(init: std.process.Init) !void {
     if (lexical_header.front_matter != .closed or !lexical_header.declared_description or
         !lexical_header.declared_argument_hint or lexical_header.manual_only)
         return error.PromptMetadataMismatch;
+    const manifest_before =
+        \\{"name":"local-fixture","scripts":{"prepare":"not-run"},
+        \\ "pi":{"prompts":["prompts/one.md","prompts/old.md","prompts/*.md"]}}
+    ;
+    const manifest_after =
+        \\{"name":"local-fixture","scripts":{"prepare":"also-not-run"},
+        \\ "pi":{"prompts":["prompts/one.md","prompts/new.md"]}}
+    ;
+    const package_files = try pi.sdk_inspection.reviewPackageFileInventory(a, manifest_before, .prompts, &.{"prompts/one.md"});
+    if (package_files.mode != .explicit_selectors or package_files.literal_hits != 1 or
+        package_files.literal_misses != 1 or package_files.selectors.indeterminate != 1)
+        return error.PackageInventoryReviewMismatch;
+    const package_change = try pi.sdk_inspection.reviewPackageManifestChange(a, manifest_before, manifest_after);
+    if (package_change.identity != .unchanged or !package_change.scripts_changed or
+        package_change.prompts.added_literals != 1 or package_change.prompts.removed_literals != 1)
+        return error.PackageManifestReviewMismatch;
     // Search isolated metadata before creating a client or a session.
     const inventory = [_]pi.sdk.ModelSearchItem{
         .{ .provider = "mock", .id = "example-draft", .rank = 4 },

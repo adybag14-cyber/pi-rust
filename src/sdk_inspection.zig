@@ -3,7 +3,20 @@
 const std = @import("std");
 const sdk = @import("sdk.zig");
 const markdown = @import("coding_agent/markdown.zig");
+const packages = @import("coding_agent/packages.zig");
 const wire = @import("ai/wire.zig");
+
+/// Counts and coarse changes over callers' explicit package bytes. These
+/// aliases never resolve inventory paths, load or install package contents.
+pub const PackageCategory = packages.Category;
+pub const PackageFileSelectionMode = packages.FileSelectionMode;
+pub const PackageFileSelectorDiagnostics = packages.FileSelectorDiagnostics;
+pub const PackageFileInventoryReview = packages.FileInventoryReview;
+pub const PackageManifestFieldChange = packages.ManifestFieldChange;
+pub const PackageFileSelectorDelta = packages.FileSelectorDelta;
+pub const PackageManifestChangeReview = packages.ManifestChangeReview;
+pub const reviewPackageFileInventory = packages.reviewFileInventory;
+pub const reviewPackageManifestChange = packages.reviewManifestChange;
 
 pub const Interest = enum {
     user_entry,
