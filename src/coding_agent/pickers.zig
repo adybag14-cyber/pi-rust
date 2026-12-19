@@ -158,6 +158,8 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool) !
         .transcript_prompts = user_rows,
         .transcript_scrollbar = ctx.transcript_scrollbar,
         .transcript_search = search,
+        .transcript_wheel = ctx.transcript_wheel,
+        .transcript_wheel_accelerate = ctx.transcript_wheel_accelerate,
     }) orelse return .handled;
     const row = view.rows[index];
     const body = row.text.?;

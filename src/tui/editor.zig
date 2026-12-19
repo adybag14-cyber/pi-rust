@@ -82,6 +82,7 @@ pub const Options = struct {
     live_viewport: bool = false,
     double_escape: DoubleEscapeAction = .none,
     software_caret: bool = false,
+    clear_on_shrink: bool = false,
 
     fn suggestionCapacity(self: Options) usize {
         if (self.rows < 8 or self.columns < 12) return 0;
@@ -640,11 +641,12 @@ const Frame = struct {
 
     fn drawVisual(self: *Frame, writer: *Io.Writer, buf: *const Buffer, opts: Options, view: visual_rows.View) !void {
         const text = buf.bytes.items;
-        const count = @max(view.len, self.height);
+        const clear_tail = opts.clear_on_shrink and view.len < self.height;
+        const count = if (clear_tail) view.len + 1 else @max(view.len, self.height);
         for (0..count) |index| {
             if (index != 0) try writer.writeAll("\r\n");
             if (index >= view.len) {
-                try writer.writeAll("\r\x1b[2K");
+                try writer.writeAll(if (clear_tail) "\r\x1b[J" else "\r\x1b[2K");
                 continue;
             }
             if (index == view.selected) continue;
@@ -670,11 +672,12 @@ const Frame = struct {
         const visible = @min(matches, slots);
         const first_match = if (visible == 0) 0 else @min(buf.selected -| 1, matches -| visible);
         const height = 1 + visible;
-        const total = @max(height, self.height);
+        const clear_tail = opts.clear_on_shrink and height < self.height;
+        const total = if (clear_tail) height + 1 else @max(height, self.height);
         for (1..total) |index| {
             try writer.writeAll("\r\n");
             if (index >= height) {
-                try writer.writeAll("\r\x1b[2K");
+                try writer.writeAll(if (clear_tail) "\r\x1b[J" else "\r\x1b[2K");
                 continue;
             }
             const match = first_match + index - 1;
@@ -747,6 +750,10 @@ fn csiEditorKey(key: []const u8, comptime prefix: []const u8) bool {
 }
 
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
+    return escapeWithWheel(reader, shortcut, null);
+}
+
+pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@import("wheel.zig").Motion) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
         '\r', '\n' => {
@@ -794,6 +801,10 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (byte.* < 0x20 or byte.* > 0x7e) return error.InvalidInput;
         if (byte.* < 0x40) continue;
         const key = sequence[0 .. i + 1];
+        if (initial == '[' and key[0] == '<') {
+            if (motion) |wheel| wheel.* = @import("wheel.zig").parse(key);
+            return .ignore;
+        }
         shortcut.* = keys.Key.editorSequence(key, initial == '[');
         if (eq(key, "A")) return .older;
         if (eq(key, "B")) return .newer;
@@ -1106,6 +1117,29 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
     }
+}
+
+test "explicit tail erase only starts on the first obsolete row of the owned frame" {
+    const t = std.testing;
+    var buf: Buffer = .{};
+    defer buf.deinit(t.allocator);
+    try buf.insert(t.allocator, "exact draft marker", 64);
+    const opts = Options{ .history = &.{}, .commands = &.{} };
+    var old_storage: [1024]u8 = undefined;
+    var new_storage: [1024]u8 = undefined;
+    var old = Io.Writer.fixed(&old_storage);
+    var configured = Io.Writer.fixed(&new_storage);
+    var frame_old = Frame{ .height = 4 };
+    var frame_new = frame_old;
+    var profile = opts;
+    profile.clear_on_shrink = true;
+    try frame_old.draw(&old, &buf, opts, false);
+    try frame_new.draw(&configured, &buf, profile, false);
+    try t.expect(std.mem.indexOf(u8, old.buffered(), "\x1b[J") == null);
+    try t.expect(std.mem.startsWith(u8, configured.buffered(), "\r\n\r\x1b[J\x1b[1A"));
+    try t.expect(std.mem.indexOf(u8, configured.buffered(), "exact draft marker") != null);
+    try t.expectEqual(frame_old.height, frame_new.height);
+    try t.expectEqualStrings("exact draft marker", buf.bytes.items);
 }
 
 test "stable editor keymaps reassign native chords before any editing side effects" {

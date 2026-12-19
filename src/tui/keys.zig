@@ -16,6 +16,13 @@ pub const Key = enum {
     @"shift+tab",
     @"ctrl+shift+p",
     @"ctrl+shift+f",
+    @"ctrl+shift+g",
+    @"ctrl+up",
+    @"ctrl+down",
+    @"ctrl+shift+up",
+    @"ctrl+shift+down",
+    @"ctrl+home",
+    @"ctrl+end",
     f1,
     f2,
     f3,
@@ -115,6 +122,10 @@ pub const Key = enum {
             .{ "3;2~", .@"shift+delete" },  .{ "3;3~", .@"alt+delete" },
             .{ "5;5~", .@"ctrl+pageUp" },   .{ "5^", .@"ctrl+pageUp" },
             .{ "6;5~", .@"ctrl+pageDown" }, .{ "6^", .@"ctrl+pageDown" },
+            .{ "1;5A", .@"ctrl+up" }, .{ "1;5B", .@"ctrl+down" },
+            .{ "1;6A", .@"ctrl+shift+up" }, .{ "1;6B", .@"ctrl+shift+down" },
+            .{ "1;5H", .@"ctrl+home" }, .{ "1;5~", .@"ctrl+home" },
+            .{ "1;5F", .@"ctrl+end" }, .{ "4;5~", .@"ctrl+end" },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -129,7 +140,8 @@ pub const Key = enum {
             .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
             .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
             .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
-            .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
+            .{ "102;6", .@"ctrl+shift+f" }, .{ "70;6", .@"ctrl+shift+f" },
+            .{ "103;6", .@"ctrl+shift+g" }, .{ "71;6", .@"ctrl+shift+g" },
             .{ "45;5", .@"ctrl+-" },           .{ "93;5", .@"ctrl+]" },
             .{ "93;7", .@"ctrl+alt+]" },
         }) |pair| {
@@ -271,6 +283,10 @@ pub const Key = enum {
         if (std.mem.eql(u8, name, "shift+ctrl+p")) return .@"ctrl+shift+p";
         if (std.mem.eql(u8, name, "shift+ctrl+o")) return .@"ctrl+shift+o";
         if (std.mem.eql(u8, name, "alt+ctrl+]")) return .@"ctrl+alt+]";
+        if (std.mem.eql(u8, name, "shift+ctrl+f")) return .@"ctrl+shift+f";
+        if (std.mem.eql(u8, name, "shift+ctrl+g")) return .@"ctrl+shift+g";
+        if (std.mem.eql(u8, name, "shift+ctrl+up")) return .@"ctrl+shift+up";
+        if (std.mem.eql(u8, name, "shift+ctrl+down")) return .@"ctrl+shift+down";
         return std.meta.stringToEnum(Key, name) orelse error.UnknownEditorKey;
     }
 };
@@ -558,6 +574,19 @@ const transcript_defaults: TranscriptMap = blk: {
     var values: TranscriptMap = @splat(null);
     const search_key: Key = if (@import("builtin").os.tag == .windows) .@"ctrl+f" else .@"ctrl+shift+f";
     values[@intFromEnum(search_key)] = .@"tui.altScreen.search";
+    values[@intFromEnum(Key.pageUp)] = .@"tui.altScreen.pageUp";
+    values[@intFromEnum(Key.pageDown)] = .@"tui.altScreen.pageDown";
+    values[@intFromEnum(Key.@"ctrl+up")] = .@"tui.altScreen.previousPrompt";
+    values[@intFromEnum(Key.@"ctrl+down")] = .@"tui.altScreen.nextPrompt";
+    if (@import("builtin").os.tag != .windows) {
+        values[@intFromEnum(Key.@"ctrl+shift+up")] = .@"tui.altScreen.previousPrompt";
+        values[@intFromEnum(Key.@"ctrl+shift+down")] = .@"tui.altScreen.nextPrompt";
+    }
+    values[@intFromEnum(Key.@"ctrl+home")] = .@"tui.altScreen.top";
+    values[@intFromEnum(Key.@"ctrl+end")] = .@"tui.altScreen.bottom";
+    values[@intFromEnum(Key.@"ctrl+g")] = .@"tui.altScreen.searchNext";
+    values[@intFromEnum(Key.@"ctrl+shift+g")] = .@"tui.altScreen.searchPrevious";
+    values[@intFromEnum(Key.@"shift+enter")] = .@"tui.altScreen.searchPrevious";
     break :blk values;
 };
 
@@ -566,6 +595,10 @@ pub const TranscriptBindings = struct {
 
     pub fn get(self: TranscriptBindings, key: Key) ?TranscriptMotion {
         return self.values[@intFromEnum(key)];
+    }
+
+    pub fn ownsDefault(key: Key) bool {
+        return transcript_defaults[@intFromEnum(key)] != null;
     }
 };
 
@@ -767,6 +800,9 @@ pub const Bindings = struct {
                 if (transcript) |movement| {
                     switch (key) {
                         .@"ctrl+f", .@"ctrl+shift+f" => if (movement != .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
+                        .pageUp, .pageDown, .@"ctrl+up", .@"ctrl+down", .@"ctrl+shift+up", .@"ctrl+shift+down",
+                        .@"ctrl+home", .@"ctrl+end", .@"ctrl+g", .@"ctrl+shift+g", .@"shift+enter",
+                        => if (movement == .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
                         .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                         else => return error.UnknownTranscriptMotionKey,
                     }
@@ -1051,6 +1087,27 @@ test "draft clear and empty editor exit aliases keep physical controls reserved"
     try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.clear\":\"f9\",\"app.exit\":\"f9\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.exit\":\"ctrl+c\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.clear\":\"ctrl+d\"}"));
+}
+
+test "transcript viewport defaults can be disabled or reassigned without becoming editor actions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults_only = try Bindings.parse(a, "{}");
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.top", defaults_only.transcript_moves.get(Key.editorSequence("1;5H", true).?).?);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.previousPrompt", defaults_only.transcript_moves.get(Key.editorSequence("1;5A", true).?).?);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.searchNext", defaults_only.transcript_moves.get(Key.editorControl(7).?).?);
+    const changed = try Bindings.parse(a,
+        \\{"tui.altScreen.pageUp":[],"tui.altScreen.top":"f2","tui.altScreen.searchNext":"ctrl+shift+g"}
+    );
+    try t.expect(changed.transcript_moves.get(.pageUp) == null);
+    try t.expect(TranscriptBindings.ownsDefault(.pageUp));
+    try t.expect(changed.transcript_moves.get(.@"ctrl+home") == null);
+    try t.expect(changed.transcript_moves.get(.@"ctrl+g") == null);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.searchNext", changed.transcript_moves.get(.@"ctrl+shift+g").?);
+    try t.expect(changed.lookup(.@"ctrl+shift+g") == null and changed.gesture(.@"ctrl+shift+g") == null);
+    try t.expect(Key.editorSequence("103;6:3u", true) == null);
 }
 
 test "stable editor bindings distinguish physical defaults from named overrides" {

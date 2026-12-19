@@ -38,6 +38,9 @@ pub const Settings = struct {
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
+    transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
+    terminal_clear_on_shrink: ?bool = null,
+    collapse_changelog: bool = false,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
@@ -186,12 +189,34 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (visibility != .string) return error.InvalidFullscreenScrollbar;
         s.transcript_scrollbar = std.meta.stringToEnum(@TypeOf(s.transcript_scrollbar), visibility.string) orelse return error.InvalidFullscreenScrollbar;
     }
+    if (profile_deadline) {
+        // Capturing terminal mouse reports and erase-to-end controls belong
+        // to the user's profile; even a trusted project cannot turn them on.
+        if (obj.get("fullscreenWheelScrollLines")) |value| {
+            s.transcript_wheel = switch (value) {
+                .string => if (std.mem.eql(u8, value.string, "auto")) .auto else return error.InvalidFullscreenWheelLines,
+                .integer => if (value.integer >= 1 and value.integer <= 100)
+                    .{ .lines = @intCast(value.integer) }
+                else
+                    return error.InvalidFullscreenWheelLines,
+                else => return error.InvalidFullscreenWheelLines,
+            };
+        }
+        if (obj.get("collapseChangelog")) |value| {
+            if (value != .bool) return error.InvalidCollapseChangelog;
+            s.collapse_changelog = value.bool;
+        }
+    }
     if (obj.get("showHardwareCursor")) |value| {
         if (value != .bool) return error.InvalidHardwareCursorSetting;
         s.show_hardware_cursor = value.bool;
     }
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
+            if (profile_deadline) if (terminal.object.get("clearOnShrink")) |value| {
+                if (value != .bool) return error.InvalidTerminalClearOnShrink;
+                s.terminal_clear_on_shrink = value.bool;
+            };
             if (terminal.object.get("showTerminalProgress")) |value| {
                 if (value != .bool) return error.InvalidTerminalProgress;
                 s.terminal_progress = value.bool;
@@ -982,6 +1007,36 @@ test "standalone double Escape is explicitly controlled by the user profile" {
     try t.expectEqual(@as(@TypeOf(s.double_escape), .fork), s.double_escape);
     try layer(t.allocator, &s, "{\"doubleEscapeAction\":\"none\"}");
     try t.expectEqual(@as(@TypeOf(s.double_escape), .none), s.double_escape);
+}
+
+test "only profile settings can opt into transcript mouse, tail erase or condensed changelog" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expect(s.transcript_wheel == null and s.terminal_clear_on_shrink == null and !s.collapse_changelog);
+    const local =
+        \\{"fullscreenWheelScrollLines":4,"terminal":{"clearOnShrink":false},"collapseChangelog":true}
+    ;
+    try layer(t.allocator, &s, local);
+    try t.expectEqual(@as(u8, 4), s.transcript_wheel.?.lines);
+    try t.expectEqual(@as(?bool, false), s.terminal_clear_on_shrink);
+    try t.expect(s.collapse_changelog);
+    try layerScoped(t.allocator, &s,
+        \\{"fullscreenWheelScrollLines":99,"terminal":{"clearOnShrink":true},"collapseChangelog":false}
+    , false);
+    try t.expectEqual(@as(u8, 4), s.transcript_wheel.?.lines);
+    try t.expectEqual(@as(?bool, false), s.terminal_clear_on_shrink);
+    try t.expect(s.collapse_changelog);
+    try layer(t.allocator, &s, "{\"fullscreenWheelScrollLines\":\"auto\"}");
+    try t.expect(s.transcript_wheel.? == .auto);
+    for ([_][]const u8{
+        "{\"fullscreenWheelScrollLines\":0}",
+        "{\"fullscreenWheelScrollLines\":101}",
+        "{\"fullscreenWheelScrollLines\":\"2\"}",
+        "{\"fullscreenWheelScrollLines\":false}",
+    }) |invalid| try t.expectError(error.InvalidFullscreenWheelLines, layer(t.allocator, &s, invalid));
+    try t.expectError(error.InvalidTerminalClearOnShrink, layer(t.allocator, &s, "{\"terminal\":{\"clearOnShrink\":\"yes\"}}"));
+    try t.expectError(error.InvalidCollapseChangelog, layer(t.allocator, &s, "{\"collapseChangelog\":1}"));
 }
 
 test "fullscreen scrollbar accepts only the three configured modes" {

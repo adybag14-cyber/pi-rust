@@ -38,6 +38,9 @@ pub const SlashContext = struct {
     mcp_disabled: bool = false,
     bindings: ?*@import("../tui/keys.zig").Bindings = null,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
+    transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
+    transcript_wheel_accelerate: bool = true,
+    collapse_changelog: bool = false,
     keybindings_path: ?[]const u8 = null,
 };
 
@@ -396,6 +399,12 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "changelog")) {
+        if (ctx.collapse_changelog) {
+            try tui_render.printLine(ctx.io,
+                \\pi-zig releases: Unreleased (parity work), 0.2.0 (native client), 0.1.0 (initial agent).
+            );
+            return .handled;
+        }
         try tui_render.printLine(ctx.io,
             \\pi-zig changelog (summary):
             \\  Unreleased - branch labels, Pi exchange, context estimates, streaming, RPC, native SDK

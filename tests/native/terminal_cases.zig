@@ -21,6 +21,7 @@ pub const cases = .{
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
+    .{ "test_profile_wheel_scopes_motion_and_restores_transcript_input", scopedTranscriptWheel },
     .{ "test_transcript_browser_motion_aliases_remain_in_active_visible_history", transcriptMotionAliases },
     .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
@@ -1819,6 +1820,39 @@ fn stableEditorRebind(ctx: *Case) !void {
     try Case.contains(output, "second chord fixture reply");
     try Case.contains(output, "third chord fixture reply");
     try ctx.expectUsers(archive, &.{ "!first second", "abX!", "onetwo" });
+}
+
+fn scopedTranscriptWheel(ctx: *Case) !void {
+    const archive = "wheel-only-active.jsonl";
+    const history =
+        \\{"type":"header","id":"wheel-receipt","cwd":".","tipId":"m6","next_seq":7}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"oldest entry"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"second entry"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"third entry"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"fourth entry"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"user","content":"fifth entry"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"assistant","content":"latest entry"}
+        \\
+    ;
+    try ctx.write(archive, history);
+    try ctx.write("agent/settings.json", "{\"fullscreenWheelScrollLines\":2,\"collapseChangelog\":true}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = "[1/6] Filter:" }, .keys = "\x1b[<65;18;4M" },
+            .{ .wait_for = .{ .saw = "[3/6] Filter:" }, .keys = "\x1b[1;5H" },
+            .{ .wait_for = .{ .saw = "[1/6] Filter:" }, .keys = "\x1b[<73;18;4M" },
+            .{ .wait_for = .{ .saw = "[6/6] Filter:" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[m1] user excerpt:" }, .keys = "/changelog\r" },
+            .{ .wait_for = .{ .saw = "pi-zig releases:" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "oldest entry");
+    try Case.absent(output, "pi-zig changelog (summary):");
+    try std.testing.expectEqualStrings(history, try ctx.read(archive));
 }
 
 fn transcriptSearchEntry(ctx: *Case) !void {

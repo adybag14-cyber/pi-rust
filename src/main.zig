@@ -713,6 +713,10 @@ fn start(init: std.process.Init) !void {
     }
 
     const settings_text = try coding.settings.formatSettings(arena, settings);
+    const clear_shrinking_frame = fullscreen and
+        (settings.terminal_clear_on_shrink orelse std.mem.eql(u8, environ.get("PI_CLEAR_ON_SHRINK") orelse "", "1"));
+    const local_mac_terminal = @import("builtin").os.tag == .macos and
+        environ.get("SSH_CONNECTION") == null and environ.get("SSH_CLIENT") == null;
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
@@ -746,7 +750,7 @@ fn start(init: std.process.Init) !void {
         const draft = next_draft;
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !settings.show_hardware_cursor }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = settings.autocomplete_max_visible, .editor_padding_x = settings.editor_padding_x, .double_escape = settings.double_escape, .software_caret = !settings.show_hardware_cursor, .clear_on_shrink = clear_shrinking_frame }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -781,6 +785,9 @@ fn start(init: std.process.Init) !void {
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
                 .transcript_scrollbar = settings.transcript_scrollbar,
+                .transcript_wheel = settings.transcript_wheel,
+                .transcript_wheel_accelerate = !local_mac_terminal,
+                .collapse_changelog = settings.collapse_changelog,
                 .keybindings_path = cli.keybindings,
             };
             if (fullscreen) {
