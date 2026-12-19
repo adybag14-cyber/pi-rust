@@ -278,6 +278,11 @@ fn externalEditorDraft(ctx: *Case) !void {
     try ctx.write("agent/settings.json", profile);
     try ctx.write("agent/keep.txt", "unchanged");
     for ([_]bool{ true, false }) |ok| {
+        // Keep the injected name in the private accepted arm only.
+        if (ok) try ctx.env.put("OSC7577_TOKEN", "fixture-presence-only");
+        defer if (ok) {
+            _ = ctx.env.swapRemove("OSC7577_TOKEN");
+        };
         const archive = if (ok) "editor-accept.jsonl" else "editor-reject.jsonl";
         const original = if (ok) "edit this owned draft" else "retain original draft";
         const outcome = if (ok)

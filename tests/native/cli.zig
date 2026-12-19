@@ -56,7 +56,7 @@ fn start(init: std.process.Init) !void {
     if (raw.len == 2 and Case.eql(raw[1], "draft.txt")) {
         // This test-only entry point is reached via the configured editor
         // path, with exactly the owned exchange directory as cwd.
-        return externalDraftFixture(a, io);
+        return externalDraftFixture(a, io, init.environ_map);
     }
     if (raw.len == 2 and Case.eql(raw[1], "--fixture-output")) {
         try Io.File.stdout().writeStreamingAll(io, "stdout-body\nfinal stdout");
@@ -164,7 +164,7 @@ fn start(init: std.process.Init) !void {
     if (failed != 0) return error.CaseFailed;
 }
 
-fn externalDraftFixture(a: std.mem.Allocator, io: Io) !void {
+fn externalDraftFixture(a: std.mem.Allocator, io: Io, child_env: *const std.process.Environ.Map) !void {
     const name = "draft.txt";
     const here = try std.process.currentPathAlloc(io, a);
     const leaf = std.fs.path.basename(here);
@@ -195,6 +195,8 @@ fn externalDraftFixture(a: std.mem.Allocator, io: Io) !void {
         if (got != opened.size) return error.UnownedDraftFixture;
         fail = Case.eql(contents[0..got], "retain original draft");
         if (!fail and !Case.eql(contents[0..got], "edit this owned draft")) return error.UnownedDraftFixture;
+        if (!fail and (!child_env.contains("TERM") or child_env.contains("OSC7577_TOKEN")))
+            return error.UnexpectedFixtureEditorEnvironment;
         const replacement = if (fail) "test rejected editor write" else "/help\nreturned π";
         try file.writePositionalAll(io, replacement, 0);
         try file.setLength(io, replacement.len);

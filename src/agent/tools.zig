@@ -665,11 +665,17 @@ test "bash tool echoes" {
         const windows_dir = std.fs.path.dirname(system_dir) orelse return error.SystemDirectoryUnavailable;
         try env.put("SystemRoot", windows_dir);
     } else try env.put("PATH", "/usr/bin:/bin");
+    try env.put("PI_FIXTURE_ECHO_CONTROL", "fixture-presence-only");
+    try env.put("OSC7577_TOKEN", "fixture-presence-only");
     const ctx = ToolContext{ .gpa = gpa, .io = io, .cwd = tmp_path, .shell_env = &env };
 
-    var b = try execute(ctx, "bash",
-        \\{"command":"echo pi-bash-ok"}
-    );
+    // Test presence in the admitted child without expanding either value.
+    const request: []const u8 = if (builtin.os.tag == .windows)
+        \\{"command":"if defined PI_FIXTURE_ECHO_CONTROL if not defined OSC7577_TOKEN echo pi-bash-ok"}
+    else
+        \\{"command":"if [ \"${PI_FIXTURE_ECHO_CONTROL+x}\" = x ] && [ \"${OSC7577_TOKEN+x}\" != x ]; then echo pi-bash-ok; fi"}
+    ;
+    var b = try execute(ctx, "bash", request);
     defer b.deinit(gpa);
     try std.testing.expect(std.mem.indexOf(u8, b.content, "pi-bash-ok") != null);
     try std.testing.expect(std.mem.indexOf(u8, b.content, "exit=0") != null);
