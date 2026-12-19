@@ -346,6 +346,36 @@ fn closeAndDrain(ctx: *Case, console: H, output_pipe: *?H, output: *std.ArrayLis
 const Result = struct { output: []const u8, term: std.process.Child.Term };
 pub const IdleComposerProof = enum { transport_pilot, repaint };
 const ComposerObservation = enum { mode, wide, narrow, short, empty };
+const ComposerModeFailure = enum(u8) {
+    process_list = 1,
+    ownership,
+    input_missing,
+    input_invalid,
+    active_output_open,
+    input_mode,
+    output_mode,
+    input_mode_range,
+    output_mode_range,
+    cursor_info,
+};
+
+fn exitComposerModeFailure(operation: ComposerModeFailure, detail: u32) noreturn {
+    // The low 16 bits are diagnostic only; 65535 denotes a saturated value.
+    ExitProcess(0x4700_0000 | (@as(u32, @intFromEnum(operation)) << 16) | @min(detail, 0xffff));
+}
+
+fn reportComposerModeFailure(code: u32) void {
+    if (code & 0xff00_0000 == 0x4700_0000) {
+        const operation = (code >> 16) & 0xff;
+        inline for (std.meta.fields(ComposerModeFailure)) |field| {
+            if (operation == field.value) {
+                std.debug.print("ConPTY composer mode observer: {s} detail16={d}\n", .{ field.name, code & 0xffff });
+                return;
+            }
+        }
+    }
+    std.debug.print("ConPTY composer mode observer: unexpected_exit receipt=0x{x}\n", .{code});
+}
 const ComposerShape = struct {
     columns: i16,
     rows: i16,
@@ -430,12 +460,15 @@ fn currentComposerFrame(input: H, output: H, shape: ComposerShape) !bool {
         cellColors(active[at + 1]) == plain;
 }
 
-fn openActiveComposerOutput() !H {
+fn openActiveComposerOutput(which: ComposerObservation) !H {
     // GetStdHandle may point at the inherited normal buffer after entering
     // the alternate screen. CONOUT$ opens the currently active one.
     const active = [_:0]u16{ 'C', 'O', 'N', 'O', 'U', 'T', '$' };
     const handle = CreateFileW(&active, 0x8000_0000, 3, null, 3, 0, null); // GENERIC_READ, OPEN_EXISTING
-    if (@intFromPtr(handle) == std.math.maxInt(usize)) return error.FixtureObserverMissingActiveBuffer;
+    if (@intFromPtr(handle) == std.math.maxInt(usize)) {
+        if (which == .mode) exitComposerModeFailure(.active_output_open, GetLastError());
+        return error.FixtureObserverMissingActiveBuffer;
+    }
     return handle;
 }
 
@@ -447,21 +480,33 @@ pub fn observeIdleComposer(io: Io, phase: []const u8, pi_arg: []const u8) !void 
     const mine = GetCurrentProcessId();
     var clients: [3]u32 = undefined;
     const count = GetConsoleProcessList(&clients, clients.len);
+    if (which == .mode and count == 0) exitComposerModeFailure(.process_list, GetLastError());
     const owned = if (which == .mode)
         pi_pid == 0 and count == 1 and clients[0] == mine
     else
         pi_pid != 0 and pi_pid != mine and count == 2 and
             ((clients[0] == mine and clients[1] == pi_pid) or (clients[1] == mine and clients[0] == pi_pid));
-    if (!owned) return error.FixtureExpectedAnExclusiveOwnedConsole;
-    const input = GetStdHandle(stdin_id) orelse return error.FixtureExpectedConsoleInput;
-    const output = try openActiveComposerOutput();
+    if (!owned) {
+        if (which == .mode) exitComposerModeFailure(.ownership, count);
+        return error.FixtureExpectedAnExclusiveOwnedConsole;
+    }
+    const input = GetStdHandle(stdin_id) orelse {
+        if (which == .mode) exitComposerModeFailure(.input_missing, 0);
+        return error.FixtureExpectedConsoleInput;
+    };
+    if (which == .mode and @intFromPtr(input) == std.math.maxInt(usize))
+        exitComposerModeFailure(.input_invalid, GetLastError());
+    const output = try openActiveComposerOutput(which);
     defer _ = CloseHandle(output);
     if (which == .mode) {
-        const in_mode = try actualConsoleMode(input);
-        const out_mode = try actualConsoleMode(output);
+        var in_mode: u32 = 0;
+        var out_mode: u32 = 0;
+        if (GetConsoleMode(input, &in_mode) == 0) exitComposerModeFailure(.input_mode, GetLastError());
+        if (GetConsoleMode(output, &out_mode) == 0) exitComposerModeFailure(.output_mode, GetLastError());
+        if (in_mode > 0x7ff) exitComposerModeFailure(.input_mode_range, in_mode);
+        if (out_mode > 0x7ff) exitComposerModeFailure(.output_mode_range, out_mode);
         var cursor: ConsoleCursorInfo = undefined;
-        if (in_mode > 0x7ff or out_mode > 0x7ff or GetConsoleCursorInfo(output, &cursor) == 0)
-            return error.FixtureObserverCannotReadOwnedMode;
+        if (GetConsoleCursorInfo(output, &cursor) == 0) exitComposerModeFailure(.cursor_info, GetLastError());
         ExitProcess(0x4600_0000 | in_mode | (out_mode << 11) | (@as(u32, @intFromBool(cursor.visible != 0)) << 22));
     }
     const shape = composerShape(which);
@@ -490,9 +535,16 @@ fn waitComposerObserver(ctx: *Case, console: H, pipe: H, capture: *std.ArrayList
             wait_object => {
                 ended = true;
                 var code: u32 = 0;
-                if (GetExitCodeProcess(child.process, &code) == 0) return error.PseudoConsoleStatusFailed;
+                if (GetExitCodeProcess(child.process, &code) == 0) {
+                    if (which == .mode)
+                        std.debug.print("ConPTY composer mode observer: exit_query win32={d}\n", .{GetLastError()});
+                    return error.PseudoConsoleStatusFailed;
+                }
                 if (which == .mode) {
-                    if (code & 0xff80_0000 != 0x4600_0000) return error.FixtureObserverCannotReadOwnedMode;
+                    if (code & 0xff80_0000 != 0x4600_0000) {
+                        reportComposerModeFailure(code);
+                        return error.FixtureObserverCannotReadOwnedMode;
+                    }
                 } else {
                     if (code != composerFrameReceipt(which)) return error.FixtureObserverNeverSawCurrentComposerFrame;
                     std.debug.print("ConPTY composer current {s}: exact cells and caret\n", .{@tagName(which)});
