@@ -1,4 +1,4 @@
-//! No environment inspection, saved state, tool access or network calls.
+//! No environment inspection, saved sessions, tool access or network calls.
 const std = @import("std");
 const pi = @import("pi_zig");
 
@@ -33,8 +33,51 @@ const RedactedView = struct {
     }
 };
 
+// The executable archive proof creates one temporary child and removes only
+// that literal fixture. The SDK call receives the child handle, not a path.
+fn verifyPackageCapability(init: std.process.Init) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    var random: [12]u8 = undefined;
+    io.random(&random);
+    const hex = std.fmt.bytesToHex(random, .lower);
+    var storage: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&storage, "pi-sdk-manifest-{s}", .{&hex});
+    try cwd.createDir(io, name, .default_dir);
+    var directory_exists = true;
+    defer if (directory_exists) cwd.deleteDir(io, name) catch {};
+    {
+        const dir = try cwd.openDir(io, name, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const leaf = "package.json";
+        {
+            const file = try dir.createFile(io, leaf, .{ .exclusive = true });
+            errdefer dir.deleteFile(io, leaf) catch {};
+            defer file.close(io);
+            try file.writeStreamingAll(io, "{\"name\":\"fixture\",\"pi\":{\"skills\":[\"skills/one.md\"]}}");
+        }
+        var leaf_exists = true;
+        defer if (leaf_exists) dir.deleteFile(io, leaf) catch {};
+
+        const reviewed = try pi.sdk_inspection.reviewPackageManifestSnapshot(init.gpa, io, dir, .{
+            .category = .skills,
+            .supplied = &.{"skills/one.md"},
+            .proposed = "{\"name\":\"fixture\",\"pi\":{\"skills\":[]}}",
+        });
+        const changed = reviewed.proposed_change orelse return error.PackageSnapshotChangeMissing;
+        if (reviewed.inventory.literal_hits != 1 or reviewed.inventory.literal_misses != 0 or
+            changed.identity != .unchanged or changed.skills.after_mode != .explicit_empty or changed.skills.removed_literals != 1)
+            return error.PackageSnapshotReviewMismatch;
+        try dir.deleteFile(io, leaf);
+        leaf_exists = false;
+    }
+    try cwd.deleteDir(io, name);
+    directory_exists = false;
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
+    try verifyPackageCapability(init);
     const lexical_header = try pi.sdk_inspection.inspectPromptMetadata("---\ndescription: Fixture only\nargument-hint: literal argument\n---\nAn in-memory prompt fixture.");
     if (lexical_header.front_matter != .closed or !lexical_header.declared_description or
         !lexical_header.declared_argument_hint or lexical_header.manual_only)

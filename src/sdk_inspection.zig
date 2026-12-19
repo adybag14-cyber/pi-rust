@@ -18,6 +18,12 @@ pub const PackageManifestChangeReview = packages.ManifestChangeReview;
 pub const reviewPackageFileInventory = packages.reviewFileInventory;
 pub const reviewPackageManifestChange = packages.reviewManifestChange;
 
+/// Redacted capability-relative snapshot. The caller supplies a directory,
+/// not a pathname; the SDK reads only that directory's literal package.json.
+pub const PackageManifestSnapshotOptions = packages.ManifestSnapshotOptions;
+pub const PackageManifestSnapshot = packages.ManifestSnapshot;
+pub const reviewPackageManifestSnapshot = packages.reviewManifestSnapshot;
+
 pub const Interest = enum {
     user_entry,
     assistant_entry,

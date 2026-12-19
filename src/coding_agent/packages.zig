@@ -693,6 +693,90 @@ pub fn reviewManifestChange(gpa: Allocator, before: []const u8, after: []const u
     };
 }
 
+pub const ManifestSnapshotOptions = struct {
+    category: Category,
+    supplied: []const []const u8 = &.{},
+    /// Proposed manifest bytes only; not a second path or file.
+    proposed: ?[]const u8 = null,
+};
+
+pub const ManifestSnapshot = struct {
+    inventory: FileInventoryReview,
+    proposed_change: ?ManifestChangeReview,
+};
+
+const manifest_leaf = "package.json";
+const manifest_chunk = 32 * 1024;
+
+fn checkManifestStat(metadata: Io.File.Stat) !void {
+    if (metadata.kind != .file) return error.PackageManifestNotRegular;
+    if (metadata.inode == 0 or metadata.nlink != 1) return error.PackageManifestUnstableIdentity;
+    if (metadata.size > max_bytes) return error.PackageManifestTooLarge;
+}
+
+fn sameManifestIdentity(expected: Io.File.Stat, actual: Io.File.Stat) bool {
+    return actual.kind == .file and expected.inode == actual.inode and expected.nlink == actual.nlink and
+        expected.size == actual.size and expected.mtime.toNanoseconds() == actual.mtime.toNanoseconds() and
+        expected.ctime.toNanoseconds() == actual.ctime.toNanoseconds();
+}
+
+fn snapshotManifestBytes(gpa: Allocator, io: Io, directory: Io.Dir) ![]u8 {
+    const named_before = directory.statFile(io, manifest_leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
+        error.IsDir, error.SymLinkLoop => return error.PackageManifestNotRegular,
+        else => return reason,
+    };
+    try checkManifestStat(named_before);
+    const file = directory.openFile(io, manifest_leaf, .{
+        .mode = .read_only,
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |reason| switch (reason) {
+        error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.PackageManifestChanged,
+        else => return reason,
+    };
+    defer file.close(io);
+    if (!sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
+
+    const bytes = try gpa.alloc(u8, @intCast(named_before.size));
+    errdefer gpa.free(bytes);
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const part = bytes[offset..][0..@min(manifest_chunk, bytes.len - offset)];
+        if (try file.readPositionalAll(io, part, @intCast(offset)) != part.len) return error.PackageManifestChanged;
+        offset += part.len;
+        if (!sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
+    }
+    var eof: [1]u8 = undefined;
+    if (try file.readPositionalAll(io, &eof, named_before.size) != 0) return error.PackageManifestChanged;
+    const named_after = directory.statFile(io, manifest_leaf, .{ .follow_symlinks = false }) catch |reason| switch (reason) {
+        error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.PackageManifestChanged,
+        else => return reason,
+    };
+    if (!sameManifestIdentity(named_before, named_after) or
+        !sameManifestIdentity(named_before, try file.stat(io))) return error.PackageManifestChanged;
+    return bytes;
+}
+
+/// Snapshot the literal package.json inside a caller-owned directory handle.
+/// The caller closes the directory. This opens no other leaf and never
+/// lists, activates or installs anything. No file bytes or paths are returned.
+/// Symlinks, hard links and unsupported identities fail closed; bounds apply
+/// to bytes (plus one EOF probe), not an I/O deadline. This is not an atomic
+/// filesystem snapshot or a sandbox for a hostile directory or I/O backend.
+pub fn reviewManifestSnapshot(gpa: Allocator, io: Io, directory: Io.Dir, options: ManifestSnapshotOptions) !ManifestSnapshot {
+    if (options.supplied.len > max_inventory_files) return error.PackageInventoryTooLarge;
+    for (options.supplied) |key| try validateResourceKey(key);
+    if (options.proposed) |bytes| if (bytes.len > max_bytes) return error.PackageManifestTooLarge;
+
+    const bytes = try snapshotManifestBytes(gpa, io, directory);
+    defer gpa.free(bytes);
+    return .{
+        .inventory = try reviewFileInventory(gpa, bytes, options.category, options.supplied),
+        .proposed_change = if (options.proposed) |candidate| try reviewManifestChange(gpa, bytes, candidate) else null,
+    };
+}
+
 /// Resolve existing, relative Markdown resources only. Refuse traversal, absolute
 /// paths, URL schemes, symlink components and unsupported glob constructs.
 fn resource(a: Allocator, io: Io, base: []const u8, spec: []const u8, skill: bool, optional: bool) !?Resource {
@@ -1158,4 +1242,81 @@ test "package update preview distinguishes material manifest change without retu
     try t.expect(!reorder.scripts_changed and !reorder.dependencies_changed and
         reorder.prompts.added_literals == 0 and reorder.prompts.removed_literals == 0);
     try t.expectError(error.BadPackageManifest, reviewManifestChange(a, "{}", "{\"scripts\":{\"invalid\":false}}"));
+}
+
+test "directory package snapshot reads the exact literal and returns only redacted reviews" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const existing =
+        \\{"name":"private-fixture-name","scripts":{"prepare":"never-run-this"},"pi":{"prompts":["private/a.md"]}}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_leaf, .data = existing });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "unrelated.json", .data = "not a valid manifest" });
+    const before = try tmp.dir.statFile(t.io, manifest_leaf, .{ .follow_symlinks = false });
+    const snapshot = try reviewManifestSnapshot(a, t.io, tmp.dir, .{
+        .category = .prompts,
+        .supplied = &.{"private/a.md"},
+        .proposed = "{\"name\":\"private-fixture-name\",\"pi\":{\"prompts\":[\"private/b.md\"]}}",
+    });
+    try t.expectEqual(.explicit_selectors, snapshot.inventory.mode);
+    try t.expect(snapshot.inventory.literal_hits == 1 and snapshot.inventory.literal_misses == 0);
+    const delta = snapshot.proposed_change orelse return error.MissingChangeReview;
+    try t.expect(delta.scripts_changed and delta.prompts.added_literals == 1 and delta.prompts.removed_literals == 1);
+    const redacted = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    defer a.free(redacted);
+    for ([_][]const u8{ "private/", "private-fixture-name", "never-run", "unrelated.json", manifest_leaf }) |marker| {
+        try t.expect(std.mem.indexOf(u8, redacted, marker) == null);
+    }
+    const without_proposal = try reviewManifestSnapshot(a, t.io, tmp.dir, .{ .category = .prompts });
+    try t.expect(without_proposal.proposed_change == null and without_proposal.inventory.literal_misses == 1);
+    const after = try tmp.dir.statFile(t.io, manifest_leaf, .{ .follow_symlinks = false });
+    try t.expect(sameManifestIdentity(before, after));
+    var changed = after;
+    changed.size += 1;
+    try t.expect(!sameManifestIdentity(before, changed));
+    changed = after;
+    changed.inode = 0;
+    try t.expect(!sameManifestIdentity(before, changed));
+}
+
+test "directory package snapshot refuses absent nonregular and oversized literals" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const options: ManifestSnapshotOptions = .{ .category = .skills };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other.json", .data = "{}" });
+    try t.expectError(error.FileNotFound, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options));
+    try tmp.dir.createDir(t.io, manifest_leaf, .default_dir);
+    try t.expectError(error.PackageManifestNotRegular, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options));
+    try tmp.dir.deleteDir(t.io, manifest_leaf);
+    {
+        const oversized = try tmp.dir.createFile(t.io, manifest_leaf, .{ .exclusive = true });
+        defer oversized.close(t.io);
+        try oversized.setLength(t.io, max_bytes + 1);
+    }
+    try t.expectError(error.PackageManifestTooLarge, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options));
+    const exact = try t.allocator.alloc(u8, max_bytes);
+    defer t.allocator.free(exact);
+    @memset(exact, ' ');
+    @memcpy(exact[0..2], "{}");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = manifest_leaf, .data = exact });
+    const boundary = try reviewManifestSnapshot(t.allocator, t.io, tmp.dir, options);
+    try t.expectEqual(.conventional_default, boundary.inventory.mode);
+}
+
+test "directory package snapshot never follows the literal symbolic link" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "owned-target.json", .data = "{}" });
+    tmp.dir.symLink(t.io, "owned-target.json", manifest_leaf, .{}) catch |reason| {
+        // Windows may not grant creation of synthetic symbolic links.
+        if (@import("builtin").os.tag == .windows and
+            (reason == error.AccessDenied or reason == error.PermissionDenied or reason == error.FileSystem))
+            return error.SkipZigTest;
+        return reason;
+    };
+    try t.expectError(error.PackageManifestNotRegular, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, .{ .category = .skills }));
 }
