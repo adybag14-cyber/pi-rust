@@ -200,6 +200,7 @@ const Menu = struct {
     transcript_moves: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
     transcript_scrollbar: Scrollbar = .hidden,
+    transcript_search: bool = false,
     terminal_rows: ?usize = null,
     can_thread: bool = false,
     threaded: bool = false,
@@ -453,7 +454,8 @@ const Menu = struct {
             })
         else
             "";
-        const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] {s}{s}Filter: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, label, if (label.len > 0) " " else "", self.query[0..self.len] });
+        const query_label = if (self.transcript_search) "Search" else "Filter";
+        const prefix = try std.fmt.bufPrint(&head, "[{d}/{d}] {s}{s}{s}: {s}", .{ if (self.count == 0) @as(usize, 0) else self.pos + 1, self.count, label, if (label.len > 0) " " else "", query_label, self.query[0..self.len] });
         try line(writer, prefix, width, false, "");
         const first = @min(self.pos -| (self.page / 2), self.count -| self.page);
         const show_scrollbar = self.transcript_moves != null and width >= 16 and switch (self.transcript_scrollbar) {
@@ -684,6 +686,7 @@ const Menu = struct {
     }
 
     fn closeTranscriptSearch(self: *Menu) usize {
+        self.transcript_search = false;
         if (self.len == 0) return self.pos;
         const row = if (self.count != 0) @as(?usize, self.matches[self.pos]) else null;
         self.len = 0;
@@ -695,6 +698,10 @@ const Menu = struct {
         const last = self.count -| 1;
         const half = @max(@as(usize, 1), self.page / 2);
         self.pos = switch (action) {
+            .@"tui.altScreen.search" => search: {
+                self.transcript_search = true;
+                break :search self.pos;
+            },
             .@"tui.altScreen.pageUp" => self.pos -| self.page,
             .@"tui.altScreen.pageDown" => @min(self.pos +| self.page, last),
             .@"tui.altScreen.halfPageUp" => self.pos -| half,
@@ -754,6 +761,14 @@ const Menu = struct {
                     }
                 }
             };
+            if (self.transcript_moves) |bindings| {
+                if (Key.editorControl(b)) |key| {
+                    if (bindings.get(key)) |motion| {
+                        self.transcriptMotion(motion);
+                        continue;
+                    }
+                }
+            }
             if (self.order != null) {
                 if (b == 0x13) {
                     if (self.count > 0) return self.matches[self.pos];
@@ -908,11 +923,13 @@ pub const PickerKeys = struct {
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
     transcript_scrollbar: Scrollbar = .auto,
+    transcript_search: bool = false,
     editable_tree: ?TreeLabelEditor = null,
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
     if (bindings.transcript != null and layout != .flat) return error.InvalidPickerSelection;
+    if (bindings.transcript_search and bindings.transcript == null) return error.InvalidPickerSelection;
     if (bindings.transcript_prompts.len != 0 and (bindings.transcript == null or bindings.transcript_prompts.len != labels.len))
         return error.InvalidPickerSelection;
     const tree = switch (layout) {
@@ -985,6 +1002,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .transcript_moves = bindings.transcript,
         .transcript_prompts = bindings.transcript_prompts,
         .transcript_scrollbar = bindings.transcript_scrollbar,
+        .transcript_search = bindings.transcript_search,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,

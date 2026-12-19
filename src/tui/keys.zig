@@ -15,6 +15,7 @@ pub const Key = enum {
     @"alt+p",
     @"shift+tab",
     @"ctrl+shift+p",
+    @"ctrl+shift+f",
     f1,
     f2,
     f3,
@@ -43,6 +44,166 @@ pub const Key = enum {
     down,
     pageUp,
     pageDown,
+    left,
+    right,
+    home,
+    end,
+    backspace,
+    delete,
+    @"shift+backspace",
+    @"shift+delete",
+    @"ctrl+pageUp",
+    @"ctrl+pageDown",
+    @"alt+backspace",
+    @"alt+delete",
+    @"alt+b",
+    @"alt+d",
+    @"alt+f",
+    @"alt+y",
+    @"alt+enter",
+    @"shift+enter",
+    @"ctrl+b",
+    @"ctrl+e",
+    @"ctrl+f",
+    @"ctrl+g",
+    @"ctrl+j",
+    @"ctrl+k",
+    @"ctrl+w",
+    @"ctrl+y",
+    @"ctrl+z",
+    @"ctrl+-",
+    @"ctrl+]",
+    @"ctrl+alt+]",
+    @"alt+z",
+
+    /// Raw Ctrl+C, Ctrl+D, CR, LF and Tab deliberately have no
+    /// configurable identity. Windows ASCII LF is not distinguishable
+    /// from Enter; an unambiguous CSI-u Ctrl+J is supported below.
+    pub fn editorControl(b: u8) ?Key {
+        return switch (b) {
+            0x01 => .@"ctrl+a",
+            0x02 => .@"ctrl+b",
+            0x05 => .@"ctrl+e",
+            0x06 => .@"ctrl+f",
+            0x07 => .@"ctrl+g",
+            0x08, 0x7f => .backspace,
+            0x0b => .@"ctrl+k",
+            0x15 => .@"ctrl+u",
+            0x17 => .@"ctrl+w",
+            0x19 => .@"ctrl+y",
+            0x1a => .@"ctrl+z",
+            0x1d => .@"ctrl+]",
+            0x1f => .@"ctrl+-",
+            else => control(b),
+        };
+    }
+
+    /// Only recognized terminal events get identities. Never turn a
+    /// release, arbitrary printable key, paste marker or mouse input into
+    /// an editor binding.
+    pub fn editorSequence(code: []const u8, csi: bool) ?Key {
+        if (sequence(code)) |key| return key;
+        for ([_]struct { []const u8, Key }{
+            .{ "C", .right }, .{ "D", .left },  .{ "H", .home },
+            .{ "1~", .home }, .{ "7~", .home }, .{ "F", .end },
+            .{ "4~", .end },  .{ "8~", .end },  .{ "3~", .delete },
+        }) |pair| {
+            if (std.mem.eql(u8, code, pair[0])) return pair[1];
+        }
+        if (!csi) return null;
+        for ([_]struct { []const u8, Key }{
+            .{ "3;2~", .@"shift+delete" },  .{ "3;3~", .@"alt+delete" },
+            .{ "5;5~", .@"ctrl+pageUp" },   .{ "5^", .@"ctrl+pageUp" },
+            .{ "6;5~", .@"ctrl+pageDown" }, .{ "6^", .@"ctrl+pageDown" },
+        }) |pair| {
+            if (std.mem.eql(u8, code, pair[0])) return pair[1];
+        }
+        for ([_]struct { []const u8, Key }{
+            .{ "13;2", .@"shift+enter" },      .{ "13;3", .@"alt+enter" },
+            .{ "127;2", .@"shift+backspace" }, .{ "127;3", .@"alt+backspace" },
+            .{ "98;3", .@"alt+b" },            .{ "100;3", .@"alt+d" },
+            .{ "102;3", .@"alt+f" },           .{ "121;3", .@"alt+y" },
+            .{ "122;3", .@"alt+z" },           .{ "97;5", .@"ctrl+a" },
+            .{ "98;5", .@"ctrl+b" },           .{ "101;5", .@"ctrl+e" },
+            .{ "102;5", .@"ctrl+f" },          .{ "103;5", .@"ctrl+g" },
+            .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
+            .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
+            .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
+            .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
+            .{ "45;5", .@"ctrl+-" },           .{ "93;5", .@"ctrl+]" },
+            .{ "93;7", .@"ctrl+alt+]" },
+        }) |pair| {
+            if (!std.mem.startsWith(u8, code, pair[0])) continue;
+            const suffix = code[pair[0].len..];
+            if (std.mem.eql(u8, suffix, "u") or std.mem.eql(u8, suffix, ":1u") or std.mem.eql(u8, suffix, ":2u"))
+                return pair[1];
+        }
+        return null;
+    }
+
+    fn isAppShortcut(self: Key) bool {
+        return switch (self) {
+            .@"ctrl+p",
+            .@"ctrl+r",
+            .@"ctrl+l",
+            .@"ctrl+o",
+            .@"ctrl+n",
+            .@"ctrl+t",
+            .@"ctrl+x",
+            .@"alt+p",
+            .@"shift+tab",
+            .@"ctrl+shift+p",
+            .f1,
+            .f2,
+            .f3,
+            .f4,
+            .f5,
+            .f6,
+            .f7,
+            .f8,
+            .f9,
+            .f10,
+            .f11,
+            .f12,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn nativeEdit(self: Key) ?Edit {
+        return switch (self) {
+            .up => .@"tui.editor.cursorUp",
+            .down => .@"tui.editor.cursorDown",
+            .left, .@"ctrl+b" => .@"tui.editor.cursorLeft",
+            .right, .@"ctrl+f" => .@"tui.editor.cursorRight",
+            .@"alt+left", .@"ctrl+left", .@"alt+b" => .@"tui.editor.cursorWordLeft",
+            .@"alt+right", .@"ctrl+right", .@"alt+f" => .@"tui.editor.cursorWordRight",
+            .home, .@"ctrl+a" => .@"tui.editor.cursorLineStart",
+            .end, .@"ctrl+e" => .@"tui.editor.cursorLineEnd",
+            .@"ctrl+]" => .@"tui.editor.jumpForward",
+            .@"ctrl+alt+]" => .@"tui.editor.jumpBackward",
+            .pageUp, .@"ctrl+pageUp" => .@"tui.editor.pageUp",
+            .pageDown, .@"ctrl+pageDown" => .@"tui.editor.pageDown",
+            .backspace, .@"shift+backspace" => .@"tui.editor.deleteCharBackward",
+            .delete, .@"shift+delete" => .@"tui.editor.deleteCharForward",
+            .@"ctrl+w", .@"alt+backspace" => .@"tui.editor.deleteWordBackward",
+            .@"alt+d", .@"alt+delete" => .@"tui.editor.deleteWordForward",
+            .@"ctrl+u" => .@"tui.editor.deleteToLineStart",
+            .@"ctrl+k" => .@"tui.editor.deleteToLineEnd",
+            .@"ctrl+y" => .@"tui.editor.yank",
+            .@"alt+y" => .@"tui.editor.yankPop",
+            .@"ctrl+-" => .@"tui.editor.undo",
+            .@"alt+enter", .@"shift+enter", .@"ctrl+j" => .@"tui.input.newLine",
+            else => null,
+        };
+    }
+
+    fn canActInEditor(self: Key) bool {
+        return self.isAppShortcut() or self.nativeEdit() != null or switch (self) {
+            .@"ctrl+g", .@"ctrl+z", .@"alt+z" => true,
+            else => false,
+        };
+    }
 
     pub fn isPickerMovement(self: Key) bool {
         return switch (self) {
@@ -109,6 +270,7 @@ pub const Key = enum {
     fn parse(name: []const u8) !Key {
         if (std.mem.eql(u8, name, "shift+ctrl+p")) return .@"ctrl+shift+p";
         if (std.mem.eql(u8, name, "shift+ctrl+o")) return .@"ctrl+shift+o";
+        if (std.mem.eql(u8, name, "alt+ctrl+]")) return .@"ctrl+alt+]";
         return std.meta.stringToEnum(Key, name) orelse error.UnknownEditorKey;
     }
 };
@@ -385,13 +547,22 @@ pub const TranscriptMotion = enum {
     @"tui.altScreen.bottom",
     @"tui.altScreen.previousPrompt",
     @"tui.altScreen.nextPrompt",
+    @"tui.altScreen.search",
     @"tui.altScreen.searchNext",
     @"tui.altScreen.searchPrevious",
     @"tui.altScreen.searchClose",
 };
 
+const TranscriptMap = [keys.len]?TranscriptMotion;
+const transcript_defaults: TranscriptMap = blk: {
+    var values: TranscriptMap = @splat(null);
+    const search_key: Key = if (@import("builtin").os.tag == .windows) .@"ctrl+f" else .@"ctrl+shift+f";
+    values[@intFromEnum(search_key)] = .@"tui.altScreen.search";
+    break :blk values;
+};
+
 pub const TranscriptBindings = struct {
-    values: [keys.len]?TranscriptMotion = @splat(null),
+    values: TranscriptMap = transcript_defaults,
 
     pub fn get(self: TranscriptBindings, key: Key) ?TranscriptMotion {
         return self.values[@intFromEnum(key)];
@@ -401,6 +572,8 @@ pub const TranscriptBindings = struct {
 pub const Bindings = struct {
     bindings: Map = defaults,
     editing: [keys.len]?Edit = @splat(null),
+    stable_editor_profile: bool = false,
+    explicit_editor_actions: [std.meta.tags(Edit).len]bool = @splat(false),
     resume_keys: ResumeBindings = .{},
     tree_keys: TreeBindings = .{},
     scope_keys: ModelScopeBindings = .{},
@@ -409,6 +582,20 @@ pub const Bindings = struct {
 
     pub fn gesture(self: *const Bindings, key: Key) ?Edit {
         return self.editing[@intFromEnum(key)];
+    }
+
+    /// Old native keymaps add aliases; Pi's local schema marker opts into
+    /// replacing defaults of explicitly listed, non-reserved editing actions.
+    pub fn replaces(self: *const Bindings, action: Edit) bool {
+        return self.stable_editor_profile and self.explicit_editor_actions[@intFromEnum(action)];
+    }
+
+    pub fn stableDefault(self: *const Bindings, key: Key) ?Edit {
+        if (!self.stable_editor_profile) return null;
+        return key.nativeEdit() orelse switch (key) {
+            .@"ctrl+z" => if (@import("builtin").os.tag == .windows) .@"tui.editor.undo" else null,
+            else => null,
+        };
     }
 
     pub fn lookup(self: *const Bindings, key: Key) ?[]const u8 {
@@ -444,7 +631,8 @@ pub const Bindings = struct {
         return parse(a, try dir.readFileAlloc(io, file, a, .limited(32 * 1024)));
     }
 
-    fn parse(a: Allocator, bytes: []const u8) !Bindings {
+    pub fn parse(a: Allocator, bytes: []const u8) !Bindings {
+        if (bytes.len > 32 * 1024) return error.InvalidKeybindings;
         try @import("../ai/wire.zig").checkJson(a, bytes);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
         if (root != .object) return error.InvalidKeybindings;
@@ -453,9 +641,18 @@ pub const Bindings = struct {
         var tree_selections = [_]?TreeAction{null} ** keys.len;
         var scope_selections = [_]?ModelScopeAction{null} ** keys.len;
         var picker_assignments = [_]?PickerMove{null} ** keys.len;
+        var transcript_assignments: TranscriptMap = @splat(null);
         var result: Bindings = .{};
         var it = root.object.iterator();
         while (it.next()) |field| {
+            if (std.mem.eql(u8, field.key_ptr.*, "$schema")) {
+                const schema = field.value_ptr.*;
+                if (schema != .string or !std.mem.eql(u8, schema.string, "https://pi.dev/schemas/keybindings.schema.json"))
+                    return error.InvalidKeybindingsSchema;
+                // A format marker only. No schema is downloaded or evaluated.
+                result.stable_editor_profile = true;
+                continue;
+            }
             const action = std.meta.stringToEnum(Action, field.key_ptr.*);
             const edit = std.meta.stringToEnum(Edit, field.key_ptr.*);
             const resume_action = std.meta.stringToEnum(ResumeAction, field.key_ptr.*);
@@ -464,6 +661,11 @@ pub const Bindings = struct {
             const picker_move = std.meta.stringToEnum(PickerMove, field.key_ptr.*);
             const transcript = std.meta.stringToEnum(TranscriptMotion, field.key_ptr.*);
             if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
+            if (transcript) |motion| {
+                for (&result.transcript_moves.values) |*entry| {
+                    if (entry.* == motion) entry.* = null;
+                }
+            }
             if (picker_move) |movement| {
                 for (&result.picker_moves.values) |*entry| {
                     if (entry.* == movement) entry.* = null;
@@ -491,6 +693,7 @@ pub const Bindings = struct {
                     if (entry.* == command) entry.* = null;
                 }
             }
+            if (edit) |gesture| result.explicit_editor_actions[@intFromEnum(gesture)] = true;
             const value = field.value_ptr;
             const list: []const std.json.Value = switch (value.*) {
                 .string => value[0..1],
@@ -563,11 +766,12 @@ pub const Bindings = struct {
                 }
                 if (transcript) |movement| {
                     switch (key) {
+                        .@"ctrl+f", .@"ctrl+shift+f" => if (movement != .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
                         .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                         else => return error.UnknownTranscriptMotionKey,
                     }
-                    if (result.transcript_moves.values[index] != null) return error.DuplicateTranscriptMotionKey;
-                    result.transcript_moves.values[index] = movement;
+                    if (transcript_assignments[index] != null) return error.DuplicateTranscriptMotionKey;
+                    transcript_assignments[index] = movement;
                     continue;
                 }
                 if (picker_move) |movement| {
@@ -587,15 +791,14 @@ pub const Bindings = struct {
                     picker_assignments[index] = movement;
                     continue;
                 }
-                if (edit != null and isScopedComposerGesture(edit.?)) switch (key) {
-                    .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
-                    else => return error.UnknownEditorKey,
-                };
-                if (key.isTreeBranchChord() or key.isScopeMovement() or key.isPickerMovement()) return error.UnknownEditorKey;
-                switch (key) {
-                    .@"ctrl+s", .@"ctrl+a", .@"ctrl+u", .@"ctrl+shift+o", .@"shift+t", .@"shift+l" => return error.UnknownEditorKey,
-                    else => {},
-                }
+                if (edit) |gesture| {
+                    if (isScopedComposerGesture(gesture)) {
+                        switch (key) {
+                            .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+                            else => return error.UnknownEditorKey,
+                        }
+                    } else if (!key.canActInEditor()) return error.UnknownEditorKey;
+                } else if (!key.isAppShortcut()) return error.UnknownEditorKey;
                 if (selections[index] != null or result.editing[index] != null) return error.DuplicateEditorKey;
                 selections[index] = action;
                 result.editing[index] = edit;
@@ -615,6 +818,9 @@ pub const Bindings = struct {
             if (action) |item| dest.* = item;
         }
         for (picker_assignments, &result.picker_moves.values) |movement, *dest| {
+            if (movement) |item| dest.* = item;
+        }
+        for (transcript_assignments, &result.transcript_moves.values) |movement, *dest| {
             if (movement) |item| dest.* = item;
         }
         return result;
@@ -845,6 +1051,42 @@ test "draft clear and empty editor exit aliases keep physical controls reserved"
     try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"app.clear\":\"f9\",\"app.exit\":\"f9\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.exit\":\"ctrl+c\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.clear\":\"ctrl+d\"}"));
+}
+
+test "stable editor bindings distinguish physical defaults from named overrides" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\{"$schema":"https://pi.dev/schemas/keybindings.schema.json",
+        \\"tui.editor.cursorLeft":[],"tui.editor.undo":["ctrl+z","alt+z"],
+        \\"tui.editor.historyPrevious":"ctrl+pageUp","tui.editor.cursorWordRight":"alt+f",
+        \\"tui.input.newLine":"alt+enter","tui.altScreen.search":"f2"}
+    ;
+    const map = try Bindings.parse(a, source);
+    try t.expect(map.stable_editor_profile);
+    try t.expect(map.replaces(.@"tui.editor.cursorLeft"));
+    try t.expect(map.replaces(.@"tui.editor.undo"));
+    try t.expect(!map.replaces(.@"tui.editor.cursorRight"));
+    try t.expectEqual(Edit.@"tui.editor.cursorLeft", map.stableDefault(.left).?);
+    try t.expectEqual(Edit.@"tui.editor.historyPrevious", map.gesture(.@"ctrl+pageUp").?);
+    try t.expectEqual(Edit.@"tui.editor.cursorWordRight", map.gesture(.@"alt+f").?);
+    try t.expectEqual(Edit.@"tui.input.newLine", map.gesture(.@"alt+enter").?);
+    try t.expectEqual(TranscriptMotion.@"tui.altScreen.search", map.transcript_moves.get(.f2).?);
+    try t.expect(map.transcript_moves.get(.@"ctrl+f") == null and map.transcript_moves.get(.@"ctrl+shift+f") == null);
+    try t.expect(map.lookup(.@"ctrl+z") == null);
+    try t.expect(!((try Bindings.parse(a, "{\"tui.editor.cursorLeft\":[]}")).replaces(.@"tui.editor.cursorLeft")));
+    try t.expectError(error.InvalidKeybindingsSchema, Bindings.parse(a, "{\"$schema\":\"https://example.invalid/schema\"}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.session.new\":\"ctrl+w\"}"));
+    try t.expectError(error.DuplicateEditorKey, Bindings.parse(a, "{\"tui.editor.undo\":\"ctrl+alt+]\",\"tui.editor.cursorLeft\":\"alt+ctrl+]\"}"));
+    try t.expectError(error.DuplicateTranscriptMotionKey, Bindings.parse(a, "{\"tui.altScreen.search\":\"f2\",\"tui.altScreen.top\":\"f2\"}"));
+    try t.expect(Key.editorControl(3) == null and Key.editorControl(4) == null);
+    try t.expect(Key.editorControl('\n') == null and Key.editorControl('\r') == null and Key.editorControl('\t') == null);
+    try t.expectEqual(Key.@"ctrl+j", Key.editorSequence("106;5:2u", true).?);
+    try t.expectEqual(Key.@"ctrl+shift+f", Key.editorSequence("102;6:2u", true).?);
+    try t.expect(Key.editorSequence("106;5:3u", true) == null and Key.editorSequence("106;5u", false) == null);
+    try t.expect(Key.editorSequence("102;6:3u", true) == null and Key.editorSequence("200~", true) == null);
 }
 
 test "editor keys are unambiguous and do not inherit empty-input commands" {

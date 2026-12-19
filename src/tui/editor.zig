@@ -749,17 +749,42 @@ fn csiEditorKey(key: []const u8, comptime prefix: []const u8) bool {
 pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
-        '\r', '\n' => return .literal_newline,
+        '\r', '\n' => {
+            shortcut.* = .@"alt+enter";
+            return .literal_newline;
+        },
         'p' => {
             shortcut.* = .@"alt+p";
             return .ignore;
         },
-        'y' => return .yank_pop,
-        'd' => return .delete_word_forward,
-        0x08, 0x7f => return .delete_word_backward,
-        'b' => return .previous_word,
-        'f' => return .next_word,
-        0x1d => return .jump_backward,
+        'y' => {
+            shortcut.* = .@"alt+y";
+            return .yank_pop;
+        },
+        'd' => {
+            shortcut.* = .@"alt+d";
+            return .delete_word_forward;
+        },
+        0x08, 0x7f => {
+            shortcut.* = .@"alt+backspace";
+            return .delete_word_backward;
+        },
+        'b' => {
+            shortcut.* = .@"alt+b";
+            return .previous_word;
+        },
+        'f' => {
+            shortcut.* = .@"alt+f";
+            return .next_word;
+        },
+        'z' => {
+            shortcut.* = .@"alt+z";
+            return .ignore;
+        },
+        0x1d => {
+            shortcut.* = .@"ctrl+alt+]";
+            return .jump_backward;
+        },
         'O', '[' => {},
         else => return .ignore,
     }
@@ -769,7 +794,7 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
         if (byte.* < 0x20 or byte.* > 0x7e) return error.InvalidInput;
         if (byte.* < 0x40) continue;
         const key = sequence[0 .. i + 1];
-        shortcut.* = keys.Key.sequence(key);
+        shortcut.* = keys.Key.editorSequence(key, initial == '[');
         if (eq(key, "A")) return .older;
         if (eq(key, "B")) return .newer;
         if (eq(key, "C")) return .right;
@@ -895,7 +920,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                 }
             }
         }
-        var shortcut = keys.Key.control(raw);
+        var shortcut = keys.Key.editorControl(raw);
         const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
         // Explicit aliases reuse existing physical commands only in the
         // normal editor. Bracketed paste, literal, masked and block drafts
@@ -946,10 +971,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             0x1d => .jump_forward,
             0x0b => .delete_to_end, // Ctrl+K
             0x15 => .delete_to_start, // Ctrl+U
-            0x17 => blk: { // Ctrl+W
-                try edits.killWord(a, &buf, false, prior_kill);
-                break :blk .ignore;
-            },
+            0x17 => .delete_word_backward, // Ctrl+W
             '\t' => blk: {
                 if (!block) {
                     try edits.save(a, &buf);
@@ -979,13 +1001,19 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                 break :blk .ignore;
             },
         };
-        // Only extra gestures on the command key allowlist are configurable.
-        // Never reinterpret masked prompts, block input or control sequences
-        // consumed inside bracketed paste.
+        // Resolve the editing gesture before doing any cut or motion.
+        // Masked prompts, block input and paste payloads remain independent
+        // of configurable shortcuts.
         const action = resolve: {
             if (!block and !buf.masked) {
                 if (shortcut) |key| {
                     if (opts.bindings.gesture(key)) |gesture| break :resolve fromBinding(gesture);
+                    if (opts.bindings.stableDefault(key)) |gesture| {
+                        if (opts.bindings.replaces(gesture)) break :resolve .ignore;
+                        // Also recognize the equivalent CSI-u press/repeat for
+                        // defaults that old terminals send as single bytes.
+                        if (physical == .ignore) break :resolve fromBinding(gesture);
+                    }
                 }
             }
             break :resolve physical;
@@ -1000,6 +1028,13 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         if (shortcut) |key| {
             if (!block and !buf.literal and !buf.masked and buf.bytes.items.len == 0) {
                 if (opts.bindings.lookup(key)) |command| {
+                    if (io) |channel| try render.printLine(channel, command);
+                    return a.dupe(u8, command);
+                }
+                if (jump == null and opts.bindings.gesture(key) == null and
+                    opts.bindings.transcript_moves.get(key) == .@"tui.altScreen.search")
+                {
+                    const command = "/session search";
                     if (io) |channel| try render.printLine(channel, command);
                     return a.dupe(u8, command);
                 }
@@ -1071,6 +1106,49 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         if (buf.masked or buf.bytes.items.len > Edits.limit) edits.clear(a);
         if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
     }
+}
+
+test "stable editor keymaps reassign native chords before any editing side effects" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const map = try keys.Bindings.parse(arena.allocator(),
+        \\{"$schema":"https://pi.dev/schemas/keybindings.schema.json",
+        \\"tui.editor.cursorLineStart":"ctrl+w","tui.editor.cursorLeft":[],
+        \\"tui.editor.deleteCharBackward":[],"tui.input.newLine":[],
+        \\"tui.altScreen.search":"f2"}
+    );
+    const opts = Options{ .history = &.{}, .commands = &.{}, .bindings = map };
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "first second\x17!\r", "!first second", false },
+        .{ "first second\x1b[119;5:2u!\r", "!first second", false },
+        .{ "first second\x1b[119;5:3u!\r", "first second!", false },
+        .{ "ab\x1b[DX\x7f!\r", "abX!", false },
+        .{ "one\x1b[106;5utwo\r", "onetwo", false },
+        .{ "one\x1b\rtwo\r", "onetwo", false },
+        .{ "one\x1b\rtwo\r", input.start ++ "one\ntwo" ++ input.end, true },
+        .{ "\x1b[12~", "/session search", false },
+        .{ "draft\x1b[12~!\r", "draft!", false },
+        .{ "\x1b[12~block\r", "block", true },
+        .{ "/login mock DUMMY\x1b[12~\r", "/login mock DUMMY", false },
+        .{ "clear without send\x03", "", false },
+    }) |item| {
+        var reader = Io.Reader.fixed(item[0]);
+        const result = try edit(&reader, a, null, opts, 1024, item[2]);
+        defer a.free(result);
+        try t.expectEqualStrings(item[1], result);
+    }
+    var eof = Io.Reader.fixed("\x04");
+    try t.expectError(error.EndOfStream, edit(&eof, a, null, opts, 1024, false));
+
+    const legacy = try keys.Bindings.parse(arena.allocator(), "{\"tui.editor.cursorLeft\":[],\"tui.editor.deleteCharBackward\":[]}");
+    var reader = Io.Reader.fixed("ab\x1b[DX\x7f!\r");
+    var legacy_opts = opts;
+    legacy_opts.bindings = legacy;
+    const legacy_result = try edit(&reader, a, null, legacy_opts, 1024, false);
+    defer a.free(legacy_result);
+    try t.expectEqualStrings("a!b", legacy_result);
 }
 
 test "mapped editing gestures match native draft, history and literal operations" {

@@ -137,7 +137,7 @@ fn browsePreview(a: std.mem.Allocator, body: []const u8) ![]const u8 {
     return out.written();
 }
 
-fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader) !Result {
+fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool) !Result {
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
     const view = try browseSnapshot(scratch.allocator(), ctx.sess);
@@ -157,6 +157,7 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader) !Result {
         .transcript = transcript_moves,
         .transcript_prompts = user_rows,
         .transcript_scrollbar = ctx.transcript_scrollbar,
+        .transcript_search = search,
     }) orelse return .handled;
     const row = view.rows[index];
     const body = row.text.?;
@@ -271,8 +272,10 @@ const TreeLabelState = struct {
 };
 
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
-    if (std.mem.startsWith(u8, command, "/session ") and
-        eq(std.mem.trim(u8, command["/session ".len..], " \t"), "browse")) return browseTranscript(ctx, reader);
+    if (std.mem.startsWith(u8, command, "/session ")) {
+        const option = std.mem.trim(u8, command["/session ".len..], " \t");
+        if (eq(option, "browse") or eq(option, "search")) return browseTranscript(ctx, reader, eq(option, "search"));
+    }
     const fork = eq(command, "/fork");
     const tree = eq(command, "/tree");
     const resuming = eq(command, "/resume");

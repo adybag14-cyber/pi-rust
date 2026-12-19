@@ -19,6 +19,8 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
+    .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
     .{ "test_transcript_browser_motion_aliases_remain_in_active_visible_history", transcriptMotionAliases },
     .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
@@ -1789,6 +1791,63 @@ fn drawnCaret(ctx: *Case) !void {
     const piped = try ctx.pi(&.{"--no-session"}, .{ .input = "piped plain input\n" });
     try Case.contains(piped.stdout, "piped caret reply");
     try Case.absent(piped.stdout, "\x1b[?25l");
+}
+
+fn stableEditorRebind(ctx: *Case) !void {
+    const config =
+        \\{"$schema":"https://pi.dev/schemas/keybindings.schema.json",
+        \\"tui.editor.cursorLineStart":"ctrl+w","tui.editor.cursorLeft":[],
+        \\"tui.editor.deleteCharBackward":[],"tui.input.newLine":[]}
+    ;
+    try ctx.write("stable-editor-keymap.json", config);
+    try ctx.answers(&.{ "first chord fixture reply", "second chord fixture reply", "third chord fixture reply" });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const archive = "stable-editor.jsonl";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "stable-editor-keymap.json" },
+        .stages = &.{
+            .{ .keys = "first second\x17!\r" },
+            .{ .wait_for = .{ .saw = "first chord fixture reply" }, .keys = "ab\x1b[DX\x7f!\r" },
+            .{ .wait_for = .{ .saw = "second chord fixture reply" }, .keys = "one\x1b[106;5utwo\r" },
+            .{ .wait_for = .{ .saw = "third chord fixture reply" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "first chord fixture reply");
+    try Case.contains(output, "second chord fixture reply");
+    try Case.contains(output, "third chord fixture reply");
+    try ctx.expectUsers(archive, &.{ "!first second", "abX!", "onetwo" });
+}
+
+fn transcriptSearchEntry(ctx: *Case) !void {
+    const archive = "active-search-hotkey.jsonl";
+    const history =
+        \\{"type":"header","id":"search-entry","cwd":".","tipId":"m3","next_seq":5}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"launch base"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"needle active receipt"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"latest active user"}
+        \\{"type":"message","id":"m4","parentId":"m1","role":"assistant","content":"needle excluded branch"}
+        \\
+    ;
+    try ctx.write(archive, history);
+    try ctx.write("active-search-keymap.json", "{\"tui.altScreen.search\":\"f2\",\"tui.altScreen.searchClose\":\"f3\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "active-search-keymap.json" },
+        .stages = &.{
+            .{ .keys = "\x1b[12~" },
+            .{ .wait_for = .{ .saw = "[1/3] Search:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[1/1] Search: needle" }, .keys = "\x1b[13~" },
+            .{ .wait_for = .{ .saw = "[2/3] Filter:" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "[m2] assistant excerpt:" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "needle active receipt");
+    try Case.absent(output, "needle excluded branch");
+    try std.testing.expectEqualStrings(history, try ctx.read(archive));
 }
 
 fn transcriptPromptSearch(ctx: *Case) !void {
