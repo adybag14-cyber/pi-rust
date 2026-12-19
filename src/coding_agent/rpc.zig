@@ -898,11 +898,11 @@ pub const Server = struct {
                 try self.queue.requireIdleModes();
                 var candidate = try live_state.stageOwnerQueueReload(self.live);
                 errdefer candidate.deinit(self.live.gpa);
-                const modes = candidate.owner_queue_modes.?;
+                const owner_modes = candidate.owner_queue_modes.?;
                 // This dispatcher is the admission owner. No worker can
                 // start between the recheck and the nonfallible resource swap.
                 if (self.worker != null or self.current != null) return error.AgentBusy;
-                try self.queue.applyIdleModes(modes.steering, modes.follow_up);
+                try self.queue.applyIdleModes(owner_modes.steering, owner_modes.follow_up);
                 break :staged candidate.commit(self.live);
             } else try live_state.applyReload(self.live);
             defer self.live.gpa.free(summary);

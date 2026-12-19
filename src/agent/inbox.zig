@@ -206,7 +206,7 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         self.channel(kind).mode = mode;
     }
-    fn requireIdleModesLocked(self: *const Inbox) !void {
+    fn requireIdleModesLocked(self: *Inbox) !void {
         if (self.busy()) return error.AgentBusy;
         if (self.steering.pending.items.len != 0 or self.follow.pending.items.len != 0)
             return error.PendingMessages;

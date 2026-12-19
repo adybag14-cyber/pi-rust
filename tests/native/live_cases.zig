@@ -591,10 +591,10 @@ fn nextQueueReloadReply(live: *Live, command: []const u8, failure: ?[]const u8) 
     return row;
 }
 
-fn checkReloadModes(live: *Live, steering: []const u8, follow_up: []const u8, pending_count: i64) !void {
+fn checkReloadModes(live: *Live, expected_steering: []const u8, follow_up: []const u8, pending_count: i64) !void {
     try send(live, "get_state", null);
     const data = try Case.data(try nextQueueReloadReply(live, "get_state", null));
-    try eql(steering, try text(data, "steeringMode"));
+    try eql(expected_steering, try text(data, "steeringMode"));
     try eql(follow_up, try text(data, "followUpMode"));
     try expect(try num(data, "pendingMessageCount") == pending_count);
 }

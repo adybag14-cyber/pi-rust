@@ -547,7 +547,7 @@ pub const StagedReload = struct {
     summary: []u8,
     owner_queue_modes: ?@import("queue_profile.zig").Modes,
 
-    pub fn deinit(self: *StagedReload, gpa: Allocator) void {
+    pub fn deinit(self: *StagedReload, gpa: std.mem.Allocator) void {
         self.snapshot.deinit();
         gpa.free(self.system_prompt);
         gpa.free(self.context_prompt);
