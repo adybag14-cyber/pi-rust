@@ -2687,7 +2687,7 @@ fn explicitTerminalAttachment(ctx: *Case) !void {
     try Case.absent(requests[0].bytes, "refused");
     try Case.contains(requests[1].bytes, "next plain");
     try Case.absent(requests[1].bytes, "data:image/png;base64,");
-    try ctx.expectUsers(archive, &.{ "image proof dedicated", "next plain" });
+    try ctx.expectUsers(archive, &.{ "image proof dedicated\n[1 image attachment(s) omitted from history]", "next plain" });
     try Case.absent(try ctx.read(archive), b64);
 }
 
