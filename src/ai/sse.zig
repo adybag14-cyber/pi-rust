@@ -20,6 +20,7 @@ pub const Config = struct {
     sink: Sink,
     model: []const u8 = "",
     turn: usize = 0,
+    chat_terminal_usage_at_eof: bool = false,
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -71,6 +72,7 @@ const Decoder = struct {
     refused: bool = false,
     stopped: bool = false,
     finished: bool = false,
+    chat_terminal_usage_seen: bool = false,
     final_response: ?ai.ModelResponse = null,
     message_started: bool = false,
     block: ?enum { visible, tool, other } = null,
@@ -92,9 +94,14 @@ const Decoder = struct {
     }
 
     fn chat(self: *Decoder, obj: Value) !void {
-        if (ai.Usage.parse(get(obj, "usage"), .openai)) |u| self.usage = u;
+        const reported_usage = ai.Usage.parse(get(obj, "usage"), .openai);
+        if (reported_usage) |u| self.usage = u;
         const choices = try array(try field(obj, "choices"));
-        if (choices.len == 0) return; // final usage-only frame
+        if (choices.len == 0) {
+            if (self.cfg.chat_terminal_usage_at_eof and self.stopped)
+                self.chat_terminal_usage_seen = reported_usage != null;
+            return;
+        }
         if (self.stopped or choices.len != 1) return error.InvalidStream;
         const first = choices[0];
         if (get(first, "index") != null and try index(first) != 0) return error.InvalidStreamIndex;
@@ -298,7 +305,9 @@ const Decoder = struct {
     }
 
     fn finish(self: *Decoder) !ai.ModelResponse {
-        if (!self.finished and !(self.cfg.protocol == .google and self.stopped)) return error.IncompleteStream;
+        const usage_terminal = self.cfg.protocol == .chat and self.cfg.chat_terminal_usage_at_eof and self.stopped and
+            self.chat_terminal_usage_seen and self.calls.items.len == 0 and self.out.calls.items.len == 0;
+        if (!self.finished and !usage_terminal and !(self.cfg.protocol == .google and self.stopped)) return error.IncompleteStream;
         if (self.final_response) |v| {
             self.final_response = null;
             return v;
@@ -456,4 +465,33 @@ test "Google stream cannot commit a stopped response with an unfinished empty ev
 
     var incomplete = Io.Reader.fixed(stopped ++ "data\n");
     try std.testing.expectError(error.IncompleteStream, read(std.testing.allocator, &incomplete, .{ .protocol = .google, .sink = .{} }));
+}
+
+test "Ant Ling can finish at EOF only after a stopped text choice and complete usage event" {
+    const gpa = std.testing.allocator;
+    const stopped = "data: {\"choices\":[{\"delta\":{\"content\":\"text finished\"},\"finish_reason\":\"stop\",\"index\":0}]}\n\n";
+    const metered = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":10,\"prompt_tokens\":20,\"total_tokens\":30}}";
+    const cfg: Config = .{ .protocol = .chat, .sink = .{}, .chat_terminal_usage_at_eof = true };
+    var valid = Io.Reader.fixed(stopped ++ metered ++ "\n\n");
+    var result = try read(gpa, &valid, cfg);
+    defer result.deinit(gpa);
+    try std.testing.expectEqualStrings("text finished", result.content);
+    try std.testing.expectEqual(@as(u64, 30), result.usage.?.totalTokens);
+    try std.testing.expectEqual(@as(usize, 0), result.tool_calls.len);
+
+    var generic = Io.Reader.fixed(stopped ++ metered ++ "\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &generic, .{ .protocol = .chat, .sink = .{} }));
+    var no_usage = Io.Reader.fixed(stopped);
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &no_usage, cfg));
+    var partial_usage = Io.Reader.fixed(stopped ++ metered ++ "\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &partial_usage, cfg));
+    var early_usage = Io.Reader.fixed(metered ++ "\n\n" ++ stopped);
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &early_usage, cfg));
+    var wrong_shape = Io.Reader.fixed(stopped ++ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20}}\n\n");
+    try std.testing.expectError(error.IncompleteStream, read(gpa, &wrong_shape, cfg));
+
+    var standard_marker = Io.Reader.fixed(stopped ++ "data: [DONE]\n\n");
+    var with_marker = try read(gpa, &standard_marker, cfg);
+    defer with_marker.deinit(gpa);
+    try std.testing.expectEqualStrings("text finished", with_marker.content);
 }
