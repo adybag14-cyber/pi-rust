@@ -29,9 +29,13 @@ fn firstSys(request: Endpoint.Request) ![]const u8 {
 }
 
 fn contextFlags(ctx: *Case) !void {
-    try ctx.write("agent/AGENTS.md", "user-context-token");
-    try ctx.write("agent/CLAUDE.md", "fallback-only-token");
-    try ctx.write("agent/SYSTEM.md", "user-system-token");
+    // The admitted profile path intentionally resembles a project marker.
+    const profile = "local-profile";
+    const profile_dir = try ctx.path(profile);
+    try ctx.env.put("PI_AGENT_DIR", profile_dir);
+    try ctx.write(profile ++ "/AGENTS.md", "user-context-token");
+    try ctx.write(profile ++ "/CLAUDE.md", "fallback-only-token");
+    try ctx.write(profile ++ "/SYSTEM.md", "user-system-token");
     try ctx.write("AGENTS.md", "local-context-token");
     try ctx.write(".pi/SYSTEM.md", "local-system-token");
     try ctx.write(".pi/APPEND_SYSTEM.md", "local-append-token");
@@ -55,9 +59,15 @@ fn contextFlags(ctx: *Case) !void {
     const c = try firstSys(seen[2]);
     try std.testing.expectEqualStrings(c, try firstSys(seen[3]));
     try Case.contains(a, "user-system-token");
-    try Case.contains(a, "user-context-token");
+    const profile_context = try std.fs.path.join(ctx.a, &.{ profile_dir, "AGENTS.md" });
+    const profile_section = try std.fmt.allocPrint(ctx.a, "## {s}\n\nuser-context-token\n\n", .{profile_context});
+    try Case.contains(a, profile_section);
     try Case.absent(a, "fallback-only-token");
-    try Case.absent(a, "local-");
+    const project_context = try ctx.path("AGENTS.md");
+    const project_heading = try std.fmt.allocPrint(ctx.a, "## {s}\n", .{project_context});
+    try Case.absent(a, project_heading);
+    for ([_][]const u8{ "local-context-token", "local-system-token", "local-append-token" }) |token|
+        try Case.absent(a, token);
     const user = std.mem.indexOf(u8, b, "user-context-token") orelse return error.MissingUserContext;
     const project = std.mem.indexOf(u8, b, "local-context-token") orelse return error.MissingProjectContext;
     try std.testing.expect(user < project);

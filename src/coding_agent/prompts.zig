@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const markdown = @import("markdown.zig");
 const Allocator = std.mem.Allocator;
+const MemberGate = @import("configured_files.zig").MemberGate;
 
 pub const PromptTemplate = struct {
     name: []const u8,
@@ -43,23 +44,37 @@ pub fn discoverTrusted(gpa: Allocator, io: Io, cwd: []const u8, agent_dir: ?[]co
 }
 
 pub fn scanDir(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(PromptTemplate)) !void {
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+    try scanFilteredDir(gpa, io, dir_path, out, null);
+}
+
+pub fn scanFilteredDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(PromptTemplate), gate: ?MemberGate) !void {
+    const dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.SymLinkLoop => return,
         else => return err,
     };
     defer dir.close(io);
+    try scanOpenedFiltered(gpa, io, dir, dir_path, out, gate);
+}
+
+/// Scan only the caller-admitted, already open directory.
+pub fn scanOpenedDir(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(PromptTemplate)) !void {
+    try scanOpenedFiltered(gpa, io, dir, dir_path, out, null);
+}
+
+fn scanOpenedFiltered(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(PromptTemplate), gate: ?MemberGate) !void {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
+        defer gpa.free(full);
+        if (gate) |filter| if (!filter.allows(full)) continue;
         if (out.items.len >= 512) return error.TooManyTemplates;
         const content = (@import("configured_files.zig").readOrdinaryChild(gpa, io, dir, entry.name, 512 * 1024, true) catch |err| switch (err) {
             error.ExpectedOrdinaryResourceLeaf => continue,
             else => return err,
         }) orelse continue;
         errdefer gpa.free(content);
-        const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
-        defer gpa.free(full);
         try out.ensureUnusedCapacity(gpa, 1);
         out.appendAssumeCapacity(try templateFromBytes(gpa, full, content));
     }
@@ -68,6 +83,13 @@ pub fn scanDir(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, out: *std.A
 pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !PromptTemplate {
     if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
     const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024));
+    errdefer gpa.free(content);
+    return templateFromBytes(gpa, path, content);
+}
+
+/// The caller already holds and has admitted this directory.
+pub fn loadOrdinaryChild(gpa: Allocator, io: Io, directory: Io.Dir, path: []const u8) !PromptTemplate {
+    const content = (try @import("configured_files.zig").readOrdinaryChild(gpa, io, directory, std.fs.path.basename(path), 512 * 1024, false)).?;
     errdefer gpa.free(content);
     return templateFromBytes(gpa, path, content);
 }

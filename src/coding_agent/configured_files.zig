@@ -191,6 +191,16 @@ pub const FilterMetadata = struct {
     }
 };
 
+/// A caller can narrow an already admitted leaf before a scanner opens it.
+pub const MemberGate = struct {
+    context: *const anyopaque,
+    allowsFn: *const fn (*const anyopaque, []const u8) bool,
+
+    pub fn allows(self: MemberGate, path: []const u8) bool {
+        return self.allowsFn(self.context, path);
+    }
+};
+
 /// For a basename from an admitted discovery directory. No re-resolution
 /// of the display path and no links, roots, alternate streams or traversal.
 pub fn readOrdinaryChild(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {

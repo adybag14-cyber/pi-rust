@@ -26,8 +26,11 @@ pub const cases = .{
     .{ "test_repl_quiet_startup_keeps_replies_and_honours_verbose_override", quietStartup },
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
+    .{ "test_registered_package_identity_project_filter_shadows_personal_duplicate_only", packageIdentity },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
+    .{ "test_explicit_skill_and_prompt_paths_classify_owned_files_and_directories_offline", explicitResourceKinds },
+    .{ "test_explicit_resource_kind_guard_keeps_names_and_legacy_explicit_paths", explicitResourceControls },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
@@ -166,6 +169,96 @@ fn configuredResourceDirectories(ctx: *Case) !void {
 
     const disabled = try ctx.rpc(commands, &.{ "--no-session", "--approve", "--no-skills", "--no-prompt-templates" });
     try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(disabled[0]), "commands"));
+}
+
+fn explicitResourceKinds(ctx: *Case) !void {
+    try ctx.write("agent/skills/profile-auto/SKILL.md", "---\ndescription: profile auto\n---\nprofile automatic");
+    try ctx.write(".pi/skills/project-auto/SKILL.md", "---\ndescription: project auto\n---\nproject automatic");
+    try ctx.write("agent/prompts/profile-note.md", "profile automatic");
+    try ctx.write(".pi/prompts/project-note.md", "project automatic");
+
+    try ctx.write("skill-root/bare-child/SKILL.md", "---\nname: bare-skill\n---\nowned bare skill body");
+    try ctx.write("skill-folder.md/nested/SKILL.md", "---\nname: suffix-skill\n---\nowned suffix skill body");
+    try ctx.write("exact-skill.md", "---\nname: leaf-skill\n---\nowned file skill body");
+    try ctx.write("prompt-root/bare-prompt.md", "owned bare prompt body $1");
+    try ctx.write("prompt-folder.md/suffix-prompt.md", "owned suffix prompt body $1");
+    try ctx.write("exact-prompt.md", "owned file prompt body $1");
+
+    const base = [_][]const u8{ "--no-session", "--no-tools", "--no-context-files", "--approve" };
+    const paths = [_][]const u8{
+        "--skill",           "skill-root",  "--skill",           "skill-folder.md",  "--skill",           try ctx.path("exact-skill.md"),
+        "--prompt-template", "prompt-root", "--prompt-template", "prompt-folder.md", "--prompt-template", "exact-prompt.md",
+    };
+    const skills = [_][]const u8{ "skill:bare-skill", "skill:suffix-skill", "skill:leaf-skill" };
+    const prompts = [_][]const u8{ "bare-prompt", "suffix-prompt", "exact-prompt" };
+    const auto_skills = [_][]const u8{ "skill:profile-auto", "skill:project-auto" };
+    const auto_prompts = [_][]const u8{ "profile-note", "project-note" };
+    const states = [_]struct { flags: []const []const u8, automatic_skills: bool, automatic_prompts: bool }{
+        .{ .flags = &.{}, .automatic_skills = true, .automatic_prompts = true },
+        .{ .flags = &.{"--no-skills"}, .automatic_skills = false, .automatic_prompts = true },
+        .{ .flags = &.{"-ns"}, .automatic_skills = false, .automatic_prompts = true },
+        .{ .flags = &.{"--no-prompt-templates"}, .automatic_skills = true, .automatic_prompts = false },
+        .{ .flags = &.{"-np"}, .automatic_skills = true, .automatic_prompts = false },
+        .{ .flags = &.{ "-ns", "--no-prompt-templates" }, .automatic_skills = false, .automatic_prompts = false },
+    };
+    for (states) |scenario| {
+        const argv = try std.mem.concat(ctx.a, []const u8, &.{ &base, &paths, scenario.flags });
+        const receipt = try ctx.rpc(commands ++ "{\"type\":\"reload\"}\n" ++ commands, argv);
+        try std.testing.expectEqual(@as(usize, 3), receipt.len);
+        try expect(try Case.truth(receipt[1], "success"));
+        const before = try field(try Case.data(receipt[0]), "commands");
+        const after = try field(try Case.data(receipt[2]), "commands");
+        try expect(Case.jsonEqual(before, after));
+        const rows = before.array.items;
+        try std.testing.expectEqual(6 + (if (scenario.automatic_skills) auto_skills.len else 0) + (if (scenario.automatic_prompts) auto_prompts.len else 0), rows.len);
+        for (skills ++ prompts) |name| {
+            const found = try ctx.pick(rows, "name", name);
+            try std.testing.expectEqual(@as(usize, 1), found.len);
+            try eql("temporary", try text(try field(found[0], "sourceInfo"), "scope"));
+        }
+        for (auto_skills) |name| try std.testing.expectEqual(@as(usize, @intFromBool(scenario.automatic_skills)), (try ctx.pick(rows, "name", name)).len);
+        for (auto_prompts) |name| try std.testing.expectEqual(@as(usize, @intFromBool(scenario.automatic_prompts)), (try ctx.pick(rows, "name", name)).len);
+    }
+
+    const Turn = struct { content: []const u8, expect: struct { last_contains: []const u8 } };
+    try ctx.answersValue([_]Turn{
+        .{ .content = "owned-skill-ok", .expect = .{ .last_contains = "owned suffix skill body" } },
+        .{ .content = "owned-prompt-ok", .expect = .{ .last_contains = "owned bare prompt body argument" } },
+    });
+    const used = try ctx.pi(&(base ++ paths ++ [_][]const u8{ "-i", "--no-skills", "-np" }), .{
+        .input = "/skill:suffix-skill\n/reload\n/bare-prompt argument\n/quit\n",
+    });
+    try has(used.stdout, "owned-skill-ok");
+    try has(used.stdout, "Reloaded: 0 context file(s), 3 skill(s), 3 template(s)");
+    try has(used.stdout, "owned-prompt-ok");
+}
+
+fn explicitResourceControls(ctx: *Case) !void {
+    try ctx.write("agent/prompts/legacy-name.md", "owned legacy name text");
+    try ctx.write("not-markdown.txt", "not a resource");
+    try ctx.write("outside-relative.md", "owned relative legacy text");
+    try ctx.write("outside-absolute.md", "owned absolute legacy text");
+    try ctx.makeDir("child");
+    const Turn = struct { content: []const u8, expect: struct { last_contains: []const u8 } };
+    try ctx.answersValue([_]Turn{.{ .content = "legacy-name-ok", .expect = .{ .last_contains = "owned legacy name text" } }});
+    const named = try ctx.pi(&.{ "--no-session", "--no-context-files", "--prompt-template", "legacy-name", "-p" }, .{});
+    try has(named.stdout, "legacy-name-ok");
+    const invalid = try ctx.pi(&.{ "--no-session", "--no-context-files", "--prompt-template", "./not-markdown.txt", "-p" }, .{ .success = false });
+    try not(invalid.stdout, "legacy-name-ok");
+    try has(invalid.stderr, "ExpectedMarkdown");
+
+    // Both test paths are owned by this case, but outside the child CWD.
+    // Keep the original explicit-path route without adding a metadata probe.
+    const legacy = try ctx.pi(&.{
+        "--no-session",      "--no-context-files",     "--no-prompt-templates", "--mode",                            "rpc",
+        "--prompt-template", "../outside-relative.md", "--prompt-template",     try ctx.path("outside-absolute.md"),
+    }, .{ .cwd = "child", .input = commands });
+    const rows = try ctx.jsonLines(legacy.stdout);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const list = (try field(try Case.data(rows[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    for ([_][]const u8{ "outside-relative", "outside-absolute" }) |name|
+        try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(list, "name", name)).len);
 }
 
 fn configuredResourceFilters(ctx: *Case) !void {
@@ -507,6 +600,80 @@ fn localPackage(ctx: *Case) !void {
             if (entry.kind == .directory) try dirs.append(ctx.a, try std.fs.path.join(ctx.a, &.{ base, entry.name }));
         }
     }
+}
+
+fn packageIdentity(ctx: *Case) !void {
+    const shared = "@local/identity-shared";
+    const personal_registry = "agent/packages.json";
+    const local_registry = ".pi/packages.json";
+    const exact_denied = "prompts/owned-denied.md";
+    try ctx.write("shared/package.json", "{\"name\":\"" ++ shared ++ "\",\"pi\":{\"skills\":[\"./skills\"],\"prompts\":[\"./" ++ exact_denied ++ "\",\"./prompts/*.md\"]}}");
+    try ctx.write("shared/skills/check/SKILL.md", "---\nname: shared-check\n---\nowned shared skill");
+    try ctx.write("shared/prompts/owned-kept.md", "owned shared prompt");
+    try ctx.write("shared/" ++ exact_denied, "owned separately disabled prompt");
+    try ctx.write("personal-twin/package.json", "{\"name\":\"@local/same-display\"}");
+    try ctx.write("personal-twin/prompts/personal-twin.md", "owned personal twin");
+    try ctx.write("project-twin/package.json", "{\"name\":\"@local/same-display\"}");
+    try ctx.write("project-twin/prompts/project-twin.md", "owned project twin");
+    _ = try ctx.pi(&.{ "install", "./shared" }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "install", "--local", "path:./shared/." }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "install", "./personal-twin" }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "install", "-l", "./project-twin" }, .{ .mock = false });
+
+    const personally = try ctx.read(personal_registry);
+    const approved = try ctx.read(local_registry);
+    const user_shared = try at(try ctx.parse(personally), 0);
+    const project_shared = try at(try ctx.parse(approved), 0);
+    try eql(try text(user_shared, "path"), try text(project_shared, "path"));
+    try expect(!Case.eql(
+        try text(try at(try ctx.parse(personally), 1), "path"),
+        try text(try at(try ctx.parse(approved), 1), "path"),
+    ));
+
+    const opts = [_][]const u8{ "--no-session", "--no-context-files", "--no-tools" };
+    _ = try ctx.pi(&.{ "config", "-l", shared, "--disable", "prompts", "--resource", exact_denied }, .{ .mock = false });
+    const filtered = try ctx.read(local_registry);
+    const received = try ctx.rpc(commands ++ "{\"type\":\"reload\"}\n" ++ commands, &(opts ++ [_][]const u8{"--approve"}));
+    try expect(received.len == 3);
+    try expect(try Case.truth(received[1], "success"));
+    const one = try field(try Case.data(received[0]), "commands");
+    const two = try field(try Case.data(received[2]), "commands");
+    try expect(Case.jsonEqual(one, two));
+    const rows = one.array.items;
+    try expect(rows.len == 4);
+    for ([_][]const u8{ "skill:shared-check", "owned-kept", "project-twin", "personal-twin" }) |name|
+        try expect((try ctx.pick(rows, "name", name)).len == 1);
+    try expect((try ctx.pick(rows, "name", "owned-denied")).len == 0);
+    try eql("project", try text(try field((try ctx.pick(rows, "name", "owned-kept"))[0], "sourceInfo"), "scope"));
+    try eql(filtered, try ctx.read(local_registry));
+
+    const no_trust = try ctx.rpc(commands, &(opts ++ [_][]const u8{"--no-approve"}));
+    const user_rows = (try field(try Case.data(no_trust[0]), "commands")).array.items;
+    try expect(user_rows.len == 4);
+    for ([_][]const u8{ "skill:shared-check", "owned-kept", "owned-denied", "personal-twin" }) |name| {
+        const hit = try ctx.pick(user_rows, "name", name);
+        try expect(hit.len == 1);
+        try eql("user", try text(try field(hit[0], "sourceInfo"), "scope"));
+    }
+
+    _ = try ctx.pi(&.{ "config", "-l", shared, "--disable", "prompts" }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "config", "-l", shared, "--disable", "skills" }, .{ .mock = false });
+    const disabled = try ctx.read(local_registry);
+    // The winning row is still a whole-root shadow. Attempting to fall back
+    // to the enabled personal row would read this intentionally bad manifest.
+    try ctx.write("shared/package.json", "unread fixture");
+    const emptied = try ctx.rpc(commands, &(opts ++ [_][]const u8{"--approve"}));
+    const twin_rows = (try field(try Case.data(emptied[0]), "commands")).array.items;
+    try expect(twin_rows.len == 2);
+    for ([_][]const u8{ "project-twin", "personal-twin" }) |name| try expect((try ctx.pick(twin_rows, "name", name)).len == 1);
+
+    try ctx.write("agent/settings.json", "{\"packages\":[]}");
+    const narrowed = try ctx.rpc(commands, &(opts ++ [_][]const u8{"--approve"}));
+    const final = (try field(try Case.data(narrowed[0]), "commands")).array.items;
+    try expect(final.len == 1);
+    try eql("project-twin", try text(final[0], "name"));
+    try eql(personally, try ctx.read(personal_registry));
+    try eql(disabled, try ctx.read(local_registry));
 }
 
 fn packageCommandNames(ctx: *Case, trusted: bool, expected: []const []const u8) !void {

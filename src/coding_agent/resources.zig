@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const context = @import("context.zig");
+const configured_files = @import("configured_files.zig");
 const markdown = @import("markdown.zig");
 const prompts = @import("prompts.zig");
 const skills = @import("skills.zig");
@@ -48,6 +49,44 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn pathArg(arg: []const u8) bool {
     return std.mem.endsWith(u8, arg, ".md") or std.mem.indexOfAny(u8, arg, "/\\") != null or std.fs.path.isAbsolute(arg) or eq(arg, ".");
 }
+const ExplicitParts = struct {
+    parts: [32][]const u8 = undefined,
+    len: usize = 0,
+};
+
+/// New kind detection is restricted to literal portable descendants of the
+/// already admitted CWD. These are spelling checks, not realpath probes.
+/// A spelling outside this cohort never gains an additional filesystem lookup.
+fn ownedExplicitParts(cwd: []const u8, arg: []const u8) ?ExplicitParts {
+    const path = std.fs.path;
+    const windows = @import("builtin").os.tag == .windows;
+    if (!path.isAbsolute(cwd) or arg.len == 0 or arg.len > 4096) return null;
+    if (windows and (cwd.len < 3 or !std.ascii.isAlphabetic(cwd[0]) or cwd[1] != ':' or !path.isSep(cwd[2]))) return null;
+    var relative = arg;
+    if (path.isAbsolute(arg)) {
+        if (arg.len < cwd.len) return null;
+        for (arg[0..cwd.len], cwd) |left, right| {
+            if (path.isSep(left) and path.isSep(right)) continue;
+            const same = if (windows) std.ascii.toLower(left) == std.ascii.toLower(right) else left == right;
+            if (!same) return null;
+        }
+        if (arg.len > cwd.len and !path.isSep(arg[cwd.len]) and !path.isSep(cwd[cwd.len - 1])) return null;
+        relative = arg[cwd.len..];
+    } else if (path.isSep(arg[0])) return null;
+
+    var result: ExplicitParts = .{};
+    var chunks = std.mem.tokenizeAny(u8, relative, if (windows) "/\\" else "/");
+    while (chunks.next()) |part| {
+        if (eq(part, ".")) continue;
+        if (eq(part, "..") or result.len == result.parts.len) return null;
+        const visible = if (part[0] == '.') part[1..] else part;
+        if (!configured_files.isPortableRelativePath(visible)) return null;
+        result.parts[result.len] = part;
+        result.len += 1;
+    }
+    return result;
+}
+
 pub const max_commands = 512;
 pub const builtins = [_][]const u8{ "help", "mcp", "theme", "paste", "send", "cancel", "attach", "follow-up", "cycle-model", "models", "scoped-models", "?", "quit", "exit", "session", "new", "name", "model", "context", "compact", "export", "export-jsonl", "backup", "import", "import-copy", "fork", "clone", "tree", "tree-preview", "tree-summary", "label", "labels", "reload", "hotkeys", "tool-output", "changelog", "copy", "login", "logout", "settings", "trust", "resume", "commands", "thinking" };
 fn reserved(name: []const u8) bool {
@@ -65,6 +104,8 @@ const Inventory = struct {
     templates: std.ArrayList(prompts.PromptTemplate) = .empty,
     found: std.ArrayList(skills.Skill) = .empty,
     package_filter: ?packages.Package = null,
+    named_skills: std.ArrayList([]const u8) = .empty,
+    bare_template_paths: std.ArrayList([]const u8) = .empty,
 
     fn add(self: *Inventory, item: anytype, scope: []const u8, pkg: ?[]const u8) !void {
         const is_skill = @TypeOf(item) == skills.Skill;
@@ -74,13 +115,10 @@ const Inventory = struct {
             }
         }
         if (!is_skill and (reserved(item.name) or item.name.len == 0 or prompts.nameLength(item.name) != item.name.len)) return;
-        if (is_skill and !eq(scope, "temporary")) {
-            var has_filter = false;
-            for (self.opts.skill_args) |arg| {
-                if (pathArg(arg)) continue;
-                has_filter = true;
-                if (eq(arg, item.name)) break;
-            } else if (has_filter) return;
+        if (is_skill and !eq(scope, "temporary") and self.named_skills.items.len != 0) {
+            for (self.named_skills.items) |name| {
+                if (eq(name, item.name)) break;
+            } else return;
         }
         const name = if (is_skill) try std.mem.concat(self.a, u8, &.{ "skill:", item.name }) else item.name;
         for (self.commands.items) |other| if (eq(name, other.name)) return;
@@ -97,36 +135,42 @@ const Inventory = struct {
     }
 
     fn scan(self: *Inventory, dir: []const u8, scope: []const u8, pkg: ?[]const u8, comptime skill: bool) !void {
+        const gate: ?configured_files.MemberGate = if (pkg != null and self.package_filter != null) .{
+            .context = self,
+            .allowsFn = struct {
+                fn check(opaque_context: *const anyopaque, path: []const u8) bool {
+                    const inventory: *const Inventory = @ptrCast(@alignCast(opaque_context));
+                    const row = inventory.package_filter orelse return false;
+                    return row.includesFile(if (skill) .skills else .prompts, path);
+                }
+            }.check,
+        } else null;
         if (skill) {
             var entries: std.ArrayList(skills.Skill) = .empty;
-            try skills.scanSkillsDir(self.a, self.io, dir, &entries);
+            try skills.scanFilteredDir(self.a, self.io, dir, &entries, gate);
             for (entries.items) |item| try self.add(item, scope, pkg);
         } else {
             var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
-            try prompts.scanDir(self.a, self.io, dir, &entries);
-            std.mem.sort(prompts.PromptTemplate, entries.items, {}, struct {
-                fn lt(_: void, a: prompts.PromptTemplate, b: prompts.PromptTemplate) bool {
-                    return std.mem.lessThan(u8, a.name, b.name);
-                }
-            }.lt);
-            for (entries.items) |item| try self.add(item, scope, pkg);
+            try prompts.scanFilteredDir(self.a, self.io, dir, &entries, gate);
+            try self.addTemplates(entries.items, scope, pkg);
         }
     }
+
+    fn addTemplates(self: *Inventory, entries: []prompts.PromptTemplate, scope: []const u8, pkg: ?[]const u8) !void {
+        std.mem.sort(prompts.PromptTemplate, entries, {}, struct {
+            fn lt(_: void, a: prompts.PromptTemplate, b: prompts.PromptTemplate) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lt);
+        for (entries) |item| try self.add(item, scope, pkg);
+    }
+
     fn scanBase(self: *Inventory, base: []const u8, scope: []const u8, pkg: ?[]const u8) !void {
         if (!self.opts.no_skills) try self.scan(try std.fs.path.join(self.a, &.{ base, "skills" }), scope, pkg, true);
         if (!self.opts.no_prompt_templates) try self.scan(try std.fs.path.join(self.a, &.{ base, "prompts" }), scope, pkg, false);
     }
-    fn loadPackages(self: *Inventory, dir: []const u8, scope: []const u8) !void {
-        if (self.opts.no_skills and self.opts.no_prompt_templates) return;
-        const registered = try packages.list(self.a, self.io, dir);
-        if (registered.len == 0) return;
-        const policy: package_selection.Policy = if (eq(scope, "user"))
-            try package_selection.loadProfile(self.a, self.io, dir)
-        else
-            .unchanged;
-        defer policy.deinit(self.a);
+    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: []const u8) !void {
         for (registered) |pkg| {
-            if (!policy.allowsRegistered(pkg.path)) continue;
             const load_skills = !self.opts.no_skills and pkg.loads(.skills);
             const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts);
             if (!load_skills and !load_prompts) continue;
@@ -147,9 +191,81 @@ const Inventory = struct {
         }
     }
 
+    fn scanExplicitOpened(self: *Inventory, directory: Io.Dir, display: []const u8, comptime skill: bool) !void {
+        const before = self.commands.items.len;
+        if (skill) {
+            var entries: std.ArrayList(skills.Skill) = .empty;
+            try skills.scanOpenedDir(self.a, self.io, directory, display, &entries);
+            for (entries.items) |item| try self.add(item, "temporary", null);
+        } else {
+            var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
+            try prompts.scanOpenedDir(self.a, self.io, directory, display, &entries);
+            try self.addTemplates(entries.items, "temporary", null);
+        }
+        if (self.commands.items.len == before) return error.NoResourcesAtPath;
+    }
+
+    fn explicitOwned(self: *Inventory, cwd: []const u8, arg: []const u8, marked: bool, comptime skill: bool) !bool {
+        // Existing native logical shorthands remain names when there is no
+        // admitted directory. Never probe a nonportable bare spelling.
+        if (!marked and !configured_files.isPortableRelativePath(arg)) return false;
+        const owned = ownedExplicitParts(cwd, arg) orelse return false;
+        var directory = try Io.Dir.cwd().openDir(self.io, cwd, .{ .follow_symlinks = false, .iterate = owned.len == 0 });
+        defer directory.close(self.io);
+        var display = cwd;
+        for (owned.parts[0..owned.len], 0..) |part, i| {
+            const final = i + 1 == owned.len;
+            const info = directory.statFile(self.io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => if (!marked) return false else if (std.mem.endsWith(u8, arg, ".md")) return err else return error.NoResourcesAtPath,
+                else => return err,
+            };
+            if (!marked and info.kind != .directory) return false;
+            const entry_path = try std.fs.path.join(self.a, &.{ display, part });
+            switch (info.kind) {
+                .directory => {
+                    const opened = try directory.openDir(self.io, part, .{ .follow_symlinks = false, .iterate = final });
+                    const after = opened.stat(self.io) catch |err| {
+                        opened.close(self.io);
+                        return err;
+                    };
+                    if (after.kind != .directory or after.inode != info.inode) {
+                        opened.close(self.io);
+                        return error.ExplicitResourceChanged;
+                    }
+                    directory.close(self.io);
+                    directory = opened;
+                    display = entry_path;
+                },
+                .file => {
+                    if (!final) return error.NotDir;
+                    if (!std.mem.endsWith(u8, part, ".md")) return error.ExpectedMarkdown;
+                    const item = if (skill)
+                        try skills.loadOrdinaryChild(self.a, self.io, directory, entry_path)
+                    else
+                        try prompts.loadOrdinaryChild(self.a, self.io, directory, entry_path);
+                    try self.add(item, "temporary", null);
+                    return true;
+                },
+                else => return error.ExpectedOrdinaryResourceLeaf,
+            }
+        }
+        try self.scanExplicitOpened(directory, display, skill);
+        return true;
+    }
+
     fn explicit(self: *Inventory, cwd: []const u8, comptime skill: bool) !void {
         for (if (skill) self.opts.skill_args else self.opts.template_args) |arg| {
-            if (!pathArg(arg)) continue;
+            const marked = pathArg(arg);
+            if (try self.explicitOwned(cwd, arg, marked, skill)) {
+                if (!skill and !marked) try self.bare_template_paths.append(self.a, arg);
+                continue;
+            }
+            if (!marked) {
+                if (skill) try self.named_skills.append(self.a, arg);
+                continue;
+            }
+            // Preserve the existing explicit-only route for spellings outside
+            // the new CWD cohort. Do not stat or reclassify those spellings.
             const path = try std.fs.path.resolve(self.a, &.{ cwd, arg });
             if (std.mem.endsWith(u8, path, ".md")) {
                 const item = if (skill) try skills.loadFile(self.a, self.io, path) else try prompts.loadFile(self.a, self.io, path);
@@ -175,6 +291,7 @@ pub const Snapshot = struct {
     context_count: usize,
     context_prompt: []const u8,
     base: []const u8,
+    bare_template_paths: []const []const u8 = &.{},
 
     pub fn deinit(self: *Snapshot) void {
         self.arena.deinit();
@@ -190,22 +307,25 @@ pub const Snapshot = struct {
         // Explicit paths work even with automatic discovery disabled.
         try inv.explicit(cwd, true);
         try inv.explicit(cwd, false);
-        if (opts.trusted) {
-            const project = try std.fs.path.join(a, &.{ cwd, ".pi" });
+        const project_dir: ?[]const u8 = if (opts.trusted) try std.fs.path.join(a, &.{ cwd, ".pi" }) else null;
+        const planned: package_selection.RegisteredPlan = if (opts.no_skills and opts.no_prompt_templates)
+            .{}
+        else
+            try package_selection.loadRegistered(a, io, agent_dir, project_dir);
+        if (project_dir) |project| {
             try inv.scanBase(project, "project", null);
             if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
             if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try inv.add(item, "project", null);
-            try inv.loadPackages(project, "project");
+            try inv.loadPackages(planned.project, "project");
             if (!opts.no_skills) try inv.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), "project", null, true);
         }
         if (agent_dir) |dir| {
             try inv.scanBase(dir, "user", null);
             if (!opts.no_skills) for (try skills.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
             if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, dir)) |item| try inv.add(item, "user", null);
-            try inv.loadPackages(dir, "user");
+            try inv.loadPackages(planned.user, "user");
         }
-        for (opts.skill_args) |arg| {
-            if (pathArg(arg)) continue;
+        for (inv.named_skills.items) |arg| {
             for (inv.found.items) |skill| {
                 if (eq(arg, skill.name)) break;
             } else return error.UnknownSkill;
@@ -228,7 +348,19 @@ pub const Snapshot = struct {
             .extra_appends = extra,
             .skills_summary = if (opts.skill_reader) |reader| try skills.summarizeFor(a, inv.found.items, reader) else "",
         });
-        return .{ .arena = arena, .opts = opts, .cwd = cwd, .agent_dir = agent_dir, .commands = inv.commands.items, .templates = inv.templates.items, .found = inv.found.items, .context_count = bundle.files.len, .context_prompt = ctx, .base = base };
+        return .{
+            .arena = arena,
+            .opts = opts,
+            .cwd = cwd,
+            .agent_dir = agent_dir,
+            .commands = inv.commands.items,
+            .templates = inv.templates.items,
+            .found = inv.found.items,
+            .context_count = bundle.files.len,
+            .context_prompt = ctx,
+            .base = base,
+            .bare_template_paths = inv.bare_template_paths.items,
+        };
     }
 
     pub fn systemPrompt(self: *const Snapshot, gpa: Allocator, thinking: ?[]const u8) ![]u8 {
@@ -238,6 +370,7 @@ pub const Snapshot = struct {
 
     pub fn initialTemplate(self: *const Snapshot, gpa: Allocator, arg: []const u8, model: []const u8, provider: []const u8) !?[]u8 {
         if (pathArg(arg)) return null;
+        for (self.bare_template_paths) |declared| if (eq(arg, declared)) return null;
         const template = prompts.findByName(self.templates, arg) orelse return error.UnknownTemplate;
         return try prompts.invoke(gpa, template, "", self.cwd, model, provider);
     }
@@ -262,6 +395,125 @@ pub const Snapshot = struct {
         return try prompts.invoke(gpa, template, input[end..], self.cwd, model, provider);
     }
 };
+
+test "explicit kind eligibility never probes outside its literal CWD cohort" {
+    const t = std.testing;
+    const windows = @import("builtin").os.tag == .windows;
+    const cwd = if (windows) "C:\\owned\\case" else "/owned/case";
+    const direct = (ownedExplicitParts(cwd, "bare-child") orelse return error.MissingFixtureEligibility);
+    try t.expectEqual(@as(usize, 1), direct.len);
+    try t.expectEqualStrings("bare-child", direct.parts[0]);
+    const nested = (ownedExplicitParts(cwd, "./.agents/notes.md") orelse return error.MissingFixtureEligibility);
+    try t.expectEqual(@as(usize, 2), nested.len);
+    try t.expectEqualStrings("notes.md", nested.parts[1]);
+    const absolute = if (windows) "c:/owned/case/thin.md" else "/owned/case/thin.md";
+    try t.expectEqualStrings("thin.md", (ownedExplicitParts(cwd, absolute) orelse return error.MissingFixtureEligibility).parts[0]);
+    try t.expect(ownedExplicitParts(cwd, if (windows) "C:\\owned\\case-other\\thing.md" else "/owned/case-other/thing.md") == null);
+    for ([_][]const u8{ "../peer.md", "dir/../peer.md", "a:extra", ".\\..\\peer.md", "bad\x00name", "" }) |arg|
+        try t.expect(ownedExplicitParts(cwd, arg) == null);
+}
+
+test "registered package winner suppresses denied member opens and empty fallback before manifest" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var absolute: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = absolute[0..try tmp.dir.realPath(plain, &absolute)];
+    const profile = try std.fs.path.join(a, &.{ cwd, "profile" });
+    const pkg_path = try std.fs.path.join(a, &.{ cwd, "shared" });
+
+    const Probe = struct {
+        const Phase = enum { member, manifest, untrusted_registry };
+        threadlocal var phase: Phase = .member;
+        threadlocal var trips: usize = 0;
+        threadlocal var local_registry: []const u8 = "";
+
+        fn refused(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const forbidden = switch (phase) {
+                .member => eq(leaf, "SKILL.md") or eq(leaf, "denied-prompt.md"),
+                .manifest => eq(leaf, "package.json"),
+                .untrusted_registry => eq(path, local_registry),
+            };
+            if (forbidden) trips += 1;
+            return forbidden;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refused(path)) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, ".pi");
+    try tmp.dir.createDirPath(plain, "shared/skills/blocked/examples");
+    try tmp.dir.createDirPath(plain, "shared/prompts");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/package.json", .data = "{\"name\":\"fixture\",\"pi\":{\"skills\":[\"./skills\"],\"prompts\":[\"./prompts\"]}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/skills/keep-skill.md", .data = "---\ndescription: owned flat skill\n---\nallowed" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/skills/blocked/SKILL.md", .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/skills/blocked/examples/SKILL.md", .data = "---\nname: hidden-example\n---\nnot a separate admitted skill" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/prompts/keep-prompt.md", .data = "owned allowed prompt" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/prompts/denied-prompt.md", .data = "\xff" });
+    const personal = packages.Package{ .name = "fixture", .path = pkg_path };
+    var local = personal;
+    local.excluded_skills = &.{"skills/blocked/SKILL.md"};
+    local.excluded_prompts = &.{"prompts/denied-prompt.md"};
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/packages.json", .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{personal}, .{ .emit_null_optional_fields = false }) });
+    try tmp.dir.writeFile(plain, .{ .sub_path = ".pi/packages.json", .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{local}, .{ .emit_null_optional_fields = false }) });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.phase = .member;
+    Probe.trips = 0;
+    defer {
+        Probe.phase = .member;
+        Probe.trips = 0;
+        Probe.local_registry = "";
+    }
+    const trusted = Options{ .trusted = true, .no_context_files = true };
+    var kept = try Snapshot.load(t.allocator, io, cwd, profile, trusted);
+    defer kept.deinit();
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+    try t.expectEqual(@as(usize, 2), kept.commands.len);
+    try t.expectEqualStrings("skill:keep-skill", kept.commands[0].name);
+    try t.expectEqualStrings("keep-prompt", kept.commands[1].name);
+    for (kept.commands) |entry| try t.expectEqualStrings("project", entry.sourceInfo.scope);
+
+    local.skills_enabled = false;
+    local.prompts_enabled = false;
+    try tmp.dir.writeFile(plain, .{ .sub_path = ".pi/packages.json", .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{local}, .{ .emit_null_optional_fields = false }) });
+    Probe.phase = .manifest;
+    var empty = try Snapshot.load(t.allocator, io, cwd, profile, trusted);
+    defer empty.deinit();
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+    try t.expectEqual(@as(usize, 0), empty.commands.len);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/skills/blocked/SKILL.md", .data = "---\nname: now-personal\n---\nowned personal skill" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "shared/prompts/denied-prompt.md", .data = "owned personal prompt" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = ".pi/packages.json", .data = "untrusted fixture must not be read" });
+    Probe.local_registry = try std.fs.path.join(a, &.{ cwd, ".pi", "packages.json" });
+    Probe.phase = .untrusted_registry;
+    var regular = try Snapshot.load(t.allocator, io, cwd, profile, .{ .no_context_files = true });
+    defer regular.deinit();
+    try t.expectEqual(@as(usize, 0), Probe.trips);
+    try t.expectEqual(@as(usize, 4), regular.commands.len);
+    for (regular.commands) |entry| {
+        try t.expectEqualStrings("user", entry.sourceInfo.scope);
+        try t.expect(!eq("skill:hidden-example", entry.name));
+    }
+}
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {
     const gpa = std.testing.allocator;

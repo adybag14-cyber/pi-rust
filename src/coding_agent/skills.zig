@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const markdown = @import("markdown.zig");
+const MemberGate = @import("configured_files.zig").MemberGate;
 
 pub const Skill = struct {
     name: []const u8,
@@ -75,6 +76,12 @@ pub fn discoverTrusted(
 
 pub fn loadFile(gpa: Allocator, io: Io, path: []const u8) !Skill {
     return (try loadMarkdown(gpa, io, path, false)) orelse unreachable;
+}
+
+/// The caller already holds and has admitted this directory.
+pub fn loadOrdinaryChild(gpa: Allocator, io: Io, directory: Io.Dir, path: []const u8) !Skill {
+    const content = (try @import("configured_files.zig").readOrdinaryChild(gpa, io, directory, std.fs.path.basename(path), 512 * 1024, false)).?;
+    return (try takeMarkdown(gpa, path, content, false)) orelse unreachable;
 }
 
 fn loadMarkdown(gpa: Allocator, io: Io, path: []const u8, flat: bool) !?Skill {
@@ -209,15 +216,28 @@ const Scan = struct {
 };
 
 pub fn scanSkillsDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill)) !void {
-    var storage = std.heap.ArenaAllocator.init(gpa);
-    defer storage.deinit();
-    var state = Scan{ .arena = storage.allocator() };
+    try scanFilteredDir(gpa, io, dir_path, out, null);
+}
+
+pub fn scanFilteredDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.ArrayList(Skill), gate: ?MemberGate) !void {
     const dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.SymLinkLoop => return,
         else => return err,
     };
     defer dir.close(io);
-    try scan(gpa, io, dir, dir_path, out, 0, &state);
+    try scanOpenedFiltered(gpa, io, dir, dir_path, out, gate);
+}
+
+/// Use the same bounded discovery on a caller-admitted, already open directory.
+pub fn scanOpenedDir(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(Skill)) !void {
+    try scanOpenedFiltered(gpa, io, dir, dir_path, out, null);
+}
+
+fn scanOpenedFiltered(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(Skill), gate: ?MemberGate) !void {
+    var storage = std.heap.ArenaAllocator.init(gpa);
+    defer storage.deinit();
+    var state = Scan{ .arena = storage.allocator() };
+    try scan(gpa, io, dir, dir_path, out, 0, &state, gate);
 }
 
 const Child = struct {
@@ -228,7 +248,7 @@ const Child = struct {
     }
 };
 
-fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(Skill), depth: usize, state: *Scan) anyerror!void {
+fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(Skill), depth: usize, state: *Scan, gate: ?MemberGate) anyerror!void {
     const restore = state.rules.items.len;
     defer state.rules.shrinkRetainingCapacity(restore);
     try state.load(dir, io, dir_path);
@@ -246,6 +266,9 @@ fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.Arr
         const path = try std.fs.path.join(state.arena, &.{ dir_path, entry.name });
         if (try state.ignored(path, is_dir)) continue;
         if (!is_dir and main) {
+            // An excluded ordinary entry still owns this skill directory.
+            // Do not open it or reinterpret nested examples as new skills.
+            if (gate) |filter| if (!filter.allows(path)) return;
             if (out.items.len >= 512) return error.TooManySkills;
             var skill = (try scannedMarkdown(gpa, io, dir, path, false)) orelse continue;
             errdefer skill.deinit(gpa);
@@ -263,8 +286,9 @@ fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.Arr
                 else => return err,
             };
             defer next.close(io);
-            try scan(gpa, io, next, child.path, out, depth + 1, state);
+            try scan(gpa, io, next, child.path, out, depth + 1, state, gate);
         } else {
+            if (gate) |filter| if (!filter.allows(child.path)) continue;
             if (out.items.len >= 512) return error.TooManySkills;
             var skill = (try scannedMarkdown(gpa, io, dir, child.path, true)) orelse continue;
             errdefer skill.deinit(gpa);
