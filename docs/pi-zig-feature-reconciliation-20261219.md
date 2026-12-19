@@ -82,3 +82,10 @@ The fold remains **164 Verified, 352 Partial, 241 Missing, 14 Not applicable**. 
 - [#124](https://github.com/adybag14-cyber/pi-rust/pull/124) adds the explicit forward-only wrapped transcript. Actual POSIX resizes with a key preserve the selected original and its byte anchor. Windows deliberately skips that particular case; the earlier Windows composer-only no-key checks still pass. [Preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50546207612) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/50546985682) do not establish idle transcript repaint or a physical frame origin after reflow.
 
 **No grade changes in this tranche.** The frozen total remains **164 Verified, 352 Partial, 241 Missing, 14 Not applicable**. These are counts of original acceptance rows, not a completion percentage.
+
+### Published SDK and selected-session evidence through #125
+
+- [#123](https://github.com/adybag14-cyber/pi-rust/pull/123) preserves original numeric receipt ownership through in-memory compaction and proved selected copies. The 24 targeted and eight declaration checks passed on all three platforms in both the exact preview and the separate main run. Existing saved histories without original lineage remain incomplete; no reprice, billing, or format equivalence is claimed.
+- [#125](https://github.com/adybag14-cyber/pi-rust/pull/125) qualified six bounded native selected-session behaviors on Windows, macOS and Ubuntu before and after merge. The guarded optional paths preserve default command behavior, and ordinary current-title bytes are not rewritten when freshness is known. The new evidence only narrows the known limits in the overlay.
+
+**Grades unchanged:** 164 Verified, 352 Partial, 241 Missing, 14 Not applicable.

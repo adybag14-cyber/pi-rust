@@ -96,6 +96,12 @@ jobs:
             --test-filter 'session allocation failures leave reusable state and release partial clones' \
             --test-filter 'original usage append and fork allocation failures leave the selected branch intact' \
             --test-filter 'original usage projection allocation failures preserve the admitted active frontier' \
+            --test-filter 'SDK bounded branch copy keeps active, inclusive non-user and explicit root selections distinct' \
+            --test-filter 'SDK bounded branch copy refuses unknown, busy, queued and unallocatable copies before replacing the owner' \
+            --test-filter 'SDK prepared navigation keeps true noops and failed reviews from moving sibling branches' \
+            --test-filter 'SDK prepared navigation refuses foreign, reselected and replaced trees using the existing history owner' \
+            --test-filter 'SDK active history checkpoint rejects foreign and reselected branches before copying' \
+            --test-filter 'SDK active history checkpoint rejects projected roots and never treats replacement as continuation' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
