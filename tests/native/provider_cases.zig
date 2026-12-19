@@ -21,6 +21,7 @@ pub const cases = .{
     .{ "test_opencode_console_text_route_has_no_implicit_plan_switch", openCodeConsoleTextRoute },
     .{ "test_xiaomi_mimo_text_route_uses_paygo_wire_and_its_own_key", xiaomiTextRoute },
     .{ "test_baseten_model_api_preserves_text_model_ids_and_key_scope", basetenTextRoute },
+    .{ "test_minimax_global_projects_only_text_and_keeps_region_key_scope", miniMaxTextRoute },
     .{ "test_xai_text_responses_are_stateless_and_do_not_dispatch_tools", xaiTextResponses },
     .{ "test_request_deadline_joins_each_successful_turn_and_retry", deadlineRetry },
     .{ "test_google_tool_round_trip", google },
@@ -413,6 +414,7 @@ const NamedTextSpec = struct {
     model: []const u8,
     limit_field: []const u8 = "max_tokens",
     disables_thinking: bool = false,
+    separate_reasoning: bool = false,
 };
 
 fn hardwareTextRoutes(ctx: *Case) !void {
@@ -460,6 +462,15 @@ fn basetenTextRoute(ctx: *Case) !void {
     try checkTextRoutes(ctx, &.{
         .{ .provider = "baseten", .key = "BASETEN_API_KEY", .model = "openai/gpt-oss-120b" },
         .{ .provider = "baseten", .key = "BASETEN_API_KEY", .model = "meta-models/muse-spark-open" },
+    });
+}
+
+fn miniMaxTextRoute(ctx: *Case) !void {
+    try ctx.env.put("MINIMAX_CN_API_KEY", "dummy");
+    defer _ = ctx.env.swapRemove("MINIMAX_CN_API_KEY");
+    try checkTextRoutes(ctx, &.{
+        .{ .provider = "minimax", .key = "MINIMAX_API_KEY", .model = "MiniMax-M4", .limit_field = "max_completion_tokens", .separate_reasoning = true },
+        .{ .provider = "minimax", .key = "MINIMAX_API_KEY", .model = "MiniMax-M3.1-Flash", .limit_field = "max_completion_tokens", .separate_reasoning = true },
     });
 }
 
@@ -550,7 +561,14 @@ fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
         try Case.absent(present.stderr, "NOT-A-KEY");
 
         var fixture: Endpoint = undefined;
-        const url = try fixture.create(ctx, &.{ success, streamed, emitted, success });
+        const normal = if (spec.separate_reasoning) Endpoint.Reply{ .body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"inert separate marker\",\"content\":\"collected scoped reply\"},\"finish_reason\":\"stop\"}]}" } else success;
+        const chunks = if (spec.separate_reasoning) try @import("wire_stream_cases.zig").stream(ctx, &.{
+            "{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"inert separate marker\"},\"finish_reason\":null}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"streamed \"},\"finish_reason\":null}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"scoped reply\"},\"finish_reason\":\"stop\"}]}",
+            "[DONE]",
+        }) else streamed;
+        const url = try fixture.create(ctx, &.{ normal, chunks, emitted, success });
         defer fixture.destroy();
         const common: []const []const u8 = &.{ "--provider", spec.provider, "--model", spec.model, "--base-url", url, "--no-session", "--no-tools" };
         const implicit = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "no ambient custom key" } }), .{ .mock = false, .success = false });
@@ -565,6 +583,9 @@ fn checkTextRoutes(ctx: *Case, specs: []const NamedTextSpec) !void {
         const c = try ctx.pi(try concat(ctx, &.{ valid, &.{ "-p", "inert tool" } }), .{ .mock = false, .success = false });
         try Case.contains(a.stdout, "collected scoped reply");
         try Case.contains(b.stdout, "streamed scoped reply");
+        if (spec.separate_reasoning) {
+            for ([_][]const u8{ a.stdout, a.stderr, b.stdout, b.stderr }) |out| try Case.absent(out, "inert separate marker");
+        }
         try Case.contains(c.stderr, "ProviderUnexpectedToolCall");
         try t.expect(!(try ctx.exists("not-written.txt")));
 

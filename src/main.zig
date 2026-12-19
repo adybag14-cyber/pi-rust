@@ -328,7 +328,7 @@ fn start(init: std.process.Init) !void {
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
-        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten => "openai-completions",
+        .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax => "openai-completions",
         .xai => "openai-responses",
         .anthropic => "anthropic-messages",
         .google => "google-generative-ai",
@@ -405,6 +405,7 @@ fn start(init: std.process.Init) !void {
             .opencode => config.ENV_OPENCODE_KEY,
             .xiaomi => config.ENV_XIAOMI_KEY,
             .baseten => config.ENV_BASETEN_KEY,
+            .minimax => config.ENV_MINIMAX_KEY,
             .mock => "PI_API_KEY",
         };
         if (try coding.settings.loadCredential(arena, io, agent_dir.?, key_name)) |k| {
@@ -562,7 +563,7 @@ fn start(init: std.process.Init) !void {
                 .deepseek_text = deepseek_text,
                 .scoped_text = scoped_text and !scoped_responses,
                 .scoped_responses_text = scoped_responses,
-                .scoped_completion_limit = provider == .cerebras,
+                .scoped_completion_limit = provider == .cerebras or provider == .minimax,
                 .scoped_mimo_text = provider == .xiaomi,
                 .gpa = gpa,
                 .io = io,
@@ -600,6 +601,8 @@ fn start(init: std.process.Init) !void {
                 "error: set XIAOMI_API_KEY or --api-key to use the explicit Xiaomi MiMo pay-as-you-go text route."
             else if (provider == .baseten)
                 "error: set BASETEN_API_KEY or --api-key to use the explicit Baseten Model API text route."
+            else if (provider == .minimax)
+                "error: set MINIMAX_API_KEY or --api-key to use the explicit MiniMax Global text route."
             else
                 "error: no model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY or --mock-script.");
             try tui.render.printLine(io, "See `pi --help`.");

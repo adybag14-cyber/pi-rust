@@ -676,6 +676,7 @@ pub fn credentialKey(provider: []const u8) ![]const u8 {
     if (std.mem.eql(u8, provider, "opencode")) return "OPENCODE_API_KEY";
     if (std.mem.eql(u8, provider, "xiaomi")) return "XIAOMI_API_KEY";
     if (std.mem.eql(u8, provider, "baseten")) return "BASETEN_API_KEY";
+    if (std.mem.eql(u8, provider, "minimax")) return "MINIMAX_API_KEY";
     return error.UnknownProvider;
 }
 

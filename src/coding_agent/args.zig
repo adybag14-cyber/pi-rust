@@ -581,7 +581,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  -v, --version              Show version
         \\  --provider <name>          openai | anthropic | google | deepseek | cerebras | nvidia | openrouter | xai
         \\                             huggingface | fireworks | together
-        \\                             vercel-ai-gateway | opencode | xiaomi | baseten | mock
+        \\                             vercel-ai-gateway | opencode | xiaomi | baseten | minimax | mock
         \\  --api <name>               openai-responses or openai-completions
         \\  --model <id>               [provider/]ID[:thinking]
         \\  --models <patterns>        Ordered comma-separated cycling patterns

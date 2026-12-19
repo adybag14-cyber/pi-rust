@@ -72,6 +72,7 @@ pub fn shellEnvironment(gpa: std.mem.Allocator, source: *const std.process.Envir
         config.ENV_OPENCODE_KEY,
         config.ENV_XIAOMI_KEY,
         config.ENV_BASETEN_KEY,
+        config.ENV_MINIMAX_KEY,
     }) |name| _ = map.swapRemove(name);
     return map;
 }
@@ -523,12 +524,13 @@ test "do not inherit Pi credential variables in CLI shell tools" {
     try env.put(config.ENV_OPENCODE_KEY, "dummy");
     try env.put(config.ENV_XIAOMI_KEY, "dummy");
     try env.put(config.ENV_BASETEN_KEY, "dummy");
+    try env.put(config.ENV_MINIMAX_KEY, "dummy");
     var filtered = try shellEnvironment(gpa, &env);
     defer filtered.deinit();
     try std.testing.expectEqualStrings("fixture", filtered.get("PATH").?);
     try std.testing.expect(filtered.get("GEMINI_API_KEY") == null and filtered.get("PI_API_KEY") == null);
     try std.testing.expect(env.get("PI_API_KEY") != null);
-    for ([_][]const u8{ config.ENV_DEEPSEEK_KEY, config.ENV_CEREBRAS_KEY, config.ENV_NVIDIA_KEY, config.ENV_OPENROUTER_KEY, config.ENV_XAI_KEY, config.ENV_HF_TOKEN, config.ENV_FIREWORKS_KEY, config.ENV_TOGETHER_KEY, config.ENV_AI_GATEWAY_KEY, config.ENV_OPENCODE_KEY, config.ENV_XIAOMI_KEY, config.ENV_BASETEN_KEY }) |key| {
+    for ([_][]const u8{ config.ENV_DEEPSEEK_KEY, config.ENV_CEREBRAS_KEY, config.ENV_NVIDIA_KEY, config.ENV_OPENROUTER_KEY, config.ENV_XAI_KEY, config.ENV_HF_TOKEN, config.ENV_FIREWORKS_KEY, config.ENV_TOGETHER_KEY, config.ENV_AI_GATEWAY_KEY, config.ENV_OPENCODE_KEY, config.ENV_XIAOMI_KEY, config.ENV_BASETEN_KEY, config.ENV_MINIMAX_KEY }) |key| {
         try std.testing.expect(filtered.get(key) == null and env.get(key) != null);
     }
 }

@@ -19,6 +19,7 @@ pub const Provider = enum {
     opencode,
     xiaomi,
     baseten,
+    minimax,
 
     pub fn fromString(s: []const u8) ?Provider {
         if (std.mem.eql(u8, s, "openai")) return .openai;
@@ -36,6 +37,7 @@ pub const Provider = enum {
         if (std.mem.eql(u8, s, "opencode")) return .opencode;
         if (std.mem.eql(u8, s, "xiaomi")) return .xiaomi;
         if (std.mem.eql(u8, s, "baseten")) return .baseten;
+        if (std.mem.eql(u8, s, "minimax")) return .minimax;
         if (std.mem.eql(u8, s, "mock")) return .mock;
         return null;
     }
@@ -57,6 +59,7 @@ pub const Provider = enum {
             .opencode => "opencode",
             .xiaomi => "xiaomi",
             .baseten => "baseten",
+            .minimax => "minimax",
             .mock => "mock",
         };
     }
@@ -65,7 +68,7 @@ pub const Provider = enum {
     /// ambient credential. This does not describe generic custom endpoints.
     pub fn scopedTextChat(self: Provider) bool {
         return switch (self) {
-            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten => true,
+            .deepseek, .cerebras, .nvidia, .openrouter, .huggingface, .fireworks, .together, .vercel_ai_gateway, .opencode, .xiaomi, .baseten, .minimax => true,
             else => false,
         };
     }
@@ -122,6 +125,8 @@ pub const known_models = [_]ModelInfo{
     .{ .provider = .xiaomi, .id = "mimo-v2.6-flash", .display = "MiMo V2.6 Flash (Xiaomi pay-as-you-go text route)" },
     .{ .provider = .baseten, .id = "openai/gpt-oss-120b", .display = "GPT-OSS 120B (Baseten text route)" },
     .{ .provider = .baseten, .id = "meta-models/muse-spark-open", .display = "Muse Spark Open (Baseten text route)" },
+    .{ .provider = .minimax, .id = "MiniMax-M4", .display = "MiniMax M4 (Global text route)" },
+    .{ .provider = .minimax, .id = "MiniMax-M3.1-Flash", .display = "MiniMax M3.1 Flash (Global text route)" },
 };
 
 /// Resolve API key for a provider from explicit key or environment.
@@ -146,6 +151,7 @@ pub fn resolveApiKey(provider: Provider, explicit: ?[]const u8, environ: *const 
         .opencode => environ.get(config.ENV_OPENCODE_KEY),
         .xiaomi => environ.get(config.ENV_XIAOMI_KEY),
         .baseten => environ.get(config.ENV_BASETEN_KEY),
+        .minimax => environ.get(config.ENV_MINIMAX_KEY),
         .mock => null,
     };
 }
@@ -185,6 +191,7 @@ pub fn defaultModel(provider: Provider) []const u8 {
         .opencode => "glm-5.3",
         .xiaomi => "mimo-v2.6-pro",
         .baseten => "openai/gpt-oss-120b",
+        .minimax => "MiniMax-M4",
         .mock => "mock",
     };
 }
@@ -206,6 +213,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
         .opencode => "https://opencode.ai/inference/openai/v1",
         .xiaomi => "https://api.xiaomimimo.com/v1",
         .baseten => "https://inference.baseten.co/v1",
+        .minimax => "https://api.minimax.io/v1",
         .mock => "",
     };
 }
@@ -367,4 +375,19 @@ test "Baseten Model API accepts only its scoped key and is not selected by an am
     try t.expectEqual(Provider.openai, resolveProvider(null, &env));
     try t.expect(Provider.baseten.scopedTextChat() and !Provider.baseten.scopedTextResponses());
     try t.expectEqualStrings("https://inference.baseten.co/v1", defaultBaseUrl(.baseten));
+}
+
+test "MiniMax Global text credentials are not accepted from its other region" {
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put(config.ENV_API_KEY, "unrelated mock value");
+    try env.put("MINIMAX_CN_API_KEY", "unrelated region mock value");
+    try t.expect(resolveApiKey(.minimax, null, &env) == null);
+    try env.put(config.ENV_MINIMAX_KEY, "NOT-A-KEY");
+    try t.expectEqualStrings("NOT-A-KEY", resolveApiKey(.minimax, null, &env).?);
+    try t.expectEqualStrings("test-key", resolveApiKey(.minimax, "test-key", &env).?);
+    try t.expectEqual(Provider.openai, resolveProvider(null, &env));
+    try t.expect(Provider.minimax.scopedTextChat() and !Provider.minimax.scopedTextResponses());
+    try t.expectEqualStrings("https://api.minimax.io/v1", defaultBaseUrl(.minimax));
 }
