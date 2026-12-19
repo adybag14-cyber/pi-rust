@@ -266,6 +266,15 @@ fn start(init: std.process.Init) !void {
         try coding.export_html.checkPrintDestination(io, ep);
     }
 
+    // Informational and archive modes above, as well as the saved picker,
+    // keep their existing dispositions. Check literal titles before opening
+    // a normal text session or resolving model and credential inputs.
+    const ordinary_title_launch = cli.mode == .text and !cli.no_session and cli.export_path == null and
+        !cli.list_sessions and !cli.resume_session and cli.fork == null and cli.session_leaf == null;
+    if (ordinary_title_launch) {
+        if (cli.name) |name| try agent.session.validateLiteralName(name);
+    }
+
     // Noninteractive sessions cannot grant trust on the user's behalf.
     const trust_project = cli.approve orelse false;
 
@@ -540,6 +549,7 @@ fn start(init: std.process.Init) !void {
         .require_existing = cli.resume_session,
         .project_only = cli.resume_session,
         .persist = !cli.no_session,
+        .defer_generated_title_only = ordinary_title_launch,
         .selected_input = if (cli.export_path != null) &opened_export_input else null,
     });
     defer store.deinit();

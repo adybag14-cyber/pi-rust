@@ -43,6 +43,11 @@ pub fn displayName(raw: []const u8, allow_empty: bool) ![]const u8 {
     return value;
 }
 
+/// CLI titles are stored and compared literally, not trimmed like /name.
+pub fn validateLiteralName(raw: []const u8) !void {
+    if (!validLabel(raw) or @import("command_space.zig").trim(raw).len == 0) return error.InvalidSessionName;
+}
+
 pub fn isoTimestamp(value: ?[]const u8) ?[24]u8 {
     const text = value orelse return null;
     const shape = "0000-00-00T00:00:00.000Z";
@@ -1778,6 +1783,7 @@ pub const Store = struct {
     dir: []const u8,
     path: ?[]u8 = null,
     exists: bool = false,
+    defer_generated_title_only: bool = false,
 
     pub const Selection = struct {
         session_id: ?[]const u8 = null,
@@ -1789,6 +1795,9 @@ pub const Store = struct {
         project_only: bool = false,
         fork_source: ?[]const u8 = null,
         persist: bool = true,
+        /// The ordinary text launcher can defer a title-only first save of
+        /// its generated slot. An explicit source or ID is never deferred.
+        defer_generated_title_only: bool = false,
         /// Optional caller-owned copy of the actual input selected by name or
         /// as latest. It may differ from the write path, or have none.
         /// Supply a null slot and free the path with the same allocator.
@@ -1848,7 +1857,12 @@ pub const Store = struct {
                 return state;
             }
         }
-        if (opts.persist) state.path = if (opts.session_id != null) try idPath(gpa, dir, id) else try newSessionPath(gpa, dir, id);
+        if (opts.persist) {
+            state.path = if (opts.session_id != null) try idPath(gpa, dir, id) else try newSessionPath(gpa, dir, id);
+            state.defer_generated_title_only = opts.defer_generated_title_only and opts.session_id == null and
+                opts.source == null and opts.fork_source == null and opts.leaf_id == null and
+                !opts.latest and !opts.require_existing and !opts.project_only;
+        }
         return state;
     }
 
@@ -1905,6 +1919,7 @@ pub const Store = struct {
         self.session = session;
         self.path = path;
         self.exists = exists;
+        self.defer_generated_title_only = false;
     }
 
     /// Restore a copy under the source ID without using any archived string
@@ -2103,10 +2118,19 @@ pub const Store = struct {
     pub fn save(self: *Store, io: Io) !void {
         const path = self.path orelse return;
         if (!self.session.dirty) return;
+        if (!self.exists and self.defer_generated_title_only and self.session.name.len != 0 and
+            self.session.entries.items.len == 0 and self.session.parent_session == null and self.session.tip_id == null)
+        {
+            // Keep the title and dirty state in memory. The first ordinary
+            // transcript save still owns the exact same no-replace destination.
+            try self.ensureCurrent(io);
+            return;
+        }
         if (self.exists) try self.ensureCurrent(io);
         self.session.saved_hash = try self.session.write(io, path, self.exists);
         self.session.dirty = false;
         self.exists = true;
+        self.defer_generated_title_only = false;
     }
 
     pub fn deinit(self: *Store) void {

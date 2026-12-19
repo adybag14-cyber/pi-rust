@@ -619,6 +619,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.session_id != null and (result.session != null or result.continue_session or result.resume_session or result.list_sessions or result.archive_path != null or result.export_path != null)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
+    // An explicit rename must not silently disappear into an offline read.
+    if (!result.help and !result.version and result.name != null and
+        (result.view_session != null or result.list_branches != null or result.session_stats != null))
+        return error.ConflictingSessions;
     return result;
 }
 

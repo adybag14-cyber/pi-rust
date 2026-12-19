@@ -25,6 +25,8 @@ pub const cases = .{
     .{ "test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive", trimmedNames },
     .{ "test_bare_name_reads_only_a_valid_current_title", bareCurrentName },
     .{ "test_cli_same_literal_title_keeps_clean_native_archive_bytes", repeatLiteralLaunchTitle },
+    .{ "test_cli_text_session_name_validates_literal_before_provider", validateLaunchTitle },
+    .{ "test_cli_generated_title_persists_only_with_conversation", deferGeneratedTitle },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
@@ -524,6 +526,77 @@ fn bareCurrentName(ctx: *Case) !void {
         try not(got.stdout, "fictional hidden-from-name output");
         try eql(original, try ctx.read(scenario.file));
     }
+}
+
+fn validateLaunchTitle(ctx: *Case) !void {
+    const bad_provider = "not-a-real-title-fixture-provider";
+    for ([_][]const u8{ "--name", "-n" }) |flag| {
+        for ([_][]const u8{ "", " \u{3000} ", "invalid\x1btitle", "invalid\r\nline", "unsafe\u{202e}title", "n" ** 257 }) |bad| {
+            const result = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--provider", bad_provider, flag, bad }, .{ .mock = false, .success = false });
+            try has(result.stderr, "InvalidSessionName");
+            try not(result.stderr, "UnknownProvider");
+            try eql("", result.stdout);
+        }
+        const real_route = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--provider", bad_provider, flag, "  fictional name  " }, .{ .mock = false, .success = false });
+        try has(real_route.stderr, "UnknownProvider");
+        try not(real_route.stderr, "InvalidSessionName");
+    }
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn deferGeneratedTitle(ctx: *Case) !void {
+    const title = "  fictional launch \u{03a9}  ";
+    try ctx.answers(&.{});
+    for ([_][]const u8{ "--name", "-n" }) |flag| {
+        const seen = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", flag, title }, .{ .input = "/name\n/help\n/quit\n" });
+        try has(seen.stdout, "Session name: " ++ title);
+        try expect((try ctx.sessionFiles()).len == 0);
+    }
+    const local = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp" }, .{ .input = "/name fictional current title\n/name\n/quit\n" });
+    try has(local.stdout, "Session named.");
+    try has(local.stdout, "Session name: fictional current title");
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    try ctx.answersValue(.{.{ .failure = "rate_limit" }});
+    const rejected = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--retries", "0", "-n", title }, .{
+        .input = "fictional rejected first question\n/name\n/quit\n",
+    });
+    try has(rejected.stdout, "Turn failed: ProviderRateLimited");
+    try has(rejected.stdout, "Session name: " ++ title);
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    try ctx.answers(&.{"fictional saved first reply"});
+    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--name", title }, .{ .input = "fictional saved first question\n/quit\n" });
+    const path = try sole(ctx, "sessions");
+    const before = try ctx.read(path);
+    const rows = try ctx.jsonLines(before);
+    try expect(rows.len == 3);
+    const id = try text(rows[0], "id");
+    try eql(std.fs.path.stem(path), id);
+    try eql(title, try text(rows[0], "name"));
+    try eql("fictional saved first question", try text(rows[1], "content"));
+    try eql("fictional saved first reply", try text(rows[2], "content"));
+
+    try ctx.answers(&.{});
+    const reopened = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session-id", id, "-n", title }, .{ .input = "/name\n/quit\n" });
+    try has(reopened.stdout, "Session name: " ++ title);
+    try eql(before, try ctx.read(path));
+    try eql(path, try sole(ctx, "sessions"));
+
+    const explicit_path = "requested-native-title.jsonl";
+    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", explicit_path, "-n", title }, .{ .input = "/quit\n" });
+    const explicit_rows = try ctx.jsonLines(try ctx.read(explicit_path));
+    try expect(explicit_rows.len == 1);
+    try eql(title, try text(explicit_rows[0], "name"));
+    try eql(path, try sole(ctx, "sessions"));
+
+    const explicit_dir = "requested-title-slots";
+    const explicit_id = "requested-local-title";
+    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session-dir", try ctx.path(explicit_dir), "--session-id", explicit_id, "-n", title }, .{ .input = "/quit\n" });
+    const id_rows = try ctx.jsonLines(try ctx.read(try sole(ctx, explicit_dir)));
+    try expect(id_rows.len == 1);
+    try eql(explicit_id, try text(id_rows[0], "id"));
+    try eql(title, try text(id_rows[0], "name"));
 }
 
 fn lastAssistantProjection(ctx: *Case) !void {
