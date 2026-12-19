@@ -4,6 +4,7 @@ const Case = @import("case.zig");
 
 pub const cases = .{
     .{ "test_pinned_pi_cli_options_parse_with_help_without_running_providers", options },
+    .{ "test_offline_session_reads_reject_an_explicit_title_write", offlineReadNameConflict },
     .{ "test_option_arguments_never_swallow_short_restrictions", guardedArgs },
     .{ "test_queue_cannot_cross_session_or_run_past_turn_limit", queueLimit },
     .{ "test_idle_queues_modes_and_clear_are_not_noops", queues },
@@ -56,6 +57,43 @@ fn options(ctx: *Case) !void {
     }
     var it = ctx.dir.iterate();
     while (try it.next(ctx.io)) |entry| try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".jsonl"));
+}
+
+fn offlineReadNameConflict(ctx: *Case) !void {
+    const missing = "missing-local-inspection.jsonl";
+    const title = "Fictional replacement";
+    try ctx.answers(&.{});
+    for ([_][]const u8{ "--view-session", "--list-branches", "--session-stats" }) |mode| {
+        for ([_][]const u8{ "--name", "-n" }) |flag| {
+            const refused = try ctx.pi(&.{ mode, missing, flag, title }, .{ .success = false });
+            try Case.contains(refused.stderr, "ConflictingSessions");
+            try Case.absent(refused.stderr, "FileNotFound");
+            try std.testing.expectEqualStrings("", refused.stdout);
+        }
+    }
+    try std.testing.expect(!(try ctx.exists(missing)));
+
+    const path = "owned-local-inspection.jsonl";
+    const archive =
+        \\{ "type": "header", "id": "offline-inspection", "cwd": ".", "tipId": "fixture-root", "name": "Unchanged title" }
+        \\{ "type": "message", "id": "fixture-root", "parentId": null, "role": "user", "content": "Fictional ordinary inspection." }
+        \\
+    ;
+    try ctx.write(path, archive);
+    const shown = try ctx.pi(&.{ "--view-session", path }, .{});
+    try Case.contains(shown.stdout, "Fictional ordinary inspection.");
+    const branches = try ctx.pi(&.{ "--list-branches", path }, .{});
+    try Case.contains(branches.stdout, "fixture-root");
+    const stats = try ctx.pi(&.{ "--session-stats", path }, .{});
+    try Case.contains(stats.stdout, "Whole file");
+    try std.testing.expectEqualStrings(archive, try ctx.read(path));
+
+    const help = try ctx.pi(&.{"--help"}, .{});
+    const with_help = try ctx.pi(&.{ "--view-session", missing, "--name", title, "--version", "--help" }, .{});
+    try std.testing.expectEqualStrings(help.stdout, with_help.stdout);
+    const version = try ctx.pi(&.{"--version"}, .{});
+    const with_version = try ctx.pi(&.{ "--session-stats", missing, "-n", title, "--version" }, .{});
+    try std.testing.expectEqualStrings(version.stdout, with_version.stdout);
 }
 
 fn guardedArgs(ctx: *Case) !void {
