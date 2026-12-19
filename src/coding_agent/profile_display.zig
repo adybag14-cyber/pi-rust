@@ -1,9 +1,12 @@
-//! Explicit presentation-only preferences for the owner-selected profile.
-//! This layer cannot persist tools, provider/auth, trust, or network options.
+//! Explicitly confirmed startup choices for the owner-selected profile.
+//! No choice can write credentials, an endpoint, tools or trust, or switch providers.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
+const models = @import("models.zig");
+const resources = @import("resources.zig");
+const ScopeEntry = @import("live_state.zig").ScopeEntry;
 const max_bytes = 1024 * 1024;
 
 pub const Field = enum {
@@ -68,6 +71,12 @@ pub fn spec(field: Field) Spec {
     };
 }
 
+pub const StartupChoice = union(enum) {
+    model: []const u8,
+    scope: []const ScopeEntry,
+    thinking: []const u8,
+};
+
 pub const Snapshot = struct {
     path: []const u8,
     original: ?[]const u8,
@@ -103,6 +112,64 @@ pub const Snapshot = struct {
             try object.put(a, details.key, replacement);
         } else if (!object.orderedRemove(details.key)) return false;
 
+        return self.writeDocument(io, a, document);
+    }
+
+    /// Model and scope defaults are exact IDs from the current catalog. They
+    /// never persist an override to the user's already pinned provider.
+    pub fn saveStartup(self: Snapshot, a: Allocator, io: Io, provider: []const u8, available: []const models.Model, choice: StartupChoice) !bool {
+        var document = try parse(a, self.original orelse "{}");
+        const object = &document.object;
+        const key: []const u8 = switch (choice) {
+            .model => "defaultModel",
+            .scope => "enabledModels",
+            .thinking => "defaultThinkingLevel",
+        };
+        if (choice != .thinking) {
+            const pinned = object.get("defaultProvider") orelse object.get("provider") orelse return error.ProfileProviderNotPinned;
+            if (pinned != .string or !std.mem.eql(u8, pinned.string, provider))
+                return error.ProfileProviderNotPinned;
+        }
+        const replacement: Value = switch (choice) {
+            .model => |id| value: {
+                try checkModel(available, provider, id);
+                break :value .{ .string = id };
+            },
+            .thinking => |level| .{ .string = try resources.thinkingLevel(level) },
+            .scope => |entries| value: {
+                if (entries.len == 0 or entries.len > 256) return error.InvalidStartupScope;
+                const patterns = try a.alloc([]const u8, entries.len);
+                var list = std.json.Array.init(a);
+                for (patterns, entries) |*pattern, entry| {
+                    try checkModel(available, provider, entry.modelId);
+                    pattern.* = if (entry.thinkingLevel) |level|
+                        try std.fmt.allocPrint(a, "{s}:{s}", .{ entry.modelId, try resources.thinkingLevel(level) })
+                    else
+                        entry.modelId;
+                    try list.append(.{ .string = pattern.* });
+                }
+                // Compare with the real startup resolver. Never turn a
+                // selected literal model into a different or wider pattern.
+                const chosen = models.scope(a, available, patterns) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidStartupScope,
+                };
+                if (chosen.len != entries.len) return error.InvalidStartupScope;
+                for (chosen, entries) |actual, requested| {
+                    if (!std.mem.eql(u8, actual.model.id, requested.modelId) or
+                        !std.mem.eql(u8, actual.model.provider, provider) or
+                        !std.mem.eql(u8, actual.thinking orelse "", requested.thinkingLevel orelse ""))
+                        return error.InvalidStartupScope;
+                }
+                break :value .{ .array = list };
+            },
+        };
+        if (object.get(key)) |prior| if (equal(prior, replacement)) return false;
+        try object.put(a, key, replacement);
+        return self.writeDocument(io, a, document);
+    }
+
+    fn writeDocument(self: Snapshot, io: Io, a: Allocator, document: Value) !bool {
         const encoded = try std.json.Stringify.valueAlloc(a, document, .{ .whitespace = .indent_2 });
         const bom = "\xef\xbb\xbf";
         const preserve_bom = self.original != null and std.mem.startsWith(u8, self.original.?, bom);
@@ -127,12 +194,28 @@ pub const Snapshot = struct {
     }
 };
 
+fn checkModel(available: []const models.Model, provider: []const u8, id: []const u8) !void {
+    try models.validateId(id);
+    // Compose only from the selected provider's existing in-memory catalog.
+    const model = models.find(available, id) orelse return error.UnknownModel;
+    if (!std.mem.eql(u8, model.provider, provider)) return error.ProfileProviderNotPinned;
+}
+
+fn stringArrayEqual(a: []const Value, b: []const Value) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |lhs, rhs| {
+        if (lhs != .string or rhs != .string or !std.mem.eql(u8, lhs.string, rhs.string)) return false;
+    }
+    return true;
+}
+
 fn equal(a: Value, b: Value) bool {
     return switch (a) {
         .bool => b == .bool and a.bool == b.bool,
         .integer => b == .integer and a.integer == b.integer,
         .number_string => b == .integer and (std.fmt.parseInt(i64, a.number_string, 10) catch return false) == b.integer,
         .string => b == .string and std.mem.eql(u8, a.string, b.string),
+        .array => b == .array and stringArrayEqual(a.array.items, b.array.items),
         else => false,
     };
 }
@@ -267,4 +350,59 @@ test "confirmed display choices round trip through the actual startup settings r
     try t.expectEqual(@as(usize, 3), settings.editor_padding_x);
     try t.expect(settings.double_escape == .tree);
     try t.expect(settings.collapse_changelog);
+}
+
+test "startup choices store an exact ordered scope without changing the provider or settings boundaries" {
+    const t = std.testing;
+    const config = @import("settings.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const io = t.io;
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const catalog: []const models.Model = &.{
+        .{ .provider = "mock", .id = "mock-alpha", .name = "Alpha" },
+        .{ .provider = "mock", .id = "mock-beta", .name = "Beta" },
+        .{ .provider = "mock", .id = "mock-gamma:high", .name = "Gamma literal" },
+    };
+    const initial = "{\"defaultProvider\":\"mock\",\"defaultTools\":[\"read\"],\"unknown\":{\"n\":9007199254740993}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = initial });
+    const before = try Snapshot.open(a, io, root);
+    try t.expectError(error.ProfileProviderNotPinned, before.saveStartup(a, io, "unknown", catalog, .{ .model = "mock-beta" }));
+    try t.expectError(error.UnknownModel, before.saveStartup(a, io, "mock", catalog, .{ .model = "not-listed" }));
+    try t.expectError(error.InvalidModel, before.saveStartup(a, io, "mock", catalog, .{ .model = "mock-*" }));
+    try t.expectError(error.InvalidStartupScope, before.saveStartup(a, io, "mock", catalog, .{ .scope = &.{} }));
+    try t.expectError(error.InvalidStartupScope, before.saveStartup(a, io, "mock", catalog, .{ .scope = &.{
+        .{ .modelId = "mock-alpha" }, .{ .modelId = "mock-alpha" },
+    } }));
+    try t.expectError(error.InvalidStartupScope, before.saveStartup(a, io, "mock", catalog, .{ .scope = &.{
+        .{ .modelId = "mock-gamma:high" },
+    } }));
+    try t.expectEqualStrings(initial, (try Snapshot.open(a, io, root)).original.?);
+    try t.expect(try before.saveStartup(a, io, "mock", catalog, .{ .model = "mock-beta" }));
+    const ordered: []const ScopeEntry = &.{
+        .{ .modelId = "mock-beta", .thinkingLevel = "medium" },
+        .{ .modelId = "mock-alpha", .thinkingLevel = "off" },
+    };
+    try t.expectError(error.ProfileDisplayFileChanged, before.saveStartup(a, io, "mock", catalog, .{ .scope = ordered }));
+    try t.expect(try (try Snapshot.open(a, io, root)).saveStartup(a, io, "mock", catalog, .{ .scope = ordered }));
+    const current = try Snapshot.open(a, io, root);
+    try t.expect(!(try current.saveStartup(a, io, "mock", catalog, .{ .scope = ordered })));
+    const saved = current.original.?;
+    var settings = try config.parse(a, saved);
+    defer settings.deinit(a);
+    try t.expectEqualStrings("mock", settings.provider.?);
+    try t.expectEqualStrings("mock-beta", settings.model.?);
+    try t.expectEqualStrings("read", settings.tools.?[0]);
+    const parsed = try models.scope(a, catalog, settings.enabled_models);
+    try t.expectEqual(@as(usize, 2), parsed.len);
+    try t.expectEqualStrings("mock-beta", parsed[0].model.id);
+    try t.expectEqualStrings("medium", parsed[0].thinking.?);
+    try t.expectEqualStrings("mock-alpha", parsed[1].model.id);
+    try t.expectEqualStrings("off", parsed[1].thinking.?);
+    const doc = try parse(a, saved);
+    try t.expectEqualStrings("9007199254740993", doc.object.get("unknown").?.object.get("n").?.number_string);
 }

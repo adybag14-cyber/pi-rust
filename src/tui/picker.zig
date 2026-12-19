@@ -196,6 +196,7 @@ const Menu = struct {
     tree_keys: keymap.TreeBindings = .{},
     editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
+    startup_save: ?StartupSaveGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -636,9 +637,38 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree shortcuts are bound.");
     }
 
+    fn shortcutSave(self: *const Menu, key: Key) ?usize {
+        const save = self.startup_save orelse return null;
+        if (self.count == 0 or !save.bindings.enabled(save.action, key)) return null;
+        save.selected.* = true;
+        return self.matches[self.pos];
+    }
+
+    fn printSaveKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
+        const save = self.startup_save orelse return;
+        var output: Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        for (std.meta.tags(Key)) |key| {
+            if (!save.bindings.enabled(save.action, key)) continue;
+            if (output.written().len > 0) try output.writer.writeAll(" / ");
+            try output.writer.writeAll(@tagName(key));
+        }
+        if (output.written().len == 0) return;
+        try output.writer.writeAll(" review startup save");
+        return hintLine(io, width, output.written());
+    }
+
+    fn scopeControlSApplies(self: *const Menu) bool {
+        const save = self.startup_save orelse return true;
+        return !save.bindings.enabled(save.action, .@"ctrl+s");
+    }
+
     fn printModelScopeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
         if (self.model_scope_keys.isDefault())
-            return hintLine(io, width, "Ctrl+A enable matches | Ctrl+X clear | Alt+Up/Down reorder | Ctrl+P provider | Ctrl+S apply");
+            return hintLine(io, width, if (self.scopeControlSApplies())
+                "Ctrl+A enable matches | Ctrl+X clear | Alt+Up/Down reorder | Ctrl+P provider | Ctrl+S apply"
+            else
+                "Ctrl+A enable matches | Ctrl+X clear | Alt+Up/Down reorder | Ctrl+P provider");
         var text: Io.Writer.Allocating = .init(a);
         defer text.deinit();
         try text.writer.writeAll("Scope keys:");
@@ -646,8 +676,8 @@ const Menu = struct {
             const action = self.model_scope_keys.get(key) orelse continue;
             try text.writer.print(" {s} {s} |", .{ @tagName(key), action.label() });
         }
-        try text.writer.writeAll(" Ctrl+S apply");
-        return hintLine(io, width, text.written());
+        if (self.scopeControlSApplies()) try text.writer.writeAll(" Ctrl+S apply");
+        return hintLine(io, width, std.mem.trimEnd(u8, text.written(), " |"));
     }
 
     fn printResumeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
@@ -773,6 +803,7 @@ const Menu = struct {
                     if (keymap.TranscriptBindings.ownsDefault(key)) continue;
                 }
             }
+            if (b == 0x13) if (self.shortcutSave(.@"ctrl+s")) |choice| return choice;
             if (self.order != null) {
                 if (b == 0x13) {
                     if (self.count > 0) return self.matches[self.pos];
@@ -826,6 +857,7 @@ const Menu = struct {
                         continue;
                     }
                     if (shortcut) |key| {
+                        if (self.shortcutSave(key)) |choice| return choice;
                         if (self.transcript_moves) |bindings| {
                             if (bindings.get(key)) |movement| {
                                 self.transcriptMotion(movement);
@@ -929,7 +961,14 @@ pub const TreeLabelEditor = struct {
     apply: *const fn (*anyopaque, usize, ?[]const u8) anyerror!Result,
 };
 
+pub const StartupSaveGesture = struct {
+    bindings: *const keymap.StartupSaveBindings,
+    action: keymap.StartupSave,
+    selected: *bool,
+};
+
 pub const PickerKeys = struct {
+    startup_save: ?StartupSaveGesture = null,
     tree: keymap.TreeBindings = .{},
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
@@ -942,6 +981,15 @@ pub const PickerKeys = struct {
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
+    if (bindings.startup_save) |save| {
+        const expected: keymap.StartupSave = switch (layout) {
+            .model_select, .models => .@"app.models.save",
+            .flat => .@"app.thinking.save",
+            else => return error.InvalidPickerSelection,
+        };
+        if (bindings.transcript != null or save.action != expected) return error.InvalidPickerSelection;
+        save.selected.* = false;
+    }
     if (bindings.transcript != null and layout != .flat) return error.InvalidPickerSelection;
     if ((bindings.transcript_search or bindings.transcript_wheel != null) and bindings.transcript == null)
         return error.InvalidPickerSelection;
@@ -1021,6 +1069,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .transcript_wheel = bindings.transcript_wheel,
         .transcript_wheel_accelerate = bindings.transcript_wheel_accelerate,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
+        .startup_save = bindings.startup_save,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .order = order,
         .model_items = model_items,
@@ -1043,8 +1092,10 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
         try menu.printTreeKeys(a, io, keyboard.columns);
     }
+    try menu.printSaveKeys(a, io, keyboard.columns);
     const footer = if (order != null)
-        "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel"
+        (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel"
+         else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
     else if (checked != null)
         "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
     else if (menu.editable_tree != null and menu.tree_keys.isDefault())

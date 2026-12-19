@@ -520,6 +520,36 @@ pub const ModelScopeBindings = struct {
     }
 };
 
+pub const StartupSave = enum {
+    @"app.models.save",
+    @"app.thinking.save",
+};
+
+pub const StartupSaveBindings = struct {
+    model: [keys.len]bool = @splat(false),
+    thinking: [keys.len]bool = @splat(false),
+
+    pub fn enabled(self: *const StartupSaveBindings, action: StartupSave, key: Key) bool {
+        return switch (action) {
+            .@"app.models.save" => self.model[@intFromEnum(key)],
+            .@"app.thinking.save" => self.thinking[@intFromEnum(key)],
+        };
+    }
+
+    fn assign(self: *StartupSaveBindings, action: StartupSave, key: Key) !void {
+        switch (key) {
+            .@"ctrl+s", .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
+            else => return error.UnknownStartupSaveKey,
+        }
+        const entry = switch (action) {
+            .@"app.models.save" => &self.model[@intFromEnum(key)],
+            .@"app.thinking.save" => &self.thinking[@intFromEnum(key)],
+        };
+        if (entry.*) return error.DuplicateStartupSaveKey;
+        entry.* = true;
+    }
+};
+
 pub const PickerMove = enum {
     @"tui.select.up",
     @"tui.select.down",
@@ -632,6 +662,7 @@ pub const Bindings = struct {
     resume_keys: ResumeBindings = .{},
     tree_keys: TreeBindings = .{},
     scope_keys: ModelScopeBindings = .{},
+    startup_saves: StartupSaveBindings = .{},
     picker_moves: PickerMoveBindings = .{},
     transcript_moves: TranscriptBindings = .{},
 
@@ -760,9 +791,10 @@ pub const Bindings = struct {
             const resume_action = std.meta.stringToEnum(ResumeAction, field.key_ptr.*);
             const tree_action = std.meta.stringToEnum(TreeAction, field.key_ptr.*);
             const scope_action = std.meta.stringToEnum(ModelScopeAction, field.key_ptr.*);
+            const startup_save = std.meta.stringToEnum(StartupSave, field.key_ptr.*);
             const picker_move = std.meta.stringToEnum(PickerMove, field.key_ptr.*);
             const transcript = std.meta.stringToEnum(TranscriptMotion, field.key_ptr.*);
-            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
+            if (action == null and edit == null and resume_action == null and tree_action == null and scope_action == null and startup_save == null and picker_move == null and transcript == null) return error.UnknownEditorAction;
             if (transcript) |motion| {
                 for (&result.transcript_moves.values) |*entry| {
                     if (entry.* == motion) entry.* = null;
@@ -807,6 +839,10 @@ pub const Bindings = struct {
                 if (item != .string) return error.InvalidKeybindings;
                 const key = try Key.parse(item.string);
                 const index = @intFromEnum(key);
+                if (startup_save) |binding| {
+                    try result.startup_saves.assign(binding, key);
+                    continue;
+                }
                 if (resume_action) |toggle| {
                     // Retain confirmation, cancel/EOF, navigation and the
                     // native Ctrl+T thread view outside configurable bindings.
@@ -922,6 +958,12 @@ pub const Bindings = struct {
         for (scope_selections, &result.scope_keys.values) |action, *dest| {
             if (action) |item| dest.* = item;
         }
+        for (keys, picker_assignments, scope_selections) |key, movement, scope| {
+            const model_save = result.startup_saves.enabled(.@"app.models.save", key);
+            const thinking_save = result.startup_saves.enabled(.@"app.thinking.save", key);
+            if ((movement != null and (model_save or thinking_save)) or (scope != null and model_save))
+                return error.ConflictingStartupSaveKey;
+        }
         for (picker_assignments, &result.picker_moves.values) |movement, *dest| {
             if (movement) |item| dest.* = item;
         }
@@ -950,6 +992,24 @@ test "tree label shortcut is isolated to encoded Shift+L or function keys" {
     try t.expect(removed.tree_keys.get(.@"shift+l") == null);
     try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"ctrl+a\"}"));
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"pi.help\":\"shift+l\"}"));
+}
+
+test "startup save bindings are explicit, selector-local, distinct from confirm and cancel" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const default: StartupSaveBindings = .{};
+    try t.expect(!default.enabled(.@"app.models.save", .@"ctrl+s"));
+    const map = try Bindings.parse(a, "{\"app.models.save\":[\"ctrl+s\",\"f8\"],\"app.thinking.save\":\"f8\",\"pi.help\":\"f8\"}");
+    try t.expect(map.startup_saves.enabled(.@"app.models.save", .@"ctrl+s"));
+    try t.expect(!map.startup_saves.enabled(.@"app.thinking.save", .@"ctrl+s"));
+    try t.expect(map.startup_saves.enabled(.@"app.thinking.save", .f8));
+    try t.expectEqualStrings("/help", map.lookup(.f8).?);
+    try t.expectError(error.ConflictingStartupSaveKey, Bindings.parse(a, "{\"app.models.save\":\"f8\",\"app.models.clearAll\":\"f8\"}"));
+    try t.expectError(error.ConflictingStartupSaveKey, Bindings.parse(a, "{\"tui.select.confirm\":\"f7\",\"app.thinking.save\":\"f7\"}"));
+    try t.expectError(error.DuplicateStartupSaveKey, Bindings.parse(a, "{\"app.models.save\":[\"f6\",\"f6\"]}"));
+    try t.expectError(error.UnknownStartupSaveKey, Bindings.parse(a, "{\"app.models.save\":\"down\"}"));
 }
 
 test "picker confirmation and cancellation accept explicit alternate function keys" {

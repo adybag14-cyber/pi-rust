@@ -43,6 +43,9 @@ pub const cases = .{
     .{ "test_fullscreen_skill_completion_is_independent_of_explicit_invocation", skillCompletion },
     .{ "test_fullscreen_settings_apply_to_later_turns_only_and_do_not_persist", settings },
     .{ "test_display_defaults_confirm_only_explicit_user_profile_changes", confirmedDisplayPolicy },
+    .{ "test_startup_choices_confirm_profile_and_thinking_precedence", confirmedStartupChoice },
+    .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
+    .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
@@ -1834,7 +1837,7 @@ fn confirmedDisplayPolicy(ctx: *Case) !void {
             .no_session = true,
             .stages = &.{
                 .{ .keys = "/settings\r" },
-                .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
                 .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "\x1b[A\r" },
                 .{ .wait_for = .{ .saw = "Choose default: Condensed changelog" }, .keys = "\x1b[B\r" },
                 .{ .wait_for = .{ .saw = "Save Condensed changelog: On?" }, .keys = if (save) "\x1b[A\r" else "\r" },
@@ -1851,6 +1854,105 @@ fn confirmedDisplayPolicy(ctx: *Case) !void {
             try std.testing.expect(snapshot.object.get("collapseChangelog").?.bool);
             try std.testing.expectEqualStrings("9007199254740993", snapshot.object.get("preserve").?.object.get("n").?.number_string);
             try std.testing.expectEqualStrings("auto", snapshot.object.get("terminal").?.object.get("trueColor").?.string);
+        }
+    }
+}
+
+fn confirmedStartupChoice(ctx: *Case) !void {
+    const start = "{\"defaultProvider\":\"mock\",\"defaultThinkingLevel\":\"low\",\"untouched\":true}";
+    try ctx.write("agent/settings.json", start);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]bool{ false, true }) |save| {
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--thinking", "high" },
+            .stages = &.{
+                .{ .keys = "/settings\r" },
+                .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Save startup conversation defaults" }, .keys = "\x1b[A\r" },
+                .{ .wait_for = .{ .saw = "Save startup thinking guidance: high?" }, .keys = if (save) "\x1b[A\r" else "\r" },
+                .{ .wait_for = .{ .saw = if (save) "Startup choice saved to your user profile." else "Profile unchanged." }, .keys = "/quit\r" },
+            },
+        }));
+        const current = try ctx.read("agent/settings.json");
+        if (!save) {
+            try Case.contains(output, "Profile unchanged.");
+            try std.testing.expectEqualStrings(start, current);
+        } else {
+            try Case.contains(output, "Startup choice saved to your user profile.");
+            const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, current, .{});
+            try std.testing.expectEqualStrings("high", file.object.get("defaultThinkingLevel").?.string);
+            try std.testing.expectEqualStrings("mock", file.object.get("defaultProvider").?.string);
+            try std.testing.expect(file.object.get("untouched").?.bool);
+        }
+    }
+}
+
+fn modelStartupSaveKeys(ctx: *Case) !void {
+    const original = "{\"defaultProvider\":\"openai\",\"unchanged\":true}";
+    try ctx.write("agent/settings.json", original);
+    try ctx.write("agent/keybindings.json", "{\"app.models.save\":\"f8\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const Loopback = @import("loopback.zig");
+    var fixture: Loopback = undefined;
+    const endpoint = try fixture.create(ctx, &.{});
+    defer fixture.destroy();
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .fixture_url = endpoint,
+        .no_session = true,
+        .flags = &.{ "--model", "gpt-4o", "--models", "gpt-4o:high,gpt-4o-mini:low" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/model\r" },
+            .{ .wait_for = .{ .saw = "f8 review startup save" }, .keys = "gpt-4o-mini" },
+            .{ .wait_for = .{ .saw = "Filter: gpt-4o-mini" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "Save model openai/gpt-4o-mini as a startup default?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/scoped-models\r" },
+            .{ .wait_for = .{ .saw = "f8 review startup save" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = "Save an ordered startup cycle of 2 openai models?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "model=gpt-4o provider=openai" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(output, "model=gpt-4o provider=openai");
+    try std.testing.expectEqual(@as(usize, 0), (try fixture.finish()).len);
+    const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, try ctx.read("agent/settings.json"), .{});
+    try std.testing.expect(file.object.get("unchanged").?.bool);
+    try std.testing.expectEqualStrings("openai", file.object.get("defaultProvider").?.string);
+    try std.testing.expectEqualStrings("gpt-4o-mini", file.object.get("defaultModel").?.string);
+    const scope = file.object.get("enabledModels").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), scope.len);
+    try std.testing.expectEqualStrings("gpt-4o:high", scope[0].string);
+    try std.testing.expectEqualStrings("gpt-4o-mini:low", scope[1].string);
+}
+
+fn thinkingStartupSaveKeys(ctx: *Case) !void {
+    const initial = "{\"defaultThinkingLevel\":\"low\"}";
+    try ctx.write("agent/settings.json", initial);
+    try ctx.write("agent/keybindings.json", "{\"app.thinking.save\":\"f6\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_]bool{ false, true }) |save| {
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--thinking", "high" },
+            .stages = &.{
+                .{ .keys = "/thinking\r" },
+                .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "Thinking (prompt guidance): high" }, .keys = "/thinking\r" },
+                .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "\x1b[17~" },
+                .{ .wait_for = .{ .saw = "Save startup thinking guidance: high?" }, .keys = if (save) "\x1b[A\r" else "\r" },
+                .{ .wait_for = .{ .saw = if (save) "Startup choice saved to your user profile." else "Profile unchanged." }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, "Thinking (prompt guidance): high");
+        const current = try ctx.read("agent/settings.json");
+        if (!save) try std.testing.expectEqualStrings(initial, current) else {
+            const file = try std.json.parseFromSliceLeaky(std.json.Value, ctx.a, current, .{});
+            try std.testing.expectEqualStrings("high", file.object.get("defaultThinkingLevel").?.string);
         }
     }
 }

@@ -304,6 +304,57 @@ fn saveDisplayDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator
     return .handled;
 }
 
+fn saveStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) !Result {
+    const profile = @import("profile_display.zig");
+    const live = ctx.live orelse return .handled;
+    const choice = try selectFlat(ctx, reader, "Save startup conversation defaults", &.{
+        "Current model", "Current ordered model cycle", "Current thinking guidance",
+    }, 0) orelse return .handled;
+    const proposed: profile.StartupChoice = switch (choice) {
+        0 => .{ .model = live.model_display.* orelse return error.UnknownModel },
+        1 => .{ .scope = try live_state.scopeEntries(live, a) },
+        2 => .{ .thinking = live.thinking orelse "off" },
+        else => unreachable,
+    };
+    return confirmStartupChoice(ctx, reader, a, proposed);
+}
+
+fn startupGesture(ctx: slash.SlashContext, action: keymap.StartupSave, selected: *bool) ?picker.StartupSaveGesture {
+    const bindings = ctx.bindings orelse return null;
+    if (ctx.agent_dir == null) return null;
+    return .{ .bindings = &bindings.startup_saves, .action = action, .selected = selected };
+}
+
+fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator, proposed: @import("profile_display.zig").StartupChoice) !Result {
+    const profile = @import("profile_display.zig");
+    const live = ctx.live orelse return .handled;
+    const dir = ctx.agent_dir orelse {
+        try render.printLine(ctx.io, "No user profile is selected; nothing saved.");
+        return .handled;
+    };
+    const provider = live.agent_cfg.provider orelse "";
+    const summary = switch (proposed) {
+        .model => |id| try std.fmt.allocPrint(a, "Save model {s}/{s} as a startup default?", .{ provider, id }),
+        .scope => |items| try std.fmt.allocPrint(a, "Save an ordered startup cycle of {d} {s} models?", .{ items.len, provider }),
+        .thinking => |level| try std.fmt.allocPrint(a, "Save startup thinking guidance: {s}?", .{level}),
+    };
+    const snapshot = try profile.Snapshot.open(a, ctx.io, dir);
+    const confirm = try selectFlat(ctx, reader, summary, &.{ "Save for future starts", "Cancel" }, 1) orelse return .handled;
+    if (confirm != 0) {
+        try render.printLine(ctx.io, "Profile unchanged.");
+        return .handled;
+    }
+    const changed = snapshot.saveStartup(a, ctx.io, provider, live.available, proposed) catch |err| switch (err) {
+        error.ProfileProviderNotPinned => {
+            try render.printLine(ctx.io, "Profile unchanged: model defaults require an existing matching default provider.");
+            return .handled;
+        },
+        else => return err,
+    };
+    try render.printLine(ctx.io, if (changed) "Startup choice saved to your user profile." else "Profile unchanged.");
+    return .handled;
+}
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
     if (std.mem.startsWith(u8, command, "/session ")) {
         const option = std.mem.trim(u8, command["/session ".len..], " \t");
@@ -330,6 +381,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (cfg.stream) "Streaming: on" else "Streaming: off",
             if (cfg.verbose) "Tool output: expanded" else "Tool output: collapsed",
             "Save display defaults to your profile",
+            "Save current model, cycle or thinking to your profile",
         };
         const which = try selectFlat(ctx, reader, "Runtime settings (this process only)", &labels, 0) orelse return .handled;
         switch (which) {
@@ -350,6 +402,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 return .handled;
             },
             7 => return saveDisplayDefaults(ctx, reader, a),
+            8 => return saveStartupChoice(ctx, reader, a),
             else => unreachable,
         }
     }
@@ -362,7 +415,12 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             current = i;
             break;
         };
-        const selected = try selectFlat(ctx, reader, "Thinking level (prompt guidance)", levels, current) orelse return .handled;
+        var save = false;
+        const selected = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Thinking level (prompt guidance)", levels, current, .flat, .{
+            .moves = profileMoves(ctx),
+            .startup_save = startupGesture(ctx, .@"app.thinking.save", &save),
+        }) orelse return .handled;
+        if (save) return confirmStartupChoice(ctx, reader, a, .{ .thinking = levels[selected] });
         try live_state.applyThinking(live, levels[selected]);
         _ = try slash.handle(ctx, "/thinking");
         return .handled;
@@ -393,6 +451,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             label.* = try selectorLabel(a, item.*, false);
         }
         const before = try a.dupe(bool, enabled);
+        var save = false;
         _ = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select models for cycling", labels, 0, .{
             .models = .{
                 .enabled = enabled,
@@ -400,7 +459,14 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .items = items,
                 .keys = if (ctx.bindings) |bindings| bindings.scope_keys else .{},
             },
-        }, .{ .moves = profileMoves(ctx) }) orelse return .handled;
+        }, .{
+            .moves = profileMoves(ctx),
+            .startup_save = startupGesture(ctx, .@"app.models.save", &save),
+        }) orelse return .handled;
+        if (save and std.mem.indexOfScalar(bool, enabled, true) != null) {
+            const scope = try live_state.orderedScopeEntries(live, a, enabled, order);
+            return confirmStartupChoice(ctx, reader, a, .{ .scope = scope });
+        }
         if (std.mem.indexOfScalar(bool, enabled, true) == null) {
             try render.printLine(ctx.io, "Keep at least one model. Scope unchanged.");
         } else {
@@ -423,8 +489,13 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             items[i] = m.searchItem();
             labels[i] = try selectorLabel(a, items[i], current);
         }
-        const choice = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select model", labels, selected, .{ .model_select = items }, .{ .moves = profileMoves(ctx) }) orelse return .handled;
+        var save = false;
+        const choice = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select model", labels, selected, .{ .model_select = items }, .{
+            .moves = profileMoves(ctx),
+            .startup_save = startupGesture(ctx, .@"app.models.save", &save),
+        }) orelse return .handled;
         const id = live.available[choice].id;
+        if (save) return confirmStartupChoice(ctx, reader, a, .{ .model = id });
         try live_state.applyModel(live, id);
         try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Model: {s}", .{id}));
         return .handled;
