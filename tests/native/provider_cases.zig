@@ -416,17 +416,17 @@ fn openRouterTextRoute(ctx: *Case) !void {
 fn xaiTextResponses(ctx: *Case) !void {
     const t = std.testing;
     const model = "grok-4.7";
-    try ctx.env.put("PI_API_KEY", "generic-test-marker");
-    try ctx.env.put("OPENAI_API_KEY", "other-test-marker");
+    try ctx.env.put("PI_API_KEY", "dummy-value-not-a-credential");
+    try ctx.env.put("OPENAI_API_KEY", "dummy");
     const auth = &.{ "auth", "check", "--provider", "xai", "--model", model, "--json" };
     const offline = try ctx.pi(auth, .{ .mock = false, .success = false });
     try Case.contains(offline.stdout, "credentials_not_configured");
-    try ctx.env.put("XAI_API_KEY", "fictitious-xai-test-marker");
+    try ctx.env.put("XAI_API_KEY", "NOT-A-KEY");
     defer _ = ctx.env.swapRemove("XAI_API_KEY");
     const ready = try ctx.pi(auth, .{ .mock = false });
     try Case.contains(ready.stdout, "\"status\":\"ready\"");
-    try Case.absent(ready.stdout, "fictitious-xai-test-marker");
-    try Case.absent(ready.stderr, "fictitious-xai-test-marker");
+    try Case.absent(ready.stdout, "NOT-A-KEY");
+    try Case.absent(ready.stderr, "NOT-A-KEY");
 
     const reply = "{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"plain fixture answer\"}]}";
     const final = "{\"status\":\"completed\",\"output\":[" ++ reply ++ "]}";
@@ -447,7 +447,7 @@ fn xaiTextResponses(ctx: *Case) !void {
     const common: []const []const u8 = &.{ "--provider", "xai", "--model", model, "--base-url", url, "--no-tools", "--no-session" };
     const no_key = try ctx.pi(try concat(ctx, &.{ common, &.{ "-p", "ambient rejected" } }), .{ .mock = false, .success = false });
     try Case.contains(no_key.stderr, "CustomBaseRequiresExplicitKey");
-    const safe = try concat(ctx, &.{ common, &.{ "--api-key", "fixture-only" } });
+    const safe = try concat(ctx, &.{ common, &.{ "--api-key", "test-key" } });
     const bad_api = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--api", "openai-completions", "-p", "wrong wire" } }), .{ .mock = false, .success = false });
     try Case.contains(bad_api.stderr, "ProviderTextRequiresResponses");
     const bad_reasoning = try ctx.pi(try concat(ctx, &.{ safe, &.{ "--thinking", "high", "-p", "out of scope" } }), .{ .mock = false, .success = false });
@@ -459,20 +459,20 @@ fn xaiTextResponses(ctx: *Case) !void {
     for ([_][]const []const u8{ &.{ "-p", "inert" }, &.{ "--stream", "-p", "inert" } }) |mode| {
         const denied = try ctx.pi(try concat(ctx, &.{ safe, mode }), .{ .mock = false, .success = false });
         try Case.contains(denied.stderr, "ProviderUnexpectedToolCall");
-        try Case.absent(denied.stdout, "fixture-only");
+        try Case.absent(denied.stdout, "test-key");
         try t.expect(!(try ctx.exists("xai-no-effect.txt")));
     }
     const posts = try server.finish();
     try t.expectEqual(@as(usize, 4), posts.len);
     for (posts) |post| {
         try t.expectEqualStrings("/responses", post.target);
-        try t.expectEqualStrings("Bearer fixture-only", post.header("authorization") orelse return error.MissingHeader);
+        try t.expectEqualStrings("Bearer test-key", post.header("authorization") orelse return error.MissingHeader);
         try t.expectEqualStrings(model, try Case.text(post.body, "model"));
         try t.expect(!(try Case.truth(post.body, "store")));
         try t.expect(post.body.object.get("previous_response_id") == null);
         try t.expect(post.body.object.get("tools") == null);
-        try Case.absent(post.bytes, "fictitious-xai-test-marker");
-        try Case.absent(post.bytes, "generic-test-marker");
+        try Case.absent(post.bytes, "NOT-A-KEY");
+        try Case.absent(post.bytes, "dummy-value-not-a-credential");
     }
     try t.expectEqual(@as(i64, 77), try Case.number(posts[0].body, "max_output_tokens"));
     try t.expect(try Case.truth(posts[1].body, "stream"));
