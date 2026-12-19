@@ -23,6 +23,8 @@ pub const cases = .{
     .{ "test_session_clone_active_repl_does_not_duplicate_inactive_siblings", cloneActive },
     .{ "test_session_parent_is_metadata_not_an_open_or_share_instruction", parentMeta },
     .{ "test_rpc_trimmed_session_titles_and_visible_assistant_text_are_non_destructive", trimmedNames },
+    .{ "test_bare_name_reads_only_a_valid_current_title", bareCurrentName },
+    .{ "test_cli_same_literal_title_keeps_clean_native_archive_bytes", repeatLiteralLaunchTitle },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
@@ -455,6 +457,73 @@ fn expectLastAssistantProjection(ctx: *Case, archive: []const u8, original: []co
     const expected = try std.fmt.allocPrint(ctx.a, "{{\"id\":\"last\",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{{\"text\":{s}}}}}", .{answer});
     try ctx.expectJson(expected, replies[0]);
     try eql(original, try ctx.read(archive));
+}
+
+fn repeatLiteralLaunchTitle(ctx: *Case) !void {
+    const archive = "literal-launch-title.jsonl";
+    const cwd = try std.json.Stringify.valueAlloc(ctx.a, ctx.root, .{});
+    const original = try std.mem.concat(ctx.a, u8, &.{
+        "{ \"type\": \"header\", \"id\": \"literal-launch-title\", \"cwd\": ",
+        cwd,
+        ", \"name\": \"Exact title\", \"tipId\": \"active\", \"next_seq\": 5 }\r\n",
+        "{ \"type\": \"message\", \"id\": \"root\", \"parentId\": null, \"role\": \"user\", \"content\": \"fictional local root\" }\r\n",
+        "{ \"type\": \"message\", \"id\": \"active\", \"parentId\": \"root\", \"role\": \"assistant\", \"content\": \"fictional selected branch\" }\r\n",
+        "{ \"type\": \"message\", \"id\": \"sibling\", \"parentId\": \"root\", \"role\": \"assistant\", \"content\": \"fictional retained sibling\" }\r\n",
+    });
+    try ctx.write(archive, original);
+    try ctx.answers(&.{});
+    for ([_][]const u8{ "--name", "-n" }) |flag| {
+        _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", archive, flag, "Exact title" }, .{ .input = "/quit\n" });
+        try expect(std.mem.eql(u8, original, try ctx.read(archive)));
+    }
+
+    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", archive, "-n", "Changed title" }, .{ .input = "/quit\n" });
+    const changed = try ctx.read(archive);
+    try expect(!std.mem.eql(u8, original, changed));
+    const rows = try ctx.jsonLines(changed);
+    try expect(rows.len == 4);
+    try eql("Changed title", try text(rows[0], "name"));
+    try eql("literal-launch-title", try text(rows[0], "id"));
+    try eql("active", try text(rows[0], "tipId"));
+    try eql("root", try text(rows[1], "id"));
+    try eql("fictional local root", try text(rows[1], "content"));
+    try eql("active", try text(rows[2], "id"));
+    try eql("root", try text(rows[2], "parentId"));
+    try eql("fictional selected branch", try text(rows[2], "content"));
+    try eql("sibling", try text(rows[3], "id"));
+    try eql("root", try text(rows[3], "parentId"));
+    try eql("fictional retained sibling", try text(rows[3], "content"));
+}
+
+fn bareCurrentName(ctx: *Case) !void {
+    const cwd = try std.json.Stringify.valueAlloc(ctx.a, ctx.root, .{});
+    const named = "  fictional local title  ";
+    const scenarios = [_]struct { file: []const u8, title: []const u8, valid: bool }{
+        .{ .file = "named-read.jsonl", .title = named, .valid = true },
+        .{ .file = "unnamed-read.jsonl", .title = "", .valid = false },
+        .{ .file = "unsafe-read.jsonl", .title = "fictional unsafe title\x1b[5m", .valid = false },
+    };
+    try ctx.answers(&.{});
+    for (scenarios) |scenario| {
+        const name = try std.json.Stringify.valueAlloc(ctx.a, scenario.title, .{});
+        const original = try std.mem.concat(ctx.a, u8, &.{
+            "{ \"type\": \"header\", \"id\": \"title-read\", \"cwd\": ", cwd,
+            ", \"name\": ",                                              name,
+            ", \"tipId\": \"root\", \"next_seq\": 2 }\r\n",              "{ \"type\": \"message\", \"id\": \"root\", \"parentId\": null, \"role\": \"user\", \"content\": \"fictional hidden-from-name output\" }\r\n",
+        });
+        try ctx.write(scenario.file, original);
+        const got = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", scenario.file }, .{ .input = "/name\n/quit\n" });
+        if (scenario.valid) {
+            try has(got.stdout, "Session name: " ++ named);
+            try not(got.stdout, "usage: /name <session-name>");
+        } else {
+            try has(got.stdout, "usage: /name <session-name>");
+            try not(got.stdout, "Session name: ");
+        }
+        try not(got.stdout, "fictional unsafe title");
+        try not(got.stdout, "fictional hidden-from-name output");
+        try eql(original, try ctx.read(scenario.file));
+    }
 }
 
 fn lastAssistantProjection(ctx: *Case) !void {

@@ -289,6 +289,16 @@ fn showCompactPreview(ctx: SlashContext, focus: []const u8) !void {
 /// True means a local observer handled the whole command; the launcher
 /// must not persist a session or send a model prompt for this result.
 pub fn handleReadOnly(ctx: SlashContext, line: []const u8) !bool {
+    if (std.mem.eql(u8, line, "/name")) {
+        const title = ctx.sess.name;
+        if (session_mod.validLabel(title)) {
+            var buf: [320]u8 = undefined;
+            try tui_render.printLine(ctx.io, try std.fmt.bufPrint(&buf, "Session name: {s}", .{title}));
+        } else {
+            try tui_render.printLine(ctx.io, "usage: /name <session-name>");
+        }
+        return true;
+    }
     if (compactPreviewIntent(line)) |plan| {
         switch (plan) {
             .focus => |focus| try showCompactPreview(ctx, focus),

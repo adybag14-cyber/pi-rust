@@ -5,6 +5,7 @@ const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
 const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ pixel ++ "\"}";
 pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
+    .{ "test_rpc_queue_inventory_reports_only_lane_counts", queueInventory },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
     .{ "test_rpc_tree_topology_keeps_order_ids_and_leaf_without_text", treeTopologyOnly },
@@ -791,6 +792,52 @@ fn shape(ctx: *Case, value: Case.Json, schema: Case.Json, complete: bool) !void 
             return error.WrongWireFieldType;
         }
     }
+}
+
+fn queueInventory(ctx: *Case) !void {
+    try ctx.answers(&.{});
+    const enqueue =
+        "{\"type\":\"steer\",\"id\":\"s1\",\"message\":\"fictional steering text\"}\n" ++
+        "{\"type\":\"steer\",\"id\":\"s2\",\"message\":\"fictional steering attachment\",\"images\":[" ++ image ++ "]}\n" ++
+        "{\"type\":\"follow_up\",\"id\":\"f1\",\"message\":\"fictional follow-up one\"}\n" ++
+        "{\"type\":\"follow_up\",\"id\":\"f2\",\"message\":\"fictional follow-up two\"}\n" ++
+        "{\"type\":\"follow_up\",\"id\":\"f3\",\"message\":\"\",\"images\":[" ++ image ++ "]}\n";
+    const observe =
+        \\{"type":"get_queue","id":"before"}
+        \\{"type":"get_queue","id":"bad-type","queueView":["inventory"]}
+        \\{"type":"get_queue","id":"bad-value","queueView":"text"}
+        \\{"type":"get_queue","id":"counts","queueView":"inventory"}
+        \\{"type":"get_queue","id":"after"}
+        \\{"type":"get_state","id":"state"}
+        \\
+    ;
+    const frames = try ctx.rpc(enqueue ++ observe, &.{ "--no-session", "--no-tools", "--rpc-queue-events" });
+    const replies = try ctx.pick(frames, "type", "response");
+    try std.testing.expect(replies.len == 11);
+    for (replies[0..5]) |response| {
+        try std.testing.expect(try Case.truth(response, "success"));
+        try std.testing.expectEqualStrings("queued", try Case.text(try Case.data(response), "disposition"));
+    }
+    const before = try Case.data(replies[5]);
+    try ctx.expectJson(
+        "{\"steering\":[\"fictional steering text\",\"fictional steering attachment\"],\"followUp\":[\"fictional follow-up one\",\"fictional follow-up two\",\"\"]}",
+        before,
+    );
+    for (replies[6..8]) |rejected| {
+        try std.testing.expect(!(try Case.truth(rejected, "success")));
+        try std.testing.expectEqualStrings("InvalidQueueView", try Case.text(rejected, "error"));
+    }
+    try ctx.expectJson(
+        "{\"steering\":{\"textOnly\":1,\"withAttachments\":1},\"followUp\":{\"textOnly\":2,\"withAttachments\":1}}",
+        try Case.data(replies[8]),
+    );
+    try std.testing.expect(Case.jsonEqual(before, try Case.data(replies[9])));
+    const state = try Case.data(replies[10]);
+    try std.testing.expect(try Case.number(state, "pendingMessageCount") == 5);
+    try std.testing.expect(!(try Case.truth(state, "isStreaming")));
+    try std.testing.expect((try ctx.pick(frames, "type", "queue_update")).len == 5);
+    try std.testing.expect((try ctx.pick(frames, "type", "agent_start")).len == 0);
+    try std.testing.expect(!(try ctx.exists("sessions")));
 }
 
 const Request = struct { command: []const u8, body: []const u8 = "" };
