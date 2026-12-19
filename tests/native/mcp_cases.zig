@@ -16,7 +16,7 @@ pub const cases = .{
     .{ "test_mcp_resource_summary_is_explicit_bounded_and_redacted", countedResources },
     .{ "test_mcp_resource_summary_rejects_duplicate_items_without_partial_stdout", duplicateResources },
     .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
-};
+} ++ @import("sdk_mcp_templates.zig").cases;
 
 fn hide(out: @import("process.zig").Output, pattern: []const u8) !void {
     try not(out.stdout, pattern);
