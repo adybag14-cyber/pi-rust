@@ -354,9 +354,29 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
         const active = retained[retained.len - 1] orelse return error.NoActiveMessage;
         try session.setTip(active);
     }
-    if (context) |dest| try record(dest, &session, branch.items, start, last_compaction, &edits, &index);
+    if (context) |dest| {
+        try record(dest, &session, branch.items, start, last_compaction, &edits, &index);
+    } else if (!tree) {
+        try captureSelectedUsage(&session, branch.items);
+    } else if (branch.items.len != 0) {
+        session.noteMissingOriginalHistory();
+    }
     session.dirty = false;
     return session;
+}
+
+fn captureSelectedUsage(session: *Session, branch: []const Row) !void {
+    if (branch.len == 0) return;
+    if (branch.len > Session.max_original_import_rows or session.lastEntryId() == null) {
+        session.noteMissingOriginalHistory();
+        return;
+    }
+    var cursor: Session.OriginalUsageCursor = .{};
+    for (branch) |row| {
+        cursor = try session.capturePiOriginal(cursor, row.data, row.kind);
+        try session.bindPiOriginal(row.id, cursor);
+    }
+    session.retainOriginalActiveCursor(cursor);
 }
 
 fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: []const u8) !void {

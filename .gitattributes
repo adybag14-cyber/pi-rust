@@ -7,3 +7,7 @@ src/agent/inbox.zig text eol=lf
 src/sdk.zig text eol=lf
 src/agent/accounting.zig text eol=lf
 src/agent/session.zig text eol=lf
+src/agent/compaction.zig text eol=lf
+src/agent/live_usage.zig text eol=lf
+src/agent/pi_session.zig text eol=lf
+src/agent/usage_evidence.zig text eol=lf
