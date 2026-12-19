@@ -7,7 +7,7 @@ const safeText = @import("render.zig").safeText;
 pub const mermaid = @import("mermaid.zig");
 
 const Syntax = enum { plain, c_like, python, json, shell };
-const Fence = struct { marker: u8, width: usize, syntax: Syntax };
+const Fence = struct { marker: u8, width: usize, syntax: Syntax, strict_closer_indent: bool };
 const Destination = struct { start: usize, end: usize };
 const Span = struct { start: usize, end: usize, style: []const u8, destination: ?Destination = null };
 const link_open = "\x1b]8;;";
@@ -237,18 +237,27 @@ pub const Formatter = struct {
         return self.fence == null;
     }
 
+    fn standardFenceIndent(indent: []const u8) bool {
+        if (indent.len > 3) return false;
+        for (indent) |byte| if (byte != ' ') return false;
+        return true;
+    }
+
     pub fn classify(self: *Formatter, line: *Line, p: Palette, text: []const u8) void {
         line.used = 0;
         line.base = "";
         line.code_body = false;
         const body = std.mem.trimStart(u8, text, " \t");
+        const standard_indent = standardFenceIndent(text[0 .. text.len - body.len]);
         const marker: u8 = if (body.len == 0) 0 else body[0];
         var n: usize = 0;
         if (marker == '`' or marker == '~') {
             while (n < body.len and body[n] == marker) n += 1;
         }
         if (self.fence) |f| {
-            if (marker == f.marker and n >= f.width and std.mem.trim(u8, body[n..], " \t\r").len == 0) {
+            if ((!f.strict_closer_indent or standard_indent) and marker == f.marker and
+                n >= f.width and std.mem.trim(u8, body[n..], " \t\r").len == 0)
+            {
                 line.base = p.mdCodeBlockBorder;
                 self.fence = null;
             } else {
@@ -256,7 +265,14 @@ pub const Formatter = struct {
                 source(line, p, f.syntax, text);
             }
         } else if (n >= 3) {
-            self.fence = .{ .marker = marker, .width = n, .syntax = language(body[n..]) };
+            // Keep both admission and closing behavior for legacy indented
+            // openers. Ordinary openers only close at ordinary indentation.
+            self.fence = .{
+                .marker = marker,
+                .width = n,
+                .syntax = language(body[n..]),
+                .strict_closer_indent = standard_indent,
+            };
             line.base = p.mdCodeBlockBorder;
         } else prose(line, p, text, self.links);
     }
@@ -304,6 +320,43 @@ test "explicit Markdown URL links are visible bounded and closed independently" 
         try line.drawWithColor(&plain.writer, fixture, false);
         try t.expectEqualStrings(fixture, plain.written());
     }
+}
+
+test "ordinary Markdown fences ignore over-indented closing markers without linking code" {
+    const url = "https://docs.example.invalid/a";
+    const literal = "[note](" ++ url ++ ")!";
+    const Probe = struct {
+        fn verify(fmt: *Formatter, text: []const u8, code: bool, outside: bool, expected: []const u8) !void {
+            var line: Line = .{};
+            fmt.classify(&line, .{}, text);
+            try std.testing.expectEqual(code, line.code_body);
+            try std.testing.expectEqual(outside, fmt.outsideCode());
+            var bytes: [256]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&bytes);
+            try line.drawWithColor(&writer, text, false);
+            try std.testing.expectEqualStrings(expected, writer.buffered());
+        }
+    };
+
+    var ordinary: Formatter = .{ .links = true };
+    const opening = "   \x60\x60\x60\x60zig";
+    try Probe.verify(&ordinary, opening, false, false, opening);
+    for ([_][]const u8{
+        "\x60\x60\x60", // Same marker, too short.
+        "~~~~", // Different marker.
+        "\x60\x60\x60\x60 trailing", // Not a genuine closer.
+        "    \x60\x60\x60\x60", // Looks like a closer inside a code sample.
+        "\t\x60\x60\x60\x60\x60", // A leading tab is not ordinary indentation.
+        literal,
+    }) |text| try Probe.verify(&ordinary, text, true, false, text);
+    const closing = "   \x60\x60\x60\x60\x60 \t";
+    try Probe.verify(&ordinary, closing, false, true, closing);
+    try Probe.verify(&ordinary, literal, false, true, "[note](" ++ link_open ++ url ++ link_separate ++ url ++ link_close ++ ")!");
+
+    var legacy: Formatter = .{ .links = true };
+    try Probe.verify(&legacy, "    ~~~zig", false, false, "    ~~~zig");
+    try Probe.verify(&legacy, literal, true, false, literal);
+    try Probe.verify(&legacy, "\t~~~", false, true, "\t~~~");
 }
 
 test "only fenced code bodies are marked for terminal indentation" {

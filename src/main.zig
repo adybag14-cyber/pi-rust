@@ -1083,6 +1083,12 @@ fn start(init: std.process.Init) !void {
         const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
         const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+        // Only collected replies in the current direct fullscreen session
+        // see the committed owner setting; keep the admitted project override.
+        const turn_output_pad = if (local_fullscreen_terminal and !agent_cfg.stream)
+            settings.project_output_pad orelse (presentation.output_pad orelse false)
+        else
+            output_pad;
         if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
             if (!local_fullscreen_terminal) {
                 try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
@@ -1117,7 +1123,7 @@ fn start(init: std.process.Init) !void {
                 defer attachment.clear(gpa);
                 var with_attachment = agent_cfg;
                 with_attachment.input_images = attachment.view();
-                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                 try store.save(io);
             } else {
                 try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
@@ -1132,7 +1138,7 @@ fn start(init: std.process.Init) !void {
                     defer gpa.free(held);
                     // The held text is data; never reparse a slash command
                     // or automatically replay an attempted provider message.
-                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                     try store.save(io);
                     try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
                 } else try tui.render.printLine(io, "No follow-up draft is queued.");
@@ -1217,7 +1223,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         try store.save(io);
     }
 
