@@ -90,6 +90,12 @@ fn validateMigration(a: std.mem.Allocator) !void {
 
 const NativeHook = struct {
     value: u8 = 0,
+    outcomes: u8 = 0,
+
+    fn outcome(ctx: ?*anyopaque, result: sdk.NativePromptOutcome) void {
+        const self: *NativeHook = @ptrCast(@alignCast(ctx.?));
+        self.outcomes = if (result == .failed and self.outcomes == 0) 1 else 99;
+    }
 
     fn receive(ctx: ?*anyopaque, event: sdk.NativeLifecycleEvent) void {
         const self: *NativeHook = @ptrCast(@alignCast(ctx.?));
@@ -114,13 +120,21 @@ const NativeHook = struct {
                 .client = .{ .ptr = &hook, .completeFn = noModel },
                 .native_extension = .{
                     .id = "archive.hook",
-                    .manifest = "{\"id\":\"archive.hook\",\"version\":1,\"capability\":\"lifecycle\"}",
+                    .manifest = "{\"id\":\"archive.hook\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}",
                     .context = &hook,
                     .receive = receive,
+                    .observe_prompt = outcome,
                 },
             });
             defer session.deinit();
-            if (hook.value != 1 or !(try session.detachNativeExtension()) or try session.detachNativeExtension()) return error.LifecycleScope;
+            if (session.prompt("owned archive fixture", null)) |value| {
+                var owned = value;
+                owned.deinit(init.gpa);
+                return error.UnexpectedArchiveResult;
+            } else |err| {
+                if (err != error.UnexpectedModelCall) return err;
+            }
+            if (hook.value != 1 or hook.outcomes != 1 or !(try session.detachNativeExtension()) or try session.detachNativeExtension()) return error.LifecycleScope;
         }
         if (hook.value != 2) return error.DuplicateShutdown;
     }

@@ -218,7 +218,13 @@ pub const NativeExtension = struct {
     manifest: []const u8,
     context: ?*anyopaque = null,
     receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
+    /// Explicitly allowed only by the lifecycle-prompt-outcomes manifest capability.
+    observe_prompt: ?*const fn (?*anyopaque, NativePromptOutcome) void = null,
 };
+
+/// Redacted summary of a prompt that entered the engine. No error details,
+/// session state, message content or extension privileges are provided.
+pub const NativePromptOutcome = enum { succeeded, aborted, failed };
 
 pub const NativeLifecycleEvent = struct {
     /// Borrowed for this call only. No session identifiers, prompts, paths,
@@ -231,6 +237,7 @@ const NativeExtensionLease = struct {
     id: []const u8,
     context: ?*anyopaque,
     receive: *const fn (?*anyopaque, NativeLifecycleEvent) void,
+    observe_prompt: ?*const fn (?*anyopaque, NativePromptOutcome) void,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -246,9 +253,15 @@ const NativeExtensionLease = struct {
         const capability = decoded.object.get("capability") orelse return error.InvalidNativeExtensionManifest;
         if (id != .string or version != .integer or version.integer != 1 or capability != .string)
             return error.InvalidNativeExtensionManifest;
-        if (!std.mem.eql(u8, extension.id, id.string) or !std.mem.eql(u8, "lifecycle", capability.string))
+        const required: []const u8 = if (extension.observe_prompt != null) "lifecycle-prompt-outcomes" else "lifecycle";
+        if (!std.mem.eql(u8, extension.id, id.string) or !std.mem.eql(u8, required, capability.string))
             return error.NativeExtensionNotAuthorized;
-        return .{ .id = try a.dupe(u8, extension.id), .context = extension.context, .receive = extension.receive };
+        return .{
+            .id = try a.dupe(u8, extension.id),
+            .context = extension.context,
+            .receive = extension.receive,
+            .observe_prompt = extension.observe_prompt,
+        };
     }
 
     fn notify(self: NativeExtensionLease, kind: @FieldType(NativeLifecycleEvent, "kind")) void {
@@ -901,6 +914,12 @@ pub const AgentSession = struct {
         const images = try self.prepare(scratch.allocator(), input);
         self.running = true;
         defer self.finishDelivery();
+        var outcome: ?NativePromptOutcome = null;
+        defer if (outcome) |prompt_outcome| {
+            if (self.native_extension) |extension| {
+                if (extension.observe_prompt) |callback| callback(extension.context, prompt_outcome);
+            }
+        };
         self.queue.begin(try self.store.session.branchEntryCountAt(null));
         defer self.queue.finish();
         var config = self.config;
@@ -908,7 +927,12 @@ pub const AgentSession = struct {
         config.input_images = images;
         var delivery = Delivery{ .session = self, .local = listener };
         const observing = listener != null or self.observers.items.len != 0;
-        return agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (observing) Delivery.dispatch else null, if (observing) &delivery else null);
+        const result = agent.runStored(self.gpa, self.io, self.cwd, self.client, &self.store, input.text, config, if (observing) Delivery.dispatch else null, if (observing) &delivery else null) catch |err| {
+            outcome = if (err == error.Aborted) .aborted else .failed;
+            return err;
+        };
+        outcome = .succeeded;
+        return result;
     }
 
     pub fn steer(self: *AgentSession, text: []const u8) !void {
@@ -3109,4 +3133,68 @@ test "native SDK manifests are inert bounded data and rejected before lifecycle"
     var muted = try createAgentSession(t.allocator, t.io, defaults);
     muted.deinit();
     try t.expectEqual(@as(usize, 0), fixture.count);
+}
+
+test "redacted native SDK prompt outcomes are authorized explicitly and delivered once" {
+    const t = std.testing;
+    const PromptOutcomeFixture = struct {
+        lifecycle: NativeLifecycleFixture = .{},
+        order: [3]NativePromptOutcome = undefined,
+        count: usize = 0,
+        blocked: bool = true,
+        owner: ?*AgentSession = null,
+
+        fn record(ctx: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            NativeLifecycleFixture.record(&self.lifecycle, event);
+        }
+
+        fn outcome(ctx: ?*anyopaque, event: NativePromptOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count >= self.order.len) {
+                self.blocked = false;
+                return;
+            }
+            self.order[self.count] = event;
+            self.count += 1;
+            if (self.owner.?.detachNativeExtension()) |_| {
+                self.blocked = false;
+            } else |err| {
+                if (err != error.AgentBusy) self.blocked = false;
+            }
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(t.allocator, "[{\"chunks\":[\"a\",\"b\"]},{\"content\":\"exact answer\"}]");
+    defer mock.deinit(t.allocator);
+    var fixture: PromptOutcomeFixture = .{};
+    var opts: Options = .{
+        .client = mock.client(),
+        .native_extension = .{
+            .id = "owned.fixture",
+            .manifest = NativeLifecycleFixture.manifest,
+            .context = &fixture,
+            .receive = PromptOutcomeFixture.record,
+            .observe_prompt = PromptOutcomeFixture.outcome,
+        },
+    };
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(t.allocator, t.io, opts));
+    opts.native_extension.?.manifest = "{\"id\":\"owned.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}";
+    {
+        var session = try createAgentSession(t.allocator, t.io, opts);
+        defer session.deinit();
+        fixture.owner = &session;
+        try t.expectError(error.EmptyPrompt, session.prompt(" ", null));
+        try t.expectEqual(0, fixture.count);
+        var probe = Probe{ .session = &session, .cancel = true };
+        try t.expectError(error.Aborted, session.prompt("owned interruption fixture", .{ .context = &probe, .receive = Probe.receive }));
+        var win = try session.prompt("owned success fixture", null);
+        defer win.deinit(t.allocator);
+        try t.expectEqualStrings("exact answer", win.final_text);
+        try t.expectError(error.MockExhausted, session.prompt("owned failure fixture", null));
+        try t.expectEqualSlices(NativePromptOutcome, &.{ .aborted, .succeeded, .failed }, fixture.order[0..fixture.count]);
+        try t.expect(fixture.blocked and !probe.failed);
+    }
+    try t.expect(fixture.lifecycle.exact);
+    try t.expectEqual(2, fixture.lifecycle.count);
+    try t.expectEqual(.shutdown, fixture.lifecycle.sequence[1]);
 }
