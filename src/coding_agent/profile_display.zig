@@ -29,6 +29,7 @@ pub const Field = enum {
     code_indent,
     cache_notice,
     compaction_notice,
+    draft_copy,
     collapse_changelog,
     steer_policy,
     follow_up_policy,
@@ -116,6 +117,7 @@ fn fieldSpec(comptime field: Field) Spec {
         } },
         .cache_notice => .{ .label = "Reported cache-drop notices", .key = "cacheMisses", .section = "notices", .choices = &on_off },
         .compaction_notice => .{ .label = "Local compaction notices", .key = "compactionCosts", .section = "notices", .choices = &on_off },
+        .draft_copy => .{ .label = "Copy selected draft text (if clipboard enabled)", .key = "fullscreenCopyOnSelect", .choices = &on_off },
         .collapse_changelog => .{ .label = "Condensed changelog", .key = "collapseChangelog", .choices = &on_off },
         .steer_policy => .{ .label = "Steering queue", .key = "steeringMode", .choices = &.{
             inherit, text("One at a time", "one-at-a-time"), text("All pending", "all"),

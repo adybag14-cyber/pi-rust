@@ -25,6 +25,20 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
+
+test "fullscreen copy on select is profile-owned and uses a strict boolean" {
+    const t = std.testing;
+    var s: Settings = .{};
+    defer s.deinit(t.allocator);
+    try t.expect(!s.draft_copy_on_select);
+    try layerScoped(t.allocator, &s, "{\"fullscreenCopyOnSelect\":true}", false);
+    try t.expect(!s.draft_copy_on_select);
+    try layerScoped(t.allocator, &s, "{\"fullscreenCopyOnSelect\":true}", true);
+    try layerScoped(t.allocator, &s, "{\"fullscreenCopyOnSelect\":false}", false);
+    try t.expect(s.draft_copy_on_select);
+    try t.expectError(error.InvalidFullscreenCopyOnSelect, layerScoped(t.allocator, &s, "{\"fullscreenCopyOnSelect\":\"yes\"}", true));
+}
+
 pub const Settings = struct {
     model: ?[]const u8 = null,
     session_dir: ?[]const u8 = null,
@@ -43,6 +57,7 @@ pub const Settings = struct {
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
     transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
+    draft_copy_on_select: bool = false,
     terminal_clear_on_shrink: ?bool = null,
     collapse_changelog: bool = false,
     autocomplete_max_visible: usize = 4,
@@ -205,6 +220,10 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
                     return error.InvalidFullscreenWheelLines,
                 else => return error.InvalidFullscreenWheelLines,
             };
+        }
+        if (obj.get("fullscreenCopyOnSelect")) |value| {
+            if (value != .bool) return error.InvalidFullscreenCopyOnSelect;
+            s.draft_copy_on_select = value.bool;
         }
         if (obj.get("collapseChangelog")) |value| {
             if (value != .bool) return error.InvalidCollapseChangelog;

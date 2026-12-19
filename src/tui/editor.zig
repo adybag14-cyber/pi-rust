@@ -85,6 +85,7 @@ pub const Options = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    draft_copy_on_select: bool = false,
     composer_job: ?*const input.ComposerJob = null,
     intent: ?*input.Intent = null,
 
@@ -1203,6 +1204,15 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                     else => unreachable,
                 };
                 buf.extendSelection(target);
+                // A real selection movement can copy its exact graphemes.
+                // Typing, paste, history, mask and empty/no-op selections
+                // never acquire that capability.
+                if (opts.draft_copy_on_select and opts.draft_clipboard) if (io) |channel| {
+                    const changed = buf.selection();
+                    if (!std.meta.eql(active_range, changed)) if (changed) |range| {
+                        _ = try @import("clipboard.zig").send(a, channel, text[range.from..range.to]);
+                    };
+                };
             },
             .copy_selection => if (!block and opts.draft_clipboard) {
                 if (io) |channel| if (active_range) |range| {

@@ -48,6 +48,7 @@ pub const cases = .{
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
+    .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
     .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
@@ -2237,6 +2238,36 @@ fn draftSelection(ctx: *Case) !void {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "\x1b]52;"));
     } else {
         try Case.absent(output, "\x1b]52;");
+    }
+}
+
+fn autoCopyDraft(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const cases = [_]struct { profile: bool, consent: bool, archive: []const u8 }{
+        .{ .profile = false, .consent = true, .archive = "copy-disabled.jsonl" },
+        .{ .profile = true, .consent = false, .archive = "copy-no-terminal-consent.jsonl" },
+        .{ .profile = true, .consent = true, .archive = "copy-enabled.jsonl" },
+    };
+    for (cases) |case| {
+        try ctx.write("agent/settings.json", if (case.profile) "{\"fullscreenCopyOnSelect\":true}" else "{}");
+        _ = ctx.env.orderedRemove("PI_CLIPBOARD_OSC52");
+        // Only the capture-only POSIX PTY can witness a positive clipboard
+        // frame; never rely on or modify a real system clipboard in CI.
+        if (comptime builtin.os.tag != .windows) if (case.consent) try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+        try ctx.answers(&.{"copy test reply"});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = case.archive,
+            .stages = &.{
+                .{ .keys = "abπz\x1b[D\x1b[1;2D" },
+                .{ .wait_for = .{ .saw = "π" }, .keys = "X\r" },
+                .{ .wait_for = .{ .saw = "copy test reply" }, .keys = "/quit\r" },
+            },
+        }));
+        try ctx.expectUsers(case.archive, &.{"abXz"});
+        const wanted: usize = @intFromBool(case.profile and case.consent and builtin.os.tag != .windows);
+        try std.testing.expectEqual(wanted, std.mem.count(u8, output, "\x1b]52;"));
+        try std.testing.expectEqual(wanted, std.mem.count(u8, output, "\x1b]52;c;z4A=\x1b\\"));
     }
 }
 

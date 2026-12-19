@@ -67,6 +67,7 @@ pub const DraftPreferences = struct {
     clear_on_shrink: bool = false,
     escape_timeout_ms: ?u16 = null,
     draft_clipboard: bool = false,
+    draft_copy_on_select: bool = false,
     fullscreen_ownership: ?FullscreenOwnership = null,
 };
 
@@ -157,6 +158,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .clear_on_shrink = prefs.clear_on_shrink,
         .escape_timeout_ms = prefs.escape_timeout_ms,
         .draft_clipboard = prefs.draft_clipboard,
+        .draft_copy_on_select = prefs.draft_copy_on_select,
         .composer_job = if (job) |*control| control else null,
         .intent = &intent,
     });
