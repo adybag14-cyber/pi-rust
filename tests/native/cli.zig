@@ -86,6 +86,8 @@ fn start(init: std.process.Init) !void {
     if (comptime builtin.os.tag == .windows) {
         if (raw.len == 4 and Case.eql(raw[1], "--fixture-observe-conpty-viewport"))
             return @import("windows_pty.zig").observeViewport(io, raw[2], raw[3]);
+        if (raw.len == 4 and Case.eql(raw[1], "--fixture-observe-conpty-composer"))
+            return @import("windows_pty.zig").observeIdleComposer(io, raw[2], raw[3]);
         if (raw.len == 5 and Case.eql(raw[1], "--fixture-conpty-output-only"))
             return @import("windows_pty.zig").observeRedirectedOutput(init, raw[2], raw[3], raw[4]);
     }
@@ -301,6 +303,8 @@ fn skipReason(name: []const u8) []const u8 {
         .{ "test_dangling_parent_link_never_redirects_reads_or_edits", "unprivileged Windows symlink creation is not portable" },
         .{ "test_dangling_link_stops_variant_search_even_when_an_alternative_exists", "unprivileged Windows symlink creation is not portable" },
         .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", "Windows ConPTY Unicode editor" },
+        .{ "test_windows_owned_conpty_composer_observations_and_split_input", "Windows owned ConPTY fixture control" },
+        .{ "test_windows_fullscreen_idle_composer_repaints_after_width_and_height_resize_without_input", "Windows owned ConPTY composer" },
         .{ "test_windows_normal_shell_child_telemetry_default_and_override", "Windows shell child environment" },
         .{ "test_windows_drive_aliases_resolve_attachments_in_the_same_fixture", "Windows drive aliases" },
     });
