@@ -49,6 +49,10 @@ fn start(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
     const raw = try init.minimal.args.toSlice(a);
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        if (raw.len > 4 and Case.eql(raw[1], "--fixture-pty-job-owner"))
+            return @import("posix_pty.zig").ownedJobSupervisor(a, io, raw[2..]);
+    }
     if (raw.len == 2 and Case.eql(raw[1], "draft.txt")) {
         // This test-only entry point is reached via the configured editor
         // path, with exactly the owned exchange directory as cwd.
@@ -288,6 +292,7 @@ fn skipReason(name: []const u8) []const u8 {
         .{ "test_fullscreen_and_truecolor_are_interactive_only", "PTY-backed terminal color test" },
         .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", "PTY-backed native key editor" },
         .{ "test_fullscreen_pty_already_exited_child_retains_last_bytes", "POSIX PTY; Windows uses ConPTY" },
+        .{ "test_posix_fullscreen_suspend_restores_own_pty_and_resumes_exact_draft", "requires POSIX foreground job control; Windows verifies the non-suspending fallback" },
         .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", "POSIX terminal stdin and redirected stdout" },
         .{ "test_direct_rpc_shell_async_abort_does_not_store_cancelled_output", "POSIX shell replaces itself with fixture sleep" },
         .{ "test_optional_output_deadline", "exec replaces sh with the test process on POSIX" },

@@ -15,6 +15,19 @@ extern "c" fn fcntl(fd: c_int, command: c_int, ...) c_int;
 extern "c" fn tcgetattr(fd: c_int, settings: *std.posix.termios) c_int;
 extern "c" fn read(fd: c_int, buf: [*]u8, capacity: usize) isize;
 extern "c" fn write(fd: c_int, buf: [*]const u8, capacity: usize) isize;
+extern "c" fn setsid() std.posix.pid_t;
+extern "c" fn fork() std.posix.pid_t;
+extern "c" fn setpgid(pid: std.posix.pid_t, group: std.posix.pid_t) c_int;
+extern "c" fn tcsetpgrp(fd: c_int, group: std.posix.pid_t) c_int;
+extern "c" fn tcgetpgrp(fd: c_int) std.posix.pid_t;
+extern "c" fn pipe(descriptors: *[2]c_int) c_int;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn waitpid(pid: std.posix.pid_t, status: *u32, flags: c_int) std.posix.pid_t;
+extern "c" fn _exit(code: c_int) noreturn;
+
+// Linux UAPI TIOCSCTTY; Darwin XNU _IO('t', 97).
+const claim_tty: c_ulong = if (linux) 0x540e else 0x20007461;
 
 const get_flags = 3;
 const set_flags = 4;
@@ -178,13 +191,27 @@ pub fn testRedirectedOutput(ctx: *Case) !void {
 
 pub const Options = driving.Options;
 
-pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: Term } {
+const Result = struct { output: []const u8, term: Term };
+
+pub fn run(ctx: *Case, options: Options) !Result {
+    return runMode(ctx, options, false);
+}
+
+pub fn runJobControl(ctx: *Case, options: Options) !Result {
+    return runMode(ctx, options, true);
+}
+
+fn runMode(ctx: *Case, options: Options, job: bool) !Result {
     const pty = try Pty.open();
     defer pty.close(ctx.io);
     const initial = try settings(pty.slave.handle);
     const saved = try setNonblocking(pty.master.handle);
     defer _ = fcntl(pty.master.handle, set_flags, saved);
-    const args = try terminalArgs(ctx, options);
+    const target = try terminalArgs(ctx, options);
+    const args = if (job)
+        try std.mem.concat(ctx.a, []const u8, &.{ &.{ ctx.runner, "--fixture-pty-job-owner" }, target })
+    else
+        target;
     var child = try std.process.spawn(ctx.io, .{
         .argv = args,
         .cwd = .{ .path = ctx.root },
@@ -232,6 +259,89 @@ pub fn run(ctx: *Case, options: Options) !struct { output: []const u8, term: Ter
         drive.index, Case.escapeExcerpt(output.items[output.items.len -| 768..], &diag),
     });
     return error.PtyFixtureTimedOut;
+}
+
+/// The supervisor and the Pi process share this newly allocated PTY, but
+/// belong to different groups in one session. Only the exact child may
+/// receive a continue or abort. Never touch the caller's terminal.
+pub fn ownedJobSupervisor(a: std.mem.Allocator, io: Io, args: anytype) !void {
+    if (args.len < 3 or !std.fs.path.isAbsolute(args[0]) or !Case.eql(args[1], "--offline") or
+        !Case.eql(args[2], "--mock-script")) return error.UnownedJobFixture;
+    const fd: c_int = 0;
+    if (!try Io.File.stdin().isTty(io)) return error.UnownedJobFixture;
+    const owner = setsid();
+    if (owner <= 0 or ioctl(fd, claim_tty, @as(c_int, 0)) != 0 or tcgetpgrp(fd) != owner)
+        return error.CouldNotOwnSyntheticTty;
+    const initial = try settings(fd);
+    const argv = try a.allocSentinel(?[*:0]const u8, args.len, null);
+    for (args, argv) |item, *out| out.* = (try a.dupeZ(u8, item)).ptr;
+
+    var gate: [2]c_int = undefined;
+    if (pipe(&gate) != 0) return error.PtyGateFailed;
+    var read_open = true;
+    var write_open = true;
+    defer if (read_open) {
+        _ = close(gate[0]);
+    };
+    defer if (write_open) {
+        _ = close(gate[1]);
+    };
+    const pid = fork();
+    if (pid < 0) return error.JobFixtureForkFailed;
+    if (pid == 0) {
+        // Only async-signal-safe libc calls between fork and exec.
+        _ = close(gate[1]);
+        if (setpgid(0, 0) != 0) _exit(120);
+        var permit: [1]u8 = undefined;
+        if (read(gate[0], &permit, 1) != 1 or permit[0] != 'Y') _exit(121);
+        _ = close(gate[0]);
+        _ = execv(argv[0].?, argv.ptr);
+        _exit(122);
+    }
+    var owns_child = true;
+    defer if (owns_child) {
+        // The pid cannot be reused while our own child is unreaped.
+        std.posix.kill(pid, .KILL) catch {};
+        var status: u32 = undefined;
+        while (waitpid(pid, &status, 0) < 0 and std.posix.errno(@as(isize, -1)) == .INTR) {}
+    };
+    _ = close(gate[0]);
+    read_open = false;
+    if (setpgid(pid, pid) != 0 or tcsetpgrp(fd, pid) != 0 or tcgetpgrp(fd) != pid)
+        return error.JobFixtureForegroundFailed;
+    if (write(gate[1], "Y", 1) != 1) return error.PtyGateFailed;
+    _ = close(gate[1]);
+    write_open = false;
+
+    const deadline = proc.now(io, 12000);
+    var stopped = false;
+    const W = std.posix.W;
+    while (!proc.expired(io, deadline)) {
+        var value: u32 = undefined;
+        const result = waitpid(pid, &value, W.NOHANG | W.UNTRACED);
+        if (result < 0) {
+            const err = std.posix.errno(result);
+            if (err == .INTR) continue;
+            if (err == .CHILD) owns_child = false;
+            return error.JobFixtureWaitFailed;
+        }
+        if (result == pid) {
+            if (W.IFSTOPPED(value)) {
+                if (stopped or W.STOPSIG(value) != .TSTP or !std.meta.eql(initial, try settings(fd)))
+                    return error.OwnedComposerDidNotRestoreBeforeStop;
+                stopped = true;
+                try std.posix.kill(pid, .CONT);
+            } else {
+                owns_child = false;
+                if (!stopped or !W.IFEXITED(value) or W.EXITSTATUS(value) != 0)
+                    return error.JobFixtureDidNotStopAndExit;
+                if (!std.meta.eql(initial, try settings(fd))) return error.PtySettingsNotRestored;
+                return;
+            }
+        }
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    return error.JobFixtureTimedOut;
 }
 
 fn terminalArgs(ctx: *const Case, options: Options) ![]const []const u8 {

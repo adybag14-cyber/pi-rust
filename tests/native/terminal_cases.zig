@@ -41,6 +41,7 @@ pub const cases = .{
     .{ "test_redirected_stdout_with_terminal_stdin_is_one_shot_without_consuming_input", redirectedTerminal },
     .{ "test_windows_fullscreen_console_uses_unicode_without_changing_code_pages", conptyUnicode },
     .{ "test_fullscreen_suspend_without_foreground_job_keeps_draft_and_caret", suspendUnavailable },
+    .{ "test_posix_fullscreen_suspend_restores_own_pty_and_resumes_exact_draft", suspendAndResume },
     .{ "test_fullscreen_external_editor_imports_only_successful_owned_drafts_for_review", externalEditorDraft },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
@@ -296,6 +297,27 @@ fn externalEditorDraft(ctx: *Case) !void {
     while (try entries.next(ctx.io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, "pi-editor-"));
     }
+}
+
+fn suspendAndResume(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"continued draft response"});
+    const archive = "owned-suspend-resume.jsonl";
+    const output = try checkTerm(try terminal.runJobControl(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "prefix\x1b[D" },
+            .{ .wait_for = .{ .saw = "prefix" }, .keys = "\x1a" },
+            .{ .wait_for = .{ .saw = "Composer resumed." }, .keys = "Z\r" },
+            .{ .wait_for = .{ .saw = "continued draft response" }, .keys = "/quit\r" },
+        },
+    }));
+    try ctx.expectUsers(archive, &.{"prefiZx"});
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b[?1049l"));
 }
 
 fn suspendUnavailable(ctx: *Case) !void {
