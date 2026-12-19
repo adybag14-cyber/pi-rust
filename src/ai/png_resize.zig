@@ -251,10 +251,10 @@ fn encode(a: Allocator, shape: Shape, raster: []const u8, color: ColorFields) ![
 }
 
 
-/// The clipboard allocator can expose bytes beyond the PNG's actual end.
-/// Admit only one bounded still raster, then rebuild it from pixels so no
-/// appended allocation bytes or text metadata are forwarded to a provider.
-pub fn canonicalClipboardPng(a: Allocator, allocation: []const u8) ![]u8 {
+/// Find the end of the first bounded, checksummed PNG container without
+/// inspecting any bytes after it. Pixel admission and metadata stripping
+/// belong to canonicalClipboardPng, not this container witness.
+pub fn clipboardPngLength(allocation: []const u8) !usize {
     if (allocation.len > byte_limit) return error.PngLimitExceeded;
     if (!std.mem.startsWith(u8, allocation, signature)) return error.InvalidPng;
     var cursor: usize = signature.len;
@@ -262,12 +262,19 @@ pub fn canonicalClipboardPng(a: Allocator, allocation: []const u8) ![]u8 {
         const item = try chunk(allocation, &cursor);
         if (!eq(item.kind, "IEND")) continue;
         if (item.body.len != 0) return error.InvalidPng;
-        const decoded = try decode(a, allocation[0..cursor]);
-        defer a.free(decoded.raster);
-        for (0..decoded.shape.h) |row| decoded.raster[row * decoded.shape.stride()] = 0;
-        return encode(a, decoded.shape, decoded.raster, decoded.color);
+        return cursor;
     }
     return error.PngLimitExceeded;
+}
+
+/// Admit only one bounded still raster, then rebuild it from pixels so no
+/// appended allocation bytes or text metadata are forwarded to a provider.
+pub fn canonicalClipboardPng(a: Allocator, allocation: []const u8) ![]u8 {
+    const length = try clipboardPngLength(allocation);
+    const decoded = try decode(a, allocation[0..length]);
+    defer a.free(decoded.raster);
+    for (0..decoded.shape.h) |row| decoded.raster[row * decoded.shape.stride()] = 0;
+    return encode(a, decoded.shape, decoded.raster, decoded.color);
 }
 
 test "clipboard PNG rebuild removes allocation tail and text metadata without changing pixels" {
