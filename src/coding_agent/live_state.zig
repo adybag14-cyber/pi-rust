@@ -1468,11 +1468,16 @@ test "personal Markdown reload uses one profile settings generation and preserve
         }
 
         fn generation(alloc: std.mem.Allocator, suffix: []const u8) ![]const u8 {
-            const Members = struct { source: []const u8 = "./registered", prompts: []const []const u8 };
+            return generationForSource(alloc, suffix, "./registered");
+        }
+
+        fn generationForSource(alloc: std.mem.Allocator, suffix: []const u8, source: []const u8) ![]const u8 {
+            const Members = struct { source: []const u8, prompts: []const []const u8 };
             return std.json.Stringify.valueAlloc(alloc, .{
                 .skills = [_][]const u8{try std.fmt.allocPrint(alloc, "gen-{s}/inspect.md", .{suffix})},
                 .prompts = [_][]const u8{try std.fmt.allocPrint(alloc, "gen-{s}/choice.md", .{suffix})},
                 .packages = [_]Members{.{
+                    .source = source,
                     .prompts = &.{try std.fmt.allocPrint(alloc, "gen-{s}/package-pick.md", .{suffix})},
                 }},
             }, .{});
@@ -1680,6 +1685,410 @@ test "personal Markdown reload uses one profile settings generation and preserve
     try Fixture.body(a, &snapshot, "/package-pick", "package-body-a");
     try Fixture.body(a, &snapshot, "/default-only", "legacy registered default");
     try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(4096)));
+
+    // A literal exact source selects the same admitted package generation.
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{package_root});
+    try Fixture.write(tmp.dir, settings_leaf, try Fixture.generationForSource(a, "b", exact));
+    Probe.begin(null);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(1);
+    try Fixture.expectGeneration(a, &snapshot, "b");
+    const exact_commands = snapshot.commands.ptr;
+    const exact_system = cfg.system_prompt.ptr;
+    const exact_context = cfg.context_prompt.ptr;
+
+    // The relative branch still uses the native guarded grammar and a
+    // refused staging pass cannot replace any part of the exact snapshot.
+    try Fixture.write(tmp.dir, settings_leaf, try Fixture.generationForSource(a, "a", "./registered/../registered"));
+    Probe.begin(null);
+    try t.expectError(error.UnsupportedPackageSelectionSource, applyReload(&live));
+    try Probe.expect(0);
+    try t.expect(snapshot.commands.ptr == exact_commands);
+    try t.expect(cfg.system_prompt.ptr == exact_system and cfg.context_prompt.ptr == exact_context);
+    try Fixture.expectGeneration(a, &snapshot, "b");
+
+    try Fixture.write(tmp.dir, settings_leaf, first);
+    Probe.begin(null);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(1);
+    try Fixture.expectGeneration(a, &snapshot, "a");
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(4096)));
+}
+
+test "foreground typed registration ambiguity refuses before package I/O and keeps last-good" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn expectTwo(alloc: std.mem.Allocator, snap: *const resources.Snapshot) !void {
+            try t.expectEqual(@as(usize, 2), snap.commands.len);
+            const expected = [_]struct { name: []const u8, scope: []const u8, body: []const u8 }{
+                .{ .name = "project-choice", .scope = "project", .body = "fictional project package" },
+                .{ .name = "personal-choice", .scope = "user", .body = "fictional personal package" },
+            };
+            for (expected) |item| {
+                const row = for (snap.commands) |command| {
+                    if (std.mem.eql(u8, item.name, command.name)) break command;
+                } else return error.TestUnexpectedResult;
+                try t.expectEqualStrings(item.scope, row.sourceInfo.scope);
+                try t.expectEqualStrings("same-display", row.sourceInfo.source);
+                try t.expectEqualStrings("package", row.sourceInfo.origin);
+                const invocation = try std.fmt.allocPrint(alloc, "/{s}", .{item.name});
+                const body = (try snap.expand(alloc, invocation, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+                try t.expectEqualStrings(item.body, body);
+            }
+        }
+    };
+    const Probe = struct {
+        threadlocal var block_packages = false;
+        threadlocal var attempts: usize = 0;
+
+        fn refuse(path: []const u8) bool {
+            if (!block_packages) return false;
+            const leaf = std.fs.path.basename(path);
+            const denied = std.mem.eql(u8, leaf, "owned-personal-identity") or
+                std.mem.eql(u8, leaf, "owned-project-identity") or
+                std.mem.eql(u8, leaf, "package.json");
+            if (denied) attempts += 1;
+            return denied;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuse(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuse(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuse(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+    const project_root = "work/owned-project-identity";
+    const personal_root = "profile/owned-personal-identity";
+    try Fixture.write(tmp.dir, project_root ++ "/package.json", "{\"name\":\"same-display\",\"pi\":{\"prompts\":[\"prompts/project-choice.md\"]}}");
+    try Fixture.write(tmp.dir, personal_root ++ "/package.json", "{\"name\":\"same-display\",\"pi\":{\"prompts\":[\"prompts/personal-choice.md\"]}}");
+    try Fixture.write(tmp.dir, project_root ++ "/prompts/project-choice.md", "fictional project package");
+    try Fixture.write(tmp.dir, personal_root ++ "/prompts/personal-choice.md", "fictional personal package");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const canonical_project = try tmp.dir.realPathFileAlloc(plain, project_root, a);
+    const canonical_personal = try tmp.dir.realPathFileAlloc(plain, personal_root, a);
+    const Row = struct { name: []const u8, path: []const u8 };
+    const project: Row = .{ .name = "same-display", .path = canonical_project };
+    const personal: Row = .{ .name = "same-display", .path = canonical_personal };
+    const registry_path = "profile/packages.json";
+    const policy_path = "profile/settings.json";
+    const ordinary_registry = try std.json.Stringify.valueAlloc(a, [_]Row{personal}, .{});
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", try std.json.Stringify.valueAlloc(a, [_]Row{project}, .{}));
+    try Fixture.write(tmp.dir, registry_path, ordinary_registry);
+    const Exact = struct { source: []const u8, prompts: []const []const u8 = &.{"prompts/personal-choice.md"} };
+    const exact = try std.json.Stringify.valueAlloc(a, .{
+        .packages = [_]Exact{.{ .source = try std.fmt.allocPrint(a, "path:{s}", .{canonical_personal}) }},
+    }, .{});
+    const relative = "{\"packages\":[{\"source\":\"./owned-personal-identity\",\"prompts\":[\"prompts/personal-choice.md\"]}]}";
+    try Fixture.write(tmp.dir, policy_path, exact);
+
+    Probe.block_packages = false;
+    Probe.attempts = 0;
+    defer {
+        Probe.block_packages = false;
+        Probe.attempts = 0;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fixed fictional system",
+    };
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snapshot.deinit();
+    try Fixture.expectTwo(a, &snapshot);
+
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    if (comptime @import("builtin").os.tag == .windows) {
+        // Only the synthetic registry spelling changes. The test never
+        // creates a link, opens the alternate path or infers its identity.
+        const alternate = try a.dupe(u8, canonical_personal);
+        const split = std.mem.lastIndexOfScalar(u8, alternate, std.fs.path.sep_str[0]) orelse return error.TestUnexpectedResult;
+        alternate[split] = '/';
+        try t.expect(!std.mem.eql(u8, alternate, canonical_personal));
+        const edited_registry = try std.json.Stringify.valueAlloc(a, [_]Row{
+            personal, .{ .name = "different-registry-name", .path = alternate },
+        }, .{});
+        try Fixture.write(tmp.dir, registry_path, edited_registry);
+
+        // The exact spelling remains positively usable, even while a second
+        // spelling exists. The independent same-display project row survives.
+        gpa.free(try applyReload(&live));
+        try Fixture.expectTwo(a, &snapshot);
+        const commands = snapshot.commands.ptr;
+        const system_prompt = cfg.system_prompt.ptr;
+        const context_prompt = cfg.context_prompt.ptr;
+        try Fixture.write(tmp.dir, policy_path, relative);
+        Probe.block_packages = true;
+        try t.expectError(error.AmbiguousTypedPackageSelection, applyReload(&live));
+        try t.expectError(error.AmbiguousTypedPackageSelection, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.attempts);
+        try t.expect(snapshot.commands.ptr == commands);
+        try t.expect(cfg.system_prompt.ptr == system_prompt and cfg.context_prompt.ptr == context_prompt);
+        try Fixture.expectTwo(a, &snapshot);
+
+        Probe.block_packages = false;
+        try Fixture.write(tmp.dir, policy_path, exact);
+        gpa.free(try applyReload(&live));
+        try Fixture.expectTwo(a, &snapshot);
+        try t.expectEqualStrings(edited_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    } else {
+        // The existing native relative selector still applies when there is
+        // just one distinct matching registration.
+        try Fixture.write(tmp.dir, policy_path, relative);
+        gpa.free(try applyReload(&live));
+        try Fixture.expectTwo(a, &snapshot);
+        try t.expectEqualStrings(ordinary_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    }
+}
+
+test "trusted project relative package policy selects only the exact registered project root across reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Fixture = struct {
+        const Pick = struct { source: []const u8, prompts: []const []const u8 };
+
+        fn write(dir: Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(sub_path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = sub_path, .data = bytes });
+        }
+
+        fn settings(alloc: std.mem.Allocator, picks: []const Pick) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{ .packages = picks }, .{});
+        }
+
+        fn choice(snapshot: *const resources.Snapshot, name: []const u8) !resources.Command {
+            for (snapshot.commands) |command| {
+                if (std.mem.eql(u8, command.name, name)) return command;
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn expectReview(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, description: []const u8, expected: []const u8) !void {
+            try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+            const reviewer = try choice(snapshot, "review");
+            try t.expectEqualStrings("project", reviewer.sourceInfo.scope);
+            try t.expectEqualStrings("relative-fixture", reviewer.sourceInfo.source);
+            try t.expectEqualStrings(description, reviewer.description);
+            const review = (try snapshot.expand(alloc, "/review", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(expected, review);
+            const personal = try choice(snapshot, "personal-prompt");
+            try t.expectEqualStrings("user", personal.sourceInfo.scope);
+        }
+    };
+    const Probe = struct {
+        threadlocal var reject_package_io = false;
+        threadlocal var attempts: usize = 0;
+
+        fn refuses(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const denies = std.mem.eql(u8, leaf, "unregistered-fixture") or
+                (reject_package_io and (std.mem.eql(u8, leaf, "local-package") or
+                    std.mem.eql(u8, leaf, "personal-only") or std.mem.eql(u8, leaf, "package.json")));
+            if (denies) attempts += 1;
+            return denies;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+
+    const local_package = "work/vendor/local-package";
+    const personal_package = "work/vendor/personal-only";
+    const unregistered_package = "work/vendor/unregistered-fixture";
+    try Fixture.write(
+        tmp.dir,
+        local_package ++ "/package.json",
+        "{\"name\":\"relative-fixture\",\"pi\":{\"prompts\":[\"first/review.md\",\"later/review.md\",\"ordinary.md\"]}}",
+    );
+    try Fixture.write(tmp.dir, local_package ++ "/first/review.md", "---\ndescription: First project review\n---\nfirst fictional body");
+    try Fixture.write(tmp.dir, local_package ++ "/later/review.md", "---\ndescription: Later project review\n---\nlater fictional body");
+    try Fixture.write(tmp.dir, local_package ++ "/ordinary.md", "Legacy package selection also admits this.");
+    try Fixture.write(tmp.dir, personal_package ++ "/package.json", "{\"name\":\"personal-only\",\"pi\":{\"prompts\":[\"personal-prompt.md\"]}}");
+    try Fixture.write(tmp.dir, personal_package ++ "/personal-prompt.md", "Only the personal registry admits this.");
+    try Fixture.write(tmp.dir, unregistered_package ++ "/package.json", "Unregistered and must stay unread.");
+    try tmp.dir.createDirPath(plain, "profile");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const local = try tmp.dir.realPathFileAlloc(plain, local_package, a);
+    const personal = try tmp.dir.realPathFileAlloc(plain, personal_package, a);
+    const unregistered = try tmp.dir.realPathFileAlloc(plain, unregistered_package, a);
+
+    const Row = struct { name: []const u8, path: []const u8 };
+    const project_bytes = try std.json.Stringify.valueAlloc(a, [_]Row{.{ .name = "relative-fixture", .path = local }}, .{});
+    const personal_bytes = try std.json.Stringify.valueAlloc(a, [_]Row{.{ .name = "personal-only", .path = personal }}, .{});
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", project_bytes);
+    try Fixture.write(tmp.dir, "profile/packages.json", personal_bytes);
+    const settings_path = "work/.pi/settings.json";
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{local});
+    const unknown_absolute = try std.fmt.allocPrint(a, "path:{s}", .{unregistered});
+    const relative = "./vendor/local-package";
+    const absolute_first = try Fixture.settings(a, &.{
+        .{ .source = exact, .prompts = &.{"first/review.md"} },
+        .{ .source = unknown_absolute, .prompts = &.{"unopened.md"} },
+    });
+    try Fixture.write(tmp.dir, settings_path, absolute_first);
+
+    Probe.reject_package_io = false;
+    Probe.attempts = 0;
+    defer {
+        Probe.reject_package_io = false;
+        Probe.attempts = 0;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fixture-only system prompt",
+    };
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snap.deinit();
+    try Fixture.expectReview(a, &snap, "First project review", "first fictional body");
+    const first_path = try a.dupe(u8, (try Fixture.choice(&snap, "review")).sourceInfo.path);
+    try t.expectEqual(@as(usize, 0), Probe.attempts);
+
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try Fixture.write(tmp.dir, settings_path, try Fixture.settings(a, &.{.{ .source = relative, .prompts = &.{"first/review.md"} }}));
+    gpa.free(try applyReload(&live));
+    try Fixture.expectReview(a, &snap, "First project review", "first fictional body");
+    try t.expectEqualStrings(first_path, (try Fixture.choice(&snap, "review")).sourceInfo.path);
+    const later = try Fixture.settings(a, &.{.{ .source = relative, .prompts = &.{"later/review.md"} }});
+    try Fixture.write(tmp.dir, settings_path, later);
+    gpa.free(try applyReload(&live));
+    try Fixture.expectReview(a, &snap, "Later project review", "later fictional body");
+    const retained_commands = snap.commands.ptr;
+    const retained_system = cfg.system_prompt.ptr;
+    const retained_context = cfg.context_prompt.ptr;
+
+    const negatives = [_]struct { picks: []const Fixture.Pick, failure: anyerror }{
+        .{ .picks = &.{.{ .source = "./vendor/../local-package", .prompts = &.{} }}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .picks = &.{.{ .source = "./vendor/unregistered-fixture", .prompts = &.{} }}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .picks = &.{.{ .source = "./vendor/personal-only", .prompts = &.{} }}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{
+            .picks = &.{ .{ .source = exact, .prompts = &.{} }, .{ .source = relative, .prompts = &.{} } },
+            .failure = error.DuplicateProjectPackageMemberSource,
+        },
+    };
+    Probe.reject_package_io = true;
+    for (negatives) |negative| {
+        try Fixture.write(tmp.dir, settings_path, try Fixture.settings(a, negative.picks));
+        try t.expectError(negative.failure, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.attempts);
+        try t.expect(snap.commands.ptr == retained_commands);
+        try t.expect(cfg.system_prompt.ptr == retained_system and cfg.context_prompt.ptr == retained_context);
+        try Fixture.expectReview(a, &snap, "Later project review", "later fictional body");
+    }
+
+    // The option remains explicit and cannot act without project trust.
+    Probe.reject_package_io = false;
+    try Fixture.write(tmp.dir, settings_path, later);
+    var legacy = opts;
+    legacy.project_package_member_filters = false;
+    var untouched = try resources.Snapshot.load(gpa, io, cwd, profile, legacy);
+    defer untouched.deinit();
+    try t.expectEqual(@as(usize, 3), untouched.commands.len);
+    try t.expectEqualStrings("project", (try Fixture.choice(&untouched, "ordinary")).sourceInfo.scope);
+    var no_trust = opts;
+    no_trust.trusted = false;
+    var personal_only = try resources.Snapshot.load(gpa, io, cwd, profile, no_trust);
+    defer personal_only.deinit();
+    try t.expectEqual(@as(usize, 1), personal_only.commands.len);
+    try t.expectEqualStrings("user", (try Fixture.choice(&personal_only, "personal-prompt")).sourceInfo.scope);
+
+    try t.expectEqual(@as(usize, 0), Probe.attempts);
+    try t.expectEqualStrings(project_bytes, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(4096)));
+    try t.expectEqualStrings(personal_bytes, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(4096)));
 }
 
 test "owned explicit resource directories keep the first names across reload" {
@@ -2262,6 +2671,249 @@ test "conventional SYSTEM chooses one admitted winner and reloads only on absenc
     try t.expectEqualStrings(last_good, retained);
 }
 
+test "trusted conventional SYSTEM fallback never reprobes a colocated profile" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "profile");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const local = try std.fs.path.join(a, &.{ cwd, ".pi" });
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const cwd_sep = try std.mem.concat(a, u8, &.{ cwd, std.fs.path.sep_str });
+    const local_sep = try std.mem.concat(a, u8, &.{ local, std.fs.path.sep_str });
+
+    const Fixture = struct {
+        const Paths = [3][2][]const u8;
+        const additions = [3][]const u8{ "fixture local append", "fixture cwd append", "fixture distinct append" };
+        const explicit_append = "fixture repeated explicit append";
+
+        fn paths(alloc: std.mem.Allocator, dirs: [3][]const u8, leaf: []const u8) !Paths {
+            var result: Paths = undefined;
+            for (dirs, 0..) |dir, i| {
+                const with_sep = try std.mem.concat(alloc, u8, &.{ dir, std.fs.path.sep_str });
+                result[i] = .{
+                    try std.fs.path.join(alloc, &.{ dir, leaf }),
+                    try std.fs.path.join(alloc, &.{ with_sep, leaf }),
+                };
+            }
+            return result;
+        }
+
+        fn expectPrompt(system: []const u8, title: []const u8, order: []const usize) !void {
+            try t.expect(std.mem.startsWith(u8, system, title));
+            for (additions, 0..) |marker, i| {
+                try t.expectEqual(@as(usize, if (std.mem.indexOfScalar(usize, order, i) != null) 1 else 0), std.mem.count(u8, system, marker));
+            }
+            var end = title.len;
+            for (order) |index| {
+                const start = std.mem.indexOf(u8, system, additions[index]) orelse return error.TestUnexpectedResult;
+                try t.expect(start >= end);
+                end = start + additions[index].len;
+            }
+            const first_explicit = std.mem.indexOf(u8, system, explicit_append) orelse return error.TestUnexpectedResult;
+            try t.expect(first_explicit >= end);
+            try t.expectEqual(@as(usize, 2), std.mem.count(u8, system, explicit_append));
+        }
+    };
+
+    const Probe = struct {
+        const empty_paths: Fixture.Paths = .{ .{ "", "" }, .{ "", "" }, .{ "", "" } };
+        threadlocal var systems: Fixture.Paths = empty_paths;
+        threadlocal var appends: Fixture.Paths = empty_paths;
+        threadlocal var allowed: [3]bool = .{ false, false, false };
+        threadlocal var unreadable: ?usize = null;
+        threadlocal var stats: [3]usize = .{ 0, 0, 0 };
+        threadlocal var opens: [3]usize = .{ 0, 0, 0 };
+        threadlocal var append_stats: [3]usize = .{ 0, 0, 0 };
+        threadlocal var append_opens: [3]usize = .{ 0, 0, 0 };
+
+        fn slot(path: []const u8, paths: Fixture.Paths) ?usize {
+            for (paths, 0..) |spellings, i| {
+                for (spellings) |spelling| {
+                    if (std.mem.eql(u8, path, spelling)) return i;
+                }
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (opts.follow_symlinks) return error.AccessDenied;
+            if (slot(path, systems)) |i| {
+                stats[i] += 1;
+                if (!allowed[i]) return error.AccessDenied;
+            } else if (slot(path, appends)) |i| {
+                append_stats[i] += 1;
+            } else return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (slot(path, systems)) |i| {
+                opens[i] += 1;
+                if (!allowed[i] or (unreadable != null and unreadable.? == i)) return error.AccessDenied;
+            } else if (slot(path, appends)) |i| {
+                append_opens[i] += 1;
+            } else return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn reset(permit: [3]bool, denied_open: ?usize) void {
+            allowed = permit;
+            unreadable = denied_open;
+            stats = .{ 0, 0, 0 };
+            opens = .{ 0, 0, 0 };
+            append_stats = .{ 0, 0, 0 };
+            append_opens = .{ 0, 0, 0 };
+        }
+
+        fn expectSystem(want_stats: [3]usize, want_opens: [3]usize) !void {
+            try t.expectEqualSlices(usize, &want_stats, &stats);
+            try t.expectEqualSlices(usize, &want_opens, &opens);
+        }
+
+        fn expectAppends(want: [3]usize) !void {
+            try t.expectEqualSlices(usize, &want, &append_stats);
+            try t.expectEqualSlices(usize, &want, &append_opens);
+        }
+    };
+
+    for ([_][]const u8{ "work/.pi/APPEND_SYSTEM.md", "work/APPEND_SYSTEM.md", "profile/APPEND_SYSTEM.md" }, Fixture.additions) |path, bytes| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = bytes });
+    }
+    const standalone_system = "profile/SYSTEM.md";
+    try tmp.dir.writeFile(plain, .{ .sub_path = standalone_system, .data = "fictional distinct system before reload" });
+    const directories = [3][]const u8{ local, cwd, profile };
+    Probe.systems = try Fixture.paths(a, directories, "SYSTEM.md");
+    Probe.appends = try Fixture.paths(a, directories, "APPEND_SYSTEM.md");
+    defer {
+        Probe.systems = Probe.empty_paths;
+        Probe.appends = Probe.empty_paths;
+        Probe.reset(.{ false, false, false }, null);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const Kind = enum { cwd_alias, local_alias, distinct, personal, explicit };
+    const routes = [_]struct { dir: []const u8, kind: Kind }{
+        .{ .dir = cwd, .kind = .cwd_alias },
+        .{ .dir = cwd_sep, .kind = .cwd_alias },
+        .{ .dir = local, .kind = .local_alias },
+        .{ .dir = local_sep, .kind = .local_alias },
+        .{ .dir = profile, .kind = .distinct },
+        .{ .dir = local_sep, .kind = .personal },
+        .{ .dir = profile, .kind = .explicit },
+    };
+    for (routes) |route| {
+        if (route.kind == .personal) {
+            try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/SYSTEM.md", .data = "fictional colocated personal system" });
+        } else if (route.kind == .explicit) {
+            try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/SYSTEM.md", .data = "fictional invalid\x00shadowed system" });
+        }
+        const opts: resources.Options = .{
+            .trusted = route.kind != .personal,
+            .no_context_files = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .system_prompt = if (route.kind == .explicit) "fictional explicit system" else null,
+            .append_system = &.{ Fixture.explicit_append, Fixture.explicit_append },
+        };
+        const allowed: [3]bool = switch (route.kind) {
+            .cwd_alias, .local_alias => .{ true, true, false },
+            .distinct => .{ true, true, true },
+            .personal => .{ true, false, false },
+            .explicit => .{ false, false, false },
+        };
+        const want_stats: [3]usize = switch (route.kind) {
+            .cwd_alias, .local_alias => .{ 1, 1, 0 },
+            .distinct => .{ 1, 1, 1 },
+            .personal => .{ 1, 0, 0 },
+            .explicit => .{ 0, 0, 0 },
+        };
+        const want_opens: [3]usize = switch (route.kind) {
+            .distinct => .{ 0, 0, 1 },
+            .personal => .{ 1, 0, 0 },
+            else => .{ 0, 0, 0 },
+        };
+        const want_appends: [3]usize = switch (route.kind) {
+            .cwd_alias, .local_alias => .{ 1, 1, 0 },
+            .personal => .{ 1, 0, 0 },
+            .distinct, .explicit => .{ 1, 1, 1 },
+        };
+        const order: []const usize = switch (route.kind) {
+            .cwd_alias => &.{ 1, 0 },
+            .local_alias => &.{ 0, 1 },
+            .personal => &.{0},
+            .distinct, .explicit => &.{ 2, 1, 0 },
+        };
+        const title: []const u8 = switch (route.kind) {
+            .cwd_alias, .local_alias => agent_loop.default_system_prompt,
+            .distinct => "fictional distinct system before reload",
+            .personal => "fictional colocated personal system",
+            .explicit => "fictional explicit system",
+        };
+
+        Probe.reset(allowed, null);
+        var snapshot = try resources.Snapshot.load(gpa, io, cwd, route.dir, opts);
+        defer snapshot.deinit();
+        try Probe.expectSystem(want_stats, want_opens);
+        try Probe.expectAppends(want_appends);
+        try Fixture.expectPrompt(snapshot.base, title, order);
+
+        var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+        defer if (owned_system) |bytes| gpa.free(bytes);
+        var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+        defer if (owned_context) |bytes| gpa.free(bytes);
+        var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+        var display: ?[]const u8 = null;
+        var display_owned = false;
+        var live = LiveState{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .agent_dir = route.dir,
+            .trust_project = opts.trusted,
+            .snapshot = &snapshot,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &display,
+            .model_display_owned = &display_owned,
+        };
+        const refreshed = "fictional distinct system after reload";
+        if (route.kind == .distinct) try tmp.dir.writeFile(plain, .{ .sub_path = standalone_system, .data = refreshed });
+        Probe.reset(allowed, null);
+        const status = try applyReload(&live);
+        defer gpa.free(status);
+        try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 0 template(s)", status);
+        try Probe.expectSystem(want_stats, want_opens);
+        try Probe.expectAppends(want_appends);
+        try Fixture.expectPrompt(cfg.system_prompt, if (route.kind == .distinct) refreshed else title, order);
+
+        if (route.kind == .distinct) {
+            const retained = cfg.system_prompt.ptr;
+            try tmp.dir.writeFile(plain, .{ .sub_path = standalone_system, .data = "fictional malformed\x00profile system" });
+            Probe.reset(allowed, null);
+            try t.expectError(error.InvalidContextEncoding, applyReload(&live));
+            try Probe.expectSystem(want_stats, want_opens);
+            try t.expect(cfg.system_prompt.ptr == retained);
+            try tmp.dir.writeFile(plain, .{ .sub_path = standalone_system, .data = refreshed });
+            Probe.reset(allowed, 2);
+            try t.expectError(error.AccessDenied, applyReload(&live));
+            try Probe.expectSystem(want_stats, want_opens);
+            try t.expect(cfg.system_prompt.ptr == retained);
+            try Fixture.expectPrompt(cfg.system_prompt, refreshed, order);
+        }
+    }
+}
+
 test "explicit system override never probes shadowed files across transactional reload" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -2632,4 +3284,228 @@ test "scope checklist is exact, transactional and keeps suffixes after replacing
     resetScope(&live);
     try std.testing.expectEqualStrings("b", live.choices[0].model.id);
     try std.testing.expect(!live.scoped);
+}
+
+test "foreground reload skips only wholly denied configured Markdown directory enumeration" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Probe = struct {
+        threadlocal var owned_prefix: []const u8 = "";
+        threadlocal var project_dir: []const u8 = "";
+        threadlocal var allow_iteration = false;
+        threadlocal var stats: [2]usize = .{ 0, 0 };
+        threadlocal var opens: [2]usize = .{ 0, 0 };
+        threadlocal var foreign: usize = 0;
+
+        fn slot(path: []const u8) ?usize {
+            for ([_][]const u8{ "blocked-skills", "blocked.md" }, 0..) |name, index| {
+                if (std.mem.eql(u8, name, path)) return index;
+            }
+            return null;
+        }
+
+        fn isOwned(dir: Io.Dir, path: []const u8) bool {
+            if (std.fs.path.isAbsolute(path)) return std.mem.startsWith(u8, path, owned_prefix);
+            if (dir.handle == Io.Dir.cwd().handle) return false;
+            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            const used = dir.realPath(t.io, &buffer) catch return false;
+            const held = buffer[0..used];
+            return std.mem.eql(u8, held, project_dir) or std.mem.startsWith(u8, held, owned_prefix);
+        }
+
+        fn isProject(dir: Io.Dir) bool {
+            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            const used = dir.realPath(t.io, &buffer) catch return false;
+            return std.mem.eql(u8, buffer[0..used], project_dir);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!isOwned(dir, path)) {
+                foreign += 1;
+                return error.AccessDenied;
+            }
+            if (slot(path)) |index| {
+                stats[index] += 1;
+                if (!isProject(dir) or options.follow_symlinks) return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (!isOwned(dir, path)) {
+                foreign += 1;
+                return error.AccessDenied;
+            }
+            if (slot(path)) |index| {
+                opens[index] += 1;
+                if (!isProject(dir) or !options.iterate or options.follow_symlinks or !allow_iteration)
+                    return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!isOwned(dir, path)) {
+                foreign += 1;
+                return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+
+        fn begin(allow: bool) void {
+            allow_iteration = allow;
+            stats = .{ 0, 0 };
+            opens = .{ 0, 0 };
+            foreign = 0;
+        }
+
+        fn expect(named_stats: [2]usize, enumeration_opens: [2]usize) !void {
+            try t.expectEqualSlices(usize, &named_stats, &stats);
+            try t.expectEqualSlices(usize, &enumeration_opens, &opens);
+            try t.expectEqual(@as(usize, 0), foreign);
+        }
+    };
+
+    const files = [_]struct { path: []const u8, bytes: []const u8 }{
+        .{ .path = "work/.pi/base-note.md", .bytes = "fictional ordinary prompt" },
+        .{ .path = "work/.pi/base-skill.md", .bytes = "---\nname: base-skill\ndescription: Ordinary fictional skill\n---\nbase skill body" },
+        .{ .path = "work/.pi/blocked-skills/kept/SKILL.md", .bytes = "---\nname: kept-skill\ndescription: Re-admitted fictional skill\n---\nkept skill body" },
+        .{ .path = "work/.pi/blocked-skills/withheld/SKILL.md", .bytes = "---\nname: withheld\ndescription: Not selected\n---\nwithheld skill body" },
+        .{ .path = "work/.pi/blocked.md/kept.md", .bytes = "fictional re-admitted prompt" },
+        .{ .path = "work/.pi/blocked.md/withheld.md", .bytes = "withheld fictional prompt" },
+        .{ .path = "work/.pi/ordinary.txt", .bytes = "not a configured Markdown file" },
+    };
+    for (files) |file| {
+        try tmp.dir.createDirPath(plain, std.fs.path.dirname(file.path) orelse return error.TestUnexpectedResult);
+        try tmp.dir.writeFile(plain, .{ .sub_path = file.path, .data = file.bytes });
+    }
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    Probe.project_dir = try tmp.dir.realPathFileAlloc(plain, "work/.pi", a);
+    Probe.owned_prefix = try std.mem.concat(a, u8, &.{ cwd, std.fs.path.sep_str });
+    defer {
+        Probe.owned_prefix = "";
+        Probe.project_dir = "";
+        Probe.begin(false);
+    }
+
+    const settings_path = "work/.pi/settings.json";
+    const deny =
+        "{\"skills\":[\"base-skill.md\",\"blocked-skills\",\"!blocked-skills/**\"]," ++
+        "\"prompts\":[\"base-note.md\",\"blocked.md\",\"!blocked.md/**\"]}";
+    const re_admit =
+        "{\"skills\":[\"base-skill.md\",\"blocked-skills\",\"!blocked-skills/**\",\"+blocked-skills/kept/SKILL.md\"]," ++
+        "\"prompts\":[\"base-note.md\",\"blocked.md\",\"!blocked.md/**\",\"+blocked.md/kept.md\"]}";
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = deny });
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var opts: resources.Options = .{
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fixed fictional system",
+    };
+    Probe.begin(false);
+    var untrusted = try resources.Snapshot.load(gpa, io, cwd, null, opts);
+    defer untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), untrusted.commands.len);
+    try Probe.expect(.{ 0, 0 }, .{ 0, 0 });
+
+    opts.trusted = true;
+    opts.project_package_member_filters = true;
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, null, opts);
+    defer snapshot.deinit();
+    try Probe.expect(.{ 1, 1 }, .{ 0, 0 });
+    try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+    const baseline = (try snapshot.expand(a, "/base-note", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("fictional ordinary prompt", baseline);
+    try t.expect((try snapshot.expand(a, "/kept", "offline", "fixture")) == null);
+
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = null,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = re_admit });
+    Probe.begin(true);
+    const status = try applyReload(&live);
+    defer gpa.free(status);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 2 skill(s), 2 template(s)", status);
+    try Probe.expect(.{ 1, 1 }, .{ 1, 1 });
+    const expected = (try snapshot.expand(a, "/kept", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("fictional re-admitted prompt", expected);
+    const skill = (try snapshot.expand(a, "/skill:kept-skill", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, skill, "kept skill body") != null);
+    try t.expect((try snapshot.expand(a, "/withheld", "offline", "fixture")) == null);
+
+    const last_commands = snapshot.commands.ptr;
+    const last_system = cfg.system_prompt.ptr;
+    const last_context = cfg.context_prompt.ptr;
+    const cases = [_]struct { json: []const u8, failure: anyerror, probes: [2]usize, handles: [2]usize }{
+        .{
+            .json = "{\"prompts\":[\"blocked.md\",\"!blocked.md/**/*.md\"]}",
+            .failure = error.AccessDenied,
+            .probes = .{ 0, 1 },
+            .handles = .{ 0, 1 },
+        },
+        .{
+            .json = "{\"prompts\":[\"missing-box\",\"!missing-box/**\"]}",
+            .failure = error.ConfiguredResourceMissing,
+            .probes = .{ 0, 0 },
+            .handles = .{ 0, 0 },
+        },
+        .{
+            .json = "{\"prompts\":[\"ordinary.txt\",\"!ordinary.txt/**\"]}",
+            .failure = error.InvalidConfiguredPromptPath,
+            .probes = .{ 0, 0 },
+            .handles = .{ 0, 0 },
+        },
+        .{
+            .json = "{\"prompts\":[\"blocked.md\",\"!blocked.md/**\",\"+broken/../leaf.md\"]}",
+            .failure = error.InvalidConfiguredPromptPath,
+            .probes = .{ 0, 0 },
+            .handles = .{ 0, 0 },
+        },
+    };
+    for (cases) |item| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = item.json });
+        Probe.begin(false);
+        try t.expectError(item.failure, applyReload(&live));
+        try Probe.expect(item.probes, item.handles);
+        try t.expect(snapshot.commands.ptr == last_commands);
+        try t.expect(cfg.system_prompt.ptr == last_system and cfg.context_prompt.ptr == last_context);
+        const retained = (try snapshot.expand(a, "/kept", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings(expected, retained);
+    }
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = deny });
+    Probe.begin(false);
+    gpa.free(try applyReload(&live));
+    try Probe.expect(.{ 1, 1 }, .{ 0, 0 });
+    try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+    try t.expect((try snapshot.expand(a, "/kept", "offline", "fixture")) == null);
 }

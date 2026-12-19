@@ -119,7 +119,12 @@ pub fn discoverSnapshotInputs(
             system_override = try loadOptional(gpa, io, local, "SYSTEM.md");
             if (system_override == null) system_override = try loadOptional(gpa, io, cwd, "SYSTEM.md");
             if (system_override == null) {
-                if (global_dir) |gdir| system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
+                if (global_dir) |gdir| {
+                    // Both trusted candidates were already tried. An
+                    // equivalent profile spelling cannot add a fallback.
+                    if (!isConsumedProfileDirectory(local, gdir) and !isConsumedProfileDirectory(cwd, gdir))
+                        system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
+                }
             }
         }
         if (global_dir == null or !isConsumedProfileDirectory(local, global_dir.?))

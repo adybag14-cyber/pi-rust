@@ -21,6 +21,10 @@ const FilteredSource = struct {
         return if (self.exact_registry_path) std.mem.eql(u8, self.path, canonical) else sameIdentity(self.path, canonical);
     }
 
+    fn hasTypedMembers(self: FilteredSource) bool {
+        return self.members != null or self.prompt_members != null or self.skill_members != null;
+    }
+
     fn deinitMembers(self: FilteredSource, a: Allocator) void {
         if (self.members) |names| freeNames(a, names);
         if (self.prompt_members) |names| freeNames(a, names);
@@ -153,8 +157,13 @@ fn selectRegistered(a: Allocator, project: []const packages.Package, user: []con
             if (std.mem.eql(u8, winner.path, candidate.path)) continue :personal;
         }
         try retained.append(a, candidate);
+    }
+    // The exact project shadow above is unchanged. Check only personal
+    // registrations that the typed policy can actually affect.
+    try requireUniqueTypedMatches(retained.items, policy);
+    for (retained.items) |candidate| {
         if (policy.filters(candidate.path)) |entry| {
-            if (entry.members != null or entry.prompt_members != null or entry.skill_members != null) {
+            if (entry.hasTypedMembers()) {
                 const owned = try entry.cloneMembers(a, candidate.path);
                 errdefer owned.deinitMembers(a);
                 try filters.append(a, owned);
@@ -170,6 +179,25 @@ fn selectRegistered(a: Allocator, project: []const packages.Package, user: []con
         .user = user_rows,
         .personal_filters = try filters.toOwnedSlice(a),
     };
+}
+
+fn requireUniqueTypedMatches(retained: []const packages.Package, policy: Policy) !void {
+    const entries = switch (policy) {
+        .only_with_members => |list| list,
+        else => return,
+    };
+    for (entries) |entry| {
+        if (!entry.hasTypedMembers()) continue;
+        var first: ?[]const u8 = null;
+        for (retained) |row| {
+            if (!entry.matchesRegistered(row.path)) continue;
+            if (first) |canonical| {
+                if (!std.mem.eql(u8, canonical, row.path)) return error.AmbiguousTypedPackageSelection;
+            } else {
+                first = row.path;
+            }
+        }
+    }
 }
 
 fn sameIdentity(a: []const u8, b: []const u8) bool {
@@ -218,21 +246,54 @@ pub fn loadProfile(a: Allocator, io: std.Io, profile: []const u8) !Policy {
     defer a.free(data);
     const decoded = try decode(a, data);
     defer decoded.deinit();
-    return profilePolicyForCaptured(a, io, dir, decoded.value);
+    return profilePolicyForCaptured(a, decoded.value, HeldProfileBase{ .io = io, .dir = dir }, false);
 }
 
 /// Select only previously registered personal packages against the same
 /// ordinary profile settings capture used to load configured Markdown.
 pub fn profilePolicyFromSettings(a: Allocator, scope: *const grammar.ScopeSettings) !Policy {
-    return profilePolicyForCaptured(a, scope.io, scope.dir, scope.parsed.value);
+    return profilePolicyForCaptured(a, scope.parsed.value, HeldProfileBase{ .io = scope.io, .dir = scope.dir }, true);
 }
 
-fn profilePolicyForCaptured(a: Allocator, io: std.Io, dir: std.Io.Dir, settings: std.json.Value) !Policy {
+const HeldProfileBase = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+
+    fn resolve(self: HeldProfileBase, buffer: []u8) ![]const u8 {
+        return buffer[0..try self.dir.realPath(self.io, buffer)];
+    }
+};
+
+const exact_profile_prefix = "path:";
+
+fn allExactMarkdownSources(declared: []const std.json.Value) bool {
+    for (declared) |entry| {
+        if (entry != .object) return false;
+        const source = entry.object.get("source") orelse return false;
+        if (source != .string or !std.mem.startsWith(u8, source.string, exact_profile_prefix)) return false;
+        const lists = @as(usize, @intFromBool(entry.object.get("skills") != null)) +
+            @as(usize, @intFromBool(entry.object.get("prompts") != null));
+        if (lists == 0 or entry.object.count() != 1 + lists) return false;
+    }
+    return true;
+}
+
+fn profilePolicyForCaptured(a: Allocator, settings: std.json.Value, base: anytype, comptime markdown_capture: bool) !Policy {
     const declared = (try sourceList(settings)) orelse return .unchanged;
     if (declared.len == 0) return .{ .only = &.{} };
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const length = try dir.realPath(io, &buffer);
-    return parseList(a, declared, buffer[0..length]);
+    if (markdown_capture and allExactMarkdownSources(declared)) {
+        // The profile has already been admitted and read. Exact registry
+        // keys do not consume the relative base, even when outside it.
+        return parseWithMembers(a, declared, null) catch |invalid| {
+            // Keep the former resolution and its error priority for an
+            // invalid list. A successful exact parse is the only bypass.
+            const profile = try base.resolve(&buffer);
+            if (!std.fs.path.isAbsolute(profile)) return error.InvalidPackageSelectionBase;
+            return invalid;
+        };
+    }
+    return parseList(a, declared, try base.resolve(&buffer));
 }
 
 fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8) !Policy {
@@ -320,10 +381,41 @@ pub fn projectMemberFilters(selected: []const ProjectMembers, canonical: []const
     return null;
 }
 
+const ProjectSourceKey = struct {
+    path: []const u8,
+    requires_registration: bool = false,
+};
+
+/// Build registry key bytes only. A relative spelling joins safe segments
+/// to the existing project CWD without resolving either input.
+fn projectSourceKey(a: Allocator, cwd: []const u8, source: []const u8) !ProjectSourceKey {
+    const prefix = "path:";
+    if (std.mem.startsWith(u8, source, prefix)) {
+        const absolute = source[prefix.len..];
+        if (!packages.isLiteralLocalRegistryIdentity(absolute)) return error.UnsupportedProjectPackageMemberSource;
+        return .{ .path = absolute };
+    }
+    if (!std.mem.startsWith(u8, source, "./")) return error.UnsupportedProjectPackageMemberSource;
+    const relative = source[2..];
+    if (!grammar.isPortableRelativePath(relative) or !packages.isLiteralLocalRegistryIdentity(cwd))
+        return error.UnsupportedProjectPackageMemberSource;
+    if (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, cwd, '/') != null)
+        return error.UnsupportedProjectPackageMemberSource;
+    if (relative.len + 1 > std.Io.Dir.max_path_bytes - cwd.len) return error.UnsupportedProjectPackageMemberSource;
+    const native_separator: u8 = std.fs.path.sep_str[0];
+    const key = try a.alloc(u8, cwd.len + 1 + relative.len);
+    errdefer a.free(key);
+    @memcpy(key[0..cwd.len], cwd);
+    key[cwd.len] = native_separator;
+    for (relative, key[cwd.len + 1 ..]) |byte, *out| out.* = if (byte == '/') native_separator else byte;
+    if (!packages.isLiteralLocalRegistryIdentity(key)) return error.UnsupportedProjectPackageMemberSource;
+    return .{ .path = key, .requires_registration = true };
+}
+
 /// Compile only the trusted project's already captured settings generation.
 /// This policy owns no roots; a setting is only a registry key. Selected
 /// member strings are copied into the caller's snapshot arena.
-pub fn projectMembersFromSettings(a: Allocator, settings: std.json.Value, registered: []const packages.Package) ![]const ProjectMembers {
+pub fn projectMembersFromSettings(a: Allocator, settings: std.json.Value, cwd: []const u8, registered: []const packages.Package) ![]const ProjectMembers {
     if (registered.len == 0) return &.{};
     const entries = (try sourceList(settings)) orelse return &.{};
     var seen: [max_sources][]const u8 = undefined;
@@ -335,29 +427,29 @@ pub fn projectMembersFromSettings(a: Allocator, settings: std.json.Value, regist
         const prompts = entry.object.get("prompts");
         const fields = 1 + @as(usize, @intFromBool(skills != null)) + @as(usize, @intFromBool(prompts != null));
         if (fields == 1 or entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
-        const prefix = "path:";
-        if (source != .string or !std.mem.startsWith(u8, source.string, prefix))
-            return error.UnsupportedProjectPackageMemberSource;
-        const key = source.string[prefix.len..];
-        if (!packages.isLiteralLocalRegistryIdentity(key)) return error.UnsupportedProjectPackageMemberSource;
+        if (source != .string) return error.UnsupportedProjectPackageMemberSource;
+        const selected = try projectSourceKey(a, cwd, source.string);
         for (seen[0..i]) |prior| {
-            if (std.mem.eql(u8, prior, key)) return error.DuplicateProjectPackageMemberSource;
+            if (std.mem.eql(u8, prior, selected.path)) return error.DuplicateProjectPackageMemberSource;
         }
-        seen[i] = key;
+        seen[i] = selected.path;
         const filters: packages.MemberFilters = .{
             .skills = if (skills) |list| try parseMarkdownMembers(a, list, true) else null,
             .prompts = if (prompts) |list| try parseMarkdownMembers(a, list, false) else null,
         };
-        for (registered) |row| {
-            if (!std.mem.eql(u8, key, row.path)) continue;
-            try matching.append(a, .{ .path = row.path, .filters = filters });
-            break;
+        const match: ?[]const u8 = for (registered) |row| {
+            if (std.mem.eql(u8, selected.path, row.path)) break row.path;
+        } else null;
+        if (match) |registered_path| {
+            try matching.append(a, .{ .path = registered_path, .filters = filters });
+        } else if (selected.requires_registration) {
+            return error.UnregisteredProjectPackageMemberSource;
         }
     }
     return matching.toOwnedSlice(a);
 }
 
-fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: []const u8) !Policy {
+fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8) !Policy {
     var picks: std.ArrayList(FilteredSource) = .empty;
     errdefer {
         for (picks.items) |item| {
@@ -376,17 +468,17 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: []c
             @as(usize, @intFromBool(raw_prompts != null)) + @as(usize, @intFromBool(raw_skills != null));
         if (obj and entry.object.count() != fields) return error.UnsupportedPackageSelectionField;
         if (source != .string) return error.UnsupportedPackageSelectionSource;
-        const identity_prefix = "path:";
-        const exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, identity_prefix);
+        const exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, exact_profile_prefix);
         const path = blk: {
             if (exact) {
-                const identity = source.string[identity_prefix.len..];
+                const identity = source.string[exact_profile_prefix.len..];
                 if (!packages.isLiteralLocalRegistryIdentity(identity)) return error.UnsupportedPackageSelectionSource;
                 break :blk try a.dupe(u8, identity);
             }
             if (!std.mem.startsWith(u8, source.string, "./") or !grammar.isPortableRelativePath(source.string[2..]))
                 return error.UnsupportedPackageSelectionSource;
-            break :blk try std.fs.path.join(a, &.{ profile, source.string[2..] });
+            const relative_base = profile orelse return error.InvalidPackageSelectionBase;
+            break :blk try std.fs.path.join(a, &.{ relative_base, source.string[2..] });
         };
         errdefer a.free(path);
         for (picks.items) |prior| {
@@ -414,6 +506,172 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: []c
 }
 
 const fixture_base = if (builtin.os.tag == .windows) "C:\\Owned\\agent" else "/Owned/agent";
+
+test "typed selection does not merge separator spellings or undo exact project shadow" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const left = fixture_base ++ std.fs.path.sep_str ++ "bound";
+    const different = fixture_base ++ std.fs.path.sep_str ++ "other";
+    const exact_settings = try std.json.Stringify.valueAlloc(a, .{
+        .packages = [_]struct { source: []const u8, prompts: []const []const u8 }{.{
+            .source = try std.fmt.allocPrint(a, "path:{s}", .{left}),
+            .prompts = &.{"prompts/selected.md"},
+        }},
+    }, .{});
+    const exact = try parse(a, exact_settings, fixture_base);
+    defer exact.deinit(a);
+    const distinct = [_]packages.Package{
+        .{ .name = "one", .path = left },
+        .{ .name = "two", .path = different },
+    };
+    const exact_plan = try selectRegistered(a, &.{}, &distinct, exact);
+    try t.expectEqual(@as(usize, 1), exact_plan.user.len);
+    try t.expectEqualStrings(left, exact_plan.user[0].path);
+
+    // The existing separator exception is Windows-only, not a new identity
+    // comparison. The fixture never resolves or opens these spellings.
+    if (comptime builtin.os.tag == .windows) {
+        const alternate = fixture_base ++ "/bound";
+        const rows = [_]packages.Package{
+            .{ .name = "one", .path = left },
+            .{ .name = "two", .path = alternate },
+        };
+        const typed = try parse(a, "{\"packages\":[{\"source\":\"./bound\",\"prompts\":[]}]}", fixture_base);
+        defer typed.deinit(a);
+        try t.expectError(error.AmbiguousTypedPackageSelection, selectRegistered(a, &.{}, &rows, typed));
+        const exact_one = try selectRegistered(a, &.{}, &rows, exact);
+        try t.expectEqual(@as(usize, 1), exact_one.user.len);
+        try t.expectEqualStrings(left, exact_one.user[0].path);
+
+        const exact_project = [_]packages.Package{.{ .name = "one", .path = left, .prompts_enabled = false }};
+        const after_shadow = try selectRegistered(a, &exact_project, &rows, typed);
+        try t.expectEqual(@as(usize, 1), after_shadow.project.len);
+        try t.expectEqualStrings(left, after_shadow.project[0].path);
+        try t.expectEqual(@as(usize, 1), after_shadow.user.len);
+        try t.expectEqualStrings(alternate, after_shadow.user[0].path);
+
+        const legacy = try parse(a, "{\"packages\":[\"./bound\"]}", fixture_base);
+        defer legacy.deinit(a);
+        const legacy_plan = try selectRegistered(a, &.{}, &rows, legacy);
+        const default_plan = try selectRegistered(a, &.{}, &rows, .unchanged);
+        try t.expectEqual(@as(usize, 2), legacy_plan.user.len);
+        try t.expectEqual(@as(usize, 2), default_plan.user.len);
+        try t.expectEqualStrings(left, legacy_plan.user[0].path);
+        try t.expectEqualStrings(alternate, legacy_plan.user[1].path);
+    }
+}
+
+test "project relative member keys use only literal CWD and ordinary portable segments" {
+    const t = std.testing;
+    const a = t.allocator;
+    const expected = fixture_base ++ std.fs.path.sep_str ++ "vendor" ++ std.fs.path.sep_str ++ "local-package";
+    const relative = try projectSourceKey(a, fixture_base, "./vendor/local-package");
+    defer a.free(relative.path);
+    try t.expect(relative.requires_registration);
+    try t.expectEqualStrings(expected, relative.path);
+
+    const absolute = try projectSourceKey(a, ".", "path:" ++ expected);
+    try t.expect(!absolute.requires_registration);
+    try t.expectEqualStrings(expected, absolute.path);
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, ".", "./local-package"));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, fixture_base ++ std.fs.path.sep_str, "./local-package"));
+    for ([_][]const u8{
+        "./",                      "../local-package",        "./vendor/../local-package", "./vendor//local-package",
+        "./vendor\\local-package", "./vendor/local-package/", "./.hidden",                 "./vendor/NUL.md",
+        "https://invalid.example",
+    }) |spelling| try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, fixture_base, spelling));
+}
+
+test "captured exact personal Markdown needs no relative profile base" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        calls: *usize,
+        allowed_base: ?[]const u8 = null,
+
+        fn resolve(self: @This(), _: []u8) error{FixtureProfileBaseDenied}![]const u8 {
+            self.calls.* += 1;
+            return self.allowed_base orelse error.FixtureProfileBaseDenied;
+        }
+
+        fn policy(self: @This(), alloc: Allocator, raw: []const u8, comptime markdown_capture: bool) !Policy {
+            const decoded = try decode(alloc, raw);
+            defer decoded.deinit();
+            return profilePolicyForCaptured(alloc, decoded.value, self, markdown_capture);
+        }
+    };
+    const admitted = if (builtin.os.tag == .windows) "C:\\Owned\\shared-package" else "/Owned/shared-package";
+    const relative = fixture_base ++ std.fs.path.sep_str ++ "relative";
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{admitted});
+    const Pick = struct {
+        source: []const u8,
+        skills: []const []const u8 = &.{},
+        prompts: []const []const u8 = &.{"prompts/picked.md"},
+    };
+    const entry = try std.json.Stringify.valueAlloc(a, Pick{ .source = exact }, .{});
+    const all_exact = try std.fmt.allocPrint(a, "{{\"packages\":[{s}]}}", .{entry});
+    const mixed = try std.fmt.allocPrint(a, "{{\"packages\":[{s},\"./relative\"]}}", .{entry});
+    const ThemePick = struct { source: []const u8, themes: []const []const u8 };
+    const themes_only = try std.json.Stringify.valueAlloc(a, .{
+        .packages = [_]ThemePick{.{ .source = exact, .themes = &.{"palettes/rose.json"} }},
+    }, .{});
+    const InvalidPick = struct { source: []const u8, prompts: bool };
+    const invalid_exact = try std.json.Stringify.valueAlloc(a, .{
+        .packages = [_]InvalidPick{.{ .source = exact, .prompts = false }},
+    }, .{});
+    var calls: usize = 0;
+    const deny: Fixture = .{ .calls = &calls };
+    const allowed: Fixture = .{ .calls = &calls, .allowed_base = fixture_base };
+    const registrations = [_]packages.Package{
+        .{ .name = "retained-package", .path = admitted },
+        .{ .name = "relative-package", .path = relative },
+    };
+
+    const selected = try deny.policy(a, all_exact, true);
+    defer selected.deinit(a);
+    try t.expectEqual(@as(usize, 0), calls);
+    const plan = try selectRegistered(a, &.{}, &registrations, selected);
+    try t.expectEqual(@as(usize, 1), plan.user.len);
+    try t.expectEqualStrings(admitted, plan.user[0].path);
+    const prompt_members = plan.personalPromptMembers(admitted) orelse return error.TestUnexpectedResult;
+    const skill_members = plan.personalSkillMembers(admitted) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), prompt_members.len);
+    try t.expectEqualStrings("prompts/picked.md", prompt_members[0]);
+    try t.expectEqual(@as(usize, 0), skill_members.len);
+
+    // Same captured bytes, old entry point: never change legacy/theme base handling.
+    try t.expectError(error.FixtureProfileBaseDenied, deny.policy(a, all_exact, false));
+    try t.expectEqual(@as(usize, 1), calls);
+    for ([_][]const u8{ mixed, "{\"packages\":[\"./relative\"]}", themes_only, invalid_exact }) |raw| {
+        const previous = calls;
+        try t.expectError(error.FixtureProfileBaseDenied, deny.policy(a, raw, true));
+        try t.expectEqual(previous + 1, calls);
+    }
+    try t.expectError(error.InvalidPackagePromptFilter, allowed.policy(a, invalid_exact, true));
+    try t.expectEqual(@as(usize, 6), calls);
+
+    const normal = try allowed.policy(a, mixed, true);
+    defer normal.deinit(a);
+    const mixed_plan = try selectRegistered(a, &.{}, &registrations, normal);
+    try t.expectEqual(@as(usize, 7), calls);
+    try t.expectEqual(@as(usize, 2), mixed_plan.user.len);
+    try t.expectEqualStrings(admitted, mixed_plan.user[0].path);
+    try t.expectEqualStrings(relative, mixed_plan.user[1].path);
+    try t.expect(mixed_plan.personalPromptMembers(relative) == null);
+
+    const no_packages = try deny.policy(a, "{\"packages\":[]}", true);
+    defer no_packages.deinit(a);
+    try t.expect(no_packages == .only);
+    try t.expectEqual(@as(usize, 0), no_packages.only.len);
+    const absent = try deny.policy(a, "{}", true);
+    defer absent.deinit(a);
+    try t.expect(absent == .unchanged);
+    try t.expectEqual(@as(usize, 7), calls);
+}
 
 test "package settings admissions are exact intersections with registered local identities" {
     const t = std.testing;
