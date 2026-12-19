@@ -1779,7 +1779,8 @@ fn drawnCaret(ctx: *Case) !void {
     const soft = try checkTerm(try terminal.run(ctx, .{
         .session = "drawn-caret.jsonl",
         .stages = &.{
-            .{ .keys = "abλ\x1b[D" },
+            // A complete software caret ends after the restored cursor, not a bare prompt.
+            .{ .wait_for = if (builtin.os.tag == .windows) .initial else .{ .saw = "\x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = "abλ\x1b[D" },
             .{ .wait_for = .{ .saw = "λ" }, .keys = "X\r" },
             .{ .wait_for = .{ .saw = "visible caret reply" }, .keys = "/quit\r" },
         },
