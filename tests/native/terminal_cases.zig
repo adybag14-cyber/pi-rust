@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
@@ -1300,6 +1301,58 @@ fn manualProgramStatus(ctx: *Case) !void {
     const multiplexed = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
     try Case.contains(multiplexed, answer);
     try Case.absent(multiplexed, status_prefix);
+}
+
+fn terminalUsageNotices(ctx: *Case) !void {
+    const item = struct { content: []const u8, usage: struct { input: u64, output: u64 = 4, cacheRead: u64 } };
+    try ctx.answersValue([_]item{
+        .{ .content = "cache warm witness", .usage = .{ .input = 1000, .cacheRead = 1600 } },
+        .{ .content = "cache drop witness", .usage = .{ .input = 2400, .cacheRead = 384 } },
+        .{ .content = "cache unknown witness", .usage = .{ .input = 4000, .cacheRead = 0 } },
+        .{ .content = "cache new witness", .usage = .{ .input = 1800, .cacheRead = 1000 } },
+        .{ .content = "cache same witness", .usage = .{ .input = 2200, .cacheRead = 1000 } },
+    });
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const enabled = "{\"notices\":{\"cacheMisses\":true,\"compactionCosts\":true}}";
+    const disabled = "{\"notices\":{\"cacheMisses\":false,\"compactionCosts\":false}}";
+    const notice = "Cache usage: provider reported 1600 → 384 cache-read tokens.";
+    const compacted = "Compaction ran locally; no model request was made for it.";
+    // A project cannot opt the owner into showing usage details.
+    try ctx.write(".pi/settings.json", enabled);
+    for ([_]bool{ false, true }) |opt_in| {
+        try ctx.write("agent/settings.json", if (opt_in) enabled else disabled);
+        const out = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{"--approve"},
+            .timeout_ms = 16000,
+            .stages = &.{
+                .{ .keys = "one\r" },
+                .{ .wait_for = .prompt, .keys = "two\r" },
+                .{ .wait_for = .prompt, .keys = "three\r" },
+                .{ .wait_for = .prompt, .keys = "four\r" },
+                .{ .wait_for = .prompt, .keys = "five\r" },
+                .{ .wait_for = .prompt, .keys = "/compact\r" },
+                .{ .wait_for = .{ .saw = if (opt_in) compacted else "Session compacted." }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(out, "cache same witness");
+        try Case.contains(out, "Session compacted.");
+        if (opt_in) {
+            try Case.contains(out, notice);
+            try Case.contains(out, compacted);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Cache usage:"));
+        } else {
+            try Case.absent(out, "Cache usage:");
+            try Case.absent(out, compacted);
+        }
+    }
+    const plain = try ctx.pi(&.{ "--no-session", "-i" }, .{
+        .input = "one\ntwo\nthree\nfour\nfive\n/compact\n/quit\n",
+    });
+    try Case.contains(plain.stdout, "cache same witness");
+    try Case.absent(plain.stdout, "Cache usage:");
+    try Case.absent(plain.stdout, compacted);
 }
 
 fn terminalClipboardCopy(ctx: *Case) !void {

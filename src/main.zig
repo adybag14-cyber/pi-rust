@@ -732,6 +732,7 @@ fn start(init: std.process.Init) !void {
     // Formatting is for the actual REPL terminal, never a redirected stream.
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
+    const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
     const terminal_links = interactive_terminal and tui.capabilities.links(
         if (settings.terminal_links_explicit) settings.terminal_links else null,
         environ.get("PI_HYPERLINKS"),
@@ -747,7 +748,7 @@ fn start(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -813,6 +814,7 @@ fn start(init: std.process.Init) !void {
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = settings.collapse_changelog,
                 .terminal_clipboard = terminal_clipboard,
+                .local_compaction_notice = usage_notices.compaction_costs,
                 .keybindings_source = keybindings_source,
             };
             if (fullscreen) {
@@ -856,7 +858,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, program_status, usage_notices);
         try store.save(io);
     }
 
@@ -890,6 +892,7 @@ fn runOne(
     output_pad: bool,
     terminal_links: bool,
     program_status: tui.capabilities.ProgramStatus,
+    usage_notices: coding.settings.NoticeSettings,
 ) !void {
     if (tui.input.containsLogin(prompt)) {
         try tui.render.printLine(io, "Local login command discarded from prompt.");
@@ -901,6 +904,8 @@ fn runOne(
         .stream = agent_cfg.stream,
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
+        .notice_settings = usage_notices,
+        .notice_session = &store.session,
     };
     program_status.report(.working);
     var final_state: tui.capabilities.ProgramState = .failed;

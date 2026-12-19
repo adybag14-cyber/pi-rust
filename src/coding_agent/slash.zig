@@ -42,6 +42,7 @@ pub const SlashContext = struct {
     transcript_wheel_accelerate: bool = true,
     collapse_changelog: bool = false,
     terminal_clipboard: bool = false,
+    local_compaction_notice: bool = false,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
 };
 
@@ -207,7 +208,9 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         if (ctx.store) |store| {
             _ = try compaction.compactStored(store, ctx.io, .{ .focus = arg }, 0);
         } else try compaction.compact(ctx.sess, .{ .focus = arg });
-        try tui_render.printLine(ctx.io, if (ctx.sess.entries.items.len == before) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
+        const changed = ctx.sess.entries.items.len != before;
+        try tui_render.printLine(ctx.io, if (!changed) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
+        if (changed and ctx.local_compaction_notice) try tui_render.printLine(ctx.io, @import("notices.zig").compaction_note);
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "export-jsonl") or (std.mem.eql(u8, cmd, "export") and std.ascii.endsWithIgnoreCase(arg, ".jsonl"))) {

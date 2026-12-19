@@ -21,6 +21,7 @@ pub const ModelPreference = struct {
 const max_model_preferences = 512;
 
 pub const QuietStartup = enum { full, header, quiet };
+pub const NoticeSettings = @import("notices.zig").Preferences;
 
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
@@ -30,6 +31,7 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     true_color: ?bool = null,
     terminal_progress: bool = false,
+    notices: NoticeSettings = .{},
     // Only a user's profile may explicitly opt into terminal link targets.
     terminal_links: bool = false,
     terminal_links_explicit: bool = false,
@@ -208,6 +210,17 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
             s.collapse_changelog = value.bool;
         }
     }
+    if (profile_deadline) if (obj.get("notices")) |value| {
+        if (value != .object) return error.InvalidNoticeSettings;
+        if (value.object.get("cacheMisses")) |flag| {
+            if (flag != .bool) return error.InvalidNoticeSettings;
+            s.notices.cache_misses = flag.bool;
+        }
+        if (value.object.get("compactionCosts")) |flag| {
+            if (flag != .bool) return error.InvalidNoticeSettings;
+            s.notices.compaction_costs = flag.bool;
+        }
+    };
     if (obj.get("showHardwareCursor")) |value| {
         if (value != .bool) return error.InvalidHardwareCursorSetting;
         s.show_hardware_cursor = value.bool;
