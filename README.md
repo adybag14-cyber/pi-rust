@@ -287,6 +287,8 @@ With a known window and another response due, Pi also checks after a complete to
 
 Pi v2–v3 message IDs survive active-branch projection, native persistence, RPC `get_entries.since` and re-export. Parent links skip omitted and metadata-only rows. The RPC entry’s UTC `timestamp` preserves a valid source row time even when the nested message has a different millisecond timestamp. If only a valid message time is known, its UTC representation is used. Projection does not restore private, deleted or inactive history.
 
+Set `"entryFormat":"visible"` on RPC `get_entries` or `get_tree` for an opt-in Pi-shaped view of custom rows. Displayed custom rows use `custom_message` with their projected text. Hidden custom rows keep their ID, parent, known time and position, but the text is empty, the custom type is `pi-zig:hidden`, and the tree omits their labels. Ordinary entries, append cursors, leaf IDs and the default `native` view are unchanged. This affects only the requested response; it is not an access control or a promise to redact `get_messages`, archives, or local storage.
+
 An existing transcript is checked for external edits before a new run, on receiving a provider response and again when saving. `SessionChanged` means reload the session and review what changed. A rejected rename, compaction, bookmark, leaf change or fork destination does not silently replace the active session. These are optimistic checks, **not a lock**. Keep to one writer; an update racing a local action or the last check can still require manual reconciliation. Completed filesystem or shell effects are not undone.
 
 ## Local file names

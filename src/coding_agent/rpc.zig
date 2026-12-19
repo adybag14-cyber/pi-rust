@@ -66,15 +66,45 @@ const archive = @import("pi_archive.zig");
 const Block = archive.Block;
 const Message = archive.Message;
 
+const EntryFormat = enum {
+    native,
+    visible,
+
+    fn parse(obj: Value) !EntryFormat {
+        const value = obj.object.get("entryFormat") orelse return .native;
+        if (value != .string) return error.InvalidEntryFormat;
+        return std.meta.stringToEnum(EntryFormat, value.string) orelse error.InvalidEntryFormat;
+    }
+
+    fn redacts(self: EntryFormat, entry: *const session.SessionEntry) bool {
+        return self == .visible and entry.hiddenCustom();
+    }
+};
+
 const Entry = struct {
     type: []const u8 = "message",
     id: []const u8,
     parentId: Value,
     timestamp: ?[]const u8,
-    message: Message,
+    message: ?Message = null,
+    customType: ?[]const u8 = null,
+    content: ?[]const u8 = null,
+    display: ?bool = null,
 
-    fn from(arena: Allocator, e: *const session.SessionEntry) !Entry {
-        return .{ .id = e.id, .parentId = nullable(e.parent_id), .timestamp = try e.entryTimestamp(arena), .message = try Message.from(arena, e) };
+    fn from(arena: Allocator, e: *const session.SessionEntry, format: EntryFormat) !Entry {
+        var entry: Entry = .{ .id = e.id, .parentId = nullable(e.parent_id), .timestamp = try e.entryTimestamp(arena) };
+        if (format == .visible and eq(e.role, "custom")) {
+            // Project only fields already available to the local UI. A
+            // hidden row still occupies its original tree/cursor position.
+            const hidden = format.redacts(e);
+            entry.type = "custom_message";
+            entry.customType = if (hidden) "pi-zig:hidden" else e.custom_type orelse "pi-zig:legacy";
+            entry.content = if (hidden) "" else e.content;
+            entry.display = e.display;
+        } else {
+            entry.message = try Message.from(arena, e);
+        }
+        return entry;
     }
 };
 
@@ -89,7 +119,7 @@ const Tree = struct {
         jws.endWriteRaw();
     }
 
-    fn build(arena: Allocator, sess: *const session.Session) !Tree {
+    fn build(arena: Allocator, sess: *const session.Session, format: EntryFormat) !Tree {
         const n = sess.entries.items.len;
         const lists = try @import("tree.zig").children(arena, sess);
         const Frame = struct { node: usize, next: usize = 0 };
@@ -108,12 +138,14 @@ const Tree = struct {
                 const i = children[top.next];
                 top.next += 1;
                 try out.writer.writeAll("{\"entry\":");
-                try std.json.Stringify.value(try Entry.from(arena, &sess.entries.items[i]), options, &out.writer);
                 const target = &sess.entries.items[i];
-                if (target.label) |label| {
-                    try out.writer.writeAll(",\"label\":");
-                    try std.json.Stringify.value(label, options, &out.writer);
-                    if (target.label_stamp) |stamp| try out.writer.print(",\"labelTimestamp\":\"{s}\"", .{stamp});
+                try std.json.Stringify.value(try Entry.from(arena, target, format), options, &out.writer);
+                if (!format.redacts(target)) {
+                    if (target.label) |label| {
+                        try out.writer.writeAll(",\"label\":");
+                        try std.json.Stringify.value(label, options, &out.writer);
+                        if (target.label_stamp) |stamp| try out.writer.print(",\"labelTimestamp\":\"{s}\"", .{stamp});
+                    }
                 }
                 try out.writer.writeAll(",\"children\":[");
                 try stack.append(arena, .{ .node = i });
@@ -609,9 +641,10 @@ pub const Server = struct {
             return req.ok(.{ .messages = messages });
         }
         if (eq(cmd, "get_entries")) {
+            const format = try EntryFormat.parse(obj);
             const suffix = try sess.entriesAfter(if (obj.object.contains("since")) try str(obj, "since") else null);
             const entries = try arena.alloc(Entry, suffix.len);
-            for (suffix, entries) |*e, *item| item.* = try Entry.from(arena, e);
+            for (suffix, entries) |*e, *item| item.* = try Entry.from(arena, e, format);
             return req.ok(.{ .entries = entries, .leafId = nullable(sess.lastEntryId()) });
         }
         if (eq(cmd, "get_labels")) return req.ok(.{ .labels = try sess.labels(arena) });
@@ -630,7 +663,10 @@ pub const Server = struct {
             try self.store.selectLeaf(io, id);
             return req.ok(.{ .leafId = id });
         }
-        if (eq(cmd, "get_tree")) return req.ok(.{ .tree = try Tree.build(arena, sess), .leafId = nullable(sess.lastEntryId()) });
+        if (eq(cmd, "get_tree")) {
+            const format = try EntryFormat.parse(obj);
+            return req.ok(.{ .tree = try Tree.build(arena, sess, format), .leafId = nullable(sess.lastEntryId()) });
+        }
         if (eq(cmd, "get_fork_messages")) return req.ok(.{ .messages = try sess.forkMessages(arena) });
         if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
         if (eq(cmd, "get_model_stats")) {
@@ -1134,7 +1170,7 @@ test "iterative RPC tree serialization supports long linear histories" {
     var s = try session.Session.init(std.testing.allocator, "long", ".");
     defer s.deinit();
     for (0..300) |_| _ = try s.appendMessage(s.lastEntryId(), "user", "hello", null, null);
-    const tree = try Tree.build(arena, &s);
+    const tree = try Tree.build(arena, &s, .native);
     const json = try std.json.Stringify.valueAlloc(arena, .{ .tree = tree }, options);
     try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, json, "\"entry\""));
     try std.testing.expect(std.mem.indexOf(u8, json, "\"parentId\":null") != null);
