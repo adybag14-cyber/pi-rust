@@ -129,6 +129,88 @@ test "reserved tree review names claim malformed separators without granting act
     try t.expectEqualStrings("m4", treeReviewCommand("/tree-summary  m4\t").?.target.?);
 }
 
+const UsageEvidenceIntent = enum { show, syntax_only };
+
+/// Claim only the new subcommand, including separator variations which
+/// must be refused locally rather than falling through to a model.
+fn usageEvidenceIntent(line: []const u8) ?UsageEvidenceIntent {
+    const prefix = "/session";
+    const keyword = "usage";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const ws = @import("../agent/command_space.zig");
+    const rest = line[prefix.len..];
+    if (ws.width(rest) == 0) return null;
+    var start: usize = 0;
+    var native_space = true;
+    while (start < rest.len) {
+        const width = ws.width(rest[start..]);
+        if (width == 0) break;
+        if (width != 1 or rest[start] != ' ') native_space = false;
+        start += width;
+    }
+    if (!std.mem.startsWith(u8, rest[start..], keyword)) return null;
+    const ends = rest[start + keyword.len ..];
+    if (ends.len != 0 and ws.width(ends) == 0 and ends[0] != '=') return null;
+    return if (native_space and std.mem.trim(u8, ends, " ").len == 0) .show else .syntax_only;
+}
+
+fn showUsageEvidence(ctx: SlashContext) !void {
+    const evidence = ctx.sess.usageEvidence() catch |err| switch (err) {
+        error.UsageEvidenceTooManyEntries => return tui_render.printLine(ctx.io, "Usage evidence unavailable: too many stored entries."),
+        error.UsageEvidenceOverflow => return tui_render.printLine(ctx.io, "Usage evidence unavailable: a numeric total overflowed."),
+    };
+    const Metric = @import("../agent/usage_evidence.zig").Metric;
+    const fields = [_]struct { []const u8, Metric }{
+        .{ "input", evidence.input },
+        .{ "output", evidence.output },
+        .{ "cache read", evidence.cache_read },
+        .{ "cache write", evidence.cache_write },
+        .{ "reasoning subset", evidence.reasoning },
+        .{ "image output subset", evidence.image_output },
+        .{ "one-hour cache write subset", evidence.cache_write_1h },
+    };
+    var storage: [1536]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    try writer.print("Stored usage evidence: {d}/{d} eligible rows report usage. Not a bill or a context estimate.", .{
+        evidence.usage_entries, evidence.eligible_entries,
+    });
+    for (fields) |field| {
+        try writer.print("\n{s}: ", .{field[0]});
+        const report = field[1];
+        if (report.subtotal.tokens) |value| {
+            try writer.print("{d} observed tokens", .{value});
+        } else {
+            try writer.writeAll("unavailable");
+        }
+        try writer.print(" ({d}/{d} observed; {d} ambiguous zeros; {d} invalid subsets)", .{
+            report.observed_entries, evidence.eligible_entries, report.ambiguous_zero_entries, report.invalid_subset_entries,
+        });
+    }
+    try tui_render.printLine(ctx.io, writer.buffered());
+}
+
+test "usage evidence command claims only its native option and treats alternate delimiters as inert" {
+    const t = std.testing;
+    for ([_][]const u8{ "/session", "/session browse", "/session search", "/session usage-tool", "/sessionx usage" }) |line|
+        try t.expect(usageEvidenceIntent(line) == null);
+    for ([_][]const u8{ "/session usage", "/session  usage " }) |line|
+        try t.expectEqual(UsageEvidenceIntent.show, usageEvidenceIntent(line).?);
+    for ([_][]const u8{ "/session\tusage", "/session\u{a0}usage", "/session usage=remote", "/session usage extra", "/session usage\t" }) |line|
+        try t.expectEqual(UsageEvidenceIntent.syntax_only, usageEvidenceIntent(line).?);
+}
+
+/// True means a local observer handled the whole command; the launcher
+/// must not persist a session or send a model prompt for this result.
+pub fn handleReadOnly(ctx: SlashContext, line: []const u8) !bool {
+    const intent = usageEvidenceIntent(line) orelse return false;
+    if (intent == .show) {
+        try showUsageEvidence(ctx);
+    } else {
+        try tui_render.printLine(ctx.io, "Usage: /session usage");
+    }
+    return true;
+}
+
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (line.len == 0 or line[0] != '/') return .not_command;
 
@@ -153,7 +235,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) {
         try tui_render.printLine(ctx.io,
             \\Slash commands:
-            \\  /help /quit /exit /session [models|history|browse] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
+            \\  /help /quit /exit /session [models|history|browse|usage] /new /name <n> /model <id> /models /scoped-models [patterns|*|reset] /cycle-model [previous]
             \\  /context /compact [focus terms] /export [path] /export-jsonl <path> /fork [entry-id] /clone [--all-branches]
             \\  /backup <new.jsonl> /import <path> /import-copy <path> /attach [add|send|clear]
             \\  /commands /skill:<name> [args] /<template> [args] /thinking [level|next] /tool-output [on|off]

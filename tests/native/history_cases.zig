@@ -14,6 +14,7 @@ const has = Case.contains;
 const not = Case.absent;
 
 pub const cases = .{
+    .{ "test_session_usage_evidence_reports_typed_receipts_without_transcript_or_write", usageEvidence },
     .{ "test_text_view_is_a_read_only_selected_ancestry_without_private_tool_fields", textView },
     .{ "test_transcript_history_and_search_suppress_local_command_lines_and_shell_records", transcript },
     .{ "test_session_discovery_is_opt_in_searchable_and_never_sends_the_query", discovery },
@@ -422,4 +423,41 @@ fn resumePicker(ctx: *Case) !void {
     try expect(saved2.len >= 2);
     try eql("again", try text(saved2[saved2.len - 2], "content"));
     try expect((try ctx.sessionFiles()).len == 1);
+}
+
+fn usageEvidence(ctx: *Case) !void {
+    const archive = "stored-usage-evidence.jsonl";
+    const original =
+        \\{"type":"header","id":"fictional-private-session-id","cwd":".","name":"fictional private session title","tipId":"a2","next_seq":5}
+        \\{"type":"message","id":"u1","parentId":null,"role":"user","content":"fictional private user words"}
+        \\{"type":"message","id":"a1","parentId":"u1","role":"assistant","api":"fictional private API","provider":"fictional private provider","model":"fictional private model","content":"fictional private answer","usage":{"input":9,"output":4,"cacheRead":0,"cacheWrite":7,"reasoning":0,"cacheWrite1h":2}}
+        \\{"type":"message","id":"a2","parentId":"a1","role":"assistant","content":"fictional missing-usage row"}
+        \\{"type":"message","id":"a3","parentId":"u1","role":"assistant","content":"fictional inactive branch output","usage":{"input":2,"output":3,"cacheRead":1}}
+        \\
+    ;
+    try ctx.write(archive, original);
+    try ctx.write("agent/prompts/session.md", "forbidden duplicate session template");
+    try ctx.write("agent/prompts/receipt-neighbor.md", "synthetic unreserved template");
+    const listing = try ctx.pi(&.{ "-i", "--no-session" }, .{ .input = "/commands\n/quit\n" });
+    try Case.contains(listing.stdout, "/receipt-neighbor [user]");
+    try Case.absent(listing.stdout, "/session [user]");
+    try Case.absent(listing.stdout, "forbidden duplicate session template");
+    try ctx.answersValue(.{.{ .content = "unexpected usage evidence provider request" }});
+    const result = try ctx.pi(&.{ "--session", archive, "-i" }, .{
+        .input = "/session usage\n/session\tusage\n/session usage=extra\n/quit\n",
+    });
+    try Case.contains(result.stdout, "Stored usage evidence: 2/3 eligible rows report usage. Not a bill or a context estimate.");
+    try Case.contains(result.stdout, "input: 11 observed tokens (2/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+    try Case.contains(result.stdout, "output: 7 observed tokens (2/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+    try Case.contains(result.stdout, "cache read: 1 observed tokens (1/3 observed; 1 ambiguous zeros; 0 invalid subsets)");
+    try Case.contains(result.stdout, "reasoning subset: 0 observed tokens (1/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+    try Case.contains(result.stdout, "image output subset: unavailable (0/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+    try Case.contains(result.stdout, "one-hour cache write subset: 2 observed tokens (1/3 observed; 0 ambiguous zeros; 0 invalid subsets)");
+    try eql("", result.stderr);
+    try expect(std.mem.count(u8, result.stdout, "Usage: /session usage") == 2);
+    for ([_][]const u8{
+        "fictional-private-session-id",     "fictional private ",                         "fictional missing-usage row",
+        "fictional inactive branch output", "unexpected usage evidence provider request",
+    }) |forbidden| try Case.absent(result.stdout, forbidden);
+    try eql(original, try ctx.read(archive));
 }
