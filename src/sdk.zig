@@ -3,6 +3,7 @@
 const std = @import("std");
 const agent = @import("agent/root.zig");
 const ai = @import("ai/root.zig");
+const usage_evidence = @import("agent/usage_evidence.zig");
 const resources = @import("coding_agent/resources.zig");
 const prompt_builder = @import("coding_agent/system_prompt.zig");
 const Allocator = std.mem.Allocator;
@@ -26,6 +27,36 @@ pub const SessionTree = agent.session.SessionTree;
 pub const TreeEntry = agent.session.TreeEntry;
 pub const jsonlTree = agent.session.jsonlTree;
 pub const ModelStats = @import("agent/accounting.zig").Models;
+pub const UsageEvidenceSource = usage_evidence.Source;
+pub const UsageEvidenceReading = usage_evidence.Reading;
+pub const UsageEvidenceMetric = usage_evidence.Metric;
+pub const SessionUsageEvidence = usage_evidence.Recorded;
+
+pub const ContextUsageEvidence = struct {
+    observed_anchor: UsageEvidenceReading = .{},
+    planning_estimate: UsageEvidenceReading = .{},
+    context_window: ?usize = null,
+    awaiting_fresh_usage: bool = false,
+};
+
+/// Project already-established context numbers; the caller supplies the result
+/// of contextUsage explicitly. This never reads a session, reconstructs text,
+/// or promotes local planning to a measurement, even with an observed anchor.
+pub fn projectContextUsageEvidence(value: ?agent.budget.Usage) ContextUsageEvidence {
+    const sample = value orelse return .{};
+    const credible_anchor = if (sample.method == .usage_plus_tail and !sample.awaitingFreshUsage and
+        (sample.lastUsageTokens orelse 0) != 0)
+        sample.lastUsageTokens
+    else
+        null;
+    return .{
+        .observed_anchor = if (credible_anchor) |tokens| .{ .source = .observed, .tokens = tokens } else .{},
+        .planning_estimate = .{ .source = .estimated, .tokens = sample.tokens },
+        .context_window = if ((sample.contextWindow orelse 0) > 0) sample.contextWindow else null,
+        .awaiting_fresh_usage = sample.awaitingFreshUsage,
+    };
+}
+
 pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;
 pub const Edit = @import("agent/files.zig").Edit;
@@ -1171,6 +1202,13 @@ pub const AgentSession = struct {
     pub fn contextUsage(self: *AgentSession) !agent.budget.Usage {
         if (self.running) return error.AgentBusy;
         return self.config.contextUsage(self.gpa, &self.store.session);
+    }
+
+    /// This copy reports recorded evidence only; get a separate typed
+    /// contextUsage if a local planning projection is useful.
+    pub fn usageEvidence(self: *const AgentSession) !SessionUsageEvidence {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.usageEvidence();
     }
 
     /// Stats strings borrow the session through its next mutation.
@@ -3197,6 +3235,42 @@ test "tree navigation matches independent ancestor sets across roots and sibling
         try t.expectEqual(0, leaving);
         if (cursor) |i| try t.expectEqualStrings(ids[i], plan.common_ancestor.?) else try t.expect(plan.common_ancestor == null);
     }
+}
+
+test "context usage evidence never upgrades estimates or stale anchors" {
+    const t = std.testing;
+    try t.expectEqualDeep(ContextUsageEvidence{}, projectContextUsageEvidence(null));
+    const plan: agent.budget.Usage = .{
+        .tokens = 90,
+        .contextWindow = 4096,
+        .reserveTokens = 256,
+        .keepRecentTokens = 256,
+        .threshold = 3840,
+        .lastUsageTokens = 72,
+        .estimatedTrailingTokens = 18,
+        .staticPromptEstimate = 3,
+        .activeMessages = 4,
+        .method = .usage_plus_tail,
+    };
+    const current = projectContextUsageEvidence(plan);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 72 }, current.observed_anchor);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .estimated, .tokens = 90 }, current.planning_estimate);
+    try t.expectEqual(@as(?usize, 4096), current.context_window);
+    var same_count = plan;
+    same_count.tokens = 72;
+    try t.expectEqual(.estimated, projectContextUsageEvidence(same_count).planning_estimate.source);
+    var reset = plan;
+    reset.awaitingFreshUsage = true;
+    const stale = projectContextUsageEvidence(reset);
+    try t.expectEqual(.unavailable, stale.observed_anchor.source);
+    try t.expect(stale.observed_anchor.tokens == null and stale.awaiting_fresh_usage);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .estimated, .tokens = 90 }, stale.planning_estimate);
+    reset.awaitingFreshUsage = false;
+    reset.method = .text_estimate;
+    reset.contextWindow = null;
+    const local = projectContextUsageEvidence(reset);
+    try t.expect(local.context_window == null and local.observed_anchor.tokens == null);
+    try t.expectEqual(.estimated, local.planning_estimate.source);
 }
 
 test "SDK model context budgets are explicit, bounded, and not sticky" {

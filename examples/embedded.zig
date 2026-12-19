@@ -158,6 +158,14 @@ pub fn main(init: std.process.Init) !void {
     var added = try session.getEntriesSince(a, cursor.entry.id);
     defer added.deinit();
     if (added.entries.len != 2 or !std.mem.eql(u8, added.entries[1].content, second.final_text)) return error.CursorMismatch;
+    const recorded_evidence = try session.usageEvidence();
+    if (recorded_evidence.eligible_entries != 2 or recorded_evidence.usage_entries != 0 or
+        recorded_evidence.input.subtotal.source != .unavailable or recorded_evidence.input.subtotal.tokens != null)
+        return error.ExpectedUnavailableUsageEvidence;
+    const planned_evidence = pi.sdk.projectContextUsageEvidence(try session.contextUsage());
+    if (planned_evidence.observed_anchor.source != .unavailable or planned_evidence.planning_estimate.source != .estimated or
+        (planned_evidence.planning_estimate.tokens orelse 0) == 0)
+        return error.ExpectedLocalUsageEstimate;
     const stats = try session.stats();
     if (stats.totalMessages != 4 or stats.sessionFile != null) return error.SessionMismatch;
 
