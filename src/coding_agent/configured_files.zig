@@ -59,6 +59,11 @@ pub fn deinit(gpa: Allocator, files: []File) void {
 const max_configured = 32;
 const max_directory_entries = 512;
 
+/// Pure shared spelling check. A matching name grants no filesystem access.
+pub fn isPortableRelativePath(path: []const u8) bool {
+    return pathValid(path, "");
+}
+
 fn pathValid(path: []const u8, suffix: []const u8) bool {
     if (path.len == 0 or path.len > 384 or !std.mem.endsWith(u8, path, suffix)) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
