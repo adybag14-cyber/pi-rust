@@ -173,6 +173,24 @@ fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool
     return listed orelse !pattern_excluded;
 }
 
+/// Prove that a directory produces no member under a pure recursive deny
+/// policy. Leave mixed, literal and filename-pattern policies to the scanner.
+fn deniesWholeDirectory(rules: []const Rule, logical: []const u8) bool {
+    var covered = false;
+    for (rules) |rule| switch (rule) {
+        .allow_exact, .deny_exact => return false,
+        .deny_pattern => |pattern| {
+            if (!pattern.descendants or pattern.leaf != null) return false;
+            // matches() covers strict ancestors. The parser's root prefix
+            // includes its slash, so handle the directory itself separately.
+            if (pattern.prefix.len == 0 or pattern.matches(logical) or
+                (pattern.prefix.len == logical.len + 1 and pattern.prefix[logical.len] == '/' and
+                    sameName(pattern.prefix[0..logical.len], logical))) covered = true;
+        },
+    };
+    return covered;
+}
+
 /// Internal SDK view of the existing lexical filter. No roots, handles,
 /// reads or discovery decisions pass through this adapter.
 pub const FilterMetadata = struct {
@@ -304,6 +322,10 @@ const Collector = struct {
                 try self.append(dir, base, relative, logical, false);
             },
             .directory => {
+                // Keep the named stat and kind check, including missing or
+                // malformed declared items. A fully denied Markdown subtree
+                // cannot contribute a leaf and needs no enumeration handle.
+                if (self.kind != .theme and deniesWholeDirectory(self.rules, logical)) return;
                 var children = try dir.openDir(self.io, relative, .{ .follow_symlinks = false, .iterate = true });
                 defer children.close(self.io);
                 const full = try std.fs.path.join(self.gpa, &.{ base, relative });
@@ -600,4 +622,22 @@ test "configured theme paths use exact JSON files and no patterns" {
     try t.expect(!pathValid("theming/palette.json", ".md"));
     try t.expect(!pathValid("theming/palette.md", ".json"));
     try t.expect(!pathValid("theming/*.json", ".json"));
+}
+
+test "configured Markdown directory denial requires purely recursive full coverage" {
+    const t = std.testing;
+    const exact: Rule = .{ .deny_pattern = NameFilter.parse("chosen/**") orelse return error.TestUnexpectedResult };
+    const global: Rule = .{ .deny_pattern = NameFilter.parse("**") orelse return error.TestUnexpectedResult };
+    const disjoint: Rule = .{ .deny_pattern = NameFilter.parse("other/**") orelse return error.TestUnexpectedResult };
+    const partial: Rule = .{ .deny_pattern = NameFilter.parse("chosen/**/note-*.md") orelse return error.TestUnexpectedResult };
+    try t.expect(deniesWholeDirectory(&.{exact}, "chosen"));
+    try t.expect(deniesWholeDirectory(&.{ disjoint, exact }, "chosen/nested"));
+    try t.expect(deniesWholeDirectory(&.{global}, "chosen"));
+    try t.expect(!deniesWholeDirectory(&.{exact}, "chosen-sibling"));
+    try t.expect(!deniesWholeDirectory(&.{partial}, "chosen"));
+    try t.expect(!deniesWholeDirectory(&.{ partial, exact }, "chosen"));
+    try t.expect(!deniesWholeDirectory(&.{ exact, .{ .allow_exact = "chosen/leaf.md" } }, "chosen"));
+    try t.expect(!deniesWholeDirectory(&.{ exact, .{ .deny_exact = "chosen/leaf.md" } }, "chosen"));
+    try t.expect(!deniesWholeDirectory(&.{}, "chosen"));
+    try t.expectEqual(@import("builtin").os.tag == .windows, deniesWholeDirectory(&.{exact}, "Chosen"));
 }

@@ -11,3 +11,11 @@ src/agent/compaction.zig text eol=lf
 src/agent/live_usage.zig text eol=lf
 src/agent/pi_session.zig text eol=lf
 src/agent/usage_evidence.zig text eol=lf
+
+# Keep targeted resource formatter checks on the committed line endings.
+src/coding_agent/configured_files.zig text eol=lf
+src/coding_agent/context.zig text eol=lf
+src/coding_agent/live_state.zig text eol=lf
+src/coding_agent/package_selection.zig text eol=lf
+src/coding_agent/packages.zig text eol=lf
+src/coding_agent/resources.zig text eol=lf

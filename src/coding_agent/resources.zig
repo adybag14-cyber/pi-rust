@@ -465,7 +465,7 @@ const Inventory = struct {
                         defer scope.deinit(a);
                         if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
                         if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
-                        members = try package_selection.projectMembersFromSettings(a, scope.parsed.value, planned.project);
+                        members = try package_selection.projectMembersFromSettings(a, scope.parsed.value, cwd, planned.project);
                     }
                 }
             } else {
@@ -1107,6 +1107,187 @@ test "registered package winner suppresses denied member opens and empty fallbac
         try t.expectEqualStrings("user", entry.sourceInfo.scope);
         try t.expect(!eq("skill:hidden-example", entry.name));
     }
+}
+
+test "typed registered Markdown probes and opens each exact declared member once" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(sub_path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = sub_path, .data = bytes });
+        }
+
+        fn expectWinner(alloc: Allocator, snapshot: *const Snapshot, scope: []const u8, count: usize) !void {
+            try t.expectEqual(count, snapshot.commands.len);
+            try t.expectEqual(@as(usize, 1), snapshot.found.len);
+            try t.expectEqualStrings("skill:repeat-skill", snapshot.commands[0].name);
+            try t.expectEqualStrings("review", snapshot.commands[1].name);
+            try t.expectEqualStrings(scope, snapshot.commands[1].sourceInfo.scope);
+            try t.expectEqualStrings("package", snapshot.commands[1].sourceInfo.origin);
+            try t.expectEqualStrings("First admitted review", snapshot.commands[1].description);
+            const body = (try snapshot.expand(alloc, "/review", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings("first admitted fictional body", body);
+        }
+    };
+
+    const Probe = struct {
+        const Member = enum { first, later, skill, denied, unlisted, unbound };
+        const Counts = [6]usize;
+        threadlocal var first_dir: []const u8 = "";
+        threadlocal var later_dir: []const u8 = "";
+        threadlocal var legacy = false;
+        threadlocal var stats: Counts = .{ 0, 0, 0, 0, 0, 0 };
+        threadlocal var opens: Counts = .{ 0, 0, 0, 0, 0, 0 };
+
+        fn member(dir: Io.Dir, path: []const u8) ?Member {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "repeat-skill.md")) return .skill;
+            if (eq(leaf, "typed-denied.md")) return .denied;
+            if (eq(leaf, "typed-unlisted.md")) return .unlisted;
+            if (!eq(leaf, "review.md")) return null;
+            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            const directory = from_path: {
+                if (std.fs.path.isAbsolute(path)) {
+                    const parent = std.fs.path.dirname(path) orelse return .unbound;
+                    break :from_path parent;
+                }
+                if (dir.handle == Io.Dir.cwd().handle or !eq(path, leaf)) return .unbound;
+                const used = dir.realPath(t.io, &buffer) catch return .unbound;
+                break :from_path buffer[0..used];
+            };
+            if (eq(directory, first_dir)) return .first;
+            if (eq(directory, later_dir)) return .later;
+            return .unbound;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (member(dir, path)) |which| {
+                stats[@intFromEnum(which)] += 1;
+                if (opts.follow_symlinks or which == .unbound or (!legacy and (which == .denied or which == .unlisted)))
+                    return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (member(dir, path)) |which| {
+                opens[@intFromEnum(which)] += 1;
+                if (which == .denied or which == .unbound or (!legacy and which == .unlisted)) return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn begin(keep_legacy: bool) void {
+            legacy = keep_legacy;
+            stats = .{ 0, 0, 0, 0, 0, 0 };
+            opens = .{ 0, 0, 0, 0, 0, 0 };
+        }
+
+        fn expect(want_stats: Counts, want_opens: Counts) !void {
+            try t.expectEqualSlices(usize, &want_stats, &stats);
+            try t.expectEqualSlices(usize, &want_opens, &opens);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "profile");
+    try Fixture.write(tmp.dir, "shared/first/review.md", "---\ndescription: First admitted review\n---\nfirst admitted fictional body");
+    try Fixture.write(tmp.dir, "shared/later/review.md", "---\ndescription: Later admitted review\n---\nlater fictional body");
+    try Fixture.write(tmp.dir, "shared/skills/repeat-skill.md", "---\ndescription: admitted repeated skill\n---\nown fictional skill");
+    try Fixture.write(tmp.dir, "shared/other/typed-denied.md", "Must not be opened.");
+    try Fixture.write(tmp.dir, "shared/other/typed-unlisted.md", "Legacy-only fictional prompt.");
+    const manifest = "shared/package.json";
+    try Fixture.write(
+        tmp.dir,
+        manifest,
+        "{\"name\":\"repeat-fixture\",\"pi\":{\"skills\":[\"skills/repeat-skill.md\",\"./skills/repeat-skill.md\"]," ++
+            "\"prompts\":[\"first/review.md\",\"first/review.md\",\"./first/review.md\",\"later/review.md\"," ++
+            "\"other/typed-denied.md\",\"./other/typed-denied.md\",\"other/typed-unlisted.md\"]}}",
+    );
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const pkg_root = try tmp.dir.realPathFileAlloc(plain, "shared", a);
+    const identity = try std.fmt.allocPrint(a, "path:{s}", .{pkg_root});
+    const registration: packages.Package = .{
+        .name = "repeat-fixture",
+        .path = pkg_root,
+        .excluded_prompts = &.{"other/typed-denied.md"},
+    };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registration}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", registry);
+    try Fixture.write(tmp.dir, "profile/packages.json", registry);
+    const Typed = struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8 };
+    const policy = try std.json.Stringify.valueAlloc(a, .{
+        .packages = [_]Typed{.{
+            .source = identity,
+            .skills = &.{"skills/repeat-skill.md"},
+            .prompts = &.{ "first/review.md", "later/review.md", "other/typed-denied.md" },
+        }},
+    }, .{});
+    try Fixture.write(tmp.dir, "work/.pi/settings.json", policy);
+    try Fixture.write(tmp.dir, "profile/settings.json", policy);
+
+    Probe.first_dir = try tmp.dir.realPathFileAlloc(plain, "shared/first", a);
+    Probe.later_dir = try tmp.dir.realPathFileAlloc(plain, "shared/later", a);
+    defer {
+        Probe.first_dir = "";
+        Probe.later_dir = "";
+        Probe.begin(false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var opts: Options = .{
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "one fixed fictional system",
+    };
+
+    for ([_]bool{ false, true }) |trusted| {
+        opts.trusted = trusted;
+        opts.project_package_member_filters = trusted;
+        Probe.begin(false);
+        var snapshot = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer snapshot.deinit();
+        // The held project reader still performs both of its existing
+        // identity checks, but each selected member is opened only once.
+        try Probe.expect(if (trusted) .{ 2, 2, 2, 0, 0, 0 } else .{ 1, 1, 1, 0, 0, 0 }, .{ 1, 1, 1, 0, 0, 0 });
+        try Fixture.expectWinner(a, &snapshot, if (trusted) "project" else "user", 2);
+    }
+
+    // The legacy null member policy still encounters raw manifest repeats
+    // and can admit the other declaration. Its stored denial still wins.
+    try Fixture.write(tmp.dir, "profile/settings.json", "{}");
+    opts.trusted = false;
+    opts.project_package_member_filters = false;
+    Probe.begin(true);
+    var legacy = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer legacy.deinit();
+    try Probe.expect(.{ 3, 1, 2, 2, 1, 0 }, .{ 3, 1, 2, 0, 1, 0 });
+    try Fixture.expectWinner(a, &legacy, "user", 3);
+    const legacy_body = (try legacy.expand(a, "/typed-unlisted", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("Legacy-only fictional prompt.", legacy_body);
+
+    // A later malformed declaration still refuses the entire held plan,
+    // even after valid repeated requests were matched.
+    try Fixture.write(
+        tmp.dir,
+        manifest,
+        "{\"name\":\"repeat-fixture\",\"pi\":{\"prompts\":[\"first/review.md\",\"./first/review.md\",\"../malformed.md\"]}}",
+    );
+    opts.trusted = true;
+    opts.project_package_member_filters = true;
+    Probe.begin(false);
+    try t.expectError(error.UnsafeResourcePath, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expect(.{ 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0 });
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {

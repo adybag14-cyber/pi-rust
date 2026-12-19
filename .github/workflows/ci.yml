@@ -97,6 +97,33 @@ jobs:
             --test-filter 'original usage append and fork allocation failures leave the selected branch intact' \
             --test-filter 'original usage projection allocation failures preserve the admitted active frontier' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
+          for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig; do
+            if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
+              printf 'Resource source differs from canonical Git blob: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'Resource source matches canonical Git blobs'
+          zig fmt --check src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig
+          printf '%s\n' 'Resource source format accepted'
+          zig test -OReleaseSafe -j2 src/root.zig \
+            --test-filter 'configured Markdown directory denial requires purely recursive full coverage' \
+            --test-filter 'foreground typed registration ambiguity refuses before package I/O and keeps last-good' \
+            --test-filter 'trusted project relative package policy selects only the exact registered project root across reload' \
+            --test-filter 'trusted conventional SYSTEM fallback never reprobes a colocated profile' \
+            --test-filter 'foreground reload skips only wholly denied configured Markdown directory enumeration' \
+            --test-filter 'typed selection does not merge separator spellings or undo exact project shadow' \
+            --test-filter 'project relative member keys use only literal CWD and ordinary portable segments' \
+            --test-filter 'captured exact personal Markdown needs no relative profile base' \
+            --test-filter 'typed registered Markdown probes and opens each exact declared member once' \
+            --test-filter 'configured resource precedence requires explicit foreground selection' \
+            --test-filter 'configured local resource precedence is coherent across startup and transactional reload' \
+            --test-filter 'trusted project resource reload consumes one settings generation or keeps the last good snapshot' \
+            --test-filter 'typed package viability keeps unknown selections and uses the native exclusion identity' \
+            --test-filter 'foreground reload skips a fully denied typed package before any root or manifest probe' \
+            --test-filter 'personal Markdown reload uses one profile settings generation and preserves package absence semantics' \
+            --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
+          printf '%s\n' 'Resource selected graph complete'
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version
           shopt -s nullglob dotglob

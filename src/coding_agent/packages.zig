@@ -1332,13 +1332,24 @@ fn matchMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const 
 fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, members: ?[]const []const u8, excluded: []const []const u8, hold_members: bool) ![]const Resource {
     const key = if (skill) "skills" else "prompts";
     var found: std.ArrayList(Resource) = .empty;
+    var matched: [@max(max_skill_members, max_prompt_members)][]const u8 = undefined;
+    var matched_count: usize = 0;
     if (pi) |decl| {
         const paths = decl.object.get(key) orelse return &.{};
         if (paths != .array or paths.array.items.len > 128) return error.BadPackageManifest;
-        for (paths.array.items) |item| {
+        declarations: for (paths.array.items) |item| {
             if (item != .string) return error.BadPackageManifest;
             if (members) |allow| {
                 const member = (try matchMemberDeclaration(item.string, skill, allow, excluded)) orelse continue;
+                // Match only the exact literal already admitted by the
+                // typed policy. Repeats keep the first declaration's place.
+                for (matched[0..matched_count]) |prior| {
+                    if (eq(member, prior)) continue :declarations;
+                }
+                if (matched_count == matched.len)
+                    return if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
+                matched[matched_count] = member;
+                matched_count += 1;
                 if (hold_members) {
                     // The absolute spelling is only a display identity.
                     // Stat/open will occur beneath the held package root.
