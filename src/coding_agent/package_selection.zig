@@ -51,13 +51,41 @@ pub fn sourceList(value: std.json.Value) !?[]const std.json.Value {
     return field.array.items;
 }
 
-pub fn parse(a: Allocator, settings_json: []const u8, canonical_profile_path: []const u8) !Policy {
+fn decode(a: Allocator, settings_json: []const u8) !std.json.Parsed(std.json.Value) {
     if (settings_json.len > max_settings_bytes) return error.PackageSelectionSettingsTooLarge;
     const bom = "\xef\xbb\xbf";
     const data = if (std.mem.startsWith(u8, settings_json, bom)) settings_json[bom.len..] else settings_json;
-    const decoded = try std.json.parseFromSlice(std.json.Value, a, data, .{});
+    return std.json.parseFromSlice(std.json.Value, a, data, .{});
+}
+
+pub fn parse(a: Allocator, settings_json: []const u8, canonical_profile_path: []const u8) !Policy {
+    const decoded = try decode(a, settings_json);
     defer decoded.deinit();
     const declared = (try sourceList(decoded.value)) orelse return .unchanged;
+    return parseList(a, declared, canonical_profile_path);
+}
+
+/// The only opened path is the existing ordinary profile settings file.
+/// For a declared nonempty list, take the profile's canonical identity from
+/// that same held directory. The declared package paths remain pure data.
+pub fn loadProfile(a: Allocator, io: std.Io, profile: []const u8) !Policy {
+    const dir = std.Io.Dir.cwd().openDir(io, profile, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop => return .unchanged,
+        else => return err,
+    };
+    defer dir.close(io);
+    const data = (try grammar.readOrdinaryChild(a, io, dir, "settings.json", max_settings_bytes, true)) orelse return .unchanged;
+    defer a.free(data);
+    const decoded = try decode(a, data);
+    defer decoded.deinit();
+    const declared = (try sourceList(decoded.value)) orelse return .unchanged;
+    if (declared.len == 0) return .{ .only = &.{} };
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try dir.realPath(io, &buffer);
+    return parseList(a, declared, buffer[0..length]);
+}
+
+fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8) !Policy {
     if (declared.len != 0 and !std.fs.path.isAbsolute(canonical_profile_path)) return error.InvalidPackageSelectionBase;
     // Validate the complete profile list before it can represent a policy.
     for (declared) |source| {

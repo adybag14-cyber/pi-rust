@@ -8,6 +8,7 @@ const markdown = @import("markdown.zig");
 const prompts = @import("prompts.zig");
 const skills = @import("skills.zig");
 const packages = @import("packages.zig");
+const package_selection = @import("package_selection.zig");
 const system = @import("system_prompt.zig");
 
 pub const Options = struct {
@@ -117,7 +118,15 @@ const Inventory = struct {
     }
     fn loadPackages(self: *Inventory, dir: []const u8, scope: []const u8) !void {
         if (self.opts.no_skills and self.opts.no_prompt_templates) return;
-        for (try packages.list(self.a, self.io, dir)) |pkg| {
+        const registered = try packages.list(self.a, self.io, dir);
+        if (registered.len == 0) return;
+        const policy: package_selection.Policy = if (eq(scope, "user"))
+            try package_selection.loadProfile(self.a, self.io, dir)
+        else
+            .unchanged;
+        defer policy.deinit(self.a);
+        for (registered) |pkg| {
+            if (!policy.allowsRegistered(pkg.path)) continue;
             const load_skills = !self.opts.no_skills and pkg.loads(.skills);
             const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts);
             if (!load_skills and !load_prompts) continue;
