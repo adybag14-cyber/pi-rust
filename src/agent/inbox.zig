@@ -42,6 +42,17 @@ pub const VersionedSnapshot = struct {
     pending: Snapshot,
 };
 
+pub const LaneInventory = struct {
+    text_only: usize,
+    with_attachments: usize,
+};
+
+pub const Inventory = struct {
+    revision: u64,
+    steering: LaneInventory,
+    follow_up: LaneInventory,
+};
+
 const Channel = struct {
     pending: List = .empty,
     mode: Mode = .@"one-at-a-time",
@@ -54,6 +65,16 @@ const Channel = struct {
         const items = try arena.alloc([]const u8, self.pending.items.len);
         for (self.pending.items, 0..) |item, i| items[i] = try arena.dupe(u8, item.text);
         return items;
+    }
+    fn inventory(self: *const Channel) LaneInventory {
+        var with_attachments: usize = 0;
+        for (self.pending.items) |item| {
+            if (item.images.len != 0) with_attachments += 1;
+        }
+        return .{
+            .text_only = self.pending.items.len - with_attachments,
+            .with_attachments = with_attachments,
+        };
     }
 };
 
@@ -161,6 +182,20 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         return self.len();
     }
+
+    pub fn inspect(self: *Inbox, after_revision: ?u64) ?Inventory {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (after_revision) |seen| {
+            if (seen == self.revision and self.revision != std.math.maxInt(u64)) return null;
+        }
+        return .{
+            .revision = self.revision,
+            .steering = self.steering.inventory(),
+            .follow_up = self.follow.inventory(),
+        };
+    }
+
     fn len(self: *Inbox) usize {
         return self.steering.pending.items.len + self.follow.pending.items.len;
     }
@@ -207,6 +242,41 @@ pub const Inbox = struct {
         const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
         if (discard_after_copy) self.discard();
         return result;
+    }
+
+    pub fn takeTextDrafts(self: *Inbox, allocator: Allocator, kind: Kind) ![]const []const u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const pending = &self.channel(kind).pending;
+        var draft_count: usize = 0;
+        for (pending.items) |item| {
+            if (item.images.len == 0) draft_count += 1;
+        }
+        if (draft_count == 0) return &.{};
+        const drafts = try allocator.alloc([]const u8, draft_count);
+        errdefer allocator.free(drafts);
+        var copied: usize = 0;
+        errdefer {
+            for (drafts[0..copied]) |text| allocator.free(text);
+        }
+        for (pending.items) |item| {
+            if (item.images.len != 0) continue;
+            drafts[copied] = try allocator.dupe(u8, item.text);
+            copied += 1;
+        }
+        var retained: usize = 0;
+        for (pending.items) |item| {
+            if (item.images.len != 0) {
+                pending.items[retained] = item;
+                retained += 1;
+            } else {
+                self.bytes -= item.text.len;
+                item.deinit(self.gpa);
+            }
+        }
+        pending.shrinkRetainingCapacity(retained);
+        self.revision +|= 1;
+        return drafts;
     }
 
     /// Copy a coherent text-only view if the queue has changed. This never

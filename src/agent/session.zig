@@ -1129,10 +1129,30 @@ pub const Session = struct {
     /// explicitly empty root stays empty; detached originals are not
     /// recovered from a compaction's summary or replay copies.
     pub fn activeUsageEvidence(self: *const Session) !usage_evidence.Recorded {
+        return self.projectUsageAncestry(self.lastEntryId());
+    }
+
+    pub const UsageBranchAnchor = union(enum) {
+        empty_root,
+        entry: []const u8,
+    };
+
+    pub fn branchUsageEvidence(self: *const Session, anchor: UsageBranchAnchor) !usage_evidence.Recorded {
+        const selected: ?[]const u8 = switch (anchor) {
+            .empty_root => null,
+            .entry => |id| blk: {
+                if (id.len == 0 or !self.index.contains(id)) return error.UnknownEntry;
+                break :blk id;
+            },
+        };
+        return self.projectUsageAncestry(selected);
+    }
+
+    fn projectUsageAncestry(self: *const Session, start: ?[]const u8) !usage_evidence.Recorded {
         if (self.entries.items.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
         var evidence: usage_evidence.Builder = .{};
         var upper_bound = self.entries.items.len;
-        var current_id = self.lastEntryId();
+        var current_id = start;
         while (current_id) |id| {
             const position = self.index.get(id) orelse return error.InvalidSession;
             // addEntry writes parents first. Require that invariant before

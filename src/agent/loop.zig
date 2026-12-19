@@ -488,7 +488,7 @@ pub fn run(
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
 
         if (config.price_book) |book| {
-            if (response.usage) |*usage| book.apply(usage);
+            if (response.usage) |*usage| book.applyWithImageSplit(usage, response.image_output_split);
         }
 
         var tool_calls_json: ?[]u8 = null;

@@ -45,6 +45,7 @@ pub const Usage = @import("usage.zig").Usage;
 
 pub const ModelResponse = struct {
     usage: ?Usage = null,
+    image_output_split: ?pricing.ImageOutputSplit = null,
     continuation: ?[]const u8 = null,
     content: []const u8,
     tool_calls: []ToolCall,
