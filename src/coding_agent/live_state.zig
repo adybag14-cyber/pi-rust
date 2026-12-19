@@ -455,6 +455,49 @@ test "foreground alias changes only the admitted physical model and cannot rebin
         defer state.deinitModelAlias();
         defer resetScope(&state);
 
+        if (!edit_scope) {
+            const ai = @import("../ai/root.zig");
+            var direct: ai.openai.OpenAIClient = .{
+                .gpa = a,
+                .io = t.io,
+                .api_key = "",
+                .base_url = ai.providers.defaultBaseUrl(.openai),
+                .model = "fixture-a",
+                .api = .responses,
+            };
+            var wire_display: ?[]const u8 = direct.model;
+            var wire_owned = false;
+            defer if (wire_owned) a.free(wire_display.?);
+            var wire_system: ?[]u8 = null;
+            var wire_context: ?[]u8 = null;
+            var wire_cfg = cfg;
+            wire_cfg.model = direct.model;
+            var wire_state = state;
+            wire_state.agent_cfg = &wire_cfg;
+            wire_state.model_display = &wire_display;
+            wire_state.model_display_owned = &wire_owned;
+            wire_state.owned_system = &wire_system;
+            wire_state.owned_context = &wire_context;
+            wire_state.active_model = &direct.model;
+            defer wire_state.deinitModelAlias();
+
+            try wire_state.installModelAlias("quick", "fixture-a", &direct.model);
+            try applyModel(&wire_state, "fixture-b");
+            try t.expectEqualStrings("fixture-b", direct.model);
+            const chosen = try applyModelAlias(&wire_state, "quick");
+            try t.expectEqualStrings("quick", chosen.name);
+            try t.expect(wire_state.active_model.? == &direct.model);
+
+            const body = try ai.responses.requestBodyLimited(a, direct.model, &.{
+                .{ .role = "user", .content = "fictional alias witness" },
+            }, "[]", false, direct.max_output_tokens);
+            defer a.free(body);
+            try t.expectEqualStrings(
+                "{\"model\":\"fixture-a\",\"store\":false,\"stream\":false,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"fictional alias witness\"}]}",
+                body,
+            );
+        }
+
         state.custom = true;
         try t.expectError(error.ModelAliasRequiresCanonicalResponses, state.installModelAlias("quick", "fixture-a", &physical));
         state.custom = false;
