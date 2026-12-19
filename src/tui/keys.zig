@@ -122,10 +122,10 @@ pub const Key = enum {
             .{ "3;2~", .@"shift+delete" },  .{ "3;3~", .@"alt+delete" },
             .{ "5;5~", .@"ctrl+pageUp" },   .{ "5^", .@"ctrl+pageUp" },
             .{ "6;5~", .@"ctrl+pageDown" }, .{ "6^", .@"ctrl+pageDown" },
-            .{ "1;5A", .@"ctrl+up" }, .{ "1;5B", .@"ctrl+down" },
+            .{ "1;5A", .@"ctrl+up" },       .{ "1;5B", .@"ctrl+down" },
             .{ "1;6A", .@"ctrl+shift+up" }, .{ "1;6B", .@"ctrl+shift+down" },
-            .{ "1;5H", .@"ctrl+home" }, .{ "1;5~", .@"ctrl+home" },
-            .{ "1;5F", .@"ctrl+end" }, .{ "4;5~", .@"ctrl+end" },
+            .{ "1;5H", .@"ctrl+home" },     .{ "1;5~", .@"ctrl+home" },
+            .{ "1;5F", .@"ctrl+end" },      .{ "4;5~", .@"ctrl+end" },
         }) |pair| {
             if (std.mem.eql(u8, code, pair[0])) return pair[1];
         }
@@ -140,8 +140,8 @@ pub const Key = enum {
             .{ "106;5", .@"ctrl+j" },          .{ "107;5", .@"ctrl+k" },
             .{ "117;5", .@"ctrl+u" },          .{ "119;5", .@"ctrl+w" },
             .{ "121;5", .@"ctrl+y" },          .{ "122;5", .@"ctrl+z" },
-            .{ "102;6", .@"ctrl+shift+f" }, .{ "70;6", .@"ctrl+shift+f" },
-            .{ "103;6", .@"ctrl+shift+g" }, .{ "71;6", .@"ctrl+shift+g" },
+            .{ "102;6", .@"ctrl+shift+f" },    .{ "70;6", .@"ctrl+shift+f" },
+            .{ "103;6", .@"ctrl+shift+g" },    .{ "71;6", .@"ctrl+shift+g" },
             .{ "45;5", .@"ctrl+-" },           .{ "93;5", .@"ctrl+]" },
             .{ "93;7", .@"ctrl+alt+]" },
         }) |pair| {
@@ -915,8 +915,17 @@ pub const Bindings = struct {
                 if (transcript) |movement| {
                     switch (key) {
                         .@"ctrl+f", .@"ctrl+shift+f" => if (movement != .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
-                        .pageUp, .pageDown, .@"ctrl+up", .@"ctrl+down", .@"ctrl+shift+up", .@"ctrl+shift+down",
-                        .@"ctrl+home", .@"ctrl+end", .@"ctrl+g", .@"ctrl+shift+g", .@"shift+enter",
+                        .pageUp,
+                        .pageDown,
+                        .@"ctrl+up",
+                        .@"ctrl+down",
+                        .@"ctrl+shift+up",
+                        .@"ctrl+shift+down",
+                        .@"ctrl+home",
+                        .@"ctrl+end",
+                        .@"ctrl+g",
+                        .@"ctrl+shift+g",
+                        .@"shift+enter",
                         => if (movement == .@"tui.altScreen.search") return error.UnknownTranscriptMotionKey,
                         .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                         else => return error.UnknownTranscriptMotionKey,

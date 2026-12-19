@@ -1143,8 +1143,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     }
     try menu.printSaveKeys(a, io, keyboard.columns);
     const footer = if (order != null)
-        (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel"
-         else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
+        (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel" else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
     else if (checked != null)
         "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
     else if (menu.editable_tree != null and menu.tree_keys.isDefault())
