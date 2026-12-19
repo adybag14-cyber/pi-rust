@@ -30,9 +30,14 @@ fn ownedForegroundPid() ?i32 {
         // An absent, redirected or uncontrolling descriptor is a normal
         // refusal, including BADF. Read the kernel result without assuming
         // the descriptor is a live terminal.
-        var foreground: std.posix.pid_t = 0;
-        const result = std.posix.system.tcgetpgrp(Io.File.stdin().handle, &foreground);
-        return if (std.posix.errno(result) == .SUCCESS and foreground == pid) pid else null;
+        const fd = Io.File.stdin().handle;
+        const foreground = if (comptime os == .linux and !@import("builtin").link_libc) linux_group: {
+            var native_group: std.posix.pid_t = 0;
+            const result = std.os.linux.tcgetpgrp(fd, &native_group);
+            if (std.posix.errno(result) != .SUCCESS) return null;
+            break :linux_group native_group;
+        } else Posix.tcgetpgrp(fd);
+        return if (foreground == pid) pid else null;
     }
     return null;
 }
@@ -131,6 +136,8 @@ const Darwin = struct {
 
 const Posix = struct {
     extern "c" fn getpgrp() std.c.pid_t;
+    // Darwin/BSD expose the POSIX result directly, not a Linux out pointer.
+    extern "c" fn tcgetpgrp(fd: c_int) std.c.pid_t;
 
     saved: std.posix.termios,
     columns: usize,
