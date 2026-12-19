@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_agent_dir_precedence_and_profile_isolation", profiles },
     .{ "test_auth_check_is_local_redacted_and_has_exact_status_codes", authStatus },
     .{ "test_auth_commands_never_become_prompts_or_emit_secrets", authBoundary },
+    .{ "test_local_auth_login_logout_change_only_the_explicit_profile_and_provider", authProfileMutations },
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
@@ -592,4 +593,37 @@ fn badPackage(ctx: *Case) !void {
         _ = try ctx.pi(&.{ "install", "./plain" }, .{ .mock = false, .success = false });
         try eql(invalid, try ctx.read(path));
     }
+}
+
+fn authProfileMutations(ctx: *Case) !void {
+    const original = "OPENAI_API_KEY=original-synthetic\n";
+    const separate = "GOOGLE_API_KEY=verify-unrelated\n";
+    const key = "synthetic-standalone-profile-key";
+    try ctx.write("agent/credentials", original);
+    try ctx.write("auth-profile/credentials", separate);
+    const sign_in = &.{ "--agent-dir", "auth-profile", "auth", "login", "--provider", "openai", "--key-stdin" };
+    const saved = try ctx.pi(sign_in, .{ .mock = false, .input = key ++ "\r\n" });
+    try has(saved.stdout, "Saved local API key");
+    try not(saved.stdout, key);
+    try not(saved.stderr, key);
+    const with_key = separate ++ "OPENAI_API_KEY=" ++ key ++ "\n";
+    try eql(with_key, try ctx.read("auth-profile/credentials"));
+    try eql(original, try ctx.read("agent/credentials"));
+    try eql("ready", try localAuth(ctx, &.{ "--agent-dir", "auth-profile", "auth", "check", "--provider", "openai" }, 0));
+
+    const invalid = try ctx.pi(sign_in, .{ .mock = false, .success = false, .input = key ++ "\nsecond-line\n" });
+    try not(invalid.stdout, key);
+    try not(invalid.stderr, key);
+    try eql(with_key, try ctx.read("auth-profile/credentials"));
+
+    const sign_out = &.{ "--agent-dir", "auth-profile", "auth", "logout", "--provider", "openai" };
+    const removed = try ctx.pi(sign_out, .{ .mock = false });
+    try has(removed.stdout, "Removed local API key");
+    try eql(separate, try ctx.read("auth-profile/credentials"));
+    try eql(original, try ctx.read("agent/credentials"));
+    const repeated = try ctx.pi(sign_out, .{ .mock = false });
+    try has(repeated.stdout, "No local API key");
+    try eql(separate, try ctx.read("auth-profile/credentials"));
+    try eql("not_ready", try localAuth(ctx, &.{ "--agent-dir", "auth-profile", "auth", "check", "--provider", "openai" }, 1));
+    try expect((try ctx.sessionFiles()).len == 0);
 }

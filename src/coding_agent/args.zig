@@ -563,6 +563,8 @@ pub fn printHelp(writer: anytype) !void {
         \\Usage:
         \\  pi [options] [@files...] [messages...]
         \\  pi auth check --provider NAME [--model ID] [--json] [--no-refresh]
+        \\  pi auth login --provider NAME --key-stdin [--agent-dir DIR]
+        \\  pi auth logout --provider NAME [--agent-dir DIR]
         \\  pi auth check --model [provider/]ID [--json]  (local status only; no secrets)
         \\  pi install path:./local-pkg [--local]
         \\  pi mcp list [--config FILE] [--json] [--probe NAME --port N]
