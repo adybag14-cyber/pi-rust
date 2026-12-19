@@ -125,7 +125,7 @@ fn scopedCapabilityListing(ctx: *Case) !void {
     const output = try ctx.pi(&.{ "--list-models", "--mode", "json", "--provider", "minimax", "--models-file", "scoped-listing-fixture.json" }, .{ .mock = false });
     const rows = try ctx.jsonLines(output.stdout);
     try expect(rows.len == 1);
-    try ctx.expectJson("{\"provider\":\"minimax\",\"id\":\"local-capability-fixture\",\"api\":\"openai-responses\",\"input\":[\"text\",\"image\"],\"reasoning\":true,\"catalogSource\":\"local\"}", rows[0]);
+    try ctx.expectJson("{\"provider\":\"minimax\",\"id\":\"local-capability-fixture\",\"name\":\"local-capability-fixture\",\"api\":\"openai-responses\",\"input\":[\"text\",\"image\"],\"reasoning\":true,\"catalogSource\":\"local\"}", rows[0]);
     try not(output.stdout, address);
     try not(output.stderr, address);
     try expect((try fixture.finish()).len == 0);
@@ -145,12 +145,12 @@ fn scopeLiteralTags(ctx: *Case) !void {
     const list = try ctx.pi(&.{ "--list-models", "--mode", "json", "--models-file", "scope-literal-local.json", "--models", "VENDOR/SKY:HIGH,vendor/sky:medium" }, .{ .mock = false });
     const rows = try ctx.jsonLines(list.stdout);
     try expect(rows.len == 2);
-    try ctx.expectJson("{\"provider\":\"vendor\",\"id\":\"sky:high\"}", rows[0]);
-    try ctx.expectJson("{\"provider\":\"vendor\",\"id\":\"sky\"}", rows[1]);
+    try ctx.expectJson("{\"provider\":\"vendor\",\"id\":\"sky:high\",\"name\":\"sky:high\",\"api\":\"openai-completions\",\"catalogSource\":\"local\"}", rows[0]);
+    try ctx.expectJson("{\"provider\":\"vendor\",\"id\":\"sky\",\"name\":\"sky\",\"api\":\"openai-completions\",\"catalogSource\":\"local\"}", rows[1]);
     const gateway = try ctx.pi(&.{ "--list-models", "--mode", "json", "--models-file", "scope-literal-local.json", "--provider", "gateway", "--models", "vendor/sky:high" }, .{ .mock = false });
     const bounded = try ctx.jsonLines(gateway.stdout);
     try expect(bounded.len == 1);
-    try ctx.expectJson("{\"provider\":\"gateway\",\"id\":\"vendor/sky:high\"}", bounded[0]);
+    try ctx.expectJson("{\"provider\":\"gateway\",\"id\":\"vendor/sky:high\",\"name\":\"vendor/sky:high\",\"api\":\"openai-completions\",\"catalogSource\":\"local\"}", bounded[0]);
     try not(list.stdout, endpoint);
     try not(gateway.stdout, endpoint);
     try expect((try fixture.finish()).len == 0);
