@@ -239,7 +239,27 @@ fn runMode(ctx: *Case, options: Options, job: bool) !Result {
             if (n > output_cap - output.items.len) return error.PtyTailLimit;
             try output.appendSlice(ctx.a, buf[0..n]);
         }
-        if (try drive.next(ctx.io, output.items, try isRaw(pty.slave.handle), false)) |keys| {
+        const raw = try isRaw(pty.slave.handle);
+        const ready = drive.next(ctx.io, output.items, raw, false) catch |reason| {
+            if (job and reason == error.PtyStepTimeout) {
+                // Report only fixed markers from the owned fake session, not
+                // terminal output, file paths, or literal command inputs.
+                std.debug.print("Owned job PTY step {d}, raw={}, bytes={d}, opened={}, draft={}, resumed={}, refused={}, supervisor_error={}\n", .{
+                    drive.index,
+                    raw,
+                    output.items.len,
+                    std.mem.indexOf(u8, output.items, "session entries") != null,
+                    std.mem.indexOf(u8, output.items, "prefix") != null,
+                    std.mem.indexOf(u8, output.items, "Composer resumed.") != null,
+                    std.mem.indexOf(u8, output.items, "Suspend needs a separate foreground job") != null,
+                    std.mem.indexOf(u8, output.items, "CouldNotOwnSyntheticTty") != null or
+                        std.mem.indexOf(u8, output.items, "JobFixtureForegroundFailed") != null or
+                        std.mem.indexOf(u8, output.items, "OwnedComposerDidNotRestoreBeforeStop") != null,
+                });
+            }
+            return reason;
+        };
+        if (ready) |keys| {
             if (drive.takeResize()) |next| {
                 const dimensions: std.posix.winsize = .{ .row = next.rows, .col = next.columns, .xpixel = 0, .ypixel = 0 };
                 if (ioctl(pty.slave.handle, set_winsize, &dimensions) != 0) return error.PtyResizeFailed;
