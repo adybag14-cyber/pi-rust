@@ -1537,11 +1537,11 @@ fn localBranchSummaryChoice(ctx: *Case) !void {
         \\{"type":"message","id":"m4","parentId":"m2","role":"custom","content":"hidden summary fixture"}
         \\
     ;
-    const settings = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":false}}";
+    const summary_profile_json = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":false}}";
     const excerpt = "Local outgoing excerpt: visible outgoing answer";
     try ctx.write(archive, source);
     try ctx.write("answers.json", "[{\"content\":\"unexpected terminal summary model call\"}]");
-    try ctx.write("agent/settings.json", settings);
+    try ctx.write("agent/settings.json", summary_profile_json);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
 
