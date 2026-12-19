@@ -135,12 +135,22 @@ pub const PrintEmitter = struct {
     has_text: bool = false,
     markdown_code_indent: @import("../tui/markdown.zig").CodeIndent = .{},
     output_pad: bool = false,
+    diagrams: ?*@import("../tui/mermaid.zig").Stream = null,
     notice_settings: notices.Preferences = .{},
     notice_session: ?*const Session = null,
 
     pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
         const self: *PrintEmitter = @ptrCast(@alignCast(ctx.?));
         if (self.delivery.err == null) self.render(event) catch |err| self.delivery.failed(err);
+    }
+
+    pub fn finishDiagrams(self: *PrintEmitter, completed: bool) !void {
+        if (self.delivery.err != null) return;
+        const projection = self.diagrams orelse return;
+        var presented: Io.Writer.Allocating = .init(std.heap.page_allocator);
+        defer presented.deinit();
+        try projection.finish(&presented.writer, self.output_pad, completed);
+        if (presented.written().len != 0) try tui_render.writeText(self.io, presented.written());
     }
 
     fn render(self: *PrintEmitter, event: agent_loop.AgentEvent) !void {
@@ -150,10 +160,16 @@ pub const PrintEmitter = struct {
             }),
             .text_delta => {
                 self.has_text = true;
-                try tui_render.writeText(self.io, event.text);
+                if (self.diagrams) |projection| {
+                    var presented: Io.Writer.Allocating = .init(std.heap.page_allocator);
+                    defer presented.deinit();
+                    try projection.push(&presented.writer, event.text, self.output_pad);
+                    if (presented.written().len != 0) try tui_render.writeText(self.io, presented.written());
+                } else try tui_render.writeText(self.io, event.text);
             },
             .assistant => {
                 if (self.stream) {
+                    try self.finishDiagrams(true);
                     if (self.has_text) try tui_render.writeAll(self.io, "\n");
                     self.has_text = false;
                 } else if (self.verbose) try tui_render.renderAssistantPresented(self.io, event.text, self.markdown_code_indent, self.output_pad);

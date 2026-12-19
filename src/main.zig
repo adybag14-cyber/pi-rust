@@ -799,6 +799,7 @@ fn start(init: std.process.Init) !void {
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
     const final_diagrams = interactive_terminal and settings.markdown_mermaid_final;
+    const stream_diagrams = interactive_terminal and settings.markdown_mermaid_streaming;
     const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
     const terminal_links = interactive_terminal and tui.capabilities.links(
         if (settings.terminal_links_explicit) settings.terminal_links else null,
@@ -815,7 +816,7 @@ fn start(init: std.process.Init) !void {
 
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -887,7 +888,7 @@ fn start(init: std.process.Init) !void {
                     defer gpa.free(held);
                     // The held text is data; never reparse a slash command
                     // or automatically replay an attempted provider message.
-                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, program_status, usage_notices);
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
                     try store.save(io);
                     try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
                 } else try tui.render.printLine(io, "No follow-up draft is queued.");
@@ -968,7 +969,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, final_diagrams, stream_diagrams, program_status, usage_notices);
         try store.save(io);
     }
 
@@ -1002,6 +1003,7 @@ fn runOne(
     output_pad: bool,
     terminal_links: bool,
     terminal_diagrams: bool,
+    stream_diagrams: bool,
     program_status: tui.capabilities.ProgramStatus,
     usage_notices: coding.settings.NoticeSettings,
 ) !void {
@@ -1009,12 +1011,14 @@ fn runOne(
         try tui.render.printLine(io, "Local login command discarded from prompt.");
         return;
     }
+    var diagram_stream: tui.markdown.mermaid.Stream = .{};
     var emitter = coding.modes.PrintEmitter{
         .io = io,
         .verbose = verbose,
         .stream = agent_cfg.stream,
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
+        .diagrams = if (stream_diagrams and agent_cfg.stream) &diagram_stream else null,
         .notice_settings = usage_notices,
         .notice_session = &store.session,
     };
@@ -1025,6 +1029,7 @@ fn runOne(
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
+    if (outcome) |_| {} else |_| try emitter.finishDiagrams(false);
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             final_state = .idle;
@@ -1043,6 +1048,7 @@ fn runOne(
         else => return err,
     };
     defer result.deinit(gpa);
+    try emitter.finishDiagrams(true);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;

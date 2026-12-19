@@ -17,6 +17,7 @@ pub const cases = .{
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
+    .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
@@ -2491,6 +2492,49 @@ fn mermaidFinal(ctx: *Case) !void {
     const unsupported = try checkTerm(try terminal.run(ctx, .{ .keys = "diagram\r/quit\r", .no_session = true }));
     try Case.contains(unsupported, "sequenceDiagram");
     try Case.absent(unsupported, "[A] --> [B]");
+}
+
+fn mermaidStreaming(ctx: *Case) !void {
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const answer = "before native stream\n~~~mermaid\nflowchart LR\nA[Start] --> B[Done]\n~~~\nafter native stream";
+    const archive = "mermaid-streaming.jsonl";
+    try ctx.write("agent/settings.json", "{\"markdown\":{\"mermaid\":\"streaming\"}}");
+    try ctx.answers(&.{answer});
+    const rendered = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .force_stream = true,
+        .stages = &.{
+            .{ .keys = "diagram please\r" },
+            .{ .wait_for = .{ .saw = "after native stream" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(rendered, "before native stream");
+    try Case.contains(rendered, "[Start] --> [Done]");
+    try Case.absent(rendered, "flowchart LR");
+    const journal = try ctx.jsonLines(try ctx.read(archive));
+    const saved = try ctx.pick(journal, "role", "assistant");
+    try std.testing.expectEqual(@as(usize, 1), saved.len);
+    try std.testing.expectEqualStrings(answer, try Case.text(saved[0], "content"));
+
+    const piped = try ctx.pi(&.{ "-i", "--stream", "--no-session" }, .{ .input = "diagram please\n/quit\n" });
+    try Case.contains(piped.stdout, "A[Start] --> B[Done]");
+    try Case.absent(piped.stdout, "[Start] --> [Done]");
+
+    try ctx.answers(&.{
+        "~~~mermaid\nsequenceDiagram\nC --> D\n~~~\n~~~mermaid\nflowchart TD\nE --> F\nstill unclosed",
+    });
+    const literal = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .force_stream = true,
+        .stages = &.{
+            .{ .keys = "diagram please\r" },
+            .{ .wait_for = .{ .saw = "still unclosed" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(literal, "sequenceDiagram");
+    try Case.contains(literal, "E --> F");
+    try Case.absent(literal, "[C] --> [D]");
 }
 
 fn modelStartupSaveKeys(ctx: *Case) !void {
