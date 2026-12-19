@@ -540,29 +540,64 @@ test "foreground alias changes only the admitted physical model and cannot rebin
     }
 }
 
-/// Re-read context/skills from disk and update agent_cfg for subsequent turns.
-/// Returns a short status line (caller frees).
-pub fn applyReload(state: *LiveState) ![]u8 {
-    var snap = try resources.Snapshot.load(state.gpa, state.io, state.cwd, state.agent_dir, if (state.snapshot) |prev| prev.opts else .{ .trusted = state.trust_project });
-    var moved = false;
-    defer if (!moved) snap.deinit();
+pub const StagedReload = struct {
+    snapshot: resources.Snapshot,
+    system_prompt: []u8,
+    context_prompt: []u8,
+    summary: []u8,
+    owner_queue_modes: ?@import("queue_profile.zig").Modes,
+
+    pub fn deinit(self: *StagedReload, gpa: std.mem.Allocator) void {
+        self.snapshot.deinit();
+        gpa.free(self.system_prompt);
+        gpa.free(self.context_prompt);
+        gpa.free(self.summary);
+        self.* = undefined;
+    }
+
+    /// Consume all staged data without another read, allocation or failure.
+    pub fn commit(self: *StagedReload, state: *LiveState) []u8 {
+        if (state.owned_system.*) |old| state.gpa.free(old);
+        if (state.owned_context.*) |old| state.gpa.free(old);
+        state.owned_system.* = self.system_prompt;
+        state.agent_cfg.system_prompt = self.system_prompt;
+        state.owned_context.* = self.context_prompt;
+        state.agent_cfg.context_prompt = self.context_prompt;
+        if (state.snapshot) |prev| {
+            prev.deinit();
+            prev.* = self.snapshot;
+        } else self.snapshot.deinit();
+        const summary = self.summary;
+        self.* = undefined;
+        return summary;
+    }
+};
+
+fn stageReload(state: *LiveState, capture_queue_modes: bool) !StagedReload {
+    const opts = if (state.snapshot) |prev| prev.opts else resources.Options{ .trusted = state.trust_project };
+    var modes: ?@import("queue_profile.zig").Modes = null;
+    var snap = if (capture_queue_modes)
+        try resources.Snapshot.loadCapturingOwnerQueueModes(state.gpa, state.io, state.cwd, state.agent_dir, opts, &modes)
+    else
+        try resources.Snapshot.load(state.gpa, state.io, state.cwd, state.agent_dir, opts);
+    errdefer snap.deinit();
+    if (capture_queue_modes and modes == null) return error.QueueModesProfileUnavailable;
     const sys = try snap.systemPrompt(state.gpa, state.thinking);
     errdefer state.gpa.free(sys);
     const ctx = try state.gpa.dupe(u8, snap.context_prompt);
     errdefer state.gpa.free(ctx);
     const status = try std.fmt.allocPrint(state.gpa, "Reloaded: {d} context file(s), {d} skill(s), {d} template(s)", .{ snap.context_count, snap.found.len, snap.templates.len });
-    if (state.owned_system.*) |old| state.gpa.free(old);
-    if (state.owned_context.*) |old| state.gpa.free(old);
-    state.owned_system.* = sys;
-    state.agent_cfg.system_prompt = sys;
-    state.owned_context.* = ctx;
-    state.agent_cfg.context_prompt = ctx;
-    if (state.snapshot) |prev| {
-        prev.deinit();
-        prev.* = snap;
-        moved = true;
-    }
-    return status;
+    return .{ .snapshot = snap, .system_prompt = sys, .context_prompt = ctx, .summary = status, .owner_queue_modes = modes };
+}
+
+/// Re-read context/skills and return the same status line (caller frees).
+pub fn applyReload(state: *LiveState) ![]u8 {
+    var staged = try stageReload(state, false);
+    return staged.commit(state);
+}
+
+pub fn stageOwnerQueueReload(state: *LiveState) !StagedReload {
+    return stageReload(state, true);
 }
 
 pub fn cycleThinking(state: *LiveState) ![]const u8 {

@@ -704,14 +704,9 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
             if (std.mem.eql(u8, v.string, "resume-hint")) s.fullscreen_exit_output = .@"resume-hint";
         }
     }
-    // Migrate queueMode only when the modern field is absent. The two
-    // channels have independent defaults; neither controls the other.
-    if (obj.get("steeringMode") orelse obj.get("queueMode")) |v| {
-        s.steering_mode = std.meta.stringToEnum(QueueMode, try string(v)) orelse return error.InvalidQueueMode;
-    }
-    if (obj.get("followUpMode")) |v| {
-        s.follow_up_mode = std.meta.stringToEnum(QueueMode, try string(v)) orelse return error.InvalidQueueMode;
-    }
+    const queue_modes = try @import("queue_profile.zig").Modes.parse(obj);
+    if (queue_modes.steering) |mode| s.steering_mode = mode;
+    if (queue_modes.follow_up) |mode| s.follow_up_mode = mode;
     if (obj.get("autocompleteMaxVisible")) |value| {
         const limit = try parseAutocompleteLimit(value);
         s.autocomplete_max_visible = limit;

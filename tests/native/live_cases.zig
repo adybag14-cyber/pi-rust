@@ -21,6 +21,7 @@ pub const cases = .{
     .{ "test_live_canceling_only_retry_reports_settlement_without_prompt_abort", retrySettlement },
     .{ "test_live_retry_attempt_events_distinguish_backoff_abort_and_queue_drain", observedRetryStopAndQueue },
     .{ "test_live_later_queue_retry_distinguishes_reentry_cancel_and_abort", observedLaterQueueRetry },
+    .{ "test_rpc_idle_reload_applies_only_the_captured_owner_queue_modes", reloadOwnerQueueModes },
 };
 
 fn steering(ctx: *Case) !void {
@@ -445,9 +446,9 @@ fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome) !void {
     defer endpoint.destroy();
     var live: Live = undefined;
     try start(&live, ctx, url, &.{
-        "--stream", "--no-session", "--no-tools", "--retries", "1",
-        "--retry-delay-ms", if (outcome == .recovered) "10" else "10000",
-        "--pi-wire-deltas", "--rpc-settled-events", "--pi-retry-attempt-events", "--pi-all-request-retry-events",
+        "--stream",                      "--no-session",                               "--no-tools",       "--retries",            "1",
+        "--retry-delay-ms",              if (outcome == .recovered) "10" else "10000", "--pi-wire-deltas", "--rpc-settled-events", "--pi-retry-attempt-events",
+        "--pi-all-request-retry-events",
     });
     defer live.release();
     defer gate.release();
@@ -575,4 +576,75 @@ fn stopRetryWithSettlement(ctx: *Case, settled: bool) !void {
     try expect(ends.len == 1);
     try eql("RetryCancelled", try text(ends[0], "error"));
     try expect((try fixture.finish()).len == 1);
+}
+
+fn nextQueueReloadReply(live: *Live, command: []const u8, failure: ?[]const u8) !Json {
+    const row = (try live.row()) orelse return error.ResponseMissing;
+    try eql("response", try text(row, "type"));
+    try eql(command, try text(row, "id"));
+    try eql(command, try text(row, "command"));
+    try expect((try truth(row, "success")) == (failure == null));
+    if (failure) |why| {
+        try eql(why, try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    return row;
+}
+
+fn checkReloadModes(live: *Live, expected_steering: []const u8, follow_up: []const u8, pending_count: i64) !void {
+    try send(live, "get_state", null);
+    const data = try Case.data(try nextQueueReloadReply(live, "get_state", null));
+    try eql(expected_steering, try text(data, "steeringMode"));
+    try eql(follow_up, try text(data, "followUpMode"));
+    try expect(try num(data, "pendingMessageCount") == pending_count);
+}
+
+fn reloadOwnerQueueModes(ctx: *Case) !void {
+    const profile_path = "agent/settings.json";
+    const opt_in = ",\"applyQueueModes\":true";
+    try ctx.answers(&.{});
+    try expect(!try ctx.exists(profile_path));
+    try ctx.write(".pi/settings.json", "{\"steeringMode\":\"one-at-a-time\",\"followUpMode\":\"one-at-a-time\"}");
+    var live: Live = undefined;
+    try live.open(ctx, &.{ "--mode", "rpc", "--approve", "--no-session", "--no-tools", "--no-mcp", "--rpc-queue-events" }, true, 15_000);
+    defer live.release();
+
+    try send(&live, "reload", opt_in);
+    _ = try nextQueueReloadReply(&live, "reload", "QueueModesProfileUnavailable");
+    try checkReloadModes(&live, "one-at-a-time", "one-at-a-time", 0);
+
+    const valid = "{\"queueMode\":\"all\",\"followUpMode\":\"all\"}";
+    try ctx.write(profile_path, valid);
+    try send(&live, "reload", null);
+    const ordinary = try nextQueueReloadReply(&live, "reload", null);
+    try send(&live, "reload", ",\"applyQueueModes\":false");
+    try expect(Case.jsonEqual(ordinary, try nextQueueReloadReply(&live, "reload", null)));
+    try checkReloadModes(&live, "one-at-a-time", "one-at-a-time", 0);
+
+    try send(&live, "reload", opt_in);
+    try expect(Case.jsonEqual(ordinary, try nextQueueReloadReply(&live, "reload", null)));
+    try checkReloadModes(&live, "all", "all", 0);
+
+    try ctx.write(profile_path, "{\"steeringMode\":\"one-at-a-time\",\"followUpMode\":\"invalid\"}");
+    try send(&live, "reload", opt_in);
+    _ = try nextQueueReloadReply(&live, "reload", "InvalidQueueMode");
+    try checkReloadModes(&live, "all", "all", 0);
+
+    const pending_settings = "{\"steeringMode\":\"one-at-a-time\",\"followUpMode\":\"one-at-a-time\"}";
+    try ctx.write(profile_path, pending_settings);
+    try send(&live, "steer", ",\"message\":\"owned pending control\"");
+    const changed = (try live.row()) orelse return error.ExpectedLiveEvent;
+    try eql("queue_update", try text(changed, "type"));
+    _ = try nextQueueReloadReply(&live, "steer", null);
+    try send(&live, "reload", opt_in);
+    _ = try nextQueueReloadReply(&live, "reload", "PendingMessages");
+    try checkReloadModes(&live, "all", "all", 1);
+
+    const terminal = try live.finish();
+    try expect(terminal.term == .exited and terminal.term.exited == 0);
+    try eql("", terminal.stderr);
+    const rows = try ctx.jsonLines(terminal.stdout);
+    try expect(rows.len == 13);
+    try eql(pending_settings, try ctx.read(profile_path));
+    try expect((try ctx.sessionFiles()).len == 0);
 }

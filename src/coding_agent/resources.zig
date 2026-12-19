@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const context = @import("context.zig");
 const configured_files = @import("configured_files.zig");
+const queue_profile = @import("queue_profile.zig");
 const markdown = @import("markdown.zig");
 const prompts = @import("prompts.zig");
 const skills = @import("skills.zig");
@@ -243,6 +244,8 @@ const Inventory = struct {
     package_filter: ?packages.Package = null,
     named_skills: std.ArrayList([]const u8) = .empty,
     bare_template_paths: std.ArrayList([]const u8) = .empty,
+    capture_owner_modes: bool = false,
+    owner_modes: ?queue_profile.Modes = null,
 
     fn add(self: *Inventory, item: anytype, source: ResourceSource) !void {
         const is_skill = @TypeOf(item) == skills.Skill;
@@ -479,6 +482,11 @@ const Inventory = struct {
             try self.scanBase(dir, .conventional_profile);
             if (registered.user.len == 0) profile_scope = try configured_files.ScopeSettings.open(a, io, dir);
             if (profile_scope) |*scope| {
+                if (self.capture_owner_modes) {
+                    const value = scope.parsed.value;
+                    if (value != .object) return error.InvalidSettings;
+                    self.owner_modes = try queue_profile.Modes.parse(value.object);
+                }
                 if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_profile);
                 if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_profile);
             }
@@ -532,6 +540,16 @@ pub const Snapshot = struct {
     }
 
     pub fn load(gpa: Allocator, io: Io, cwd: []const u8, agent_dir: ?[]const u8, opts: Options) !Snapshot {
+        return loadStaged(gpa, io, cwd, agent_dir, opts, null);
+    }
+
+    /// Only harvest scalars from the exact owner ScopeSettings already used
+    /// for this snapshot. No separate open, project fallback or default reset.
+    pub fn loadCapturingOwnerQueueModes(gpa: Allocator, io: Io, cwd: []const u8, agent_dir: ?[]const u8, opts: Options, owner_modes: *?queue_profile.Modes) !Snapshot {
+        return loadStaged(gpa, io, cwd, agent_dir, opts, owner_modes);
+    }
+
+    fn loadStaged(gpa: Allocator, io: Io, cwd: []const u8, agent_dir: ?[]const u8, opts: Options, owner_modes: ?*?queue_profile.Modes) !Snapshot {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -545,7 +563,7 @@ pub const Snapshot = struct {
             opts.system_prompt == null,
             !opts.no_default_append_system_prompt,
         );
-        var inv = Inventory{ .a = a, .io = io, .opts = opts };
+        var inv = Inventory{ .a = a, .io = io, .opts = opts, .capture_owner_modes = owner_modes != null };
         // Explicit paths work even with automatic discovery disabled.
         try inv.explicit(cwd, true);
         try inv.explicit(cwd, false);
@@ -581,6 +599,7 @@ pub const Snapshot = struct {
             .extra_appends = extra,
             .skills_summary = if (opts.skill_reader) |reader| try skills.summarizeFor(a, selected.found, reader) else "",
         });
+        if (owner_modes) |out| out.* = inv.owner_modes;
         return .{
             .arena = arena,
             .opts = opts,
