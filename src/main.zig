@@ -1240,6 +1240,13 @@ fn start(init: std.process.Init) !void {
                     },
                 }
             }
+            // The native setter uses a literal ASCII space after /name.
+            // Bare /name and any template/other command have already kept
+            // their ordinary routing; do not send a rejected title as a prompt.
+            if (input.unconfirmed_plain_submission and std.mem.startsWith(u8, trimmed, "/name ")) {
+                try tui.render.printLine(io, "Session name not changed: submit /name on a complete line without embedded carriage returns.");
+                continue;
+            }
             const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
                 try tui.render.printLine(io, @errorName(err));
                 continue;
