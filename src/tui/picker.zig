@@ -302,12 +302,63 @@ const Menu = struct {
         }
     }
 
+    fn reorderFiltered(self: *Menu, order: []usize, checked: []const bool, up: bool) void {
+        const items = self.model_items orelse return;
+        if (items.len > model_search.max_items or self.labels.len != items.len or
+            order.len != items.len or checked.len != items.len or self.matches.len < items.len or
+            self.model_scratch.len < items.len or self.len > self.query.len or
+            self.count < 2 or self.count > items.len or self.pos >= self.count)
+            return;
+        if ((up and self.pos == 0) or (!up and self.pos + 1 == self.count)) return;
+
+        const adjacent = if (up) self.pos - 1 else self.pos + 1;
+        const selected = self.model_scratch[self.pos];
+        const peer = self.model_scratch[adjacent];
+        if (selected.index != self.matches[self.pos] or peer.index != self.matches[adjacent] or
+            selected.index == peer.index or selected.index >= checked.len or peer.index >= checked.len or
+            !checked[selected.index] or !checked[peer.index])
+            return;
+
+        const from = selected.order;
+        const to = peer.order;
+        if (from >= order.len or to >= order.len or order[from] != selected.index or order[to] != peer.index)
+            return;
+        if ((up and to >= from) or (!up and to <= from)) return;
+        for (order[@min(from, to) + 1 .. @max(from, to)]) |item| {
+            if (item >= checked.len or checked[item]) return;
+        }
+
+        // Rank the proposed pair swap before touching caller-owned order or
+        // the current matches. Failure leaves the entire view unchanged.
+        var staged_order: [model_search.max_items]usize = undefined;
+        const staged = staged_order[0..order.len];
+        @memcpy(staged, order);
+        std.mem.swap(usize, &staged[from], &staged[to]);
+        var staged_hits: [model_search.max_items]model_search.Hit = undefined;
+        const hits = model_search.rankInto(&staged_hits, items, staged, self.query[0..self.len], .scope) catch return;
+        if (hits.len != self.count) return;
+        // A rank advantage can keep both rows stationary. Do not change
+        // the applied order unless this key visibly exchanges the pair.
+        for (hits, 0..) |hit, n| {
+            const expected = if (n == self.pos) peer.index else if (n == adjacent) selected.index else self.matches[n];
+            if (hit.index != expected) return;
+        }
+
+        std.mem.swap(usize, &order[from], &order[to]);
+        @memcpy(self.model_scratch[0..hits.len], hits);
+        for (hits, 0..) |hit, n| self.matches[n] = hit.index;
+        self.pos = adjacent;
+    }
+
     fn reorder(self: *Menu, up: bool) void {
         const order = self.order orelse return;
         const checked = self.checked orelse return;
+        if (self.len != 0) {
+            self.reorderFiltered(order, checked, up);
+            return;
+        }
         // Only swap adjacent enabled models in the full, visible order.
-        // Never change a hidden selection while filtering.
-        if (self.len != 0 or self.count == 0 or !checked[order[self.pos]]) return;
+        if (self.count == 0 or !checked[order[self.pos]]) return;
         var target = self.pos;
         while (true) {
             if (up) {
@@ -1781,6 +1832,129 @@ test "model relevance returns original positions and leaves hidden rows alone" {
     menu.filter();
     try t.expectEqual(@as(usize, 0), menu.count);
     try t.expectEqualSlices(bool, &.{ true, false, true }, &enabled);
+}
+
+test "typed filtered model reorder swaps only adjacent enabled order slots and keeps the selected model" {
+    const t = std.testing;
+    var items = [_]model_search.Item{
+        .{ .provider = "mesa", .id = "zq-amber", .label = "duo" },
+        .{ .provider = "tide", .id = "muted" },
+        .{ .provider = "tide", .id = "zq-brass", .label = "duo" },
+        .{ .provider = "mesa", .id = "orbit" },
+        .{ .provider = "mesa", .id = "zq-coral" },
+        .{ .provider = "tide", .id = "zq-dune" },
+        .{ .provider = "tide", .id = "zq-ember" },
+    };
+    const enabled_before = [_]bool{ true, false, true, true, true, false, true };
+    var enabled = enabled_before;
+    const first_order = [_]usize{ 2, 1, 0, 3, 4, 5, 6 };
+    const swapped_order = [_]usize{ 0, 1, 2, 3, 4, 5, 6 };
+    var order = first_order;
+    var matches: [items.len]usize = undefined;
+    var scratch: [items.len]model_search.Hit = undefined;
+    var menu: Menu = .{
+        .labels = &.{ "one", "two", "three", "four", "five", "six", "seven" },
+        .matches = &matches,
+        .checked = &enabled,
+        .order = &order,
+        .model_items = &items,
+        .model_scratch = &scratch,
+    };
+    @memcpy(menu.query[0..2], "zq");
+    menu.len = 2;
+    menu.filter();
+    try t.expectEqualSlices(usize, &.{ 2, 0, 4, 5, 6 }, matches[0..menu.count]);
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqualSlices(usize, &swapped_order, &order);
+    try t.expectEqualSlices(usize, &.{ 0, 2, 4, 5, 6 }, matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 1), menu.pos);
+    try t.expectEqual(@as(usize, 2), matches[menu.pos]);
+
+    // A hidden enabled slot blocks the next swap even though its neighbors match.
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqualSlices(usize, &swapped_order, &order);
+    try t.expectEqual(@as(usize, 2), matches[menu.pos]);
+    try t.expect(menu.modelScopeShortcut(.@"alt+up"));
+    try t.expectEqualSlices(usize, &first_order, &order);
+    try t.expectEqual(@as(usize, 0), menu.pos);
+    try t.expectEqual(@as(usize, 2), matches[menu.pos]);
+
+    // Neither skip an immediately visible disabled peer nor move a disabled row.
+    menu.pos = 2;
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqual(@as(usize, 4), matches[menu.pos]);
+    menu.pos = 3;
+    try t.expect(menu.modelScopeShortcut(.@"alt+up"));
+    try t.expectEqual(@as(usize, 5), matches[menu.pos]);
+    try t.expectEqualSlices(usize, &first_order, &order);
+
+    // Strict relevance blocks a silent swap even when the full order
+    // agrees with the ranked direction. Check opposed full order too.
+    items[0].rank = 1;
+    @memcpy(menu.query[0..6], "zq duo");
+    menu.len = 6;
+    for ([_][items.len]usize{ first_order, swapped_order }) |expected_order| {
+        order = expected_order;
+        menu.filter();
+        try t.expectEqualSlices(usize, &.{ 2, 0 }, matches[0..menu.count]);
+        try t.expect(scratch[0].score_tenths < scratch[1].score_tenths);
+        const strict_hits = [2]model_search.Hit{ scratch[0], scratch[1] };
+        for ([_]Key{ .@"alt+down", .@"alt+up" }, 0..) |key, pos| {
+            menu.pos = pos;
+            try t.expect(menu.modelScopeShortcut(key));
+            try t.expectEqual(pos, menu.pos);
+            try t.expectEqualSlices(usize, &expected_order, &order);
+            try t.expectEqualSlices(usize, &.{ 2, 0 }, matches[0..menu.count]);
+            for (strict_hits, scratch[0..2]) |before, after| {
+                try t.expectEqual(before.index, after.index);
+                try t.expectEqual(before.order, after.order);
+                try t.expectEqual(before.score_tenths, after.score_tenths);
+            }
+        }
+    }
+
+    @memcpy(menu.query[0..3], "xxx");
+    menu.len = 3;
+    menu.filter();
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expect(menu.modelScopeShortcut(.@"alt+up"));
+    try t.expectEqualSlices(usize, &swapped_order, &order);
+
+    // Restore a real tied, eligible pair before testing invalid staging.
+    items[0].rank = 0;
+    order = first_order;
+    @memcpy(menu.query[0..6], "zq duo");
+    menu.len = 6;
+    menu.filter();
+    try t.expectEqualSlices(usize, &.{ 2, 0 }, matches[0..menu.count]);
+    try t.expectEqual(scratch[0].score_tenths, scratch[1].score_tenths);
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqualSlices(usize, &swapped_order, &order);
+    try t.expectEqualSlices(usize, &.{ 0, 2 }, matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 1), menu.pos);
+    try t.expect(menu.modelScopeShortcut(.@"alt+up"));
+    try t.expectEqualSlices(usize, &first_order, &order);
+    try t.expectEqualSlices(usize, &.{ 2, 0 }, matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 0), menu.pos);
+
+    // A corrupt unrelated slot or descriptor must not touch live state.
+    const before_hits = [2]model_search.Hit{ scratch[0], scratch[1] };
+    order[6] = order[5];
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqualSlices(usize, &.{ 2, 1, 0, 3, 4, 5, 5 }, &order);
+    order = first_order;
+    items[6].id = "";
+    try t.expect(menu.modelScopeShortcut(.@"alt+down"));
+    try t.expectEqualSlices(usize, &first_order, &order);
+    try t.expectEqualSlices(usize, &.{ 2, 0 }, matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 0), menu.pos);
+    try t.expectEqualStrings("zq duo", menu.query[0..menu.len]);
+    for (before_hits, scratch[0..2]) |before, after| {
+        try t.expectEqual(before.index, after.index);
+        try t.expectEqual(before.order, after.order);
+        try t.expectEqual(before.score_tenths, after.score_tenths);
+    }
+    try t.expectEqualSlices(bool, &enabled_before, &enabled);
 }
 
 test "configured tree modes filter metadata without replacing the underlying entry indices" {
