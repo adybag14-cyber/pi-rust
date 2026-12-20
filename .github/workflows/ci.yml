@@ -122,6 +122,7 @@ jobs:
             --test-filter 'SDK stored branch comparison rejects partial current cursors foreign owners and reselection' \
             --test-filter 'SDK stored branch comparison limits each checked ancestry and ignores unrelated deep rows' \
             --test-filter 'pending lane preview is bounded and preserves claimed work at a saturated revision' \
+            --test-filter 'revision-checked idle text take preserves reviewed heads on refusal and copies before removal' \
             --test-filter 'SDK pending lane kinds explain the idle attachment-head refusal without taking drafts' \
             --test-filter 'SDK active history pages advance selected rows and can poll later appends' \
             --test-filter 'SDK active history pages reject foreign and reselected cursors before copying' \

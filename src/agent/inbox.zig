@@ -348,6 +348,24 @@ pub const Inbox = struct {
         defer self.mu.unlock(self.io);
         if (self.busy()) return error.AgentBusy;
 
+        return self.takeFrontTextDraftLocked(allocator, kind);
+    }
+
+    /// Take only the reviewed lane's oldest pending plaintext. Use a preview
+    /// of that lane from this same live Inbox. The owner still serializes begin.
+    /// The revision covers both lanes' pending contents, not modes, activity,
+    /// or ownership. On a fresh empty lane return null; free text with allocator.
+    pub fn takeFrontTextDraftAtRevision(self: *Inbox, allocator: Allocator, kind: Kind, reviewed_revision: u64) !?[]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.busy()) return error.AgentBusy;
+        if (self.revision == std.math.maxInt(u64)) return error.QueueRevisionSaturated;
+        if (self.revision != reviewed_revision) return error.StaleQueueRevision;
+
+        return self.takeFrontTextDraftLocked(allocator, kind);
+    }
+
+    fn takeFrontTextDraftLocked(self: *Inbox, allocator: Allocator, kind: Kind) !?[]u8 {
         const pending = &self.channel(kind).pending;
         if (pending.items.len == 0) return null;
         const head = pending.items[0];
@@ -535,6 +553,145 @@ test "pending lane preview is bounded and preserves claimed work at a saturated 
     try t.expectEqual(other_before_claim.has_more, other_after_claim.has_more);
     try t.expectEqualDeep(other_before_claim.kinds, other_after_claim.kinds);
     try t.expect(held.items[0].images.ptr == held_image);
+}
+
+test "revision-checked idle text take preserves reviewed heads on refusal and copies before removal" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cap = std.math.maxInt(u64);
+    var queue: Inbox = .{ .gpa = a, .io = t.io };
+    defer queue.deinit();
+    var forbid_copy = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const no_copy = forbid_copy.allocator();
+
+    const empty = try queue.previewPendingLane(.steer, 1);
+    try t.expect(try queue.takeFrontTextDraftAtRevision(no_copy, .steer, empty.revision) == null);
+    try t.expectEqual(@as(usize, 0), queue.bytes);
+    try t.expect(queue.inspect(empty.revision) == null);
+
+    try queue.push(.steer, "oldest plain", false);
+    try queue.push(.steer, "second plain", false);
+    try queue.push(.followUp, "other first", false);
+    const before_other = try queue.previewPendingLane(.steer, 2);
+    try queue.push(.followUp, "other second", false);
+    const fresh = try queue.previewPendingLane(.steer, 2);
+    try t.expectEqualDeep(before_other.kinds, fresh.kinds);
+    try t.expectEqual(before_other.revision + 1, fresh.revision);
+    try t.expectEqual(@as(usize, 2), fresh.count);
+    const bytes_before = queue.bytes;
+    const state_before = queue.inspect(null).?;
+    const old_owned_address = @intFromPtr(queue.steering.pending.items[0].text.ptr);
+    try t.expectError(error.StaleQueueRevision, queue.takeFrontTextDraftAtRevision(no_copy, .steer, before_other.revision));
+    try t.expectError(error.StaleQueueRevision, queue.takeFrontTextDraftAtRevision(no_copy, .steer, cap));
+    {
+        queue.begin(0);
+        defer queue.finish();
+        try t.expectError(error.AgentBusy, queue.takeFrontTextDraftAtRevision(no_copy, .steer, before_other.revision));
+        try t.expectError(error.AgentBusy, queue.takeFrontTextDraftAtRevision(no_copy, .steer, fresh.revision));
+    }
+    try t.expect(!forbid_copy.has_induced_failure);
+
+    var rollback = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, queue.takeFrontTextDraftAtRevision(rollback.allocator(), .steer, fresh.revision));
+    try t.expect(rollback.has_induced_failure);
+    try t.expectEqualDeep(state_before, queue.inspect(null).?);
+    try t.expectEqual(bytes_before, queue.bytes);
+    try t.expectEqual(old_owned_address, @intFromPtr(queue.steering.pending.items[0].text.ptr));
+    try t.expectEqualStrings("oldest plain", queue.steering.pending.items[0].text);
+    try t.expectEqualStrings("second plain", queue.steering.pending.items[1].text);
+
+    const first = (try queue.takeFrontTextDraftAtRevision(a, .steer, fresh.revision)) orelse return error.MissingReviewedDraft;
+    defer a.free(first);
+    try t.expectEqualStrings("oldest plain", first);
+    try t.expect(@intFromPtr(first.ptr) != old_owned_address);
+    try t.expectEqual(bytes_before - first.len, queue.bytes);
+    const remaining = try queue.previewPendingLane(.steer, 1);
+    try t.expectEqual(fresh.revision + 1, remaining.revision);
+    try t.expectEqual(@as(usize, 1), remaining.count);
+    try t.expectEqualStrings("second plain", queue.steering.pending.items[0].text);
+    try t.expectError(error.StaleQueueRevision, queue.takeFrontTextDraftAtRevision(no_copy, .steer, fresh.revision));
+
+    // An identical-looking replacement is still a different pending head.
+    try t.expectEqual(@as(usize, 1), queue.discardPendingLane(.steer));
+    try queue.push(.steer, "second plain", false);
+    const replacement = try queue.previewPendingLane(.steer, 1);
+    try t.expectEqual(remaining.revision + 2, replacement.revision);
+    try t.expectEqual(remaining.count, replacement.count);
+    try t.expectEqualDeep(remaining.kinds, replacement.kinds);
+    try t.expectError(error.StaleQueueRevision, queue.takeFrontTextDraftAtRevision(no_copy, .steer, remaining.revision));
+
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var picture: media.Builder = .{};
+    try picture.add(scratch.allocator(), "GIF89a0000");
+    try t.expectEqual(@as(usize, 1), queue.discardPendingLane(.steer));
+    try queue.pushInput(.steer, "", picture.items.items, false);
+    try queue.pushInput(.steer, "mixed", picture.items.items, false);
+    try queue.push(.steer, "last comparable", false);
+    try queue.push(.steer, "only legacy at cap", false);
+    const pictured = try queue.previewPendingLane(.steer, 3);
+    try t.expectEqual(@as(?PendingDraftKind, .attachment_only), pictured.kinds[0]);
+    try t.expectEqual(@as(?PendingDraftKind, .text_with_attachments), pictured.kinds[1]);
+    try t.expectEqual(@as(?PendingDraftKind, .text_only), pictured.kinds[2]);
+    const pictured_bytes = queue.bytes;
+    try t.expectError(error.StaleQueueRevision, queue.takeFrontTextDraftAtRevision(no_copy, .steer, replacement.revision));
+    try t.expectError(error.PendingDraftHasAttachments, queue.takeFrontTextDraftAtRevision(no_copy, .steer, pictured.revision));
+    try t.expectEqualDeep(pictured, try queue.previewPendingLane(.steer, 3));
+    try t.expectEqual(pictured_bytes, queue.bytes);
+    const held = blk: {
+        queue.begin(0);
+        defer queue.finish();
+        break :blk (try queue.pop(false)) orelse return error.MissingClaimedFixture;
+    };
+    defer held.deinit();
+    const held_images = held.items[0].images.ptr;
+    const mixed = try queue.previewPendingLane(.steer, 3);
+    const mixed_bytes = queue.bytes;
+    try t.expectEqual(@as(?PendingDraftKind, .text_with_attachments), mixed.kinds[0]);
+    try t.expectError(error.PendingDraftHasAttachments, queue.takeFrontTextDraftAtRevision(no_copy, .steer, mixed.revision));
+    try t.expectEqualDeep(mixed, try queue.previewPendingLane(.steer, 3));
+    try t.expectEqual(mixed_bytes, queue.bytes);
+    {
+        queue.begin(0);
+        defer queue.finish();
+        const claimed_mixed = (try queue.pop(false)) orelse return error.MissingClaimedFixture;
+        defer claimed_mixed.deinit();
+        try t.expectEqualStrings("mixed", claimed_mixed.items[0].text);
+    }
+
+    // A successful take can reach saturation; subsequent checked takes fail.
+    queue.mu.lockUncancelable(t.io);
+    queue.revision = cap - 1;
+    queue.mu.unlock(t.io);
+    const last = try queue.previewPendingLane(.steer, 1);
+    const final_comparable = (try queue.takeFrontTextDraftAtRevision(a, .steer, last.revision)) orelse return error.MissingReviewedDraft;
+    defer a.free(final_comparable);
+    try t.expectEqualStrings("last comparable", final_comparable);
+    const saturated = try queue.previewPendingLane(.steer, 1);
+    try t.expectEqual(@as(u64, cap), saturated.revision);
+    const saturated_bytes = queue.bytes;
+    {
+        queue.begin(0);
+        defer queue.finish();
+        try t.expectError(error.AgentBusy, queue.takeFrontTextDraftAtRevision(no_copy, .steer, saturated.revision));
+    }
+    try t.expectError(error.QueueRevisionSaturated, queue.takeFrontTextDraftAtRevision(no_copy, .steer, saturated.revision));
+    try t.expectError(error.QueueRevisionSaturated, queue.takeFrontTextDraftAtRevision(no_copy, .steer, last.revision));
+    try t.expectEqualDeep(saturated, try queue.previewPendingLane(.steer, 1));
+    try t.expectEqual(saturated_bytes, queue.bytes);
+    const legacy = (try queue.takeFrontTextDraft(a, .steer)) orelse return error.MissingLegacyDraft;
+    defer a.free(legacy);
+    try t.expectEqualStrings("only legacy at cap", legacy);
+    try t.expect(try queue.takeFrontTextDraft(no_copy, .steer) == null);
+    try t.expectError(error.QueueRevisionSaturated, queue.takeFrontTextDraftAtRevision(no_copy, .steer, saturated.revision));
+    try t.expect(!forbid_copy.has_induced_failure);
+    try t.expectEqualStrings("oldest plain", first);
+    try t.expectEqual(@as(usize, 1), held.items.len);
+    try t.expect(held.items[0].images.ptr == held_images);
+    try t.expectEqual(@as(usize, 2), queue.count());
+    try t.expectEqual(@as(usize, "other first".len + "other second".len), queue.bytes);
+    try t.expectEqualStrings("other first", queue.follow.pending.items[0].text);
+    try t.expectEqualStrings("other second", queue.follow.pending.items[1].text);
 }
 
 test "queue versions capture only real changes and copy ordered text without ownership leaks" {
