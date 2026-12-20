@@ -16,6 +16,7 @@ pub const cases = .{
     .{ "test_mcp_opted_tool_exposure_projects_only_validated_loopback_inventory", exposureView },
     .{ "test_mcp_resource_summary_is_explicit_bounded_and_redacted", countedResources },
     .{ "test_mcp_resource_summary_rejects_duplicate_items_without_partial_stdout", duplicateResources },
+    .{ "test_mcp_stateless_resource_read_requires_one_admitted_text_result", statelessResourceRead },
     .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
 } ++ @import("sdk_mcp_templates.zig").cases;
 
@@ -389,6 +390,175 @@ fn duplicateResources(ctx: *Case) !void {
     try eql("", out.stdout);
     try hide(out, "NO-PREVIEW");
     try expect((try endpoint.finish()).len == 4);
+}
+
+const read_urn = "urn:fixture:note.v1";
+const read_boot: Endpoint.Reply = .{ .body =
+    \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"fixture","version":"1"}}}
+};
+const read_notify: Endpoint.Reply = .{ .status = 202, .body = "" };
+const read_found: Endpoint.Reply = .{ .body =
+    \\{"jsonrpc":"2.0","id":10,"result":{"resources":[{"uri":"urn:fixture:note.v1","name":"OWNED_INVENTORY_MARKER"}]}}
+};
+const read_first_page: Endpoint.Reply = .{ .body =
+    \\{"jsonrpc":"2.0","id":10,"result":{"resources":[{"uri":"urn:fixture:note.v1","name":"OWNED_INVENTORY_MARKER"}],"nextCursor":"OWNED_READ_CURSOR"}}
+};
+
+const ResourceReadStep = struct { method: []const u8, id: ?u16 = null };
+const read_steps = [_]ResourceReadStep{
+    .{ .method = "initialize", .id = 1 },
+    .{ .method = "notifications/initialized" },
+    .{ .method = "resources/list", .id = 10 },
+};
+const read_step: ResourceReadStep = .{ .method = "resources/read", .id = 26 };
+const read_page_two: ResourceReadStep = .{ .method = "resources/list", .id = 11 };
+
+fn expectResourceReadSteps(receipts: anytype, steps: []const ResourceReadStep) !void {
+    try expect(receipts.len == steps.len);
+    for (receipts, steps) |receipt, step| {
+        try eql("/mcp", receipt.target);
+        try eql(step.method, try text(receipt.body, "method"));
+        try expect(receipt.header("Authorization") == null and receipt.header("Mcp-Session-Id") == null);
+        try not(receipt.bytes, "RESOURCE_READ_FAKE_KEY");
+        if (step.id) |id| {
+            try expect((try Case.number(receipt.body, "id")) == id);
+        } else {
+            try expect(receipt.body == .object and receipt.body.object.get("id") == null);
+        }
+        if (Case.eql(step.method, "resources/read")) {
+            const params = try field(receipt.body, "params");
+            try expect(params == .object and params.object.count() == 1);
+            try eql(read_urn, try text(params, "uri"));
+        }
+    }
+}
+
+fn callResourceRead(ctx: *Case, config: []const u8, endpoint: []const u8, success: bool) !@import("process.zig").Output {
+    return ctx.pi(&.{
+        "mcp", "list", "--config", config, "--probe", "demo", "--port", try number(endpoint), "--json", "--read-resource", read_urn,
+    }, .{ .mock = false, .success = success });
+}
+
+fn resourceReadArgumentRefusals(ctx: *Case) !void {
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+    const port = try number(base);
+    const before = [_][]const u8{ "mcp", "list", "--config", "not-opened-for-read.json", "--probe", "demo", "--port", port };
+    for ([_][]const u8{ "file:///fixture", "http://127.0.0.1:1024/mcp", "./fixture", "urn:fixture:note*" }) |uri| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ &before, &.{ "--json", "--read-resource", uri } });
+        const out = try ctx.pi(args, .{ .mock = false, .success = false });
+        try eql("", out.stdout);
+        try has(out.stderr, "InvalidMcpResourceUri");
+        try hide(out, uri);
+    }
+    for ([_]struct { flags: []const []const u8, tag: []const u8 }{
+        .{ .flags = &.{ "--read-resource", read_urn }, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--json", "--tool-exposure", "--read-resource", read_urn }, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--json", "--read-resource", read_urn, "--tool-exposure" }, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--json", "--read-resource", read_urn, "--read-resource", read_urn }, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--json", "--read-resource", read_urn, "--resource-summary" }, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--json", "--read-resource", read_urn, "--project-config", "unopened-overlay.json" }, .tag = "McpProbeDisabled" },
+        .{ .flags = &.{ "--json", "--read-resource", read_urn, "--offline" }, .tag = "McpProbeDisabled" },
+    }) |scenario| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ &before, scenario.flags });
+        const out = try ctx.pi(args, .{ .mock = false, .success = false });
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+    }
+    try expect((try endpoint.finish()).len == 0);
+}
+
+fn statelessResourceRead(ctx: *Case) !void {
+    try ctx.env.put("PI_API_KEY", "RESOURCE_READ_FAKE_KEY");
+    try resourceReadArgumentRefusals(ctx);
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{
+        read_boot,
+        read_notify,
+        read_first_page,
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[{\"uri\":\"urn:fixture:other\",\"name\":\"OTHER_INVENTORY_MARKER\"}]}}" },
+        .{ .body =
+        \\{"jsonrpc":"2.0","id":26,"result":{"contents":[{"uri":"urn:fixture:note.v1","mimeType":"text/plain","text":"Fictional caf\u00e9.\nSecond line.","_meta":{"note":"READ_METADATA_MARKER"}}]}}
+        },
+    });
+    defer endpoint.destroy();
+    try request(ctx, "read-admitted.json", base);
+    const out = try callResourceRead(ctx, "read-admitted.json", base, true);
+    try eql("", out.stderr);
+    const view = try ctx.parse(out.stdout);
+    try expect(view == .object and view.object.count() == 1);
+    try eql("Fictional caf\u{e9}.\nSecond line.", try text(view, "text"));
+    for ([_][]const u8{ read_urn, base, "OWNED_INVENTORY_MARKER", "OTHER_INVENTORY_MARKER", "OWNED_READ_CURSOR", "READ_METADATA_MARKER", "RESOURCE_READ_FAKE_KEY" }) |marker| try hide(out, marker);
+    const receipts = try endpoint.finish();
+    const expected = read_steps ++ [_]ResourceReadStep{ read_page_two, read_step };
+    try expectResourceReadSteps(receipts, &expected);
+    try eql("OWNED_READ_CURSOR", try text(try field(receipts[3].body, "params"), "cursor"));
+    try resourceReadInventoryRefusals(ctx);
+    try resourceReadResponseRefusals(ctx);
+}
+
+fn resourceReadInventoryRefusals(ctx: *Case) !void {
+    const no_resources: Endpoint.Reply = .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}" };
+    const requires_session: Endpoint.Reply = .{ .extra_headers = "Mcp-Session-Id: SESSION_DO_NOT_ACCEPT\r\n", .body = read_boot.body };
+    const absent: Endpoint.Reply = .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"resources\":[{\"uri\":\"urn:fixture:Note.v1\",\"name\":\"different literal\"}]}}" };
+    const duplicate: Endpoint.Reply = .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[{\"uri\":\"urn:fixture:note.v1\",\"name\":\"duplicate literal\"}]}}" };
+    const replayed_cursor: Endpoint.Reply = .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[],\"nextCursor\":\"OWNED_READ_CURSOR\"}}" };
+    const paged_steps = read_steps ++ [_]ResourceReadStep{read_page_two};
+    for ([_]struct { replies: []const Endpoint.Reply, steps: []const ResourceReadStep, tag: []const u8 }{
+        .{ .replies = &.{requires_session}, .steps = read_steps[0..1], .tag = "McpResourceSessionNotPermitted" },
+        .{ .replies = &.{ no_resources, read_notify }, .steps = read_steps[0..2], .tag = "McpResourceNotListed" },
+        .{ .replies = &.{ read_boot, read_notify, absent }, .steps = &read_steps, .tag = "McpResourceNotListed" },
+        .{ .replies = &.{ read_boot, read_notify, read_first_page, duplicate }, .steps = &paged_steps, .tag = "DuplicateMcpResource" },
+        .{ .replies = &.{ read_boot, read_notify, read_first_page, replayed_cursor }, .steps = &paged_steps, .tag = "InvalidMcpCursor" },
+    }, 0..) |scenario, index| {
+        var endpoint: Endpoint = undefined;
+        const base = try endpoint.create(ctx, scenario.replies);
+        defer endpoint.destroy();
+        const path = try std.fmt.allocPrint(ctx.a, "read-inventory-refusal-{d}.json", .{index});
+        try request(ctx, path, base);
+        const out = try callResourceRead(ctx, path, base, false);
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+        try hide(out, read_urn);
+        try expectResourceReadSteps(try endpoint.finish(), scenario.steps);
+    }
+}
+
+fn resourceReadResponseRefusals(ctx: *Case) !void {
+    const oversize = try ctx.a.alloc(u8, 64 * 1024 + 1);
+    @memset(oversize, 'a');
+    const large = try std.mem.concat(ctx.a, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":{\"contents\":[{\"uri\":\"" ++ read_urn ++ "\",\"mimeType\":\"text/plain\",\"text\":\"",
+        oversize,
+        "\"}]}}",
+    });
+    const content = "{\"uri\":\"" ++ read_urn ++ "\",\"mimeType\":\"text/plain\",\"text\":\"NON_OUTPUT_MARKER\"}";
+    const response_prefix = "{\"jsonrpc\":\"2.0\",\"id\":26,\"result\":{\"contents\":[";
+    const response_tail = "]}}";
+    const good = response_prefix ++ content ++ response_tail;
+    const expected = read_steps ++ [_]ResourceReadStep{read_step};
+    for ([_]struct { reply: Endpoint.Reply, tag: []const u8 }{
+        .{ .reply = .{ .body = response_prefix ++ "{\"uri\":\"urn:fixture:other\",\"mimeType\":\"text/plain\",\"text\":\"NON_OUTPUT_MARKER\"}" ++ response_tail }, .tag = "InvalidMcpResourceRead" },
+        .{ .reply = .{ .body = response_prefix ++ "{\"uri\":\"" ++ read_urn ++ "\",\"mimeType\":\"text/plain\",\"text\":\"NON_OUTPUT_MARKER\",\"blob\":\"Tk9ORQ==\"}" ++ response_tail }, .tag = "InvalidMcpResourceRead" },
+        .{ .reply = .{ .body = response_prefix ++ content ++ "," ++ content ++ response_tail }, .tag = "InvalidMcpResourceRead" },
+        .{ .reply = .{ .body = response_prefix ++ "{\"uri\":\"" ++ read_urn ++ "\",\"mimeType\":\"text/html\",\"text\":\"NON_OUTPUT_MARKER\"}" ++ response_tail }, .tag = "InvalidMcpResourceRead" },
+        .{ .reply = .{ .body = large }, .tag = "McpResourceTextTooLarge" },
+        .{ .reply = .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"contents\":[" ++ content ++ response_tail }, .tag = "InvalidMcpResponse" },
+        .{ .reply = .{ .status = 307, .extra_headers = "Location: /fixture-must-not-follow\r\n", .body = "" }, .tag = "InvalidMcpResponse" },
+        .{ .reply = .{ .extra_headers = "Mcp-Session-Id: SESSION_DO_NOT_ACCEPT\r\n", .body = good }, .tag = "McpResourceSessionNotPermitted" },
+    }, 0..) |scenario, index| {
+        var endpoint: Endpoint = undefined;
+        const base = try endpoint.create(ctx, &.{ read_boot, read_notify, read_found, scenario.reply });
+        defer endpoint.destroy();
+        const path = try std.fmt.allocPrint(ctx.a, "read-content-refusal-{d}.json", .{index});
+        try request(ctx, path, base);
+        const out = try callResourceRead(ctx, path, base, false);
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+        for ([_][]const u8{ read_urn, "NON_OUTPUT_MARKER", "SESSION_DO_NOT_ACCEPT" }) |marker| try hide(out, marker);
+        try expectResourceReadSteps(try endpoint.finish(), &expected);
+    }
 }
 
 fn refused(ctx: *Case) !void {
