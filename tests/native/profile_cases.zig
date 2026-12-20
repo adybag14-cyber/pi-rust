@@ -42,6 +42,7 @@ pub const cases = .{
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
     .{ "test_local_package_resource_inventory_inspects_only_the_named_category", listResourceCategory },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
+    .{ "test_explicit_owned_prompt_file_refuses_reserved_stem", explicitOwnedPromptFileStem },
 };
 
 fn quietStartup(ctx: *Case) !void {
@@ -174,6 +175,67 @@ fn configuredResourceDirectories(ctx: *Case) !void {
 
     const disabled = try ctx.rpc(commands, &.{ "--no-session", "--approve", "--no-skills", "--no-prompt-templates" });
     try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(disabled[0]), "commands"));
+}
+
+fn explicitOwnedPromptFileStem(ctx: *Case) !void {
+    const cwd_name = "owned-single-prompt";
+    const fixture_files = [_]struct { name: []const u8, body: []const u8 }{
+        .{ .name = "ordinary-note.md", .body = "plain fictional prompt" },
+        .{ .name = "reload.md", .body = "fictional body in a reserved prompt file" },
+        .{ .name = "help.md", .body = "\xff" },
+    };
+    for (fixture_files) |fixture_file| {
+        const case_path = try std.fs.path.join(ctx.a, &.{ cwd_name, fixture_file.name });
+        try ctx.write(case_path, fixture_file.body);
+    }
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.answers(&.{});
+    const base = [_][]const u8{
+        "--no-session", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve", "--mode", "rpc",
+    };
+    const ordinary = try ctx.pi(&(base ++ [_][]const u8{
+        "--prompt-template", "./ordinary-note.md", "--prompt-template", "ordinary-note.md",
+    }), .{ .cwd = cwd_name, .input = commands });
+    const response_rows = try ctx.jsonLines(ordinary.stdout);
+    try std.testing.expectEqual(@as(usize, 1), response_rows.len);
+    const listed = (try field(try Case.data(response_rows[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try eql("ordinary-note", try text(listed[0], "name"));
+    try eql("temporary", try text(try field(listed[0], "sourceInfo"), "scope"));
+
+    const declined = [_]struct { path: []const u8, expected: []const u8, unwanted: []const u8 }{
+        .{ .path = "./reload.md", .expected = "NoResourcesAtPath", .unwanted = "InvalidMarkdown" },
+        .{ .path = "./help.md", .expected = "InvalidMarkdown", .unwanted = "NoResourcesAtPath" },
+    };
+    for (declined) |attempt| {
+        const refusal = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", attempt.path }), .{
+            .cwd = cwd_name,
+            .input = commands,
+            .success = false,
+        });
+        try expect(refusal.term == .exited and refusal.term.exited == 1);
+        try eql("", refusal.stdout);
+        try has(refusal.stderr, attempt.expected);
+        try not(refusal.stderr, attempt.unwanted);
+    }
+
+    const case_dir = try ctx.dir.openDir(ctx.io, cwd_name, .{ .follow_symlinks = false, .iterate = true });
+    defer case_dir.close(ctx.io);
+    var entries = case_dir.iterate();
+    var entry_count: usize = 0;
+    while (try entries.next(ctx.io)) |entry| {
+        try expect(entry.kind == .file);
+        for (fixture_files) |fixture_file| {
+            if (std.mem.eql(u8, entry.name, fixture_file.name)) break;
+        } else return error.UnexpectedOwnedPromptFixtureEntry;
+        entry_count += 1;
+    }
+    try std.testing.expectEqual(fixture_files.len, entry_count);
+    for (fixture_files) |fixture_file| {
+        const case_path = try std.fs.path.join(ctx.a, &.{ cwd_name, fixture_file.name });
+        try eql(fixture_file.body, try ctx.read(case_path));
+    }
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn explicitResourceKinds(ctx: *Case) !void {
