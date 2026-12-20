@@ -278,6 +278,7 @@ jobs:
           zig test -OReleaseSafe -j2 src/root.zig \
             --test-filter 'standalone migration JSON validation rejects mixed or write forms' \
             --test-filter 'explicit unprojected export entry requires the strict named archive route' \
+            --test-filter 'RPC tree neighborhood omits structural kinds before charging presentation bytes' \
             --cache-dir "$node_proof_cache/archive-migration-acceptance" --global-cache-dir "$node_proof_cache/global" 2>&1
           printf '%s\n' 'Archive migration JSON selected graph complete'
           for source in src/coding_agent/rpc.zig tests/native/persist_cases.zig; do
