@@ -28,6 +28,9 @@ pub const cases = .{
     .{ "test_pi_json_settles_each_started_prompt_after_its_agent_end", jsonSettled },
     .{ "test_pi_json_settles_a_started_failure_but_never_a_rejected_prompt", jsonSettledFailure },
     .{ "test_pi_wire_final_failure_reports_no_retry_in_rpc_and_json", finalFailureRetryShape },
+    .{ "test_chat_output_cutoff_reports_only_explicit_text_length_without_success", chatOutputCutoff },
+    .{ "test_pi_compact_text_lifecycle_marks_observed_segments_only", scopedTextLifecycles },
+    .{ "test_compact_chat_cutoff_and_lifecycle_share_the_existing_close", compactCutoffLifecycle },
     .{ "test_pi_wire_observes_admitted_first_request_retry_in_rpc_and_json", retryAttemptWire },
     .{ "test_pi_wire_observes_admitted_later_tool_retry_in_rpc_and_json", laterToolRetryWire },
     .{ "test_chat_stream_releases_text_before_server_finishes", releasesEarly },
@@ -428,6 +431,158 @@ fn finalFailureRetryShape(ctx: *Case) !void {
     try expect(!(try ctx.exists("sessions")));
 }
 
+const TextMarkerFixture = struct {
+    prompt_phase: usize,
+    kind: []const u8,
+    reason: ?[]const u8 = null,
+};
+
+fn textLifecycleMarker(row: Json) !?Json {
+    if (!Case.eql("message_update", try text(row, "type"))) return null;
+    const marker = try field(row, "assistantMessageEvent");
+    const kind = try text(marker, "type");
+    return if (Case.eql(kind, "start") or Case.eql(kind, "done") or Case.eql(kind, "error")) marker else null;
+}
+
+fn expectTextLifecycleOrder(rows: []const Json, targets: []const TextMarkerFixture, failures: []const ?[]const u8) !void {
+    var phase: usize = 0;
+    var matched: usize = 0;
+    for (rows, 0..) |row, frame_i| {
+        if (try textLifecycleMarker(row)) |marker| {
+            try expect(matched < targets.len);
+            const goal = targets[matched];
+            try expect(goal.prompt_phase == phase);
+            try eql(goal.kind, try text(marker, "type"));
+            try expect(row.object.count() == 2 and frame_i > 0);
+            const preceding = rows[frame_i - 1];
+            if (goal.reason) |reason| {
+                try expect(marker.object.count() == 2);
+                try eql(reason, try text(marker, "reason"));
+                try eql("message_end", try text(preceding, "type"));
+                const message = try field(preceding, "message");
+                try eql("assistant", try text(message, "role"));
+                try eql(reason, try text(message, "stopReason"));
+            } else {
+                try expect(marker.object.count() == 1 and !marker.object.contains("reason"));
+                try eql("message_update", try text(preceding, "type"));
+                const delta = try field(preceding, "assistantMessageEvent");
+                try eql("text_delta", try text(delta, "type"));
+                try expect((try text(delta, "delta")).len > 0);
+            }
+            matched += 1;
+        }
+        if (Case.eql("agent_settled", try text(row, "type"))) {
+            try expect(phase < failures.len and frame_i > 0);
+            try expectSettled(row);
+            const ending = rows[frame_i - 1];
+            try eql("agent_end", try text(ending, "type"));
+            try expect(!try truth(ending, "willRetry"));
+            if (failures[phase]) |expected_error| {
+                try eql(expected_error, try text(ending, "error"));
+            } else try expect(!ending.object.contains("error"));
+            phase += 1;
+        }
+    }
+    try expect(matched == targets.len and phase == failures.len);
+}
+
+fn scopedTextLifecycles(ctx: *Case) !void {
+    const denied_call = .{.{ .id = "fixture-tool", .name = "read", .arguments = .{ .path = "not-read-by-fixture.txt" } }};
+    const continued_mock = .{
+        .chunks = .{ "fictional ", "continuation" },
+        .expect = .{ .roles = .{ "assistant", "tool" }, .last_is_error = true, .last_tool_call_id = "fixture-tool", .last_contains = "tool disabled: read" },
+    };
+    const mock_steps = .{
+        .{ .failure = "rate_limit", .expect = .{ .last_contains = "fictional pre-delta question" } },
+        .{ .chunks = .{ "fictional ", "complete" }, .expect = .{ .last_contains = "fictional success question" } },
+        .{ .chunks = .{"fictional abandoned fragment"}, .failure = "unavailable", .expect = .{ .last_contains = "fictional partial question" } },
+        .{ .chunks = .{"fictional tool preamble"}, .tool_calls = denied_call, .expect = .{ .last_contains = "fictional tool question" } },
+        continued_mock,
+    };
+    const input =
+        \\{"type":"prompt","id":"pre","message":"fictional pre-delta question"}
+        \\{"type":"prompt","id":"complete","message":"fictional success question"}
+        \\{"type":"prompt","id":"partial","message":"fictional partial question"}
+        \\{"type":"prompt","id":"continued","message":"fictional tool question"}
+        \\
+    ;
+    const plain_flags: []const []const u8 = &.{ "--no-session", "--no-tools", "--no-mcp", "--stream", "--retries", "0", "--pi-wire-deltas", "--rpc-settled-events" };
+    const opted_flags = try std.mem.concat(ctx.a, []const u8, &.{ plain_flags, &.{"--pi-text-lifecycle-events"} });
+    try ctx.answersValue(mock_steps);
+    const observed = try ctx.rpc(input, opted_flags);
+    const responses = try ctx.pick(observed, "type", "response");
+    try expect(responses.len == 4);
+    for (responses, [_][]const u8{ "pre", "complete", "partial", "continued" }) |row, key| {
+        try eql(key, try text(row, "id"));
+        try eql("started", try text(try Case.data(row), "disposition"));
+    }
+    const targets = [_]TextMarkerFixture{
+        .{ .prompt_phase = 1, .kind = "start" },
+        .{ .prompt_phase = 1, .kind = "done", .reason = "stop" },
+        .{ .prompt_phase = 2, .kind = "start" },
+        .{ .prompt_phase = 2, .kind = "error", .reason = "error" },
+        .{ .prompt_phase = 3, .kind = "start" },
+        .{ .prompt_phase = 3, .kind = "done", .reason = "toolUse" },
+        .{ .prompt_phase = 3, .kind = "start" },
+        .{ .prompt_phase = 3, .kind = "done", .reason = "stop" },
+    };
+    const failures = [_]?[]const u8{ "ProviderRateLimited", null, "ProviderUnavailable", null };
+    try expectTextLifecycleOrder(observed, &targets, &failures);
+    try expect((try ctx.pick(observed, "type", "agent_start")).len == 4);
+    try expect((try ctx.pick(observed, "type", "agent_end")).len == 4);
+    try expect((try ctx.pick(observed, "type", "auto_retry_start")).len == 0);
+    const tool_start = try index(observed, 0, "tool_execution_start");
+    const tool_end = try index(observed, tool_start + 1, "tool_execution_end");
+    try expect(try truth(observed[tool_end], "isError"));
+    try eql("fixture-tool", try text(observed[tool_end], "toolCallId"));
+    try expect(tool_start > 0);
+    const before_tool = (try textLifecycleMarker(observed[tool_start - 1])) orelse return error.ExpectedToolTextMarker;
+    try eql("toolUse", try text(before_tool, "reason"));
+    var after_tool: usize = 0;
+    for (observed[tool_end + 1 ..]) |row| {
+        if (try textLifecycleMarker(row) != null) after_tool += 1;
+    }
+    try expect(after_tool == 2);
+
+    try ctx.answersValue(mock_steps);
+    const legacy = try ctx.rpc(input, plain_flags);
+    try expectTextLifecycleOrder(legacy, &.{}, &failures);
+    var plain_pos: usize = 0;
+    for (observed) |row| {
+        if (try textLifecycleMarker(row) != null) continue;
+        try expect(plain_pos < legacy.len);
+        const shape = try text(row, "type");
+        try eql(shape, try text(legacy[plain_pos], "type"));
+        if (Case.eql(shape, "message_update")) {
+            try eql(try text(try field(row, "assistantMessageEvent"), "type"), try text(try field(legacy[plain_pos], "assistantMessageEvent"), "type"));
+        }
+        plain_pos += 1;
+    }
+    try expect(plain_pos == legacy.len);
+
+    // Pi JSON exercises an accepted tool-only message without a real text
+    // delta; only its existing, fictional continuation gains text markers.
+    try ctx.answersValue(.{ .{ .content = "", .tool_calls = denied_call }, continued_mock });
+    const json_capture = try ctx.pi(&.{
+        "--mode", "json", "--event-format", "pi", "--stream", "--pi-wire-deltas",
+        "--pi-text-lifecycle-events", "--json-settled-events", "--no-session", "--no-tools", "--no-mcp", "-p", "fictional JSON continuation",
+    }, .{});
+    const json_frames = try ctx.jsonLines(json_capture.stdout);
+    try expect(json_frames.len != 0);
+    try eql("session", try text(json_frames[0], "type"));
+    try expectTextLifecycleOrder(json_frames, &.{
+        .{ .prompt_phase = 0, .kind = "start" },
+        .{ .prompt_phase = 0, .kind = "done", .reason = "stop" },
+    }, &.{null});
+    const json_tool_end = try index(json_frames, 0, "tool_execution_end");
+    for (json_frames[0..json_tool_end]) |row| try expect(try textLifecycleMarker(row) == null);
+    try expect(!(try ctx.exists("not-read-by-fixture.txt")));
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    const missing_gate = try ctx.pi(&.{ "--mode", "rpc", "--stream", "--pi-text-lifecycle-events" }, .{ .success = false });
+    try has(missing_gate.stderr, "ExpectedPiTextLifecycleStream");
+}
+
 fn retryAttemptWire(ctx: *Case) !void {
     const scenarios = [_]struct { chunks: []const []const u8, retries: []const u8, recovers: bool }{
         .{ .chunks = &.{}, .retries = "1", .recovers = true },
@@ -691,6 +846,224 @@ fn epochMillis(stamp: []const u8) !i64 {
 
 fn leap(y: u16) bool {
     return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0);
+}
+
+fn chatOutputCutoff(ctx: *Case) !void {
+    const collected_length =
+        \\{"choices":[{"index":0,"message":{"role":"assistant","content":"fictional cutoff \u03bb"},"finish_reason":"length"}]}
+    ;
+    const collected_refusal =
+        \\{"choices":[{"index":0,"message":{"role":"assistant","content":"fictional withheld","refusal":"fictional refusal"},"finish_reason":"length"}]}
+    ;
+    const collected_no_index =
+        \\{"choices":[{"message":{"role":"assistant","content":"fictional unconfirmed choice"},"finish_reason":"length"}]}
+    ;
+    const too_large = try ctx.a.alloc(u8, 64 * 1024 + 1);
+    @memset(too_large, 'x');
+    const collected_large = try std.mem.concat(ctx.a, u8, &.{
+        "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
+        too_large,
+        "\"},\"finish_reason\":\"length\"}]}",
+    });
+    const prompt_text = "fictional cutoff prompt";
+    const archive = "new-cutoff-must-not-exist.jsonl";
+    const existing = "existing-cutoff-archive.jsonl";
+    const original =
+        \\{"type":"header","id":"cutoff-original","cwd":".","tipId":"answer"}
+        \\{"type":"message","id":"question","parentId":null,"role":"user","content":"fictional old question"}
+        \\{"type":"message","id":"answer","parentId":"question","role":"assistant","content":"fictional completed answer"}
+        \\
+    ;
+    try ctx.write(existing, original);
+    const collected = [_]struct { body: []const u8, enabled: bool = true, stdout: []const u8 = "", source: ?[]const u8 = null }{
+        .{ .body = collected_length, .stdout = "fictional cutoff \u{03bb}\n" },
+        .{ .body = collected_length, .stdout = "fictional cutoff \u{03bb}\n", .source = existing },
+        .{ .body = collected_length, .enabled = false },
+        .{ .body = collected_refusal },
+        .{ .body = collected_no_index },
+        .{ .body = collected_large },
+    };
+
+    const first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fictional \"},\"finish_reason\":null}]}\n\n";
+    const next = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"prefix\"},\"finish_reason\":null}]}\n\n";
+    const length = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+    const hidden = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"fictional private reasoning\"},\"finish_reason\":null}]}\n\n";
+    const tool = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"not-a-call\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"fictional incomplete arguments\"}}]},\"finish_reason\":null}]}\n\n";
+    const stopped = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n";
+    const streamed = [_]struct {
+        body: []const u8,
+        enabled: bool = true,
+        reason: []const u8 = "error",
+        terminal_error: []const u8 = "OutputTruncated",
+        prefix: []const u8 = "fictional prefix",
+    }{
+        .{ .body = first ++ next ++ length, .reason = "length" },
+        .{ .body = first ++ next ++ length, .enabled = false },
+        .{ .body = first ++ hidden ++ next ++ length },
+        .{ .body = first ++ tool ++ next ++ length },
+        .{ .body = length, .prefix = "" },
+        .{ .body = first ++ next, .terminal_error = "IncompleteStream" },
+        .{ .body = first ++ next ++ stopped, .terminal_error = "ProviderStopped" },
+    };
+    var replies: [collected.len + streamed.len]Endpoint.Reply = undefined;
+    for (collected, replies[0..collected.len]) |item, *reply| reply.* = .{ .body = item.body };
+    for (streamed, replies[collected.len..]) |item, *reply| reply.* = .{ .content_type = "text/event-stream", .body = item.body };
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &replies);
+    defer endpoint.destroy();
+
+    const flag: []const []const u8 = &.{"--report-output-cutoff"};
+    for (collected) |item| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{
+            &.{ "--api", "openai-completions", "--no-tools", "--no-mcp", "--retries", "2", "--session", item.source orelse archive, "-p", prompt_text },
+            if (item.enabled) flag else &.{},
+        });
+        const result = try ctx.pi(try opts(ctx, url, args), .{ .mock = false, .success = false });
+        try expect(result.term == .exited and result.term.exited == 1);
+        try eql(item.stdout, result.stdout);
+        try Case.expectLine(result.stderr, "pi: OutputTruncated");
+        try expect(std.mem.trimEnd(u8, result.stderr, "\r\n").len == "pi: OutputTruncated".len);
+        try expect(!try ctx.exists(archive));
+    }
+
+    for (streamed) |item| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{
+            &.{ "--api", "openai-completions", "--no-tools", "--no-mcp", "--retries", "2", "--mode", "json", "--event-format", "pi", "--stream", "--pi-wire-deltas", "--json-settled-events", "--session", archive, prompt_text },
+            if (item.enabled) flag else &.{},
+        });
+        const result = try ctx.pi(try opts(ctx, url, args), .{ .mock = false, .success = false });
+        try expect(result.term == .exited and result.term.exited == 1);
+        const diagnostic = try std.fmt.allocPrint(ctx.a, "pi: {s}", .{item.terminal_error});
+        try Case.expectLine(result.stderr, diagnostic);
+        try expect(std.mem.trimEnd(u8, result.stderr, "\r\n").len == diagnostic.len);
+        try not(result.stdout, "fictional private reasoning");
+        try not(result.stdout, "fictional incomplete arguments");
+        try not(result.stdout, "not-a-call");
+        const rows = try ctx.jsonLines(result.stdout);
+        const ends = try messagesFor(ctx, rows, "message_end", "assistant");
+        try expect(ends.len == 1);
+        try eql(item.reason, try text(ends[0], "stopReason"));
+        try eql(item.terminal_error, try text(ends[0], "errorMessage"));
+        try expect(try Case.count(ends[0], "content") == 0);
+        const turn_end = try index(rows, 0, "turn_end");
+        const final_error = try index(rows, turn_end + 1, "error");
+        const agent_end = try index(rows, final_error + 1, "agent_end");
+        const settled_at = try index(rows, agent_end + 1, "agent_settled");
+        try expect(Case.jsonEqual(ends[0], try field(rows[turn_end], "message")));
+        try eql(item.terminal_error, try text(rows[final_error], "error"));
+        try eql(item.terminal_error, try text(rows[agent_end], "error"));
+        try expect(!try truth(rows[agent_end], "willRetry"));
+        try expect(settled_at + 1 == rows.len and !try truth(rows[settled_at], "aborted"));
+        for ([_][]const u8{ "agent_end", "agent_settled" }) |tag|
+            try expect((try ctx.pick(rows, "type", tag)).len == 1);
+        for ([_][]const u8{ "auto_retry_start", "tool_execution_start", "tool_execution_end" }) |tag|
+            try expect((try ctx.pick(rows, "type", tag)).len == 0);
+        var visible: std.ArrayList(u8) = .empty;
+        const updates = try framesBefore(ctx, rows, try index(rows, 0, "turn_end"), false);
+        for (updates) |update| {
+            const tag = try text(update, "type");
+            if (Case.eql(tag, "text_delta")) {
+                try visible.appendSlice(ctx.a, try text(update, "delta"));
+            } else try eql("text_start", tag);
+        }
+        try eql(item.prefix, visible.items);
+        try expect(updates.len == @as(usize, if (item.prefix.len == 0) 0 else 3));
+        try expect(!try ctx.exists(archive));
+    }
+
+    const not_chat = try ctx.pi(try opts(ctx, url, &.{
+        "--api", "openai-responses", "--report-output-cutoff", "--no-tools", "--no-mcp", "-p", prompt_text,
+    }), .{ .mock = false, .success = false });
+    try expect(not_chat.term == .exited and not_chat.term.exited == 1);
+    try eql("", not_chat.stdout);
+    try Case.expectLine(not_chat.stderr, "pi: ExpectedChatOutputCutoff");
+    const exchanges = try endpoint.finish();
+    try expect(exchanges.len == replies.len);
+    for (exchanges) |exchange| try eql("/chat/completions", exchange.target);
+    try expect(!try ctx.exists(archive));
+    try eql(original, try ctx.read(existing));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn compactCutoffLifecycle(ctx: *Case) !void {
+    const prefix_a = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fictional \"}}]}\n\n";
+    const prefix_b = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"prefix\"}}]}\n\n";
+    const last = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+    const partial = prefix_a ++ prefix_b ++ last;
+    const modes = [_]struct {
+        flags: []const []const u8,
+        body: []const u8 = partial,
+        reason: []const u8,
+        marked: bool = false,
+        has_text: bool = true,
+    }{
+        .{ .flags = &.{}, .reason = "error" },
+        .{ .flags = &.{"--pi-text-lifecycle-events"}, .reason = "error", .marked = true },
+        .{ .flags = &.{"--report-output-cutoff"}, .reason = "length" },
+        .{ .flags = &.{ "--pi-text-lifecycle-events", "--report-output-cutoff" }, .reason = "length", .marked = true },
+        .{ .flags = &.{ "--pi-text-lifecycle-events", "--report-output-cutoff" }, .body = last, .reason = "error", .has_text = false },
+    };
+    var replies: [modes.len]Endpoint.Reply = undefined;
+    for (modes, &replies) |item, *reply| reply.* = .{ .content_type = "text/event-stream", .body = item.body };
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &replies);
+    defer endpoint.destroy();
+
+    const archive = "missing-combined-cutoff-session.jsonl";
+    for (modes) |item| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{
+            &.{ "--api", "openai-completions", "--no-tools", "--no-mcp", "--retries", "2", "--mode", "json", "--event-format", "pi", "--stream", "--pi-wire-deltas", "--json-settled-events", "--session", archive, "fictional joint cutoff question" },
+            item.flags,
+        });
+        const result = try ctx.pi(try opts(ctx, url, args), .{ .mock = false, .success = false });
+        try expect(result.term == .exited and result.term.exited == 1);
+        try eql("pi: OutputTruncated", std.mem.trimEnd(u8, result.stderr, "\r\n"));
+
+        const rows = try ctx.jsonLines(result.stdout);
+        const starts = try messagesFor(ctx, rows, "message_start", "assistant");
+        const ends = try messagesFor(ctx, rows, "message_end", "assistant");
+        try expect(starts.len == 1 and ends.len == 1);
+        try eql(item.reason, try text(ends[0], "stopReason"));
+        try eql("OutputTruncated", try text(ends[0], "errorMessage"));
+        try expect(try Case.count(ends[0], "content") == 0);
+
+        const want = [_]TextMarkerFixture{
+            .{ .prompt_phase = 0, .kind = "start" },
+            .{ .prompt_phase = 0, .kind = "error", .reason = item.reason },
+        };
+        const expected_markers: []const TextMarkerFixture = if (item.marked) &want else &.{};
+        try expectTextLifecycleOrder(rows, expected_markers, &.{"OutputTruncated"});
+
+        const closing_turn = try index(rows, 0, "turn_end");
+        const distance: usize = if (item.marked) 2 else 1;
+        try expect(closing_turn >= distance and closing_turn + 4 == rows.len);
+        try eql("message_end", try text(rows[closing_turn - distance], "type"));
+        try expect(Case.jsonEqual(ends[0], try field(rows[closing_turn - distance], "message")));
+        try expect(Case.jsonEqual(ends[0], try field(rows[closing_turn], "message")));
+        try eql("error", try text(rows[closing_turn + 1], "type"));
+        try eql("OutputTruncated", try text(rows[closing_turn + 1], "error"));
+        try eql("agent_end", try text(rows[closing_turn + 2], "type"));
+        try eql("agent_settled", try text(rows[closing_turn + 3], "type"));
+        try expect(!try truth(rows[closing_turn + 3], "aborted"));
+
+        var seen: std.ArrayList(u8) = .empty;
+        var delta_count: usize = 0;
+        for (try framesBefore(ctx, rows, closing_turn, false)) |frame| {
+            if (Case.eql(try text(frame, "type"), "text_delta")) {
+                try seen.appendSlice(ctx.a, try text(frame, "delta"));
+                delta_count += 1;
+            }
+        }
+        try eql(if (item.has_text) "fictional prefix" else "", seen.items);
+        try expect(delta_count == @as(usize, if (item.has_text) 2 else 0));
+        for ([_][]const u8{ "auto_retry_start", "auto_retry_end", "tool_execution_start" }) |tag|
+            try expect((try ctx.pick(rows, "type", tag)).len == 0);
+        try expect(!try ctx.exists(archive));
+    }
+    const exchanges = try endpoint.finish();
+    try expect(exchanges.len == replies.len);
+    for (exchanges) |exchange| try eql("/chat/completions", exchange.target);
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn releasesEarly(ctx: *Case) !void {

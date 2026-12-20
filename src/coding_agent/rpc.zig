@@ -484,6 +484,8 @@ pub const Server = struct {
     queue_reporter: QueueReporter = .{},
     tool_call_deltas: bool = false,
     wire_deltas: bool = false,
+    text_lifecycle_events: bool = false,
+    output_cutoff: ?*const ai.wire.ChatOutputCutoff = null,
     retry_attempt_events: bool = false,
     all_request_retry_events: bool = false,
     shell_phase: std.atomic.Value(ShellPhase) = .init(.idle),
@@ -1452,6 +1454,8 @@ pub const Server = struct {
             .own_messages = self.live.agent_cfg.auto_compact and self.live.agent_cfg.compaction.window() != null,
             .tool_call_deltas = self.tool_call_deltas,
             .wire_deltas = self.wire_deltas,
+            .text_lifecycle_events = self.text_lifecycle_events and self.wire_deltas and self.live.agent_cfg.stream,
+            .output_cutoff = self.output_cutoff,
             .retry = observation,
             .arena = arena,
             .io = io,
@@ -1507,7 +1511,10 @@ const Events = struct {
     stream_enabled: bool = false,
     tool_call_deltas: bool = false,
     wire_deltas: bool = false,
+    output_cutoff: ?*const ai.wire.ChatOutputCutoff = null,
     streaming: bool = false,
+    text_lifecycle_events: bool = false,
+    text_lifecycle_open: bool = false,
     retry: ?*RetryObservation = null,
     api: []const u8,
     provider: []const u8,
@@ -1614,6 +1621,25 @@ const Events = struct {
         }
     }
 
+    const TextLifecycleKind = enum { start, done, @"error" };
+
+    fn emitTextLifecycle(self: *const Events, kind: TextLifecycleKind, reason: ?session.StopReason) !void {
+        return send(self.io, .{
+            .type = "message_update",
+            .assistantMessageEvent = .{ .type = kind, .reason = reason },
+        });
+    }
+
+    fn finishTextLifecycle(self: *Events, reason: session.StopReason) !void {
+        if (!self.text_lifecycle_open) return;
+        const kind: TextLifecycleKind = switch (reason) {
+            .stop, .toolUse => .done,
+            .length, .aborted, .@"error" => .@"error",
+        };
+        try self.emitTextLifecycle(kind, reason);
+        self.text_lifecycle_open = false;
+    }
+
     /// Pi clients may use either the cumulative message or incremental delta.
     /// Send the first chunks immediately. After the first 256 bytes, grow
     /// successive snapshots geometrically to bound total wire amplification.
@@ -1631,6 +1657,12 @@ const Events = struct {
             .partial = msg,
         }, null);
         self.sent = text.len;
+        // Prove the first nonempty delta reached the existing wire before
+        // observing a text segment. Empty callbacks do not count.
+        if (self.text_lifecycle_events and !self.text_lifecycle_open) {
+            try self.emitTextLifecycle(.start, null);
+            self.text_lifecycle_open = true;
+        }
     }
 
     fn accept(ctx: ?*anyopaque, event: agent.AgentEvent) void {
@@ -1746,10 +1778,18 @@ const Events = struct {
             return;
         }
         const interrupted = cause == error.Aborted or cause == error.RetryCancelled;
+        // Only the exact observed request can close as length. Keep the
+        // deltas already sent, but do not flush or replay a buffered prefix.
+        const cutoff = if (self.output_cutoff) |receipt|
+            cause == error.OutputTruncated and self.wire_deltas and self.streaming and self.sent != 0 and
+                self.partial.items.len == receipt.streamed_bytes and self.sent <= receipt.streamed_bytes
+        else
+            false;
+        const reason: session.StopReason = if (cutoff) .length else if (interrupted) .aborted else .@"error";
         const msg = .{
             .role = "assistant",
             .content = [_]Block{},
-            .stopReason = if (interrupted) "aborted" else "error",
+            .stopReason = @tagName(reason),
             .errorMessage = @errorName(cause),
             .api = self.api,
             .model = self.model,
@@ -1758,6 +1798,7 @@ const Events = struct {
         };
         if (!self.streaming) try send(self.io, .{ .type = "message_start", .message = msg });
         try send(self.io, .{ .type = "message_end", .message = msg });
+        if (self.streaming) try self.finishTextLifecycle(reason);
         try send(self.io, .{ .type = "turn_end", .message = msg, .toolResults = [_]Message{} });
         self.streaming = false;
     }
@@ -1862,6 +1903,12 @@ const Events = struct {
             try self.tools(message, e.tool_calls_json.?.len + e.content.len, started);
         } else if (!started) try send(self.io, .{ .type = "message_start", .message = message });
         try send(self.io, .{ .type = "message_end", .message = message });
+        if (started and self.text_lifecycle_open) {
+            if (e.stopReason()) |reason| {
+                if (!e.is_error or reason.failure()) try self.finishTextLifecycle(reason);
+            }
+            self.text_lifecycle_open = false;
+        }
     }
 };
 

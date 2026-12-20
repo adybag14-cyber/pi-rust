@@ -32,3 +32,10 @@ tests/native/terminal_cases.zig text eol=lf
 src/coding_agent/queue_profile.zig text eol=lf
 src/coding_agent/rpc.zig text eol=lf
 tests/native/live_cases.zig text eol=lf
+
+# Keep committed bytes for scoped Chat transport checks.
+src/ai/openai.zig text eol=lf
+src/ai/sse.zig text eol=lf
+src/ai/wire.zig text eol=lf
+src/coding_agent/args.zig text eol=lf
+tests/native/stream_cases.zig text eol=lf

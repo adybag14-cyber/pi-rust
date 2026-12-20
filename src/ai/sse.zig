@@ -21,6 +21,7 @@ pub const Config = struct {
     model: []const u8 = "",
     turn: usize = 0,
     chat_terminal_usage_at_eof: bool = false,
+    output_cutoff: ?*ai.wire.ChatOutputCutoff = null,
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -83,6 +84,7 @@ const Decoder = struct {
     stopped: bool = false,
     finished: bool = false,
     chat_terminal_usage_seen: bool = false,
+    cutoff_text_only: bool = true,
     final_response: ?ai.ModelResponse = null,
     message_started: bool = false,
     block: ?enum { visible, tool, other } = null,
@@ -115,8 +117,10 @@ const Decoder = struct {
         if (self.stopped or choices.len != 1) return error.InvalidStream;
         const first = choices[0];
         if (get(first, "index") != null and try index(first) != 0) return error.InvalidStreamIndex;
+        if (self.cfg.output_cutoff != null and !ai.wire.chatChoiceZero(first)) self.cutoff_text_only = false;
         if (get(first, "delta")) |d| {
             try ai.wire.checkRole(d, "assistant");
+            if (self.cfg.output_cutoff != null and !ai.wire.plainChatCutoffPayload(d)) self.cutoff_text_only = false;
             if (get(d, "refusal")) |v| if (v != .null) {
                 self.refused = true;
             };
@@ -141,7 +145,14 @@ const Decoder = struct {
         }
         if (get(first, "finish_reason")) |v| {
             if (v == .null) return;
-            try ai.wire.checkFinish(.chat, v, self.calls.items.len);
+            ai.wire.checkFinish(.chat, v, self.calls.items.len) catch |err| {
+                if (self.cfg.output_cutoff) |receipt| {
+                    if (err == error.OutputTruncated and self.cutoff_text_only and !self.refused and
+                        self.calls.items.len == 0 and ai.wire.chatLengthMarker(first))
+                        receipt.streamed_bytes = self.out.text.items.len;
+                }
+                return err;
+            };
             if (self.refused and self.calls.items.len > 0) return error.ProviderStopped;
             self.stopped = true;
         }

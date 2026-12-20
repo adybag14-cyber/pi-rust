@@ -93,6 +93,8 @@ pub const Args = struct {
     stream: bool = false,
     tool_call_deltas: bool = false,
     pi_wire_deltas: bool = false,
+    pi_text_lifecycle_events: bool = false,
+    report_output_cutoff: bool = false,
     pi_retry_attempt_events: bool = false,
     pi_all_request_retry_events: bool = false,
     rpc_async: bool = false,
@@ -504,6 +506,10 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.tool_call_deltas = true;
         } else if (std.mem.eql(u8, arg, "--pi-wire-deltas")) {
             result.pi_wire_deltas = true;
+        } else if (std.mem.eql(u8, arg, "--pi-text-lifecycle-events")) {
+            result.pi_text_lifecycle_events = true;
+        } else if (std.mem.eql(u8, arg, "--report-output-cutoff")) {
+            result.report_output_cutoff = true;
         } else if (std.mem.eql(u8, arg, "--pi-retry-attempt-events")) {
             result.pi_retry_attempt_events = true;
         } else if (std.mem.eql(u8, arg, "--pi-all-request-retry-events")) {
@@ -559,6 +565,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.event_format != null and result.mode != .json) return error.ExpectedJsonMode;
     if ((result.tool_call_deltas or result.pi_wire_deltas) and (!result.stream or (result.mode != .rpc and result.event_format != .pi)))
         return error.ExpectedPiStream;
+    if (result.pi_text_lifecycle_events and !result.pi_wire_deltas) return error.ExpectedPiTextLifecycleStream;
     if ((result.rpc_async or result.rpc_shell or result.rpc_state_events or result.rpc_settled_events or result.rpc_queue_events) and result.mode != .rpc) return error.ExpectedRpcMode;
     if (result.json_settled_events and (result.mode != .json or result.event_format != .pi or
         result.list_models or result.list_sessions or result.search_sessions != null or result.session_previews or result.resume_session)) return error.ExpectedPiJsonPrompt;
@@ -759,6 +766,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --stream                   Incremental provider text (SSE)
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --pi-wire-deltas           Omit cumulative message snapshots from RPC/Pi stream updates
+        \\  --pi-text-lifecycle-events Add bounded text-segment markers on compact Pi streams
+        \\  --report-output-cutoff    Preserve bounded Chat text on a proven cutoff (still a failure)
         \\  --pi-retry-attempt-events  Observe admitted first-request retries (Pi wire and settlement required)
         \\  --pi-all-request-retry-events
         \\                            Also observe later admitted retries; requires --pi-retry-attempt-events
