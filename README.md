@@ -8,6 +8,8 @@ See the [14 December integration report](docs/pi-zig-integration-20261214.md), [
 
 ## Build and try it offline
 
+For a container with no host mounts or provider access, see the [native Linux offline image](docs/containerization-native.md).
+
 ```sh
 zig version                          # 0.16.0
 zig build
