@@ -2144,10 +2144,7 @@ pub const Store = struct {
         // branch. Never fall through to directory, ID or prefix discovery.
         if (!std.mem.endsWith(u8, name, ".jsonl") or std.mem.indexOfAny(u8, name, "\x00\r\n") != null)
             return error.GuardedSwitchRequiresExactPath;
-        if (self.path == null or self.session.foreign_source) return error.GuardedSwitchRequiresNativeSource;
-        if (self.session.dirty) return error.GuardedSwitchDirtySource;
-        if (!self.exists and (self.session.entries.items.len != 0 or self.session.name.len != 0 or
-            self.session.parent_session != null or self.session.tip_id != null)) return error.GuardedSwitchRequiresNativeSource;
+        try self.requireGuardedSwitchSource();
 
         const gpa = self.session.gpa;
         var loaded = try Session.load(gpa, io, name);
@@ -2156,11 +2153,46 @@ pub const Store = struct {
         const path = try gpa.dupe(u8, name);
         errdefer gpa.free(path);
         const candidate: Store = .{ .session = loaded, .dir = self.dir, .path = path, .exists = true };
+        _ = try self.adoptGuardedWithoutSave(io, candidate, false);
+    }
+
+    /// Use the exact same native-ID/project lookup as the SDK's ordinary
+    /// switch, then adopt a clean, current saved target without any writes.
+    pub fn resumeIdWithoutSave(self: *Store, io: Io, cwd: []const u8, id: []const u8) !bool {
+        try validateSessionId(id);
+        try self.requireGuardedSwitchSource();
+        var candidate = try Store.open(self.session.gpa, io, cwd, self.dir, .{ .session_id = id });
+        errdefer candidate.deinit();
+        if (!candidate.exists) return error.SelectedSessionNotFound;
+        const replaced = try self.adoptGuardedWithoutSave(io, candidate, true);
+        if (!replaced) candidate.deinit();
+        return replaced;
+    }
+
+    fn requireGuardedSwitchSource(self: *const Store) !void {
+        if (self.path == null or self.session.foreign_source) return error.GuardedSwitchRequiresNativeSource;
+        if (self.session.dirty) return error.GuardedSwitchDirtySource;
+        if (!self.exists and (self.session.entries.items.len != 0 or self.session.name.len != 0 or
+            self.session.parent_session != null or self.session.tip_id != null)) return error.GuardedSwitchRequiresNativeSource;
+    }
+
+    fn adoptGuardedWithoutSave(self: *Store, io: Io, candidate: Store, keep_identical: bool) !bool {
         // Both checks are optimistic. No writer, generated destination, or
         // fallible work follows them; publish the admitted selection in memory.
         try self.ensureCurrent(io);
         try candidate.ensureCurrent(io);
-        self.swap(candidate.session, path, candidate.exists);
+        if (keep_identical and self.exists and candidate.exists and self.session.saved_hash != null and
+            std.meta.eql(self.session.saved_hash, candidate.session.saved_hash) and
+            std.mem.eql(u8, self.session.id, candidate.session.id))
+        {
+            if (self.path) |old_path| {
+                if (candidate.path) |new_path| {
+                    if (std.mem.eql(u8, old_path, new_path)) return false;
+                }
+            }
+        }
+        self.swap(candidate.session, candidate.path, candidate.exists);
+        return true;
     }
 
     /// Use the exact selected file without re-resolving its name as an ID.
@@ -2403,6 +2435,54 @@ pub const Store = struct {
         self.* = undefined;
     }
 };
+
+test "guarded no-save selection refuses a stale staged target without swapping or writing" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+
+    var live = try Store.open(a, t.io, dir, dir, .{ .session_id = "guarded-source" });
+    defer live.deinit();
+    _ = try live.session.appendMessage(null, "user", "fictional source", null, null);
+    try live.save(t.io);
+    var writer = try Store.open(a, t.io, dir, dir, .{ .session_id = "guarded-target" });
+    defer writer.deinit();
+    const first = try writer.session.appendMessage(null, "user", "fictional target", null, null);
+    try writer.save(t.io);
+
+    var candidate = try Store.open(a, t.io, dir, dir, .{ .session_id = "guarded-target" });
+    var owns_candidate = true;
+    defer if (owns_candidate) candidate.deinit();
+    try t.expect(candidate.exists);
+    try live.requireGuardedSwitchSource();
+    _ = try writer.session.appendMessage(first, "assistant", "new separately saved target", null, null);
+    try writer.save(t.io);
+    const old = try live.session.toJsonl(a);
+    defer a.free(old);
+    const target_bytes = try Session.readBytes(a, t.io, writer.path.?);
+    defer a.free(target_bytes);
+
+    if (live.adoptGuardedWithoutSave(t.io, candidate, true)) |swapped| {
+        if (swapped) owns_candidate = false;
+        return error.ExpectedStaleTargetRefusal;
+    } else |err| {
+        try t.expect(err == error.SessionChanged);
+    }
+    const after = try live.session.toJsonl(a);
+    defer a.free(after);
+    const source_bytes = try Session.readBytes(a, t.io, live.path.?);
+    defer a.free(source_bytes);
+    const target_after = try Session.readBytes(a, t.io, writer.path.?);
+    defer a.free(target_after);
+    try t.expectEqualStrings("guarded-source", live.session.id);
+    try t.expectEqualStrings("m1", live.session.lastEntryId().?);
+    try t.expectEqualStrings(old, after);
+    try t.expectEqualStrings(old, source_bytes);
+    try t.expectEqualStrings(target_bytes, target_after);
+}
 
 test "session save then load roundtrip" {
     const gpa = std.testing.allocator;

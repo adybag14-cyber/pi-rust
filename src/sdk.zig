@@ -65,6 +65,8 @@ pub fn projectContextUsageEvidence(value: ?agent.budget.Usage) ContextUsageEvide
     };
 }
 
+pub const FirstPromptCompactionForecast = agent.loop.FirstPromptCompactionForecast;
+
 pub const Transcript = agent.transcript.Snapshot;
 pub const SearchOptions = agent.discovery.Options;
 pub const Edit = @import("agent/files.zig").Edit;
@@ -1757,6 +1759,14 @@ pub const AgentSession = struct {
         return self.config.contextUsage(self.gpa, &self.store.session);
     }
 
+    /// Preview the existing first-prompt local compaction decision for a
+    /// host-supplied token estimate. No text, IDs, requests or writes; the
+    /// forecast does not reserve capacity or predict post-tool compaction.
+    pub fn forecastAutomaticCompaction(self: *const AgentSession, pending_tokens_estimate: usize) !FirstPromptCompactionForecast {
+        if (self.running) return error.AgentBusy;
+        return self.config.forecastFirstCompaction(self.gpa, &self.store.session, pending_tokens_estimate);
+    }
+
     /// This copy reports recorded evidence only; get a separate typed
     /// contextUsage if a local planning projection is useful.
     pub fn usageEvidence(self: *const AgentSession) !SessionUsageEvidence {
@@ -2452,6 +2462,23 @@ pub const AgentSession = struct {
         }
     }
 
+    /// Explicitly select an already saved native ID without saving either
+    /// session or discarding unsaved work. False means the same fresh file.
+    pub fn switchSessionWithoutSaving(self: *AgentSession, id: []const u8) !bool {
+        try self.ensureSwitchable();
+        if (self.store.path == null) return error.PersistenceDisabled;
+        const changed = !std.mem.eql(u8, self.store.session.id, id);
+        const replaced = try self.store.resumeIdWithoutSave(self.io, self.cwd, id);
+        if (replaced) {
+            if (changed) {
+                self.observeCommitted(.switched);
+            } else {
+                self.history_selection_stamp = null;
+            }
+        }
+        return replaced;
+    }
+
     /// Switch to a copy with a generated ID. This never calls the model
     /// or follows paths in the archive. A persistent session saves the
     /// selected history in its configured directory. Future turns send
@@ -2708,6 +2735,255 @@ test "embedded session can abort a delta, recover and reopen a named directory" 
     defer result.deinit(gpa);
     try std.testing.expectEqualStrings("resumed", result.final_text);
     try std.testing.expectEqual(4, (try session.stats()).totalMessages);
+}
+
+test "SDK switches only to an exact current saved native session without saving on refusal" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mark = struct {
+        changes: usize = 0,
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+        fn committed(context: ?*anyopaque, event: NativeSessionChange) void {
+            const marks: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .switched) marks.changes += 1;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var marks: Mark = .{};
+    var failure = t.FailingAllocator.init(a, .{});
+    const own: Options = .{
+        .client = mock.client(),
+        .directory = dir,
+        .cwd = dir,
+        .id = "guarded-source",
+        .native_extension = .{
+            .id = "restore.fixture",
+            .manifest = "{\"id\":\"restore.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = &marks,
+            .receive = Mark.lifecycle,
+            .observe_session = Mark.committed,
+        },
+    };
+    var live = try createAgentSession(failure.allocator(), t.io, own);
+    defer live.deinit();
+    try live.sendCustomMessage(.{ .custom_type = "seed", .content = "original selected row", .display = false });
+    const source_path = try a.dupe(u8, live.store.path.?);
+    defer a.free(source_path);
+    const source_file = try Io.Dir.cwd().readFileAlloc(t.io, source_path, a, .limited(16 * 1024));
+    defer a.free(source_file);
+
+    var target = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .directory = dir,
+        .cwd = dir,
+        .id = "target.jsonl",
+    });
+    defer target.deinit();
+    try target.sendCustomMessage(.{ .custom_type = "seed", .content = "exact target row", .display = false });
+    const target_file = try Io.Dir.cwd().readFileAlloc(t.io, target.store.path.?, a, .limited(16 * 1024));
+    defer a.free(target_file);
+
+    var other_project = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .directory = dir,
+        .cwd = "different-fictional-project",
+        .id = "other-project",
+    });
+    defer other_project.deinit();
+    try other_project.sendCustomMessage(.{ .custom_type = "seed", .content = "separate project", .display = false });
+
+    const raw_header = try std.json.Stringify.valueAlloc(a, .{
+        .type = "session",
+        .version = 3,
+        .id = "foreign-archive",
+        .cwd = dir,
+        .timestamp = "2026-01-01T00:00:00.000Z",
+    }, .{});
+    defer a.free(raw_header);
+    const foreign_bytes = try std.fmt.allocPrint(a, "{s}\n", .{raw_header});
+    defer a.free(foreign_bytes);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "foreign.jsonl", .data = foreign_bytes });
+
+    live.store.session.entries.items[0].continuation = try failure.allocator().dupe(u8, "fictional in-memory marker");
+    const marker = live.store.session.entries.items[0].continuation.?.ptr;
+    try t.expect(!(try live.switchSessionWithoutSaving("guarded-source")));
+    try t.expect(live.store.session.entries.items[0].continuation.?.ptr == marker);
+    try t.expectEqual(@as(usize, 0), marks.changes);
+    {
+        live.running = true;
+        defer {
+            live.running = false;
+        }
+        live.queue.begin(1);
+        defer live.queue.finish();
+        try live.followUp("fictional pending input");
+        try t.expectError(error.AgentBusy, live.switchSessionWithoutSaving("target.jsonl"));
+    }
+    try t.expectError(error.PendingMessages, live.switchSessionWithoutSaving("target.jsonl"));
+    try live.clearQueue();
+    try t.expectError(error.InvalidSessionId, live.switchSessionWithoutSaving("../target.jsonl"));
+    try t.expectError(error.SelectedSessionNotFound, live.switchSessionWithoutSaving("target"));
+    try t.expectError(error.SessionProjectMismatch, live.switchSessionWithoutSaving("other-project"));
+    try t.expectError(error.ForeignSessionIdNeedsFork, live.switchSessionWithoutSaving("foreign-archive"));
+    {
+        const restore = failure.fail_index;
+        failure.fail_index = failure.alloc_index;
+        defer failure.fail_index = restore;
+        try t.expectError(error.OutOfMemory, live.switchSessionWithoutSaving("target.jsonl"));
+    }
+    try t.expect(failure.has_induced_failure);
+    try t.expectEqualStrings("guarded-source", live.state().session_id);
+    try t.expectEqualStrings("m1", live.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 0), marks.changes);
+    const untouched_source = try Io.Dir.cwd().readFileAlloc(t.io, source_path, a, .limited(16 * 1024));
+    defer a.free(untouched_source);
+    try t.expectEqualStrings(source_file, untouched_source);
+
+    var stale = try createAgentSession(a, t.io, own);
+    defer stale.deinit();
+    {
+        var update = try createAgentSession(a, t.io, own);
+        defer update.deinit();
+        try update.sendCustomMessage(.{ .custom_type = "advance", .content = "external fixture write", .display = true });
+    }
+    try t.expectError(error.SessionChanged, stale.switchSessionWithoutSaving("target.jsonl"));
+    try t.expectError(error.SessionChanged, stale.switchSessionWithoutSaving("guarded-source"));
+    try t.expectEqualStrings("m1", stale.state().active_leaf.?);
+
+    const current_source = try Io.Dir.cwd().readFileAlloc(t.io, source_path, a, .limited(16 * 1024));
+    defer a.free(current_source);
+    try t.expect(!std.mem.eql(u8, source_file, current_source));
+    var dirty = try createAgentSession(a, t.io, own);
+    defer dirty.deinit();
+    _ = try dirty.store.session.appendMessage("m2", "user", "unsaved recovery row", null, null);
+    const dirty_tree = try dirty.store.session.toJsonl(a);
+    defer a.free(dirty_tree);
+    try t.expectError(error.GuardedSwitchDirtySource, dirty.switchSessionWithoutSaving("target.jsonl"));
+    const dirty_after = try dirty.store.session.toJsonl(a);
+    defer a.free(dirty_after);
+    try t.expectEqualStrings(dirty_tree, dirty_after);
+    try t.expect(dirty.store.session.dirty);
+    try t.expectEqual(@as(usize, 0), marks.changes);
+
+    var clean = try createAgentSession(a, t.io, own);
+    defer clean.deinit();
+    try t.expect(try clean.switchSessionWithoutSaving("target.jsonl"));
+    try t.expectEqualStrings("target.jsonl", clean.state().session_id);
+    try t.expectEqualStrings("exact target row", clean.store.session.entry("m1").?.content);
+    try t.expect(!(try clean.switchSessionWithoutSaving("target.jsonl")));
+    try t.expectEqual(@as(usize, 1), marks.changes);
+    const source_after = try Io.Dir.cwd().readFileAlloc(t.io, source_path, a, .limited(16 * 1024));
+    defer a.free(source_after);
+    const target_after = try Io.Dir.cwd().readFileAlloc(t.io, target.store.path.?, a, .limited(16 * 1024));
+    defer a.free(target_after);
+    try t.expectEqualStrings(current_source, source_after);
+    try t.expectEqualStrings(target_file, target_after);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "SDK no-save exact-ID replacement invalidates only the replaced history owner" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mark = struct {
+        transitions: usize = 0,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn committed(ctx: ?*anyopaque, _: NativeSessionChange) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.transitions += 1;
+        }
+    };
+    const session_id = "same-public-id";
+    const alternate_name = "guarded-empty-owner-fixture.jsonl";
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var marks: Mark = .{};
+    var failure = t.FailingAllocator.init(a, .{});
+    var live = try createAgentSession(failure.allocator(), t.io, .{
+        .client = mock.client(),
+        .directory = dir,
+        .cwd = dir,
+        .id = session_id,
+        .native_extension = .{
+            .id = "history.fixture",
+            .manifest = "{\"id\":\"history.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = &marks,
+            .receive = Mark.lifecycle,
+            .observe_session = Mark.committed,
+        },
+    });
+    defer live.deinit();
+
+    const original_path = try a.dupe(u8, live.store.path.?);
+    defer a.free(original_path);
+    const original_basename = std.fs.path.basename(original_path);
+    const alternate_path = try std.fs.path.join(a, &.{ dir, alternate_name });
+    defer a.free(alternate_path);
+    try t.expect(!live.store.exists and !live.store.session.dirty);
+    try t.expect(!std.mem.eql(u8, original_basename, alternate_name));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, original_basename, .{}));
+
+    const before = try live.checkpointActiveHistory();
+    try t.expect(before.ordinal == null and before.rows_before == 0);
+    try t.expectError(error.SelectedSessionNotFound, live.switchSessionWithoutSaving(session_id));
+    try t.expectEqual(before.stamp, (try live.checkpointActiveHistory()).stamp);
+    try t.expectEqualStrings(original_path, live.store.path.?);
+
+    const supplied = try live.store.session.toJsonl(a);
+    defer a.free(supplied);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = alternate_name, .data = supplied });
+    {
+        const restore_fail_index = failure.fail_index;
+        failure.fail_index = failure.alloc_index;
+        defer failure.fail_index = restore_fail_index;
+        try t.expectError(error.OutOfMemory, live.switchSessionWithoutSaving(session_id));
+    }
+    try t.expect(failure.has_induced_failure);
+    try t.expect(!live.store.exists);
+    try t.expectEqualStrings(original_path, live.store.path.?);
+    try t.expectEqual(before.stamp, (try live.checkpointActiveHistory()).stamp);
+    {
+        var still_owned = try live.getActiveEntriesSinceCheckpoint(a, before);
+        defer still_owned.deinit();
+        try t.expectEqual(@as(usize, 0), still_owned.entries.len);
+    }
+    try t.expectEqual(@as(usize, 0), marks.transitions);
+
+    try t.expect(try live.switchSessionWithoutSaving(session_id));
+    try t.expect(live.store.exists and !live.store.session.dirty);
+    try t.expectEqualStrings(alternate_path, live.store.path.?);
+    try t.expectEqualStrings(session_id, live.state().session_id);
+    try t.expectEqual(@as(usize, 0), try live.getEntryCount());
+    try t.expect(live.state().active_leaf == null);
+    try t.expectEqual(@as(usize, 0), marks.transitions);
+    var refuse_copy = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(refuse_copy.allocator(), before));
+    try t.expect(!refuse_copy.has_induced_failure);
+
+    const after = try live.checkpointActiveHistory();
+    try t.expect(after.stamp != before.stamp);
+    try t.expect(after.ordinal == null and after.rows_before == 0);
+    try t.expect(!(try live.switchSessionWithoutSaving(session_id)));
+    try t.expectEqual(after.stamp, (try live.checkpointActiveHistory()).stamp);
+    var unchanged = try live.getActiveEntriesSinceCheckpoint(a, after);
+    defer unchanged.deinit();
+    try t.expectEqual(@as(usize, 0), unchanged.entries.len);
+    try t.expectEqual(@as(usize, 0), marks.transitions);
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, original_basename, .{}));
+    const read_back = try tmp.dir.readFileAlloc(t.io, alternate_name, a, .limited(16 * 1024));
+    defer a.free(read_back);
+    try t.expectEqualStrings(supplied, read_back);
 }
 
 test "SDK in-memory audits own IDs and model labels without opening archived paths" {
@@ -5683,6 +5959,180 @@ test "tree navigation matches independent ancestor sets across roots and sibling
         try t.expectEqual(0, leaving);
         if (cursor) |i| try t.expectEqualStrings(ids[i], plan.common_ancestor.?) else try t.expect(plan.common_ancestor == null);
     }
+}
+
+test "SDK first-prompt compaction forecast matches the guarded runtime cutoff without dispatch" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Observe = struct {
+        starts: usize = 0,
+        completions: usize = 0,
+        visible_rows: ?usize = null,
+        summary_bytes: ?usize = null,
+        first_projected_id: [24]u8 = undefined,
+        first_projected_len: ?usize = null,
+
+        fn read(raw: ?*anyopaque, event: Event) void {
+            const result: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .compaction_start => result.starts += 1,
+                .compaction_end => {
+                    result.completions += 1;
+                    if (event.compaction) |done| {
+                        result.visible_rows = done.activeMessages;
+                        result.summary_bytes = done.summary.len;
+                        if (done.firstKeptEntryId.len <= result.first_projected_id.len) {
+                            @memcpy(result.first_projected_id[0..done.firstKeptEntryId.len], done.firstKeptEntryId);
+                            result.first_projected_len = done.firstKeptEntryId.len;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        fn stopBeforeRequest(_: ?*anyopaque) !void {
+            return error.OfflineForecastFixtureStop;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "forecast-owned-branch",
+        .system = "fixture",
+        .auto_compact = true,
+        .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+    });
+    defer live.deinit();
+    const stored = &live.store.session;
+    for (0..12) |i| {
+        const detail = if (i < 9) "historical " ++ "x" ** 3200 else "recent";
+        const body = try std.fmt.allocPrint(a, "{d}:{s}", .{ i, detail });
+        defer a.free(body);
+        _ = try stored.appendMessage(stored.lastEntryId(), if ((i & 1) == 0) "user" else "assistant", body, null, null);
+    }
+    const prompt_text = "fixture before-request fence";
+    const pending = agent.budget.pendingTokens(prompt_text, 0);
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+    const before_rows = stored.entries.items.len;
+    const forecast = switch (try live.forecastAutomaticCompaction(@intCast(pending))) {
+        .would_project => |value| value,
+        else => return error.ExpectedCompactionForecast,
+    };
+    try t.expectEqual(@as(?usize, 1024), forecast.estimate.context_window);
+    try t.expectEqual(64, forecast.estimate.reserve_tokens);
+    try t.expectEqual(@as(usize, @intCast(pending)), forecast.estimate.pending_tokens);
+    try t.expect(forecast.estimate.threshold != null and forecast.estimate.recorded_anchor_tokens == null);
+    try t.expect(forecast.replaced > 1 and forecast.retained > 0 and forecast.summary_bytes > 0);
+    try t.expectEqual(before_rows, forecast.replaced + forecast.retained);
+    const active = try stored.branchEntries(a);
+    defer a.free(active);
+    const cut = forecast.first_kept_active_index orelse return error.ExpectedKeptEntry;
+    try t.expectEqual(forecast.replaced, cut);
+    const old_id = try a.dupe(u8, active[cut].id);
+    defer a.free(old_id);
+    const old_text = try a.dupe(u8, active[cut].content);
+    defer a.free(old_text);
+    const after_forecast = try stored.toJsonl(a);
+    defer a.free(after_forecast);
+    try t.expectEqualStrings(before, after_forecast);
+
+    var observed: Observe = .{};
+    live.config.before_request = Observe.stopBeforeRequest;
+    try t.expectError(error.OfflineForecastFixtureStop, live.prompt(prompt_text, .{ .context = &observed, .receive = Observe.read }));
+    try t.expectEqual(@as(usize, 1), observed.starts);
+    try t.expectEqual(@as(usize, 1), observed.completions);
+    try t.expectEqual(@as(?usize, forecast.retained + 1), observed.visible_rows);
+    try t.expectEqual(@as(?usize, forecast.summary_bytes), observed.summary_bytes);
+    try t.expectEqual(before_rows + 1 + forecast.retained, stored.entries.items.len);
+    const projected_row = &stored.entries.items[before_rows + 1];
+    try t.expect(projected_row.kind == .replay);
+    const projected_id_len = observed.first_projected_len orelse return error.ExpectedProjectedEntryId;
+    try t.expectEqualStrings(projected_row.id, observed.first_projected_id[0..projected_id_len]);
+    try t.expect(!std.mem.eql(u8, projected_row.id, old_id));
+    try t.expectEqualStrings(old_text, projected_row.content);
+    try t.expectEqualStrings(stored.entries.items[before_rows].id, projected_row.parent_id.?);
+    try t.expect(mock.index == 0 and live.store.path == null and !live.state().running);
+}
+
+test "SDK compaction forecast distinguishes active bounds, model policy and unavailable usage anchors" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fence = struct {
+        fn stop(_: ?*anyopaque) !void {
+            return error.OfflineForecastFixtureStop;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "forecast-selected-policy",
+        .compaction = .{ .context_window = 4096, .reserve_tokens = 200, .keep_recent_tokens = 400 },
+    });
+    defer live.deinit();
+    try t.expect((try live.forecastAutomaticCompaction(0)) == .disabled);
+    try t.expect((try live.forecastAutomaticCompaction(std.math.maxInt(usize))) == .pending_estimate_out_of_range);
+    try live.setAutoCompaction(true);
+    try t.expect((try live.forecastAutomaticCompaction(0)) == .insufficient_history);
+    const stored = &live.store.session;
+    _ = try stored.appendMessage(null, "user", "short root", null, null);
+    _ = try stored.appendMessage(stored.lastEntryId(), "assistant", "short answer", null, null);
+    const selected = try stored.appendMessage(stored.lastEntryId(), "user", "selected", null, null);
+    const limited_model: Model = .{
+        .client = mock.client(),
+        .provider = "fixture",
+        .api = "mock",
+        .model = "bounded",
+        .model_window = 1024,
+        .context_budget = .{ .reserve_tokens = 300 },
+    };
+    try live.setModel(limited_model);
+    const known = switch (try live.forecastAutomaticCompaction(0)) {
+        .policy_did_not_select => |estimate| estimate,
+        else => return error.ExpectedNoLocalCompaction,
+    };
+    try t.expectEqual(@as(?usize, 1024), known.context_window);
+    try t.expectEqual(300, known.reserve_tokens);
+    try t.expect(known.threshold != null and known.recorded_anchor_tokens == null);
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.forecastAutomaticCompaction(0));
+    }
+
+    const large = try a.alloc(u8, 8 * 1024 * 1024 + 1);
+    defer a.free(large);
+    @memset(large, 'x');
+    _ = try stored.appendMessage(null, "user", large, null, null);
+    const unavailable = switch (try live.forecastAutomaticCompaction(0)) {
+        .unavailable => |part| part,
+        else => return error.ExpectedBoundedForecast,
+    };
+    try t.expect(unavailable.reason == .active_source_limit and unavailable.estimate == null);
+    try live.selectLeaf(selected);
+    try t.expectEqualDeep(FirstPromptCompactionForecast{ .policy_did_not_select = known }, try live.forecastAutomaticCompaction(0));
+    const rows = stored.entries.items.len;
+    live.config.before_request = Fence.stop;
+    try t.expectError(error.OfflineForecastFixtureStop, live.prompt("short", null));
+    try t.expectEqual(rows, stored.entries.items.len);
+    try t.expectEqualStrings(selected, stored.lastEntryId().?);
+
+    var legacy = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "forecast-without-declared-window", .auto_compact = true });
+    defer legacy.deinit();
+    const plain = &legacy.store.session;
+    _ = try plain.appendMessage(null, "user", "x", null, null);
+    _ = try plain.appendMessage(plain.lastEntryId(), "assistant", "y", null, null);
+    _ = try plain.appendMessage(plain.lastEntryId(), "user", "z", null, null);
+    const no_window = switch (try legacy.forecastAutomaticCompaction(0)) {
+        .policy_did_not_select, .projection_not_admitted => |estimate| estimate,
+        .would_project => |projection| projection.estimate,
+        else => return error.ExpectedLegacyPlanningEvidence,
+    };
+    try t.expect(no_window.context_window == null and no_window.threshold == null and no_window.recorded_anchor_tokens == null);
+    try t.expect(mock.index == 0 and live.store.path == null and legacy.store.path == null);
 }
 
 test "context usage evidence never upgrades estimates or stale anchors" {
