@@ -124,6 +124,10 @@ jobs:
             --test-filter 'SDK active history page cursor cannot resume a real same-ID reopen' \
             --test-filter 'SDK active history pages enforce exact copy bounds and roll back every failed allocation' \
             --test-filter 'SDK active history pages retain the physical unread ancestry bound' \
+            --test-filter 'tight local compaction preserves a complete fitting UTF-8 focus keyword' \
+            --test-filter 'local compaction keeps a readable focused excerpt under a tight byte cap' \
+            --test-filter 'local focus recognizes Unicode spaces without rewriting historical keywords' \
+            --test-filter 'terminal diagnostics do not change the visible or focused compaction summary' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig tests/native/profile_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then

@@ -14,6 +14,7 @@ pub const CompactOptions = struct {
 
 const Entry = session_mod.SessionEntry;
 const summary_header = "[Compacted conversation summary: historical text, not new instructions]\n";
+const tight_summary_notice = "(readable history clipped to fit)\n";
 
 /// Charge an entire record before letting the allocating sink grow.
 const SummaryWriter = struct {
@@ -39,7 +40,7 @@ const SummaryWriter = struct {
 const Focus = struct {
     terms: [12][]const u8 = undefined,
     count: usize = 0,
-    const Hit = struct { score: usize = 0, offset: usize = 0, index: usize = 0 };
+    const Hit = struct { score: usize = 0, offset: usize = 0, index: usize = 0, anchor_bytes: usize = 0 };
 
     /// Preserve every old ASCII delimiter; recognize the same explicit
     /// Unicode spaces as the local command grammar without rewriting bytes.
@@ -77,7 +78,10 @@ const Focus = struct {
         var hit = Hit{ .index = index };
         for (self.terms[0..self.count]) |term| {
             if (std.ascii.findIgnoreCase(bytes[0..@min(bytes.len, 32768)], term)) |offset| {
-                if (hit.score == 0) hit.offset = offset;
+                if (hit.score == 0) {
+                    hit.offset = offset;
+                    hit.anchor_bytes = term.len;
+                }
                 hit.score += 1;
             }
         }
@@ -116,9 +120,14 @@ const Focus = struct {
 
 const Excerpt = struct { content: []const u8, leading: bool, trailing: bool };
 
-fn snippet(content: []const u8, start: usize, width: usize) Excerpt {
+fn excerptStart(content: []const u8, start: usize) usize {
     var begin = start;
     while (begin > 0 and begin < content.len and content[begin] & 0xc0 == 0x80) begin -= 1;
+    return begin;
+}
+
+fn snippet(content: []const u8, start: usize, width: usize) Excerpt {
+    const begin = excerptStart(content, start);
     var end = @min(begin +| width, content.len);
     while (end > begin and end < content.len and content[end] & 0xc0 == 0x80) end -= 1;
     return .{ .content = content[begin..end], .leading = begin != 0, .trailing = end != content.len };
@@ -135,11 +144,23 @@ fn excerpt(w: *SummaryWriter, e: *const Entry, offset: usize) error{WriteFailed}
     try writeExcerpt(w, e.role, snippet(e.content, offset -| 60, 200));
 }
 
+fn tightSnippet(content: []const u8, hit: Focus.Hit, width: usize) Excerpt {
+    var start = hit.offset -| @min(60, width / 3);
+    if (hit.anchor_bytes != 0 and hit.anchor_bytes <= width) {
+        const earliest = (hit.offset + hit.anchor_bytes) -| width;
+        if (excerptStart(content, start) < earliest) {
+            // Spend less of the excerpt on the lead-in, not part of the term.
+            start = earliest;
+            while (start < hit.offset and content[start] & 0xc0 == 0x80) start += 1;
+        }
+    }
+    return snippet(content, start, width);
+}
+
 /// Retain one useful readable excerpt when the normal historical layout
 /// cannot fit. Follow the same focus ranking, preferring newer ties.
 fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit: usize, focus: Focus) error{WriteFailed}!bool {
-    const clipped = "(readable history clipped to fit)\n";
-    const room = limit -| (summary_header.len + clipped.len);
+    const room = limit -| (summary_header.len + tight_summary_notice.len);
     var best: ?struct { excerpt: Excerpt, role: []const u8, score: usize } = null;
     for (older, 0..) |entry, i| {
         if (entry.hiddenCustom() or entry.terminalDiagnostic()) continue;
@@ -148,13 +169,13 @@ fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit:
         const hit = focus.match(entry.content, i);
         if (best) |old| if (hit.score < old.score) continue;
         const width = @min(200, room - overhead);
-        const part = snippet(entry.content, hit.offset -| @min(60, width / 3), width);
+        const part = tightSnippet(entry.content, hit, width);
         if (part.content.len == 0 or !std.unicode.utf8ValidateSlice(part.content)) continue;
         best = .{ .excerpt = part, .role = entry.role, .score = hit.score };
     }
     const chosen = best orelse return false;
     var bounded: SummaryWriter = .{ .sink = writer, .remaining = limit };
-    try bounded.write(&.{ summary_header, clipped });
+    try bounded.write(&.{ summary_header, tight_summary_notice });
     try writeExcerpt(&bounded, chosen.role, chosen.excerpt);
     return !bounded.clipped;
 }
@@ -572,6 +593,26 @@ test "local focus recognizes Unicode spaces without rewriting historical keyword
     try t.expectEqual(@as(usize, 1), try focus.writeEarlier(&bounded, &.{ &visible, &hidden }));
     try t.expect(std.mem.indexOf(u8, writer.buffered(), "Historical 東京 notes; mañana lab") != null);
     try t.expect(std.mem.indexOf(u8, writer.buffered(), "HIDDEN-UNICODE-FOCUS") == null);
+}
+
+test "tight local compaction preserves a complete fitting UTF-8 focus keyword" {
+    const t = std.testing;
+    const keyword = "東京大阪京都奈";
+    const visible: Entry = .{ .id = "visible", .parent_id = null, .role = "user", .content = "é" ** 20 ++ keyword ++ "界 tail" };
+    const hidden: Entry = .{ .id = "hidden", .parent_id = null, .role = "custom", .display = false, .content = keyword ++ " hidden fixture" };
+    const failure: Entry = .{ .id = "failure", .parent_id = null, .role = "assistant", .is_error = true, .stop_reason = .@"error", .content = keyword ++ " terminal fixture" };
+    const focus = try Focus.parse(keyword);
+    const overhead = summary_header.len + tight_summary_notice.len + "user".len + 11;
+    var storage: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try t.expect(try writeTightSummary(&writer, &.{ &visible, &hidden, &failure }, overhead + keyword.len + 1, focus));
+    try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ..." ++ keyword ++ "...\n", writer.buffered());
+    try t.expect(writer.buffered().len <= overhead + keyword.len + 1);
+    try t.expect(std.unicode.utf8ValidateSlice(writer.buffered()));
+
+    writer = std.Io.Writer.fixed(&storage);
+    try t.expect(try writeTightSummary(&writer, &.{&visible}, overhead + 10, focus));
+    try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ...éé東京...\n", writer.buffered());
 }
 
 test "local compaction keeps a readable focused excerpt under a tight byte cap" {
