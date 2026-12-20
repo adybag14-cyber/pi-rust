@@ -470,8 +470,8 @@ fn rpcShellModelEnvironment(ctx: *Case) !void {
     const url = try endpoint.create(ctx, &.{});
     defer endpoint.destroy();
     const common: []const []const u8 = &.{
-        "--mode", "rpc", "--provider", "openai", "--base-url", url, "--api-key", "dummy",
-        "--model", "gpt-4o", "--no-mcp", "--session", archive,
+        "--mode",  "rpc",    "--provider", "openai",    "--base-url", url, "--api-key", "dummy",
+        "--model", "gpt-4o", "--no-mcp",   "--session", archive,
     };
     const shell_args = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{ "--rpc-shell", "--tools", "bash" } });
     const command = if (@import("builtin").os.tag == .windows)
@@ -523,7 +523,7 @@ fn rpcShellModelEnvironment(ctx: *Case) !void {
     try expect(try truth(rows[6], "success"));
     for ([_]usize{ 3, 4, 5, 7 }, [_][]const u8{
         "ShellModelEnvironmentRequiresExplicitExclusion", "ShellModelEnvironmentRequiresExplicitExclusion",
-        "InvalidShellModelEnvironmentOption", "DirectShellModelEnvironmentUnavailable",
+        "InvalidShellModelEnvironmentOption",             "DirectShellModelEnvironmentUnavailable",
     }) |i, reason| {
         try eql("bash", try text(rows[i], "command"));
         try expect(!try truth(rows[i], "success"));
