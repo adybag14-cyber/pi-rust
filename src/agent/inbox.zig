@@ -95,6 +95,15 @@ const Channel = struct {
     }
 };
 
+// Internal bridge for the serialized SDK owner. The private SDK thunk runs
+// after unlock and exposes only the text view, not this Inbox owner locator.
+const PendingTextObserver = struct {
+    receive: *const fn (*Inbox, Snapshot) void,
+    storage: []u8,
+    changed: bool = false,
+    delivering: bool = false,
+};
+
 pub const Inbox = struct {
     io: Io,
     gpa: Allocator,
@@ -112,14 +121,89 @@ pub const Inbox = struct {
     retry_cancel: Io.Event = .unset,
     compacting: std.atomic.Value(bool) = .init(false),
     message_count: std.atomic.Value(usize) = .init(0),
+    pending_text_observer: ?PendingTextObserver = null,
 
     pub fn deinit(self: *Inbox) void {
         std.debug.assert(!self.busy());
+        _ = self.dropPendingTextObserver();
         self.discard();
         self.steering.pending.deinit(self.gpa);
         self.follow.pending.deinit(self.gpa);
         self.* = undefined;
     }
+    /// Internal SDK bridge. The owner serializes start, detach and all use of
+    /// this Inbox. Reserve the existing byte bound before installing the hook.
+    pub fn attachPendingTextObserver(self: *Inbox, receive: *const fn (*Inbox, Snapshot) void) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.busy() or self.deliveringPendingTextLocked()) return error.AgentBusy;
+        if (self.pending_text_observer != null) return error.PendingQueueListenerAlreadyRegistered;
+        const storage = try self.gpa.alloc(u8, max_pending_bytes);
+        self.pending_text_observer = .{ .receive = receive, .storage = storage };
+    }
+
+    pub fn detachPendingTextObserver(self: *Inbox) !bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.busy() or self.deliveringPendingTextLocked()) return error.AgentBusy;
+        return self.dropPendingTextObserver();
+    }
+
+    fn dropPendingTextObserver(self: *Inbox) bool {
+        const prior = self.pending_text_observer orelse return false;
+        self.pending_text_observer = null;
+        self.gpa.free(prior.storage);
+        return true;
+    }
+
+    fn deliveringPendingTextLocked(self: *const Inbox) bool {
+        return if (self.pending_text_observer) |observer| observer.delivering else false;
+    }
+
+    fn markPendingTextChangedLocked(self: *Inbox) void {
+        if (self.pending_text_observer) |*observer| observer.changed = true;
+    }
+
+    fn unlockAndDeliverPendingText(self: *Inbox) void {
+        if (self.pending_text_observer) |*observer| {
+            if (observer.changed and !observer.delivering) {
+                observer.delivering = true;
+                self.deliverPendingTextLocked(observer);
+                // The borrowed frame has expired. At most one fresh repair if
+                // trusted code reached a legacy mutator during that callback.
+                if (observer.changed) self.deliverPendingTextLocked(observer);
+                // Repeated mutation by the observer is outside its read-only
+                // contract. Never loop or make a later failed operation emit.
+                observer.changed = false;
+                observer.delivering = false;
+            }
+        }
+        self.mu.unlock(self.io);
+    }
+
+    fn deliverPendingTextLocked(self: *Inbox, observer: *PendingTextObserver) void {
+        // Each owned pending text is already included in the original Inbox
+        // count/byte bounds. Only populated views can escape to this callback.
+        var text_rows: [max_pending_items][]const u8 = undefined;
+        var used_rows: usize = 0;
+        var used_bytes: usize = 0;
+        const steering_count = self.steering.pending.items.len;
+        for ([_][]const Pending{ self.steering.pending.items, self.follow.pending.items }) |lane| {
+            for (lane) |draft| {
+                const owned_text = observer.storage[used_bytes..][0..draft.text.len];
+                @memcpy(owned_text, draft.text);
+                text_rows[used_rows] = owned_text;
+                used_bytes += draft.text.len;
+                used_rows += 1;
+            }
+        }
+        observer.changed = false;
+        self.mu.unlock(self.io);
+        observer.receive(self, .{ .steering = text_rows[0..steering_count], .followUp = text_rows[steering_count..used_rows] });
+        @memset(observer.storage[0..used_bytes], 0);
+        self.mu.lockUncancelable(self.io);
+    }
+
     fn discard(self: *Inbox) void {
         if (self.len() != 0) self.revision +|= 1;
         self.steering.discard(self.gpa);
@@ -145,12 +229,14 @@ pub const Inbox = struct {
     }
     pub fn abort(self: *Inbox) bool {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         if (!self.busy()) return false;
         self.canceled.store(true, .release);
         self.request_wake.set(self.io);
         if (self.retrying.load(.acquire)) self.retry_cancel.set(self.io);
+        const had_pending = self.len() != 0;
         self.discard();
+        if (had_pending) self.markPendingTextChangedLocked();
         return true;
     }
     // Reset under the same lock as abort, only after the preceding request
@@ -283,7 +369,7 @@ pub const Inbox = struct {
     }
     pub fn pushInput(self: *Inbox, kind: Kind, text: []const u8, images: []const media.Image, require_busy: bool) !void {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         if (require_busy and !self.busy()) return error.TurnAlreadyFinished;
         if (self.busy() and self.aborted()) return error.Aborting;
         if (text.len == 0 and images.len == 0) return error.EmptyPrompt;
@@ -296,28 +382,31 @@ pub const Inbox = struct {
         try self.channel(kind).pending.append(self.gpa, .{ .text = owned, .images = copy });
         self.bytes += amount;
         self.revision +|= 1;
+        self.markPendingTextChangedLocked();
     }
     pub fn clear(self: *Inbox) void {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         self.discard();
+        self.markPendingTextChangedLocked();
     }
     pub fn discardPendingLane(self: *Inbox, kind: Kind) usize {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         const lane = self.channel(kind);
         const discarded = lane.pending.items.len;
         if (discarded == 0) return 0;
         for (lane.pending.items) |item| self.bytes -= item.size();
         lane.discard(self.gpa);
         self.revision +|= 1;
+        self.markPendingTextChangedLocked();
         return discarded;
     }
 
     /// Called by the idle session owner; neither lane's delivery mode changes.
     pub fn movePendingLane(self: *Inbox, from: Kind, to: Kind) !usize {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         if (self.busy()) return error.AgentBusy;
         if (from == to) return error.SameQueueLane;
 
@@ -332,20 +421,24 @@ pub const Inbox = struct {
         destination.appendSliceAssumeCapacity(source.items);
         source.clearRetainingCapacity();
         self.revision +|= 1;
+        self.markPendingTextChangedLocked();
         return moving;
     }
 
     pub fn snapshot(self: *Inbox, arena: Allocator, discard_after_copy: bool) !Snapshot {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
-        if (discard_after_copy) self.discard();
+        if (discard_after_copy) {
+            self.discard();
+            self.markPendingTextChangedLocked();
+        }
         return result;
     }
 
     pub fn takeFrontTextDraft(self: *Inbox, allocator: Allocator, kind: Kind) !?[]u8 {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         if (self.busy()) return error.AgentBusy;
 
         return self.takeFrontTextDraftLocked(allocator, kind);
@@ -357,7 +450,7 @@ pub const Inbox = struct {
     /// or ownership. On a fresh empty lane return null; free text with allocator.
     pub fn takeFrontTextDraftAtRevision(self: *Inbox, allocator: Allocator, kind: Kind, reviewed_revision: u64) !?[]u8 {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         if (self.busy()) return error.AgentBusy;
         if (self.revision == std.math.maxInt(u64)) return error.QueueRevisionSaturated;
         if (self.revision != reviewed_revision) return error.StaleQueueRevision;
@@ -376,12 +469,13 @@ pub const Inbox = struct {
         self.bytes -= removed.text.len;
         removed.deinit(self.gpa);
         self.revision +|= 1;
+        self.markPendingTextChangedLocked();
         return text;
     }
 
     pub fn takeTextDrafts(self: *Inbox, allocator: Allocator, kind: Kind) ![]const []const u8 {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         const pending = &self.channel(kind).pending;
         var draft_count: usize = 0;
         for (pending.items) |item| {
@@ -411,6 +505,7 @@ pub const Inbox = struct {
         }
         pending.shrinkRetainingCapacity(retained);
         self.revision +|= 1;
+        self.markPendingTextChangedLocked();
         return drafts;
     }
 
@@ -430,7 +525,7 @@ pub const Inbox = struct {
     /// is delivered only when the model has stopped and no steering is pending.
     pub fn pop(self: *Inbox, final: bool) !?Batch {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        defer self.unlockAndDeliverPendingText();
         if (self.aborted()) return error.Aborted;
         const selected = if (self.steering.pending.items.len != 0) &self.steering else if (final) &self.follow else return null;
         if (selected.pending.items.len == 0) {
@@ -445,6 +540,7 @@ pub const Inbox = struct {
             self.bytes -= item.size();
         }
         self.revision +|= 1;
+        self.markPendingTextChangedLocked();
         return .{ .allocator = self.gpa, .items = batch };
     }
 };
