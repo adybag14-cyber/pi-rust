@@ -1386,8 +1386,14 @@ pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, lo
     return manifestWithMembers(a, io, base, null, load_skills, load_prompts, .{}, &.{}, &.{}, null);
 }
 
+fn manifestForRegisteredConfig(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool) !Manifest {
+    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, .{}, &.{}, &.{}, null);
+}
+
 pub fn manifestForMembers(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
-    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null);
+    const has_typed_members = (load_skills and filters.skills != null) or
+        (load_prompts and filters.prompts != null);
+    return manifestWithMembers(a, io, pkg.path, if (has_typed_members) pkg.name else null, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null);
 }
 
 pub fn openProjectMarkdownRoot(io: Io, pkg: Package) !Io.Dir {
@@ -1468,10 +1474,9 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
         pi = decoded.pi;
     }
     try validate(name);
-    // Bind a typed projection before examining any of its selected declarations.
+    // Bind the caller's existing registry identity before probing any declarations.
     if (registered_name) |expected| {
-        if ((held_root != null or prompt_members != null or skill_members != null) and !eq(name, expected))
-            return error.PackageNameChanged;
+        if (!eq(name, expected)) return error.PackageNameChanged;
     }
     return .{
         .name = name,
@@ -1513,18 +1518,28 @@ pub fn install(gpa: Allocator, io: Io, agent_dir: []const u8, source: []const u8
     return result;
 }
 
+/// The registry has unique names and paths separately. An exact selector
+/// can still match a name in one row and the stored path of another.
+fn uniqueRegistrySelector(rows: []const Package, selector: []const u8) !?usize {
+    var found: ?usize = null;
+    for (rows, 0..) |row, i| {
+        if (!eq(row.name, selector) and !eq(row.path, selector)) continue;
+        // A row matching both fields is visited only once.
+        if (found != null) return error.AmbiguousPackageSelector;
+        found = i;
+    }
+    return found;
+}
+
 pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !bool {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
     var registry = try Registry.load(a, io, agent_dir);
-    for (registry.items.items, 0..) |p, i| {
-        if (!eq(p.name, name) and !eq(p.path, name)) continue;
-        _ = registry.items.orderedRemove(i);
-        try registry.save(a, io);
-        return true;
-    }
-    return false;
+    const index = (try uniqueRegistrySelector(registry.items.items, name)) orelse return false;
+    _ = registry.items.orderedRemove(index);
+    try registry.save(a, io);
+    return true;
 }
 
 pub const ListedResource = struct { category: Category, path: []const u8, enabled: bool };
@@ -1539,8 +1554,7 @@ pub fn listResourceFiles(a: Allocator, io: Io, agent_dir: []const u8, name: []co
         const use_skills = pkg.loads(.skills);
         const use_prompts = pkg.loads(.prompts);
         if (!use_skills and !use_prompts) return &.{};
-        const info = try manifestFor(a, io, pkg.path, use_skills, use_prompts);
-        if (!eq(info.name, pkg.name)) return error.PackageNameChanged;
+        const info = try manifestForRegisteredConfig(a, io, pkg, use_skills, use_prompts);
         var out: std.ArrayList(ListedResource) = .empty;
         for ([_]Category{ .skills, .prompts }) |category| {
             for (if (category == .skills) info.skills else info.prompts) |item| {
@@ -1565,8 +1579,7 @@ pub fn listResourceFiles(a: Allocator, io: Io, agent_dir: []const u8, name: []co
 fn changeExcludedFile(a: Allocator, io: Io, pkg: *Package, change: ConfigChange, spelling: []const u8) !bool {
     try validateResourceKey(spelling);
     const prefer_skills = change.category == .skills;
-    const info = try manifestFor(a, io, pkg.path, prefer_skills, !prefer_skills);
-    if (!eq(info.name, pkg.name)) return error.PackageNameChanged;
+    const info = try manifestForRegisteredConfig(a, io, pkg.*, prefer_skills, !prefer_skills);
     const relative = for (if (prefer_skills) info.skills else info.prompts) |item| {
         if (!item.file) continue;
         const path = resourceRelative(pkg.path, item.path) orelse return error.UnsafeResourcePath;
@@ -1614,8 +1627,7 @@ pub fn setCategory(gpa: Allocator, io: Io, agent_dir: []const u8, change: Config
         }
         if (pkg.loads(change.category) == change.enabled) return false;
         if (change.enabled) {
-            const info = try manifestFor(a, io, pkg.path, change.category == .skills, change.category == .prompts);
-            if (!eq(info.name, pkg.name)) return error.PackageNameChanged;
+            const info = try manifestForRegisteredConfig(a, io, pkg.*, change.category == .skills, change.category == .prompts);
             if ((if (change.category == .skills) info.skills else info.prompts).len == 0) return error.NoNativePackageResources;
         }
         switch (change.category) {
@@ -1634,15 +1646,18 @@ pub fn verify(gpa: Allocator, io: Io, agent_dir: []const u8, name: ?[]const u8) 
     defer scratch.deinit();
     const a = scratch.allocator();
     const registry = try Registry.load(a, io, agent_dir);
+    const rows = registry.items.items;
+    const selected: []const Package = if (name) |selector| exact: {
+        const index = (try uniqueRegistrySelector(rows, selector)) orelse return error.PackageNotFound;
+        break :exact rows[index..][0..1];
+    } else rows;
     var count: usize = 0;
-    for (registry.items.items) |p| {
-        if (name != null and !eq(name.?, p.name) and !eq(name.?, p.path)) continue;
+    for (selected) |p| {
         const info = try manifest(a, io, p.path);
         if (!eq(info.name, p.name)) return error.PackageNameChanged;
         if (info.skills.len == 0 and info.prompts.len == 0) return error.NoNativePackageResources;
         count += 1;
     }
-    if (count == 0 and name != null) return error.PackageNotFound;
     return count;
 }
 
@@ -1763,6 +1778,155 @@ test "package config parses only named category operations" {
     try t.expectError(error.MissingPackageName, configOptions(&.{ "--enable", "skills" }));
     try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "--enable", "skills", "--disable", "skills" }));
     try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "prefix" }));
+}
+
+test "registered package config binds the manifest name before member probes" {
+    const t = std.testing;
+    const plain = t.io;
+    const gpa = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var mem = std.heap.ArenaAllocator.init(gpa);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(plain, &buf)];
+
+    const profile_dir = try std.fs.path.join(a, &.{ root, "profile" });
+    const package_dir = try std.fs.path.join(a, &.{ root, "owned-bundle" });
+    const registry_leaf = "profile/packages.json";
+    const manifest_leaf_path = "owned-bundle/package.json";
+    const skill_member = "skills/lesson.md";
+    const prompt_member = "prompts/lesson.md";
+    const admitted_name = "fictional-config";
+    const row: Package = .{ .name = admitted_name, .path = package_dir, .skills_enabled = false };
+    const original_registry = try std.json.Stringify.valueAlloc(a, [_]Package{row}, .{ .emit_null_optional_fields = false });
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, "owned-bundle/skills");
+    try tmp.dir.createDirPath(plain, "owned-bundle/prompts");
+    try tmp.dir.writeFile(plain, .{ .sub_path = registry_leaf, .data = original_registry });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned-bundle/skills/lesson.md", .data = "fictional skill body" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned-bundle/prompts/lesson.md", .data = "fictional prompt body" });
+
+    const Probe = struct {
+        threadlocal var known: [3][]const u8 = .{ "", "", "" };
+        threadlocal var members: [4][]const u8 = .{ "", "", "", "" };
+        threadlocal var observed: [3]usize = .{ 0, 0, 0 };
+        threadlocal var input_reads: [2]usize = .{ 0, 0 };
+        threadlocal var member_probes: [2]usize = .{ 0, 0 };
+        threadlocal var allow_members = false;
+        threadlocal var unexpected: usize = 0;
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (!opts.follow_symlinks) {
+                for (known, 0..) |allowed, index| {
+                    if (!eq(path, allowed)) continue;
+                    observed[index] += 1;
+                    return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+                }
+                for (members, 0..) |member, index| {
+                    if (!eq(path, member)) continue;
+                    member_probes[index / 2] += 1;
+                    if (!allow_members) return error.AccessDenied;
+                    return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+                }
+            }
+            unexpected += 1;
+            return error.AccessDenied;
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (opts.mode == .read_only) {
+                for ([_][]const u8{ known[0], known[2] }, 0..) |source_path, index| {
+                    if (!eq(path, source_path)) continue;
+                    input_reads[index] += 1;
+                    return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+                }
+            }
+            unexpected += 1;
+            return error.AccessDenied;
+        }
+
+        fn reset(admit_members: bool) void {
+            observed = .{ 0, 0, 0 };
+            input_reads = .{ 0, 0 };
+            member_probes = .{ 0, 0 };
+            allow_members = admit_members;
+            unexpected = 0;
+        }
+
+        fn expectObservations(stats: [3]usize, opened: [2]usize, probed: [2]usize) !void {
+            try t.expectEqualSlices(usize, &stats, &observed);
+            try t.expectEqualSlices(usize, &opened, &input_reads);
+            try t.expectEqualSlices(usize, &probed, &member_probes);
+            try t.expectEqual(@as(usize, 0), unexpected);
+        }
+    };
+    Probe.known = .{
+        try std.fs.path.join(a, &.{ profile_dir, "packages.json" }),
+        package_dir,
+        try std.fs.path.join(a, &.{ package_dir, "package.json" }),
+    };
+    Probe.members = .{
+        try std.fs.path.join(a, &.{ package_dir, "skills" }),
+        try std.fs.path.join(a, &.{ package_dir, "skills", "lesson.md" }),
+        try std.fs.path.join(a, &.{ package_dir, "prompts" }),
+        try std.fs.path.join(a, &.{ package_dir, "prompts", "lesson.md" }),
+    };
+    defer {
+        Probe.known = .{ "", "", "" };
+        Probe.members = .{ "", "", "", "" };
+        Probe.reset(false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const guarded: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const disable_member: ConfigChange = .{ .name = admitted_name, .category = .prompts, .enabled = false, .resource = prompt_member };
+    const reenable_skills: ConfigChange = .{ .name = admitted_name, .category = .skills, .enabled = true };
+    const disable_already: ConfigChange = .{ .name = admitted_name, .category = .skills, .enabled = false };
+    const ordinary_members = ",\"pi\":{\"skills\":[\"skills/lesson.md\"],\"prompts\":[\"prompts/lesson.md\"]}}";
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_leaf_path, .data = "{\"name\":\"fictional-renamed\"" ++ ordinary_members });
+
+    Probe.reset(false);
+    try t.expectError(error.PackageNameChanged, listResourceFiles(a, guarded, profile_dir, admitted_name));
+    try t.expectError(error.PackageNameChanged, setCategory(gpa, guarded, profile_dir, disable_member));
+    try t.expectError(error.PackageNameChanged, setCategory(gpa, guarded, profile_dir, reenable_skills));
+    try Probe.expectObservations(.{ 3, 3, 3 }, .{ 3, 3 }, .{ 0, 0 });
+    try t.expectEqualStrings(original_registry, try tmp.dir.readFileAlloc(plain, registry_leaf, a, .limited(4096)));
+
+    Probe.reset(false);
+    try t.expect(!(try setCategory(gpa, guarded, profile_dir, disable_already)));
+    try Probe.expectObservations(.{ 1, 0, 0 }, .{ 1, 0 }, .{ 0, 0 });
+    try t.expectEqualStrings(original_registry, try tmp.dir.readFileAlloc(plain, registry_leaf, a, .limited(4096)));
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_leaf_path, .data = "{\"name\":\"fictional-config\",\"pi\":{\"prompts\":true}}" });
+    Probe.reset(false);
+    try t.expectError(error.BadPackageManifest, listResourceFiles(a, guarded, profile_dir, admitted_name));
+    try Probe.expectObservations(.{ 1, 1, 1 }, .{ 1, 1 }, .{ 0, 0 });
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_leaf_path, .data = "{\"name\":\"fictional-config\"" ++ ordinary_members });
+    Probe.reset(true);
+    const visible = try listResourceFiles(a, guarded, profile_dir, admitted_name);
+    try t.expectEqual(@as(usize, 1), visible.len);
+    try t.expectEqual(Category.prompts, visible[0].category);
+    try t.expectEqualStrings(prompt_member, visible[0].path);
+    try t.expect(visible[0].enabled);
+    try Probe.expectObservations(.{ 1, 1, 1 }, .{ 1, 1 }, .{ 0, 2 });
+    try t.expectEqualStrings(original_registry, try tmp.dir.readFileAlloc(plain, registry_leaf, a, .limited(4096)));
+
+    // Positive changes use only this owned registry and the same declared files.
+    try t.expect(try setCategory(gpa, plain, profile_dir, disable_member));
+    try t.expect(try setCategory(gpa, plain, profile_dir, reenable_skills));
+    const changed = try listResourceFiles(a, plain, profile_dir, admitted_name);
+    try t.expectEqual(@as(usize, 2), changed.len);
+    try t.expectEqual(Category.skills, changed[0].category);
+    try t.expectEqualStrings(skill_member, changed[0].path);
+    try t.expect(changed[0].enabled);
+    try t.expectEqual(Category.prompts, changed[1].category);
+    try t.expectEqualStrings(prompt_member, changed[1].path);
+    try t.expect(!changed[1].enabled);
 }
 
 test "install list remove package" {
@@ -2013,4 +2177,142 @@ test "directory package snapshot never follows the literal symbolic link" {
         return reason;
     };
     try t.expectError(error.PackageManifestNotRegular, reviewManifestSnapshot(t.allocator, t.io, tmp.dir, .{ .category = .skills }));
+}
+
+test "local package update and removal refuse ambiguous exact registry selectors before effects" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "profile", "first/prompts", "second/prompts", "both/prompts" }) |sub|
+        try tmp.dir.createDirPath(plain, sub);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const first = try tmp.dir.realPathFileAlloc(plain, "first", a);
+    const second = try tmp.dir.realPathFileAlloc(plain, "second", a);
+    const both = try tmp.dir.realPathFileAlloc(plain, "both", a);
+    const rows = [_]Package{
+        .{ .name = "first-fixture", .path = first },
+        .{ .name = first, .path = second },
+        .{ .name = both, .path = both },
+    };
+    for (rows, [_][]const u8{ "first", "second", "both" }) |pkg, sub| {
+        const manifest_leaf_path = try std.fmt.allocPrint(a, "{s}/package.json", .{sub});
+        const member_path = try std.fmt.allocPrint(a, "{s}/prompts/picked.md", .{sub});
+        const manifest_data = try std.json.Stringify.valueAlloc(a, .{
+            .name = pkg.name,
+            .pi = .{ .prompts = [_][]const u8{"prompts/picked.md"} },
+        }, .{});
+        try tmp.dir.writeFile(plain, .{ .sub_path = manifest_leaf_path, .data = manifest_data });
+        try tmp.dir.writeFile(plain, .{ .sub_path = member_path, .data = "owned fictional prompt" });
+    }
+
+    const Probe = struct {
+        threadlocal var registry_path: []const u8 = "";
+        threadlocal var selected_root: ?[]const u8 = null;
+        threadlocal var prefix: []const u8 = "";
+        threadlocal var registry_stats: usize = 0;
+        threadlocal var registry_opens: usize = 0;
+        threadlocal var selected_manifests: usize = 0;
+        threadlocal var rejected: usize = 0;
+
+        fn selected(path: []const u8) bool {
+            const root = selected_root orelse return false;
+            return eq(path, root) or std.mem.startsWith(u8, path, prefix);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (eq(path, registry_path)) {
+                registry_stats += 1;
+            } else if (!selected(path)) {
+                rejected += 1;
+                return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (opts.mode != .read_only) {
+                rejected += 1;
+                return error.AccessDenied;
+            }
+            if (eq(path, registry_path)) {
+                registry_opens += 1;
+            } else if (selected(path) and eq(std.fs.path.basename(path), "package.json")) {
+                selected_manifests += 1;
+            } else {
+                rejected += 1;
+                return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn reset() void {
+            selected_root = null;
+            prefix = "";
+            registry_stats = 0;
+            registry_opens = 0;
+            selected_manifests = 0;
+            rejected = 0;
+        }
+
+        fn expect(registry_reads: usize, manifests: usize) !void {
+            try t.expectEqual(registry_reads, registry_stats);
+            try t.expectEqual(registry_reads, registry_opens);
+            try t.expectEqual(manifests, selected_manifests);
+            try t.expectEqual(@as(usize, 0), rejected);
+        }
+    };
+    const registry_leaf = "profile/packages.json";
+    Probe.registry_path = try std.fs.path.join(a, &.{ profile, "packages.json" });
+    defer {
+        Probe.registry_path = "";
+        Probe.reset();
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    // The same two stored fields are ambiguous in either on-disk row order.
+    const orders = [_][3]Package{ rows, .{ rows[1], rows[0], rows[2] } };
+    for (orders) |ordered| {
+        const encoded = try std.json.Stringify.valueAlloc(a, ordered, .{ .emit_null_optional_fields = false });
+        try tmp.dir.writeFile(plain, .{ .sub_path = registry_leaf, .data = encoded });
+        Probe.reset();
+        try t.expectError(error.AmbiguousPackageSelector, verify(a, io, profile, first));
+        try t.expectError(error.AmbiguousPackageSelector, remove(a, io, profile, first));
+        try t.expectError(error.PackageNotFound, verify(a, io, profile, "missing-fixture"));
+        try t.expect(!(try remove(a, io, profile, "missing-fixture")));
+        try Probe.expect(4, 0);
+        try t.expectEqualStrings(encoded, try tmp.dir.readFileAlloc(plain, registry_leaf, a, .limited(max_bytes)));
+    }
+
+    const original = try std.json.Stringify.valueAlloc(a, rows, .{ .emit_null_optional_fields = false });
+    try tmp.dir.writeFile(plain, .{ .sub_path = registry_leaf, .data = original });
+    const distinct = [_]struct { token: []const u8, root: []const u8 }{
+        .{ .token = rows[0].name, .root = first },
+        .{ .token = second, .root = second },
+        // One row that matches both of its own fields is still one identity.
+        .{ .token = both, .root = both },
+    };
+    for (distinct) |item| {
+        Probe.reset();
+        Probe.selected_root = item.root;
+        Probe.prefix = try std.mem.concat(a, u8, &.{ item.root, std.fs.path.sep_str });
+        try t.expectEqual(@as(usize, 1), try verify(a, io, profile, item.token));
+        try Probe.expect(1, 1);
+    }
+    try t.expectEqual(@as(usize, 3), try verify(a, plain, profile, null));
+    try t.expectEqualStrings(original, try tmp.dir.readFileAlloc(plain, registry_leaf, a, .limited(max_bytes)));
+
+    try t.expect(try remove(a, plain, profile, both));
+    const retained = try list(a, plain, profile);
+    try t.expectEqual(@as(usize, 2), retained.len);
+    try t.expectEqualStrings(rows[0].path, retained[0].path);
+    try t.expectEqualStrings(rows[1].path, retained[1].path);
+    try t.expectEqual(Io.File.Kind.file, (try tmp.dir.statFile(plain, "both/package.json", .{ .follow_symlinks = false })).kind);
 }
