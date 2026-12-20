@@ -377,6 +377,13 @@ fn start(init: std.process.Init) !void {
         else
             null;
         cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, keybindings_source, title_scope) orelse return;
+        // A forced plain reader can select from a pipe. Validate only after
+        // a real TTY confirmation, before model, credentials or Store work.
+        if (cli.resume_session and cli.mode == .text and !cli.no_session and input_terminal and output_terminal and
+            cli.export_path == null and cli.fork == null and cli.session_leaf == null)
+        {
+            if (cli.name) |name| try agent.session.validateLiteralName(name);
+        }
     } else if (redirected == .output_only) {
         // A pipeline such as pi "question" > answer.txt is one-shot. Never
         // read or consume a user's terminal just because stdout is redirected.
