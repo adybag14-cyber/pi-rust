@@ -313,6 +313,149 @@ pub fn preview(sess: *const session_mod.Session, opts: CompactOptions) !?Preview
     };
 }
 
+const ReviewAllocator = std.mem.Allocator;
+const ReviewSha = std.crypto.hash.sha2.Sha256;
+const max_review_rows: usize = 4096;
+const max_review_source_bytes: usize = 8 * 1024 * 1024;
+const max_review_summary_bytes: usize = 64 * 1024;
+pub const manual_review_focus_limit: usize = 1024;
+
+const ReviewValues = struct {
+    preview: Preview,
+    seal: [32]u8,
+};
+
+const OwnedReviewProof = struct {
+    allocator: ReviewAllocator,
+    exact: ReviewValues,
+};
+
+/// A caller-owned local-plan comparison, not authority to apply it.
+/// Neither the generated summary nor its integrity value can be extracted.
+pub const ManualReviewProof = opaque {
+    pub fn capture(allocator: ReviewAllocator, sess: *const session_mod.Session, opts: CompactOptions) !?*ManualReviewProof {
+        const exact = (try reviewValues(sess, opts)) orelse return null;
+        const state = try allocator.create(OwnedReviewProof);
+        state.* = .{ .allocator = allocator, .exact = exact };
+        return @as(*ManualReviewProof, @ptrCast(state));
+    }
+
+    pub fn numericPreview(self: *const ManualReviewProof) Preview {
+        const state: *const OwnedReviewProof = @ptrCast(@alignCast(self));
+        return state.exact.preview;
+    }
+
+    pub fn matches(self: *const ManualReviewProof, sess: *const session_mod.Session, opts: CompactOptions) !bool {
+        const state: *const OwnedReviewProof = @ptrCast(@alignCast(self));
+        const exact = (try reviewValues(sess, opts)) orelse return false;
+        return std.meta.eql(state.exact.preview, exact.preview) and
+            std.mem.eql(u8, &state.exact.seal, &exact.seal);
+    }
+
+    pub fn deinit(self: *ManualReviewProof) void {
+        const state: *OwnedReviewProof = @ptrCast(@alignCast(self));
+        state.allocator.destroy(state);
+    }
+};
+
+const ReviewHash = struct {
+    sha: ReviewSha,
+    source_left: usize = max_review_source_bytes,
+
+    fn number(self: *ReviewHash, value: u64) void {
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, value, .little);
+        self.sha.update(&bytes);
+    }
+
+    fn field(self: *ReviewHash, value: []const u8) !void {
+        if (value.len > self.source_left) return error.PreparedManualCompactionLimit;
+        self.source_left -= value.len;
+        self.number(value.len);
+        self.sha.update(value);
+    }
+
+    fn optional(self: *ReviewHash, value: ?[]const u8) !void {
+        self.number(@intFromBool(value != null));
+        if (value) |bytes| try self.field(bytes);
+    }
+};
+
+fn reviewValues(sess: *const session_mod.Session, opts: CompactOptions) !?ReviewValues {
+    if (sess.foreign_source) return error.ReadOnlyImport;
+    if (opts.max_summary_bytes > max_review_summary_bytes) return error.PreparedManualCompactionLimit;
+    if (opts.focus.len > manual_review_focus_limit) return error.InvalidCompactionFocus;
+
+    var binding: ReviewHash = .{ .sha = ReviewSha.init(.{}) };
+    binding.sha.update("pi-zig native manual compaction review v1");
+    binding.number(opts.keep_recent);
+    binding.number(opts.max_summary_bytes);
+    binding.number(@intFromBool(opts.only_if_smaller));
+    try binding.field(opts.focus);
+    try binding.field(sess.name);
+    try binding.optional(if (sess.saved_hash) |*value| value else null);
+    var current = sess.lastEntryId();
+    var before = sess.entries.items.len;
+    var rows: usize = 0;
+    while (current) |id| {
+        if (rows == max_review_rows or id.len > binding.source_left)
+            return error.PreparedManualCompactionLimit;
+        const position = sess.index.get(id) orelse return error.InvalidSession;
+        if (position >= before) return error.InvalidSession;
+        const entry = &sess.entries.items[position];
+        if (!std.mem.eql(u8, entry.id, id)) return error.InvalidSession;
+        binding.number(position);
+        try binding.field(entry.id);
+        try binding.optional(entry.parent_id);
+        try binding.field(entry.role);
+        try binding.field(entry.content);
+        try binding.field(@tagName(entry.kind));
+        binding.number(@intFromBool(entry.display));
+        binding.number(@intFromBool(entry.is_error));
+        binding.number(@intFromBool(entry.context_reset));
+        try binding.optional(if (entry.stop_reason) |reason| @tagName(reason) else null);
+        inline for (.{ entry.custom_type, entry.tool_call_id, entry.tool_name, entry.tool_calls_json, entry.label, entry.api, entry.provider, entry.model }) |part| {
+            try binding.optional(part);
+        }
+        try binding.optional(if (entry.source_stamp) |*value| value else null);
+        try binding.optional(if (entry.label_stamp) |*value| value else null);
+        binding.number(@intFromBool(entry.timestamp_ms != null));
+        if (entry.timestamp_ms) |value| binding.number(@bitCast(value));
+        binding.number(@intFromBool(entry.duration_ms != null));
+        if (entry.duration_ms) |value| binding.number(@bitCast(value));
+        // Original usage has its own SDK cursor precondition. Never read a
+        // provider continuation, open a path, or inspect inactive bodies.
+        rows += 1;
+        before = position;
+        current = entry.parent_id;
+    }
+
+    var summary: std.Io.Writer.Allocating = .init(sess.gpa);
+    defer summary.deinit();
+    const planned = (try prepare(sess, opts, &summary)) orelse return null;
+    defer sess.gpa.free(planned.branch);
+    if (planned.branch.len != rows) return error.InvalidSession;
+    binding.number(rows);
+    binding.number(planned.cut);
+    for (planned.branch[planned.cut..]) |entry| {
+        const position = sess.index.get(entry.id) orelse return error.InvalidSession;
+        if (position >= sess.entries.items.len or &sess.entries.items[position] != entry) return error.InvalidSession;
+        binding.number(position);
+    }
+    binding.number(summary.written().len);
+    binding.sha.update(summary.written());
+    var seal: [32]u8 = undefined;
+    binding.sha.final(&seal);
+    return .{
+        .preview = .{
+            .replaced = planned.cut,
+            .retained = planned.branch.len - planned.cut,
+            .summary_bytes = summary.written().len,
+        },
+        .seal = seal,
+    };
+}
+
 /// The allocating writer belongs to the caller. Transfer the branch
 /// allocation only on a valid plan, so both paths share the same cutoff,
 /// focus, privacy, byte cap, and no-change decisions.
