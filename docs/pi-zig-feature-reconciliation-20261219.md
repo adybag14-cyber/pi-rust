@@ -169,3 +169,11 @@ The overlay now contains 257 evidence records for the same 771 frozen leaves: **
 **BLD-007 moves from Missing to Partial.** This establishes the native Linux x86_64 profile installation only. ARM64, Darwin Nix, the upstream installer, and broader parity remain unverified.
 
 The overlay now contains 258 evidence records for the same 771 frozen leaves: **164 Verified, 355 Partial, 238 Missing, and 14 Not applicable**. No other acceptance grade changes.
+
+### BLD-014: disposable native Docker container on Linux amd64
+
+[#158’s exact container preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50602600813) and [independent container main run](https://github.com/adybag14-cyber/pi-rust/actions/runs/50603414817) built separate nonroot `scratch` images from pinned inputs. Each ran the native Linux amd64 Pi binary with networking disabled. The three checks verified default help, the exact scripted offline reply, and a missing-script refusal with exit status 1, empty stdout, and `ExpectedMockScript` on stderr.
+
+**BLD-014 moves from Missing to Partial.** This confirms local use of the disposable Linux amd64 container only. Registry image publication, other architectures, managed deployment, and broader parity remain unverified.
+
+The overlay now contains 259 evidence records for the same 771 frozen leaves: **164 Verified, 356 Partial, 237 Missing, and 14 Not applicable**. No other acceptance grade changes.
