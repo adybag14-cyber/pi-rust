@@ -21,6 +21,7 @@ pub const cases = .{
     .{ "test_interactive_session_stats_and_export_auto_format", interactive },
     .{ "test_rpc_exports_recorded_cost_and_model_changes", rpcCost },
     .{ "test_rpc_html_exports_an_explicit_inactive_branch_without_selecting_it", rpcBranchHtml },
+    .{ "test_rpc_html_export_omits_hidden_custom_only_under_the_existing_file_policy", rpcHtmlOmitHidden },
     .{ "test_rpc_jsonl_exports_inactive_ancestry_and_keeps_metadata_on_its_tip", rpcBranchJsonl },
     .{ "test_rpc_jsonl_can_omit_hidden_custom_rows_without_breaking_branch_links", rpcJsonlOmitHidden },
     .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
@@ -400,6 +401,91 @@ fn rpcBranchJsonl(ctx: *Case) !void {
     try eql("session_info", try text(rows[4], "type"));
     try eql(try text(rows[3], "id"), try text(rows[4], "parentId"));
     try expect(!(try ctx.exists("unknown.jsonl")));
+    try eql(input, try ctx.read(source));
+}
+
+fn rpcHtmlOmitHidden(ctx: *Case) !void {
+    const source = "rpc-html-private-fixture.jsonl";
+    const inferred = "pi-session-rpc-html-private-fixture.html";
+    const input =
+        \\{"type":"header","id":"fictional-html-omit","cwd":".","tipId":"active"}
+        \\{"type":"message","id":"q","role":"user","content":"shared fictional question"}
+        \\{"type":"message","id":"WITHHELD-HTML-ID","parentId":"q","role":"custom","display":false,"content":"WITHHELD-HTML-BODY","piZigLabel":"WITHHELD-HTML-BOOKMARK"}
+        \\{"type":"message","id":"shown","parentId":"WITHHELD-HTML-ID","role":"custom","display":true,"content":"fictional visible custom","piZigLabel":"fictional shown bookmark"}
+        \\{"type":"message","id":"chosen","parentId":"shown","role":"assistant","content":"fictional requested <answer>"}
+        \\{"type":"message","id":"active","parentId":"WITHHELD-HTML-ID","role":"assistant","content":"fictional active answer"}
+        \\
+    ;
+    try ctx.write(source, input);
+    try ctx.write("selected.html", "replace this existing explicit destination");
+    try ctx.write("held.html", "leave this refused destination unchanged");
+    try ctx.answers(&.{});
+    const flags: []const []const u8 = &.{ "--session", source, "--no-tools", "--no-mcp" };
+    const replies = try ctx.rpc(
+        \\{"type":"get_entries","id":"before"}
+        \\{"type":"export_html","id":"legacy","entryId":"chosen","outputPath":"legacy.html"}
+        \\{"type":"export_html","id":"false","entryId":"chosen","outputPath":"false.html","omitHiddenCustom":false}
+        \\{"type":"export_html","id":"branch","entryId":"chosen","outputPath":"selected.html","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"active","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"bad-flag","outputPath":"invalid.html","omitHiddenCustom":null}
+        \\{"type":"export_html","id":"missing","entryId":"missing","outputPath":"held.html","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"missing-path","entryId":"chosen","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"bad-format","outputPath":"invalid.txt","omitHiddenCustom":true}
+        \\{"type":"get_entries","id":"after"}
+        \\
+    , flags);
+    const ids = [_][]const u8{ "before", "legacy", "false", "branch", "active", "bad-flag", "missing", "missing-path", "bad-format", "after" };
+    try expect(replies.len == ids.len);
+    for (replies, ids, 0..) |row, id, index| {
+        try eql("response", try text(row, "type"));
+        try eql(id, try text(row, "id"));
+        try expect((try Case.truth(row, "success")) == (index < 5 or index == 9));
+    }
+    for (replies[1..5], [_][]const u8{ "legacy.html", "false.html", "selected.html", inferred }) |row, path| {
+        try eql("export_html", try text(row, "command"));
+        const data = try Case.data(row);
+        try expect(data.object.count() == 1);
+        try eql(path, try text(data, "path"));
+    }
+    for (replies[5..9], [_][]const u8{ "ExpectedBoolean", "UnknownEntry", "BranchExportRequiresOutputPath", "ExpectedHtmlPath" }) |row, reason| {
+        try eql(reason, try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    const before = try Case.data(replies[0]);
+    try eql("active", try text(before, "leafId"));
+    try expect(Case.jsonEqual(before, try Case.data(replies[9])));
+    try eql(input, try ctx.read(source));
+    try eql("leave this refused destination unchanged", try ctx.read("held.html"));
+    try expect(!try ctx.exists("invalid.html"));
+    try expect(!try ctx.exists("invalid.txt"));
+
+    const ordinary = try ctx.read("legacy.html");
+    try eql(ordinary, try ctx.read("false.html"));
+    try has(ordinary, "WITHHELD-HTML-ID");
+    try has(ordinary, "WITHHELD-HTML-BOOKMARK");
+    try has(ordinary, "[hidden custom message]");
+    try not(ordinary, "WITHHELD-HTML-BODY");
+    const selected = try ctx.read("selected.html");
+    const current = try ctx.read(inferred);
+    for ([_][]const u8{ selected, current }) |document| {
+        try has(document, "shared fictional question");
+        try not(document, "WITHHELD-HTML-");
+        try not(document, "[hidden custom message]");
+    }
+    try has(selected, "Requested branch only");
+    try has(selected, "<dt>Context entries</dt><dd>3</dd>");
+    try has(selected, "href=\"#entry-2\">fictional shown bookmark</a>");
+    try has(selected, "fictional requested &lt;answer&gt;");
+    try not(selected, "fictional active answer");
+    try has(current, "Active branch only");
+    try has(current, "<dt>Context entries</dt><dd>2</dd>");
+    try has(current, "fictional active answer");
+    try not(current, "fictional requested");
+
+    const held = try ctx.rpc("{\"type\":\"export_html\",\"id\":\"existing-default\",\"omitHiddenCustom\":true}\n", flags);
+    try expect(held.len == 1 and !try Case.truth(held[0], "success"));
+    try expect(!held[0].object.contains("data"));
+    try eql(current, try ctx.read(inferred));
     try eql(input, try ctx.read(source));
 }
 
