@@ -159,6 +159,7 @@ pub const NoticeSettings = @import("notices.zig").Preferences;
 pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
 const default_autocomplete_limit: usize = 4;
+const default_terminal_progress = false;
 
 fn parseAutocompleteLimit(value: Value) error{InvalidAutocompleteSize}!usize {
     const bounded: usize = switch (value) {
@@ -179,6 +180,10 @@ fn parseCodeBlockIndent(value: Value) ?CodeIndent {
     return CodeIndent.parse(value.string);
 }
 
+fn parseTerminalProgress(value: Value) ?bool {
+    return if (value == .bool) value.bool else null;
+}
+
 /// Reloadable local presentation only. Never carries a provider, a path,
 /// terminal clipboard/image permission, tools or an endpoint.
 pub const LocalPresentation = struct {
@@ -195,6 +200,7 @@ pub const LocalPresentation = struct {
     code_block_indent: ?CodeIndent = CodeIndent.standard,
     // A present malformed exit preference holds the last good owner choice.
     fullscreen_exit_output: ?FullscreenExitOutput = .unchanged,
+    terminal_progress: ?bool = default_terminal_progress,
 
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
@@ -205,6 +211,7 @@ pub const LocalPresentation = struct {
             .autocomplete_max_visible = s.autocomplete_max_visible,
             .code_block_indent = s.markdown_code_indent,
             .fullscreen_exit_output = s.fullscreen_exit_output,
+            .terminal_progress = s.terminal_progress,
         };
     }
 
@@ -226,6 +233,13 @@ pub const LocalPresentation = struct {
         return self.fullscreen_exit_output orelse startup;
     }
 
+    /// A committed owner preference can only tune a previously admitted
+    /// progress channel for a later turn; it cannot create one.
+    pub fn laterTurnProgress(self: LocalPresentation, startup_enabled: bool, owner_reload_allowed: bool) bool {
+        if (!startup_enabled or !owner_reload_allowed) return startup_enabled;
+        return self.terminal_progress orelse startup_enabled;
+    }
+
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
         var out = self;
         if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
@@ -244,6 +258,11 @@ pub const LocalPresentation = struct {
                 if (value != .bool) return error.InvalidTerminalClearOnShrink;
                 out.clear_on_shrink = value.bool;
             };
+            if (terminal == .object) {
+                if (terminal.object.get("showTerminalProgress")) |value| out.terminal_progress = parseTerminalProgress(value);
+            } else {
+                out.terminal_progress = null;
+            }
         }
         if (obj.get("markdown")) |markdown| {
             if (markdown == .object) {
@@ -267,10 +286,12 @@ pub const LocalPresentation = struct {
         const last_good_pad = self.output_pad orelse false;
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
         const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
+        const last_good_progress = self.terminal_progress orelse default_terminal_progress;
         self.* = staged;
         if (self.output_pad == null) self.output_pad = last_good_pad;
         if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
+        if (self.terminal_progress == null) self.terminal_progress = last_good_progress;
     }
 
     /// Stage the exact owner-selected user profile only. A malformed or
@@ -433,7 +454,7 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     external_editor: ?[]const u8 = null,
     true_color: ?bool = null,
-    terminal_progress: bool = false,
+    terminal_progress: bool = default_terminal_progress,
     terminal_images: TerminalImageSettings = .{},
     notices: NoticeSettings = .{},
     // Only a user's profile may explicitly opt into terminal link targets.
@@ -654,8 +675,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         if (terminal == .object) {
             if (profile_deadline) s.terminal_images = try s.terminal_images.layer(terminal.object);
             if (terminal.object.get("showTerminalProgress")) |value| {
-                if (value != .bool) return error.InvalidTerminalProgress;
-                s.terminal_progress = value.bool;
+                s.terminal_progress = parseTerminalProgress(value) orelse return error.InvalidTerminalProgress;
             }
             if (terminal.object.get("hyperlinks")) |value| {
                 // Detection is not implemented. "auto" and malformed hints
@@ -1028,6 +1048,61 @@ test "local fullscreen exit reload keeps the last good owner choice" {
         try t.expectEqual(scenario.after, committed.exitOutput(startup, true));
         try t.expectEqual(startup, committed.exitOutput(startup, false));
     }
+}
+
+test "fullscreen terminal progress reload stages only the strict owner bool and keeps last good" {
+    const t = std.testing;
+    var committed = LocalPresentation.fromStartup(.{ .terminal_progress = true });
+    try t.expect(committed.laterTurnProgress(true, true));
+
+    const scenarios = [_]struct {
+        document: []const u8,
+        staged: ?bool,
+        after: bool,
+    }{
+        .{ .document = "{\"terminal\":{\"showTerminalProgress\":false}}", .staged = false, .after = false },
+        .{ .document = "{\"terminal\":{\"showTerminalProgress\":\"true\"}}", .staged = null, .after = false },
+        .{ .document = "{\"terminal\":{\"showTerminalProgress\":1}}", .staged = null, .after = false },
+        .{ .document = "{\"terminal\":{\"showTerminalProgress\":true}}", .staged = true, .after = true },
+        .{ .document = "{\"terminal\":{\"showTerminalProgress\":null}}", .staged = null, .after = true },
+        .{ .document = "{\"terminal\":[]}", .staged = null, .after = true },
+        .{ .document = "{\"terminal\":{}}", .staged = false, .after = false },
+        .{ .document = "{\"terminal\":{\"showTerminalProgress\":true}}", .staged = true, .after = true },
+        .{ .document = "{}", .staged = false, .after = false },
+    };
+    for (scenarios) |scenario| {
+        const before = committed.laterTurnProgress(true, true);
+        const parsed = try std.json.parseFromSlice(Value, t.allocator, scenario.document, .{});
+        defer parsed.deinit();
+        const staged = try (LocalPresentation{}).merged(parsed.value.object);
+        try t.expectEqual(scenario.staged, staged.terminal_progress);
+        try t.expectEqual(before, committed.laterTurnProgress(true, true));
+        committed.commit(staged);
+        try t.expectEqual(scenario.after, committed.laterTurnProgress(true, true));
+        try t.expect(committed.laterTurnProgress(true, false));
+        try t.expect(!committed.laterTurnProgress(false, true));
+    }
+
+    var strict: Settings = .{};
+    defer strict.deinit(t.allocator);
+    try t.expect(!strict.terminal_progress);
+    try t.expectError(error.InvalidTerminalProgress, layer(t.allocator, &strict, "{\"terminal\":{\"showTerminalProgress\":1}}"));
+    try layer(t.allocator, &strict, "{\"terminal\":{\"showTerminalProgress\":true}}");
+    try t.expect(strict.terminal_progress);
+}
+
+test "later terminal progress changes only a startup enabled owned fullscreen turn" {
+    const t = std.testing;
+    const on: LocalPresentation = .{ .terminal_progress = true };
+    const off: LocalPresentation = .{ .terminal_progress = false };
+    const malformed: LocalPresentation = .{ .terminal_progress = null };
+    try t.expect(on.laterTurnProgress(true, true));
+    try t.expect(!off.laterTurnProgress(true, true));
+    try t.expect(malformed.laterTurnProgress(true, true));
+    try t.expect(!on.laterTurnProgress(false, true));
+    try t.expect(!on.laterTurnProgress(false, false));
+    try t.expect(off.laterTurnProgress(true, false));
+    try t.expect(!off.laterTurnProgress(false, false));
 }
 
 test "local presentation reload stages only approved scalar settings" {
