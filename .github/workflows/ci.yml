@@ -248,6 +248,8 @@ jobs:
             --test-filter 'system and paired themes resolve without changing named palettes or failed selections' \
             --test-filter 'theme discovery off admits explicit palettes only and keeps that gate on reload' \
             --test-filter 'saved rename binding replaces or disables only the picker gesture' \
+            --test-filter 'named resume filter keeps identity or chooses the adjacent visible original' \
+            --test-filter 'saved named filter honors scoped aliases and explicit unbinding' \
             --test-filter 'tree label edits retain the original or choose the next surviving preorder row' \
             --test-filter 'picker line clips whole combining and joined clusters at the existing cell reserve' \
             --test-filter 'picker line keeps ASCII gutters and legacy scalar repairs without embedded line breaks' \

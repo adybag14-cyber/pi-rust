@@ -410,10 +410,28 @@ const Menu = struct {
     }
 
     fn toggleNamed(self: *Menu) void {
-        const selected = if (self.count > 0) self.matches[self.pos] else null;
+        const rows = self.saved orelse return;
         self.named_only = !self.named_only;
+        const anchor: ?usize = blk: {
+            if (self.pos >= self.count) break :blk null;
+            const selected = self.matches[self.pos];
+            if (!self.named_only or rows[selected].named) break :blk selected;
+
+            // Follow the old visible order (including its current ranking
+            // or threading), not the numerical order of original indices.
+            for (self.matches[self.pos + 1 .. self.count]) |row| {
+                if (rows[row].named) break :blk row;
+            }
+            var before = self.pos;
+            while (before > 0) {
+                before -= 1;
+                const row = self.matches[before];
+                if (rows[row].named) break :blk row;
+            }
+            break :blk null;
+        };
         self.filter();
-        if (selected) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse 0;
+        if (anchor) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse 0;
     }
 
     fn filterTree(self: *Menu, mode: Filter) void {
@@ -2079,6 +2097,45 @@ test "saved session toggles preserve identity, rank literal matches and never se
     try t.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2J") == null);
 }
 
+test "named resume filter keeps identity or chooses the adjacent visible original" {
+    const t = std.testing;
+    const labels: []const []const u8 = &.{
+        "needle duplicate", "pre-needle", "a-needle", "needle duplicate", "tail needle", "unnamed preview",
+    };
+    var rows = [_]Saved{
+        .{ .named = true, .path = "owned-0" },
+        .{ .named = false, .path = "owned-1" },
+        .{ .named = true, .path = "owned-2" },
+        .{ .named = true, .path = "owned-3" },
+        .{ .named = true, .path = "owned-4" },
+        .{ .named = false, .path = "owned-5" },
+    };
+    var indices: [rows.len]usize = undefined;
+    var menu = Menu{ .labels = labels, .matches = &indices, .saved = &rows };
+    for ([_]struct { initial: usize, keys: []const u8, expected: usize }{
+        .{ .initial = 1, .keys = "\x0e\r", .expected = 2 },
+        .{ .initial = 5, .keys = "\x0e\r", .expected = 4 },
+        .{ .initial = 3, .keys = "\x0e\r", .expected = 3 },
+        .{ .initial = 3, .keys = "\x0e\x0e\r", .expected = 3 },
+    }) |case| {
+        var input = Io.Reader.fixed(case.keys);
+        try t.expectEqual(@as(?usize, case.expected), try menu.choose(t.allocator, &input, null, 80, case.initial));
+    }
+
+    // The current rank is 0, 3, 2, 1, 4. After removing original 1 its
+    // successor is 4, not numerical successor 2 or first match 0.
+    var ranked = Io.Reader.fixed("\x13needle\x1b[B\x1b[B\x1b[B\x0e\r");
+    try t.expectEqual(@as(?usize, 4), try menu.choose(t.allocator, &ranked, null, 80, 0));
+    try t.expect(menu.by_match and menu.named_only);
+    try t.expectEqualStrings("needle", menu.query[0..menu.len]);
+    try t.expectEqualSlices(usize, &.{ 0, 3, 2, 4 }, indices[0..menu.count]);
+
+    for (&rows) |*row| row.named = false;
+    var empty = Io.Reader.fixed("\x0e\r\x03");
+    try t.expectEqual(@as(?usize, null), try menu.choose(t.allocator, &empty, null, 80, 1));
+    try t.expectEqual(@as(usize, 0), menu.count);
+}
+
 test "threading is opt-in, shows only the unfiltered snapshot and preserves original selection" {
     const t = std.testing;
     const root = if (@import("builtin").os.tag == .windows) "C:\\synthetic\\" else "/synthetic/";
@@ -2118,6 +2175,67 @@ test "threading is opt-in, shows only the unfiltered snapshot and preserves orig
     var flat = Io.Reader.fixed("\x14\x13\r");
     try t.expectEqual(@as(?usize, 0), try menu.choose(t.allocator, &flat, null, 80, 0));
     try t.expect(menu.threadView() == null);
+}
+
+test "saved named filter honors scoped aliases and explicit unbinding" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const single = (try keymap.Bindings.parse(a, "{\"app.session.toggleNamedFilter\":\"f5\"}")).resume_keys;
+    const aliases = (try keymap.Bindings.parse(a, "{\"app.session.toggleNamedFilter\":[\"f5\",\"f6\"]}")).resume_keys;
+    const disabled = (try keymap.Bindings.parse(a, "{\"app.session.toggleNamedFilter\":[]}")).resume_keys;
+    const action = keymap.ResumeAction.@"app.session.toggleNamedFilter";
+    try t.expectEqual(@as(?keymap.ResumeAction, action), single.get(.f5));
+    try t.expect(single.get(.f6) == null);
+    try t.expectEqual(@as(?keymap.ResumeAction, action), aliases.get(.f5));
+    try t.expectEqual(@as(?keymap.ResumeAction, action), aliases.get(.f6));
+    for ([_]keymap.ResumeBindings{ single, aliases, disabled }) |map|
+        try t.expect(map.get(.@"ctrl+n") == null);
+    try t.expect(disabled.get(.f5) == null and disabled.get(.f6) == null);
+
+    var rows = [_]Saved{
+        .{ .named = true, .path = "owned-a" },
+        .{ .named = false, .path = "owned-b" },
+        .{ .named = true, .path = "owned-c" },
+        .{ .named = true, .path = "owned-d" },
+        .{ .named = false, .path = "owned-e" },
+    };
+    var indices: [rows.len]usize = undefined;
+    var menu = Menu{
+        .labels = &.{ "duplicate", "untitled middle", "named neighbor", "duplicate", "untitled last" },
+        .matches = &indices,
+        .saved = &rows,
+    };
+    for ([_]struct {
+        profile: *const keymap.ResumeBindings,
+        keys: []const u8,
+        initial: usize,
+        selected: usize,
+        filtered: bool = false,
+    }{
+        .{ .profile = &single, .keys = "\x1b[15~\r", .initial = 1, .selected = 2, .filtered = true },
+        .{ .profile = &single, .keys = "\x0e\r", .initial = 1, .selected = 1 },
+        .{ .profile = &single, .keys = "\x1b[17~\r", .initial = 1, .selected = 1 },
+        .{ .profile = &aliases, .keys = "\x1b[17~\r", .initial = 4, .selected = 3, .filtered = true },
+        .{ .profile = &aliases, .keys = "\x1b[15~\r", .initial = 3, .selected = 3, .filtered = true },
+        .{ .profile = &aliases, .keys = "\x1b[15~\x1b[17~\r", .initial = 1, .selected = 2 },
+        .{ .profile = &disabled, .keys = "\x0e\x1b[15~\x1b[17~\r", .initial = 1, .selected = 1 },
+    }) |case| {
+        menu.resume_keys = case.profile.*;
+        var input = Io.Reader.fixed(case.keys);
+        try t.expectEqual(@as(?usize, case.selected), try menu.choose(t.allocator, &input, null, 80, case.initial));
+        try t.expectEqual(case.filtered, menu.named_only);
+        const visible: []const usize = if (case.filtered) &.{ 0, 2, 3 } else &.{ 0, 1, 2, 3, 4 };
+        try t.expectEqualSlices(usize, visible, indices[0..menu.count]);
+        try t.expect(menu.len == 0 and !menu.show_paths and !menu.by_match);
+    }
+
+    for (&rows) |*row| row.named = false;
+    menu.resume_keys = aliases;
+    var empty = Io.Reader.fixed("\x1b[17~\r\x03");
+    try t.expectEqual(@as(?usize, null), try menu.choose(t.allocator, &empty, null, 80, 1));
+    try t.expect(menu.named_only and menu.count == 0 and empty.bufferedLen() == 0);
 }
 
 test "model order skips disabled choices, cannot reorder hidden rows and rejects pasted controls" {
