@@ -14,6 +14,7 @@ const num = Case.number;
 pub const cases = .{
     .{ "test_live_rpc_steering_and_follow_up", steering },
     .{ "test_rpc_closeout_clear_running_queues_before_reply", clearRunningQueue },
+    .{ "test_rpc_clear_queue_lane_returns_counts_and_preserves_other_pending_work", clearPendingQueueLane },
     .{ "test_live_rpc_cooperative_abort", abort },
     .{ "test_live_rpc_settled_marks_complete_queue_or_abort_only_once", settlement },
     .{ "test_rpc_settlement_correlates_only_started_opt_in_prompt_ids", settlementRequestId },
@@ -242,6 +243,84 @@ fn clearRunningQueue(ctx: *Case) !void {
     try expect(rows.len == 3);
     try eql("start one reply", try text(rows[1], "content"));
     try eql("ordinary answer", try text(rows[2], "content"));
+}
+
+fn clearPendingQueueLane(ctx: *Case) !void {
+    try ctx.answers(&.{});
+    // Stay idle: typed steer/follow_up already admit pending work here.
+    // The existing idle abort is a publication probe, not a queue change.
+    const input =
+        \\{"type":"set_steering_mode","id":"mode-steering","mode":"all"}
+        \\{"type":"set_follow_up_mode","id":"mode-follow","mode":"one-at-a-time"}
+        \\{"type":"steer","id":"s1","message":"first fictional steering"}
+        \\{"type":"follow_up","id":"f1","message":"first fictional follow-up"}
+        \\{"type":"steer","id":"s2","message":"second fictional steering"}
+        \\{"type":"follow_up","id":"f2","message":"second fictional follow-up"}
+        \\{"type":"get_queue","id":"before","queueView":"inventory"}
+        \\{"type":"clear_queue","id":"bad-null","lane":null}
+        \\{"type":"clear_queue","id":"bad-type","lane":false}
+        \\{"type":"clear_queue","id":"bad-name","lane":"other"}
+        \\{"type":"clear_queue","id":"clear-steering","lane":"steering"}
+        \\{"type":"clear_queue","id":"repeat-steering","lane":"steering"}
+        \\{"type":"abort","id":"observe-noop"}
+        \\{"type":"get_queue","id":"after-steering","queueView":"inventory"}
+        \\{"type":"steer","id":"s3","message":"remaining fictional steering"}
+        \\{"type":"clear_queue","id":"clear-follow","lane":"followUp"}
+        \\{"type":"get_state","id":"modes"}
+        \\{"type":"clear_queue","id":"legacy"}
+        \\{"type":"clear_queue","id":"legacy-empty"}
+        \\{"type":"quit","id":"quit"}
+        \\
+    ;
+    const frames = try ctx.rpc(input, &.{ "--no-session", "--no-tools", "--no-mcp", "--rpc-queue-events" });
+    const expected = [_]?[]const u8{
+        "{\"id\":\"mode-steering\",\"type\":\"response\",\"command\":\"set_steering_mode\",\"success\":true}",
+        "{\"id\":\"mode-follow\",\"type\":\"response\",\"command\":\"set_follow_up_mode\",\"success\":true}",
+        "{\"type\":\"queue_update\",\"steering\":[\"first fictional steering\"],\"followUp\":[]}",
+        "{\"id\":\"s1\",\"type\":\"response\",\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}",
+        "{\"type\":\"queue_update\",\"steering\":[\"first fictional steering\"],\"followUp\":[\"first fictional follow-up\"]}",
+        "{\"id\":\"f1\",\"type\":\"response\",\"command\":\"follow_up\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}",
+        "{\"type\":\"queue_update\",\"steering\":[\"first fictional steering\",\"second fictional steering\"],\"followUp\":[\"first fictional follow-up\"]}",
+        "{\"id\":\"s2\",\"type\":\"response\",\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}",
+        "{\"type\":\"queue_update\",\"steering\":[\"first fictional steering\",\"second fictional steering\"],\"followUp\":[\"first fictional follow-up\",\"second fictional follow-up\"]}",
+        "{\"id\":\"f2\",\"type\":\"response\",\"command\":\"follow_up\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}",
+        "{\"id\":\"before\",\"type\":\"response\",\"command\":\"get_queue\",\"success\":true,\"data\":{\"steering\":{\"textOnly\":2,\"withAttachments\":0},\"followUp\":{\"textOnly\":2,\"withAttachments\":0}}}",
+        "{\"id\":\"bad-null\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":false,\"error\":\"InvalidQueueLane\"}",
+        "{\"id\":\"bad-type\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":false,\"error\":\"InvalidQueueLane\"}",
+        "{\"id\":\"bad-name\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":false,\"error\":\"InvalidQueueLane\"}",
+        "{\"type\":\"queue_update\",\"steering\":[],\"followUp\":[\"first fictional follow-up\",\"second fictional follow-up\"]}",
+        "{\"id\":\"clear-steering\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"lane\":\"steering\",\"discardedCount\":2}}",
+        "{\"id\":\"repeat-steering\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"lane\":\"steering\",\"discardedCount\":0}}",
+        "{\"id\":\"observe-noop\",\"type\":\"response\",\"command\":\"abort\",\"success\":true,\"data\":{\"abortRequested\":false,\"mode\":\"cooperative\"}}",
+        "{\"id\":\"after-steering\",\"type\":\"response\",\"command\":\"get_queue\",\"success\":true,\"data\":{\"steering\":{\"textOnly\":0,\"withAttachments\":0},\"followUp\":{\"textOnly\":2,\"withAttachments\":0}}}",
+        "{\"type\":\"queue_update\",\"steering\":[\"remaining fictional steering\"],\"followUp\":[\"first fictional follow-up\",\"second fictional follow-up\"]}",
+        "{\"id\":\"s3\",\"type\":\"response\",\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}",
+        "{\"type\":\"queue_update\",\"steering\":[\"remaining fictional steering\"],\"followUp\":[]}",
+        "{\"id\":\"clear-follow\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"lane\":\"followUp\",\"discardedCount\":2}}",
+        null, // Existing state reply with unrelated dynamic fields.
+        "{\"type\":\"queue_update\",\"steering\":[],\"followUp\":[]}",
+        "{\"id\":\"legacy\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[\"remaining fictional steering\"],\"followUp\":[]}}",
+        "{\"id\":\"legacy-empty\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[],\"followUp\":[]}}",
+        "{\"id\":\"quit\",\"type\":\"response\",\"command\":\"quit\",\"success\":true}",
+    };
+    try expect(frames.len == expected.len);
+    for (frames, expected) |frame, exact| {
+        if (exact) |wire| {
+            try ctx.expectJson(wire, frame);
+        } else {
+            try eql("response", try text(frame, "type"));
+            try eql("modes", try text(frame, "id"));
+            try eql("get_state", try text(frame, "command"));
+            try expect(try truth(frame, "success"));
+            const state = try Case.data(frame);
+            try expect(!try truth(state, "isStreaming"));
+            try expect(!try truth(state, "isBashRunning"));
+            try eql("all", try text(state, "steeringMode"));
+            try eql("one-at-a-time", try text(state, "followUpMode"));
+            try expect(try num(state, "pendingMessageCount") == 1);
+        }
+    }
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn run(ctx: *Case, cancel: bool, settled: bool) !void {
