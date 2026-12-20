@@ -251,6 +251,10 @@ fn start(init: std.process.Init) !void {
             } else try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
             return;
         }
+        if (cli.export_archive_stdin and cli.export_html_stdout) {
+            try coding.export_html.writePipedFile(gpa, io, &archived, cli.messages.items[0], cli.export_omit_hidden_custom);
+            return tui.render.printLine(io, "Exported active branch as HTML.");
+        }
         if (cli.require_unprojected_jsonl) {
             if (cli.unprojected_entry) |id| {
                 try coding.pi_archive.writeUnprojectedBranchFile(gpa, io, &archived, cli.messages.items[0], id);
