@@ -564,8 +564,9 @@ fn scopedTextLifecycles(ctx: *Case) !void {
     // delta; only its existing, fictional continuation gains text markers.
     try ctx.answersValue(.{ .{ .content = "", .tool_calls = denied_call }, continued_mock });
     const json_capture = try ctx.pi(&.{
-        "--mode", "json", "--event-format", "pi", "--stream", "--pi-wire-deltas",
-        "--pi-text-lifecycle-events", "--json-settled-events", "--no-session", "--no-tools", "--no-mcp", "-p", "fictional JSON continuation",
+        "--mode",                      "json",                  "--event-format", "pi",         "--stream", "--pi-wire-deltas",
+        "--pi-text-lifecycle-events",  "--json-settled-events", "--no-session",   "--no-tools", "--no-mcp", "-p",
+        "fictional JSON continuation",
     }, .{});
     const json_frames = try ctx.jsonLines(json_capture.stdout);
     try expect(json_frames.len != 0);
@@ -659,8 +660,8 @@ fn nextRetryFrame(rows: []const Json, start_at: usize, kind: []const u8) !usize 
 
 pub fn expectRetryLifecycle(rows: []const Json, expected: []const []const u8) !void {
     const tags = [_][]const u8{
-        "agent_start", "turn_start", "tool_execution_start", "tool_execution_end", "turn_end",
-        "agent_end", "auto_retry_start", "auto_retry_end", "error", "agent_settled",
+        "agent_start", "turn_start",       "tool_execution_start", "tool_execution_end", "turn_end",
+        "agent_end",   "auto_retry_start", "auto_retry_end",       "error",              "agent_settled",
     };
     var seen: usize = 0;
     for (rows) |row| {
@@ -716,8 +717,8 @@ fn laterToolRetryWire(ctx: *Case) !void {
             .{ .chunks = replay_chunks, .failure = replay_error, .expect = history },
         });
         const common = &[_][]const u8{
-            "--no-session", "--no-tools", "--stream", "--pi-wire-deltas", "--retry-delay-ms", "10",
-            "--retries", if (scenario.allowed) "1" else "0",
+            "--no-session", "--no-tools",                       "--stream", "--pi-wire-deltas", "--retry-delay-ms", "10",
+            "--retries",    if (scenario.allowed) "1" else "0",
         };
         const selection: []const []const u8 = switch (scenario.scope) {
             .ordinary => &.{},
@@ -743,7 +744,7 @@ fn laterToolRetryWire(ctx: *Case) !void {
         try expectLaterToolRetry(ctx, rows, recover, split);
     }
     const rejected = try ctx.pi(&.{
-        "--mode", "json", "--event-format", "pi", "--json-settled-events", "--stream", "--pi-wire-deltas",
+        "--mode",                        "json",                                "--event-format", "pi", "--json-settled-events", "--stream", "--pi-wire-deltas",
         "--pi-all-request-retry-events", "no request with the extension alone",
     }, .{ .success = false });
     try has(rejected.stderr, "ExpectedPiRetryAttemptStream");
@@ -755,13 +756,13 @@ fn laterToolRetryWire(ctx: *Case) !void {
 fn expectLaterToolRetry(ctx: *Case, rows: []const Json, recover: bool, split: bool) !void {
     if (split and recover) {
         try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
-            "turn_end", "agent_end", "auto_retry_start", "agent_start", "turn_start",
-            "auto_retry_end", "turn_end", "agent_end", "agent_settled",
+            "turn_end",       "agent_end", "auto_retry_start", "agent_start",   "turn_start",
+            "auto_retry_end", "turn_end",  "agent_end",        "agent_settled",
         }));
     } else if (split) {
         try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
-            "turn_end", "agent_end", "auto_retry_start", "agent_start", "turn_start",
-            "auto_retry_end", "turn_end", "error", "agent_end", "agent_settled",
+            "turn_end",       "agent_end", "auto_retry_start", "agent_start", "turn_start",
+            "auto_retry_end", "turn_end",  "error",            "agent_end",   "agent_settled",
         }));
     } else if (recover) {
         try expectRetryLifecycle(rows, &(later_tool_prefix ++ [_][]const u8{
