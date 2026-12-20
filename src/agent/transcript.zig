@@ -54,6 +54,58 @@ pub fn hidden(entry: *const session.SessionEntry) ?Hidden {
     return null;
 }
 
+/// Only a completed visible answer carries text, borrowed from the
+/// selected stored ancestry until the next session mutation.
+pub const CurrentTurnAssistantText = union(enum) {
+    complete: []const u8,
+    incomplete,
+    terminalDiagnostic,
+    toolOnly,
+    noVisibleText,
+};
+
+const current_assistant_max_rows: usize = 4096;
+const current_assistant_max_bytes: usize = 256 * 1024;
+
+/// The most recent assistant/tool outcome must belong to an actual user
+/// turn on this selected ancestry. Do not cross ambiguous or replayed
+/// boundaries, and only inspect text once the relevant row is known.
+pub fn currentTurnAssistantText(sess: *const session.Session) !CurrentTurnAssistantText {
+    var current = sess.lastEntryId();
+    var latest: ?*const session.SessionEntry = null;
+    var scanned: usize = 0;
+    while (current) |id| {
+        if (scanned >= sess.entries.items.len) return error.InvalidSession;
+        if (scanned == current_assistant_max_rows) return error.AssistantTurnTooDeep;
+        scanned += 1;
+        const row = sess.entry(id) orelse return error.InvalidSession;
+        current = row.parent_id;
+        if (row.kind != .message) return .incomplete;
+
+        if (std.mem.eql(u8, row.role, "user")) {
+            const selected = latest orelse return .incomplete;
+            if (row.is_error or row.tool_call_id != null or row.tool_name != null or row.tool_calls_json != null) return .incomplete;
+            if (row.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
+            if (hidden(row) != null) return .incomplete;
+
+            const reason = selected.stopReason() orelse return .toolOnly;
+            if (selected.is_error or reason.failure()) return .terminalDiagnostic;
+            if (reason == .toolUse) return .toolOnly;
+            if (reason != .stop or selected.tool_call_id != null or selected.tool_name != null) return .incomplete;
+            if (selected.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
+            if (hidden(selected) != null) return .noVisibleText;
+            const answer_text = @import("command_space.zig").trim(selected.content);
+            if (answer_text.len == 0) return .noVisibleText;
+            return .{ .complete = answer_text };
+        }
+
+        if (std.mem.eql(u8, row.role, "assistant") or std.mem.eql(u8, row.role, "tool")) {
+            if (latest == null) latest = row;
+        } else if (!std.mem.eql(u8, row.role, "custom") and !std.mem.eql(u8, row.role, "system")) return .incomplete;
+    }
+    return .incomplete;
+}
+
 pub const Row = struct {
     entryId: []const u8,
     role: enum { user, assistant, tool, custom, other },
