@@ -2024,8 +2024,8 @@ pub const AgentSession = struct {
     pub fn promptInputWithDeferredCustomMessage(self: *AgentSession, input: Input, listener: Listener) PromptWithDeferredCustom {
         var slot: DeferredCustomStage = .{ .gpa = self.gpa };
         defer slot.clear();
-        const prompt = self.runPromptCompletion(input, .{ .deferred_custom = .{ .listener = listener, .stage = &slot } });
-        return .{ .prompt = prompt, .custom = self.settleDeferredCustom(&slot, std.meta.activeTag(prompt)) };
+        const deferred_prompt_outcome = self.runPromptCompletion(input, .{ .deferred_custom = .{ .listener = listener, .stage = &slot } });
+        return .{ .prompt = deferred_prompt_outcome, .custom = self.settleDeferredCustom(&slot, std.meta.activeTag(deferred_prompt_outcome)) };
     }
 
     fn runPromptCompletion(self: *AgentSession, input: Input, listener: ?CallListener) PromptCompletion {
@@ -2047,10 +2047,10 @@ pub const AgentSession = struct {
         return slot.admit(self, message);
     }
 
-    fn settleDeferredCustom(self: *AgentSession, slot: *const DeferredCustomStage, prompt: std.meta.Tag(PromptCompletion)) DeferredCustomSettlement {
+    fn settleDeferredCustom(self: *AgentSession, slot: *const DeferredCustomStage, deferred_prompt_tag: std.meta.Tag(PromptCompletion)) DeferredCustomSettlement {
         if (slot.refused) |err| return .{ .stage_refused = err };
         const message = slot.message orelse return .not_staged;
-        switch (prompt) {
+        switch (deferred_prompt_tag) {
             .not_started => return .{ .discarded = .not_started },
             .aborted => return .{ .discarded = .aborted },
             .run_failed => return .{ .discarded = .run_failed },
