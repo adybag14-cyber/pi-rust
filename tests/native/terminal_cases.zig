@@ -69,6 +69,7 @@ pub const cases = .{
     .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
     .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
     .{ "test_explicit_pi_follow_up_chords_require_literal_review_before_sending", compatibleFollowUpChords },
+    .{ "test_fullscreen_follow_up_and_dequeue_keep_drawable_completion_until_submit", followUpCompletionOwnership },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_local_fullscreen_reload_applies_only_later_autocomplete_row_limits", reloadAutocompleteLimit },
@@ -3868,6 +3869,72 @@ fn compatibleFollowUpChords(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Recovered follow-up draft for review."));
     try ctx.expectUsers(archive, &.{ "first chord", "/tree" });
+}
+
+fn followUpCompletionOwnership(ctx: *Case) !void {
+    const bindings = "{\"app.message.followUp\":\"alt+enter\",\"app.message.dequeue\":\"alt+q\"}";
+    const key_file = "completion-owner-keys.json";
+    const first = "fc-owner-a";
+    const selected = "fc-owner-b";
+    const menu = ">/" ++ first;
+    const draft = "> /" ++ selected;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(key_file, bindings);
+    try ctx.write("agent/prompts/" ++ first ++ ".md", "Unselected fixture $1");
+    try ctx.write("agent/prompts/" ++ selected ++ ".md", "Selected fixture $1");
+
+    for ([_]struct {
+        archive: []const u8,
+        to_first_enter: []const u8,
+        argument: []const u8,
+        answer: []const u8,
+    }{
+        .{
+            .archive = "completed-after-follow-up.jsonl",
+            .to_first_enter = "\x1b[B\x1b\r\r",
+            .argument = "late-hold-argument",
+            .answer = "offline hold completion receipt",
+        },
+        .{
+            .archive = "completed-after-dequeue.jsonl",
+            .to_first_enter = "\x1b[B\x1bq\r",
+            .argument = "late-dequeue-argument",
+            .answer = "offline dequeue completion receipt",
+        },
+    }) |arm| {
+        try ctx.answers(&.{arm.answer});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = arm.archive,
+            .flags = &.{ "--keybindings", key_file },
+            .timeout_ms = 16000,
+            .stages = &.{
+                .{ .keys = "/fc-owner-\t" },
+                // The live menu renders ">/". Down selects the other row
+                // before the configured intent and the first ordinary Enter.
+                .{ .wait_for = .{ .saw = menu }, .keys = arm.to_first_enter },
+                // Only the editable composer renders "> /". The argument did
+                // not exist when Enter accepted the selected completion.
+                .{ .wait_for = .{ .saw = draft }, .keys = arm.argument },
+                .{ .wait_for = .{ .saw = arm.argument }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = arm.answer }, .keys = "/quit\r" },
+            },
+        }));
+        const menu_at = std.mem.indexOf(u8, output, menu) orelse return error.ExpectedSubstring;
+        const draft_at = std.mem.indexOf(u8, output, draft) orelse return error.ExpectedSubstring;
+        const argument_at = std.mem.indexOf(u8, output, arm.argument) orelse return error.ExpectedSubstring;
+        const answer_at = std.mem.indexOf(u8, output, arm.answer) orelse return error.ExpectedSubstring;
+        try std.testing.expect(menu_at < draft_at and draft_at < argument_at and argument_at < answer_at);
+        for ([_][]const u8{ "Follow-up draft held locally; not sent.", "Recovered follow-up draft for review.", "UnknownSkill" }) |marker|
+            try Case.absent(output, marker);
+
+        // Even a finishing paint can resemble a draft. If the first Enter
+        // sent it, this later argument cannot be in that one archived input.
+        const expected = try std.fmt.allocPrint(ctx.a, "Selected fixture {s}", .{arm.argument});
+        try ctx.expectUsers(arm.archive, &.{expected});
+    }
+    try std.testing.expectEqualStrings(bindings, try ctx.read(key_file));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn modelThinkingAndTheme(ctx: *Case) !void {

@@ -1153,6 +1153,18 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                     if (gesture == .@"app.clear" and jump == null and buf.bytes.items.len != 0) break :logical 0x03;
                     if (gesture == .@"app.exit" and jump == null and buf.bytes.items.len == 0) break :logical 0x04;
                     if (opts.intent) |received| {
+                        if ((gesture == .@"app.message.followUp" or gesture == .@"app.message.dequeue") and
+                            buf.suggestions.items.len != 0 and opts.suggestionCapacity() != 0)
+                        {
+                            // A configured but unavailable queue gesture is
+                            // not a completion dismissal. Keep the next Enter
+                            // owned by the currently drawable choice.
+                            pending_jump = jump;
+                            edits.typed = prior_typed;
+                            edits.killing = prior_kill;
+                            if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
+                            continue;
+                        }
                         if (jump == null and buf.suggestions.items.len == 0) {
                             if (gesture == .@"app.message.followUp" and buf.bytes.items.len != 0 and
                                 std.mem.trim(u8, buf.bytes.items, " \t\r\n").len != 0 and validDraft(buf.bytes.items))
@@ -1641,6 +1653,46 @@ test "configured follow-up hold routes only normal drafts and leaves newline def
     const unchanged = try edit(&newline, a, null, .{ .history = &.{}, .commands = &.{} }, 512, false);
     defer a.free(unchanged);
     try t.expectEqualStrings(input.start ++ "line one\nline two" ++ input.end, unchanged);
+}
+
+test "configured follow-up keys preserve a drawable completion and its next Enter" {
+    const t = std.testing;
+    const a = t.allocator;
+    var intent: input.Intent = .submit;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const policy = try keys.Bindings.parse(arena.allocator(),
+        \\{"app.message.followUp":["alt+enter","ctrl+q"],"app.message.dequeue":["alt+up","alt+q"]}
+    );
+    var opts: Options = .{
+        .history = &.{},
+        .commands = &.{ "help", "hello" },
+        .rows = 12,
+        .bindings = policy,
+        .intent = &intent,
+    };
+    for ([_][]const u8{ "\x1b\r", "\x11", "\x1b[1;3A", "\x1bq" }) |shortcut| {
+        intent = .submit;
+        const bytes = try std.fmt.allocPrint(a, "/hel\t\x1b[B{s}\r\rZ", .{shortcut});
+        defer a.free(bytes);
+        var keys_in = Io.Reader.fixed(bytes);
+        const draft = try edit(&keys_in, a, null, opts, 512, false);
+        defer a.free(draft);
+        try t.expectEqual(input.Intent.submit, intent);
+        try t.expectEqualStrings("/hello ", draft);
+        // The first Enter chose the completion, the second submitted it.
+        try t.expectEqual(@as(u8, 'Z'), try keys_in.takeByte());
+    }
+
+    intent = .submit;
+    opts.bindings = try keys.Bindings.parse(arena.allocator(),
+        \\{"app.message.followUp":[],"app.message.dequeue":[]}
+    );
+    var legacy = Io.Reader.fixed("one\x1b\rtwo\r");
+    const literal = try edit(&legacy, a, null, opts, 512, false);
+    defer a.free(literal);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings(input.start ++ "one\ntwo" ++ input.end, literal);
 }
 
 test "editing aliases do not implicitly submit, edit masked input or reinterpret pasted text" {
