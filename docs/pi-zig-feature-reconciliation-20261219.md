@@ -105,3 +105,7 @@ The fold remains **164 Verified, 352 Partial, 241 Missing, 14 Not applicable**. 
 ### Published owner queue-mode reload through #129
 
 [#129](https://github.com/adybag14-cyber/pi-rust/pull/129) qualified its explicit idle owner-only queue-mode apply through [exact preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50555211914) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/50556115523) on Windows, macOS and Ubuntu. The existing captured settings generation supplies the two preferences without a second settings read. Ordinary reload, already pending work, project authority and on-disk settings remain unchanged. The narrow settings rows remain Partial.
+
+### Published local resource follow-ons through #130
+
+[#130](https://github.com/adybag14-cyber/pi-rust/pull/130) qualified four named owned-resource witnesses on Windows, macOS and Ubuntu in [exact preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50556139938) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/50556774937). The scope is literal conventional context precedence, retained explicitly selected names across reload, exact local registered config identity and ambiguous-selector refusal. These are named root-module fixtures, not new live provider or CLI argument parser demonstrations. Wider alias, linked-worktree and package marketplace semantics stay outside this evidence.

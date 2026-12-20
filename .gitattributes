@@ -39,3 +39,7 @@ src/ai/sse.zig text eol=lf
 src/ai/wire.zig text eol=lf
 src/coding_agent/args.zig text eol=lf
 tests/native/stream_cases.zig text eol=lf
+
+# Preserve exact source bytes for selected archive validation.
+src/coding_agent/pi_archive.zig text eol=lf
+tests/native/export_cases.zig text eol=lf

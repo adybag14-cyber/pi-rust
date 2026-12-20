@@ -233,10 +233,14 @@ fn start(init: std.process.Init) !void {
                 if (cli.export_omit_hidden_custom) {
                     try coding.export_html.writeStdoutOmittingHiddenCustom(gpa, io, &archived);
                 } else try coding.export_html.writeStdout(gpa, io, &archived);
+            } else if (cli.require_unprojected_jsonl) {
+                try coding.pi_archive.writeUnprojectedActiveStdout(gpa, io, &archived);
             } else try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
             return;
         }
-        if (cli.export_omit_hidden_custom) {
+        if (cli.require_unprojected_jsonl) {
+            try coding.pi_archive.writeUnprojectedActiveFile(gpa, io, &archived, cli.messages.items[0]);
+        } else if (cli.export_omit_hidden_custom) {
             try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, cli.messages.items[0], null);
         } else try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
         try tui.render.printLine(io, "Exported active branch in Pi v3 format.");
