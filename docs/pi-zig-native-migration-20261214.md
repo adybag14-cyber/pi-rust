@@ -84,3 +84,19 @@ e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96  LICENSES/Unico
 ## Retained CLI case names
 
 The native test catalogue keeps `tests/native/legacy-case-ids.txt`, the 229 original case names agreed by both drivers in the [three-OS differential](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367) (source `1b9c546a125f0daf3679150a57fc51a2c0f352fe`). The runner validates their presence and the uniqueness of all IDs before any filter or case runs. Present does not imply available on every OS: the platform skip conditions and explanations above still apply. Additional cases may be added without changing this historical list.
+
+## Verified native end state (15 December 2026)
+
+The earlier draft checkpoints describe work in progress at those commits. The installed CLI and embeddable SDK were already Zig at the baseline. The completed cutover replaced the eleven Python test and maintenance files, including real Windows ConPTY and POSIX PTY fixtures, without dropping any of the [229 agreed historical case IDs](https://github.com/adybag14-cyber/pi-rust/actions/runs/49293268367). Normal `zig build check` and installed/archive use do not require Python or Node. Hosted checks block Python aliases; a separate guarded Windows run also checked Node aliases. The five independently runnable JavaScript reference oracles remain optional; their frozen fixtures also have [native Zig replay](https://github.com/adybag14-cyber/pi-rust/pull/15).
+
+On [`a144c03d`](https://github.com/adybag14-cyber/pi-rust/commit/a144c03ddc8de948e5d82f7096b039cdc2b0645d), [the exact direct-main matrix](https://github.com/adybag14-cyber/pi-rust/actions/runs/49507735013) produced:
+
+| Hosted platform | Zig unit tests | Named CLI pass / skip / fail |
+| --- | ---: | ---: |
+| Windows x86_64 | 295 / 295 | 257 / 7 / 0 |
+| Ubuntu x86_64 | 294 / 295 | 261 / 3 / 0 |
+| macOS ARM64 | 294 / 295 | 261 / 3 / 0 |
+
+The 264 selected CLI cases retain the same platform-specific skip reasons above; the one existing Zig unit skip on Ubuntu and macOS is separate. The archive step stamped the exact source commit and freshly built and ran both native consumer programs on each platform, including [the independently authored public-SDK example](https://github.com/adybag14-cyber/pi-rust/pull/32). [`inspectJsonlTranscript`](https://github.com/adybag14-cyber/pi-rust/pull/33) in that example returns owned, presentation-filtered rows from explicitly supplied archive bytes and a chosen ancestry. That function opens no stored paths and sends nothing. Ordinary retained text can still be sensitive.
+
+This is not release or full upstream parity certification. The TypeScript extension and package ecosystem, production provider/OAuth coverage, general MCP integration, and complete desktop/browser UI behavior remain separate.
