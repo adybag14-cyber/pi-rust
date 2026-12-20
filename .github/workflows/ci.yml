@@ -182,15 +182,15 @@ jobs:
             --test-filter 'package config parses only named category operations' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
-          for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; do
+          for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'Display source differs from canonical Git blob: %s\n' "$source" >&2
               exit 1
             fi
           done
           printf '%s\n' 'Display source matches canonical Git blobs'
-          if ! zig fmt --check src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; then
-            for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; do
+          if ! zig fmt --check src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; then
+            for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; do
               if zig fmt --check "$source"; then continue; fi
               canonical="$(mktemp "$PWD/.zig-cache/display-format.XXXXXX")"
               zig fmt --stdin < "$source" > "$canonical"
@@ -211,6 +211,9 @@ jobs:
             --test-filter 'terminal output filters controls, C1, bidi, invalid bytes and keeps Unicode' \
             --test-filter 'count the active branch without copying archived messages' \
             --test-filter 'local fullscreen exit reload keeps the last good owner choice' \
+            --test-filter 'typed filtered model reorder swaps only adjacent enabled order slots and keeps the selected model' \
+            --test-filter 'model order skips disabled choices, cannot reorder hidden rows and rejects pasted controls' \
+            --test-filter 'model relevance returns original positions and leaves hidden rows alone' \
             --cache-dir "$node_proof_cache/display-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Display selected graph complete'
           for source in src/ai/openai.zig src/ai/sse.zig src/ai/wire.zig src/coding_agent/args.zig src/coding_agent/rpc.zig src/main.zig tests/native/stream_cases.zig; do

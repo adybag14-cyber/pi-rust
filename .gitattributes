@@ -27,6 +27,7 @@ src/main.zig text eol=lf
 src/coding_agent/slash.zig text eol=lf
 src/coding_agent/pickers.zig text eol=lf
 src/tui/render.zig text eol=lf
+src/tui/picker.zig text eol=lf
 tests/native/terminal_cases.zig text eol=lf
 
 # Preserve committed line endings for targeted owner queue reload checks.
