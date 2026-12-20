@@ -912,6 +912,66 @@ pub const BranchCopySelection = union(enum) {
     empty_root,
 };
 
+/// Physical rows only, never presentation, model context or usage counts.
+pub const StoredBranchComparison = struct {
+    shared_prefix_rows: usize,
+    active_only_rows: usize,
+    target_only_rows: usize,
+
+    pub const maximum_rows_per_ancestry = PreparedTreeInputs.max_rows;
+    pub const maximum_identifier_bytes_per_ancestry = PreparedTreeInputs.max_identifier_bytes;
+
+    const Walk = struct {
+        tip: ?usize,
+        rows: usize,
+
+        fn inspect(session: *const agent.Session, first: ?[]const u8, explicit: bool) !Walk {
+            var scan: PreparedTreeInputs.Scan = .{};
+            const position = scan.verify(session, first, explicit) catch |err| return switch (err) {
+                error.PreparedTreeNavigationLimit => error.StoredBranchComparisonLimit,
+                else => err,
+            };
+            return .{ .tip = position, .rows = maximum_rows_per_ancestry - scan.remaining_rows };
+        }
+
+        fn ascend(self: *Walk, session: *const agent.Session) !void {
+            const position = self.tip orelse return error.InvalidSession;
+            if (self.rows == 0 or position >= session.entries.items.len) return error.InvalidSession;
+            const row = &session.entries.items[position];
+            self.tip = if (row.parent_id) |id| blk: {
+                const parent = session.index.get(id) orelse return error.InvalidSession;
+                if (parent >= position or !std.mem.eql(u8, session.entries.items[parent].id, id))
+                    return error.InvalidSession;
+                break :blk parent;
+            } else null;
+            self.rows -= 1;
+        }
+    };
+
+    fn compare(session: *const agent.Session, active_path: Walk, target_path: Walk) !StoredBranchComparison {
+        var active = active_path;
+        var target = target_path;
+        var common: usize = 0;
+        // Each already-checked parent lowers its physical ordinal. Advance
+        // only the larger ordinal; if the chains meet, all earlier rows
+        // belong to the same physical prefix.
+        while (active.tip) |left| {
+            const right = target.tip orelse break;
+            if (left == right) {
+                if (active.rows != target.rows) return error.InvalidSession;
+                common = active.rows;
+                break;
+            }
+            if (left > right) try active.ascend(session) else try target.ascend(session);
+        }
+        return .{
+            .shared_prefix_rows = common,
+            .active_only_rows = active_path.rows - common,
+            .target_only_rows = target_path.rows - common,
+        };
+    }
+};
+
 const max_branch_copy_rows = 4096;
 const max_branch_copy_bytes = 8 * 1024 * 1024;
 
@@ -2542,6 +2602,23 @@ pub const AgentSession = struct {
         const changed = if (self.store.session.lastEntryId()) |old| !std.mem.eql(u8, old, entry_id) else true;
         try self.store.selectLeaf(self.io, entry_id);
         if (changed) self.observeCommitted(.tree_moved);
+    }
+
+    /// Compare the exact current physical ancestry and one exact held ID.
+    /// Use checkpointActiveHistory; a partial page cursor may not cover
+    /// the complete current tree. A captured empty root has no active rows.
+    /// No search, selection, copying, file check, or external-writer claim.
+    pub fn compareActiveStoredBranch(self: *AgentSession, checkpoint: ActiveHistoryCheckpoint, target_entry_id: []const u8) !StoredBranchComparison {
+        try self.ensureSwitchable();
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        const session = &self.store.session;
+        if (checkpoint.stamp != stamp or checkpoint.rows_before != session.entries.items.len)
+            return error.StaleActiveHistoryCheckpoint;
+        const active = try StoredBranchComparison.Walk.inspect(session, session.lastEntryId(), false);
+        if (checkpoint.ordinal != active.tip) return error.StaleActiveHistoryCheckpoint;
+        if (target_entry_id.len == 0) return error.UnknownEntry;
+        const target = try StoredBranchComparison.Walk.inspect(session, target_entry_id, true);
+        return StoredBranchComparison.compare(session, active, target);
     }
 
     /// Compute the Pi-style tree target without changing the session.
@@ -6252,6 +6329,158 @@ test "SDK prepared navigation refuses foreign, reselected and replaced trees usi
     try t.expectEqual(@as(usize, 2), try first.getEntryCount());
     try t.expectEqualStrings("owned root draft", root.preview.editor_text.?);
     try t.expect(mock.index == 0 and first.store.path == null and foreign.store.path == null);
+}
+
+test "SDK exact stored branch comparison counts same ancestor split and explicit empty paths" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var failures = t.FailingAllocator.init(a, .{});
+    var live = try createAgentSession(failures.allocator(), t.io, .{ .client = mock.client(), .id = "physical-branch-comparison" });
+    defer live.deinit();
+    const tree = &live.store.session;
+    const root = try tree.appendMessage(null, "user", "identical fixture text", null, null);
+    const junction = try tree.appendMessage(root, "assistant", "shared fixture", null, null);
+    const left = try tree.appendMessage(junction, "user", "identical fixture text", null, null);
+    const right = try tree.appendMessage(junction, "user", "identical fixture text", null, null);
+    const deeper = try tree.appendMessage(left, "assistant", "owned descendant", null, null);
+    const separate = try tree.appendMessage(null, "user", "identical fixture text", null, null);
+    try live.selectLeaf(left);
+    tree.dirty = false;
+    const origin = try live.checkpointActiveHistory();
+    const before = try tree.toJsonl(a);
+    defer a.free(before);
+
+    {
+        const original_failure_index = failures.fail_index;
+        failures.fail_index = failures.alloc_index;
+        defer failures.fail_index = original_failure_index;
+        try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 3, .active_only_rows = 0, .target_only_rows = 0 }, try live.compareActiveStoredBranch(origin, left));
+        try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 1, .active_only_rows = 2, .target_only_rows = 0 }, try live.compareActiveStoredBranch(origin, root));
+        try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 2, .active_only_rows = 1, .target_only_rows = 1 }, try live.compareActiveStoredBranch(origin, right));
+        try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 3, .active_only_rows = 0, .target_only_rows = 1 }, try live.compareActiveStoredBranch(origin, deeper));
+        try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 0, .active_only_rows = 3, .target_only_rows = 1 }, try live.compareActiveStoredBranch(origin, separate));
+        try t.expectError(error.UnknownEntry, live.compareActiveStoredBranch(origin, ""));
+        try t.expectError(error.UnknownEntry, live.compareActiveStoredBranch(origin, "M4"));
+    }
+    const after = try tree.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqualDeep(origin, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(left, live.state().active_leaf.?);
+    try t.expect(!tree.dirty);
+
+    // Use the existing explicit navigation action only to stage an empty
+    // current root. Comparison itself must not select the held right leaf.
+    var legacy = try live.navigateTree(a, root);
+    defer legacy.deinit();
+    try t.expect(legacy.new_leaf == null);
+    const empty = try live.checkpointActiveHistory();
+    try t.expect(empty.ordinal == null and empty.rows_before == 6);
+    try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 0, .active_only_rows = 0, .target_only_rows = 3 }, try live.compareActiveStoredBranch(empty, right));
+    try t.expect(live.state().active_leaf == null and live.store.path == null and mock.index == 0);
+    try t.expectEqual(@as(usize, 6), try live.getEntryCount());
+}
+
+test "SDK stored branch comparison rejects partial current cursors foreign owners and reselection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{ .client = mock.client(), .id = "matching-owner-shape" };
+    var live = try createAgentSession(a, t.io, options);
+    defer live.deinit();
+    var foreign = try createAgentSession(a, t.io, options);
+    defer foreign.deinit();
+
+    const tree = &live.store.session;
+    const root = try tree.appendMessage(null, "user", "root fixture", null, null);
+    const page_start = try live.checkpointActiveHistory();
+    const left = try tree.appendMessage(root, "user", "left fixture", null, null);
+    const right = try tree.appendMessage(root, "user", "right fixture", null, null);
+    try tree.setTip(left);
+    const current = try live.checkpointActiveHistory();
+    var page = try live.getActiveHistoryPage(a, page_start, .{ .max_rows = 8, .max_copy_bytes = 1024 });
+    defer page.deinit();
+    try t.expectEqual(current.stamp, page.continuation.stamp);
+    try t.expectEqual(current.ordinal, page.continuation.ordinal);
+    try t.expectEqual(@as(usize, 2), page.continuation.rows_before);
+    try t.expectEqual(@as(usize, 3), current.rows_before);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.compareActiveStoredBranch(page.continuation, right));
+    var wrong_tip = current;
+    wrong_tip.ordinal = null;
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.compareActiveStoredBranch(wrong_tip, right));
+    {
+        const corrupt = &tree.entries.items[tree.index.get(right).?];
+        const parent = corrupt.parent_id;
+        corrupt.parent_id = right;
+        defer corrupt.parent_id = parent;
+        try t.expectError(error.InvalidSession, live.compareActiveStoredBranch(current, right));
+    }
+
+    const other = &foreign.store.session;
+    const other_root = try other.appendMessage(null, "user", "root fixture", null, null);
+    const other_left = try other.appendMessage(other_root, "user", "left fixture", null, null);
+    _ = try other.appendMessage(other_root, "user", "right fixture", null, null);
+    try other.setTip(other_left);
+    const other_boundary = try foreign.checkpointActiveHistory();
+    try t.expectEqual(current.ordinal, other_boundary.ordinal);
+    try t.expectEqual(current.rows_before, other_boundary.rows_before);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, foreign.compareActiveStoredBranch(current, right));
+    try t.expectEqualDeep(other_boundary, try foreign.checkpointActiveHistory());
+
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.compareActiveStoredBranch(current, right));
+    }
+    try live.queue.push(.steer, "untouched draft", false);
+    const queued = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.compareActiveStoredBranch(current, right));
+    try t.expectEqualDeep(queued, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+    try t.expectEqualDeep(current, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(left, live.state().active_leaf.?);
+
+    try live.selectLeaf(right);
+    try live.selectLeaf(left);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.compareActiveStoredBranch(current, right));
+    const fresh = try live.checkpointActiveHistory();
+    try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 1, .active_only_rows = 1, .target_only_rows = 1 }, try live.compareActiveStoredBranch(fresh, right));
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "SDK stored branch comparison limits each checked ancestry and ignores unrelated deep rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "comparison-path-bounds" });
+    defer live.deinit();
+
+    const cap = StoredBranchComparison.maximum_rows_per_ancestry;
+    const tree = &live.store.session;
+    const root = try tree.appendMessage(null, "user", "root", null, null);
+    for (1..cap) |_| _ = try tree.appendMessage(tree.lastEntryId(), "user", "bounded", null, null);
+    const exact_limit = tree.entries.items[cap - 1].id;
+    const short = try tree.appendMessage(root, "user", "short sibling", null, null);
+    const selected_short = try live.checkpointActiveHistory();
+    try t.expectEqual(cap + 1, selected_short.rows_before);
+    try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 1, .active_only_rows = 1, .target_only_rows = cap - 1 }, try live.compareActiveStoredBranch(selected_short, exact_limit));
+
+    const over_limit = try tree.appendMessage(exact_limit, "user", "beyond bound", null, null);
+    const selected_long = try live.checkpointActiveHistory();
+    try t.expectError(error.StoredBranchComparisonLimit, live.compareActiveStoredBranch(selected_long, short));
+    try t.expectEqualDeep(selected_long, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(over_limit, live.state().active_leaf.?);
+    try live.selectLeaf(short);
+    const fresh_short = try live.checkpointActiveHistory();
+    try t.expectError(error.StoredBranchComparisonLimit, live.compareActiveStoredBranch(fresh_short, over_limit));
+    try t.expectEqualDeep(StoredBranchComparison{ .shared_prefix_rows = 1, .active_only_rows = 1, .target_only_rows = 0 }, try live.compareActiveStoredBranch(fresh_short, root));
+    try t.expectEqualStrings(short, live.state().active_leaf.?);
+    try t.expectEqualDeep(fresh_short, try live.checkpointActiveHistory());
+    try t.expect(live.store.path == null and mock.index == 0);
 }
 
 test "tree plans distinguish compacted context from drafts on allocation failure" {

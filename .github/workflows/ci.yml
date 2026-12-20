@@ -118,6 +118,9 @@ jobs:
             --test-filter 'SDK first-prompt compaction forecast matches the guarded runtime cutoff without dispatch' \
             --test-filter 'SDK compaction forecast distinguishes active bounds, model policy and unavailable usage anchors' \
             --test-filter 'SDK prepared manual compaction' \
+            --test-filter 'SDK exact stored branch comparison counts same ancestor split and explicit empty paths' \
+            --test-filter 'SDK stored branch comparison rejects partial current cursors foreign owners and reselection' \
+            --test-filter 'SDK stored branch comparison limits each checked ancestry and ignores unrelated deep rows' \
             --test-filter 'pending lane preview is bounded and preserves claimed work at a saturated revision' \
             --test-filter 'SDK pending lane kinds explain the idle attachment-head refusal without taking drafts' \
             --test-filter 'SDK active history pages advance selected rows and can poll later appends' \
