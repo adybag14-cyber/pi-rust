@@ -122,6 +122,17 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
+    if (cli.report_output_cutoff) {
+        const collected = cli.mode == .text and cli.print and !cli.stream and !cli.verbose;
+        const compact = cli.mode == .json and cli.event_format == .pi and cli.stream and cli.pi_wire_deltas;
+        if ((!collected and !compact) or cli.interactive or cli.command != null or cli.prompt_sequence or
+            cli.messages.items.len == 0 or cli.file_args.items.len != 0 or !cli.no_tools or cli.tools != null or
+            cli.view_session != null or cli.list_branches != null or cli.session_stats != null or
+            cli.archive_path != null or cli.export_path != null or cli.migrate_source != null or cli.fork != null or
+            cli.list_models or cli.list_sessions or cli.resume_session or cli.register_model_alias != null)
+            return error.ExpectedChatOutputCutoff;
+    }
+
     if (cli.migrate_source) |input| {
         const info = try coding.pi_archive.migrateCopy(gpa, io, input, cli.migrate_output);
         // Do not print any session text, identifiers, or file paths.
@@ -420,6 +431,9 @@ fn start(init: std.process.Init) !void {
         if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
         return error.UnknownApi;
     } else scoped_responses or (custom_base == null and !provider.scopedTextChat());
+    if (cli.report_output_cutoff and (provider != .openai or responses_api or has_custom or cli.offline or
+        !std.mem.eql(u8, cli.provider orelse "", "openai") or
+        !std.mem.eql(u8, cli.api orelse "", "openai-completions"))) return error.ExpectedChatOutputCutoff;
     if (alias_launch_model != null) try checkAliasNativeRoute(provider, responses_api, endpoint != null, custom_base, cli.offline);
     const prefer_native_responses_sse = try settings.provider_transport.useNativeResponsesSse(
         provider == .openai and responses_api and !has_custom and custom_base == null and cli.models_file == null,
@@ -683,6 +697,16 @@ fn start(init: std.process.Init) !void {
         }
     };
 
+    const cutoff_buffer: []u8 = if (cli.report_output_cutoff and !cli.stream)
+        try gpa.alloc(u8, ai.wire.ChatOutputCutoff.max_collected_bytes)
+    else
+        &.{};
+    defer if (cutoff_buffer.len != 0) {
+        @memset(cutoff_buffer, 0);
+        gpa.free(cutoff_buffer);
+    };
+    var output_cutoff: ai.wire.ChatOutputCutoff = .{ .buffer = cutoff_buffer };
+
     // Model client storage (fields remain live so /model can mutate `.model`)
     var mock_storage: ?ai.mock.MockModel = null;
     defer if (mock_storage) |*m| m.deinit(gpa);
@@ -758,6 +782,7 @@ fn start(init: std.process.Init) !void {
                     .http_idle_timeout_ms = settings.http_idle_timeout_ms,
                     .first_text_retry = first_text_retry,
                     .prefer_native_responses_sse = prefer_native_responses_sse,
+                    .output_cutoff = if (cli.report_output_cutoff) &output_cutoff else null,
                 };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;
@@ -899,6 +924,8 @@ fn start(init: std.process.Init) !void {
             .queue_events = cli.rpc_queue_events,
             .tool_call_deltas = cli.tool_call_deltas,
             .wire_deltas = cli.pi_wire_deltas,
+            .text_lifecycle_events = cli.pi_text_lifecycle_events,
+            .output_cutoff = if (cli.report_output_cutoff and cli.event_format == .pi) &output_cutoff else null,
             .retry_attempt_events = cli.pi_retry_attempt_events,
             .all_request_retry_events = cli.pi_all_request_retry_events,
         };
@@ -920,7 +947,15 @@ fn start(init: std.process.Init) !void {
             var result = if (cli.mode == .json)
                 try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &json)
             else
-                try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &plain);
+                coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &plain) catch |err| {
+                    if (cli.report_output_cutoff and err == error.OutputTruncated) {
+                        const prefix = output_cutoff.collected();
+                        // Preserve the actual failure even if this optional
+                        // display write fails. Never send text to stderr.
+                        if (prefix.len != 0) tui.render.printLine(io, prefix) catch {};
+                    }
+                    return err;
+                };
             defer result.deinit(gpa);
             agent_cfg.max_turns -|= result.turns;
             if (result.hit_turn_limit) return error.TurnLimit;

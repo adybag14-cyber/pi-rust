@@ -101,3 +101,7 @@ The fold remains **164 Verified, 352 Partial, 241 Missing, 14 Not applicable**. 
 ### Published local display evidence through #128
 
 [#128](https://github.com/adybag14-cyber/pi-rust/pull/128) passed all three new native display cases, the bounded recap unit, and retained controls on Windows, macOS and Ubuntu in [exact preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50551675131) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/50552552836). It makes committed autocomplete bounds and explicit fenced-code indentation available on later owned fullscreen turns, extends existing padding to eligible collected reports, and bounds recap scratch without relaxing whole ancestry checks. The Windows report claim stops at leading-space evidence; only macOS and Ubuntu qualify exact trailing bytes. No clipboard, idle transcript, or default behavior change is asserted.
+
+### Published owner queue-mode reload through #129
+
+[#129](https://github.com/adybag14-cyber/pi-rust/pull/129) qualified its explicit idle owner-only queue-mode apply through [exact preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50555211914) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/50556115523) on Windows, macOS and Ubuntu. The existing captured settings generation supplies the two preferences without a second settings read. Ordinary reload, already pending work, project authority and on-disk settings remain unchanged. The narrow settings rows remain Partial.

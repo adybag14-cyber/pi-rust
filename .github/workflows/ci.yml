@@ -194,6 +194,29 @@ jobs:
             --test-filter 'count the active branch without copying archived messages' \
             --cache-dir "$node_proof_cache/display-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Display selected graph complete'
+          for source in src/ai/openai.zig src/ai/sse.zig src/ai/wire.zig src/coding_agent/args.zig src/coding_agent/rpc.zig src/main.zig tests/native/stream_cases.zig; do
+            if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
+              printf 'Chat transport source differs from canonical Git blob: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'Chat transport source matches canonical Git blobs'
+          if ! zig fmt --check src/ai/openai.zig src/ai/sse.zig src/ai/wire.zig src/coding_agent/args.zig src/coding_agent/rpc.zig src/main.zig tests/native/stream_cases.zig; then
+            for source in src/ai/openai.zig src/ai/sse.zig src/ai/wire.zig src/coding_agent/args.zig src/coding_agent/rpc.zig src/main.zig tests/native/stream_cases.zig; do
+              if zig fmt --check "$source"; then continue; fi
+              canonical="$(mktemp "$PWD/.zig-cache/chat-transport-format.XXXXXX")"
+              zig fmt --stdin < "$source" > "$canonical"
+              difference=0
+              git -c color.ui=never --no-pager diff --no-index --no-ext-diff --unified=3 -- "$source" "$canonical" || difference=$?
+              [[ "$difference" == 1 ]]
+            done
+            exit 1
+          fi
+          printf '%s\n' 'Chat transport source format accepted'
+          zig test -OReleaseSafe -j2 src/root.zig \
+            --test-filter 'Chat cutoff keeps only a whole bounded UTF-8 prefix' \
+            --cache-dir "$node_proof_cache/chat-transport-acceptance" --global-cache-dir "$node_proof_cache/global"
+          printf '%s\n' 'Chat transport selected graph complete'
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version
           shopt -s nullglob dotglob

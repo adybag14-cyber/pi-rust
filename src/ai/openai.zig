@@ -25,6 +25,7 @@ pub const OpenAIClient = struct {
     // admitted canonical collected Chat route; all other callers start null.
     first_text_retry: ?ai.transport.ProviderRetryPolicy = null,
     prefer_native_responses_sse: bool = false,
+    output_cutoff: ?*ai.wire.ChatOutputCutoff = null,
 
     pub const AntLingOptions = struct {
         api_key: []const u8,
@@ -129,6 +130,7 @@ pub const OpenAIClient = struct {
     }
 
     fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
+        if (self.output_cutoff) |receipt| receipt.reset();
         const wire_sse = try self.wireUsesSse(messages, tools_json, sink != null);
         const options = self.takeRequestOptions(messages, tools_json, wire_sse);
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
@@ -158,13 +160,21 @@ pub const OpenAIClient = struct {
         const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{self.api_key});
         defer gpa.free(authorization);
         const headers = [_]std.http.Header{.{ .name = "authorization", .value = authorization }};
-        var output = if (wire_sse)
-            try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, self.streamConfig(sink, flavor), self.http_idle_timeout_ms)
-        else parsed: {
+        const cutoff: ?*ai.wire.ChatOutputCutoff = observe: {
+            const receipt = self.output_cutoff orelse break :observe null;
+            if (self.api != .chat or flavor != .standard or !std.mem.eql(u8, tools_json, "[]")) break :observe null;
+            requireTextTranscript(messages, error.ProviderTextOnlyTranscript) catch break :observe null;
+            break :observe receipt;
+        };
+        var output = if (wire_sse) streamed: {
+            var cfg = self.streamConfig(sink, flavor);
+            cfg.output_cutoff = cutoff;
+            break :streamed try ai.transport.postStreamWithIdleTimeout(gpa, self.io, url, payload, &headers, cfg, self.http_idle_timeout_ms);
+        } else parsed: {
             const result = try ai.transport.postWithOptions(gpa, self.io, url, payload, &headers, options);
             defer gpa.free(result);
             break :parsed try switch (self.api) {
-                .chat => parseOpenAIResponse(gpa, result),
+                .chat => parseChatResponse(gpa, result, cutoff),
                 .responses => responses.parseResponse(gpa, result),
             };
         };
@@ -293,6 +303,10 @@ test "native text-only Responses chooses wire SSE independently of collected out
 }
 
 pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !ai.ModelResponse {
+    return parseChatResponse(gpa, response_json, null);
+}
+
+fn parseChatResponse(gpa: std.mem.Allocator, response_json: []const u8, cutoff: ?*ai.wire.ChatOutputCutoff) !ai.ModelResponse {
     try ai.wire.checkJson(gpa, response_json);
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
@@ -333,7 +347,14 @@ pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
             }
         }
     }
-    try ai.wire.checkFinish(.chat, first.object.get("finish_reason"), out.calls.items.len);
+    ai.wire.checkFinish(.chat, first.object.get("finish_reason"), out.calls.items.len) catch |err| {
+        if (cutoff) |receipt| {
+            if (err == error.OutputTruncated and ai.wire.chatLengthMarker(first) and
+                out.calls.items.len == 0 and ai.wire.plainChatCutoffPayload(msg))
+                receipt.recordCollected(out.text.items);
+        }
+        return err;
+    };
     if (msg.object.get("refusal")) |refusal| if (refusal != .null and out.calls.items.len > 0) return error.ProviderStopped;
     return out.finish(ai.Usage.parse(raw.object.get("usage"), .openai));
 }

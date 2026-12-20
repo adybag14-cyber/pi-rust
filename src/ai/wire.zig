@@ -10,6 +10,64 @@ fn equal(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// Optional presentation witness, not a ModelResponse or archive entry.
+pub const ChatOutputCutoff = struct {
+    pub const max_collected_bytes = 64 * 1024;
+
+    buffer: []u8 = &.{},
+    collected_bytes: usize = 0,
+    streamed_bytes: usize = 0,
+
+    pub fn reset(self: *ChatOutputCutoff) void {
+        self.collected_bytes = 0;
+        self.streamed_bytes = 0;
+    }
+
+    pub fn recordCollected(self: *ChatOutputCutoff, visible: []const u8) void {
+        self.collected_bytes = 0;
+        if (visible.len == 0 or visible.len > @min(self.buffer.len, max_collected_bytes) or
+            !std.unicode.utf8ValidateSlice(visible)) return;
+        @memcpy(self.buffer[0..visible.len], visible);
+        self.collected_bytes = visible.len;
+    }
+
+    pub fn collected(self: *const ChatOutputCutoff) []const u8 {
+        return self.buffer[0..self.collected_bytes];
+    }
+};
+
+pub fn chatChoiceZero(choice: Value) bool {
+    if (choice != .object) return false;
+    const index = choice.object.get("index") orelse return false;
+    return index == .integer and index.integer == 0;
+}
+
+/// Older normal decoding may accept extra metadata. It is not evidence of
+/// an unambiguous text-only cutoff: never retain a refusal or tool fragment.
+pub fn plainChatCutoffPayload(payload: Value) bool {
+    if (payload != .object) return false;
+    var fields = payload.object.iterator();
+    while (fields.next()) |entry| {
+        const value = entry.value_ptr.*;
+        const key = entry.key_ptr.*;
+        if (value == .null) continue;
+        if (equal(key, "content")) {
+            if (value != .string) return false;
+        } else if (equal(key, "role")) {
+            if (value != .string or !equal(value.string, "assistant")) return false;
+        } else if (equal(key, "tool_calls") or equal(key, "annotations")) {
+            if (value != .array or value.array.items.len != 0) return false;
+        } else return false;
+    }
+    return true;
+}
+
+pub fn chatLengthMarker(choice: Value) bool {
+    if (!chatChoiceZero(choice)) return false;
+    const marker = choice.object.get("finish_reason") orelse return false;
+    return marker == .string and equal(marker.string, "length");
+}
+
 /// A plain text answer from a compatibility server may omit a finish
 /// marker. Never release a batch of side effects on such an assumption.
 pub fn checkFinish(protocol: Protocol, marker: ?Value, calls: usize) !void {
@@ -39,6 +97,21 @@ pub fn checkFinish(protocol: Protocol, marker: ?Value, calls: usize) !void {
             if (!equal(reason, "completed")) return error.ProviderStopped;
         },
     }
+}
+
+test "Chat cutoff keeps only a whole bounded UTF-8 prefix" {
+    const t = std.testing;
+    var fixed: [8]u8 = undefined;
+    var receipt: ChatOutputCutoff = .{ .buffer = &fixed };
+    receipt.recordCollected("only \u{03bb}");
+    try t.expectEqualStrings("only \u{03bb}", receipt.collected());
+    receipt.recordCollected("\xe2\x82");
+    try t.expectEqualStrings("", receipt.collected());
+    receipt.recordCollected("over cap!");
+    try t.expectEqualStrings("", receipt.collected());
+    receipt.streamed_bytes = 15;
+    receipt.reset();
+    try t.expectEqual(@as(usize, 0), receipt.streamed_bytes);
 }
 
 pub fn checkEnvelope(obj: Value) !void {
