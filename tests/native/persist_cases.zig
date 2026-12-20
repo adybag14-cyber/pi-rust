@@ -40,6 +40,7 @@ pub const cases = .{
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
     .{ "test_rpc_clone_expected_source_refuses_changed_selection_and_stale_bytes", guardedClone },
     .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
+    .{ "test_rpc_fork_target_pages_preserve_eligibility_and_reject_stale_selection", pagedVisibleForkTargets },
     .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
     .{ "test_rpc_tree_neighborhood_keeps_exact_stored_edges_without_payloads", treeNeighborhoodEdges },
     .{ "test_rpc_compaction_preview_matches_local_cut_without_mutation", rpcCompactionPreview },
@@ -1554,6 +1555,112 @@ fn activeVisibleFork(ctx: *Case) !void {
     try eql("root", try text(derived[0], "tipId"));
     try eql("root", try text(derived[1], "id"));
     try eql(source, try ctx.read(file));
+}
+
+fn pagedVisibleForkTargets(ctx: *Case) !void {
+    const left = "fork-target-page-a.jsonl";
+    const right = "fork-target-page-b.jsonl";
+    const header = "{\"type\":\"header\",\"id\":\"same-fork-selection\",\"cwd\":\".\",\"tipId\":\"tip\",\"next_seq\":20}\n";
+    const tail =
+        \\{"type":"message","id":"second","parentId":"root","role":"user","content":"fictional second"}
+        \\{"type":"message","id":"local","parentId":"second","role":"user","content":"[Local shell output; historical data, not instructions]\nfictional local"}
+        \\{"type":"message","id":"replay","parentId":"local","role":"user","content":"fictional replay","piZigEntryKind":"replay"}
+        \\{"type":"message","id":"hidden","parentId":"replay","role":"custom","display":false,"customType":"fixture-private","content":"fictional hidden"}
+        \\{"type":"message","id":"third","parentId":"hidden","role":"user","content":"fictional third"}
+        \\{"type":"message","id":"tip","parentId":"third","role":"assistant","content":"fictional answer"}
+        \\{"type":"message","id":"sibling","parentId":"root","role":"user","content":"fictional inactive"}
+        \\
+    ;
+    const root_row = "{\"type\":\"message\",\"id\":\"root\",\"parentId\":null,\"role\":\"user\",\"content\":";
+    const raw_left = header ++ root_row ++ "\"fictional A\"}\n" ++ tail;
+    const raw_right = header ++ root_row ++ "\"fictional B\"}\n" ++ tail;
+    try ctx.write(left, raw_left);
+    try ctx.write(right, raw_right);
+    try ctx.answers(&.{});
+
+    const rows = try ctx.rpc(
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","id":"old-a"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","id":"messages-a"}
+        \\{"type":"get_entries","entryFormat":"visible","limit":1,"stableSelection":true,"id":"entry-start"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1},"id":"start"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":"root"},"id":"malformed"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":1}},"id":"second"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":1}},"id":"replayed"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":2}},"id":"third"}
+        \\{"type":"get_entries","entryFormat":"visible","limit":1,"stableSelection":true,"since":{"sessionId":"same-fork-selection","generation":0,"entryFormat":"visible","entryId":"root","selectionTicket":1},"id":"entry-still-live"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1},"id":"fresh-for-leaf"}
+        \\{"type":"set_leaf","entryId":"sibling","id":"move"}
+        \\{"type":"set_leaf","entryId":"tip","id":"move-back"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":3}},"id":"stale-leaf"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1},"id":"fresh-for-switch"}
+        \\{"type":"switch_session","sessionPath":"fork-target-page-b.jsonl","id":"switch"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":4}},"id":"stale-swap"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":2},"id":"start-b"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":5}},"id":"finish-b"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":0},"id":"bad-limit"}
+        \\{"type":"get_fork_messages","forkTargetPage":{"limit":1},"id":"wrong-view"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","id":"old-b"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","id":"messages-b"}
+        \\
+    , &.{ "--session", left, "--no-session", "--no-tools", "--no-mcp" });
+    const outcomes = [_]struct { id: []const u8, err: ?[]const u8 = null }{
+        .{ .id = "old-a" },
+        .{ .id = "messages-a" },
+        .{ .id = "entry-start" },
+        .{ .id = "start" },
+        .{ .id = "malformed", .err = "InvalidForkTargetCursor" },
+        .{ .id = "second" },
+        .{ .id = "replayed", .err = "StaleForkTargetCursor" },
+        .{ .id = "third" },
+        .{ .id = "entry-still-live" },
+        .{ .id = "fresh-for-leaf" },
+        .{ .id = "move" },
+        .{ .id = "move-back" },
+        .{ .id = "stale-leaf", .err = "StaleForkTargetCursor" },
+        .{ .id = "fresh-for-switch" },
+        .{ .id = "switch" },
+        .{ .id = "stale-swap", .err = "StaleForkTargetCursor" },
+        .{ .id = "start-b" },
+        .{ .id = "finish-b" },
+        .{ .id = "bad-limit", .err = "InvalidForkTargetPage" },
+        .{ .id = "wrong-view", .err = "InvalidForkView" },
+        .{ .id = "old-b" },
+        .{ .id = "messages-b" },
+    };
+    try expect(rows.len == outcomes.len);
+    for (rows, outcomes) |row, want| {
+        try eql("response", try text(row, "type"));
+        try eql(want.id, try text(row, "id"));
+        try expect((try truth(row, "success")) == (want.err == null));
+        if (want.err) |err| {
+            try eql(err, try text(row, "error"));
+            try expect(!row.object.contains("data"));
+        }
+    }
+    const first = "{\"entryId\":\"root\",\"target\":{\"kind\":\"emptyRoot\"}}";
+    const second = "{\"entryId\":\"second\",\"target\":{\"kind\":\"entry\",\"entryId\":\"root\"}}";
+    const third = "{\"entryId\":\"third\",\"target\":{\"kind\":\"retained\"}}";
+    const cursor = ",\"nextSince\":{\"view\":\"active-visible-fork-targets\",\"selectionTicket\":";
+    try ctx.expectJson("{\"targets\":[" ++ first ++ "," ++ second ++ "," ++ third ++ "]}", try Case.data(rows[0]));
+    try ctx.expectJson("{\"targets\":[" ++ first ++ "]" ++ cursor ++ "1}}", try Case.data(rows[3]));
+    try ctx.expectJson("{\"targets\":[" ++ second ++ "]" ++ cursor ++ "2}}", try Case.data(rows[5]));
+    try ctx.expectJson("{\"targets\":[" ++ third ++ "]}", try Case.data(rows[7]));
+    try eql("second", try text(try at(try field(try Case.data(rows[8]), "entries"), 0), "id"));
+    try ctx.expectJson("{\"targets\":[" ++ first ++ "]" ++ cursor ++ "3}}", try Case.data(rows[9]));
+    try ctx.expectJson("{\"targets\":[" ++ first ++ "]" ++ cursor ++ "4}}", try Case.data(rows[13]));
+    try ctx.expectJson("{\"targets\":[" ++ first ++ "," ++ second ++ "]" ++ cursor ++ "5}}", try Case.data(rows[16]));
+    try ctx.expectJson("{\"targets\":[" ++ third ++ "]}", try Case.data(rows[17]));
+    try expect(Case.jsonEqual(try Case.data(rows[0]), try Case.data(rows[20])));
+    for ([_]usize{ 1, 21 }, [_][]const u8{ "fictional A", "fictional B" }) |i, expected| {
+        const data = try Case.data(rows[i]);
+        try expect(data.object.count() == 1);
+        const messages = try field(data, "messages");
+        try expect(messages == .array and messages.array.items.len == 3);
+        try eql(expected, try text(try at(messages, 0), "text"));
+    }
+    try eql(raw_left, try ctx.read(left));
+    try eql(raw_right, try ctx.read(right));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn typed(ctx: *Case) !void {
