@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
+    .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
     .{ "test_picker_reports_only_opted_in_redacted_question_and_permission_states", pickerProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
@@ -1821,6 +1822,164 @@ fn terminalProgress(ctx: *Case) !void {
     try Case.contains(plain.stdout, text);
     try Case.absent(plain.stdout, "\x1b]9;4;");
     try std.testing.expectEqualStrings(opt_in, try ctx.read(path));
+}
+
+fn reloadTerminalProgress(ctx: *Case) !void {
+    // ConPTY may consume progress OSCs, so absence there cannot prove a veto.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const profile = "agent/settings.json";
+    const off = "{\"terminal\":{\"showTerminalProgress\":false}}";
+    const on = "{\"terminal\":{\"showTerminalProgress\":true}}";
+    const malformed = "{\"terminal\":{\"showTerminalProgress\":\"true\"},\"outputPad\":1}";
+    const veto_on = "{\"terminal\":{\"showTerminalProgress\":true},\"outputPad\":1}";
+    const baseline = "C44-WITNESS-BASELINE";
+    const wrote_off = "C44-WITNESS-WROTE-OFF";
+    const pending = "C44-WITNESS-PENDING";
+    const disabled = "C44-WITNESS-DISABLED";
+    const wrote_bad = "C44-WITNESS-WROTE-BAD";
+    const retained = "C44-WITNESS-RETAINED";
+    const wrote_on = "C44-WITNESS-WROTE-ON";
+    const restored = "C44-WITNESS-RESTORED";
+    const veto_baseline = "C44-VETO-BASELINE";
+    const veto_write = "C44-VETO-WROTE-ON";
+    const veto_later = "C44-VETO-LATER";
+    const ignored_project = "Project resources: ignored.";
+    const reloaded = "Reloaded:";
+
+    const fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const status = "session entries";
+        const prompt = "> ";
+        const prefix = "\x1b]9;4;";
+        const Turn = struct {
+            keys: []const u8,
+            marker: []const u8,
+            active: bool = false,
+            padded: ?bool = null,
+        };
+
+        fn reply(c: *Case, line: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .content = line }, .{}));
+        }
+
+        fn writeProfile(c: *Case, id: []const u8, document: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = document } },
+            } }, .{}));
+        }
+
+        fn beforeNextStatus(remaining: *[]const u8) ![]const u8 {
+            const at = std.mem.indexOf(u8, remaining.*, status) orelse return error.MissingFixture;
+            const prior = remaining.*[0..at];
+            remaining.* = remaining.*[at + status.len ..];
+            return prior;
+        }
+
+        fn afterPrompt(frame: []const u8) ![]const u8 {
+            const at = std.mem.indexOf(u8, frame, prompt) orelse return error.MissingFixture;
+            try Case.absent(frame[0..at], prefix);
+            return frame[at + prompt.len ..];
+        }
+
+        fn checkFrame(frame: []const u8, marker: []const u8, active: bool, padded: ?bool) !void {
+            const at = std.mem.indexOf(u8, frame, marker) orelse return error.MissingFixture;
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame, marker));
+            try std.testing.expectEqual(@as(usize, if (active) 2 else 0), std.mem.count(u8, frame, prefix));
+            if (active) {
+                const begin = std.mem.indexOf(u8, frame[0..at], progress_active) orelse return error.MissingFixture;
+                const clear = std.mem.indexOf(u8, frame[0..at], progress_clear) orelse return error.MissingFixture;
+                try std.testing.expect(begin < clear);
+            }
+            if (padded) |expected| {
+                try std.testing.expectEqual(expected, at > 0 and frame[at - 1] == ' ');
+                const rest = frame[at + marker.len ..];
+                try std.testing.expect(if (expected)
+                    std.mem.startsWith(u8, rest, " \n") or std.mem.startsWith(u8, rest, " \r\n")
+                else
+                    std.mem.startsWith(u8, rest, "\n") or std.mem.startsWith(u8, rest, "\r\n"));
+            }
+        }
+
+        fn drive(c: *Case, startup_key: []const u8, startup_reply: []const u8, startup_active: bool, comptime turns: []const Turn) !void {
+            var stages: [turns.len + 1]Stage = undefined;
+            for (turns, 0..) |turn, i| stages[i] = .{
+                .wait_for = if (i == 0) .initial else .prompt,
+                .keys = turn.keys,
+            };
+            stages[turns.len] = .{ .wait_for = .prompt, .keys = "/quit\r" };
+            const output = try checkTerm(try terminal.run(c, .{
+                .no_session = true,
+                .flags = &.{ "--tools", "write", startup_key },
+                .timeout_ms = 19000,
+                .stages = &stages,
+            }));
+            // Each stock prompt gate requires a fresh status and actual raw mode.
+            // The next status then bounds the complete submitted command's output.
+            var remaining = output;
+            const opening = try beforeNextStatus(&remaining);
+            try Case.contains(opening, "\x1b[?1049h");
+            try Case.contains(opening, "\x1b[?2004h");
+            try checkFrame(opening, startup_reply, startup_active, false);
+            for (turns) |turn| {
+                const frame = try afterPrompt(try beforeNextStatus(&remaining));
+                try checkFrame(frame, turn.marker, turn.active, turn.padded);
+            }
+            try Case.absent(remaining, status);
+            const closing = try afterPrompt(remaining);
+            try Case.absent(closing, prefix);
+            try Case.contains(closing, "\x1b[?1049l");
+            try Case.contains(closing, "\x1b[?2004l");
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, on);
+    try ctx.answersValue([_]Case.Json{
+        try fixture.reply(ctx, baseline),
+        try fixture.writeProfile(ctx, "progress-off", off),
+        try fixture.reply(ctx, wrote_off),
+        try fixture.reply(ctx, pending),
+        try fixture.reply(ctx, disabled),
+        try fixture.writeProfile(ctx, "progress-malformed", malformed),
+        try fixture.reply(ctx, wrote_bad),
+        try fixture.reply(ctx, retained),
+        try fixture.writeProfile(ctx, "progress-on", on),
+        try fixture.reply(ctx, wrote_on),
+        try fixture.reply(ctx, restored),
+    });
+    try fixture.drive(ctx, "start with progress enabled", baseline, true, &.{
+        .{ .keys = "/trust\r", .marker = ignored_project },
+        .{ .keys = "write the disabled profile\r", .marker = wrote_off, .active = true },
+        .{ .keys = "observe before committing\r", .marker = pending, .active = true },
+        .{ .keys = "/reload\r", .marker = reloaded },
+        .{ .keys = "observe the disabled turn\r", .marker = disabled },
+        .{ .keys = "write the malformed profile\r", .marker = wrote_bad },
+        .{ .keys = "/reload\r", .marker = reloaded },
+        // The independent padding marker proves the malformed document was
+        // actually committed; a scripted writer reply alone cannot prove it.
+        .{ .keys = "observe the last good turn\r", .marker = retained, .padded = true },
+        .{ .keys = "write the enabled profile\r", .marker = wrote_on },
+        .{ .keys = "/reload\r", .marker = reloaded },
+        .{ .keys = "observe the restored turn\r", .marker = restored, .active = true, .padded = false },
+    });
+    try std.testing.expectEqualStrings(on, try ctx.read(profile));
+
+    try ctx.write(profile, off);
+    try ctx.answersValue([_]Case.Json{
+        try fixture.reply(ctx, veto_baseline),
+        try fixture.writeProfile(ctx, "progress-veto", veto_on),
+        try fixture.reply(ctx, veto_write),
+        try fixture.reply(ctx, veto_later),
+    });
+    try fixture.drive(ctx, "start with progress disabled", veto_baseline, false, &.{
+        .{ .keys = "/trust\r", .marker = ignored_project },
+        .{ .keys = "write an enabled startup veto fixture\r", .marker = veto_write },
+        .{ .keys = "/reload\r", .marker = reloaded },
+        .{ .keys = "observe the startup veto\r", .marker = veto_later, .padded = true },
+    });
+    try std.testing.expectEqualStrings(veto_on, try ctx.read(profile));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn pickerProgramStatus(ctx: *Case) !void {
