@@ -3488,6 +3488,7 @@ fn compatibleFollowUpChords(ctx: *Case) !void {
     const output = try checkTerm(try terminal.run(ctx, .{
         .session = archive,
         .timeout_ms = 16000,
+        .report_timeout_state = true,
         .stages = &.{
             .{ .keys = "first chord\x1b\r" },
             .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "\x1b[1;3A" },
