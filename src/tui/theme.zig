@@ -187,6 +187,9 @@ pub const Registry = struct {
 
     fn applyFile(self: *Registry, json: []const u8, origin: Origin) !void {
         var parsed = try parseDepth(self.arena, json, self.rgb_enabled);
+        // "system" is the built-in appearance-derived choice, not an
+        // inventory name a custom palette can claim.
+        if (std.mem.eql(u8, parsed.name, "system")) return;
         if (origin == .package) {
             // New package titles are display-only and cannot carry C1/Bidi
             // controls, raw escape bytes or leading/trailing blanks.
@@ -394,6 +397,74 @@ test "system and paired themes resolve without changing named palettes or failed
         try snapshot.registry.select("dark");
         try t.expectEqualStrings(ansi.cyan, snapshot.registry.get().accent);
     }
+}
+
+test "declared and explicit palettes cannot replace the built-in system choice" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var mem = std.heap.ArenaAllocator.init(gpa);
+    defer mem.deinit();
+    const a = mem.allocator();
+
+    try tmp.dir.createDirPath(io, "profile/declared");
+    const leaves = [_]struct { path: []const u8, value: []const u8 }{
+        .{ .path = "profile/settings.json", .value = "{\"themes\":[\"declared/owner.json\",\"declared/system.json\"]}" },
+        .{ .path = "profile/declared/owner.json", .value = "{\"name\":\"owner-choice\",\"colors\":{\"accent\":25}}" },
+        .{ .path = "profile/declared/system.json", .value = "{\"name\":\"system\",\"colors\":{\"accent\":26}}" },
+        .{ .path = "system-cli.json", .value = "{\"name\":\"system\",\"colors\":{\"accent\":27}}" },
+        .{ .path = "ordinary-cli.json", .value = "{\"name\":\"cli-choice\",\"colors\":{\"accent\":28}}" },
+    };
+    for (leaves) |leaf| try tmp.dir.writeFile(io, .{ .sub_path = leaf.path, .data = leaf.value });
+    const profile = try tmp.dir.realPathFileAlloc(io, "profile", a);
+    const loaded_paths = [_][]const u8{
+        try tmp.dir.realPathFileAlloc(io, "system-cli.json", a),
+        try tmp.dir.realPathFileAlloc(io, "ordinary-cli.json", a),
+    };
+    const opts: Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = null,
+        .paths = &loaded_paths,
+        .disabled = false,
+        .appearance = .light,
+    };
+    var current = try Snapshot.init(gpa, io, opts);
+    defer current.deinit();
+    try t.expectEqualStrings("dark", current.registry.get().name);
+    try t.expectEqual(@as(usize, 4), current.registry.attempts);
+    try t.expectEqual(@as(usize, 5), current.registry.items.items.len);
+    const owned_choices = try current.registry.profileChoices(a, false);
+    try t.expectEqual(@as(usize, 1), owned_choices.len);
+    try t.expectEqualStrings("owner-choice", owned_choices[0]);
+
+    try current.registry.select("owner-choice");
+    try t.expectEqualStrings("\x1b[38;5;25m", current.registry.get().accent);
+    try current.registry.select("cli-choice");
+    try t.expectEqualStrings("\x1b[38;5;28m", current.registry.get().accent);
+    try current.registry.select("system");
+    try t.expectEqual(Origin.builtin, current.registry.get().origin);
+    try t.expectEqualStrings(light_palette.accent, current.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/declared/system.json", .data = "{\"name\":\"system\",\"colors\":{\"accent\":30}}" });
+    var fresh = try current.reload(io);
+    defer fresh.deinit();
+    try t.expectEqualStrings("system", fresh.registry.get().name);
+    try t.expectEqual(Origin.builtin, fresh.registry.get().origin);
+    try t.expectEqualStrings(light_palette.accent, fresh.registry.get().accent);
+    try t.expectEqual(@as(usize, 4), fresh.registry.attempts);
+
+    var disabled = opts;
+    disabled.disabled = true;
+    var explicit_only = try Snapshot.init(gpa, io, disabled);
+    defer explicit_only.deinit();
+    try t.expectError(error.UnknownTheme, explicit_only.registry.select("owner-choice"));
+    try explicit_only.registry.select("cli-choice");
+    try t.expectEqualStrings("\x1b[38;5;28m", explicit_only.registry.get().accent);
+    try explicit_only.registry.select("system");
+    try t.expectEqual(Origin.builtin, explicit_only.registry.get().origin);
+    try t.expectEqualStrings(light_palette.accent, explicit_only.registry.get().accent);
 }
 
 test "profile palette choices exclude transient and project definitions and preserve live selection" {

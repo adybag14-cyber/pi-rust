@@ -128,6 +128,8 @@ jobs:
             --test-filter 'local compaction keeps a readable focused excerpt under a tight byte cap' \
             --test-filter 'local focus recognizes Unicode spaces without rewriting historical keywords' \
             --test-filter 'terminal diagnostics do not change the visible or focused compaction summary' \
+            --test-filter 'SDK strict native branch exchange owns the exact ancestry despite a projected sibling' \
+            --test-filter 'SDK strict native branch exchange refuses selected projection markers and never falls back' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig tests/native/profile_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
@@ -192,15 +194,15 @@ jobs:
             --test-filter 'ordinary trusted project Markdown reload uses one settings generation' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
-          for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; do
+          for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig src/tui/theme.zig tests/native/terminal_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'Display source differs from canonical Git blob: %s\n' "$source" >&2
               exit 1
             fi
           done
           printf '%s\n' 'Display source matches canonical Git blobs'
-          if ! zig fmt --check src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; then
-            for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; do
+          if ! zig fmt --check src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig src/tui/theme.zig tests/native/terminal_cases.zig; then
+            for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig src/tui/theme.zig tests/native/terminal_cases.zig; do
               if zig fmt --check "$source"; then continue; fi
               canonical="$(mktemp "$PWD/.zig-cache/display-format.XXXXXX")"
               zig fmt --stdin < "$source" > "$canonical"
@@ -224,6 +226,9 @@ jobs:
             --test-filter 'typed filtered model reorder swaps only adjacent enabled order slots and keeps the selected model' \
             --test-filter 'model order skips disabled choices, cannot reorder hidden rows and rejects pasted controls' \
             --test-filter 'model relevance returns original positions and leaves hidden rows alone' \
+            --test-filter 'declared and explicit palettes cannot replace the built-in system choice' \
+            --test-filter 'system and paired themes resolve without changing named palettes or failed selections' \
+            --test-filter 'theme discovery off admits explicit palettes only and keeps that gate on reload' \
             --cache-dir "$node_proof_cache/display-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Display selected graph complete'
           for source in src/ai/openai.zig src/ai/sse.zig src/ai/wire.zig src/coding_agent/args.zig src/coding_agent/rpc.zig src/main.zig tests/native/stream_cases.zig; do

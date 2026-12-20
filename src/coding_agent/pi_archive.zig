@@ -169,6 +169,12 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
     return renderAt(gpa, sess, now, null, .ordinary);
 }
 
+/// Pure strict export of an exact native ancestry. The caller supplies the
+/// intact source and owns the returned bytes; no file or clock is accessed.
+pub fn renderUnprojectedBranch(gpa: Allocator, sess: *const session.Session, now: i64, entry_id: []const u8) ![]u8 {
+    return renderAt(gpa, sess, now, entry_id, .require_unprojected);
+}
+
 /// The CLI has already chosen the exact branch and required redirected
 /// stdout. Serialize fully before the first byte leaves the process.
 pub fn writeActiveStdout(gpa: Allocator, io: Io, sess: *const session.Session, omit_hidden_custom: bool) !void {
