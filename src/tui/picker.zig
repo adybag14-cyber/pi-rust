@@ -579,8 +579,44 @@ const Menu = struct {
         return gutter;
     }
 
-    // Labels may come from untrusted imported sessions. Strip controls even
-    // on narrow terminals; never split a UTF-8 scalar across frames.
+    const LabelClip = union(enum) {
+        legacy,
+        clipped,
+        fits: struct { bytes: usize, remaining: usize },
+    };
+
+    fn completeLabelCluster(text: []const u8, budget: usize) LabelClip {
+        // Adjacent ASCII never joins except CRLF, which uses the old
+        // separate scalar transformations. Let plain rows stay byte-exact.
+        if (text.len == 0 or (text[0] < 0x80 and (text.len == 1 or text[1] < 0x80))) return .legacy;
+        const grapheme = @import("grapheme.zig");
+        var end: usize = 0;
+        var remaining = budget;
+        while (end < text.len) {
+            const n = std.unicode.utf8ByteSequenceLength(text[end]) catch break;
+            if (n > text.len - end) break;
+            const next = end + n;
+            const scalar = text[end..next];
+            const cp = std.unicode.utf8Decode(scalar) catch break;
+            // Check only with a complete lookahead scalar, never at a
+            // fabricated end of a clipped run. An invalid suffix goes to
+            // the old scalar path; it cannot extend a clean UTF-8 cluster.
+            if (end != 0 and grapheme.boundary(text[0..next], end)) break;
+            if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0) or
+                (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069))
+                return .legacy;
+            // Each scalar takes at least one cell and no more than twice
+            // its charged cell count in bytes. With the line's 240-cell
+            // cap, this examines at most 480 bytes plus one scalar.
+            remaining = grapheme.remainingCells(scalar, remaining) orelse return .clipped;
+            end = next;
+        }
+        if (end == 0) return .legacy;
+        return .{ .fits = .{ .bytes = end, .remaining = remaining } };
+    }
+
+    // Imported labels still use the existing safe text writer. A bounded
+    // clean grapheme either fits whole or is left out of the current row.
     fn line(w: *Io.Writer, label: []const u8, width: usize, active: bool, gutter: []const u8) !void {
         try w.writeAll("\r\x1b[2K");
         if (width <= 4) return;
@@ -590,12 +626,37 @@ const Menu = struct {
         var cells: usize = @min(width - 3 - gutter.len, 240);
         var i: usize = 0;
         while (i < label.len and cells > 0) {
+            switch (completeLabelCluster(label[i..], cells)) {
+                .clipped => break,
+                .fits => |fit| {
+                    try render.safeText(w, label[i..][0..fit.bytes]);
+                    cells = fit.remaining;
+                    i += fit.bytes;
+                    continue;
+                },
+                .legacy => {},
+            }
             const b = label[i];
             const n = std.unicode.utf8ByteSequenceLength(b) catch 1;
             if (n > label.len - i) break;
             const cost: usize = if (b >= 0x80 or b < 0x20 or b == 0x7f) 2 else 1;
             if (cost > cells) break;
-            if (b <= 0x20) try w.writeByte(' ') else try render.safeText(w, label[i..][0..n]);
+            if (b <= 0x20) {
+                try w.writeByte(' ');
+            } else {
+                const scalar = label[i..][0..n];
+                if (std.mem.indexOfAny(u8, scalar, "\n\t") == null) {
+                    try render.safeText(w, scalar);
+                } else {
+                    // Only a malformed nominal multibyte slice can put
+                    // LF/TAB after this lead. Keep the same repairs and
+                    // cost but flatten those retained bytes to this row.
+                    var storage: [4 * "\u{fffd}".len]u8 = undefined;
+                    var safe = Io.Writer.fixed(&storage);
+                    try render.safeText(&safe, scalar);
+                    for (safe.buffered()) |byte| try w.writeByte(if (byte == '\n' or byte == '\t') ' ' else byte);
+                }
+            }
             cells -= cost;
             i += n;
         }
@@ -1810,6 +1871,54 @@ test "picker searches by original index, handles Unicode edits and ignores paste
     try std.testing.expectEqual(@as(?usize, 3), try menu.choose(std.testing.allocator, &q, null, 80, 0));
     var cancel = Io.Reader.fixed("zz\r\x03");
     try std.testing.expectEqual(@as(?usize, null), try menu.choose(std.testing.allocator, &cancel, null, 80, 1));
+}
+
+test "picker line clips whole combining and joined clusters at the existing cell reserve" {
+    const t = std.testing;
+    const prefix = "\r\x1b[2K> ";
+    const accent = "e\u{0301}";
+    const joined = "\u{1f469}\u{200d}\u{1f4bb}";
+    const exact = "\u{00e9}" ++ "\u{0301}" ** 119;
+    const giant = exact ++ "\u{0301}" ** 2048 ++ "tail";
+    const cases = [_]struct { label: []const u8, width: usize, expected: []const u8 }{
+        .{ .label = accent ++ "X", .width = 5, .expected = prefix },
+        .{ .label = accent ++ "X", .width = 6, .expected = prefix ++ accent },
+        .{ .label = accent ++ "X", .width = 7, .expected = prefix ++ accent ++ "X" },
+        .{ .label = joined ++ "X", .width = 8, .expected = prefix },
+        .{ .label = joined ++ "X", .width = 9, .expected = prefix ++ joined },
+        .{ .label = joined ++ "X", .width = 10, .expected = prefix ++ joined ++ "X" },
+        .{ .label = exact ++ "X", .width = 500, .expected = prefix ++ exact },
+        .{ .label = giant, .width = 500, .expected = prefix },
+    };
+    for (cases) |case| {
+        var storage: [1024]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try Menu.line(&writer, case.label, case.width, true, "");
+        try t.expectEqualStrings(case.expected, writer.buffered());
+    }
+}
+
+test "picker line keeps ASCII gutters and legacy scalar repairs without embedded line breaks" {
+    const t = std.testing;
+    const prefix = "\r\x1b[2K> ";
+    const cases = [_]struct { label: []const u8, width: usize, active: bool = true, gutter: []const u8 = "", expected: []const u8 }{
+        .{ .label = "abcd", .width = 4, .expected = "\r\x1b[2K" },
+        .{ .label = "abcd", .width = 7, .gutter = "[x] ", .expected = prefix },
+        .{ .label = "abcd", .width = 9, .active = false, .gutter = "[x] ", .expected = "\r\x1b[2K  [x] ab" },
+        .{ .label = "a" ** 260, .width = 500, .expected = prefix ++ "a" ** 240 },
+        .{ .label = "A\n\t\r\x7f\x1b\u{0085}\u{202e}\u{2066}Z", .width = 80, .expected = prefix ++ "A   \u{fffd} \u{fffd}\u{fffd}\u{fffd}Z" },
+        .{ .label = "A\xf0\x9f", .width = 80, .expected = prefix ++ "A" },
+        .{ .label = "\xc2\nA\xe2\r\nB\xc2\tC\xffD", .width = 80, .expected = prefix ++ "\u{fffd} A\u{fffd} B\u{fffd} C\u{fffd}D" },
+        .{ .label = "\xc2\nX", .width = 5, .expected = prefix ++ "\u{fffd} " },
+        .{ .label = "\xc2\nX", .width = 6, .expected = prefix ++ "\u{fffd} X" },
+    };
+    for (cases) |case| {
+        var storage: [1024]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try Menu.line(&writer, case.label, case.width, case.active, case.gutter);
+        try t.expectEqualStrings(case.expected, writer.buffered());
+        try t.expect(std.mem.indexOfAny(u8, writer.buffered(), "\n\t") == null);
+    }
 }
 
 test "picker renders only owned frame controls, clips labels and contains line breaks" {
