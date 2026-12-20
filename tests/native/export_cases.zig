@@ -439,7 +439,7 @@ fn rpcHtmlOmitHidden(ctx: *Case) !void {
     for (replies, ids, 0..) |row, id, index| {
         try eql("response", try text(row, "type"));
         try eql(id, try text(row, "id"));
-        try expect((try truth(row, "success")) == (index < 5 or index == 9));
+        try expect((try Case.truth(row, "success")) == (index < 5 or index == 9));
     }
     for (replies[1..5], [_][]const u8{ "legacy.html", "false.html", "selected.html", inferred }) |row, path| {
         try eql("export_html", try text(row, "command"));
@@ -483,7 +483,7 @@ fn rpcHtmlOmitHidden(ctx: *Case) !void {
     try not(current, "fictional requested");
 
     const held = try ctx.rpc("{\"type\":\"export_html\",\"id\":\"existing-default\",\"omitHiddenCustom\":true}\n", flags);
-    try expect(held.len == 1 and !try truth(held[0], "success"));
+    try expect(held.len == 1 and !try Case.truth(held[0], "success"));
     try expect(!held[0].object.contains("data"));
     try eql(current, try ctx.read(inferred));
     try eql(input, try ctx.read(source));
