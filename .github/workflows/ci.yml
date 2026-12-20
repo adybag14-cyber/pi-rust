@@ -203,6 +203,7 @@ jobs:
             --test-filter 'MCP diagnostics accept only explicit numeric loopback targets without extras' \
             --test-filter 'MCP preview ignores connection material and rejects normalized cross-source collisions' \
             --test-filter 'MCP event parser consumes a single bounded reply and requires matching identity' \
+            --test-filter 'MCP resource read requires a bounded exact opaque URN and one owned plain text value' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
           for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/keys.zig src/tui/picker.zig src/tui/render.zig src/tui/theme.zig tests/native/terminal_cases.zig; do

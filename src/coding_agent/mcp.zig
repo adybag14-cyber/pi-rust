@@ -1,6 +1,6 @@
 //! Explicit, read-only MCP diagnostics: optional bounded resource counts and
-//! tool exposure. No resource reads, subprocesses, model tools, external
-//! hosts, redirects or credential expansion.
+//! tool exposure, or one bounded local text resource. No subprocesses, model
+//! tools, external hosts, redirects or credential expansion.
 //! Streamable HTTP subset: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
 const std = @import("std");
 const Io = std.Io;
@@ -13,6 +13,8 @@ const max_bytes = 256 * 1024;
 const max_tools = 256;
 const max_exposure_rules = 128;
 const max_resources = 256;
+const max_resource_read_uri = 256;
+const max_resource_read_text = 64 * 1024;
 const max_pages = 8;
 const protocol = "2025-11-25";
 const Kind = enum { stdio, http, loopback, override };
@@ -123,6 +125,23 @@ fn matchesExposurePattern(pattern: []const u8, name: []const u8) bool {
         if (part.len == 0) continue;
         const at = std.mem.indexOf(u8, remaining, part) orelse return false;
         remaining = remaining[at + part.len ..];
+    }
+    return true;
+}
+
+fn validResourceReadUri(uri: []const u8) bool {
+    const scheme = "urn:";
+    if (uri.len > max_resource_read_uri or !std.mem.startsWith(u8, uri, scheme)) return false;
+    const rest = uri[scheme.len..];
+    const split = std.mem.indexOfScalar(u8, rest, ':') orelse return false;
+    const namespace = rest[0..split];
+    const identifier = rest[split + 1 ..];
+    if (namespace.len < 2 or namespace.len > 32 or identifier.len == 0) return false;
+    if (!std.ascii.isAlphanumeric(namespace[0]) or !std.ascii.isAlphanumeric(namespace[namespace.len - 1]) or
+        !std.ascii.isAlphanumeric(identifier[0])) return false;
+    for (namespace) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
+    for (identifier) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-' and ch != '.' and ch != ':') return false;
     }
     return true;
 }
@@ -574,6 +593,20 @@ fn eventStream(a: Allocator, reader: *Io.Reader, id: usize) !Value {
     return error.McpResponseTooLarge;
 }
 
+fn decodeResourceRead(a: Allocator, result: Value, requested: []const u8) ![]const u8 {
+    const contents = field(result, "contents") catch return error.InvalidMcpResourceRead;
+    if (contents != .array or contents.array.items.len != 1) return error.InvalidMcpResourceRead;
+    const entry = contents.array.items[0];
+    const uri = field(entry, "uri") catch return error.InvalidMcpResourceRead;
+    const mime = field(entry, "mimeType") catch return error.InvalidMcpResourceRead;
+    const body = field(entry, "text") catch return error.InvalidMcpResourceRead;
+    if (uri != .string or !eq(uri.string, requested) or mime != .string or !eq(mime.string, "text/plain") or
+        body != .string or entry.object.contains("blob")) return error.InvalidMcpResourceRead;
+    if (body.string.len > max_resource_read_text) return error.McpResourceTextTooLarge;
+    if (!std.unicode.utf8ValidateSlice(body.string)) return error.InvalidMcpResourceRead;
+    return a.dupe(u8, body.string);
+}
+
 fn requireStatelessTemplateResponse(head: std.http.Client.Response.Head) !void {
     var received = head.iterateHeaders();
     while (received.next()) |header| {
@@ -651,9 +684,26 @@ const Client = struct {
     }
 
     fn resources(self: *Client, capability: ?Value) !ResourceSummary {
-        // Only metadata cardinality crosses this boundary. Never display
-        // or dereference paths/URIs, descriptions, hints or cursor text.
-        const offered = capability orelse return .{};
+        return self.validateResourceInventory(capability, null);
+    }
+
+    fn readTextResource(self: *Client, uri: []const u8) ![]const u8 {
+        if (!self.stateless or !validResourceReadUri(uri)) return error.McpProbeNotPermitted;
+        const capabilities = try initializeProbeClient(self);
+        // Do not post a read before the whole inventory validates, even if
+        // the URI already appeared on an early page.
+        _ = try self.validateResourceInventory(capabilities.object.get("resources"), uri);
+        const result = try self.post(resource_read_id, "resources/read", .{ .uri = uri });
+        return decodeResourceRead(self.arena, result, uri);
+    }
+
+    fn validateResourceInventory(self: *Client, capability: ?Value, requested: ?[]const u8) !ResourceSummary {
+        // Inventory names and URIs remain inert. The only optional lookup
+        // is a byte-exact match in the finished inventory.
+        const offered = capability orelse {
+            if (requested != null) return error.McpResourceNotListed;
+            return .{};
+        };
         if (offered != .object) return error.InvalidMcpResources;
         const a = self.arena;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -677,7 +727,12 @@ const Client = struct {
                 if (next != .string or next.string.len == 0 or next.string.len > 2048 or
                     (try cursors.getOrPut(a, next.string)).found_existing) return error.InvalidMcpCursor;
                 cursor = next.string;
-            } else return .{ .advertised = true, .count = seen.count(), .pages = page + 1 };
+            } else {
+                if (requested) |uri| {
+                    if (!seen.contains(uri)) return error.McpResourceNotListed;
+                }
+                return .{ .advertised = true, .count = seen.count(), .pages = page + 1 };
+            }
         }
         return error.TooManyMcpPages;
     }
@@ -723,6 +778,7 @@ fn initializeProbeClient(client: anytype) !Value {
 }
 
 const first_template_id = 2 + 2 * max_pages;
+const resource_read_id = first_template_id + max_pages;
 
 fn templateInventory(client: anytype) !ResourceTemplateSummary {
     const capabilities = try initializeProbeClient(client);
@@ -760,11 +816,17 @@ fn templateInventory(client: anytype) !ResourceTemplateSummary {
 const Task = struct {
     client: Client,
     summary: bool = false,
+    resource_uri: ?[]const u8 = null,
     done: Io.Event = .unset,
 
     fn work(self: *Task) anyerror!Inventory {
         defer self.done.set(self.client.io);
         return self.client.list(self.summary);
+    }
+
+    fn workResourceRead(self: *Task) anyerror![]const u8 {
+        defer self.done.set(self.client.io);
+        return self.client.readTextResource(self.resource_uri.?);
     }
 
     fn workTemplates(self: *Task) anyerror!ResourceTemplateSummary {
@@ -808,6 +870,18 @@ fn probe(a: Allocator, io: Io, server: Server, port: u16, summary: bool) !ProbeR
     return .{
         .report = .{ .name = server.name, .port = port, .protocolVersion = task.client.version.?, .tools = items.tools },
         .resourceSummary = items.resourceSummary,
+    };
+}
+
+fn readResource(a: Allocator, io: Io, server: Server, port: u16, uri: []const u8) ![]const u8 {
+    var task: Task = .{
+        .client = .{ .arena = a, .io = io, .url = try admittedLoopbackUrl(a, server, port), .stateless = true },
+        .resource_uri = uri,
+    };
+    return runProbe([]const u8, io, &task, Task.workResourceRead) catch |err| {
+        // Reuse the SDK's unchanged stateless response check.
+        if (err == error.McpTemplateSessionNotPermitted) return error.McpResourceSessionNotPermitted;
+        return err;
     };
 }
 
@@ -863,6 +937,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     var json = false;
     var resource_summary = false;
     var tool_exposure = false;
+    var resource_uri: ?[]const u8 = null;
     var local_only = offline;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -877,7 +952,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
             continue;
         }
         if (eq(flag, "--tool-exposure")) {
-            if (tool_exposure) return error.InvalidMcpArguments;
+            if (tool_exposure or resource_uri != null) return error.InvalidMcpArguments;
             tool_exposure = true;
             continue;
         }
@@ -895,11 +970,14 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
             name = args[i];
         } else if (eq(flag, "--port") and port == null) {
             port = try portNumber(args[i]);
+        } else if (eq(flag, "--read-resource") and resource_uri == null and !tool_exposure) {
+            if (!validResourceReadUri(args[i])) return error.InvalidMcpResourceUri;
+            resource_uri = args[i];
         } else return error.InvalidMcpArguments;
     }
     if (project) |project_path| {
         // An overlay never activates a project configuration.
-        if (port != null or name != null or resource_summary or tool_exposure) return error.McpProbeDisabled;
+        if (port != null or name != null or resource_summary or tool_exposure or resource_uri != null) return error.McpProbeDisabled;
         const base_path = explicit orelse return error.InvalidMcpArguments;
         const base_start = try checkPreviewPath(base_path);
         const project_start = try checkPreviewPath(project_path);
@@ -918,6 +996,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     if ((port == null) != (name == null) or (port != null and explicit == null) or
         (resource_summary and name == null) or (tool_exposure and (name == null or resource_summary)))
         return error.InvalidMcpArguments;
+    if (resource_uri != null and (!json or name == null or resource_summary)) return error.InvalidMcpArguments;
     if (port != null and local_only) return error.McpProbeDisabled;
     const path = explicit orelse try std.fs.path.join(a, &.{ agent_dir orelse return error.NoAgentDir, "mcp.json" });
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -937,6 +1016,10 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     for (servers) |entry| {
         if (name) |which| {
             if (!eq(which, entry.name)) continue;
+            if (resource_uri) |uri| {
+                const body = try readResource(a, io, entry, port.?, uri);
+                return print(a, io, true, .{ .text = body }, "");
+            }
             const policy: ?ExposurePolicy = if (tool_exposure)
                 try parseExposurePolicy(a, selection.configuration orelse return error.McpProbeNotPermitted)
             else
@@ -1100,6 +1183,49 @@ test "MCP exposure policy resolves exact names before ordered wildcard rules and
     }
     try over.writer.writeAll("}}");
     try t.expectError(error.InvalidMcpToolExposure, parseExposurePolicy(a, try std.json.parseFromSliceLeaky(Value, a, over.written(), .{})));
+}
+
+test "MCP resource read requires a bounded exact opaque URN and one owned plain text value" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try t.expect(validResourceReadUri("urn:fixture:note.v1"));
+    try t.expect(validResourceReadUri("urn:Example-1:Chapter_A:Part-2"));
+    var limit: [max_resource_read_uri + 1]u8 = undefined;
+    @memset(&limit, 'a');
+    const prefix = "urn:fixture:";
+    @memcpy(limit[0..prefix.len], prefix);
+    try t.expect(validResourceReadUri(limit[0..max_resource_read_uri]));
+    try t.expect(!validResourceReadUri(&limit));
+    for ([_][]const u8{
+        "file:///fixture",
+        "https://example.invalid/fixture",
+        "./fixture",
+        "urn:f:note",
+        "urn:fixture:",
+        "URN:fixture:note",
+        "urn:fixture:some/path",
+        "urn:fixture:some*note",
+        "urn:fixture:note?q=1",
+        "urn:fixture:note#part",
+        "urn:fixture:%6Eote",
+        "urn:fixture:note more",
+    }) |uri| try t.expect(!validResourceReadUri(uri));
+
+    const source = try a.dupe(u8,
+        \\{"contents":[{"uri":"urn:fixture:note.v1","mimeType":"text/plain","text":"Owned caf\u00e9.","_meta":{"name":"not projected"}}]}
+    );
+    const parsed = try std.json.parseFromSliceLeaky(Value, a, source, .{});
+    const original = try field((try field(parsed, "contents")).array.items[0], "text");
+    const body = try decodeResourceRead(a, parsed, "urn:fixture:note.v1");
+    try t.expect(body.ptr != original.string.ptr);
+    @memset(source, 0);
+    try t.expectEqualStrings("Owned caf\u{e9}.", body);
+    const empty = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"contents":[{"uri":"urn:fixture:note.v1","mimeType":"text/plain","text":""}]}
+    , .{});
+    try t.expectEqualStrings("", try decodeResourceRead(a, empty, "urn:fixture:note.v1"));
 }
 
 test "MCP event parser consumes a single bounded reply and requires matching identity" {
