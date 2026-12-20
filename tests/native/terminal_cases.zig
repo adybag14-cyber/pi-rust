@@ -89,6 +89,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_direct_tree_filters_toggle_back_to_default_without_selecting", directTreeFilterToggles },
     .{ "test_fullscreen_direct_tree_filters_replace_bindings_and_disable_cleanly", directTreeFilterBindings },
+    .{ "test_posix_tree_default_and_user_toggles_preserve_query_and_focus", treeDefaultAndUserToggles },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
@@ -865,7 +866,7 @@ fn treeFilterKeys(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = "default Filter:" }, .keys = "\x1b[17~" },
             .{ .wait_for = .{ .saw = "no_tools Filter:" }, .keys = "\x1b[18~" },
             .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "nothing" },
-            .{ .wait_for = .{ .saw = "all Filter: nothing" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "all Filter: nothing" }, .keys = "\x7f" ** 7 },
             .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x03/session\r/quit\r" },
         },
     }));
@@ -921,7 +922,7 @@ fn directTreeFilterToggles(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = "[1/2] no_tools Filter: probe" }, .keys = "\x14" },
             .{ .wait_for = .{ .saw = "[1/3] default Filter: probe" }, .keys = "\x0c" },
             .{ .wait_for = .{ .saw = "[1/1] labeled Filter: probe" }, .keys = "\x0c" },
-            .{ .wait_for = .{ .saw = "default Filter: probe" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "default Filter: probe" }, .keys = "\x7f" ** 5 },
             .{ .wait_for = .{ .saw = "[1/5] default Filter:" }, .keys = "\x03/session\r" },
             .{ .wait_for = .{ .saw = "session id=tree-df" }, .keys = "/quit\r" },
         },
@@ -972,7 +973,7 @@ fn directTreeFilterBindings(ctx: *Case) !void {
         .stages = &.{
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x14\x0c\x1b[12~\x1b[17~probe" },
-            .{ .wait_for = .{ .saw = "[1/4] all Filter: probe" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[1/4] all Filter: probe" }, .keys = "\x7f" ** 5 },
             .{ .wait_for = .{ .saw = "[1/7] all Filter:" }, .keys = "\x03/session\r" },
             .{ .wait_for = .{ .saw = "session id=tree-df" }, .keys = "/quit\r" },
         },
@@ -981,6 +982,173 @@ fn directTreeFilterBindings(ctx: *Case) !void {
         try Case.absent(disabled, marker);
     try expectDirectTreeReadOnly(ctx, disabled);
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+}
+
+fn treeDefaultAndUserToggles(ctx: *Case) !void {
+    // This case proves complete raw original rows and focus, not just a
+    // filter heading. ConPTY may omit unchanged cells in a display delta.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Witness = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const archive = "tree-user-default-owned.jsonl";
+        const history =
+            \\{"type":"header","id":"tree-user-default-owner","cwd":".","tipId":"tip","next_seq":7}
+            \\{"type":"message","id":"root","parentId":null,"role":"user","content":"needle root question"}
+            \\{"type":"message","id":"peer","parentId":"root","role":"assistant","content":"needle side branch"}
+            \\{"type":"message","id":"parent","parentId":"root","role":"assistant","content":"needle active parent"}
+            \\{"type":"message","id":"needle-book","parentId":"parent","role":"custom","content":"UNSHOWN-BOOKKEEPING-KEY81","customType":"owned","display":false}
+            \\{"type":"message","id":"chosen","parentId":"parent","role":"user","content":"needle chosen question"}
+            \\{"type":"message","id":"tip","parentId":"chosen","role":"assistant","content":"active tail stays"}
+            \\
+        ;
+        const Row = enum { root, parent, chosen, tip, book, peer };
+        const labels = [_][]const u8{
+            ". root user   needle root question",
+            ". | parent assistant   needle active parent",
+            ". | | chosen user   needle chosen question",
+            "* | | tip assistant   active tail stays",
+            "  | | needle-book custom   [hidden custom message]",
+            "  | peer assistant   needle side branch",
+        };
+        const full: []const Row = &.{ .root, .parent, .chosen, .tip, .book, .peer };
+        const hits: []const Row = &.{ .root, .parent, .chosen, .book, .peer };
+        const users: []const Row = &.{ .root, .chosen };
+        const defaults: []const Row = &.{ .root, .parent, .chosen, .peer };
+        const View = struct { heading: []const u8, order: []const Row, focus: Row, fold_gutter: bool = false };
+        const Step = struct { view: View, keys: []const u8 };
+        const full_tip: View = .{ .heading = "[4/6] all Filter: ", .order = full, .focus = .tip, .fold_gutter = true };
+        const all_hit_root: View = .{ .heading = "[1/5] all Filter: needle", .order = hits, .focus = .root };
+        const all_hit_parent: View = .{ .heading = "[2/5] all Filter: needle", .order = hits, .focus = .parent };
+        const all_hit_chosen: View = .{ .heading = "[3/5] all Filter: needle", .order = hits, .focus = .chosen };
+        const cleared_user_chosen: View = .{ .heading = "[2/2] users Filter: ", .order = users, .focus = .chosen };
+        const user_hit_chosen: View = .{ .heading = "[2/2] users Filter: needle", .order = users, .focus = .chosen };
+        const default_hit: View = .{ .heading = "[3/4] default Filter: needle", .order = defaults, .focus = .chosen };
+
+        fn checkFrame(remaining: *[]const u8, view: View) !void {
+            const wipe = "\r\x1b[2K";
+            var head: [128]u8 = undefined;
+            const marker = try std.fmt.bufPrint(&head, "{s}  {s}", .{ wipe, view.heading });
+            const at = std.mem.indexOf(u8, remaining.*, marker) orelse return error.MissingTreeFilterFrame;
+            var bytes = remaining.*[at + marker.len ..];
+            for (view.order) |row| {
+                bytes = if (std.mem.startsWith(u8, bytes, "\r\n"))
+                    bytes[2..]
+                else if (std.mem.startsWith(u8, bytes, "\n"))
+                    bytes[1..]
+                else
+                    return error.MissingTreeFilterRowBoundary;
+                const folded_parent = view.fold_gutter and (row == .root or row == .parent or row == .chosen);
+                var line: [128]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&line, "{s}{s}{s}{s}", .{
+                    wipe,
+                    if (row == view.focus) "> " else "  ",
+                    if (folded_parent) "- " else "  ",
+                    labels[@intFromEnum(row)],
+                });
+                if (!std.mem.startsWith(u8, bytes, expected)) return error.TreeFilterRowOrFocusMismatch;
+                bytes = bytes[expected.len..];
+            }
+            if (bytes.len != 0 and bytes[0] != '\r' and bytes[0] != '\n' and bytes[0] != 0x1b)
+                return error.MissingTreeFilterRowBoundary;
+            remaining.* = bytes;
+        }
+
+        fn drive(c: *Case, profile: ?[]const u8, comptime steps: []const Step) !void {
+            const session_receipt = "session id=tree-user-default-owner ";
+            var stages: [steps.len + 2]Stage = undefined;
+            stages[0] = .{ .keys = "/tree\r" };
+            for (steps, 0..) |step, index| {
+                stages[index + 1] = .{ .wait_for = .{ .saw = step.view.heading }, .keys = step.keys };
+            }
+            // After the modal has actually returned, raw Ctrl+D still
+            // exits the empty composer; it is not a global new binding.
+            stages[steps.len + 1] = .{ .wait_for = .prompt, .keys = "\x04" };
+            const output = try checkTerm(try terminal.run(c, .{
+                .session = archive,
+                .flags = if (profile) |map| &.{ "--keybindings", map, "--no-tools" } else &.{"--no-tools"},
+                .timeout_ms = 16000,
+                .stages = &stages,
+            }));
+            var remaining = output;
+            for (steps) |step| try checkFrame(&remaining, step.view);
+            // The modal cancelled, then the actual session report still
+            // names the original active tip, independently of picker focus.
+            const report = std.mem.indexOf(u8, remaining, session_receipt) orelse return error.MissingFixture;
+            const row = remaining[report..];
+            const end = std.mem.indexOfScalar(u8, row, '\n') orelse return error.MissingFixture;
+            try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row[0..end], "\r"), " tip=tip"));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, session_receipt));
+            try Case.absent(output, "Branch selected.");
+            try Case.absent(output, "UNSHOWN-BOOKKEEPING-KEY81");
+            try std.testing.expectEqualStrings(history, try c.read(archive));
+            try std.testing.expectEqual(@as(usize, 0), (try c.sessionFiles()).len);
+        }
+    };
+
+    const up = "\x1b[A";
+    const down = "\x1b[B";
+    const ctrl_d = "\x04";
+    const ctrl_u = "\x15";
+    const f2 = "\x1b[12~";
+    const f3 = "\x1b[13~";
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    const f8 = "\x1b[19~";
+    const cancel = "\x03/session\r";
+    const aliases = "tree-toggle-r2-bindings.json";
+    const disabled = "tree-toggle-r2-disabled.json";
+    const alias_map = "{\"app.tree.filter.userOnly\":[\"f2\",\"f3\"],\"app.tree.filter.default\":[\"f5\",\"f6\"],\"tui.select.cancel\":\"f8\"}";
+    const disabled_map = "{\"app.tree.filter.userOnly\":[],\"app.tree.filter.default\":[]}";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(Witness.archive, Witness.history);
+    try ctx.write(aliases, alias_map);
+    try ctx.write(disabled, disabled_map);
+
+    try Witness.drive(ctx, null, &.{
+        .{ .view = Witness.full_tip, .keys = "needle" },
+        .{ .view = Witness.all_hit_root, .keys = down ++ down },
+        .{ .view = Witness.all_hit_chosen, .keys = ctrl_d },
+        .{ .view = Witness.default_hit, .keys = ctrl_u },
+        .{ .view = Witness.user_hit_chosen, .keys = ctrl_u },
+        // Raw Ctrl+C still cancels with a nonempty query, without
+        // selecting a branch or returning the query as a prompt.
+        .{ .view = Witness.default_hit, .keys = cancel },
+    });
+
+    try Witness.drive(ctx, aliases, &.{
+        .{ .view = Witness.full_tip, .keys = "needle" },
+        .{ .view = Witness.all_hit_root, .keys = down ++ down },
+        // All remains visible and the query is intact after both displaced
+        // physical chords. Ordinary motion gives each a fresh receipt.
+        .{ .view = Witness.all_hit_chosen, .keys = ctrl_d ++ up },
+        .{ .view = Witness.all_hit_parent, .keys = ctrl_u ++ down },
+        .{ .view = Witness.all_hit_chosen, .keys = f2 },
+        .{ .view = Witness.user_hit_chosen, .keys = f3 },
+        .{ .view = Witness.default_hit, .keys = f2 },
+        .{ .view = Witness.user_hit_chosen, .keys = f5 },
+        .{ .view = Witness.default_hit, .keys = f3 },
+        .{ .view = Witness.user_hit_chosen, .keys = f6 },
+        .{ .view = Witness.default_hit, .keys = f2 },
+        .{ .view = Witness.user_hit_chosen, .keys = f8 },
+        // The bound cancel clears the nonempty query without resetting
+        // Users or the selected original. Only the next cancels the modal.
+        .{ .view = Witness.cleared_user_chosen, .keys = f8 ++ "/session\r" },
+    });
+
+    try Witness.drive(ctx, disabled, &.{
+        .{ .view = Witness.full_tip, .keys = "needle" },
+        .{ .view = Witness.all_hit_root, .keys = ctrl_d ++ down },
+        .{ .view = Witness.all_hit_parent, .keys = ctrl_u ++ down },
+        .{ .view = Witness.all_hit_chosen, .keys = f2 ++ up },
+        .{ .view = Witness.all_hit_parent, .keys = f3 ++ down },
+        .{ .view = Witness.all_hit_chosen, .keys = f5 ++ up },
+        .{ .view = Witness.all_hit_parent, .keys = f6 ++ down },
+        .{ .view = Witness.all_hit_chosen, .keys = cancel },
+    });
+    try std.testing.expectEqualStrings(alias_map, try ctx.read(aliases));
+    try std.testing.expectEqualStrings(disabled_map, try ctx.read(disabled));
 }
 
 fn treeLabelTimes(ctx: *Case) !void {
@@ -1030,7 +1198,7 @@ fn treeLabelTimes(ctx: *Case) !void {
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x1b[19~" },
             .{ .wait_for = .{ .saw = stamp }, .keys = "2026-01-02" },
-            .{ .wait_for = .{ .saw = "[0/0] all +label time Filter: 2026-01-02" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[0/0] all +label time Filter: 2026-01-02" }, .keys = "\x7f" ** 10 },
             .{ .wait_for = .{ .saw = stamp }, .keys = "\x1b[19~" },
             .{ .wait_for = .{ .saw = "all Filter:" }, .keys = "\x03/session\r/quit\r" },
         },
@@ -1179,7 +1347,7 @@ fn editableTreeLabels(ctx: *Case) !void {
         .stages = &.{
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "L" },
-            .{ .wait_for = .{ .saw = "Filter: L" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "Filter: L" }, .keys = "\x7f" },
             .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[12~" },
             .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15local draft\x03" },
             .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[12~" },
@@ -1252,7 +1420,8 @@ fn pickerCommitKeys(ctx: *Case) !void {
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "no matching row" },
             .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[17~" },
-            .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[18~/session\r/quit\r" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[18~" },
+            .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[18~/session\r/quit\r" },
         },
     }));
     try Case.contains(no_match, "session id=picker-commit-fixture");
