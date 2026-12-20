@@ -4,7 +4,7 @@ const session_mod = @import("../agent/session.zig");
 
 /// All output, including metadata and tool arguments, is inert escaped text.
 pub fn writeFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, source: ?[]const u8, path: []const u8) !void {
-    return writeFileWithPolicy(gpa, io, sess, source, path, null, true);
+    return writeFileWithPolicy(gpa, io, sess, source, path, null, true, false);
 }
 
 /// The CLI has already selected the exact branch and refused a terminal.
@@ -33,8 +33,20 @@ pub fn writeBranchFile(
     path: []const u8,
     entry_id: []const u8,
 ) !void {
+    return writeBranchFileWithHiddenCustomPolicy(gpa, io, sess, source, path, entry_id, false);
+}
+
+pub fn writeBranchFileWithHiddenCustomPolicy(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    source: ?[]const u8,
+    path: []const u8,
+    entry_id: []const u8,
+    omit_hidden: bool,
+) !void {
     if (sess.entry(entry_id) == null) return error.UnknownEntry;
-    try writeFileWithPolicy(gpa, io, sess, source, path, entry_id, true);
+    try writeFileWithPolicy(gpa, io, sess, source, path, entry_id, true, omit_hidden);
 }
 
 /// A current-session export names an omitted destination after its saved
@@ -47,11 +59,22 @@ pub fn writeCurrentFile(
     store: ?*const session_mod.Store,
     requested: ?[]const u8,
 ) ![]u8 {
+    return writeCurrentFileWithHiddenCustomPolicy(gpa, io, sess, store, requested, false);
+}
+
+pub fn writeCurrentFileWithHiddenCustomPolicy(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    store: ?*const session_mod.Store,
+    requested: ?[]const u8,
+    omit_hidden: bool,
+) ![]u8 {
     const source = if (store) |current| current.path else null;
     const saved_source: ?[]const u8 = if (store) |current| if (current.exists) current.path else null else null;
     const path = if (requested) |explicit| try gpa.dupe(u8, explicit) else try currentDefaultPath(gpa, saved_source);
     errdefer gpa.free(path);
-    try writeFileWithPolicy(gpa, io, sess, source, path, null, requested != null);
+    try writeFileWithPolicy(gpa, io, sess, source, path, null, requested != null, omit_hidden);
     return path;
 }
 
@@ -60,7 +83,7 @@ pub fn writeCurrentFile(
 pub fn writeArchiveDefaultFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, source: []const u8) ![]u8 {
     const path = try currentDefaultPath(gpa, source);
     errdefer gpa.free(path);
-    try writeFileWithPolicy(gpa, io, sess, source, path, null, false);
+    try writeFileWithPolicy(gpa, io, sess, source, path, null, false, false);
     return path;
 }
 
@@ -124,7 +147,7 @@ pub fn writePrintFile(
     path: []const u8,
 ) !void {
     try checkPrintSessionDestination(gpa, io, store, opened_input, path);
-    try writeFileWithPolicy(gpa, io, &store.session, null, path, null, true);
+    try writeFileWithPolicy(gpa, io, &store.session, null, path, null, true, false);
 }
 
 fn sameNativeSpelling(a: []const u8, b: []const u8) bool {
@@ -180,11 +203,12 @@ fn writeFileWithPolicy(
     path: []const u8,
     from: ?[]const u8,
     replace: bool,
+    omit_hidden: bool,
 ) !void {
     const ext = std.fs.path.extension(path);
     if (!std.ascii.eqlIgnoreCase(ext, ".html") and !std.ascii.eqlIgnoreCase(ext, ".htm")) return error.ExpectedHtmlPath;
     try rejectSessionDestination(gpa, io, source, path);
-    const html = try exportHtmlWithLimit(gpa, sess, from, max_bytes);
+    const html = try exportHtmlWithPolicy(gpa, sess, from, max_bytes, omit_hidden);
     defer gpa.free(html);
     var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
         .replace = replace,

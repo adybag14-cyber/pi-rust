@@ -1216,13 +1216,22 @@ pub const Server = struct {
         }
         if (eq(cmd, "export_html")) {
             const requested = if (obj.object.contains("outputPath")) try str(obj, "outputPath") else null;
+            const omit_hidden = if (obj.object.get("omitHiddenCustom")) |value| switch (value) {
+                .bool => value.bool,
+                else => return error.ExpectedBoolean,
+            } else false;
             if (obj.object.contains("entryId")) {
                 const entry_id = try str(obj, "entryId");
                 const path = requested orelse return error.BranchExportRequiresOutputPath;
-                try html.writeBranchFile(arena, io, sess, self.store.path, path, entry_id);
+                if (omit_hidden) {
+                    try html.writeBranchFileWithHiddenCustomPolicy(arena, io, sess, self.store.path, path, entry_id, true);
+                } else try html.writeBranchFile(arena, io, sess, self.store.path, path, entry_id);
                 return req.ok(.{ .path = path });
             }
-            const path = try html.writeCurrentFile(arena, io, sess, self.store, requested);
+            const path = if (omit_hidden)
+                try html.writeCurrentFileWithHiddenCustomPolicy(arena, io, sess, self.store, requested, true)
+            else
+                try html.writeCurrentFile(arena, io, sess, self.store, requested);
             defer arena.free(path);
             return req.ok(.{ .path = path });
         }
