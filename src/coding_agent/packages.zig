@@ -300,7 +300,7 @@ const Registry = struct {
 
     fn save(self: Registry, a: Allocator, io: Io) !void {
         const bytes = try std.json.Stringify.valueAlloc(a, self.items.items, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
-        if (bytes.len > max_bytes or self.items.items.len > max_packages) return error.TooManyPackages;
+        if (bytes.len >= max_bytes or self.items.items.len > max_packages) return error.TooManyPackages;
         var tmp = try Io.Dir.cwd().createFileAtomic(io, self.path, .{ .make_path = true, .replace = self.original != null, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
         defer tmp.deinit(io);
         try tmp.file.writePositionalAll(io, bytes, 0);
@@ -2379,4 +2379,46 @@ test "local package update and removal refuse ambiguous exact registry selectors
     try t.expectEqualStrings(rows[0].path, retained[0].path);
     try t.expectEqualStrings(rows[1].path, retained[1].path);
     try t.expectEqual(Io.File.Kind.file, (try tmp.dir.statFile(plain, "both/package.json", .{ .follow_symlinks = false })).kind);
+}
+
+test "registry saves preserve the exclusive reader limit" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const profile = path_buf[0..path_len];
+    const leaf = "packages.json";
+    const previous = "[]";
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = previous });
+    var registry = try Registry.load(a, io, profile);
+    try registry.items.append(a, .{ .name = "x", .path = profile });
+    const seed = try std.json.Stringify.valueAlloc(a, registry.items.items, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    try t.expect(seed.len < max_bytes);
+    // Extending this legal ASCII name adds exactly one encoded byte per byte.
+    const full_name = try a.alloc(u8, max_bytes - seed.len + 1);
+    @memset(full_name, 'x');
+    registry.items.items[0].name = full_name;
+    try validate(full_name);
+    const exact = try std.json.Stringify.valueAlloc(a, registry.items.items, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    try t.expectEqual(@as(usize, max_bytes), exact.len);
+
+    try t.expectError(error.TooManyPackages, registry.save(a, io));
+    try t.expectEqualStrings(previous, try tmp.dir.readFileAlloc(io, leaf, a, .limited(max_bytes)));
+
+    const below = full_name[0 .. full_name.len - 1];
+    registry.items.items[0].name = below;
+    const encoded = try std.json.Stringify.valueAlloc(a, registry.items.items, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    try t.expectEqual(@as(usize, max_bytes - 1), encoded.len);
+    try registry.save(a, io);
+    const reopened = try Registry.load(a, io, profile);
+    try t.expectEqualStrings(encoded, reopened.original orelse return error.TestUnexpectedResult);
+    try t.expectEqual(@as(usize, 1), reopened.items.items.len);
+    try t.expectEqualStrings(below, reopened.items.items[0].name);
+    try t.expectEqualStrings(profile, reopened.items.items[0].path);
 }
