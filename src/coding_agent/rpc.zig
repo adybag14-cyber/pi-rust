@@ -474,9 +474,36 @@ const Model = @import("models.zig").Model;
 
 const ShellPhase = enum(u8) { idle, running, cancelling, finishing };
 
+const ShellModelEnvironment = struct {
+    provider: []const u8,
+    model_id: []const u8,
+    level: []const u8,
+
+    fn clone(self: ShellModelEnvironment, arena: Allocator) !ShellModelEnvironment {
+        return .{
+            .provider = try arena.dupe(u8, self.provider),
+            .model_id = try arena.dupe(u8, self.model_id),
+            .level = try arena.dupe(u8, self.level),
+        };
+    }
+
+    fn prepare(self: ShellModelEnvironment, gpa: Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+        var result = try source.clone(gpa);
+        errdefer result.deinit();
+        const names = .{ "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL" };
+        const values = .{ self.provider, self.model_id, self.level };
+        inline for (names, values) |key, value| {
+            _ = result.swapRemove(key);
+            try result.put(key, value);
+        }
+        return result;
+    }
+};
+
 const DirectShell = struct {
     req: Request,
     exclude: bool,
+    model_environment: ?ShellModelEnvironment = null,
 
     fn clone(self: DirectShell, arena: Allocator) !DirectShell {
         var copy = self;
@@ -484,6 +511,7 @@ const DirectShell = struct {
         if (self.req.id) |id| {
             if (id == .string) copy.req.id = .{ .string = try arena.dupe(u8, id.string) };
         }
+        if (self.model_environment) |selected| copy.model_environment = try selected.clone(arena);
         return copy;
     }
 };
@@ -737,11 +765,22 @@ pub const Server = struct {
         const gpa = self.live.gpa;
         const cfg = self.live.agent_cfg;
         const params = try std.json.Stringify.valueAlloc(arena, .{ .command = command, .timeout = @as(u8, 30) }, .{});
-        const ctx = agent.ToolContext{ .gpa = gpa, .io = io, .cwd = self.live.cwd, .shell_env = cfg.shell_env };
-        var result = if (self.shell_phase.load(.acquire) == .cancelling)
-            null
-        else
-            try agent.execute(ctx, "bash", params);
+        var selected_env: ?std.process.Environ.Map = null;
+        defer if (selected_env) |*owned| owned.deinit();
+        var result: ?agent.tools.ToolResult = if (self.shell_phase.load(.acquire) == .cancelling) null else run: {
+            if (shell.model_environment) |selected| {
+                if (!shell.exclude) return error.ShellModelEnvironmentRequiresExplicitExclusion;
+                selected_env = try selected.prepare(gpa, cfg.shell_env orelse return error.DirectShellModelEnvironmentUnavailable);
+                if (self.shell_phase.load(.acquire) == .cancelling) break :run null;
+            }
+            const ctx = agent.ToolContext{
+                .gpa = gpa,
+                .io = io,
+                .cwd = self.live.cwd,
+                .shell_env = if (selected_env) |*owned| owned else cfg.shell_env,
+            };
+            break :run try agent.execute(ctx, "bash", params);
+        };
         defer if (result) |*r| r.deinit(gpa);
 
         // Never let a late abort interrupt the result write or the atomic
@@ -825,6 +864,38 @@ pub const Server = struct {
         // The background worker still waits on ready. Arm correlation only
         // after the response has reached the wire, never on its failure path.
         if (owned_settlement) |receipt| self.current.?.settlement_id = receipt;
+    }
+
+    fn shellModelEnvironment(self: *const Server) !ShellModelEnvironment {
+        const cfg = self.live.agent_cfg;
+        if (cfg.shell_env == null or self.live.custom) return error.DirectShellModelEnvironmentUnavailable;
+        const provider = cfg.provider orelse return error.DirectShellModelEnvironmentUnavailable;
+        const model_id = cfg.model orelse return error.DirectShellModelEnvironmentUnavailable;
+        if (provider.len == 0 or provider.len > 64 or !eq(provider, self.provider) or
+            !eq(model_id, self.live.model_display.* orelse return error.DirectShellModelEnvironmentUnavailable))
+            return error.DirectShellModelEnvironmentUnavailable;
+        const known = ai.Provider.fromString(provider) orelse return error.DirectShellModelEnvironmentUnavailable;
+        if (!eq(provider, known.name())) return error.DirectShellModelEnvironmentUnavailable;
+        // Admit a short literal model ID, not whitespace, control bytes,
+        // shell expansion/operators, or an endpoint-looking URL.
+        if (model_id.len == 0 or model_id.len > 256 or !std.ascii.isAlphanumeric(model_id[0]) or
+            std.mem.indexOf(u8, model_id, "://") != null)
+            return error.DirectShellModelEnvironmentUnavailable;
+        for (model_id) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "._-/:", ch) == null)
+                return error.DirectShellModelEnvironmentUnavailable;
+        }
+        // The value must be present in the already admitted local catalogue.
+        // Never probe an endpoint or guess from a display-only fallback.
+        if (self.live.available.len > @import("models.zig").max_models) return error.DirectShellModelEnvironmentUnavailable;
+        for (self.live.available) |candidate| {
+            if (eq(candidate.id, model_id) and eq(candidate.provider, provider)) break;
+        } else return error.DirectShellModelEnvironmentUnavailable;
+        return .{
+            .provider = provider,
+            .model_id = model_id,
+            .level = resources.thinkingLevel(self.live.thinking orelse "off") catch return error.DirectShellModelEnvironmentUnavailable,
+        };
     }
 
     fn model(self: *Server) Model {
@@ -1010,9 +1081,16 @@ pub const Server = struct {
             if (self.queue.count() != 0) return error.PendingMessages;
             const command = try str(obj, "command");
             if (command.len > 8192 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
-            const exclude = obj.object.get("excludeFromContext") orelse Value{ .bool = true };
+            const explicit_exclude = obj.object.get("excludeFromContext");
+            const exclude = explicit_exclude orelse Value{ .bool = true };
             if (exclude != .bool) return error.ExpectedBoolean;
-            return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool }, null);
+            const include_model = obj.object.get("includeModelEnvironment") orelse Value{ .bool = false };
+            if (include_model != .bool) return error.InvalidShellModelEnvironmentOption;
+            const selected: ?ShellModelEnvironment = if (include_model.bool) capture: {
+                if (explicit_exclude == null or !exclude.bool) return error.ShellModelEnvironmentRequiresExplicitExclusion;
+                break :capture try self.shellModelEnvironment();
+            } else null;
+            return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool, .model_environment = selected }, null);
         }
         if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "set_leaf") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model") or eq(cmd, "set_scoped_models") or eq(cmd, "reset_scoped_models"))) return error.PendingMessages;
         const sess = &self.store.session;
