@@ -18,6 +18,33 @@ pub const Report = struct {
     recorded: numeric.Recorded,
 };
 
+pub const ReceiptKind = @FieldType(Receipt, "source");
+
+/// Partition of the same retained frontier, not a billing or context view.
+/// Missing source lineage remains incomplete in both component reports.
+pub const Reconciliation = struct {
+    kind: ReceiptKind,
+    total: Report,
+    matching: numeric.Recorded,
+    remaining: numeric.Recorded,
+};
+
+const Partition = struct {
+    kind: ReceiptKind,
+    matching: numeric.Builder = .{},
+    remaining: numeric.Builder = .{},
+};
+
+fn finishRecorded(builder: numeric.Builder, complete: bool) numeric.Recorded {
+    var values = builder.finish();
+    if (!complete) {
+        inline for (.{ "input", "output", "cache_read", "cache_write", "reasoning", "image_output", "cache_write_1h" }) |name| {
+            @field(values, name).complete = false;
+        }
+    }
+    return values;
+}
+
 pub const Cursor = struct {
     tail: ?usize = null,
     complete: bool = true,
@@ -213,6 +240,21 @@ pub const Ledger = struct {
     }
 
     pub fn report(self: *const Ledger, cursor: Cursor) !Report {
+        return self.reportFrontier(cursor, null);
+    }
+
+    pub fn reconcile(self: *const Ledger, cursor: Cursor, kind: ReceiptKind) !Reconciliation {
+        var partition: Partition = .{ .kind = kind };
+        const total = try self.reportFrontier(cursor, &partition);
+        return .{
+            .kind = kind,
+            .total = total,
+            .matching = finishRecorded(partition.matching, cursor.complete),
+            .remaining = finishRecorded(partition.remaining, cursor.complete),
+        };
+    }
+
+    fn reportFrontier(self: *const Ledger, cursor: Cursor, partition: ?*Partition) !Report {
         var totals: numeric.Builder = .{};
         var kinds: Counts = .{};
         var tip = cursor.tail;
@@ -225,14 +267,14 @@ pub const Ledger = struct {
                 inline else => |source| @field(kinds, @tagName(source)) += 1,
             }
             try totals.addOriginal(node.receipt.sample);
+            if (partition) |split| {
+                if (node.receipt.source == split.kind)
+                    try split.matching.addOriginal(node.receipt.sample)
+                else
+                    try split.remaining.addOriginal(node.receipt.sample);
+            }
             tip = node.previous;
         }
-        var values = totals.finish();
-        if (!cursor.complete) {
-            inline for (.{ "input", "output", "cache_read", "cache_write", "reasoning", "image_output", "cache_write_1h" }) |name| {
-                @field(values, name).complete = false;
-            }
-        }
-        return .{ .lineage_complete = cursor.complete, .by_kind = kinds, .recorded = values };
+        return .{ .lineage_complete = cursor.complete, .by_kind = kinds, .recorded = finishRecorded(totals, cursor.complete) };
     }
 };
