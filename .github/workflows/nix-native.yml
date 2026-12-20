@@ -82,6 +82,7 @@ jobs:
           build-users-group =
           max-jobs = 1
           builders =
+          keep-log = true
           sandbox = true
           sandbox-fallback = false'
           unset NIX_PATH
@@ -117,8 +118,14 @@ jobs:
           test "$(cat "$NIX_PROOF_ROOT/build.out")" = "$out"
           grep -Fq "building '$drv'" "$NIX_PROOF_ROOT/build.log"
           printf 'NIX built local derivation: %s\n' "$drv"
-          grep -Fq 'Running phase: buildPhase' "$NIX_PROOF_ROOT/build.log"
-          grep -Fq 'Running phase: installPhase' "$NIX_PROOF_ROOT/build.log"
+          nix-store --read-log "$drv" > "$NIX_PROOF_ROOT/local-derivation.log"
+          for phase in buildPhase installPhase; do
+            if ! grep -Fq "Running phase: $phase" "$NIX_PROOF_ROOT/local-derivation.log"; then
+              printf 'Missing %s in the saved local derivation log\n' "$phase" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'NIX local build and install phases verified'
           zig_archive="$(nix-store --query --outputs "$zig_drv")"
           test "$(wc -c < "$zig_archive")" -eq 55478392
           printf '%s  %s\n' 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 "$zig_archive" \
