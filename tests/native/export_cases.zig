@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_cli_html_export_stdout_matches_the_selected_offline_document", cliHtmlStdout },
     .{ "test_cli_piped_html_can_omit_hidden_rows_and_bookmarks", cliHtmlOmitHidden },
     .{ "test_cli_archive_stdin_requires_explicit_piped_export_and_keeps_branch_rules", cliArchiveStdin },
+    .{ "test_cli_piped_selected_archive_writes_only_explicit_new_files", cliArchiveStdinNamedFiles },
     .{ "test_cli_archive_export_rejects_nonancestral_context_edits", cliArchiveRejectsNonancestralEdits },
 };
 
@@ -604,7 +605,7 @@ fn cliArchiveStdin(ctx: *Case) !void {
     for ([_][]const []const u8{
         &.{"--archive-stdin"},
         &.{ "--export-jsonl", "pipe-control.jsonl", "-", "--archive-stdin" },
-        &.{ "--export-jsonl", "-", "not-created.jsonl", "--archive-stdin" },
+        &.{ "--export-jsonl", "-", "not-created.jsonl", "extra-out.jsonl", "--archive-stdin" },
         &.{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "missing" },
     }) |arguments| {
         const refused = try ctx.pi(arguments, .{ .mock = false, .input = piped, .success = false });
@@ -615,6 +616,131 @@ fn cliArchiveStdin(ctx: *Case) !void {
     try expect(!(try ctx.exists("not-created.jsonl")));
     try eql(literal, try ctx.read("-"));
     try eql(piped, try ctx.read("pipe-control.jsonl"));
+}
+
+fn cliArchiveStdinNamedFiles(ctx: *Case) !void {
+    const source =
+        \\{"type":"header","id":"owned-piped-output","cwd":".","tipId":"inactive"}
+        \\{"type":"message","id":"root","role":"user","content":"fictional piped question","timestamp":1704067200000}
+        \\{"type":"message","id":"masked","parentId":"root","role":"custom","display":false,"content":"piped hidden body","timestamp":1704067200001,"piZigLabel":"piped hidden bookmark","piZigLabelTimestamp":"2024-01-01T00:00:00.001Z"}
+        \\{"type":"message","id":"shown","parentId":"masked","role":"custom","display":true,"content":"piped visible note","timestamp":1704067200002,"piZigLabel":"piped visible bookmark","piZigLabelTimestamp":"2024-01-01T00:00:00.002Z"}
+        \\{"type":"message","id":"chosen","parentId":"shown","role":"assistant","content":"piped selected <answer>","timestamp":1704067200003}
+        \\{"type":"message","id":"inactive","parentId":"root","role":"assistant","content":"piped inactive answer","timestamp":1704067200004}
+        \\
+    ;
+    const literal =
+        \\{"type":"header","id":"owned-dash-file","cwd":"."}
+        \\{"type":"message","id":"dash","role":"user","content":"literal dash file control","timestamp":1704067200000}
+        \\
+    ;
+    try ctx.write("-", literal);
+    const piped = Case.Run{ .mock = false, .input = source };
+
+    for ([_]struct { option: []const u8, path: []const u8, status: []const u8 }{
+        .{ .option = "--export-jsonl", .path = "piped-selected.jsonl", .status = "Exported active branch in Pi v3 format." },
+        .{ .option = "--export-html", .path = "piped-selected.htm", .status = "Exported active branch as HTML." },
+    }) |format| {
+        const from_stdout = try ctx.pi(&.{ "--archive-stdin", format.option, "-", "-", "--session-leaf", "chosen", "--export-omit-hidden-custom" }, piped);
+        const from_file = try ctx.pi(&.{ "--archive-stdin", format.option, "-", format.path, "--session-leaf", "chosen", "--export-omit-hidden-custom" }, piped);
+        try eql("", from_stdout.stderr);
+        try eql("", from_file.stderr);
+        try eql(format.status, std.mem.trimEnd(u8, from_file.stdout, "\r\n"));
+        const bytes = try ctx.read(format.path);
+        // Explicit timestamps and no title guarantee deterministic JSONL too.
+        try eql(from_stdout.stdout, bytes);
+        try has(bytes, "piped visible note");
+        try has(bytes, "piped visible bookmark");
+        try not(bytes, "piped hidden");
+        try not(bytes, "piped inactive answer");
+        try not(bytes, "literal dash file control");
+        if (Case.eql(format.option, "--export-jsonl")) {
+            const rows = try ctx.jsonLines(bytes);
+            try expect(rows.len == 5);
+            try eql("shown", try text(rows[2], "id"));
+            try eql("root", try text(rows[2], "parentId"));
+            try eql("chosen", try text(rows[3], "id"));
+            try eql("shown", try text(rows[4], "targetId"));
+        } else {
+            try expect(std.mem.startsWith(u8, bytes, "<!DOCTYPE html>"));
+            try has(bytes, "piped selected &lt;answer&gt;");
+        }
+        const collision = try ctx.pi(
+            &.{ "--archive-stdin", format.option, "-", format.path, "--session-leaf", "inactive" },
+            .{ .mock = false, .input = source, .success = false },
+        );
+        try eql("", collision.stdout);
+        try eql(bytes, try ctx.read(format.path));
+    }
+
+    // Without omission keep the old HTML placeholder/bookmark, never body.
+    const default_html = try ctx.pi(&.{ "--archive-stdin", "--export-html", "-", "piped-default.html", "--session-leaf", "chosen" }, piped);
+    try eql("", default_html.stderr);
+    const default_bytes = try ctx.read("piped-default.html");
+    try has(default_bytes, "[hidden custom message]");
+    try has(default_bytes, "piped hidden bookmark");
+    try not(default_bytes, "piped hidden body");
+    try not(default_bytes, "piped inactive answer");
+
+    const no_opt_in = try ctx.pi(&.{ "--export-jsonl", "-", "literal-out.jsonl" }, piped);
+    try eql("", no_opt_in.stderr);
+    const literal_output = try ctx.read("literal-out.jsonl");
+    try has(literal_output, "literal dash file control");
+    try not(literal_output, "fictional piped question");
+
+    for ([_]struct { args: []const []const u8, why: []const u8 }{
+        .{ .args = &.{ "--archive-stdin", "--export-jsonl", "-", "not-jsonl.html" }, .why = "ExpectedJsonlPath" },
+        .{ .args = &.{ "--archive-stdin", "--export-html", "-", "not-html.jsonl" }, .why = "ExpectedHtmlPath" },
+        .{ .args = &.{ "--archive-stdin", "--export-jsonl", "-" }, .why = "ExpectedArchivePipe" },
+        .{ .args = &.{ "--archive-stdin", "--export-jsonl", "-", "extra-a.jsonl", "extra-b.jsonl" }, .why = "ExpectedArchivePipe" },
+        .{ .args = &.{ "--archive-stdin", "--convert-tree", "-", "tree-out.jsonl" }, .why = "ExpectedArchivePipe" },
+        .{ .args = &.{ "--migrate-session", "-", "--write", "migrate-out.jsonl", "--archive-stdin" }, .why = "ExpectedMigrationArguments" },
+        .{ .args = &.{ "--archive-stdin", "--export-jsonl", "-", "strict-out.jsonl", "--require-unprojected-jsonl" }, .why = "ExpectedUnprojectedJsonlExport" },
+        .{ .args = &.{ "--archive-stdin", "--export-jsonl", "-", "model-list.jsonl", "--list-models" }, .why = "ConflictingExport" },
+        .{ .args = &.{ "--archive-stdin", "--export-html", "-", "session-out.html", "--session", "-" }, .why = "ConflictingExport" },
+        .{ .args = &.{ "--archive-stdin", "--export", "-", "legacy-out.html" }, .why = "ExpectedArchivePipe" },
+        .{ .args = &.{ "--export-html", "-", "no-html-opt-in.html" }, .why = "ExpectedRedirectedHtmlExport" },
+    }) |invalid| {
+        // The argument refusal must win over any attempt to parse the body.
+        const result = try ctx.pi(invalid.args, .{ .mock = false, .input = "{not JSON}\n", .success = false });
+        try eql("", result.stdout);
+        const diagnostic = try std.fmt.allocPrint(ctx.a, "pi: {s}", .{invalid.why});
+        try Case.expectLine(result.stderr, diagnostic);
+    }
+
+    for ([_]struct { option: []const u8, malformed: []const u8, missing: []const u8 }{
+        .{ .option = "--export-jsonl", .malformed = "malformed.jsonl", .missing = "missing-parent/out.jsonl" },
+        .{ .option = "--export-html", .malformed = "malformed.html", .missing = "missing-parent/out.html" },
+    }) |format| {
+        const malformed = try ctx.pi(
+            &.{ "--archive-stdin", format.option, "-", format.malformed },
+            .{ .mock = false, .input = "{not JSON}\n", .success = false },
+        );
+        try eql("", malformed.stdout);
+        const missing = try ctx.pi(
+            &.{ "--archive-stdin", format.option, "-", format.missing },
+            .{ .mock = false, .input = source, .success = false },
+        );
+        try eql("", missing.stdout);
+        try expect(!(try ctx.exists(format.malformed)));
+    }
+
+    // One byte over the reader's existing 32 MiB input bound.
+    const oversized_input = try ctx.a.alloc(u8, 32 * 1024 * 1024 + 1);
+    defer ctx.a.free(oversized_input);
+    @memset(oversized_input, ' ');
+    const oversized = try ctx.pi(
+        &.{ "--archive-stdin", "--export-jsonl", "-", "oversized.jsonl" },
+        .{ .mock = false, .input = oversized_input, .success = false },
+    );
+    try eql("", oversized.stdout);
+    try Case.expectLine(oversized.stderr, "pi: SessionTooLarge");
+    for ([_][]const u8{
+        "not-jsonl.html", "not-html.jsonl", "extra-a.jsonl", "extra-b.jsonl",
+        "tree-out.jsonl", "migrate-out.jsonl", "strict-out.jsonl", "model-list.jsonl",
+        "session-out.html", "legacy-out.html", "no-html-opt-in.html", "missing-parent", "oversized.jsonl",
+    }) |path| try expect(!(try ctx.exists(path)));
+    try eql(literal, try ctx.read("-"));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn cliArchiveRejectsNonancestralEdits(ctx: *Case) !void {

@@ -604,12 +604,24 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.register_model_alias != null or result.prompt_templates.items.len != 0)
             return error.ExpectedUnprojectedJsonlExport;
     }
-    if (result.export_html_stdout and !result.archiveStdout()) return error.ExpectedRedirectedHtmlExport;
-    if (result.export_archive_stdin and (!result.archiveStdout() or !std.mem.eql(u8, result.archive_path orelse "", "-")))
+    const archive_stdout = result.archiveStdout();
+    const archive_stdin = result.export_archive_stdin and !result.convert_tree and
+        std.mem.eql(u8, result.archive_path orelse "", "-");
+    const archive_pipe_file = archive_stdin and !archive_stdout and result.messages.items.len == 1;
+    if (result.export_html_stdout and !archive_stdout and !archive_pipe_file) return error.ExpectedRedirectedHtmlExport;
+    if (result.export_archive_stdin and (!archive_stdin or (!archive_stdout and !archive_pipe_file)))
         return error.ExpectedArchivePipe;
-    if (result.archiveStdout() and (result.command != null or result.migrate_source != null or
+    if ((archive_stdout or archive_pipe_file) and (result.command != null or result.migrate_source != null or
         result.list_models or result.list_sessions or result.resume_session or result.prompt_templates.items.len != 0))
         return error.ConflictingExport;
+    if (archive_pipe_file) {
+        // Before admitting any stdin bytes, pin the explicit output format.
+        const ext = std.fs.path.extension(result.messages.items[0]);
+        if (result.export_html_stdout) {
+            if (!std.ascii.eqlIgnoreCase(ext, ".html") and !std.ascii.eqlIgnoreCase(ext, ".htm"))
+                return error.ExpectedHtmlPath;
+        } else if (!std.ascii.eqlIgnoreCase(ext, ".jsonl")) return error.ExpectedJsonlPath;
+    }
     if (result.export_omit_hidden_custom) {
         if (result.convert_tree or result.migrate_source != null or result.command != null or
             result.print or result.interactive or result.mode != .text or result.list_models or result.list_sessions or
@@ -618,7 +630,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
 
         if (result.archive_path != null) {
             if (result.export_path != null or result.messages.items.len != 1) return error.ExpectedSingleBranchJsonlExport;
-            if (!result.archiveStdout() and !std.ascii.eqlIgnoreCase(std.fs.path.extension(result.messages.items[0]), ".jsonl"))
+            if (!archive_stdout and !archive_pipe_file and
+                !std.ascii.eqlIgnoreCase(std.fs.path.extension(result.messages.items[0]), ".jsonl"))
                 return error.ExpectedJsonlPath;
         } else {
             const export_arg = result.export_path orelse return error.ExpectedSingleBranchJsonlExport;
@@ -782,7 +795,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --thinking <level>         Append thinking guidance to system prompt
         \\  --export-jsonl IN OUT      Write a new active-branch Pi v3 archive
         \\  --export-html IN -         Write only offline HTML to redirected stdout
-        \\  --archive-stdin            Read piped JSONL with --export-jsonl - - or --export-html - -
+        \\  --archive-stdin            Read piped JSONL with --export-jsonl - OUT or --export-html - OUT
+        \\                            OUT is - for stdout, or a new .jsonl/.html/.htm matching the format
         \\  --export-omit-hidden-custom
         \\                            With --export-jsonl or piped --export-html, omit hidden custom rows and their bookmarks
         \\  --require-unprojected-jsonl

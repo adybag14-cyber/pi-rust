@@ -24,6 +24,17 @@ fn writeStdoutWithPolicy(gpa: std.mem.Allocator, io: std.Io, sess: *const sessio
     try std.Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
+/// A piped archive has no source pathname. Publish a new document only.
+pub fn writePipedFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    path: []const u8,
+    omit_hidden: bool,
+) !void {
+    try writeFileWithPolicy(gpa, io, sess, null, path, null, false, omit_hidden);
+}
+
 /// Export a named ancestry without moving the active tip or touching its store.
 pub fn writeBranchFile(
     gpa: std.mem.Allocator,
