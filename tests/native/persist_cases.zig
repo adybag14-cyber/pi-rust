@@ -29,10 +29,12 @@ pub const cases = .{
     .{ "test_cli_text_session_name_validates_literal_before_provider", validateLaunchTitle },
     .{ "test_cli_generated_title_persists_only_with_conversation", deferGeneratedTitle },
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
+    .{ "test_rpc_last_assistant_text_distinguishes_blank_stop_from_blank_length", blankAssistantFinishWire },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
     .{ "test_rpc_current_turn_assistant_text_requires_a_visible_completed_answer", currentTurnAssistantProjection },
     .{ "test_rpc_conversation_view_preserves_only_supported_visible_active_messages", conversationMessageView },
     .{ "test_rpc_active_recorded_usage_is_selected_and_keeps_unavailable_distinct", activeRecordedUsageStats },
+    .{ "test_rpc_original_active_usage_keeps_selected_receipts_and_unknowns_distinct", originalActiveReceiptStats },
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_same_effective_title_keeps_clean_native_archive_bytes", sameEffectiveRpcTitle },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
@@ -693,6 +695,56 @@ fn plainNameSubmissionFraming(ctx: *Case) !void {
     try eql(changed, try ctx.read(archive));
 }
 
+fn blankAssistantFinishWire(ctx: *Case) !void {
+    const archive = "owned-blank-assistant-finishes.jsonl";
+    // The sibling content and parent are identical; only the finish makes
+    // one a barrier to the older answer. Keep the recorded tip unchanged.
+    const source =
+        \\{"type":"header","id":"fictional-blank-finishes","cwd":".","tipId":"blank-stop"}
+        \\{"type":"message","id":"old-user","parentId":null,"role":"user","content":"fictional first question"}
+        \\{"type":"message","id":"old-answer","parentId":"old-user","role":"assistant","content":"\u00a0 earlier visible answer \u3000","stopReason":"stop"}
+        \\{"type":"message","id":"new-user","parentId":"old-answer","role":"user","content":"fictional second question"}
+        \\{"type":"message","id":"blank-stop","parentId":"new-user","role":"assistant","content":"\u0009\u00a0\u3000","stopReason":"stop"}
+        \\{"type":"message","id":"blank-length","parentId":"new-user","role":"assistant","content":"\u0009\u00a0\u3000","stopReason":"length"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    const commands =
+        \\{"id":"legacy","type":"get_last_assistant_text"}
+        \\{"id":"scoped","type":"get_last_assistant_text","assistantTextScope":"current-turn"}
+        \\{"id":"pick-length","type":"set_leaf","entryId":"blank-length"}
+        \\{"id":"legacy","type":"get_last_assistant_text"}
+        \\{"id":"scoped","type":"get_last_assistant_text","assistantTextScope":"current-turn"}
+        \\{"id":"pick-prior","type":"set_leaf","entryId":"old-answer"}
+        \\{"id":"legacy","type":"get_last_assistant_text"}
+        \\{"id":"pick-original","type":"set_leaf","entryId":"blank-stop"}
+        \\{"id":"legacy","type":"get_last_assistant_text"}
+        \\{"id":"scoped","type":"get_last_assistant_text","assistantTextScope":"current-turn"}
+        \\
+    ;
+    const result = try ctx.pi(&.{ "--mode", "rpc", "--session", archive, "--no-session", "--no-tools", "--no-mcp" }, .{ .input = commands });
+    try eql("", result.stderr);
+
+    const assistant = ",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":";
+    const leaf = ",\"type\":\"response\",\"command\":\"set_leaf\",\"success\":true,\"data\":";
+    const no_text = "{\"id\":\"legacy\"" ++ assistant ++ "{\"text\":null}}";
+    const earlier_text = "{\"id\":\"legacy\"" ++ assistant ++ "{\"text\":\"earlier visible answer\"}}";
+    const no_visible = "{\"id\":\"scoped\"" ++ assistant ++ "{\"text\":null,\"status\":\"noVisibleText\"}}";
+    const incomplete = "{\"id\":\"scoped\"" ++ assistant ++ "{\"text\":null,\"status\":\"incomplete\"}}";
+    const selected_length = "{\"id\":\"pick-length\"" ++ leaf ++ "{\"leafId\":\"blank-length\"}}";
+    const selected_prior = "{\"id\":\"pick-prior\"" ++ leaf ++ "{\"leafId\":\"old-answer\"}}";
+    const selected_original = "{\"id\":\"pick-original\"" ++ leaf ++ "{\"leafId\":\"blank-stop\"}}";
+    var raw_rows = std.mem.splitScalar(u8, result.stdout, '\n');
+    for ([_][]const u8{ no_text, no_visible, selected_length, earlier_text, incomplete, selected_prior, earlier_text, selected_original, no_text, no_visible }) |want| {
+        try eql(want, raw_rows.next() orelse return error.ExpectedLine);
+    }
+    try eql("", raw_rows.next() orelse return error.ExpectedLine);
+    try expect(raw_rows.next() == null);
+    try eql(source, try ctx.read(archive));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
 fn lastAssistantProjection(ctx: *Case) !void {
     const prefix =
         \\{"type":"session","version":3,"id":"selection","cwd":"."}
@@ -1048,6 +1100,133 @@ fn activeRecordedUsageStats(ctx: *Case) !void {
     try eql("InvalidActiveUsageOption", try text(rows[3], "error"));
     try expect(!rows[3].object.contains("data"));
     try eql(source, try ctx.read(usage_file));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn originalReceiptStats(reply: Json) !Json {
+    try eql("response", try text(reply, "type"));
+    try eql("get_session_stats", try text(reply, "command"));
+    try expect(try truth(reply, "success"));
+    const data = try Case.data(reply);
+    try expect(data.object.count() == 2);
+    try eql("original-active-receipts", try text(data, "scope"));
+    const report = try field(data, "originalActiveUsage");
+    try expect(report.object.count() == 3);
+    try expect((try field(report, "recorded")).object.count() == 9);
+    return report;
+}
+
+fn originalActiveReceiptStats(ctx: *Case) !void {
+    const pi_file = "active-original-pi.jsonl";
+    const pi_source =
+        \\{"type":"session","version":3,"id":"owned-original-pi-fixture","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional original prompt"}}
+        \\{"type":"usage","id":"early-receipt","parentId":"root","kind":"cache_warm","provider":"fictional-provider","model":"fixture-model","usage":{"input":3,"output":0,"cacheRead":0,"totalTokens":3}}
+        \\{"type":"message","id":"reply","parentId":"early-receipt","message":{"role":"assistant","content":"fictional original answer","provider":"fictional-provider","model":"fixture-model","usage":{"input":4,"output":2,"cacheRead":0,"totalTokens":6}}}
+        \\{"type":"usage","id":"sibling-receipt","parentId":"root","kind":"cache_warm","usage":{"input":99,"output":0,"cacheRead":17,"totalTokens":116}}
+        \\{"type":"usage","id":"tail-receipt","parentId":"reply","kind":"cache_warm","usage":{"input":5,"output":0,"cacheRead":0,"totalTokens":5,"cost":{"input":71,"output":0,"cacheRead":0,"cacheWrite":0,"total":71}}}
+        \\
+    ;
+    const native_file = "active-original-native.jsonl";
+    const native_source =
+        \\{"type":"header","id":"owned-original-native-fixture","cwd":".","tipId":"native"}
+        \\{"type":"message","id":"native","parentId":null,"role":"assistant","content":"fictional legacy native row","usage":{"input":0,"output":7,"cacheRead":0,"cacheWrite":0,"totalTokens":7}}
+        \\
+    ;
+    try ctx.write(pi_file, pi_source);
+    try ctx.write(native_file, native_source);
+    try ctx.answers(&.{});
+    const commands =
+        \\{"type":"get_session_stats","id":"legacy"}
+        \\{"type":"get_session_stats","id":"legacy","includeOriginalActiveUsage":false}
+        \\{"type":"get_session_stats","id":"legacy","includeActiveUsage":false,"includeOriginalActiveUsage":false}
+        \\{"type":"get_session_stats","id":"recorded","includeActiveUsage":true}
+        \\{"type":"get_session_stats","id":"recorded","includeActiveUsage":true,"includeOriginalActiveUsage":false}
+        \\{"type":"get_session_stats","id":"original","includeOriginalActiveUsage":true}
+        \\{"type":"get_session_stats","id":"original","includeActiveUsage":false,"includeOriginalActiveUsage":true}
+        \\{"type":"get_session_stats","id":"conflict","includeActiveUsage":true,"includeOriginalActiveUsage":true}
+        \\{"type":"get_session_stats","id":"bad-new","includeOriginalActiveUsage":null}
+        \\{"type":"get_session_stats","id":"bad-old","includeActiveUsage":"true","includeOriginalActiveUsage":true}
+        \\{"type":"get_session_stats","id":"legacy"}
+        \\
+    ;
+    const result = try ctx.pi(&.{ "--mode", "rpc", "--session", pi_file, "--no-session", "--no-tools", "--no-mcp" }, .{ .input = commands });
+    try eql("", result.stderr);
+    const rows = try ctx.jsonLines(result.stdout);
+    const ids = [_][]const u8{ "legacy", "legacy", "legacy", "recorded", "recorded", "original", "original", "conflict", "bad-new", "bad-old", "legacy" };
+    try expect(rows.len == ids.len);
+    for (rows, ids, 0..) |row, id, i| {
+        try eql("response", try text(row, "type"));
+        try eql("get_session_stats", try text(row, "command"));
+        try eql(id, try text(row, "id"));
+        try expect((try truth(row, "success")) == (i < 7 or i == 10));
+    }
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    var raw_lines: [ids.len][]const u8 = undefined;
+    for (&raw_lines) |*line| line.* = lines.next() orelse return error.ExpectedLine;
+    try eql("", lines.next() orelse return error.ExpectedLine);
+    try expect(lines.next() == null);
+    for ([_]usize{ 1, 2, 10 }) |i| try eql(raw_lines[0], raw_lines[i]);
+    try eql(raw_lines[3], raw_lines[4]);
+    try eql(raw_lines[5], raw_lines[6]);
+    const legacy = try Case.data(rows[0]);
+    try expect(!legacy.object.contains("originalActiveUsage"));
+    const normalized = try Case.data(rows[3]);
+    try eql("active-recorded-ancestry", try text(normalized, "scope"));
+    try expect(normalized.object.count() == 2);
+    const projected = try field(normalized, "activeUsage");
+    try expect(try num(projected, "eligible_entries") == 1);
+    try expect(try num(try field(try field(projected, "input"), "subtotal"), "tokens") == 4);
+
+    const original = try originalReceiptStats(rows[5]);
+    try expect(try truth(original, "lineage_complete"));
+    try ctx.expectJson("{\"assistant\":1,\"toolResult\":0,\"usage\":2,\"compaction\":0,\"branch_summary\":0}", try field(original, "by_kind"));
+    const retained = try field(original, "recorded");
+    try expect(try num(retained, "eligible_entries") == 3 and try num(retained, "usage_entries") == 3);
+    try ctx.expectJson("{\"subtotal\":{\"source\":\"observed\",\"tokens\":12},\"observed_entries\":3,\"ambiguous_zero_entries\":0,\"invalid_subset_entries\":0,\"complete\":true}", try field(retained, "input"));
+    try ctx.expectJson("{\"subtotal\":{\"source\":\"observed\",\"tokens\":0},\"observed_entries\":2,\"ambiguous_zero_entries\":1,\"invalid_subset_entries\":0,\"complete\":false}", try field(retained, "cache_read"));
+    try ctx.expectJson("{\"subtotal\":{\"source\":\"unavailable\"},\"observed_entries\":0,\"ambiguous_zero_entries\":3,\"invalid_subset_entries\":0,\"complete\":false}", try field(retained, "cache_write"));
+    for ([_][]const u8{ "owned-original", "tail-receipt", "fixture-model", "fictional-provider", "fictional original", "\"cost\"" }) |secret|
+        try not(raw_lines[5], secret);
+    for (rows[7..10], [_][]const u8{ "ConflictingActiveUsageOptions", "InvalidOriginalActiveUsageOption", "InvalidActiveUsageOption" }) |row, expected| {
+        try eql(expected, try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+
+    const both_reads =
+        \\{"type":"get_session_stats","id":"original","includeOriginalActiveUsage":true}
+        \\{"type":"get_session_stats","id":"recorded","includeActiveUsage":true}
+        \\
+    ;
+    // The raw Pi frontier can end at a usage receipt omitted from the
+    // projected messages. Use the existing explicit read-only leaf load.
+    const earlier = try ctx.rpc(both_reads, &.{ "--session", pi_file, "--session-leaf", "early-receipt", "--no-session", "--no-tools", "--no-mcp" });
+    try expect(earlier.len == 2);
+    const early_report = try originalReceiptStats(earlier[0]);
+    try expect(try truth(early_report, "lineage_complete"));
+    try ctx.expectJson("{\"assistant\":0,\"toolResult\":0,\"usage\":1,\"compaction\":0,\"branch_summary\":0}", try field(early_report, "by_kind"));
+    const early_counts = try field(early_report, "recorded");
+    try expect(try num(early_counts, "eligible_entries") == 1);
+    try expect(try num(try field(try field(early_counts, "input"), "subtotal"), "tokens") == 3);
+    try expect(try num(try field(try field(early_counts, "cache_read"), "subtotal"), "tokens") == 0);
+    try expect(try truth(try field(early_counts, "cache_read"), "complete"));
+    try expect(try num(try field(try Case.data(earlier[1]), "activeUsage"), "eligible_entries") == 0);
+
+    const reopened = try ctx.rpc(both_reads, &.{ "--session", native_file, "--no-tools", "--no-mcp" });
+    try expect(reopened.len == 2);
+    const unknown = try originalReceiptStats(reopened[0]);
+    try expect(!try truth(unknown, "lineage_complete"));
+    try ctx.expectJson("{\"assistant\":0,\"toolResult\":0,\"usage\":0,\"compaction\":0,\"branch_summary\":0}", try field(unknown, "by_kind"));
+    const unavailable = try field(unknown, "recorded");
+    try expect(try num(unavailable, "eligible_entries") == 0 and try num(unavailable, "usage_entries") == 0);
+    try ctx.expectJson("{\"subtotal\":{\"source\":\"unavailable\"},\"observed_entries\":0,\"ambiguous_zero_entries\":0,\"invalid_subset_entries\":0,\"complete\":false}", try field(unavailable, "input"));
+    const old_native = try field(try Case.data(reopened[1]), "activeUsage");
+    try expect(try num(old_native, "eligible_entries") == 1);
+    try expect(try num(try field(try field(old_native, "input"), "subtotal"), "tokens") == 0);
+    try expect(try num(try field(try field(old_native, "output"), "subtotal"), "tokens") == 7);
+
+    try eql(pi_source, try ctx.read(pi_file));
+    try eql(native_source, try ctx.read(native_file));
     try expect((try ctx.sessionFiles()).len == 0);
 }
 
