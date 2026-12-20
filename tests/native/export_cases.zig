@@ -26,6 +26,7 @@ pub const cases = .{
     .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
     .{ "test_cli_jsonl_export_stdout_is_only_the_selected_branch", cliJsonlStdout },
     .{ "test_cli_jsonl_requires_unprojected_stored_active_ancestry", cliJsonlUnprojectedActive },
+    .{ "test_cli_jsonl_checks_exact_stored_entry_before_any_archive_projection", cliJsonlUnprojectedEntry },
     .{ "test_cli_html_export_stdout_matches_the_selected_offline_document", cliHtmlStdout },
     .{ "test_cli_piped_html_can_omit_hidden_rows_and_bookmarks", cliHtmlOmitHidden },
     .{ "test_cli_archive_stdin_requires_explicit_piped_export_and_keeps_branch_rules", cliArchiveStdin },
@@ -835,6 +836,68 @@ fn cliJsonlUnprojectedActive(ctx: *Case) !void {
     try eql(held_bytes, try ctx.read(held_path));
     try expect(!try ctx.exists(absent_path));
     try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn cliJsonlUnprojectedEntry(ctx: *Case) !void {
+    const require = "--require-unprojected-jsonl";
+    const pick = "--unprojected-entry";
+    const source = "owned-physical-entry.jsonl";
+    const dest = "owned-exact-native-ancestry.jsonl";
+    const absent = "owned-no-selected-projection.jsonl";
+    const input =
+        \\{"type":"header","id":"owned-physical-tree","cwd":".","tipId":"after-replay"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional shared question","timestamp":1709164800012}
+        \\{"type":"message","id":"ordinary","parentId":"root","role":"assistant","content":"fictional ordinary answer","timestamp":1709164800013}
+        \\{"type":"message","id":"summary","parentId":"root","role":"user","content":"fictional summary","piZigEntryKind":"summary","timestamp":1709164800014}
+        \\{"type":"message","id":"replay","parentId":"root","role":"assistant","content":"fictional replay","piZigEntryKind":"replay","timestamp":1709164800015}
+        \\{"type":"message","id":"after-replay","parentId":"replay","role":"user","content":"fictional physical descendant","timestamp":1709164800016}
+        \\{"type":"message","id":"reset","parentId":"root","role":"assistant","content":"fictional reset","piZigContextReset":true,"timestamp":1709164800017}
+        \\
+    ;
+    try ctx.write(source, input);
+    const active = try ctx.pi(&.{ "--export-jsonl", source, "-", require, "--offline" }, .{ .mock = false, .success = false });
+    try eql("", active.stdout);
+    try Case.expectLine(active.stderr, "pi: ActiveArchiveRequiresProjection");
+
+    const checked = try ctx.pi(&.{ "--export-jsonl", source, "-", require, pick, "ordinary", "--offline" }, .{ .mock = false });
+    const ordinary = try ctx.pi(&.{ "--export-jsonl", source, "-", "--session-leaf", "ordinary", "--offline" }, .{ .mock = false });
+    try eql("", checked.stderr);
+    try eql(ordinary.stdout, checked.stdout);
+    try expect(std.mem.endsWith(u8, checked.stdout, "\n"));
+    const rows = try ctx.jsonLines(checked.stdout);
+    try expect(rows.len == 3);
+    try eql("session", try text(rows[0], "type"));
+    try expect(try num(rows[0], "version") == 3);
+    try eql("root", try text(rows[1], "id"));
+    try eql("ordinary", try text(rows[2], "id"));
+    try eql("root", try text(rows[2], "parentId"));
+    try has(checked.stdout, "fictional ordinary answer");
+    for ([_][]const u8{ "fictional summary", "fictional replay", "fictional physical descendant", "fictional reset" }) |marker|
+        try not(checked.stdout, marker);
+
+    const written = try ctx.pi(&.{ "--export-jsonl", source, dest, require, pick, "ordinary", "--offline" }, .{ .mock = false });
+    try eql("", written.stderr);
+    try Case.expectLine(written.stdout, "Exported selected ancestry in Pi v3 format.");
+    try eql(checked.stdout, try ctx.read(dest));
+    const collision = try ctx.pi(&.{ "--export-jsonl", source, dest, require, pick, "root", "--offline" }, .{ .mock = false, .success = false });
+    try eql("", collision.stdout);
+    try eql(checked.stdout, try ctx.read(dest));
+
+    for ([_][]const u8{ "summary", "replay", "after-replay", "reset" }) |selected| {
+        const refused = try ctx.pi(&.{ "--export-jsonl", source, absent, require, pick, selected, "--offline" }, .{ .mock = false, .success = false });
+        try eql("", refused.stdout);
+        try Case.expectLine(refused.stderr, "pi: ActiveArchiveRequiresProjection");
+        try expect(!try ctx.exists(absent));
+    }
+    const missing = try ctx.pi(&.{ "--export-jsonl", source, "-", require, pick, "ord", "--offline" }, .{ .mock = false, .success = false });
+    try eql("", missing.stdout);
+    try Case.expectLine(missing.stderr, "pi: UnknownEntry");
+    const no_require = try ctx.pi(&.{ "--export-jsonl", "never-opened-input.jsonl", "-", pick, "ordinary", "--offline" }, .{ .mock = false, .success = false });
+    try eql("", no_require.stdout);
+    try Case.expectLine(no_require.stderr, "pi: ExpectedUnprojectedJsonlExport");
+    try eql(input, try ctx.read(source));
+    try eql(checked.stdout, try ctx.read(dest));
+    try expect(!try ctx.exists(absent));
 }
 
 fn cliJsonlOmitHidden(ctx: *Case) !void {
