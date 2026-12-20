@@ -38,7 +38,7 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
         .detail = "Alias for remove. It unregisters but never deletes the package directory.",
     };
     if (eq(name, "config")) return .{
-        .usage = "pi config [-l | --local] [<registered-name> (--resources | (--enable | --disable) (skills | prompts) [--resource <relative.md>])]",
+        .usage = "pi config [-l | --local] [<registered-name> (--resources [--category (skills | prompts)] | (--enable | --disable) (skills | prompts) [--resource <relative.md>])]",
         .detail = "List or change declared local Markdown files or change one package category. No scripts, downloads, provider access or changes to settings.json.",
     };
     if (eq(name, "update")) return .{
@@ -50,13 +50,19 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
 
 pub const Category = enum { skills, prompts };
 pub const ConfigChange = struct { name: []const u8, category: Category, enabled: bool, resource: ?[]const u8 = null };
-pub const ConfigOptions = struct { local: bool = false, inspect: ?[]const u8 = null, change: ?ConfigChange = null };
+pub const ConfigOptions = struct {
+    local: bool = false,
+    inspect: ?[]const u8 = null,
+    change: ?ConfigChange = null,
+    inspect_category: ?Category = null,
+};
 
 pub fn configOptions(args: []const []const u8) !ConfigOptions {
     var out: ConfigOptions = .{};
     var name: ?[]const u8 = null;
     var resource_path: ?[]const u8 = null;
     var inspect_resources = false;
+    var inspect_category: ?Category = null;
     var change: ?struct { category: Category, enabled: bool } = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -67,6 +73,10 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
         } else if (eq(arg, "--resources")) {
             if (inspect_resources) return error.InvalidPackageArguments;
             inspect_resources = true;
+        } else if (eq(arg, "--category")) {
+            i += 1;
+            if (i >= args.len or inspect_category != null) return error.InvalidPackageArguments;
+            inspect_category = std.meta.stringToEnum(Category, args[i]) orelse return error.InvalidPackageCategory;
         } else if (eq(arg, "--resource")) {
             i += 1;
             if (i >= args.len or resource_path != null) return error.InvalidPackageArguments;
@@ -88,6 +98,9 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
     if (inspect_resources) {
         if (change != null or resource_path != null) return error.InvalidPackageArguments;
         out.inspect = name orelse return error.MissingPackageName;
+        out.inspect_category = inspect_category;
+    } else if (inspect_category != null) {
+        return error.InvalidPackageArguments;
     } else if (change) |c| {
         out.change = .{ .name = name orelse return error.MissingPackageName, .category = c.category, .enabled = c.enabled, .resource = resource_path };
     } else if (name != null or resource_path != null) return error.InvalidPackageArguments;
@@ -1544,15 +1557,20 @@ pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !
 
 pub const ListedResource = struct { category: Category, path: []const u8, enabled: bool };
 
-/// Inspect a bounded package manifest only. Do not read the contents of each
-/// selected Markdown resource or reopen an already disabled category.
+/// Inspect both enabled categories without opening selected Markdown bodies.
 pub fn listResourceFiles(a: Allocator, io: Io, agent_dir: []const u8, name: []const u8) ![]const ListedResource {
+    return listResourceFilesInCategory(a, io, agent_dir, name, null);
+}
+
+/// Narrow a bounded manifest inspection without reopening disabled or
+/// unselected categories. A null selection keeps the combined report.
+pub fn listResourceFilesInCategory(a: Allocator, io: Io, agent_dir: []const u8, name: []const u8, selected_category: ?Category) ![]const ListedResource {
     try validate(name);
     const registry = try Registry.load(a, io, agent_dir);
     for (registry.items.items) |pkg| {
         if (!eq(pkg.name, name)) continue;
-        const use_skills = pkg.loads(.skills);
-        const use_prompts = pkg.loads(.prompts);
+        const use_skills = pkg.loads(.skills) and (selected_category == null or selected_category.? == .skills);
+        const use_prompts = pkg.loads(.prompts) and (selected_category == null or selected_category.? == .prompts);
         if (!use_skills and !use_prompts) return &.{};
         const info = try manifestForRegisteredConfig(a, io, pkg, use_skills, use_prompts);
         var out: std.ArrayList(ListedResource) = .empty;
@@ -1778,6 +1796,15 @@ test "package config parses only named category operations" {
     try t.expectError(error.MissingPackageName, configOptions(&.{ "--enable", "skills" }));
     try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "--enable", "skills", "--disable", "skills" }));
     try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "prefix" }));
+
+    const combined = try configOptions(&.{ "exact", "--resources" });
+    try t.expectEqualStrings("exact", combined.inspect.?);
+    try t.expect(combined.inspect_category == null);
+    const selected = try configOptions(&.{ "--category", "skills", "exact", "--local", "--resources" });
+    try t.expectEqualStrings("exact", selected.inspect.?);
+    try t.expect(selected.local and selected.inspect_category.? == .skills and selected.change == null);
+    try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "--category", "skills" }));
+    try t.expectError(error.MissingPackageName, configOptions(&.{ "--resources", "--category", "prompts" }));
 }
 
 test "registered package config binds the manifest name before member probes" {

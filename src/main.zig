@@ -1440,12 +1440,12 @@ fn runPackageCommand(
     cmd: []const u8,
     cmd_args: []const []const u8,
 ) !void {
-    const cwd = try std.process.currentPathAlloc(io, arena);
     if (std.mem.eql(u8, cmd, "config")) {
         const choice = try coding.packages.configOptions(cmd_args);
+        const cwd = try std.process.currentPathAlloc(io, arena);
         const registry = if (choice.local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
         if (choice.inspect) |name| {
-            const files = try coding.packages.listResourceFiles(arena, io, registry, name);
+            const files = try coding.packages.listResourceFilesInCategory(arena, io, registry, name, choice.inspect_category);
             if (files.len == 0) return tui.render.printLine(io, "(no declared selectable files in enabled categories)");
             for (files) |item| {
                 try tui.render.printLine(io, try std.fmt.allocPrint(arena, "{s}\t{s}\t{s}", .{
@@ -1477,6 +1477,7 @@ fn runPackageCommand(
         }
         return;
     }
+    const cwd = try std.process.currentPathAlloc(io, arena);
     var local = false;
     var source: ?[]const u8 = null;
     for (cmd_args) |arg| {

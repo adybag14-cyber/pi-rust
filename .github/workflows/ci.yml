@@ -120,15 +120,15 @@ jobs:
             --test-filter 'pending lane preview is bounded and preserves claimed work at a saturated revision' \
             --test-filter 'SDK pending lane kinds explain the idle attachment-head refusal without taking drafts' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
-          for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig; do
+          for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig tests/native/profile_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'Resource source differs from canonical Git blob: %s\n' "$source" >&2
               exit 1
             fi
           done
           printf '%s\n' 'Resource source matches canonical Git blobs'
-          if ! zig fmt --check src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig; then
-            for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig; do
+          if ! zig fmt --check src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig tests/native/profile_cases.zig; then
+            for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig tests/native/profile_cases.zig; do
               if zig fmt --check "$source"; then continue; fi
               canonical="$(mktemp "$PWD/.zig-cache/resource-follow-ons-format.XXXXXX")"
               zig fmt --stdin < "$source" > "$canonical"
@@ -179,6 +179,7 @@ jobs:
             --test-filter 'legacy explicit sibling resource directories keep the first admitted names across reload' \
             --test-filter 'registered package config binds the manifest name before member probes' \
             --test-filter 'local package update and removal refuse ambiguous exact registry selectors before effects' \
+            --test-filter 'package config parses only named category operations' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
           for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/render.zig tests/native/terminal_cases.zig; do
