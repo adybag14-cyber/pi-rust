@@ -103,13 +103,16 @@ pub fn discoverSnapshotInputs(
                 count -= 1;
                 const path = ancestors[count];
                 if (global_dir) |profile| {
-                    if (isConsumedProfileDirectory(path, profile)) continue;
+                    // Either spelling of the consumed ordinary directory may
+                    // carry its one native trailing separator.
+                    if (isConsumedProfileDirectory(path, profile) or isConsumedProfileDirectory(profile, path)) continue;
                 }
                 try tryContext(gpa, io, path, &files);
             }
         }
         // The profile's identical conventional append was already collected.
-        if (global_dir == null or !isConsumedProfileDirectory(cwd, global_dir.?))
+        if (global_dir == null or
+            (!isConsumedProfileDirectory(cwd, global_dir.?) and !isConsumedProfileDirectory(global_dir.?, cwd)))
             try appendSystemFile(gpa, io, cwd, discovered_appends);
         const local = try std.fs.path.join(gpa, &.{ cwd, ".pi" });
         defer gpa.free(local);
@@ -122,7 +125,8 @@ pub fn discoverSnapshotInputs(
                 if (global_dir) |gdir| {
                     // Both trusted candidates were already tried. An
                     // equivalent profile spelling cannot add a fallback.
-                    if (!isConsumedProfileDirectory(local, gdir) and !isConsumedProfileDirectory(cwd, gdir))
+                    if (!isConsumedProfileDirectory(local, gdir) and !isConsumedProfileDirectory(cwd, gdir) and
+                        !isConsumedProfileDirectory(gdir, cwd))
                         system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
                 }
             }
@@ -281,6 +285,121 @@ test "discover AGENTS and SYSTEM" {
     try std.testing.expect(std.mem.indexOf(u8, bundle.append_system, "append me") != null);
 }
 
+test "trusted context consumes the same profile when only the working directory has a trailing separator" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const owned_io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(owned_io, &root_buf)];
+    const cwd = try std.fs.path.join(a, &.{ root, "outer", "current" });
+    const cwd_trailing = try std.mem.concat(a, u8, &.{ cwd, std.fs.path.sep_str });
+    const other_profile = try std.fs.path.join(a, &.{ root, "other-profile" });
+
+    try tmp.dir.createDirPath(owned_io, "outer/current");
+    try tmp.dir.createDirPath(owned_io, "other-profile");
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/current/AGENTS.override.md", .data = "current profile override" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/current/AGENTS.md", .data = "unused lower choice" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "outer/CLAUDE.md", .data = "owned outer context" });
+    try tmp.dir.writeFile(owned_io, .{ .sub_path = "other-profile/AGENTS.md", .data = "separate owner context" });
+
+    const Probe = struct {
+        threadlocal var allowed: [3][]const u8 = .{ "", "", "" };
+        threadlocal var lower: []const u8 = "";
+        threadlocal var stats: [3]usize = .{ 0, 0, 0 };
+        threadlocal var opens: [3]usize = .{ 0, 0, 0 };
+        threadlocal var blocked: usize = 0;
+
+        fn slot(path: []const u8) ?usize {
+            for (allowed, 0..) |candidate, i| {
+                if (std.mem.eql(u8, path, candidate)) return i;
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (opts.follow_symlinks or std.mem.eql(u8, path, lower)) {
+                blocked += 1;
+                return error.AccessDenied;
+            }
+            // Other named stat attempts see absence without touching the
+            // actual fixture's parent directories or any unknown paths.
+            const i = slot(path) orelse return error.FileNotFound;
+            stats[i] += 1;
+            if (stats[i] != 1) return error.AccessDenied;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const i = slot(path) orelse {
+                blocked += 1;
+                return error.AccessDenied;
+            };
+            if (opts.mode != .read_only) {
+                blocked += 1;
+                return error.AccessDenied;
+            }
+            opens[i] += 1;
+            if (opens[i] != 1) return error.AccessDenied;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+    Probe.allowed = .{
+        try std.fs.path.join(a, &.{ cwd, "AGENTS.override.md" }),
+        try std.fs.path.join(a, &.{ root, "outer", "CLAUDE.md" }),
+        try std.fs.path.join(a, &.{ other_profile, "AGENTS.md" }),
+    };
+    Probe.lower = try std.fs.path.join(a, &.{ cwd, "AGENTS.md" });
+    defer {
+        Probe.allowed = .{ "", "", "" };
+        Probe.lower = "";
+    }
+    const with_trailing = try std.fs.path.join(a, &.{ cwd_trailing, "AGENTS.override.md" });
+    try t.expectEqualStrings(Probe.allowed[0], with_trailing);
+    var table = owned_io.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = owned_io.userdata, .vtable = &table };
+
+    const Trial = struct {
+        cwd: []const u8,
+        profile: []const u8,
+        trusted: bool,
+        include_files: bool,
+        order: []const usize,
+    };
+    const bodies = [_][]const u8{ "current profile override", "owned outer context", "separate owner context" };
+    const kinds = [_]ContextKind{ .agents, .claude, .agents };
+    for ([_]Trial{
+        .{ .cwd = cwd, .profile = cwd, .trusted = true, .include_files = true, .order = &.{ 0, 1 } },
+        .{ .cwd = cwd_trailing, .profile = cwd, .trusted = true, .include_files = true, .order = &.{ 0, 1 } },
+        .{ .cwd = cwd, .profile = other_profile, .trusted = true, .include_files = true, .order = &.{ 2, 1, 0 } },
+        .{ .cwd = cwd_trailing, .profile = other_profile, .trusted = false, .include_files = true, .order = &.{2} },
+        .{ .cwd = cwd_trailing, .profile = other_profile, .trusted = true, .include_files = false, .order = &.{} },
+    }) |trial| {
+        Probe.stats = .{ 0, 0, 0 };
+        Probe.opens = .{ 0, 0, 0 };
+        Probe.blocked = 0;
+        var bundle = try discoverSnapshotInputs(gpa, io, trial.cwd, trial.profile, trial.trusted, trial.include_files, false, false);
+        defer bundle.deinit(gpa);
+        try t.expectEqual(trial.order.len, bundle.files.len);
+        var counts: [3]usize = .{ 0, 0, 0 };
+        for (trial.order, bundle.files) |i, file| {
+            counts[i] += 1;
+            try t.expectEqualStrings(Probe.allowed[i], file.path);
+            try t.expectEqualStrings(bodies[i], file.content);
+            try t.expectEqual(kinds[i], file.kind);
+        }
+        try t.expectEqualSlices(usize, &counts, &Probe.stats);
+        try t.expectEqualSlices(usize, &counts, &Probe.opens);
+        try t.expectEqual(@as(usize, 0), Probe.blocked);
+    }
+}
+
 test "context disable skips profile and trusted ancestors but keeps system inputs" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -379,4 +498,144 @@ test "context override wins, BOM is stripped and prompt files require explicit s
     try std.testing.expectError(error.InvalidContextEncoding, promptInput(a, io, dir, "@bad.md"));
     try std.testing.expectError(error.ExpectedPromptFile, promptInput(a, io, dir, "@."));
     try std.testing.expectError(error.FileNotFound, promptInput(a, io, dir, "@absent.md"));
+}
+
+test "conventional SYSTEM and APPEND inputs do not repeat a profile when only CWD has a trailing separator" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Probe = struct {
+        const Leaf = enum { cwd_system, local_system, profile_system, cwd_append, local_append, profile_append };
+        const paths_len = 6;
+        threadlocal var paths: [paths_len][]const u8 = .{ "", "", "", "", "", "" };
+        threadlocal var stats: [12]Leaf = undefined;
+        threadlocal var opens: [12]Leaf = undefined;
+        threadlocal var stat_count: usize = 0;
+        threadlocal var open_count: usize = 0;
+
+        fn leaf(path: []const u8) ?Leaf {
+            for (paths, 0..) |known, index| {
+                if (std.mem.eql(u8, path, known)) return @as(Leaf, @enumFromInt(index));
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, directory: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (directory.handle != Io.Dir.cwd().handle or options.follow_symlinks) return error.AccessDenied;
+            const selected = leaf(path) orelse return error.AccessDenied;
+            if (stat_count == stats.len) return error.AccessDenied;
+            stats[stat_count] = selected;
+            stat_count += 1;
+            return t.io.vtable.dirStatFile(userdata, directory, path, options);
+        }
+
+        fn open(userdata: ?*anyopaque, directory: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (directory.handle != Io.Dir.cwd().handle or options.mode != .read_only) return error.AccessDenied;
+            const selected = leaf(path) orelse return error.AccessDenied;
+            if (open_count == opens.len) return error.AccessDenied;
+            opens[open_count] = selected;
+            open_count += 1;
+            return t.io.vtable.dirOpenFile(userdata, directory, path, options);
+        }
+
+        const Flags = struct { trusted: bool = true, system: bool = true, append: bool = true };
+        const Expected = struct {
+            system: ?[]const u8 = null,
+            append: []const u8 = "",
+            stats: []const Leaf,
+            opens: []const Leaf = &.{},
+        };
+
+        fn check(io: Io, cwd: []const u8, profile: []const u8, flags: Flags, expected: Expected) !void {
+            stat_count = 0;
+            open_count = 0;
+            var bundle = try discoverSnapshotInputs(t.allocator, io, cwd, profile, flags.trusted, false, flags.system, flags.append);
+            defer bundle.deinit(t.allocator);
+            try t.expectEqual(@as(usize, 0), bundle.files.len);
+            if (expected.system) |body| {
+                try t.expectEqualStrings(body, bundle.system_override orelse return error.TestUnexpectedResult);
+            } else {
+                try t.expect(bundle.system_override == null);
+            }
+            try t.expectEqualStrings(expected.append, bundle.append_system);
+            try t.expectEqualSlices(Leaf, expected.stats, stats[0..stat_count]);
+            try t.expectEqualSlices(Leaf, expected.opens, opens[0..open_count]);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "distinct");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/APPEND_SYSTEM.md", .data = "shared append" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/APPEND_SYSTEM.md", .data = "local append" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "distinct/APPEND_SYSTEM.md", .data = "distinct append" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "distinct/SYSTEM.md", .data = "distinct system" });
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(plain, &root_buf)];
+    const cwd = try std.fs.path.join(a, &.{ root, "work" });
+    const cwd_trailing = try std.mem.concat(a, u8, &.{ cwd, std.fs.path.sep_str });
+    const local = try std.fs.path.join(a, &.{ cwd, ".pi" });
+    const distinct = try std.fs.path.join(a, &.{ root, "distinct" });
+    Probe.paths = .{
+        try std.fs.path.join(a, &.{ cwd, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ local, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ distinct, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ cwd, "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ local, "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ distinct, "APPEND_SYSTEM.md" }),
+    };
+    defer Probe.paths = .{ "", "", "", "", "", "" };
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    // CWD-only trailing is the new case; literal same and profile-only
+    // trailing must keep their original exactly-once and absence behavior.
+    for ([_]struct { working: []const u8, profile: []const u8 }{
+        .{ .working = cwd_trailing, .profile = cwd },
+        .{ .working = cwd, .profile = cwd },
+        .{ .working = cwd, .profile = cwd_trailing },
+    }) |paths| {
+        try Probe.check(io, paths.working, paths.profile, .{}, .{
+            .append = "shared append\n\nlocal append",
+            .stats = &.{ .cwd_append, .local_system, .cwd_system, .local_append },
+            .opens = &.{ .cwd_append, .local_append },
+        });
+    }
+    try Probe.check(io, cwd_trailing, distinct, .{}, .{
+        .system = "distinct system",
+        .append = "distinct append\n\nshared append\n\nlocal append",
+        .stats = &.{ .profile_append, .cwd_append, .local_system, .cwd_system, .profile_system, .local_append },
+        .opens = &.{ .profile_append, .cwd_append, .profile_system, .local_append },
+    });
+    try Probe.check(io, cwd_trailing, distinct, .{ .trusted = false }, .{
+        .system = "distinct system",
+        .append = "distinct append",
+        .stats = &.{ .profile_system, .profile_append },
+        .opens = &.{ .profile_system, .profile_append },
+    });
+
+    try Probe.check(io, cwd_trailing, cwd, .{ .system = false }, .{
+        .append = "shared append\n\nlocal append",
+        .stats = &.{ .cwd_append, .local_append },
+        .opens = &.{ .cwd_append, .local_append },
+    });
+    try Probe.check(io, cwd_trailing, cwd, .{ .append = false }, .{
+        .stats = &.{ .local_system, .cwd_system },
+    });
+
+    // A present .pi SYSTEM still wins before the admitted CWD/profile.
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/SYSTEM.md", .data = "local winner" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/SYSTEM.md", .data = "lower winner" });
+    try Probe.check(io, cwd_trailing, cwd, .{}, .{
+        .system = "local winner",
+        .append = "shared append\n\nlocal append",
+        .stats = &.{ .cwd_append, .local_system, .local_append },
+        .opens = &.{ .cwd_append, .local_system, .local_append },
+    });
 }
