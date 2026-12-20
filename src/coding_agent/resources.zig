@@ -436,6 +436,7 @@ const Inventory = struct {
                         try skills.loadOrdinaryChild(self.a, self.io, directory, entry_path)
                     else
                         try prompts.loadOrdinaryChild(self.a, self.io, directory, entry_path);
+                    if (!skill and !validPromptCommandName(item.name)) return error.NoResourcesAtPath;
                     try self.add(item, .temporary);
                     return true;
                 },
