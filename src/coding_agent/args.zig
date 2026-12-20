@@ -67,6 +67,7 @@ pub const Args = struct {
     export_html_stdout: bool = false,
     export_archive_stdin: bool = false,
     export_omit_hidden_custom: bool = false,
+    require_unprojected_jsonl: bool = false,
     migrate_source: ?[]const u8 = null,
     migrate_output: ?[]const u8 = null,
     convert_tree: bool = false,
@@ -428,6 +429,8 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.export_archive_stdin = true;
         } else if (std.mem.eql(u8, arg, "--export-omit-hidden-custom")) {
             result.export_omit_hidden_custom = true;
+        } else if (std.mem.eql(u8, arg, "--require-unprojected-jsonl")) {
+            result.require_unprojected_jsonl = true;
         } else if (std.mem.eql(u8, arg, "--export")) {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -574,6 +577,14 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         return error.ExpectedPiRetryAttemptStream;
     if (result.pi_all_request_retry_events and !result.pi_retry_attempt_events)
         return error.ExpectedPiRetryAttemptStream;
+    if (result.require_unprojected_jsonl and !result.help and !result.version) {
+        const archive_input = result.archive_path orelse return error.ExpectedUnprojectedJsonlExport;
+        if (archive_input.len == 0 or std.mem.eql(u8, archive_input, "-") or
+            result.convert_tree or result.export_html_stdout or result.export_archive_stdin or
+            result.export_omit_hidden_custom or result.session_leaf != null or result.list_models or
+            result.register_model_alias != null or result.prompt_templates.items.len != 0)
+            return error.ExpectedUnprojectedJsonlExport;
+    }
     if (result.export_html_stdout and !result.archiveStdout()) return error.ExpectedRedirectedHtmlExport;
     if (result.export_archive_stdin and (!result.archiveStdout() or !std.mem.eql(u8, result.archive_path orelse "", "-")))
         return error.ExpectedArchivePipe;
@@ -737,6 +748,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --archive-stdin            Read piped JSONL with --export-jsonl - - or --export-html - -
         \\  --export-omit-hidden-custom
         \\                            With --export-jsonl or piped --export-html, omit hidden custom rows and their bookmarks
+        \\  --require-unprojected-jsonl
+        \\                            With --export-jsonl FILE OUT, reject projected active ancestry
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
         \\  --migrate-session IN [--write NEW]
         \\                            Validate Pi JSONL; optionally create a new v3 file

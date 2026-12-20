@@ -163,23 +163,43 @@ fn nullable(id: ?[]const u8) Value {
     return if (id) |v| .{ .string = v } else .null;
 }
 
+const ActiveView = enum { ordinary, omit_hidden_custom, require_unprojected };
+
 pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
-    return renderAt(gpa, sess, now, null, false);
+    return renderAt(gpa, sess, now, null, .ordinary);
 }
 
 /// The CLI has already chosen the exact branch and required redirected
 /// stdout. Serialize fully before the first byte leaves the process.
 pub fn writeActiveStdout(gpa: Allocator, io: Io, sess: *const session.Session, omit_hidden_custom: bool) !void {
-    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), null, omit_hidden_custom);
+    return writeActiveStdoutView(gpa, io, sess, if (omit_hidden_custom) .omit_hidden_custom else .ordinary);
+}
+
+pub fn writeUnprojectedActiveStdout(gpa: Allocator, io: Io, sess: *const session.Session) !void {
+    return writeActiveStdoutView(gpa, io, sess, .require_unprojected);
+}
+
+fn writeActiveStdoutView(gpa: Allocator, io: Io, sess: *const session.Session, view: ActiveView) !void {
+    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), null, view);
     defer gpa.free(bytes);
     try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
-fn renderAt(gpa: Allocator, sess: *const session.Session, now: i64, from: ?[]const u8, omit_hidden_custom: bool) ![]u8 {
+fn renderAt(gpa: Allocator, sess: *const session.Session, now: i64, from: ?[]const u8, view: ActiveView) ![]u8 {
+    // Foreign input or a preselected derived view may already have erased
+    // projection markers. An explicit tip cannot substitute for the stored tip.
+    if (view == .require_unprojected and (sess.foreign_source or from != null))
+        return error.UnprojectedNativeArchiveRequired;
+
     const active = try sess.branchEntriesAt(gpa, from);
     defer gpa.free(active);
+    if (view == .require_unprojected) {
+        for (active) |entry| {
+            if (entry.kind != .message or entry.context_reset) return error.ActiveArchiveRequiresProjection;
+        }
+    }
     const exported_tip: ?[]const u8 = if (active.len == 0) null else active[active.len - 1].id;
-    return renderEntries(gpa, sess, now, active, exported_tip, false, omit_hidden_custom);
+    return renderEntries(gpa, sess, now, active, exported_tip, false, view == .omit_hidden_custom);
 }
 
 /// All native branches, including private inactive messages. Never use for
@@ -295,24 +315,28 @@ fn renderEntries(
 }
 
 pub fn writeFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8) !void {
-    try writeFileAt(gpa, io, sess, path, null, false);
+    try writeFileAt(gpa, io, sess, path, null, .ordinary);
+}
+
+pub fn writeUnprojectedActiveFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8) !void {
+    try writeFileAt(gpa, io, sess, path, null, .require_unprojected);
 }
 
 /// Project the named ancestry, including its own labels, without selecting it
 /// or replacing an existing file.
 pub fn writeBranchFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, entry_id: []const u8) !void {
-    try writeFileAt(gpa, io, sess, path, entry_id, false);
+    try writeFileAt(gpa, io, sess, path, entry_id, .ordinary);
 }
 
 /// Omit hidden custom entries and their labels from one ancestry only.
 /// Ordinary messages, tool details and session metadata are not redacted.
 pub fn writeFileOmittingHiddenCustom(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, from: ?[]const u8) !void {
-    try writeFileAt(gpa, io, sess, path, from, true);
+    try writeFileAt(gpa, io, sess, path, from, .omit_hidden_custom);
 }
 
-fn writeFileAt(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, from: ?[]const u8, omit_hidden_custom: bool) !void {
+fn writeFileAt(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, from: ?[]const u8, view: ActiveView) !void {
     if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".jsonl")) return error.ExpectedJsonlPath;
-    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), from, omit_hidden_custom);
+    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), from, view);
     defer gpa.free(bytes);
     try publish(io, path, bytes);
 }
