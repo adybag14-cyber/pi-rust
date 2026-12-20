@@ -328,16 +328,17 @@ const Inventory = struct {
 
     const PackageScope = enum { project, profile };
 
-    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: PackageScope, personal: ?package_selection.RegisteredPlan, project_members: []const package_selection.ProjectMembers) !void {
+    fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: PackageScope, personal: ?package_selection.RegisteredPlan, policies: package_selection.ProjectPackagePolicies) !void {
         for (registered) |pkg| {
             const source: ResourceSource = switch (scope) {
                 .project => .{ .project_package = pkg.name },
                 .profile => .{ .profile_package = pkg.name },
             };
-            const project = package_selection.projectMemberFilters(project_members, pkg.path);
+            const project = if (scope == .project) package_selection.projectMemberFilters(policies.installed, pkg.path) else null;
             const filters: packages.MemberFilters = project orelse if (personal) |plan| .{
                 .skills = plan.personalSkillMembers(pkg.path),
                 .prompts = plan.personalPromptMembers(pkg.path),
+                .denied = policies.personalDenials(pkg.path),
             } else .{};
             const load_skills = !self.opts.no_skills and pkg.loads(.skills) and
                 (if (filters.skills) |members| members.len != 0 else true);
@@ -469,9 +470,9 @@ const Inventory = struct {
             break :plan try registered.select(a, policy);
         };
 
+        var policies: package_selection.ProjectPackagePolicies = .{};
         if (project_dir) |project| {
             try self.scanBase(project, .conventional_project);
-            var members: []const package_selection.ProjectMembers = &.{};
             if (opts.project_package_member_filters) {
                 // Keep the configured resources and registered Markdown
                 // restrictions on one admitted settings generation.
@@ -480,7 +481,7 @@ const Inventory = struct {
                         defer scope.deinit(a);
                         if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
                         if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
-                        members = try package_selection.projectMembersFromSettings(a, scope.parsed.value, cwd, planned.project);
+                        policies = try package_selection.projectPoliciesFromSettings(a, scope.parsed.value, cwd, planned);
                     }
                 }
             } else if (!opts.no_skills and !opts.no_prompt_templates) {
@@ -494,7 +495,7 @@ const Inventory = struct {
                 if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
                 if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
             }
-            try self.loadPackages(planned.project, .project, null, members);
+            try self.loadPackages(planned.project, .project, null, policies);
             if (!opts.no_skills) try self.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), .conventional_project, true);
         }
         if (agent_dir) |dir| {
@@ -509,7 +510,7 @@ const Inventory = struct {
                 if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_profile);
                 if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_profile);
             }
-            try self.loadPackages(planned.user, .profile, planned, &.{});
+            try self.loadPackages(planned.user, .profile, planned, policies);
         }
     }
 
@@ -1324,6 +1325,220 @@ test "typed registered Markdown probes and opens each exact declared member once
     Probe.begin(false);
     try t.expectError(error.UnsafeResourcePath, Snapshot.load(t.allocator, io, cwd, profile, opts));
     try Probe.expect(.{ 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0 });
+}
+
+test "trusted autoload-false package delta only subtracts retained typed personal Markdown before probes" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn settings(alloc: Allocator, source: []const u8, removed_skills: ?[]const []const u8, removed_prompts: ?[]const []const u8) ![]const u8 {
+            const Entry = struct {
+                source: []const u8,
+                autoload: bool = false,
+                skills: ?[]const []const u8,
+                prompts: ?[]const []const u8,
+            };
+            return std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Entry{.{
+                .source = source,
+                .skills = removed_skills,
+                .prompts = removed_prompts,
+            }} }, .{ .emit_null_optional_fields = false });
+        }
+
+        fn check(alloc: Allocator, snap: *const Snapshot, dropped: bool) !void {
+            const keep = (try snap.expand(alloc, "/delta-keep", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings("kept fictional prompt", keep);
+            const drop = try snap.expand(alloc, "/delta-drop", "offline", "fixture");
+            if (dropped) {
+                try t.expect(drop == null);
+            } else {
+                try t.expectEqualStrings("otherwise admitted prompt", drop orelse return error.TestUnexpectedResult);
+            }
+            try t.expect((try snap.expand(alloc, "/delta-registry-denied", "offline", "fixture")) == null);
+            try t.expectEqual(@as(usize, if (dropped) 1 else 2), snap.found.len);
+            try t.expectEqual(@as(usize, if (dropped) 2 else 4), snap.commands.len);
+            for (snap.commands) |command| {
+                try t.expectEqualStrings("user", command.sourceInfo.scope);
+                try t.expectEqualStrings("package", command.sourceInfo.origin);
+            }
+        }
+    };
+
+    const Probe = struct {
+        const Mark = enum { drop_skill, drop_prompt, stored_deny };
+        threadlocal var deny = false;
+        threadlocal var stats: [3]usize = .{ 0, 0, 0 };
+        threadlocal var opens: [3]usize = .{ 0, 0, 0 };
+
+        fn member(path: []const u8) ?Mark {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "delta-drop-skill.md")) return .drop_skill;
+            if (eq(leaf, "delta-drop.md")) return .drop_prompt;
+            if (eq(leaf, "delta-registry-denied.md")) return .stored_deny;
+            return null;
+        }
+
+        fn begin(block: bool) void {
+            deny = block;
+            stats = .{ 0, 0, 0 };
+            opens = .{ 0, 0, 0 };
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (member(path)) |mark| {
+                stats[@intFromEnum(mark)] += 1;
+                if (deny or mark == .stored_deny or options.follow_symlinks) return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (member(path)) |mark| {
+                opens[@intFromEnum(mark)] += 1;
+                if (deny or mark == .stored_deny) return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+
+        fn expectNone() !void {
+            try t.expectEqual([3]usize{ 0, 0, 0 }, stats);
+            try t.expectEqual([3]usize{ 0, 0, 0 }, opens);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, "unregistered");
+    try Fixture.write(tmp.dir, "shared/skills/delta-keep-skill.md", "---\ndescription: kept skill\n---\nfictional");
+    try Fixture.write(tmp.dir, "shared/skills/delta-drop-skill.md", "---\ndescription: dropped skill\n---\nfictional");
+    try Fixture.write(tmp.dir, "shared/prompts/delta-keep.md", "kept fictional prompt");
+    try Fixture.write(tmp.dir, "shared/prompts/delta-drop.md", "otherwise admitted prompt");
+    try Fixture.write(tmp.dir, "shared/prompts/delta-registry-denied.md", "Owner-disabled fictional prompt.");
+    const manifest =
+        "{\"name\":\"delta-fixture\",\"pi\":{\"skills\":[\"skills/delta-keep-skill.md\",\"./skills/delta-drop-skill.md\"]," ++
+        "\"prompts\":[\"prompts/delta-keep.md\",\"prompts/delta-drop.md\",\"prompts/delta-registry-denied.md\"]}}";
+    try Fixture.write(tmp.dir, "shared/package.json", manifest);
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const shared = try tmp.dir.realPathFileAlloc(plain, "shared", a);
+    const unregistered = try tmp.dir.realPathFileAlloc(plain, "unregistered", a);
+    const identity = try std.fmt.allocPrint(a, "path:{s}", .{shared});
+    const unrelated_identity = try std.fmt.allocPrint(a, "path:{s}", .{unregistered});
+    const row: packages.Package = .{
+        .name = "delta-fixture",
+        .path = shared,
+        .excluded_prompts = &.{"prompts/delta-registry-denied.md"},
+    };
+    try Fixture.write(tmp.dir, "profile/packages.json", try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{}));
+    const Typed = struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8 };
+    const profile_policy = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Typed{.{
+        .source = identity,
+        .skills = &.{ "skills/delta-keep-skill.md", "skills/delta-drop-skill.md" },
+        .prompts = &.{ "prompts/delta-keep.md", "prompts/delta-drop.md", "prompts/delta-registry-denied.md" },
+    }} }, .{});
+    try Fixture.write(tmp.dir, "profile/settings.json", profile_policy);
+    const project_settings = "work/.pi/settings.json";
+    const delta = try Fixture.settings(a, identity, &.{"-skills/delta-drop-skill.md"}, &.{ "-prompts/delta-drop.md", "-prompts/delta-registry-denied.md" });
+    try Fixture.write(tmp.dir, project_settings, delta);
+
+    defer Probe.begin(false);
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var opts: Options = .{
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fixed fictional system",
+    };
+    for ([_]bool{ false, true }) |trusted| {
+        Probe.begin(false);
+        opts.trusted = trusted;
+        opts.project_package_member_filters = !trusted;
+        var original = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer original.deinit();
+        try Fixture.check(a, &original, false);
+        try t.expect(Probe.stats[0] != 0 and Probe.stats[1] != 0 and Probe.stats[2] == 0);
+        try t.expectEqual([3]usize{ 1, 1, 0 }, Probe.opens);
+    }
+
+    opts.project_package_member_filters = true;
+    Probe.begin(true);
+    var current = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer current.deinit();
+    try Probe.expectNone();
+    try Fixture.check(a, &current, true);
+
+    opts.no_skills = true;
+    Probe.begin(true);
+    {
+        var prompts_only = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer prompts_only.deinit();
+        try t.expectEqual(@as(usize, 0), prompts_only.found.len);
+        try t.expectEqual(@as(usize, 1), prompts_only.commands.len);
+        try t.expectEqualStrings("delta-keep", prompts_only.commands[0].name);
+        try Probe.expectNone();
+    }
+    opts.no_skills = false;
+
+    // Unlike a positive member list, omitted and empty delta lists do nothing.
+    try Fixture.write(tmp.dir, project_settings, try Fixture.settings(a, identity, null, &.{}));
+    Probe.begin(false);
+    {
+        var staged = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer staged.deinit();
+        try Fixture.check(a, &staged, false);
+    }
+    try t.expectEqual([3]usize{ 1, 1, 0 }, Probe.opens);
+
+    const invalid = try Fixture.settings(a, identity, null, &.{"+prompts/delta-drop.md"});
+    const unrelated = try Fixture.settings(a, unrelated_identity, null, &.{"-prompts/delta-drop.md"});
+    for ([_]struct { settings: []const u8, reason: anyerror }{
+        .{ .settings = invalid, .reason = error.InvalidPackagePromptFilter },
+        .{ .settings = unrelated, .reason = error.UnboundPersonalPackageDelta },
+    }) |attempt| {
+        try Fixture.write(tmp.dir, project_settings, attempt.settings);
+        Probe.begin(true);
+        try t.expectError(attempt.reason, Snapshot.load(t.allocator, io, cwd, profile, opts));
+        try Probe.expectNone();
+        try Fixture.check(a, &current, true);
+    }
+
+    // A still-admitted sibling keeps validation of the original manifest.
+    try Fixture.write(tmp.dir, project_settings, delta);
+    try Fixture.write(tmp.dir, "shared/package.json", "{\"name\":\"changed-fixture\",\"pi\":{}}");
+    Probe.begin(true);
+    try t.expectError(error.PackageNameChanged, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expectNone();
+    try Fixture.check(a, &current, true);
+    try Fixture.write(tmp.dir, "shared/package.json", manifest);
+
+    // The delta must never cause a new legacy/null expansion.
+    try Fixture.write(tmp.dir, "profile/settings.json", "{}");
+    Probe.begin(true);
+    try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expectNone();
+    try Fixture.write(tmp.dir, "profile/settings.json", profile_policy);
+
+    // A disabled installed winner still shadows the whole personal row.
+    var shadow = row;
+    shadow.skills_enabled = false;
+    shadow.prompts_enabled = false;
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{}));
+    Probe.begin(true);
+    try t.expectError(error.UnsupportedProjectPackageMemberField, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expectNone();
+    try Fixture.check(a, &current, true);
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {

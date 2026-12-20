@@ -369,6 +369,26 @@ fn parseMarkdownMembers(a: Allocator, value: std.json.Value, comptime skill: boo
     return copyNames(a, normalized[0..value.array.items.len]);
 }
 
+fn parseMarkdownDenials(a: Allocator, value: std.json.Value, comptime skill: bool) ![]const []const u8 {
+    const max = if (skill) packages.max_skill_members else packages.max_prompt_members;
+    const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
+    const duplicate = if (skill) error.DuplicatePackageSkillPath else error.DuplicatePackagePromptPath;
+    if (value != .array or value.array.items.len > max) return invalid;
+    var normalized: [max][]const u8 = undefined;
+    for (value.array.items, 0..) |item, i| {
+        if (item != .string or item.string.len < 2 or item.string[0] != '-') return invalid;
+        const path = item.string[1..];
+        const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
+        // This opt-in is an exact portable path, not another spelling of it.
+        if (!std.mem.eql(u8, path, literal)) return invalid;
+        for (normalized[0..i]) |prior| {
+            if (std.mem.eql(u8, prior, literal)) return duplicate;
+        }
+        normalized[i] = literal;
+    }
+    return copyNames(a, normalized[0..value.array.items.len]);
+}
+
 pub const ProjectMembers = struct {
     path: []const u8,
     filters: packages.MemberFilters,
@@ -380,6 +400,20 @@ pub fn projectMemberFilters(selected: []const ProjectMembers, canonical: []const
     }
     return null;
 }
+
+const PersonalPackageDelta = struct { path: []const u8, denied: packages.MemberDenials };
+
+pub const ProjectPackagePolicies = struct {
+    installed: []const ProjectMembers = &.{},
+    personal: []const PersonalPackageDelta = &.{},
+
+    pub fn personalDenials(self: ProjectPackagePolicies, canonical: []const u8) packages.MemberDenials {
+        for (self.personal) |delta| {
+            if (std.mem.eql(u8, delta.path, canonical)) return delta.denied;
+        }
+        return .{};
+    }
+};
 
 const ProjectSourceKey = struct {
     path: []const u8,
@@ -416,37 +450,80 @@ fn projectSourceKey(a: Allocator, cwd: []const u8, source: []const u8) !ProjectS
 /// This policy owns no roots; a setting is only a registry key. Selected
 /// member strings are copied into the caller's snapshot arena.
 pub fn projectMembersFromSettings(a: Allocator, settings: std.json.Value, cwd: []const u8, registered: []const packages.Package) ![]const ProjectMembers {
-    if (registered.len == 0) return &.{};
-    const entries = (try sourceList(settings)) orelse return &.{};
+    return (try compileProjectPackagePolicies(a, settings, cwd, registered, null)).installed;
+}
+
+/// A project delta can narrow only the retained personal rows, not a raw
+/// registration rejected by personal policy or shadowed by an installed row.
+pub fn projectPoliciesFromSettings(a: Allocator, settings: std.json.Value, cwd: []const u8, plan: RegisteredPlan) !ProjectPackagePolicies {
+    return compileProjectPackagePolicies(a, settings, cwd, plan.project, plan.user);
+}
+
+fn requestsProjectDelta(settings: std.json.Value) bool {
+    if (settings != .object) return false;
+    const entries = settings.object.get("packages") orelse return false;
+    if (entries != .array) return false;
+    for (entries.array.items) |entry| {
+        if (entry == .object and entry.object.contains("autoload")) return true;
+    }
+    return false;
+}
+
+fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []const u8, registered: []const packages.Package, retained_personal: ?[]const packages.Package) !ProjectPackagePolicies {
+    if (registered.len == 0 and (retained_personal == null or !requestsProjectDelta(settings))) return .{};
+    const entries = (try sourceList(settings)) orelse return .{};
     var seen: [max_sources][]const u8 = undefined;
+    var seen_count: usize = 0;
     var matching: std.ArrayList(ProjectMembers) = .empty;
-    for (entries, 0..) |entry, i| {
+    var deltas: std.ArrayList(PersonalPackageDelta) = .empty;
+    for (entries) |entry| {
+        const autoload = if (retained_personal != null and entry == .object) entry.object.get("autoload") else null;
+        if (autoload == null and registered.len == 0) continue;
         if (entry != .object) return error.UnsupportedProjectPackageMemberSource;
         const source = entry.object.get("source") orelse return error.UnsupportedProjectPackageMemberSource;
         const skills = entry.object.get("skills");
         const prompts = entry.object.get("prompts");
         const fields = 1 + @as(usize, @intFromBool(skills != null)) + @as(usize, @intFromBool(prompts != null));
-        if (fields == 1 or entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
+        if (autoload) |mode| {
+            if (mode != .bool or mode.bool) return error.UnsupportedProjectPackageAutoload;
+            if (entry.object.count() != fields + 1) return error.UnsupportedProjectPackageMemberField;
+        } else if (fields == 1 or entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
         if (source != .string) return error.UnsupportedProjectPackageMemberSource;
+        if (autoload != null and !std.mem.startsWith(u8, source.string, "path:")) return error.UnsupportedProjectPackageMemberSource;
         const selected = try projectSourceKey(a, cwd, source.string);
-        for (seen[0..i]) |prior| {
+        for (seen[0..seen_count]) |prior| {
             if (std.mem.eql(u8, prior, selected.path)) return error.DuplicateProjectPackageMemberSource;
         }
-        seen[i] = selected.path;
+        seen[seen_count] = selected.path;
+        seen_count += 1;
+
+        const match: ?[]const u8 = for (registered) |row| {
+            if (std.mem.eql(u8, selected.path, row.path)) break row.path;
+        } else null;
+        if (autoload != null) {
+            if (match != null) return error.UnsupportedProjectPackageMemberField;
+            const denied: packages.MemberDenials = .{
+                .skills = if (skills) |list| try parseMarkdownDenials(a, list, true) else &.{},
+                .prompts = if (prompts) |list| try parseMarkdownDenials(a, list, false) else &.{},
+            };
+            const personal_path = for (retained_personal.?) |row| {
+                if (std.mem.eql(u8, selected.path, row.path)) break row.path;
+            } else return error.UnboundPersonalPackageDelta;
+            try deltas.append(a, .{ .path = personal_path, .denied = denied });
+            continue;
+        }
+
         const filters: packages.MemberFilters = .{
             .skills = if (skills) |list| try parseMarkdownMembers(a, list, true) else null,
             .prompts = if (prompts) |list| try parseMarkdownMembers(a, list, false) else null,
         };
-        const match: ?[]const u8 = for (registered) |row| {
-            if (std.mem.eql(u8, selected.path, row.path)) break row.path;
-        } else null;
         if (match) |registered_path| {
             try matching.append(a, .{ .path = registered_path, .filters = filters });
         } else if (selected.requires_registration) {
             return error.UnregisteredProjectPackageMemberSource;
         }
     }
-    return matching.toOwnedSlice(a);
+    return .{ .installed = try matching.toOwnedSlice(a), .personal = try deltas.toOwnedSlice(a) };
 }
 
 fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8) !Policy {
