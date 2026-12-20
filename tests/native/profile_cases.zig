@@ -23,6 +23,7 @@ pub const cases = .{
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
+    .{ "test_explicit_markdown_wins_configured_and_registered_name_collisions_across_reload", explicitMarkdownCollisions },
     .{ "test_repl_quiet_startup_keeps_replies_and_honours_verbose_override", quietStartup },
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
@@ -30,11 +31,14 @@ pub const cases = .{
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
     .{ "test_explicit_skill_and_prompt_paths_classify_owned_files_and_directories_offline", explicitResourceKinds },
+    .{ "test_discovery_flags_gate_configured_and_registered_markdown_across_reload", configuredRegisteredDiscoveryFlags },
     .{ "test_explicit_resource_kind_guard_keeps_names_and_legacy_explicit_paths", explicitResourceControls },
+    .{ "test_legacy_explicit_sibling_prompt_refuses_reserved_file_stem", legacyReservedSiblingPrompt },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
+    .{ "test_local_package_per_file_config_accepts_one_portable_dot_alias", configureResourceAlias },
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
     .{ "test_local_package_resource_inventory_inspects_only_the_named_category", listResourceCategory },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
@@ -234,6 +238,223 @@ fn explicitResourceKinds(ctx: *Case) !void {
     try has(used.stdout, "owned-prompt-ok");
 }
 
+fn configuredRegisteredDiscoveryFlags(ctx: *Case) !void {
+    const Fixture = struct {
+        const Row = struct { name: []const u8, path: []const u8 };
+        const Typed = struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8 };
+
+        fn body(case: *Case, path: []const u8, description: []const u8) !void {
+            try case.write(path, try std.fmt.allocPrint(case.a, "---\ndescription: {s}\n---\nOwned fictional Markdown.\n", .{description}));
+        }
+
+        fn key(case: *Case, canonical: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(case.a, "path:{s}", .{canonical});
+        }
+
+        fn report(case: *Case, raw: []const u8) ![]const []const u8 {
+            var rows: std.ArrayList([]const u8) = .empty;
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                const skill = std.mem.indexOf(u8, line, "/skill:fg-");
+                const start = skill orelse (std.mem.indexOf(u8, line, "/fg-") orelse continue);
+                try rows.append(case.a, std.mem.trimEnd(u8, line[start..], "\r"));
+            }
+            return rows.items;
+        }
+
+        fn check(case: *Case, flags: []const []const u8, wanted: []const []const u8) !void {
+            const out = try case.pi(flags, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+            const reload = std.mem.indexOf(u8, out.stdout, "Reloaded: ") orelse return error.MissingFixtureReload;
+            const before = try report(case, out.stdout[0..reload]);
+            const after = try report(case, out.stdout[reload..]);
+            try std.testing.expectEqual(wanted.len, before.len);
+            try std.testing.expectEqual(wanted.len, after.len);
+            for (before, after) |first, second| try eql(first, second);
+            for (wanted) |row| {
+                var count: usize = 0;
+                for (before) |found| {
+                    if (Case.eql(row, found)) count += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), count);
+            }
+            try not(out.stdout, "UNEXPECTED_FIXTURE_TURN");
+        }
+
+        fn rejectedBody(case: *Case, flags: []const []const u8, name: []const u8) !void {
+            const out = try case.pi(flags, .{ .input = "/quit\n", .success = false });
+            try has(out.stderr, name);
+            try not(out.stdout, "UNEXPECTED_FIXTURE_TURN");
+        }
+    };
+
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{"UNEXPECTED_FIXTURE_TURN"});
+    const shared_name = "@fixture/shared-discovery";
+    const twin_name = "@fixture/twin-discovery";
+    const shared_project_skill = "shared-flags/declared/fg-shared-project-skill.md";
+    const shared_personal_prompt = "shared-flags/declared/fg-shadow-note.md";
+    const project_config_skill = ".pi/chosen/fg-project-config-skill.md";
+    const project_config_prompt = ".pi/chosen/fg-project-config-note.md";
+    const personal_package_prompt = "personal-flags/declared/fg-user-note.md";
+    const personal_config_prompt = "agent/chosen/fg-rank-note.md";
+    try ctx.write("shared-flags/package.json",
+        \\{"name":"@fixture/shared-discovery","pi":{"skills":["declared/fg-shared-project-skill.md","declared/fg-shadow-skill.md"],"prompts":["declared/fg-shadow-note.md"]}}
+    );
+    try ctx.write("personal-flags/package.json",
+        \\{"name":"@fixture/twin-discovery","pi":{"skills":["declared/fg-user-skill.md"],"prompts":["declared/fg-user-note.md"]}}
+    );
+    try ctx.write("project-flags/package.json",
+        \\{"name":"@fixture/twin-discovery","pi":{"skills":["declared/fg-rank-skill.md","declared/fg-project-skill.md"],"prompts":["declared/fg-rank-note.md","declared/fg-project-note.md"]}}
+    );
+    for ([_]struct { path: []const u8, description: []const u8 }{
+        .{ .path = shared_project_skill, .description = "shared project skill" },
+        .{ .path = "shared-flags/declared/fg-shadow-skill.md", .description = "shared personal skill" },
+        .{ .path = shared_personal_prompt, .description = "shared personal prompt" },
+        .{ .path = "personal-flags/declared/fg-user-skill.md", .description = "personal package skill" },
+        .{ .path = personal_package_prompt, .description = "personal package prompt" },
+        .{ .path = "project-flags/declared/fg-rank-skill.md", .description = "project package rank skill" },
+        .{ .path = "project-flags/declared/fg-rank-note.md", .description = "project package rank prompt" },
+        .{ .path = "project-flags/declared/fg-project-skill.md", .description = "project package skill" },
+        .{ .path = "project-flags/declared/fg-project-note.md", .description = "project package prompt" },
+        .{ .path = project_config_skill, .description = "project configured skill" },
+        .{ .path = project_config_prompt, .description = "project configured prompt" },
+        .{ .path = "agent/chosen/fg-rank-skill.md", .description = "user configured rank skill" },
+        .{ .path = personal_config_prompt, .description = "user configured rank prompt" },
+        .{ .path = "temporary/fg-temp-skill.md", .description = "temporary skill" },
+        .{ .path = "temporary/fg-temp-note.md", .description = "temporary prompt" },
+    }) |item| try Fixture.body(ctx, item.path, item.description);
+
+    const shared = try ctx.dir.realPathFileAlloc(ctx.io, "shared-flags", ctx.a);
+    const personal = try ctx.dir.realPathFileAlloc(ctx.io, "personal-flags", ctx.a);
+    const project = try ctx.dir.realPathFileAlloc(ctx.io, "project-flags", ctx.a);
+    const personal_registry = try std.json.Stringify.valueAlloc(ctx.a, [_]Fixture.Row{
+        .{ .name = shared_name, .path = shared },
+        .{ .name = twin_name, .path = personal },
+    }, .{});
+    const project_registry = try std.json.Stringify.valueAlloc(ctx.a, [_]Fixture.Row{
+        .{ .name = shared_name, .path = shared },
+        .{ .name = twin_name, .path = project },
+    }, .{});
+    try ctx.write("agent/packages.json", personal_registry);
+    try ctx.write(".pi/packages.json", project_registry);
+    const shared_key = try Fixture.key(ctx, shared);
+    const personal_settings = try std.json.Stringify.valueAlloc(ctx.a, .{
+        .skills = [_][]const u8{"chosen/fg-rank-skill.md"},
+        .prompts = [_][]const u8{"chosen/fg-rank-note.md"},
+        .packages = [_]Fixture.Typed{
+            .{ .source = shared_key, .skills = &.{"declared/fg-shadow-skill.md"}, .prompts = &.{"declared/fg-shadow-note.md"} },
+            .{ .source = try Fixture.key(ctx, personal), .skills = &.{"declared/fg-user-skill.md"}, .prompts = &.{"declared/fg-user-note.md"} },
+        },
+    }, .{});
+    const project_settings = try std.json.Stringify.valueAlloc(ctx.a, .{
+        .skills = [_][]const u8{"chosen/fg-project-config-skill.md"},
+        .prompts = [_][]const u8{"chosen/fg-project-config-note.md"},
+        .packages = [_]Fixture.Typed{
+            .{ .source = shared_key, .skills = &.{"declared/fg-shared-project-skill.md"}, .prompts = &.{} },
+            .{
+                .source = try Fixture.key(ctx, project),
+                .skills = &.{ "declared/fg-rank-skill.md", "declared/fg-project-skill.md" },
+                .prompts = &.{ "declared/fg-rank-note.md", "declared/fg-project-note.md" },
+            },
+        },
+    }, .{});
+    try ctx.write("agent/settings.json", personal_settings);
+    try ctx.write(".pi/settings.json", project_settings);
+
+    const base = [_][]const u8{
+        "-i",
+        "--no-session",
+        "--no-context-files",
+        "--no-tools",
+        "--no-themes",
+        "--project-package-member-filters",
+        "--skill",
+        "temporary/fg-temp-skill.md",
+        "--prompt-template",
+        "temporary/fg-temp-note.md",
+    };
+    const approved = base ++ [_][]const u8{ "--approve", "--prefer-configured-resources" };
+    const temporary = &[_][]const u8{
+        "/skill:fg-temp-skill [temporary] temporary skill",
+        "/fg-temp-note [temporary] temporary prompt",
+    };
+    const trusted_skills = &[_][]const u8{
+        "/skill:fg-project-config-skill [project] project configured skill",
+        "/skill:fg-shared-project-skill [project] shared project skill",
+        "/skill:fg-project-skill [project] project package skill",
+        "/skill:fg-user-skill [user] personal package skill",
+    };
+    const trusted_prompts = &[_][]const u8{
+        "/fg-project-config-note [project] project configured prompt",
+        "/fg-project-note [project] project package prompt",
+        "/fg-user-note [user] personal package prompt",
+    };
+    const ranked_skill = "/skill:fg-rank-skill [user] user configured rank skill";
+    const ranked_prompt = "/fg-rank-note [user] user configured rank prompt";
+    const full = try std.mem.concat(ctx.a, []const u8, &.{ temporary, trusted_skills, trusted_prompts, &.{ ranked_skill, ranked_prompt } });
+    try Fixture.check(ctx, &approved, full);
+
+    // The installed rows encounter these names first. Only the opted
+    // configured rank should replace their catalog slots and descriptions.
+    const ordinary = try std.mem.concat(ctx.a, []const u8, &.{
+        temporary,
+        trusted_skills,
+        trusted_prompts,
+        &.{
+            "/skill:fg-rank-skill [project] project package rank skill",
+            "/fg-rank-note [project] project package rank prompt",
+        },
+    });
+    try Fixture.check(ctx, &(base ++ [_][]const u8{"--approve"}), ordinary);
+
+    // The selected ordinary file is valid Markdown by path and metadata,
+    // but not by body. Its enabled control must hit the exact decoder.
+    try ctx.write(shared_project_skill, "\xff");
+    try Fixture.rejectedBody(ctx, &approved, "InvalidSkillEncoding");
+    try ctx.write(project_config_skill, "\xff");
+    // With no skills, the installed shared row is exhausted (prompts: []).
+    // Reviving its personal twin would now hit this enabled-category poison.
+    try ctx.write(shared_personal_prompt, "\xff");
+    const prompts_only = try std.mem.concat(ctx.a, []const u8, &.{ temporary, trusted_prompts, &.{ranked_prompt} });
+    for ([_][]const u8{ "--no-skills", "-ns" }) |flag| {
+        try Fixture.check(ctx, &(approved ++ [_][]const u8{flag}), prompts_only);
+    }
+    try Fixture.body(ctx, shared_project_skill, "shared project skill");
+    try Fixture.body(ctx, project_config_skill, "project configured skill");
+    try Fixture.body(ctx, shared_personal_prompt, "shared personal prompt");
+
+    try ctx.write(personal_package_prompt, "\xff");
+    try Fixture.rejectedBody(ctx, &approved, "InvalidMarkdown");
+    try ctx.write(personal_config_prompt, "\xff");
+    const skills_only = try std.mem.concat(ctx.a, []const u8, &.{ temporary, trusted_skills, &.{ranked_skill} });
+    for ([_][]const u8{ "--no-prompt-templates", "-np" }) |flag| {
+        try Fixture.check(ctx, &(approved ++ [_][]const u8{flag}), skills_only);
+    }
+    try Fixture.body(ctx, personal_package_prompt, "personal package prompt");
+    try Fixture.body(ctx, personal_config_prompt, "user configured rank prompt");
+
+    // No approval must keep project configuration and registrations inert.
+    try ctx.write(project_config_prompt, "\xff");
+    try Fixture.rejectedBody(ctx, &approved, "InvalidMarkdown");
+    const untrusted = try std.mem.concat(ctx.a, []const u8, &.{
+        temporary,
+        &.{
+            ranked_skill,
+            ranked_prompt,
+            "/skill:fg-user-skill [user] personal package skill",
+            "/fg-user-note [user] personal package prompt",
+            "/skill:fg-shadow-skill [user] shared personal skill",
+            "/fg-shadow-note [user] shared personal prompt",
+        },
+    });
+    try Fixture.check(ctx, &(base ++ [_][]const u8{ "--no-approve", "--prefer-configured-resources" }), untrusted);
+
+    try eql(personal_registry, try ctx.read("agent/packages.json"));
+    try eql(project_registry, try ctx.read(".pi/packages.json"));
+    try eql(personal_settings, try ctx.read("agent/settings.json"));
+    try eql(project_settings, try ctx.read(".pi/settings.json"));
+}
+
 fn explicitResourceControls(ctx: *Case) !void {
     try ctx.write("agent/prompts/legacy-name.md", "owned legacy name text");
     try ctx.write("not-markdown.txt", "not a resource");
@@ -260,6 +481,46 @@ fn explicitResourceControls(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 2), list.len);
     for ([_][]const u8{ "outside-relative", "outside-absolute" }) |name|
         try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(list, "name", name)).len);
+}
+
+fn legacyReservedSiblingPrompt(ctx: *Case) !void {
+    try ctx.write("sibling/ordinary-note.md", "ordinary fixture prompt");
+    try ctx.write("sibling/help.md", "reserved fixture prompt");
+    try ctx.makeDir("child");
+    try ctx.env.put("PI_OFFLINE", "1");
+    const base = [_][]const u8{
+        "--no-session", "--no-context-files", "--no-skills", "--no-prompt-templates", "--mode", "rpc",
+    };
+    const ordinary = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "../sibling/ordinary-note.md" }), .{
+        .cwd = "child",
+        .input = commands,
+    });
+    const rows = try ctx.jsonLines(ordinary.stdout);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const items = (try field(try Case.data(rows[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try eql("ordinary-note", try text(items[0], "name"));
+
+    for ([_][]const u8{ "../sibling/help.md", try ctx.path("sibling/help.md") }) |path| {
+        const rejected = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", path }), .{
+            .cwd = "child",
+            .input = commands,
+            .success = false,
+        });
+        try eql("", rejected.stdout);
+        try has(rejected.stderr, "NoResourcesAtPath");
+    }
+
+    // The same explicit file still takes its original Markdown check first.
+    try ctx.write("sibling/help.md", "\xff");
+    const unreadable = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "../sibling/help.md" }), .{
+        .cwd = "child",
+        .input = commands,
+        .success = false,
+    });
+    try eql("", unreadable.stdout);
+    try has(unreadable.stderr, "InvalidMarkdown");
+    try not(unreadable.stderr, "NoResourcesAtPath");
 }
 
 fn configuredResourceFilters(ctx: *Case) !void {
@@ -824,6 +1085,55 @@ fn configureResourceFile(ctx: *Case) !void {
     try expect(!(try ctx.exists("agent/packages.json")));
 }
 
+fn configureResourceAlias(ctx: *Case) !void {
+    const pkg = "@local/portable-alias";
+    const local = ".pi/packages.json";
+    const personal = "agent/packages.json";
+    const leaf = "alias-fixture/package.json";
+    const chosen = "alias-fixture/prompts/selected.md";
+    const expected_manifest = "{\"name\":\"" ++ pkg ++ "\",\"pi\":{\"prompts\":[\"./prompts/selected.md\",\"./prompts/*.md\"]}}";
+    try ctx.write(leaf, expected_manifest);
+    try ctx.write(chosen, "ordinary selected body");
+    try ctx.write("alias-fixture/prompts/glob-only.md", "ordinary but not an exact declaration");
+
+    const Row = struct { name: []const u8, path: []const u8 };
+    const row: Row = .{ .name = pkg, .path = try ctx.path("alias-fixture") };
+    const personal_row: Row = .{ .name = pkg, .path = try ctx.path("unused-personal-alias-fixture") };
+    const baseline = try std.json.Stringify.valueAlloc(ctx.a, [_]Row{row}, .{ .whitespace = .indent_2 });
+    const other = try std.json.Stringify.valueAlloc(ctx.a, [_]Row{personal_row}, .{ .whitespace = .indent_2 });
+    try ctx.write(local, baseline);
+    try ctx.write(personal, other);
+
+    const disabled = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts", "--resource", "./prompts/selected.md" }, .{ .mock = false });
+    try has(disabled.stdout, "prompts prompts/selected.md disabled");
+    const stored = try ctx.read(local);
+    const rows = try ctx.parse(stored);
+    const entries = (try field(rows.array.items[0], "excluded_prompts")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try eql("prompts/selected.md", entries[0].string);
+    const no_op = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts", "--resource", "prompts/selected.md" }, .{ .mock = false });
+    try has(no_op.stdout, "already disabled");
+    try eql(stored, try ctx.read(local));
+
+    const unmatched = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts", "--resource", "./prompts/glob-only.md" }, .{ .success = false, .mock = false });
+    try has(unmatched.stderr, "PackageResourceNotDeclared");
+    const unsafe = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts", "--resource", "./../selected.md" }, .{ .success = false, .mock = false });
+    try has(unsafe.stderr, "InvalidPackageResourcePath");
+    try eql(stored, try ctx.read(local));
+    const enabled = try ctx.pi(&.{ "config", "-l", pkg, "--enable", "prompts", "--resource", "./prompts/selected.md" }, .{ .mock = false });
+    try has(enabled.stdout, "prompts prompts/selected.md enabled");
+    try eql(baseline, try ctx.read(local));
+
+    const ambiguous = try std.json.Stringify.valueAlloc(ctx.a, [_]Row{ row, row }, .{ .whitespace = .indent_2 });
+    try ctx.write(local, ambiguous);
+    const refused = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts", "--resource", "./prompts/selected.md" }, .{ .success = false, .mock = false });
+    try has(refused.stderr, "DuplicatePackage");
+    try eql(ambiguous, try ctx.read(local));
+    try eql(other, try ctx.read(personal));
+    try eql(expected_manifest, try ctx.read(leaf));
+    try eql("ordinary selected body", try ctx.read(chosen));
+}
+
 fn listResourceFiles(ctx: *Case) !void {
     const pkg = "@local/list-files";
     const alpha = "prompts/alpha.md";
@@ -984,5 +1294,144 @@ fn authProfileMutations(ctx: *Case) !void {
     try has(repeated.stdout, "No local API key");
     try eql(separate, try ctx.read("auth-profile/credentials"));
     try eql("not_ready", try localAuth(ctx, &.{ "--agent-dir", "auth-profile", "auth", "check", "--provider", "openai" }, 1));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn explicitMarkdownCollisions(ctx: *Case) !void {
+    const t = std.testing;
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{});
+
+    const collision_settings_json = "{\"skills\":[\"chosen/skills/configured-collision.md\",\"chosen/skills/configured-neighbor.md\"]," ++
+        "\"prompts\":[\"chosen/prompts/configured-collision.md\",\"chosen/prompts/configured-neighbor.md\"]}";
+    const manifest = "{\"name\":\"collision-fixture\",\"pi\":{\"skills\":[\"skills/registered-collision.md\",\"skills/registered-neighbor.md\"]," ++
+        "\"prompts\":[\"prompts/registered-collision.md\",\"prompts/registered-neighbor.md\"]}}";
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const registry = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{.{
+        .name = "collision-fixture",
+        .path = try ctx.path("collision-package"),
+    }}, .{});
+    try ctx.write("agent/settings.json", collision_settings_json);
+    try ctx.write(".pi/packages.json", registry);
+    try ctx.write("collision-package/package.json", manifest);
+
+    const Fixture = struct {
+        const Kind = enum { skill, prompt };
+
+        fn write(ctx_ref: *Case, root: []const u8, name: []const u8, kind: Kind, description: []const u8) !void {
+            const category = if (kind == .skill) "skills" else "prompts";
+            const path = try std.fmt.allocPrint(ctx_ref.a, "{s}/{s}/{s}.md", .{ root, category, name });
+            const body = if (kind == .skill)
+                try std.fmt.allocPrint(ctx_ref.a, "---\nname: {s}\ndescription: {s} skill\n---\nFictional skill.\n", .{ name, description })
+            else
+                try std.fmt.allocPrint(ctx_ref.a, "---\ndescription: {s} prompt\n---\nFictional prompt.\n", .{description});
+            try ctx_ref.write(path, body);
+        }
+
+        fn expectRow(ctx_ref: *Case, raw: []const u8, name: []const u8, kind: Kind, scope: ?[]const u8, description: []const u8) !void {
+            const prefix = try std.fmt.allocPrint(ctx_ref.a, "/{s}{s} [", .{ if (kind == .skill) "skill:" else "", name });
+            const expected: ?[]const u8 = if (scope) |s|
+                try std.fmt.allocPrint(ctx_ref.a, "{s}{s}] {s} {s}", .{ prefix, s, description, @tagName(kind) })
+            else
+                null;
+            var found: usize = 0;
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                const start = std.mem.indexOf(u8, line, prefix) orelse continue;
+                const plain = std.mem.trimEnd(u8, line[start..], "\r");
+                try eql(expected orelse return error.UnexpectedCollisionCommand, plain);
+                found += 1;
+            }
+            try t.expectEqual(@as(usize, @intFromBool(expected != null)), found);
+        }
+    };
+
+    const pairs = [_]struct { name: []const u8, root: []const u8, scope: []const u8, ambient: []const u8, temporary: []const u8 }{
+        .{
+            .name = "configured-collision",
+            .root = "agent/chosen",
+            .scope = "user",
+            .ambient = "Configured collision",
+            .temporary = "Temporary configured challenger",
+        },
+        .{
+            .name = "registered-collision",
+            .root = "collision-package",
+            .scope = "project",
+            .ambient = "Registered collision",
+            .temporary = "Temporary registered challenger",
+        },
+    };
+    for (pairs) |pair| {
+        for ([_]Fixture.Kind{ .skill, .prompt }) |kind| {
+            try Fixture.write(ctx, pair.root, pair.name, kind, pair.ambient);
+            try Fixture.write(ctx, "temporary-markdown", pair.name, kind, pair.temporary);
+        }
+    }
+    for ([_]Fixture.Kind{ .skill, .prompt }) |kind| {
+        try Fixture.write(ctx, "agent/chosen", "configured-neighbor", kind, "Configured neighbor");
+        try Fixture.write(ctx, "collision-package", "registered-neighbor", kind, "Registered neighbor");
+    }
+
+    const base = [_][]const u8{
+        "-i",
+        "--no-session",
+        "--approve",
+        "--no-tools",
+        "--no-context-files",
+        "--no-themes",
+        "--no-mcp",
+        "--no-default-append-system-prompt",
+        "--system-prompt",
+        "Fictional system",
+    };
+    const literals = [_][]const u8{
+        "--skill",
+        "./temporary-markdown/skills/configured-collision.md",
+        "--skill",
+        "./temporary-markdown/skills/registered-collision.md",
+        "--prompt-template",
+        "./temporary-markdown/prompts/configured-collision.md",
+        "--prompt-template",
+        "./temporary-markdown/prompts/registered-collision.md",
+    };
+    const trials = [_]struct { flags: []const []const u8, explicit: bool, skills: bool, prompts: bool }{
+        .{ .flags = &.{}, .explicit = false, .skills = true, .prompts = true },
+        .{ .flags = &.{}, .explicit = true, .skills = true, .prompts = true },
+        .{ .flags = &.{"--no-skills"}, .explicit = true, .skills = false, .prompts = true },
+        .{ .flags = &.{"--no-prompt-templates"}, .explicit = true, .skills = true, .prompts = false },
+    };
+    for (trials) |trial| {
+        const extras: []const []const u8 = if (trial.explicit) &literals else &.{};
+        const argv = try std.mem.concat(ctx.a, []const u8, &.{ &base, extras, trial.flags });
+        const result = try ctx.pi(argv, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+        const boundary = try std.fmt.allocPrint(ctx.a, "Reloaded: 0 context file(s), {d} skill(s), {d} template(s)", .{
+            2 + 2 * @as(usize, @intFromBool(trial.skills)),
+            2 + 2 * @as(usize, @intFromBool(trial.prompts)),
+        });
+        var snapshots = std.mem.splitSequence(u8, result.stdout, boundary);
+        const before = snapshots.next() orelse return error.MissingCollisionReload;
+        const after = snapshots.next() orelse return error.MissingCollisionReload;
+        try t.expect(snapshots.next() == null);
+        for ([_][]const u8{ before, after }) |output| {
+            for (pairs) |pair| {
+                const scope = if (trial.explicit) "temporary" else pair.scope;
+                const description = if (trial.explicit) pair.temporary else pair.ambient;
+                try Fixture.expectRow(ctx, output, pair.name, .skill, scope, description);
+                try Fixture.expectRow(ctx, output, pair.name, .prompt, scope, description);
+            }
+            for ([_]Fixture.Kind{ .skill, .prompt }) |kind| {
+                const enabled = if (kind == .skill) trial.skills else trial.prompts;
+                try Fixture.expectRow(ctx, output, "configured-neighbor", kind, if (enabled) "user" else null, "Configured neighbor");
+                try Fixture.expectRow(ctx, output, "registered-neighbor", kind, if (enabled) "project" else null, "Registered neighbor");
+            }
+        }
+        try not(result.stdout, "MockExhausted");
+        try not(result.stderr, "MockExhausted");
+    }
+    try eql(collision_settings_json, try ctx.read("agent/settings.json"));
+    try eql(registry, try ctx.read(".pi/packages.json"));
+    try eql(manifest, try ctx.read("collision-package/package.json"));
     try expect((try ctx.sessionFiles()).len == 0);
 }

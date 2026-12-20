@@ -530,6 +530,7 @@ const Inventory = struct {
             const path = try std.fs.path.resolve(self.a, &.{ cwd, arg });
             if (std.mem.endsWith(u8, path, ".md")) {
                 const item = if (skill) try skills.loadFile(self.a, self.io, path) else try prompts.loadFile(self.a, self.io, path);
+                if (!skill and !validPromptCommandName(item.name)) return error.NoResourcesAtPath;
                 try self.add(item, .temporary);
             } else {
                 if (!try self.scanExplicitPresence(path, .temporary, skill)) return error.NoResourcesAtPath;
