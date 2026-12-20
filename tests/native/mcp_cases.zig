@@ -13,6 +13,7 @@ pub const cases = .{
     .{ "test_mcp_inventory_is_redacted_and_never_auto_connects_or_executes", inventory },
     .{ "test_mcp_project_preview_is_redacted_explicit_and_never_probes", projectPreview },
     .{ "test_mcp_explicit_loopback_handshake_and_paginated_read_only_inventory", handshake },
+    .{ "test_mcp_opted_tool_exposure_projects_only_validated_loopback_inventory", exposureView },
     .{ "test_mcp_resource_summary_is_explicit_bounded_and_redacted", countedResources },
     .{ "test_mcp_resource_summary_rejects_duplicate_items_without_partial_stdout", duplicateResources },
     .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
@@ -177,6 +178,136 @@ fn handshake(ctx: *Case) !void {
     const notification = receipts[1].body;
     try expect(notification == .object and notification.object.get("id") == null);
     try eql("cursor-a", try text(try field(receipts[3].body, "params"), "cursor"));
+}
+
+const exposureInit: Endpoint.Reply = .{ .body =
+    \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"},"instructions":"SERVER_HINT_MARKER"}}
+};
+const exposureNotify: Endpoint.Reply = .{ .status = 202, .body = "" };
+
+fn writeExposureConfig(ctx: *Case, path: []const u8, endpoint: []const u8, fields: []const u8) !void {
+    const url = try addMcp(ctx, endpoint);
+    try ctx.write(path, try std.mem.concat(ctx.a, u8, &.{ "{\"mcpServers\":{\"demo\":{\"url\":\"", url, "\"", fields, "}}}" }));
+}
+
+fn exposureRefusals(ctx: *Case) !void {
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+    const port = try number(base);
+    try writeExposureConfig(ctx, "bad-exposure.json", base, ",\"toolExposure\":{\"read*\":\"direct\",\"other\":\"INVALID_MODE_MARKER\"}");
+    try writeExposureConfig(ctx, "extra-exposure.json", base, ",\"exposure\":\"direct\",\"headers\":{\"X-Fixture\":\"EXTRA_HEADER_MARKER\"}");
+    try writeExposureConfig(ctx, "disabled-exposure.json", base, ",\"exposure\":\"direct\",\"enabled\":false");
+    try writeExposureConfig(ctx, "plain-exposure.json", base, ",\"exposure\":\"direct\"");
+    for ([_]struct { file: []const u8, tag: []const u8 }{
+        .{ .file = "bad-exposure.json", .tag = "InvalidMcpToolExposure" },
+        .{ .file = "extra-exposure.json", .tag = "McpProbeNotPermitted" },
+        .{ .file = "disabled-exposure.json", .tag = "McpProbeNotPermitted" },
+    }) |scenario| {
+        const out = try ctx.pi(&.{ "mcp", "list", "--config", scenario.file, "--probe", "demo", "--port", port, "--tool-exposure", "--json" }, .{ .mock = false, .success = false });
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+        try hide(out, "INVALID_MODE_MARKER");
+        try hide(out, "EXTRA_HEADER_MARKER");
+    }
+    const legacy = try ctx.pi(&.{ "mcp", "list", "--config", "plain-exposure.json", "--probe", "demo", "--port", port, "--json" }, .{ .mock = false, .success = false });
+    try eql("", legacy.stdout);
+    try has(legacy.stderr, "McpProbeNotPermitted");
+    const missing_probe = try ctx.pi(&.{ "mcp", "list", "--config", "unused-exposure.json", "--tool-exposure" }, .{ .mock = false, .success = false });
+    try has(missing_probe.stderr, "InvalidMcpArguments");
+    const common = [_][]const u8{ "mcp", "list", "--config", "unused-exposure.json", "--probe", "demo", "--port", port, "--tool-exposure" };
+    for ([_]struct { more: []const []const u8, tag: []const u8 }{
+        .{ .more = &.{"--resource-summary"}, .tag = "InvalidMcpArguments" },
+        .{ .more = &.{"--tool-exposure"}, .tag = "InvalidMcpArguments" },
+        .{ .more = &.{"--offline"}, .tag = "McpProbeDisabled" },
+        .{ .more = &.{ "--project-config", "unused-overlay.json" }, .tag = "McpProbeDisabled" },
+    }) |scenario| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ &common, scenario.more });
+        const out = try ctx.pi(args, .{ .mock = false, .success = false });
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+    }
+    try expect((try endpoint.finish()).len == 0);
+}
+
+fn exposureView(ctx: *Case) !void {
+    try exposureRefusals(ctx);
+    const page_one: Endpoint.Reply = .{ .body =
+        \\{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read.data","description":"DESCRIPTION_MARKER","inputSchema":{"type":"object","title":"SCHEMA_MARKER"}},{"name":"read.note","inputSchema":{}},{"name":"hide.entry","inputSchema":{}}],"nextCursor":"EXPOSURE_CURSOR_MARKER"}}
+    };
+    const page_two: Endpoint.Reply = .{ .body =
+        \\{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"say","inputSchema":{}},{"name":"other","inputSchema":{}}]}}
+    };
+    const batch = [_]Endpoint.Reply{ exposureInit, exposureNotify, page_one, page_two };
+    const replies = batch ++ batch ++ batch;
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &replies);
+    defer endpoint.destroy();
+    const port = try number(base);
+    try request(ctx, "original-exposure.json", base);
+    const url = try addMcp(ctx, base);
+    try ctx.write("selected-exposure.json", try std.mem.concat(ctx.a, u8, &.{
+        "{\"mcpServers\":{\"demo\":{\"url\":\"", url,
+        "\",\"description\":\"CONFIG_MARKER\",\"exposure\":\"deferred\",\"toolExposure\":",
+        "{\"read*\":\"direct\",\"read.*\":\"hidden\",\"read.data\":\"deferred\",\"hide*\":\"hidden\",\"say\":\"codemode-deferred\"}},",
+        "\"unselected\":{\"url\":\"", url, "\",\"exposure\":\"IGNORED_INVALID_MODE\"}}}",
+    }));
+    try ctx.env.put("PI_API_KEY", "NO_EXPOSURE_AUTH");
+    const original = try ctx.pi(&.{ "mcp", "list", "--config", "original-exposure.json", "--probe", "demo", "--port", port, "--json" }, .{ .mock = false });
+    try eql("", original.stderr);
+    try eql(try std.mem.concat(ctx.a, u8, &.{
+        "{\"name\":\"demo\",\"port\":", port, ",\"protocolVersion\":\"2025-11-25\",",
+        "\"tools\":[\"read.data\",\"read.note\",\"hide.entry\",\"say\",\"other\"]}\n",
+    }), original.stdout);
+    const common = [_][]const u8{ "mcp", "list", "--config", "selected-exposure.json", "--probe", "demo", "--port", port, "--tool-exposure" };
+    const json = try ctx.pi(try std.mem.concat(ctx.a, []const u8, &.{ &common, &.{"--json"} }), .{ .mock = false });
+    try eql("", json.stderr);
+    try eql("{\"tools\":[{\"name\":\"read.data\",\"mode\":\"deferred\"},{\"name\":\"read.note\",\"mode\":\"direct\"}," ++
+        "{\"name\":\"say\",\"mode\":\"codemode\"},{\"name\":\"other\",\"mode\":\"deferred\"}]}\n", json.stdout);
+    const plain = try ctx.pi(&common, .{ .mock = false });
+    try eql("", plain.stderr);
+    try eql("read.data\tdeferred\nread.note\tdirect\nsay\tcodemode\nother\tdeferred\n", plain.stdout);
+    for ([_][]const u8{ "hide.entry", "SERVER_HINT_MARKER", "DESCRIPTION_MARKER", "SCHEMA_MARKER", "CONFIG_MARKER", "EXPOSURE_CURSOR_MARKER", "NO_EXPOSURE_AUTH", url }) |marker| {
+        try hide(json, marker);
+        try hide(plain, marker);
+    }
+    const receipts = try endpoint.finish();
+    try expect(receipts.len == replies.len);
+    const methods = [_][]const u8{ "initialize", "notifications/initialized", "tools/list", "tools/list" };
+    for (receipts, 0..) |receipt, i| {
+        try eql("/mcp", receipt.target);
+        try eql(methods[i % methods.len], try text(receipt.body, "method"));
+        try expect(receipt.header("Authorization") == null);
+        try not(receipt.bytes, "NO_EXPOSURE_AUTH");
+        if (i % methods.len == 3) try eql("EXPOSURE_CURSOR_MARKER", try text(try field(receipt.body, "params"), "cursor"));
+    }
+    try exposureInventoryRefusals(ctx);
+}
+
+fn exposureInventoryRefusals(ctx: *Case) !void {
+    const first: Endpoint.Reply = .{ .body =
+        \\{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"visible","inputSchema":{}},{"name":"hidden","inputSchema":{}}],"nextCursor":"repeat"}}
+    };
+    for ([_]struct { body: []const u8, tag: []const u8 }{
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"hidden\",\"inputSchema\":{}}]}}",
+            .tag = "DuplicateMcpTool",
+        },
+        .{
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[],\"nextCursor\":\"repeat\"}}",
+            .tag = "InvalidMcpCursor",
+        },
+    }, 0..) |scenario, i| {
+        var endpoint: Endpoint = undefined;
+        const base = try endpoint.create(ctx, &.{ exposureInit, exposureNotify, first, .{ .body = scenario.body } });
+        defer endpoint.destroy();
+        const path = try std.fmt.allocPrint(ctx.a, "exposure-refusal-{d}.json", .{i});
+        try writeExposureConfig(ctx, path, base, ",\"exposure\":\"hidden\",\"toolExposure\":{\"visible\":\"direct\"}");
+        const out = try ctx.pi(&.{ "mcp", "list", "--config", path, "--probe", "demo", "--port", try number(base), "--tool-exposure", "--json" }, .{ .mock = false, .success = false });
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+        try expect((try endpoint.finish()).len == 4);
+    }
 }
 
 const resourceInit = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"resources\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}";
