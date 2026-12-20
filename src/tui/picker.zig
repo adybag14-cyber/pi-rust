@@ -821,8 +821,7 @@ const Menu = struct {
             const all: []const u8 = if (self.editable_saved != null) (if (self.can_thread)
                 "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread | Ctrl+R rename"
             else
-                "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match | Ctrl+R rename")
-            else if (self.can_thread)
+                "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match | Ctrl+R rename") else if (self.can_thread)
                 "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
             else
                 "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match";

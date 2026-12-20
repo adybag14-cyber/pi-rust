@@ -67,7 +67,7 @@ pub const SavedTitleScope = struct {
 
 fn savedLabel(a: Allocator, row: session.SessionInfo, title: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}  {s}{s}{s}  {s}", .{
-        preview(title), preview(row.id), if (row.first_message != null) "  " else "",
+        preview(title),              preview(row.id),                         if (row.first_message != null) "  " else "",
         row.first_message orelse "", preview(std.fs.path.basename(row.path)),
     });
 }
