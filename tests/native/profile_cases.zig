@@ -21,6 +21,7 @@ pub const cases = .{
     .{ "test_auth_commands_never_become_prompts_or_emit_secrets", authBoundary },
     .{ "test_local_auth_login_logout_change_only_the_explicit_profile_and_provider", authProfileMutations },
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
+    .{ "test_package_uninstall_unregisters_only_the_selected_local_source", uninstallLocalSource },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
     .{ "test_explicit_markdown_wins_configured_and_registered_name_collisions_across_reload", explicitMarkdownCollisions },
@@ -936,6 +937,36 @@ fn packageIdentity(ctx: *Case) !void {
     try eql("project-twin", try text(final[0], "name"));
     try eql(personally, try ctx.read(personal_registry));
     try eql(disabled, try ctx.read(local_registry));
+}
+
+fn uninstallLocalSource(ctx: *Case) !void {
+    const shared_name = "@local/uninstall-scope";
+    const personal_registry = "agent/packages.json";
+    const project_registry = ".pi/packages.json";
+    const manifest_bytes = "{\"name\":\"" ++ shared_name ++ "\",\"pi\":{\"prompts\":[\"./prompts/picked.md\"]}}";
+    const fixture_files = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = "uninstall-personal/package.json", .data = manifest_bytes },
+        .{ .path = "uninstall-personal/prompts/picked.md", .data = "Owned personal prompt." },
+        .{ .path = "uninstall-project/package.json", .data = manifest_bytes },
+        .{ .path = "uninstall-project/prompts/picked.md", .data = "Owned project prompt." },
+    };
+    try ctx.env.put("PI_OFFLINE", "1");
+    for (fixture_files) |file| try ctx.write(file.path, file.data);
+
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const personal_row: RegistryRow = .{ .name = shared_name, .path = try ctx.path("uninstall-personal") };
+    const project_row: RegistryRow = .{ .name = shared_name, .path = try ctx.path("uninstall-project") };
+    const personal_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{personal_row}, .{ .whitespace = .indent_2 });
+    const project_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{project_row}, .{ .whitespace = .indent_2 });
+    try ctx.write(personal_registry, personal_before);
+    try ctx.write(project_registry, project_before);
+
+    const result = try ctx.pi(&.{ "uninstall", project_row.path, "--local" }, .{ .mock = false });
+    try eql("Removed.\n", result.stdout);
+    try eql("", result.stderr);
+    try ctx.expectJson("[]", try ctx.parse(try ctx.read(project_registry)));
+    try eql(personal_before, try ctx.read(personal_registry));
+    for (fixture_files) |file| try eql(file.data, try ctx.read(file.path));
 }
 
 fn packageCommandNames(ctx: *Case, trusted: bool, expected: []const []const u8) !void {
