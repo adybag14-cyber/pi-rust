@@ -251,6 +251,25 @@ jobs:
             exit 1
           fi
           printf '%s\n' 'Selected archive source format accepted'
+          for source in src/coding_agent/rpc.zig tests/native/persist_cases.zig; do
+            if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
+              printf 'Active recorded RPC usage source differs from canonical Git blob: %s\n' "$source" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'Active recorded RPC usage source matches canonical Git blobs'
+          if ! zig fmt --check src/coding_agent/rpc.zig tests/native/persist_cases.zig; then
+            for source in src/coding_agent/rpc.zig tests/native/persist_cases.zig; do
+              if zig fmt --check "$source"; then continue; fi
+              fmt="$(mktemp "$PWD/.zig-cache/active-rpc-usage-format.XXXXXX")"
+              zig fmt --stdin < "$source" > "$fmt"
+              difference=0
+              git -c color.ui=never --no-pager diff --no-index --no-ext-diff --unified=3 -- "$source" "$fmt" || difference=$?
+              [[ "$difference" == 1 ]]
+            done
+            exit 1
+          fi
+          printf '%s\n' 'Active recorded RPC usage source format accepted'
           [[ ! -e "$guard/python-invocation" ]]
           "./zig-out/bin/pi$ext" --version
           shopt -s nullglob dotglob
