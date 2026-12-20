@@ -497,7 +497,11 @@ fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []
         seen[seen_count] = selected.path;
         seen_count += 1;
 
+        const match: ?[]const u8 = for (registered) |row| {
+            if (std.mem.eql(u8, selected.path, row.path)) break row.path;
+        } else null;
         if (autoload != null) {
+            if (match != null) return error.UnsupportedProjectPackageMemberField;
             const denied: packages.MemberDenials = .{
                 .skills = if (skills) |list| try parseMarkdownDenials(a, list, true) else &.{},
                 .prompts = if (prompts) |list| try parseMarkdownDenials(a, list, false) else &.{},
@@ -513,9 +517,6 @@ fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []
             .skills = if (skills) |list| try parseMarkdownMembers(a, list, true) else null,
             .prompts = if (prompts) |list| try parseMarkdownMembers(a, list, false) else null,
         };
-        const match: ?[]const u8 = for (registered) |row| {
-            if (std.mem.eql(u8, selected.path, row.path)) break row.path;
-        } else null;
         if (match) |registered_path| {
             try matching.append(a, .{ .path = registered_path, .filters = filters });
         } else if (selected.requires_registration) {

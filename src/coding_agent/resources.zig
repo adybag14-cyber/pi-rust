@@ -1536,7 +1536,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     shadow.prompts_enabled = false;
     try Fixture.write(tmp.dir, "work/.pi/packages.json", try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{}));
     Probe.begin(true);
-    try t.expectError(error.UnboundPersonalPackageDelta, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try t.expectError(error.UnsupportedProjectPackageMemberField, Snapshot.load(t.allocator, io, cwd, profile, opts));
     try Probe.expectNone();
     try Fixture.check(a, &current, true);
 }
