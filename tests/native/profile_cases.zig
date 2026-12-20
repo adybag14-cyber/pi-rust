@@ -36,6 +36,7 @@ pub const cases = .{
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
+    .{ "test_local_package_resource_inventory_inspects_only_the_named_category", listResourceCategory },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
 };
 
@@ -856,6 +857,81 @@ fn listResourceFiles(ctx: *Case) !void {
     try Case.absent(report3.stdout, "SKILL.md");
     try eql(narrowed, try ctx.read(registry));
     _ = try ctx.pi(&.{ "config", pkg, "--resources" }, .{ .success = false, .mock = false });
+    try expect(!(try ctx.exists("agent/packages.json")));
+}
+
+fn listResourceCategory(ctx: *Case) !void {
+    const pkg = "@local/category-inventory";
+    const registry = ".pi/packages.json";
+    const manifest = "category-inventory/package.json";
+    const named = "{\"name\":\"" ++ pkg ++ "\",\"pi\":{";
+    const skills = "\"skills\":[\"./skills/check/SKILL.md\"]";
+    const prompts = "\"prompts\":[\"./prompts/picked.md\"]";
+    const skill_row = "skills\tskills/check/SKILL.md\tenabled\n";
+    const prompt_row = "prompts\tprompts/picked.md\tenabled\n";
+    const both_args = &[_][]const u8{ "config", "-l", pkg, "--resources" };
+    const skill_args = &[_][]const u8{ "config", "-l", pkg, "--resources", "--category", "skills" };
+    const prompt_args = &[_][]const u8{ "config", "-l", pkg, "--resources", "--category", "prompts" };
+
+    try ctx.write("category-inventory/skills/check/SKILL.md", "---\nname: check\n---\nFictional skill only.");
+    try ctx.write("category-inventory/prompts/picked.md", "Fictional prompt only.");
+    try ctx.write(manifest, named ++ skills ++ "," ++ prompts ++ "}}");
+    _ = try ctx.pi(&.{ "install", "./category-inventory", "--local" }, .{ .mock = false });
+    const initial = try ctx.read(registry);
+    try eql(skill_row ++ prompt_row, (try ctx.pi(both_args, .{ .mock = false })).stdout);
+    try has((try ctx.pi(&.{ "config", "--help" }, .{ .mock = false })).stdout, "--category (skills | prompts)");
+
+    try ctx.write(manifest, named ++ skills ++ ",\"prompts\":false}}");
+    try eql(skill_row, (try ctx.pi(skill_args, .{ .mock = false })).stdout);
+    const bad_combined = try ctx.pi(both_args, .{ .success = false, .mock = false });
+    try has(bad_combined.stderr, "BadPackageManifest");
+    const bad_selected = try ctx.pi(prompt_args, .{ .success = false, .mock = false });
+    try has(bad_selected.stderr, "BadPackageManifest");
+
+    try ctx.write(manifest, named ++ prompts ++ ",\"skills\":[\"./skills/absent/SKILL.md\"]}}");
+    try eql(prompt_row, (try ctx.pi(prompt_args, .{ .mock = false })).stdout);
+    const missing_combined = try ctx.pi(both_args, .{ .success = false, .mock = false });
+    try has(missing_combined.stderr, "FileNotFound");
+    try eql(initial, try ctx.read(registry));
+
+    // An enabled selection still binds the common manifest and registered name.
+    try ctx.write(manifest, "{\"name\":\"fictional-renamed\",\"pi\":{" ++ prompts ++ "}}");
+    const renamed = try ctx.pi(prompt_args, .{ .success = false, .mock = false });
+    try has(renamed.stderr, "PackageNameChanged");
+    try ctx.write(manifest, "{\"name\":\"" ++ pkg ++ "\",\"pi\":false}");
+    const malformed = try ctx.pi(prompt_args, .{ .success = false, .mock = false });
+    try has(malformed.stderr, "BadPackageManifest");
+    try eql(initial, try ctx.read(registry));
+
+    // Existing setup mutations are separate from every read-only invocation.
+    try ctx.write(manifest, named ++ skills ++ "," ++ prompts ++ "}}");
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "prompts", "--resource", "prompts/picked.md" }, .{ .mock = false });
+    _ = try ctx.pi(&.{ "config", "-l", pkg, "--disable", "skills" }, .{ .mock = false });
+    const disabled = try ctx.read(registry);
+    try eql("prompts\tprompts/picked.md\tdisabled\n", (try ctx.pi(prompt_args, .{ .mock = false })).stdout);
+    try ctx.write(manifest, "not fixture manifest JSON");
+    try eql("(no declared selectable files in enabled categories)\n", (try ctx.pi(skill_args, .{ .mock = false })).stdout);
+    try eql(disabled, try ctx.read(registry));
+
+    // Parser errors must win even when the owned registry could not be decoded.
+    const invalid_registry = "not fixture registry JSON";
+    try ctx.write(registry, invalid_registry);
+    const rejects = [_]struct { args: []const []const u8, err: []const u8 }{
+        .{ .args = &.{ "config", "-l", pkg, "--resources", "--category", "skills", "--category", "prompts" }, .err = "InvalidPackageArguments" },
+        .{ .args = &.{ "config", "-l", pkg, "--resources", "--category", "skills", "--disable", "prompts" }, .err = "InvalidPackageArguments" },
+        .{ .args = &.{ "config", "-l", pkg, "--category", "skills", "--enable", "prompts" }, .err = "InvalidPackageArguments" },
+        .{ .args = &.{ "config", "-l", pkg, "--resources", "--category", "skills", "--resource", "skills/check/SKILL.md" }, .err = "InvalidPackageArguments" },
+        .{ .args = &.{ "config", "-l", pkg, "--resources", "--category", "themes" }, .err = "InvalidPackageCategory" },
+        .{ .args = &.{ "config", "-l", pkg, "--resources", "--category", "skills", "--extra" }, .err = "InvalidPackageArguments" },
+        .{ .args = &.{ "config", "-l", "--resources", "--category", "skills" }, .err = "MissingPackageName" },
+    };
+    for (rejects) |item| {
+        const result = try ctx.pi(item.args, .{ .success = false, .mock = false });
+        try has(result.stderr, item.err);
+        try eql("", result.stdout);
+        try eql(invalid_registry, try ctx.read(registry));
+    }
+    try ctx.write(registry, disabled);
     try expect(!(try ctx.exists("agent/packages.json")));
 }
 

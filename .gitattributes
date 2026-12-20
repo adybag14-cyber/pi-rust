@@ -19,6 +19,7 @@ src/coding_agent/live_state.zig text eol=lf
 src/coding_agent/package_selection.zig text eol=lf
 src/coding_agent/packages.zig text eol=lf
 src/coding_agent/resources.zig text eol=lf
+tests/native/profile_cases.zig text eol=lf
 
 # Keep targeted display formatter checks on the committed line endings.
 src/coding_agent/settings.zig text eol=lf
