@@ -3312,6 +3312,26 @@ pub const AgentSession = struct {
         return @import("coding_agent/pi_archive.zig").renderTree(allocator, &self.store.session, now);
     }
 
+    /// Strict ordinary archive exchange for the exact current native branch.
+    /// The checkpoint fences the selected ancestry, not the content of later
+    /// metadata or any saved file. No redaction or inactive branch selection.
+    /// Supply the archive fallback Unix time in milliseconds. The caller
+    /// owns the byte slice and frees it with allocator.
+    pub fn exportUnprojectedActiveBranchJsonl(self: *AgentSession, allocator: Allocator, checkpoint: ActiveHistoryCheckpoint, fallback_timestamp_ms: i64) ![]u8 {
+        try self.ensureSwitchable();
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        const session = &self.store.session;
+        if (checkpoint.stamp != stamp or checkpoint.rows_before != session.entries.items.len)
+            return error.StaleActiveHistoryCheckpoint;
+
+        const selected = session.lastEntryId();
+        var ancestry: PreparedTreeInputs.Scan = .{};
+        const ordinal = try ancestry.verify(session, selected, false);
+        if (checkpoint.ordinal != ordinal) return error.StaleActiveHistoryCheckpoint;
+        const tip = selected orelse return error.NoActiveMessage;
+        return @import("coding_agent/pi_archive.zig").renderUnprojectedBranch(allocator, session, fallback_timestamp_ms, tip);
+    }
+
     pub fn exportHtml(self: *AgentSession, allocator: Allocator) ![]u8 {
         if (self.running) return error.AgentBusy;
         return @import("coding_agent/export_html.zig").exportHtml(allocator, &self.store.session);
@@ -6048,6 +6068,188 @@ test "model changes are atomic, retain history, scope private replay and never w
     try std.testing.expectApproxEqAbs(@as(f64, 65e-6), messages.entries[1].usage.?.cost.?.total, 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 940e-6), messages.entries[5].usage.?.cost.?.total, 1e-12);
     try std.testing.expect(messages.entries[7].usage.?.cost == null);
+}
+
+test "SDK strict live archive owns only the current original branch and ordinary metadata" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fallback_ms: i64 = 1709164801234;
+    const answer_ms: i64 = 1709164800012;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    const exported = owned: {
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "strict-live-owned",
+            .cwd = "fictional-owned-project",
+        });
+        defer live.deinit();
+        const tree = &live.store.session;
+        try tree.setName("selected fixture title");
+        const root = try tree.appendMessage(null, "user", "ordinary selected root", null, null);
+        try tree.setLabel(root, "selected bookmark", null);
+        const selected = try tree.append(.{
+            .id = "",
+            .parent_id = root,
+            .role = "assistant",
+            .content = "ordinary selected answer",
+            .timestamp_ms = answer_ms,
+            .continuation = "excluded private continuation fixture",
+        });
+        const sibling = try tree.appendMessage(root, "assistant", "inactive sibling content", null, null);
+        _ = try tree.append(.{ .id = "", .parent_id = sibling, .kind = .replay, .role = "user", .content = "inactive projected fixture" });
+        try tree.setTip(selected);
+        tree.dirty = false;
+
+        const checkpoint = try live.checkpointActiveHistory();
+        const next_seq = tree.next_seq;
+        const bytes = try live.exportUnprojectedActiveBranchJsonl(a, checkpoint, fallback_ms);
+        errdefer a.free(bytes);
+        try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+        try t.expectEqualStrings(selected, tree.lastEntryId().?);
+        try t.expectEqual(next_seq, tree.next_seq);
+        try t.expect(!tree.dirty and live.store.path == null and mock.index == 0);
+        break :owned bytes;
+    };
+    defer a.free(exported);
+
+    const eol = std.mem.indexOfScalar(u8, exported, '\n') orelse return error.MissingArchiveFixtureHeader;
+    const header = try std.json.parseFromSlice(std.json.Value, a, exported[0..eol], .{});
+    defer header.deinit();
+    try t.expect(header.value == .object);
+    const timestamp = header.value.object.get("timestamp") orelse return error.MissingArchiveFixtureTimestamp;
+    try t.expect(timestamp == .string);
+    const supplied = try agent.session.iso(a, fallback_ms);
+    defer a.free(supplied);
+    try t.expectEqualStrings(supplied, timestamp.string);
+
+    var restored = try agent.Session.parseJsonl(a, exported);
+    defer restored.deinit();
+    try t.expect(restored.foreign_source);
+    try t.expectEqualStrings("strict-live-owned", restored.id);
+    try t.expectEqualStrings("fictional-owned-project", restored.cwd);
+    try t.expectEqualStrings("selected fixture title", restored.name);
+    try t.expectEqual(@as(usize, 2), restored.entries.items.len);
+    try t.expectEqualStrings("m2", restored.lastEntryId().?);
+    const root = restored.entry("m1").?;
+    const answer = restored.entry("m2").?;
+    try t.expectEqualStrings("ordinary selected root", root.content);
+    try t.expect(root.parent_id == null and root.timestamp_ms == null);
+    try t.expectEqualStrings("selected bookmark", root.label.?);
+    try t.expectEqualStrings("ordinary selected answer", answer.content);
+    try t.expectEqualStrings("m1", answer.parent_id.?);
+    try t.expectEqual(@as(?i64, answer_ms), answer.timestamp_ms);
+    try t.expect(answer.continuation == null and restored.entry("m3") == null and restored.entry("m4") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "inactive sibling content") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "inactive projected fixture") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "excluded private continuation fixture") == null);
+}
+
+test "SDK strict live archive refuses incomplete review backing and projection and unwinds allocation faults" {
+    const t = std.testing;
+    const a = t.allocator;
+    const StrictArchiveAllocationFault = struct {
+        fn attempt(allocator: Allocator, owner: *AgentSession, checkpoint: ActiveHistoryCheckpoint) !void {
+            const result = try owner.exportUnprojectedActiveBranchJsonl(allocator, checkpoint, 0);
+            defer allocator.free(result);
+            try t.expect(result.len != 0);
+        }
+
+        fn sweep(backing: Allocator, owner: *AgentSession, checkpoint: ActiveHistoryCheckpoint) !void {
+            var baseline = t.FailingAllocator.init(backing, .{});
+            try attempt(baseline.allocator(), owner, checkpoint);
+            if (baseline.has_induced_failure or baseline.alloc_index == 0)
+                return error.InvalidArchiveAllocationBaseline;
+            try t.expectEqual(baseline.allocated_bytes, baseline.freed_bytes);
+
+            for (0..baseline.alloc_index) |ordinal| {
+                var fault = t.FailingAllocator.init(backing, .{ .fail_index = ordinal });
+                attempt(fault.allocator(), owner, checkpoint) catch |err| {
+                    switch (err) {
+                        error.OutOfMemory, error.WriteFailed => {},
+                        else => return err,
+                    }
+                    // The allocating writer reports capacity OOM as WriteFailed.
+                    // Either tag is only valid here after an actual injection.
+                    if (!fault.has_induced_failure) return error.ArchiveAllocationFailureWasNotInjected;
+                    try t.expectEqual(fault.allocated_bytes, fault.freed_bytes);
+                    continue;
+                };
+                return error.ExpectedInjectedArchiveAllocationFailure;
+            }
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "strict-live-refusals" });
+    defer live.deinit();
+    var another = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "strict-other-owner" });
+    defer another.deinit();
+    var refuses_allocations = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const no_output = refuses_allocations.allocator();
+
+    const tree = &live.store.session;
+    const root = try tree.appendMessage(null, "user", "held root", null, null);
+    const start = try live.checkpointActiveHistory();
+    const selected = try tree.appendMessage(root, "assistant", "held selected answer", null, null);
+    const sibling = try tree.appendMessage(root, "assistant", "excluded ordinary sibling", null, null);
+    try tree.setTip(selected);
+    tree.dirty = false;
+    const checkpoint = try live.checkpointActiveHistory();
+    var page = try live.getActiveHistoryPage(a, start, .{ .max_rows = 8, .max_copy_bytes = 1024 });
+    defer page.deinit();
+    try t.expectEqual(checkpoint.ordinal, page.continuation.ordinal);
+    try t.expect(page.continuation.rows_before < checkpoint.rows_before);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.exportUnprojectedActiveBranchJsonl(no_output, page.continuation, 0));
+
+    const foreign_stamp = try another.checkpointActiveHistory();
+    var wrong_owner = checkpoint;
+    wrong_owner.stamp = foreign_stamp.stamp;
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.exportUnprojectedActiveBranchJsonl(no_output, wrong_owner, 0));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    }
+    try live.queue.push(.followUp, "held fictional pending", false);
+    const pending = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+    {
+        tree.foreign_source = true;
+        defer tree.foreign_source = false;
+        try t.expectError(error.UnprojectedNativeArchiveRequired, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    }
+    try t.expect(!refuses_allocations.has_induced_failure);
+
+    const left_id_pointer = tree.entry(selected).?.id.ptr;
+    const original_next = tree.next_seq;
+    try t.expectError(error.OutOfMemory, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    try t.expect(refuses_allocations.has_induced_failure);
+    try StrictArchiveAllocationFault.sweep(a, &live, checkpoint);
+    try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(selected, tree.lastEntryId().?);
+    try t.expectEqualStrings("held selected answer", tree.entry(selected).?.content);
+    try t.expectEqualStrings("excluded ordinary sibling", tree.entry(sibling).?.content);
+    try t.expect(tree.entry(selected).?.id.ptr == left_id_pointer and tree.next_seq == original_next and !tree.dirty);
+
+    const projected_ancestor_id = try tree.append(.{ .id = "", .parent_id = selected, .kind = .replay, .role = "user", .content = "ineligible projected ancestor" });
+    const ordinary_child = try tree.appendMessage(projected_ancestor_id, "assistant", "ordinary row after replay", null, null);
+    const projected = try live.checkpointActiveHistory();
+    try t.expectError(error.ActiveArchiveRequiresProjection, live.exportUnprojectedActiveBranchJsonl(a, projected, 0));
+    try t.expectEqualStrings(ordinary_child, tree.lastEntryId().?);
+    try t.expectEqualDeep(projected, try live.checkpointActiveHistory());
+
+    try live.store.resetLeaf(t.io);
+    const empty = try live.checkpointActiveHistory();
+    try t.expectEqual(@as(usize, 5), try live.getEntryCount());
+    var empty_allocations = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.NoActiveMessage, live.exportUnprojectedActiveBranchJsonl(empty_allocations.allocator(), empty, 0));
+    try t.expect(!empty_allocations.has_induced_failure and live.store.session.lastEntryId() == null);
+    try t.expectEqualDeep(empty, try live.checkpointActiveHistory());
+    try t.expect(live.store.path == null and mock.index == 0);
 }
 
 test "SDK archive views isolate siblings, copy drafts, reset authority and never request on import" {
