@@ -41,6 +41,7 @@ pub const cases = .{
     .{ "test_rpc_clone_expected_source_refuses_changed_selection_and_stale_bytes", guardedClone },
     .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
     .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
+    .{ "test_rpc_compaction_preview_matches_local_cut_without_mutation", rpcCompactionPreview },
     .{ "test_local_export_literal_paths_and_distinct_safe_defaults", localExportPaths },
     .{ "test_session_fork_project_native_copy_uses_current_directory", forkProject },
     .{ "test_session_fork_project_foreign_copy_remains_read_only_at_source", forkForeignProject },
@@ -1838,6 +1839,115 @@ fn stableEntryPages(ctx: *Case) !void {
     try expect(Case.jsonEqual(guarded, try Case.data(replies[23])));
     try eql(source_a, try ctx.read(left));
     try eql(source_b, try ctx.read(right));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn rpcCompactionPreview(ctx: *Case) !void {
+    const full_file = "rpc-compaction-preview-full.jsonl";
+    const short_file = "rpc-compaction-preview-short.jsonl";
+    const full_source =
+        \\ { "type": "header", "id": "fictional-preview-full", "cwd": ".", "tipId": "e10" }
+        \\{"type":"message","id":"e1","parentId":null,"role":"user","content":"fictional older atlas note"}
+        \\{"type":"message","id":"e2","parentId":"e1","role":"assistant","content":"fictional older atlas answer"}
+        \\{"type":"message","id":"e3","parentId":"e2","role":"user","content":"fictional compare two records"}
+        \\{"type":"message","id":"e4","parentId":"e3","role":"assistant","content":"fictional keep-together call","stopReason":"toolUse","toolCalls":[{"id":"fictional-preview-call","function":{"name":"inspect","arguments":"{}"}}]}
+        \\{"type":"message","id":"e5","parentId":"e4","role":"tool","content":"fictional old result","toolCallId":"fictional-preview-call","toolName":"inspect"}
+        \\{"type":"message","id":"e6","parentId":"e5","role":"assistant","content":"fictional result explanation"}
+        \\{"type":"message","id":"e7","parentId":"e6","role":"user","content":"fictional newer question"}
+        \\{"type":"message","id":"e8","parentId":"e7","role":"assistant","content":"fictional newer answer"}
+        \\{"type":"message","id":"e9","parentId":"e8","role":"user","content":"fictional final question"}
+        \\{"type":"message","id":"e10","parentId":"e9","role":"assistant","content":"fictional final answer"}
+        \\{"type":"message","id":"sibling","parentId":"e2","role":"assistant","content":"fictional inactive branch"}
+        \\
+    ;
+    const short_source =
+        \\ { "type": "header", "id": "fictional-preview-short", "cwd": ".", "tipId": "only" }
+        \\{"type":"message","id":"only","parentId":null,"role":"user","content":"fictional single row"}
+        \\
+    ;
+    try ctx.write(full_file, full_source);
+    try ctx.write(short_file, short_source);
+    try ctx.answers(&.{});
+
+    const preview_rows = try ctx.rpc(
+        \\{"type":"get_entries","id":"before","entryFormat":"visible"}
+        \\{"type":"get_compaction_preview","id":"preview","customInstructions":"atlas"}
+        \\{"type":"get_compaction_preview","id":"bad-type","customInstructions":false}
+        \\{"type":"get_compaction_preview","id":"bad-focus","customInstructions":"atlas\u0000invalid"}
+        \\{"type":"get_entries","id":"after","entryFormat":"visible"}
+        \\
+    , &.{ "--session", full_file, "--no-tools", "--no-mcp" });
+    const requests = [_][]const u8{ "before", "preview", "bad-type", "bad-focus", "after" };
+    const commands = [_][]const u8{ "get_entries", "get_compaction_preview", "get_compaction_preview", "get_compaction_preview", "get_entries" };
+    try expect(preview_rows.len == requests.len);
+    for (preview_rows, requests, commands, 0..) |frame, request_id, command, frame_i| {
+        try eql("response", try text(frame, "type"));
+        try eql(request_id, try text(frame, "id"));
+        try eql(command, try text(frame, "command"));
+        try expect((try truth(frame, "success")) == (frame_i != 2 and frame_i != 3));
+    }
+
+    const before = try Case.data(preview_rows[0]);
+    try eql("e10", try text(before, "leafId"));
+    try expect(Case.jsonEqual(before, try Case.data(preview_rows[4])));
+    const preview_plan = try Case.data(preview_rows[1]);
+    try expect(preview_plan == .object and preview_plan.object.count() == 3);
+    // With six recent rows, the requested cut would split the result
+    // from e4. The shared planner must include the complete exchange.
+    try expect(try num(preview_plan, "replaced") == 3);
+    const retained = try num(preview_plan, "retained");
+    try expect(retained == 7);
+    const summary_bytes = try num(preview_plan, "summaryBytes");
+    try expect(summary_bytes > 0 and summary_bytes <= 8192);
+    try eql("ExpectedString", try text(preview_rows[2], "error"));
+    try eql("InvalidCompactionFocus", try text(preview_rows[3], "error"));
+    try expect(!preview_rows[2].object.contains("data") and !preview_rows[3].object.contains("data"));
+    try eql(full_source, try ctx.read(full_file));
+
+    const short_rows = try ctx.rpc(
+        \\{"type":"get_compaction_preview","id":"short"}
+        \\{"type":"compact","id":"old-short"}
+        \\
+    , &.{ "--session", short_file, "--no-tools", "--no-mcp" });
+    try expect(short_rows.len == 2);
+    try ctx.expectJson("{\"id\":\"short\",\"type\":\"response\",\"command\":\"get_compaction_preview\",\"success\":true,\"data\":null}", short_rows[0]);
+    try ctx.expectJson("{\"id\":\"old-short\",\"type\":\"response\",\"command\":\"compact\",\"success\":false,\"error\":\"SessionTooShort\"}", short_rows[1]);
+    try eql(short_source, try ctx.read(short_file));
+
+    // Only this separate command applies the same focus and cut. Check
+    // the original manual event/response order and its actual stored rows.
+    const applied_rows = try ctx.rpc(
+        \\{"type":"compact","id":"apply","customInstructions":"atlas"}
+        \\
+    , &.{ "--session", full_file, "--no-tools", "--no-mcp" });
+    try expect(applied_rows.len == 3);
+    try ctx.expectJson("{\"type\":\"compaction_start\",\"reason\":\"manual\"}", applied_rows[0]);
+    try eql("compaction_end", try text(applied_rows[1], "type"));
+    try eql("manual", try text(applied_rows[1], "reason"));
+    try expect(!try truth(applied_rows[1], "aborted") and !try truth(applied_rows[1], "willRetry"));
+    try eql("response", try text(applied_rows[2], "type"));
+    try eql("apply", try text(applied_rows[2], "id"));
+    try eql("compact", try text(applied_rows[2], "command"));
+    try expect(try truth(applied_rows[2], "success"));
+    const applied = try Case.data(applied_rows[2]);
+    try expect(Case.jsonEqual(applied, try field(applied_rows[1], "result")));
+    try expect(try num(applied, "activeMessages") == retained + 1);
+    const summary_text = try text(applied, "summary");
+    try expect(@as(i64, @intCast(summary_text.len)) == summary_bytes);
+
+    const source_rows = try ctx.jsonLines(full_source);
+    const compacted_rows = try ctx.jsonLines(try ctx.read(full_file));
+    try expect(compacted_rows.len == source_rows.len + 1 + @as(usize, @intCast(retained)));
+    const summary_row = compacted_rows[source_rows.len];
+    const kept_row = compacted_rows[source_rows.len + 1];
+    const tool_result_row = compacted_rows[source_rows.len + 2];
+    try eql("summary", try text(summary_row, "piZigEntryKind"));
+    try eql(summary_text, try text(summary_row, "content"));
+    try eql("replay", try text(kept_row, "piZigEntryKind"));
+    try eql(try text(applied, "firstKeptEntryId"), try text(kept_row, "id"));
+    try eql("fictional keep-together call", try text(kept_row, "content"));
+    try eql("replay", try text(tool_result_row, "piZigEntryKind"));
+    try eql("fictional-preview-call", try text(tool_result_row, "toolCallId"));
     try expect((try ctx.sessionFiles()).len == 0);
 }
 
