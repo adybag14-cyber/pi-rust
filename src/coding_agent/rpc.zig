@@ -1134,6 +1134,15 @@ pub const Server = struct {
         if (eq(cmd, "switch_session")) return self.sessionChange(arena, req, obj, .resume_file);
         if (eq(cmd, "clone")) return self.sessionChange(arena, req, obj, .clone);
         if (eq(cmd, "fork")) return self.sessionChange(arena, req, obj, .fork);
+        if (eq(cmd, "get_compaction_preview")) {
+            const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
+                .string => item.string,
+                else => return error.ExpectedString,
+            } else "";
+            // Use the local plan only, without applying it or exposing its summary.
+            const plan = (try agent.compaction.preview(sess, .{ .focus = focus })) orelse return req.ok(@as(Value, .null));
+            return req.ok(.{ .replaced = plan.replaced, .retained = plan.retained, .summaryBytes = plan.summary_bytes });
+        }
         if (eq(cmd, "compact")) {
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
