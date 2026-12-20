@@ -257,6 +257,27 @@ const VisibleForkTarget = struct {
     };
 };
 
+const ForkTargetCursor = struct {
+    view: []const u8 = "active-visible-fork-targets",
+    selectionTicket: u32,
+};
+
+const ForkTargetPage = struct {
+    targets: []const VisibleForkTarget,
+    nextSince: ?ForkTargetCursor = null,
+};
+
+// One in-connection position for this view. The client never supplies an
+// entry, index, session or path to locate during a continuation.
+const ForkTargetResume = struct {
+    generation: u32,
+    leaf_index: ?usize,
+    entry_count: usize,
+    next_sequence: u64,
+    next_row: usize,
+    previous_index: usize,
+};
+
 /// Reuse the exact visible fork admission and limits. An immediate parent
 /// can be named only if it is also an admitted candidate in this projection.
 fn visibleForkTargets(arena: Allocator, sess: *const session.Session) ![]const VisibleForkTarget {
@@ -566,6 +587,8 @@ pub const Server = struct {
     stable_entry_resume: ?StableEntryResume = null,
     ancestry_ticket: u32 = 0,
     ancestry_resume: ?AncestryResume = null,
+    fork_target_ticket: u32 = 0,
+    fork_target_resume: ?ForkTargetResume = null,
     concurrent: bool = false,
     allow_shell: bool = false,
     state_events: bool = false,
@@ -1142,6 +1165,7 @@ pub const Server = struct {
             if (!same_leaf) {
                 self.ancestry_resume = null;
                 self.stable_entry_resume = null;
+                self.fork_target_resume = null;
             }
             return req.ok(.{ .leafId = id });
         }
@@ -1159,8 +1183,10 @@ pub const Server = struct {
             const format = try EntryFormat.parse(obj);
             if (obj.object.get("forkView")) |view| {
                 if (view != .string or !eq(view.string, "targets") or format != .visible) return error.InvalidForkView;
+                if (obj.object.get("forkTargetPage")) |page| return self.forkTargetPage(arena, req, page);
                 return req.ok(.{ .targets = try visibleForkTargets(arena, sess) });
             }
+            if (obj.object.contains("forkTargetPage")) return error.InvalidForkView;
             const messages = switch (format) {
                 .native => try sess.forkMessages(arena),
                 .visible => try visibleForkMessages(arena, sess),
@@ -1271,6 +1297,7 @@ pub const Server = struct {
                 break :blk applied;
             };
             self.stable_entry_resume = null;
+            self.fork_target_resume = null;
             try send(io, .{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = result });
             return req.ok(result);
         }
@@ -1328,6 +1355,60 @@ pub const Server = struct {
             return req.ok(.{ .path = path });
         }
         return error.UnsupportedCommand;
+    }
+
+    fn forkTargetPage(self: *Server, arena: Allocator, req: Request, request: Value) !void {
+        if (request != .object) return error.InvalidForkTargetPage;
+        const limit = request.object.get("limit") orelse return error.InvalidForkTargetPage;
+        const since = request.object.get("since");
+        if (request.object.count() != @as(usize, if (since != null) 2 else 1) or
+            limit != .integer or limit.integer < 1 or limit.integer > entry_page_max)
+            return error.InvalidForkTargetPage;
+        if (self.entry_page_generation == std.math.maxInt(u32) or self.fork_target_ticket == std.math.maxInt(u32))
+            return error.EntryCursorExhausted;
+
+        const sess = &self.store.session;
+        const leaf_index: ?usize = if (sess.lastEntryId()) |id| (sess.index.get(id) orelse return error.InvalidSession) else null;
+        const resume_state: ?ForkTargetResume = if (since) |cursor| issued: {
+            if (cursor != .object or cursor.object.count() != 2) return error.InvalidForkTargetCursor;
+            const view = str(cursor, "view") catch return error.InvalidForkTargetCursor;
+            const ticket = cursor.object.get("selectionTicket") orelse return error.InvalidForkTargetCursor;
+            if (!eq(view, "active-visible-fork-targets") or ticket != .integer or
+                ticket.integer < 1 or ticket.integer > @as(i64, std.math.maxInt(u32)))
+                return error.InvalidForkTargetCursor;
+            const saved = self.fork_target_resume orelse return error.StaleForkTargetCursor;
+            if (ticket.integer != @as(i64, self.fork_target_ticket) or saved.generation != self.entry_page_generation or
+                saved.leaf_index != leaf_index or saved.entry_count != sess.entries.items.len or saved.next_sequence != sess.next_seq)
+                return error.StaleForkTargetCursor;
+            break :issued saved;
+        } else null;
+
+        // Compute the original bounded projection, including parent links
+        // across page edges. Never invent a candidate or serialize its draft.
+        const targets = try visibleForkTargets(arena, sess);
+        const begin = if (resume_state) |saved| saved.next_row else 0;
+        if (resume_state) |saved| {
+            if (begin == 0 or begin >= targets.len or
+                (sess.index.get(targets[begin - 1].entryId) orelse return error.InvalidSession) != saved.previous_index)
+                return error.StaleForkTargetCursor;
+        }
+        const end = begin + @min(targets.len - begin, @as(usize, @intCast(limit.integer)));
+        const next: ?ForkTargetCursor = if (end < targets.len) .{ .selectionTicket = self.fork_target_ticket + 1 } else null;
+        const position: ?ForkTargetResume = if (next != null) .{
+            .generation = self.entry_page_generation,
+            .leaf_index = leaf_index,
+            .entry_count = sess.entries.items.len,
+            .next_sequence = sess.next_seq,
+            .next_row = end,
+            .previous_index = sess.index.get(targets[end - 1].entryId) orelse return error.InvalidSession,
+        } else null;
+
+        const data: ForkTargetPage = .{ .targets = targets[begin..end], .nextSince = next };
+        const scratch = try arena.alloc(u8, entry_page_data_max);
+        if (pageJsonSize(scratch, data) == null) return error.ForkTargetPageTooLarge;
+        try req.ok(data);
+        if (next) |cursor| self.fork_target_ticket = cursor.selectionTicket;
+        self.fork_target_resume = position;
     }
 
     fn entryPageSince(self: *const Server, obj: Value, format: EntryFormat, stable_selection: bool, leaf_index: ?usize) !?[]const u8 {
@@ -1567,6 +1648,7 @@ pub const Server = struct {
         self.entry_page_generation +|= 1;
         self.ancestry_resume = null;
         self.stable_entry_resume = null;
+        self.fork_target_resume = null;
         if (self.state_events and !eq(previous, self.store.session.name)) try self.publishSessionTitle();
         return req.ok(.{ .text = draft, .cancelled = false });
     }
