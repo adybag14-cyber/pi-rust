@@ -3363,9 +3363,23 @@ fn transcriptMotionAliases(ctx: *Case) !void {
     var synthetic: std.Io.Writer.Allocating = .init(ctx.a);
     defer synthetic.deinit();
     const w = &synthetic.writer;
+    const windows_detail_marker = "M1-DETAIL-7C1A";
+    const selected_receipt = if (builtin.os.tag == .windows) windows_detail_marker else "[m1] user excerpt:";
+    // Only the detail can contain this final line. The plain browse label
+    // ends at byte 256 and its new visible cells are still blank.
+    const windows_detail_tail = if (builtin.os.tag == .windows)
+        ("\\n" ++ (" " ** 64)) ** 4 ++ "\\n" ++ windows_detail_marker
+    else
+        "";
     try w.writeAll(
         \\{"type":"header","id":"transcript-motion-fixture","cwd":".","tipId":"hidden","next_seq":40}
-        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"oldest visible row"}
+        \\
+    );
+    try w.print(
+        "{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"oldest visible row{s}\"}}\n",
+        .{windows_detail_tail},
+    );
+    try w.writeAll(
         \\{"type":"message","id":"other","parentId":"m1","role":"assistant","content":"never show inactive motion marker"}
         \\
     );
@@ -3392,7 +3406,7 @@ fn transcriptMotionAliases(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = "[16/16] Filter:" }, .keys = "\x1b[19~" },
             .{ .wait_for = .{ .saw = "[1/16] Filter:" }, .keys = "\x1b[20~" },
             .{ .wait_for = .{ .saw = "[16/16] Filter:" }, .keys = "\r" },
-            .{ .wait_for = .{ .saw = "[m1] user excerpt:" }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = selected_receipt }, .keys = "\x1b[19~" },
             .{ .wait_for = .{ .saw = "/session [models|history|browse|usage]" }, .keys = "/quit\r" },
         },
     }));
