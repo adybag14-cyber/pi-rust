@@ -387,17 +387,20 @@ const defaults: Map = blk: {
     break :blk values;
 };
 
-/// These mutate only the saved-session picker's local view.
+/// These are scoped to the saved-session picker. Rename alone can open a
+/// separate title field when the caller has an admitted native save target.
 pub const ResumeAction = enum {
     @"app.session.toggleNamedFilter",
     @"app.session.togglePath",
     @"app.session.toggleSort",
+    @"app.session.rename",
 
     pub fn label(self: ResumeAction) []const u8 {
         return switch (self) {
             .@"app.session.toggleNamedFilter" => "named",
             .@"app.session.togglePath" => "paths",
             .@"app.session.toggleSort" => "sort",
+            .@"app.session.rename" => "rename",
         };
     }
 };
@@ -408,6 +411,7 @@ const resume_defaults: ResumeMap = blk: {
     values[@intFromEnum(Key.@"ctrl+n")] = .@"app.session.toggleNamedFilter";
     values[@intFromEnum(Key.@"ctrl+p")] = .@"app.session.togglePath";
     values[@intFromEnum(Key.@"ctrl+s")] = .@"app.session.toggleSort";
+    values[@intFromEnum(Key.@"ctrl+r")] = .@"app.session.rename";
     break :blk values;
 };
 
@@ -983,6 +987,7 @@ pub const Bindings = struct {
                     // Retain confirmation, cancel/EOF, navigation and the
                     // native Ctrl+T thread view outside configurable bindings.
                     switch (key) {
+                        .@"ctrl+r" => if (toggle != .@"app.session.rename") return error.UnknownResumeKey,
                         .@"ctrl+n", .@"ctrl+p", .@"ctrl+s", .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
                         else => return error.UnknownResumeKey,
                     }
@@ -1134,6 +1139,26 @@ pub const Bindings = struct {
         return result;
     }
 };
+
+test "saved rename binding replaces or disables only the picker gesture" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stock: Bindings = .{};
+    try t.expectEqual(ResumeAction.@"app.session.rename", stock.resume_keys.get(.@"ctrl+r").?);
+    try t.expectEqualStrings("/reload", stock.lookup(.@"ctrl+r").?);
+    const remapped = try Bindings.parse(a, "{\"app.session.rename\":[\"f5\",\"f6\"]}");
+    try t.expect(remapped.resume_keys.get(.@"ctrl+r") == null);
+    try t.expectEqual(ResumeAction.@"app.session.rename", remapped.resume_keys.get(.f5).?);
+    try t.expectEqual(ResumeAction.@"app.session.rename", remapped.resume_keys.get(.f6).?);
+    try t.expectEqualStrings("/reload", remapped.lookup(.@"ctrl+r").?);
+    const disabled = try Bindings.parse(a, "{\"app.session.rename\":[]}");
+    try t.expect(disabled.resume_keys.get(.@"ctrl+r") == null);
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.session.rename\":\"ctrl+c\"}"));
+    try t.expectError(error.UnknownResumeKey, Bindings.parse(a, "{\"app.session.rename\":\"ctrl+t\"}"));
+    try t.expectError(error.DuplicateResumeKey, Bindings.parse(a, "{\"app.session.rename\":\"f5\",\"app.session.toggleSort\":\"f5\"}"));
+}
 
 test "external editor alias is distinct from cancel, submission and empty-input commands" {
     const t = std.testing;

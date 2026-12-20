@@ -56,6 +56,82 @@ pub fn savedSession(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []
 }
 
 pub fn savedSessionWithMoves(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints, keys: ResumeBindings, moves: PickerMoveBindings) !?usize {
+    return savedSessionWithTitles(gpa, io, reader, rows, parent_hints, keys, moves, null);
+}
+
+pub const SavedTitleScope = struct {
+    dir: []const u8,
+    cwd: []const u8,
+    active: ?*const session.Store = null,
+};
+
+fn savedLabel(a: Allocator, row: session.SessionInfo, title: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}  {s}{s}{s}  {s}", .{
+        preview(title),              preview(row.id),                         if (row.first_message != null) "  " else "",
+        row.first_message orelse "", preview(std.fs.path.basename(row.path)),
+    });
+}
+
+const SavedTitleState = struct {
+    const Changed = struct {
+        revision: session.PickerTitleRevision,
+        label: []u8,
+    };
+
+    gpa: Allocator,
+    io: Io,
+    scope: SavedTitleScope,
+    rows: []const session.SessionInfo,
+    changes: []?Changed,
+
+    fn deinit(self: *SavedTitleState) void {
+        for (self.changes) |result| if (result) |changed| self.release(changed);
+    }
+
+    fn release(self: *const SavedTitleState, changed: Changed) void {
+        self.gpa.free(changed.revision.title);
+        self.gpa.free(changed.label);
+    }
+
+    fn current(context: *anyopaque, row: usize) ?[]const u8 {
+        const self: *SavedTitleState = @ptrCast(@alignCast(context));
+        if (row >= self.rows.len) return null;
+        const record = self.rows[row];
+        if (record.picker_title_stat == null) return null;
+        if (self.scope.active) |active| {
+            // Do not detach a title write from an active or dirty store.
+            const path = active.path orelse return null;
+            if (active.session.foreign_source or active.session.dirty or eq(path, record.path) or eq(active.session.id, record.id))
+                return null;
+        }
+        return if (self.changes[row]) |changed| changed.revision.title else record.name;
+    }
+
+    fn apply(context: *anyopaque, row: usize, value: []const u8) anyerror!?[]const u8 {
+        const self: *SavedTitleState = @ptrCast(@alignCast(context));
+        const old_title = current(context, row) orelse return error.SessionChanged;
+        const title = try session.displayName(value, false);
+        if (eq(try session.displayName(old_title, true), title)) return null;
+
+        // No allocation failure may strand a committed title with old
+        // chooser data. Prepare the replacement label before writing.
+        const copied = try self.gpa.dupe(u8, title);
+        errdefer self.gpa.free(copied);
+        const label = try savedLabel(self.gpa, self.rows[row], copied);
+        errdefer self.gpa.free(label);
+        const prior = if (self.changes[row]) |changed| changed.revision else null;
+        const digest = (try session.Store.renameListedTitle(self.gpa, self.io, self.scope.dir, self.scope.cwd, self.rows[row], prior, copied)) orelse {
+            self.gpa.free(label);
+            self.gpa.free(copied);
+            return null;
+        };
+        if (self.changes[row]) |old| self.release(old);
+        self.changes[row] = .{ .revision = .{ .title = copied, .digest = digest }, .label = label };
+        return label;
+    }
+};
+
+pub fn savedSessionWithTitles(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader, rows: []const session.SessionInfo, parent_hints: *const session.PickerParentHints, keys: ResumeBindings, moves: PickerMoveBindings, title_scope: ?SavedTitleScope) !?usize {
     if (rows.len > 20000) return error.TooManyEntriesForPicker;
     var memory = std.heap.ArenaAllocator.init(gpa);
     defer memory.deinit();
@@ -68,16 +144,34 @@ pub fn savedSessionWithMoves(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader,
             .path = row.path,
             .parent_hint = parent_hints.get(row.path),
         };
-        labels[i] = try std.fmt.allocPrint(a, "{s}  {s}{s}{s}  {s}", .{
-            preview(row.name),           preview(row.id),                         if (row.first_message != null) "  " else "",
-            row.first_message orelse "", preview(std.fs.path.basename(row.path)),
-        });
+        labels[i] = try savedLabel(a, row, row.name);
     }
+    const has_native = native: {
+        for (rows) |row| if (row.picker_title_stat != null) break :native true;
+        break :native false;
+    };
+    var titles: ?SavedTitleState = if (has_native and title_scope != null) .{
+        .gpa = gpa,
+        .io = io,
+        .scope = title_scope.?,
+        .rows = rows,
+        .changes = try a.alloc(?SavedTitleState.Changed, rows.len),
+    } else null;
+    if (titles) |*state| @memset(state.changes, null);
+    defer if (titles) |*state| state.deinit();
     return picker.selectMenuWithKeys(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{
         .rows = saved,
         .can_thread = parent_hints.available(),
         .keys = keys,
-    } }, .{ .moves = moves });
+    } }, .{
+        .moves = moves,
+        .editable_saved = if (titles) |*state| .{
+            .context = state,
+            .rows = labels,
+            .current = SavedTitleState.current,
+            .apply = SavedTitleState.apply,
+        } else null,
+    });
 }
 
 const browse_record_cap = 1024;
@@ -656,7 +750,11 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         defer session.freeSessions(ctx.gpa, rows);
         defer hints.deinit(ctx.gpa);
         const keys: ResumeBindings = if (ctx.bindings) |map| map.resume_keys else .{};
-        const choice = try savedSessionWithMoves(ctx.gpa, ctx.io, reader, rows, &hints, keys, profileMoves(ctx)) orelse return .handled;
+        const title_scope: ?SavedTitleScope = if (ctx.local_fullscreen and ctx.local_transcript_viewport and store.path != null)
+            .{ .dir = store.dir, .cwd = ctx.cwd, .active = store }
+        else
+            null;
+        const choice = try savedSessionWithTitles(ctx.gpa, ctx.io, reader, rows, &hints, keys, profileMoves(ctx), title_scope) orelse return .handled;
         try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };

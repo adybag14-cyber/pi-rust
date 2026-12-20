@@ -366,7 +366,13 @@ fn start(init: std.process.Init) !void {
             if (cli.resume_session and sessions.len > 0 and (cli.messages.items.len != 0 or cli.file_args.items.len != 0)) return error.SessionSelectionRequiresInteractive;
             return;
         }
-        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, keybindings_source) orelse return;
+        const title_scope: ?coding.pickers.SavedTitleScope = if (!cli.no_session and fullscreen and
+            environ.get("SSH_CONNECTION") == null and environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
+            environ.get("TMUX") == null and environ.get("STY") == null)
+            .{ .dir = session_dir, .cwd = cwd }
+        else
+            null;
+        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, keybindings_source, title_scope) orelse return;
     } else if (redirected == .output_only) {
         // A pipeline such as pi "question" > answer.txt is one-shot. Never
         // read or consume a user's terminal just because stdout is redirected.
@@ -1576,12 +1582,13 @@ fn selectSession(
     arena: std.mem.Allocator,
     fullscreen: bool,
     keybindings_source: tui.keys.Source,
+    title_scope: ?coding.pickers.SavedTitleScope,
 ) !?[]const u8 {
     if (fullscreen and sessions.len <= 20000) select: {
         const keys = try keybindings_source.load(gpa, io);
         try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
         defer tui.render.writeAll(io, tui.input.disable_paste ++ "\x1b[?1049l") catch {};
-        const choice = coding.pickers.savedSessionWithMoves(gpa, io, reader, sessions, parent_hints, keys.resume_keys, keys.picker_moves) catch |err| switch (err) {
+        const choice = coding.pickers.savedSessionWithTitles(gpa, io, reader, sessions, parent_hints, keys.resume_keys, keys.picker_moves, title_scope) catch |err| switch (err) {
             error.PickerUnavailable => break :select,
             else => return err,
         };
