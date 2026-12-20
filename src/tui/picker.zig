@@ -194,6 +194,7 @@ const Menu = struct {
     branch_view: []VisibleBranch = &.{},
     saved: ?[]Saved = null,
     resume_keys: keymap.ResumeBindings = .{},
+    editable_saved: ?SavedTitleEditor = null,
     tree_keys: keymap.TreeBindings = .{},
     editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
@@ -607,11 +608,47 @@ const Menu = struct {
                     self.by_match = !self.by_match;
                     self.filter();
                 },
+                .@"app.session.rename" => return false,
             }
             return true;
         }
         // Unbound defaults do not fall through to ordinary menu motion.
-        return key == .@"ctrl+n" or key == .@"ctrl+p" or key == .@"ctrl+s";
+        return key == .@"ctrl+n" or key == .@"ctrl+p" or key == .@"ctrl+s" or key == .@"ctrl+r";
+    }
+
+    fn renameShortcut(self: *Menu, key: Key, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, first: *bool) !bool {
+        const saved = self.saved orelse return false;
+        if (self.resume_keys.get(key) != .@"app.session.rename") return false;
+        const edit = self.editable_saved orelse return true;
+        if (self.count == 0) return true;
+        const row = self.matches[self.pos];
+        first.* = true;
+        const title = edit.current(edit.context, row) orelse {
+            if (io) |channel| try hintLine(channel, width, "Session rename unavailable for this saved row.");
+            return true;
+        };
+        if (io) |channel| try hintLine(channel, width, "Rename session | Enter save | Ctrl+U clear | Ctrl+C cancel");
+        switch (try label_field.read(a, reader, io, width, title)) {
+            .cancelled, .unchanged => {},
+            .rejected => if (io) |channel| try hintLine(channel, width, "Session title not changed: invalid input."),
+            .value => |value| {
+                defer a.free(value);
+                if (value.len == 0) {
+                    if (io) |channel| try hintLine(channel, width, "Session title not changed: a title is required.");
+                    return true;
+                }
+                const label = (edit.apply(edit.context, row, value) catch {
+                    if (io) |channel| try hintLine(channel, width, "Session title not changed: saved row is unavailable or changed.");
+                    return true;
+                }) orelse return true;
+                edit.rows[row] = label;
+                saved[row].named = true;
+                // The existing projection and its selection belong to this
+                // chooser. Only an ordinary query/view update may reorder it.
+                if (io) |channel| try hintLine(channel, width, "Session renamed.");
+            },
+        }
+        return true;
     }
 
     fn treeShortcut(self: *Menu, key: Key) bool {
@@ -780,15 +817,23 @@ const Menu = struct {
     }
 
     fn printResumeKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
-        if (self.resume_keys.isDefault()) return hintLine(io, width, if (self.can_thread)
-            "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
-        else
-            "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match");
+        if (self.resume_keys.isDefault()) {
+            const all: []const u8 = if (self.editable_saved != null) (if (self.can_thread)
+                "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread | Ctrl+R rename"
+            else
+                "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match | Ctrl+R rename")
+            else if (self.can_thread)
+                "Ctrl+N named | Ctrl+P path | Ctrl+S sort | Ctrl+T thread"
+            else
+                "Ctrl+N named | Ctrl+P paths | Ctrl+S recent / match";
+            return hintLine(io, width, all);
+        }
         var text: Io.Writer.Allocating = .init(a);
         defer text.deinit();
         try text.writer.writeAll("Resume keys:");
         for (std.meta.tags(Key)) |key| {
             const toggle = self.resume_keys.get(key) orelse continue;
+            if (toggle == .@"app.session.rename" and self.editable_saved == null) continue;
             try text.writer.print(" {s} {s} |", .{ @tagName(key), toggle.label() });
         }
         if (self.can_thread) try text.writer.writeAll(" Ctrl+T thread |");
@@ -1043,7 +1088,10 @@ const Menu = struct {
             }
             if (self.saved != null) {
                 const direct: ?Key = if (b == 0x13) .@"ctrl+s" else Key.control(b);
-                if (direct) |key| if (self.resumeShortcut(key)) continue;
+                if (direct) |key| {
+                    if (try self.renameShortcut(key, a, reader, io, columns, &first)) continue;
+                    if (self.resumeShortcut(key)) continue;
+                }
                 if (b == 0x14) {
                     try self.toggleThreads(a);
                     continue;
@@ -1105,7 +1153,9 @@ const Menu = struct {
                             }
                             continue;
                         }
-                        if (self.modelScopeShortcut(key) or self.resumeShortcut(key) or self.treeShortcut(key)) continue;
+                        if (self.modelScopeShortcut(key)) continue;
+                        if (try self.renameShortcut(key, a, reader, io, columns, &first)) continue;
+                        if (self.resumeShortcut(key) or self.treeShortcut(key)) continue;
                         if (self.picker_moves.get(key)) |move| switch (move) {
                             .@"tui.select.confirm" => {
                                 if (self.count > 0) return self.matches[self.pos];
@@ -1206,7 +1256,15 @@ pub const TreeCopyGesture = struct {
     selected: *bool,
 };
 
+pub const SavedTitleEditor = struct {
+    context: *anyopaque,
+    rows: [][]const u8,
+    current: *const fn (*anyopaque, usize) ?[]const u8,
+    apply: *const fn (*anyopaque, usize, []const u8) anyerror!?[]const u8,
+};
+
 pub const PickerKeys = struct {
+    editable_saved: ?SavedTitleEditor = null,
     startup_save: ?StartupSaveGesture = null,
     tree_copy: ?TreeCopyGesture = null,
     tree: keymap.TreeBindings = .{},
@@ -1257,6 +1315,10 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     const configured_tree = layout == .tree_with_filter;
     const saved = if (layout == .saved) layout.saved.rows else null;
     if (saved) |rows| if (rows.len != labels.len) return error.InvalidPickerSelection;
+    if (bindings.editable_saved) |edit| {
+        if (saved == null or edit.rows.len != labels.len or @intFromPtr(edit.rows.ptr) != @intFromPtr(labels.ptr))
+            return error.InvalidPickerSelection;
+    }
     const checked = switch (layout) {
         .checklist => layout.checklist,
         .models => layout.models.enabled,
@@ -1310,6 +1372,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .checked = checked,
         .saved = saved,
         .resume_keys = if (layout == .saved) layout.saved.keys else .{},
+        .editable_saved = bindings.editable_saved,
         .tree_keys = bindings.tree,
         .direct_tree_filter_toggles = bindings.direct_tree_filter_toggles,
         .editable_tree = bindings.editable_tree,

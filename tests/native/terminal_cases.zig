@@ -114,6 +114,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_resume_uses_context_scoped_picker_keybindings", resumeBindings },
+    .{ "test_fullscreen_saved_resume_renames_only_the_confirmed_original", resumeRename },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
     .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
@@ -1514,6 +1515,70 @@ fn resumeBindings(ctx: *Case) !void {
     try Case.contains(live, "match named paths Filter: match");
     try Case.contains(live, "session id=resume-exact");
     try before.verify(ctx, null, true);
+}
+
+fn resumeRename(ctx: *Case) !void {
+    const target = "sessions/rename-picked.jsonl";
+    const sibling = "sessions/rename-other.jsonl";
+    const Header = struct {
+        type: []const u8 = "header",
+        id: []const u8,
+        cwd: []const u8,
+        name: []const u8 = "duplicate title",
+        tipId: []const u8 = "u1",
+        next_seq: usize = 2,
+    };
+    for ([_][]const u8{ target, sibling }, [_][]const u8{ "rename-picked", "rename-other" }) |path, id| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, Header{ .id = id, .cwd = ctx.root }, .{});
+        const fixture = try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{
+            header, "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"role\":\"user\",\"content\":\"owned rename seed\"}",
+        });
+        try ctx.write(path, fixture);
+    }
+    try ctx.write("rename-keys.json", "{\"app.session.rename\":\"f5\"}");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |name| {
+        _ = ctx.env.swapRemove(name);
+    }
+    const before = try Snapshot.save(ctx);
+    const default_cancel = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .stages = &.{
+            .{ .keys = "rename-picked\x12" },
+            .{ .wait_for = .{ .saw = "Rename session | Enter save" }, .keys = "\x15discard this title\x03\x03" },
+        },
+    }));
+    try Case.absent(default_cancel, "Session renamed.");
+    try Case.absent(default_cancel, "session id=");
+    try before.verify(ctx, null, true);
+
+    const flags: []const []const u8 = &.{ "--keybindings", "rename-keys.json", "--no-tools" };
+    const retired = try checkTerm(try terminal.run(ctx, .{
+        .flags = flags,
+        .resume_mode = true,
+        .keys = "rename-picked\x12\x03\x03",
+    }));
+    try Case.absent(retired, "Rename session | Enter save");
+    try before.verify(ctx, null, true);
+
+    const renamed = try checkTerm(try terminal.run(ctx, .{
+        .flags = flags,
+        .resume_mode = true,
+        .stages = &.{
+            .{ .keys = "rename-picked" },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: rename-picked" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "Rename session | Enter save" }, .keys = "\x15  kept-safe  \r" },
+            .{ .wait_for = .{ .saw = "kept-safe  rename-picked" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=rename-picked" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(renamed, "f5 rename");
+    try Case.contains(renamed, "Session renamed.");
+    try Case.absent(renamed, "session id=rename-other");
+    try Case.contains(try ctx.read(target), "\"name\":\"kept-safe\"");
+    try ctx.expectUsers(target, &.{"owned rename seed"});
+    try before.verify(ctx, target, true);
 }
 
 fn resumeThreads(ctx: *Case) !void {

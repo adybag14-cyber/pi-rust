@@ -251,6 +251,8 @@ pub const SessionInfo = struct {
     id: []const u8,
     name: []const u8,
     mtime_ns: i96 = 0,
+    /// Only the native header picker can supply a title-edit generation.
+    picker_title_stat: ?Io.File.Stat = null,
     /// Populated by explicit content discovery, never by header listing.
     message_count: ?usize = null,
     first_message: ?[]const u8 = null,
@@ -1907,7 +1909,13 @@ fn listSessionHeaders(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd:
             // Bad optional metadata must not make a valid header ineligible.
             if (optionalString(obj, "parentSession") catch null) |hint| try out.remember(gpa, full, hint);
         }
-        try list.append(gpa, .{ .path = full, .id = id_copy, .name = name_copy, .mtime_ns = stat.mtime.nanoseconds });
+        try list.append(gpa, .{
+            .path = full,
+            .id = id_copy,
+            .name = name_copy,
+            .mtime_ns = stat.mtime.nanoseconds,
+            .picker_title_stat = if (hints != null and std.mem.eql(u8, typ, "header") and stat.kind == .file) stat else null,
+        });
     }
     std.mem.sort(SessionInfo, list.items, {}, newer);
     return try list.toOwnedSlice(gpa);
@@ -2005,6 +2013,16 @@ pub fn resolvePath(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []cons
         else => return err,
     };
     return candidate;
+}
+
+pub const PickerTitleRevision = struct {
+    title: []const u8,
+    digest: [32]u8,
+};
+
+fn samePickerTitleFile(a: Io.File.Stat, b: Io.File.Stat) bool {
+    return a.kind == .file and b.kind == .file and a.inode == b.inode and
+        a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds;
 }
 
 /// One owner for the session *and its save destination*. A switch must replace
@@ -2339,6 +2357,37 @@ pub const Store = struct {
         sess.gpa.free(old);
     }
 
+    /// Rename only the already selected native picker record. Detach the
+    /// save from the active store and never use name/ID path resolution.
+    pub fn renameListedTitle(gpa: std.mem.Allocator, io: Io, dir: []const u8, cwd: []const u8, listed: SessionInfo, prior: ?PickerTitleRevision, raw: []const u8) !?[32]u8 {
+        const generation = listed.picker_title_stat orelse return error.SessionChanged;
+        const expected_title = if (prior) |known| known.title else listed.name;
+        const title = try displayName(raw, false);
+        if (std.mem.eql(u8, try displayName(expected_title, true), title)) return null;
+
+        const admitted = try std.fs.path.join(gpa, &.{ dir, std.fs.path.basename(listed.path) });
+        defer gpa.free(admitted);
+        if (!std.mem.eql(u8, admitted, listed.path)) return error.SessionChanged;
+        const before = try Io.Dir.cwd().statFile(io, admitted, .{ .follow_symlinks = false });
+        if (before.kind != .file or (prior == null and !samePickerTitleFile(generation, before))) return error.SessionChanged;
+        var fresh: Store = .{ .session = try Session.load(gpa, io, admitted), .dir = dir, .exists = true };
+        defer fresh.deinit();
+        if (fresh.session.foreign_source or !sameProject(fresh.session.cwd, cwd) or
+            !std.mem.eql(u8, fresh.session.id, listed.id) or !std.mem.eql(u8, fresh.session.name, expected_title))
+            return error.SessionChanged;
+        if (prior) |known| {
+            if (!std.meta.eql(fresh.session.saved_hash, @as(?[32]u8, known.digest))) return error.SessionChanged;
+        }
+        const after = try Io.Dir.cwd().statFile(io, admitted, .{ .follow_symlinks = false });
+        if (!samePickerTitleFile(before, after)) return error.SessionChanged;
+
+        fresh.path = try gpa.dupe(u8, admitted);
+        // Use the existing optimistic content check and atomic replacement.
+        // This is not a lock against unmanaged concurrent writers.
+        try fresh.rename(io, title);
+        return fresh.session.saved_hash;
+    }
+
     /// Keep the old label and leaf until the atomic write succeeds. A stale
     /// write must not change the next provider request in this process either.
     pub fn bookmark(self: *Store, io: Io, entry_id: []const u8, label: ?[]const u8) !void {
@@ -2435,6 +2484,71 @@ pub const Store = struct {
         self.* = undefined;
     }
 };
+
+test "saved picker title rename refuses stale generations and keeps sibling bytes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+
+    var picked = try Store.open(a, t.io, dir, dir, .{ .session_id = "owned-picked" });
+    defer picked.deinit();
+    try picked.session.setName("duplicate title");
+    const tip = try picked.session.appendMessage(null, "user", "fictional picked content", null, null);
+    try picked.save(t.io);
+    var sibling = try Store.open(a, t.io, dir, dir, .{ .session_id = "owned-sibling" });
+    defer sibling.deinit();
+    try sibling.session.setName("duplicate title");
+    _ = try sibling.session.appendMessage(null, "user", "fictional sibling content", null, null);
+    try sibling.save(t.io);
+    const picked_before = try Session.readBytes(a, t.io, picked.path.?);
+    defer a.free(picked_before);
+    const sibling_before = try Session.readBytes(a, t.io, sibling.path.?);
+    defer a.free(sibling_before);
+    var hints: PickerParentHints = .{};
+    defer hints.deinit(a);
+    const rows = try listPickerSessions(a, t.io, dir, dir, &hints);
+    defer freeSessions(a, rows);
+    try t.expectEqual(@as(usize, 2), rows.len);
+    const chosen = for (rows) |row| {
+        if (std.mem.eql(u8, row.path, picked.path.?)) break row;
+    } else return error.SelectedSessionNotFound;
+    try t.expect(chosen.picker_title_stat != null);
+    try t.expect((try Store.renameListedTitle(a, t.io, dir, dir, chosen, null, "  duplicate title ")) == null);
+    try t.expectError(error.InvalidSessionName, Store.renameListedTitle(a, t.io, dir, dir, chosen, null, " "));
+    const unchanged = try Session.readBytes(a, t.io, picked.path.?);
+    defer a.free(unchanged);
+    try t.expectEqualStrings(picked_before, unchanged);
+
+    const changed = (try Store.renameListedTitle(a, t.io, dir, dir, chosen, null, "  committed title  ")).?;
+    try t.expectEqualStrings("duplicate title", picked.session.name);
+    var fresh = try Session.load(a, t.io, picked.path.?);
+    defer fresh.deinit();
+    try t.expectEqualStrings("committed title", fresh.name);
+    try t.expectEqualStrings(tip, fresh.lastEntryId().?);
+    try t.expectEqualStrings("fictional picked content", fresh.entry(tip).?.content);
+    try t.expectError(error.SessionChanged, Store.renameListedTitle(a, t.io, dir, dir, chosen, null, "stale title"));
+
+    const revision: PickerTitleRevision = .{ .title = "committed title", .digest = changed };
+    const next = (try Store.renameListedTitle(a, t.io, dir, dir, chosen, revision, "revised title")).?;
+    var independent = try Session.load(a, t.io, picked.path.?);
+    defer independent.deinit();
+    try t.expectEqualStrings("revised title", independent.name);
+    _ = try independent.appendMessage(tip, "assistant", "separately written result", null, null);
+    try independent.save(t.io, picked.path.?);
+    const newer = try Session.readBytes(a, t.io, picked.path.?);
+    defer a.free(newer);
+    const stale: PickerTitleRevision = .{ .title = "revised title", .digest = next };
+    try t.expectError(error.SessionChanged, Store.renameListedTitle(a, t.io, dir, dir, chosen, stale, "stale revision"));
+    const retained = try Session.readBytes(a, t.io, picked.path.?);
+    defer a.free(retained);
+    try t.expectEqualStrings(newer, retained);
+    const other = try Session.readBytes(a, t.io, sibling.path.?);
+    defer a.free(other);
+    try t.expectEqualStrings(sibling_before, other);
+}
 
 test "guarded no-save selection refuses a stale staged target without swapping or writing" {
     const t = std.testing;
