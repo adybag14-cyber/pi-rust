@@ -417,6 +417,37 @@ pub const NativeExtension = struct {
     /// Requires the v2 read-execution interest. This synchronous callback
     /// cannot grant a read; keep context alive and do not reenter the session.
     observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void = null,
+    /// Optional display metadata of this admitted lease, borrowed during
+    /// construction only. It does not make any command executable.
+    commands: []const NativeCommandDescriptor = &.{},
+};
+
+pub const NativeCommandDescriptor = struct {
+    name: []const u8,
+    description: ?[]const u8 = null,
+};
+
+/// Non-file provenance. The path is a synthetic display label, never a lookup.
+pub const NativeCommandSourceInfo = struct {
+    extension_id: []const u8,
+    path: []const u8,
+
+    pub const source: []const u8 = "native";
+    pub const scope: []const u8 = "temporary";
+    pub const origin: []const u8 = "top-level";
+};
+
+/// An owned metadata copy, not evidence of an active lease after capture.
+/// Do not copy this owner; release it with deinit.
+pub const NativeCommandSnapshot = struct {
+    rows: []const NativeCommandDescriptor = &.{},
+    source_info: ?NativeCommandSourceInfo = null,
+    memory: ?std.heap.ArenaAllocator = null,
+
+    pub fn deinit(self: *NativeCommandSnapshot) void {
+        if (self.memory) |*memory| memory.deinit();
+        self.* = .{};
+    }
 };
 
 /// The preflight subset is limited to selected-entry forks and changed
@@ -544,6 +575,54 @@ fn manifestInterests(decoded: std.json.Value, version: i64) !NativeInterests {
     }
 }
 
+const max_native_command_declarations: usize = 32;
+const max_native_command_name_bytes: usize = 64;
+const max_native_command_description_bytes: usize = 256;
+
+// Both callers own an arena with error cleanup for any partial copies.
+fn copyNativeCommandRow(arena: Allocator, row: NativeCommandDescriptor) !NativeCommandDescriptor {
+    return .{
+        .name = try arena.dupe(u8, row.name),
+        .description = if (row.description) |description| try arena.dupe(u8, description) else null,
+    };
+}
+
+fn ownNativeCommandRows(arena: Allocator, declarations: []const NativeCommandDescriptor) ![]const NativeCommandDescriptor {
+    if (declarations.len > max_native_command_declarations) return error.NativeCommandDeclarationLimit;
+    if (declarations.len == 0) return &.{};
+
+    // Validate every raw declaration before copying any rows. A repeated raw
+    // key replaces the descriptor at its first slot, like one extension Map.
+    var indices: [max_native_command_declarations]usize = undefined;
+    var count: usize = 0;
+    for (declarations, 0..) |row, raw_index| {
+        if (row.name.len == 0 or row.name.len > max_native_command_name_bytes)
+            return error.InvalidNativeCommandName;
+        for (row.name) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '.', ':', '-' => {},
+            else => return error.InvalidNativeCommandName,
+        };
+        if (row.description) |description| {
+            if (description.len > max_native_command_description_bytes or
+                (description.len != 0 and !agent.session.validLabel(description)))
+                return error.InvalidNativeCommandDescription;
+        }
+
+        var existing: ?usize = null;
+        for (indices[0..count], 0..) |index, slot| {
+            if (std.mem.eql(u8, declarations[index].name, row.name)) {
+                existing = slot;
+                break;
+            }
+        }
+        indices[existing orelse count] = raw_index;
+        if (existing == null) count += 1;
+    }
+    const rows = try arena.alloc(NativeCommandDescriptor, count);
+    for (rows, indices[0..count]) |*row, index| row.* = try copyNativeCommandRow(arena, declarations[index]);
+    return rows;
+}
+
 const NativeExtensionLease = struct {
     id: []const u8,
     context: ?*anyopaque,
@@ -553,6 +632,7 @@ const NativeExtensionLease = struct {
     observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void,
     observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void,
     before_session_transition: ?*const fn (?*anyopaque, NativeSessionOperation) NativeSessionDecision,
+    commands: []const NativeCommandDescriptor,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -574,6 +654,7 @@ const NativeExtensionLease = struct {
             flags.contains(.read_execution) != (extension.observe_read_execution != null) or
             flags.contains(.session_preflight) != (extension.before_session_transition != null))
             return error.NativeExtensionNotAuthorized;
+        const commands = try ownNativeCommandRows(a, extension.commands);
         return .{
             .id = try a.dupe(u8, extension.id),
             .context = extension.context,
@@ -583,6 +664,7 @@ const NativeExtensionLease = struct {
             .observe_session = extension.observe_session,
             .observe_read_execution = extension.observe_read_execution,
             .before_session_transition = extension.before_session_transition,
+            .commands = commands,
         };
     }
 
@@ -2037,6 +2119,28 @@ pub const AgentSession = struct {
         self.model_memory.deinit();
         self.memory.deinit();
         self.* = undefined;
+    }
+
+    /// Copy inert registrations of this exact live owner; nil or detached
+    /// leases have no rows. A detached copy does not prove a live lease.
+    /// Capture from this owner again when formatting a current listing.
+    pub fn getNativeExtensionCommands(self: *const AgentSession, allocator: Allocator) !NativeCommandSnapshot {
+        if (self.running) return error.AgentBusy;
+        const extension = self.native_extension orelse return .{};
+        if (extension.commands.len == 0) return .{};
+
+        var owned = std.heap.ArenaAllocator.init(allocator);
+        errdefer owned.deinit();
+        const a = owned.allocator();
+        const id = try a.dupe(u8, extension.id);
+        const synthetic_path = try std.mem.concat(a, u8, &.{ "<native:", id, ">" });
+        const rows = try a.alloc(NativeCommandDescriptor, extension.commands.len);
+        for (rows, extension.commands) |*out, row| out.* = try copyNativeCommandRow(a, row);
+        return .{
+            .rows = rows,
+            .source_info = .{ .extension_id = id, .path = synthetic_path },
+            .memory = owned,
+        };
     }
 
     /// Detach only between prompts; emits shutdown exactly once if active.
@@ -10084,6 +10188,141 @@ test "explicit native SDK lifecycle fires once per phase and owns its identity" 
     }
     try t.expect(fixture.exact);
     try t.expectEqual(@as(usize, 2), fixture.count);
+}
+
+test "SDK native command metadata owns raw registrations and disappears on detach" {
+    const t = std.testing;
+    const a = t.allocator;
+    const NativeCommandFixtureLifecycle = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+        id_intact: bool = true,
+
+        fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const fixture: *@This() = @ptrCast(@alignCast(raw.?));
+            fixture.id_intact = fixture.id_intact and std.mem.eql(u8, "native-commands-fixture", event.extension_id);
+            switch (event.kind) {
+                .session_start => fixture.starts += 1,
+                .shutdown => fixture.stops += 1,
+            }
+        }
+    };
+    const NativeCommandCaptureFaults = struct {
+        fn capture(allocator: Allocator, owner: *const AgentSession) !void {
+            var snapshot = try owner.getNativeExtensionCommands(allocator);
+            defer snapshot.deinit();
+            try t.expectEqual(@as(usize, 3), snapshot.rows.len);
+            try t.expect(snapshot.source_info != null);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var lifecycle: NativeCommandFixtureLifecycle = .{};
+    var caller_id = "native-commands-fixture".*;
+    var caller_name = "alpha".*;
+    var repeated_name = "alpha".*;
+    var caller_description = "last declaration".*;
+    var declarations = [_]NativeCommandDescriptor{
+        .{ .name = &caller_name, .description = "first declaration" },
+        .{ .name = "Raw:2" },
+        .{ .name = &repeated_name, .description = &caller_description },
+        .{ .name = "Alpha", .description = "" },
+    };
+    try t.expect(declarations[0].name.ptr != declarations[2].name.ptr);
+    const extension: NativeExtension = .{
+        .id = &caller_id,
+        .context = &lifecycle,
+        .manifest = "{\"version\":1,\"id\":\"native-commands-fixture\",\"capability\":\"lifecycle\"}",
+        .receive = NativeCommandFixtureLifecycle.receive,
+        .commands = &declarations,
+    };
+    var wrong = extension;
+    wrong.id = "wrong-lease";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    wrong = extension;
+    wrong.manifest = "{\"version\":1,\"id\":\"native-commands-fixture\",\"capability\":\"lifecycle\",\"commands\":[]}";
+    try t.expectError(error.InvalidNativeExtensionManifest, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+
+    const long_name = [_]u8{'x'} ** 65;
+    for ([_][]const u8{ "", "/wrong", "with space", "bad\tname", &long_name }) |bad_name| {
+        const invalid = [_]NativeCommandDescriptor{.{ .name = bad_name }};
+        wrong = extension;
+        wrong.commands = &invalid;
+        try t.expectError(error.InvalidNativeCommandName, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    }
+    const too_many = [_]NativeCommandDescriptor{.{ .name = "same" }} ** 33;
+    wrong = extension;
+    wrong.commands = &too_many;
+    try t.expectError(error.NativeCommandDeclarationLimit, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    const long_description = [_]u8{'x'} ** 257;
+    for ([_][]const u8{ &long_description, "bad\x1bdescription" }) |bad_description| {
+        const malformed = [_]NativeCommandDescriptor{.{ .name = "valid", .description = bad_description }};
+        wrong.commands = &malformed;
+        try t.expectError(error.InvalidNativeCommandDescription, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    }
+    try t.expectEqual(@as(usize, 0), lifecycle.starts);
+    try t.expectEqual(@as(usize, 0), lifecycle.stops);
+
+    var no_storage = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    {
+        var blank_lifecycle: NativeCommandFixtureLifecycle = .{};
+        var blank_extension = extension;
+        blank_extension.context = &blank_lifecycle;
+        blank_extension.commands = &.{};
+        var blank_owner = try createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = blank_extension });
+        defer blank_owner.deinit();
+        var blank_view = try blank_owner.getNativeExtensionCommands(no_storage.allocator());
+        defer blank_view.deinit();
+        try t.expect(blank_view.rows.len == 0 and blank_view.source_info == null);
+        try t.expectEqual(@as(usize, 1), blank_lifecycle.starts);
+    }
+    var retained_commands: NativeCommandSnapshot = .{};
+    defer retained_commands.deinit();
+    {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = extension });
+        defer live.deinit();
+        try t.expectEqual(@as(usize, 1), lifecycle.starts);
+
+        @memset(caller_id[0..], 'x');
+        @memset(caller_name[0..], 'x');
+        @memset(repeated_name[0..], 'x');
+        @memset(caller_description[0..], 'x');
+        declarations[1] = .{ .name = "not the originally registered row" };
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expectError(error.AgentBusy, live.getNativeExtensionCommands(no_storage.allocator()));
+        }
+        const live_owner: *const AgentSession = &live;
+        try t.checkAllAllocationFailures(a, NativeCommandCaptureFaults.capture, .{live_owner});
+        retained_commands = try live.getNativeExtensionCommands(a);
+        try t.expect(try live.detachNativeExtension());
+        try t.expect(!try live.detachNativeExtension());
+        var detached_view = try live.getNativeExtensionCommands(no_storage.allocator());
+        defer detached_view.deinit();
+        try t.expect(detached_view.rows.len == 0 and detached_view.source_info == null);
+        try t.expect(live.store.path == null);
+    }
+    try t.expect(!no_storage.has_induced_failure);
+    try t.expect(lifecycle.id_intact);
+    try t.expectEqual(@as(usize, 1), lifecycle.starts);
+    try t.expectEqual(@as(usize, 1), lifecycle.stops);
+    try t.expectEqual(@as(usize, 0), mock.index);
+
+    try t.expectEqual(@as(usize, 3), retained_commands.rows.len);
+    try t.expectEqualStrings("alpha", retained_commands.rows[0].name);
+    try t.expectEqualStrings("last declaration", retained_commands.rows[0].description.?);
+    try t.expectEqualStrings("Raw:2", retained_commands.rows[1].name);
+    try t.expect(retained_commands.rows[1].description == null);
+    try t.expectEqualStrings("Alpha", retained_commands.rows[2].name);
+    try t.expectEqualStrings("", retained_commands.rows[2].description.?);
+    const provenance = retained_commands.source_info orelse return error.MissingNativeCommandSource;
+    try t.expectEqualStrings("native-commands-fixture", provenance.extension_id);
+    try t.expectEqualStrings("<native:native-commands-fixture>", provenance.path);
+    try t.expectEqualStrings("native", NativeCommandSourceInfo.source);
+    try t.expectEqualStrings("temporary", NativeCommandSourceInfo.scope);
+    try t.expectEqualStrings("top-level", NativeCommandSourceInfo.origin);
 }
 
 test "native SDK manifests are inert bounded data and rejected before lifecycle" {
