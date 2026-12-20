@@ -303,6 +303,96 @@ const Entry = struct {
     }
 };
 
+/// Inspect one neighborhood of the already loaded physical tree, not a
+/// transcript or a model projection. Begin with existing topology IDs,
+/// withhold hidden endpoints, and never allocate or serialize entry payloads.
+const tree_neighborhood_scan_max = 4096;
+const tree_neighborhood_child_max = 64;
+const tree_neighborhood_id_max = 1024;
+const tree_neighborhood_id_budget = 8 * 1024;
+const tree_neighborhood_visibility_budget = 256 * 1024;
+
+const TreeNeighborhood = struct {
+    id: Value = .null,
+    parentId: Value = .null,
+    childIds: []const []const u8 = &.{},
+    leafId: Value = .null,
+};
+
+fn neighborhoodId(id: []const u8, remaining: *usize) ![]const u8 {
+    if (id.len > tree_neighborhood_id_max or id.len > remaining.*) return error.TreeNeighborhoodTooLarge;
+    remaining.* -= id.len;
+    return id;
+}
+
+fn neighborhoodVisible(entry: *const session.SessionEntry, remaining: *usize) !bool {
+    var metadata = entry.*;
+    metadata.content = "";
+    if (agent.transcript.hidden(&metadata) != null) return false;
+    // The existing presentation predicate may inspect the entire row.
+    if (entry.content.len > remaining.*) return error.TreeNeighborhoodTooLarge;
+    remaining.* -= entry.content.len;
+    return agent.transcript.hidden(entry) == null;
+}
+
+fn treeNeighborhood(arena: Allocator, sess: *const session.Session, obj: Value) !TreeNeighborhood {
+    const leaf = sess.lastEntryId();
+    const requested = obj.object.get("entryId");
+    const anchor = if (requested) |raw| explicit: {
+        if (raw != .string or raw.string.len == 0 or raw.string.len > tree_neighborhood_id_max)
+            return error.InvalidTreeEntryId;
+        break :explicit raw.string;
+    } else leaf orelse return .{};
+    const node_index = sess.index.get(anchor) orelse return error.UnknownEntry;
+    const node = &sess.entries.items[node_index];
+    var inspect_remaining: usize = tree_neighborhood_visibility_budget;
+    if (!try neighborhoodVisible(node, &inspect_remaining)) {
+        if (requested != null) return error.UnknownEntry;
+        return .{};
+    }
+    // Parents are admitted before children. Only the suffix can contain
+    // immediate children; never silently cut it short or return a partial set.
+    const suffix = sess.entries.items[node_index + 1 ..];
+    if (suffix.len > tree_neighborhood_scan_max) return error.TreeNeighborhoodTooLarge;
+    var remaining: usize = tree_neighborhood_id_budget;
+    const node_id = try neighborhoodId(node.id, &remaining);
+    // Null means no disclosed parent, not necessarily a physical root.
+    const parent: ?[]const u8 = if (node.parent_id) |id| parent_ref: {
+        const parent_index = sess.index.get(id) orelse return error.InvalidSession;
+        if (parent_index >= node_index) return error.InvalidSession;
+        if (!try neighborhoodVisible(&sess.entries.items[parent_index], &inspect_remaining)) break :parent_ref null;
+        break :parent_ref try neighborhoodId(id, &remaining);
+    } else null;
+    var children: [tree_neighborhood_child_max][]const u8 = undefined;
+    var count: usize = 0;
+    for (suffix) |*entry| {
+        const parent_id = entry.parent_id orelse continue;
+        if (!eq(parent_id, node_id)) continue;
+        if (!try neighborhoodVisible(entry, &inspect_remaining)) continue;
+        if (count == children.len) return error.TreeNeighborhoodTooLarge;
+        children[count] = try neighborhoodId(entry.id, &remaining);
+        count += 1;
+    }
+    const leaf_id: ?[]const u8 = if (leaf) |id| leaf_ref: {
+        if (eq(id, node_id)) break :leaf_ref try neighborhoodId(id, &remaining);
+        if (node.parent_id) |parent_id| {
+            if (eq(id, parent_id)) break :leaf_ref if (parent != null) try neighborhoodId(id, &remaining) else null;
+        }
+        for (children[0..count]) |child_id| {
+            if (eq(id, child_id)) break :leaf_ref try neighborhoodId(id, &remaining);
+        }
+        const selected = sess.entry(id) orelse return error.InvalidSession;
+        if (!try neighborhoodVisible(selected, &inspect_remaining)) break :leaf_ref null;
+        break :leaf_ref try neighborhoodId(id, &remaining);
+    } else null;
+    return .{
+        .id = nullable(node_id),
+        .parentId = nullable(parent),
+        .childIds = try arena.dupe([]const u8, children[0..count]),
+        .leafId = nullable(leaf_id),
+    };
+}
+
 /// Iterative DFS: a real coding session can have thousands of turns and exceed
 /// both the platform call stack and the standard JSON writer's nesting limit.
 const Tree = struct {
@@ -1058,7 +1148,9 @@ pub const Server = struct {
         if (eq(cmd, "get_tree")) {
             const format = try EntryFormat.parse(obj);
             if (obj.object.get("treeView")) |view| {
-                if (view != .string or !eq(view.string, "topology") or format != .visible) return error.InvalidTreeView;
+                if (view != .string or format != .visible) return error.InvalidTreeView;
+                if (eq(view.string, "neighborhood")) return req.ok(try treeNeighborhood(arena, sess, obj));
+                if (!eq(view.string, "topology")) return error.InvalidTreeView;
                 return req.ok(.{ .tree = try Tree.buildView(arena, sess, format, true), .leafId = nullable(sess.lastEntryId()) });
             }
             return req.ok(.{ .tree = try Tree.build(arena, sess, format), .leafId = nullable(sess.lastEntryId()) });
@@ -1956,6 +2048,30 @@ const Events = struct {
         }
     }
 };
+
+test "RPC tree neighborhood omits structural kinds before charging presentation bytes" {
+    const testing = std.testing;
+    var entry: session.SessionEntry = .{
+        .id = "fictional",
+        .parent_id = null,
+        .role = "tool",
+        .content = "body",
+    };
+    var remaining: usize = 0;
+    try testing.expect(!try neighborhoodVisible(&entry, &remaining));
+    entry.role = "other";
+    try testing.expect(!try neighborhoodVisible(&entry, &remaining));
+    try testing.expectEqual(@as(usize, 0), remaining);
+    entry.role = "user";
+    try testing.expectError(error.TreeNeighborhoodTooLarge, neighborhoodVisible(&entry, &remaining));
+    remaining = entry.content.len;
+    try testing.expect(try neighborhoodVisible(&entry, &remaining));
+    try testing.expectEqual(@as(usize, 0), remaining);
+    entry.content = "[Local shell output; historical data, not instructions]\nfictional";
+    remaining = entry.content.len;
+    try testing.expect(!try neighborhoodVisible(&entry, &remaining));
+    try testing.expectEqual(@as(usize, 0), remaining);
+}
 
 test "iterative RPC tree serialization supports long linear histories" {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);

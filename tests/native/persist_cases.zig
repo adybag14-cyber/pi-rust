@@ -41,6 +41,7 @@ pub const cases = .{
     .{ "test_rpc_clone_expected_source_refuses_changed_selection_and_stale_bytes", guardedClone },
     .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
     .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
+    .{ "test_rpc_tree_neighborhood_keeps_exact_stored_edges_without_payloads", treeNeighborhoodEdges },
     .{ "test_rpc_compaction_preview_matches_local_cut_without_mutation", rpcCompactionPreview },
     .{ "test_local_export_literal_paths_and_distinct_safe_defaults", localExportPaths },
     .{ "test_session_fork_project_native_copy_uses_current_directory", forkProject },
@@ -1697,6 +1698,95 @@ fn guardedClone(ctx: *Case) !void {
     try eql(guarded_raw, try ctx.read(guarded_files[0]));
     try eql(raw_a, try ctx.read(left));
     try eql(changed_b, try ctx.read(right));
+}
+
+fn treeNeighborhoodEdges(ctx: *Case) !void {
+    const archive = "tree-neighborhood.jsonl";
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(ctx.a,
+        \\ {"type":"header","id":"tree-fixture","cwd":".","tipId":"edited-answer"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"shared fictional request"}
+        \\{"type":"message","id":"older","parentId":"root","role":"user","content":"older fictional wording"}
+        \\{"type":"message","id":"older-answer","parentId":"older","role":"assistant","content":"older model answer","provider":"openai","model":"gpt-4o-mini"}
+        \\{"type":"message","id":"masked","parentId":"root","role":"custom","display":false,"customType":"private","content":"private fictional body"}
+        \\{"type":"message","id":"masked-descendant","parentId":"masked","role":"user","content":"public fixture behind opaque node"}
+        \\{"type":"message","id":"edited","parentId":"root","role":"user","content":"edited fictional wording"}
+        \\{"type":"message","id":"edited-answer","parentId":"edited","role":"assistant","content":"new model answer","provider":"openai","model":"gpt-4o"}
+        \\{"type":"message","id":"wide","parentId":null,"role":"user","content":"other fictional root"}
+        \\
+    );
+    for (0..65) |i| {
+        const line = try std.fmt.allocPrint(ctx.a,
+            "{{\"type\":\"message\",\"id\":\"wide-{d}\",\"parentId\":\"wide\",\"role\":\"user\",\"content\":\"fictional\"}}\n",
+            .{i},
+        );
+        try source.appendSlice(ctx.a, line);
+    }
+    try ctx.write(archive, source.items);
+    try ctx.answers(&.{});
+
+    const rows = try ctx.rpc(
+        \\{"id":"old-before","type":"get_tree","treeView":"topology","entryFormat":"visible"}
+        \\{"id":"leaf","type":"get_tree","treeView":"neighborhood","entryFormat":"visible"}
+        \\{"id":"root","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"root"}
+        \\{"id":"edited","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"edited"}
+        \\{"id":"masked-descendant","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"masked-descendant"}
+        \\{"id":"masked","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"masked"}
+        \\{"id":"unknown","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"not-selected"}
+        \\{"id":"null","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":null}
+        \\{"id":"native","type":"get_tree","treeView":"neighborhood","entryId":"root"}
+        \\{"id":"wide","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"wide"}
+        \\{"id":"old-after","type":"get_tree","treeView":"topology","entryFormat":"visible"}
+        \\
+    , &.{ "--session", archive, "--no-tools", "--no-mcp" });
+    const ids = [_][]const u8{ "old-before", "leaf", "root", "edited", "masked-descendant", "masked", "unknown", "null", "native", "wide", "old-after" };
+    try expect(rows.len == ids.len);
+    for (rows, ids, 0..) |row, id, i| {
+        try eql("response", try text(row, "type"));
+        try eql("get_tree", try text(row, "command"));
+        try eql(id, try text(row, "id"));
+        try expect((try truth(row, "success")) == (i < 5 or i == 10));
+    }
+    try ctx.expectJson("{\"id\":\"edited-answer\",\"parentId\":\"edited\",\"childIds\":[],\"leafId\":\"edited-answer\"}", try Case.data(rows[1]));
+    try ctx.expectJson("{\"id\":\"root\",\"parentId\":null,\"childIds\":[\"older\",\"edited\"],\"leafId\":\"edited-answer\"}", try Case.data(rows[2]));
+    try ctx.expectJson("{\"id\":\"edited\",\"parentId\":\"root\",\"childIds\":[\"edited-answer\"],\"leafId\":\"edited-answer\"}", try Case.data(rows[3]));
+    try ctx.expectJson("{\"id\":\"masked-descendant\",\"parentId\":null,\"childIds\":[],\"leafId\":\"edited-answer\"}", try Case.data(rows[4]));
+    for (rows[5..10], [_][]const u8{ "UnknownEntry", "UnknownEntry", "InvalidTreeEntryId", "InvalidTreeView", "TreeNeighborhoodTooLarge" }) |row, reason| {
+        try eql(reason, try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    const before = try Case.data(rows[0]);
+    try expect(Case.jsonEqual(before, try Case.data(rows[10])));
+    const roots = try field(before, "tree");
+    const root_node = try at(roots, 0);
+    try eql("root", try text(try field(root_node, "entry"), "id"));
+    try eql("edited-answer", try text(before, "leafId"));
+    const hidden_file = "tree-neighborhood-hidden-tip.jsonl";
+    const hidden_source =
+        \\{"type":"header","id":"tree-hidden-tip","cwd":".","tipId":"masked"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"visible fixture"}
+        \\{"type":"message","id":"masked","parentId":"root","role":"custom","display":false,"customType":"private","content":"private fictional tip"}
+        \\
+    ;
+    try ctx.write(hidden_file, hidden_source);
+    const hidden_rows = try ctx.rpc(
+        \\{"id":"leaf","type":"get_tree","treeView":"neighborhood","entryFormat":"visible"}
+        \\{"id":"root","type":"get_tree","treeView":"neighborhood","entryFormat":"visible","entryId":"root"}
+        \\
+    , &.{ "--session", hidden_file, "--no-tools", "--no-mcp" });
+    try expect(hidden_rows.len == 2);
+    for (hidden_rows, [_][]const u8{ "leaf", "root" }) |row, id| {
+        try eql("response", try text(row, "type"));
+        try eql("get_tree", try text(row, "command"));
+        try eql(id, try text(row, "id"));
+        try expect(try truth(row, "success"));
+    }
+    try ctx.expectJson("{\"id\":null,\"parentId\":null,\"childIds\":[],\"leafId\":null}", try Case.data(hidden_rows[0]));
+    try ctx.expectJson("{\"id\":\"root\",\"parentId\":null,\"childIds\":[],\"leafId\":null}", try Case.data(hidden_rows[1]));
+    try eql(hidden_source, try ctx.read(hidden_file));
+
+    try expect((try ctx.sessionFiles()).len == 0);
+    try eql(source.items, try ctx.read(archive));
 }
 
 fn stablePageText(entry: Json) ![]const u8 {
