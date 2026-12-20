@@ -82,7 +82,7 @@ jobs:
           build-users-group =
           max-jobs = 1
           builders =
-          keep-log = true
+          keep-build-log = true
           sandbox = true
           sandbox-fallback = false'
           unset NIX_PATH
@@ -154,16 +154,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          work="$NIX_PROOF_ROOT/smoke"
-          mkdir -p "$work/home" "$work/agent" "$work/cwd"
+          work="$(mktemp -d "$NIX_PROOF_ROOT/smoke.XXXXXX")"
+          mkdir "$work/home" "$work/agent" "$work/cwd"
           printf '%s\n' '[{"content":"Hello from the Pi Zig Nix profile."}]' > "$work/answers.json"
-          uid="$(id -u)"
-          gid="$(id -g)"
-          host_net="$(readlink /proc/self/ns/net)"
-          sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv \
-            --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs -- \
-            /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
-            /usr/bin/timeout 45s /bin/bash -s -- "$work" "$NIX_PROOF_ROOT/profile/bin/pi" "$uid" "$host_net" <<'SMOKE'
+          cat > "$work/probe.sh" <<'SMOKE'
           set -euo pipefail
           work="$1"
           pi="$2"
@@ -176,17 +170,40 @@ jobs:
           invoke() { /usr/bin/env -i HOME="$work/home" NO_COLOR=1 "$pi" "$@"; }
           args=(--agent-dir "$work/agent" --offline --no-approve --no-tools --no-session
                 --no-mcp --no-context-files --no-prompt-templates --no-skills --no-themes)
-          test "$(invoke --version)" = 'pi (pi-zig) coding agent 0.2.0'
+          invoke --version > "$work/version.out" 2> "$work/version.err"
+          printf '%s\n' 'pi (pi-zig) coding agent 0.2.0' | cmp -s - "$work/version.out"
+          test ! -s "$work/version.err"
           invoke "${args[@]}" --mock-script "$work/answers.json" -p 'Native Nix smoke fixture' \
             > "$work/positive.out" 2> "$work/positive.err"
           printf '%s\n' 'Hello from the Pi Zig Nix profile.' | cmp -s - "$work/positive.out"
           test ! -s "$work/positive.err"
-          printf '%s\n' 'NIX PASS nix-profile-scripted-offline'
           rc=0
           invoke "${args[@]}" -p 'Native Nix smoke fixture' \
             > "$work/refused.out" 2> "$work/refused.err" || rc=$?
           test "$rc" -eq 1
           test ! -s "$work/refused.out"
           printf '%s\n' 'pi: ExpectedMockScript' | cmp -s - "$work/refused.err"
-          printf '%s\n' 'NIX PASS nix-profile-offline-refuses-without-script'
+          printf '%s\n' "$rc" > "$work/refused.status"
+          printf '%s\n' 'isolated-unprivileged' > "$work/completed"
           SMOKE
+          uid="$(id -u)"
+          gid="$(id -g)"
+          host_net="$(readlink /proc/self/ns/net)"
+          sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv \
+            --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs -- \
+            /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
+            /usr/bin/timeout 45s /bin/bash "$work/probe.sh" "$work" \
+              "$NIX_PROOF_ROOT/profile/bin/pi" "$uid" "$host_net"
+          printf '%s\n' 'isolated-unprivileged' | cmp -s - "$work/completed"
+          printf '%s\n' 'pi (pi-zig) coding agent 0.2.0' | cmp -s - "$work/version.out"
+          test -f "$work/version.err"
+          test ! -s "$work/version.err"
+          printf '%s\n' 'Hello from the Pi Zig Nix profile.' | cmp -s - "$work/positive.out"
+          test -f "$work/positive.err"
+          test ! -s "$work/positive.err"
+          printf '%s\n' 'NIX PASS nix-profile-scripted-offline'
+          printf '%s\n' '1' | cmp -s - "$work/refused.status"
+          test -f "$work/refused.out"
+          test ! -s "$work/refused.out"
+          printf '%s\n' 'pi: ExpectedMockScript' | cmp -s - "$work/refused.err"
+          printf '%s\n' 'NIX PASS nix-profile-offline-refuses-without-script'
