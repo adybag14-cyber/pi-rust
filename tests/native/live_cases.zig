@@ -506,12 +506,124 @@ fn stopObservedRetry(ctx: *Case, abort_prompt: bool) !void {
 
 const LaterQueueOutcome = enum { recovered, cancel_retry, abort_prompt };
 
+const LaterQueueWait = enum {
+    setup,
+    start_ack,
+    first_update,
+    follow_up_ack,
+    pending_state,
+    retry_admission,
+    backoff_state,
+    refused_prompt_ack,
+    control_pair,
+    settlement,
+    quit_ack,
+    child_drain,
+    endpoint_finish,
+};
+
+const LaterQueueProgress = struct {
+    phase: LaterQueueWait = .setup,
+    ack_seen: bool = false,
+    early_settlement_seen: bool = false,
+    settlement_seen: bool = false,
+};
+
 fn observedLaterQueueRetry(ctx: *Case) !void {
-    for ([_]LaterQueueOutcome{ .recovered, .cancel_retry, .abort_prompt }) |outcome|
-        try runObservedLaterQueueRetry(ctx, outcome);
+    try expectLaterQueueControlOrders(ctx);
+    for ([_]LaterQueueOutcome{ .recovered, .cancel_retry, .abort_prompt }) |outcome| {
+        var progress: LaterQueueProgress = .{};
+        runObservedLaterQueueRetry(ctx, outcome, &progress) catch |err| {
+            if (err == error.Timeout) {
+                std.debug.print("later queue retry timeout: outcome={s} phase={s} ack_seen={} early_settlement_seen={} settlement_seen={}\n", .{
+                    @tagName(outcome),
+                    @tagName(progress.phase),
+                    progress.ack_seen,
+                    progress.early_settlement_seen,
+                    progress.settlement_seen,
+                });
+            }
+            return err;
+        };
+    }
 }
 
-fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome) !void {
+const LaterQueueControlPair = struct {
+    ack: ?Json = null,
+    settlement: ?Json = null,
+
+    fn complete(pair: *const LaterQueueControlPair) bool {
+        return pair.ack != null and pair.settlement != null;
+    }
+
+    fn observe(pair: *LaterQueueControlPair, row: Json, command: []const u8, ack_field: []const u8) !void {
+        const kind = try text(row, "type");
+        if (Case.eql(kind, "agent_settled")) {
+            try expect(pair.settlement == null);
+            pair.settlement = row;
+        } else if (Case.eql(kind, "response") and Case.eql(command, try text(row, "command"))) {
+            try expect(pair.ack == null);
+            try eql(command, try text(row, "id"));
+            try expect(try truth(try Case.data(row), ack_field));
+            pair.ack = row;
+        }
+    }
+};
+
+fn laterQueueControlPair(live: *Live, command: []const u8, ack_field: []const u8, progress: *LaterQueueProgress) !LaterQueueControlPair {
+    var pair: LaterQueueControlPair = .{};
+    while (!pair.complete()) {
+        const row = (try live.row()) orelse return if (pair.ack != null) error.ExpectedLiveEvent else error.ResponseMissing;
+        const had_settlement = pair.settlement != null;
+        try pair.observe(row, command, ack_field);
+        if (!had_settlement and pair.settlement != null) {
+            progress.early_settlement_seen = pair.ack == null;
+            progress.settlement_seen = true;
+        }
+        progress.ack_seen = pair.ack != null;
+    }
+    return pair;
+}
+
+fn expectLaterQueueControlOrders(ctx: *Case) !void {
+    const cases_to_check = [_]struct {
+        command: []const u8,
+        ack_field: []const u8,
+        ack: []const u8,
+        settlement: []const u8,
+    }{
+        .{
+            .command = "abort_retry",
+            .ack_field = "cancelled",
+            .ack = "{\"type\":\"response\",\"command\":\"abort_retry\",\"id\":\"abort_retry\",\"success\":true,\"data\":{\"cancelled\":true}}",
+            .settlement = "{\"type\":\"agent_settled\",\"aborted\":false,\"requestId\":\"queue-root\"}",
+        },
+        .{
+            .command = "abort",
+            .ack_field = "abortRequested",
+            .ack = "{\"type\":\"response\",\"command\":\"abort\",\"id\":\"abort\",\"success\":true,\"data\":{\"abortRequested\":true}}",
+            .settlement = "{\"type\":\"agent_settled\",\"aborted\":true,\"requestId\":\"queue-root\"}",
+        },
+    };
+    const in_between = try ctx.parse("{\"type\":\"auto_retry_end\",\"success\":false}");
+    for (cases_to_check) |spec| {
+        const ack = try ctx.parse(spec.ack);
+        const expected_settlement = try ctx.parse(spec.settlement);
+        for ([_][2]Json{ .{ ack, expected_settlement }, .{ expected_settlement, ack } }) |order| {
+            var pair: LaterQueueControlPair = .{};
+            try pair.observe(order[0], spec.command, spec.ack_field);
+            try expect(!pair.complete());
+            try pair.observe(in_between, spec.command, spec.ack_field);
+            try expect(!pair.complete());
+            try pair.observe(order[1], spec.command, spec.ack_field);
+            try expect(pair.complete());
+            try expect(Case.jsonEqual(ack, pair.ack.?));
+            try expect(Case.jsonEqual(expected_settlement, pair.settlement.?));
+        }
+    }
+}
+
+fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome, progress: *LaterQueueProgress) !void {
     const lead = "data: {\"choices\":[{\"delta\":{\"content\":\"owned first\"}}]}\n\n";
     const tail = "data: {\"choices\":[{\"delta\":{\"content\":\" answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     const queued = "data: {\"choices\":[{\"delta\":{\"content\":\"owned queued answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -531,46 +643,61 @@ fn runObservedLaterQueueRetry(ctx: *Case, outcome: LaterQueueOutcome) !void {
     });
     defer live.release();
     defer gate.release();
+    progress.phase = .start_ack;
     try live.send("{\"type\":\"prompt\",\"id\":\"queue-root\",\"message\":\"owned root input\",\"settleRequestId\":true}\n");
     try eql("started", try text(try Case.data(try response(&live, "prompt")), "disposition"));
+    progress.phase = .first_update;
     _ = try live.through("type", "message_update");
+    progress.phase = .follow_up_ack;
     try send(&live, "follow_up", ",\"message\":\"owned queued input\"");
     try eql("queued", try text(try Case.data(try response(&live, "follow_up")), "disposition"));
+    progress.phase = .pending_state;
     try send(&live, "get_state", null);
     const pending = try Case.data(try response(&live, "get_state"));
     try expect(try num(pending, "pendingMessageCount") == 1);
     try expect(!(try truth(pending, "isRetrying")));
     gate.release();
 
+    progress.phase = .retry_admission;
     const admission = try live.through("type", "auto_retry_start");
     try eql("ProviderRateLimited", try text(admission, "errorMessage"));
     try expect(try num(admission, "attempt") == 1);
-    if (outcome != .recovered) {
+    const settlement_row = if (outcome != .recovered) blk: {
+        progress.phase = .backoff_state;
         try send(&live, "get_state", null);
         const backoff = try Case.data(try response(&live, "get_state"));
         try expect(try num(backoff, "pendingMessageCount") == 0);
         try expect(try truth(backoff, "isRetrying"));
+        progress.phase = .refused_prompt_ack;
         try live.send("{\"type\":\"prompt\",\"id\":\"queue-refused\",\"message\":\"never send\",\"streamingBehavior\":\"steer\",\"settleRequestId\":true}\n");
         const refusal = try response(&live, "prompt");
         try eql("queue-refused", try text(refusal, "id"));
         try eql("SettlementRequiresStartedPrompt", try text(refusal, "error"));
         const cancel = if (outcome == .abort_prompt) "abort" else "abort_retry";
+        progress.phase = .control_pair;
         try send(&live, cancel, null);
-        const canceled = try Case.data(try response(&live, cancel));
-        try expect(try truth(canceled, if (outcome == .abort_prompt) "abortRequested" else "cancelled"));
-    }
-    const settlement_row = try live.through("type", "agent_settled");
+        const ack_field = if (outcome == .abort_prompt) "abortRequested" else "cancelled";
+        const pair = try laterQueueControlPair(&live, cancel, ack_field, progress);
+        break :blk pair.settlement.?;
+    } else blk: {
+        progress.phase = .settlement;
+        break :blk try live.through("type", "agent_settled");
+    };
+    progress.settlement_seen = true;
     try eql("queue-root", try text(settlement_row, "requestId"));
     try expect((try truth(settlement_row, "aborted")) == (outcome == .abort_prompt));
     try expect(settlement_row == .object and settlement_row.object.count() == 3);
 
+    progress.phase = .quit_ack;
     try send(&live, "quit", null);
     _ = try response(&live, "quit");
+    progress.phase = .child_drain;
     const result = try live.finish();
     try expect(result.term == .exited and result.term.exited == 0);
     try eql("", result.stderr);
     try expect(!gate.expired.load(.acquire));
 
+    progress.phase = .endpoint_finish;
     const requests = try endpoint.finish();
     try expect(requests.len == @as(usize, if (outcome == .recovered) 3 else 2));
     const request_messages = try field(requests[1].body, "messages");
