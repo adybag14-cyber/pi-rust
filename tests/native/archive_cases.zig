@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append", cursors },
     .{ "test_read_only_legacy_pi_session_migrations", legacy },
     .{ "test_explicit_archive_migration_validates_references_before_publishing", migrateReferences },
+    .{ "test_archive_migration_json_reports_only_validated_version_and_count", migrationJsonValidation },
     .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
     .{ "test_importing_context_edits_and_compaction_keeps_accounting_but_resets_measurements", barrierUsage },
     .{ "test_native_model_usage_matches_repl_and_rpc_after_compaction", compactedUsage },
@@ -148,6 +149,41 @@ fn cursors(ctx: *Case) !void {
         try expect(!(try ctx.exists("bad.html")));
     }
     try eql(source, try ctx.read("rows.jsonl"));
+}
+
+fn migrationJsonValidation(ctx: *Case) !void {
+    const valid =
+        \\{"type":"session","version":2,"id":"private-fixture-id","cwd":"/fictional-location"}
+        \\{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"private sample text"}}
+        \\{"type":"message","id":"second","parentId":"first","message":{"role":"user","content":"unprinted continuation"}}
+        \\
+    ;
+    try ctx.write("validation-source.jsonl", valid);
+
+    const plain = try ctx.pi(&.{ "--migrate-session", "validation-source.jsonl" }, .{ .mock = false });
+    try has(plain.stdout, "Pi session v2 -> v3: 2 entries; validated");
+
+    const checked = try ctx.pi(&.{ "--migrate-session", "validation-source.jsonl", "--mode", "json" }, .{ .mock = false });
+    try eql("{\"scope\":\"session-migration-validation\",\"sourceVersion\":2,\"targetVersion\":3,\"entries\":2}\n", checked.stdout);
+    try eql("", checked.stderr);
+    try eql(valid, try ctx.read("validation-source.jsonl"));
+
+    const invalid = valid ++ "{\"type\":\"message\",\"id\":\"first\",\"parentId\":\"second\",\"message\":{\"role\":\"user\",\"content\":\"duplicate reference\"}}\n";
+    try ctx.write("validation-invalid.jsonl", invalid);
+    const rejected = try ctx.pi(&.{ "--migrate-session", "validation-invalid.jsonl", "--mode", "json" }, .{ .mock = false, .success = false });
+    try eql("", rejected.stdout);
+    try has(rejected.stderr, "InvalidSession");
+    try not(rejected.stderr, "private sample text");
+    try eql(invalid, try ctx.read("validation-invalid.jsonl"));
+
+    const mixed = try ctx.pi(
+        &.{ "--migrate-session", "validation-source.jsonl", "--mode", "json", "--write", "blocked.jsonl" },
+        .{ .mock = false, .success = false },
+    );
+    try eql("", mixed.stdout);
+    try has(mixed.stderr, "ExpectedMigrationArguments");
+    try expect(!(try ctx.exists("blocked.jsonl")));
+    try expect(!(try ctx.exists("sessions")));
 }
 
 fn migrateReferences(ctx: *Case) !void {

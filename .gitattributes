@@ -43,6 +43,7 @@ tests/native/stream_cases.zig text eol=lf
 # Preserve exact source bytes for selected archive validation.
 src/coding_agent/pi_archive.zig text eol=lf
 tests/native/export_cases.zig text eol=lf
+tests/native/archive_cases.zig text eol=lf
 tests/native/persist_cases.zig text eol=lf
 
 # Preserve exact source for the scoped SDK forecast checks.
