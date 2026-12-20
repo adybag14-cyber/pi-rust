@@ -1848,6 +1848,32 @@ pub const SessionList = struct {
     allocator: Allocator,
     entries: []const agent.session.SessionInfo,
 
+    const session_literal = @import("agent/session_literal.zig");
+
+    const HeaderMatch = union(enum) {
+        exact: SessionHeaderSelector,
+        literal_title: *const session_literal.Query,
+
+        fn admits(self: HeaderMatch, row: *const agent.session.SessionInfo) bool {
+            switch (self) {
+                .exact => |selector| {
+                    const matched = switch (selector) {
+                        .exact_id => |id| std.mem.eql(u8, id, row.id),
+                        .exact_title => |title| std.mem.eql(u8, title, row.name),
+                    };
+                    if (!matched) return false;
+                    agent.session.validateSessionId(row.id) catch return false;
+                    return true;
+                },
+                .literal_title => |query| {
+                    agent.session.validateSessionId(row.id) catch return false;
+                    if (!agent.session.validLabel(row.name)) return false;
+                    return (query.first(row.name) catch return false) != null;
+                },
+            }
+        }
+    };
+
     /// Select copied metadata from this already-owned snapshot. Never opens
     /// a session or returns a path/body. Match is exact and case-sensitive.
     /// Completion reports an omitted match or unexamined snapshot tail.
@@ -1857,7 +1883,22 @@ pub const SessionList = struct {
             .exact_id => |id| try agent.session.validateSessionId(id),
             .exact_title => |title| if (!agent.session.validLabel(title)) return error.InvalidSessionHeaderQuery,
         }
+        return self.selectMatchedHeaders(allocator, .{ .exact = selector }, limit);
+    }
 
+    /// Literal substring of an admitted title in this already-owned snapshot.
+    /// Uses Unicode 17 lowercase without normalization, as in session search.
+    /// Never searches IDs, paths or message text, and never opens a session.
+    /// Returns independently owned ID/title copies in snapshot order.
+    /// Same 1 to 64 result bound, 4096-row scan cap and completion as selectHeaders.
+    pub fn searchHeadersByLiteralTitle(self: *const SessionList, allocator: Allocator, literal: []const u8, limit: usize) !SessionHeaderSelection {
+        if (limit == 0 or limit > max_snapshot_header_results) return error.InvalidSessionHeaderLimit;
+        if (!agent.session.validLabel(literal)) return error.InvalidSessionHeaderQuery;
+        const query = session_literal.Query.init(literal) catch return error.InvalidSessionHeaderQuery;
+        return self.selectMatchedHeaders(allocator, .{ .literal_title = &query }, limit);
+    }
+
+    fn selectMatchedHeaders(self: *const SessionList, allocator: Allocator, filter: HeaderMatch, limit: usize) !SessionHeaderSelection {
         var memory = std.heap.ArenaAllocator.init(allocator);
         errdefer memory.deinit();
         const a = memory.allocator();
@@ -1868,14 +1909,9 @@ pub const SessionList = struct {
         else
             .complete;
 
-        for (self.entries[0..@min(self.entries.len, max_snapshot_header_scan)]) |row| {
+        for (self.entries[0..@min(self.entries.len, max_snapshot_header_scan)]) |*row| {
             inspected += 1;
-            const matched = switch (selector) {
-                .exact_id => |id| std.mem.eql(u8, id, row.id),
-                .exact_title => |title| std.mem.eql(u8, title, row.name),
-            };
-            if (!matched) continue;
-            agent.session.validateSessionId(row.id) catch continue;
+            if (!filter.admits(row)) continue;
             if (matches.items.len == limit) {
                 completion = .result_limit;
                 break;
@@ -6188,6 +6224,107 @@ test "SDK selects owned path-free saved headers and reports bounded incomplete s
     try t.expectEqual(@as(usize, 0), incomplete.entries.len);
     try t.expectEqual(max_snapshot_header_scan, incomplete.inspected);
     try t.expectEqual(.scan_limit, incomplete.completion);
+}
+
+test "SDK literal saved title search copies only admitted Unicode headers in snapshot order" {
+    const t = std.testing;
+    const a = t.allocator;
+    var first_id = "z-tied".*;
+    var first_title = "Lead CAFÉ [1].".*;
+    const title_rows = [_]agent.session.SessionInfo{
+        .{ .path = "/fiction/CAFÉ [1].", .id = "path-only", .name = "not a match" },
+        .{ .path = "/fiction/body", .id = "body-only", .name = "not a match", .first_message = "CAFÉ [1]." },
+        .{ .path = "/fiction/first", .id = &first_id, .name = &first_title },
+        .{ .path = "/fiction/bad-id", .id = "bad/id", .name = "CAFÉ [1]." },
+        .{ .path = "/fiction/hidden", .id = "hidden-title", .name = "\u{202e}CAFÉ [1]." },
+        .{ .path = "/fiction/invalid", .id = "invalid-title", .name = "CAFÉ [1].\xff" },
+        .{ .path = "/fiction/regex", .id = "regex-decoy", .name = "CAFÉ 1x" },
+        .{ .path = "/fiction/decomposed", .id = "decomposed", .name = "CAFE\u{0301} [1]." },
+        .{ .path = "/fiction/second", .id = "a-tied", .name = "Lead CAFÉ [1]." },
+        .{ .path = "/fiction/untitled", .id = "untitled", .name = "" },
+    };
+    const snapshot: SessionList = .{ .allocator = a, .entries = &title_rows };
+    try t.expect(!@hasField(SelectedSessionHeader, "path"));
+    try t.expect(!@hasField(SelectedSessionHeader, "first_message"));
+
+    var limited = try snapshot.searchHeadersByLiteralTitle(a, "café [1].", 1);
+    defer limited.deinit();
+    try t.expectEqual(@as(usize, 1), limited.entries.len);
+    try t.expectEqual(@as(usize, 9), limited.inspected);
+    try t.expectEqual(.result_limit, limited.completion);
+
+    var matched = try snapshot.searchHeadersByLiteralTitle(a, "café [1].", 64);
+    defer matched.deinit();
+    try t.expectEqual(@as(usize, 2), matched.entries.len);
+    try t.expectEqual(@as(usize, title_rows.len), matched.inspected);
+    try t.expectEqual(.complete, matched.completion);
+    @memset(&first_id, 'x');
+    @memset(&first_title, 'x');
+    try t.expectEqualStrings("z-tied", limited.entries[0].id);
+    try t.expectEqualStrings("Lead CAFÉ [1].", limited.entries[0].title.?);
+    try t.expectEqualStrings("z-tied", matched.entries[0].id);
+    try t.expectEqualStrings("Lead CAFÉ [1].", matched.entries[0].title.?);
+    try t.expectEqualStrings("a-tied", matched.entries[1].id);
+    try t.expectEqualStrings("Lead CAFÉ [1].", matched.entries[1].title.?);
+}
+
+test "SDK literal saved title search preserves header caps and allocation rollback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const title_rows = try a.alloc(agent.session.SessionInfo, max_snapshot_header_scan + 1);
+    defer a.free(title_rows);
+    for (title_rows) |*header| header.* = .{ .path = "/fiction/never-open", .id = "in-bound", .name = "different" };
+    title_rows[title_rows.len - 1].id = "outside-scan";
+    title_rows[title_rows.len - 1].name = "Literal red";
+    const snapshot: SessionList = .{ .allocator = a, .entries = title_rows };
+
+    const oversized_literal = [_]u8{'x'} ** 257;
+    var refuse_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const refuse_allocator = refuse_allocation.allocator();
+    try t.expectError(error.InvalidSessionHeaderLimit, snapshot.searchHeadersByLiteralTitle(refuse_allocator, "", 0));
+    try t.expectError(error.InvalidSessionHeaderLimit, snapshot.searchHeadersByLiteralTitle(refuse_allocator, "Literal red", 65));
+    for ([_][]const u8{ "", "   ", "\x1b", "\xff", &oversized_literal }) |query| {
+        try t.expectError(error.InvalidSessionHeaderQuery, snapshot.searchHeadersByLiteralTitle(refuse_allocator, query, 1));
+    }
+    try t.expect(!refuse_allocation.has_induced_failure);
+
+    var no_hits = try snapshot.searchHeadersByLiteralTitle(a, "LITERAL red", 64);
+    defer no_hits.deinit();
+    try t.expectEqual(@as(usize, 0), no_hits.entries.len);
+    try t.expectEqual(@as(usize, 4096), no_hits.inspected);
+    try t.expectEqual(.scan_limit, no_hits.completion);
+
+    for (title_rows[0..64]) |*header| header.name = "Literal red";
+    var exact_fit = try snapshot.searchHeadersByLiteralTitle(a, "LITERAL red", 64);
+    defer exact_fit.deinit();
+    try t.expectEqual(@as(usize, 64), exact_fit.entries.len);
+    try t.expectEqual(@as(usize, 4096), exact_fit.inspected);
+    try t.expectEqual(.scan_limit, exact_fit.completion);
+
+    title_rows[64].name = "Literal red";
+    var result_cap = try snapshot.searchHeadersByLiteralTitle(a, "LITERAL red", 64);
+    defer result_cap.deinit();
+    try t.expectEqual(@as(usize, 64), result_cap.entries.len);
+    try t.expectEqual(@as(usize, 65), result_cap.inspected);
+    try t.expectEqual(.result_limit, result_cap.completion);
+
+    const fault_window: SessionList = .{ .allocator = a, .entries = title_rows[0..64] };
+    const TitleSelectionFault = struct {
+        fn copy(result_allocator: Allocator, admitted: *const SessionList) !void {
+            var owned = try admitted.searchHeadersByLiteralTitle(result_allocator, "LITERAL red", 64);
+            defer owned.deinit();
+            try t.expectEqual(@as(usize, 64), owned.entries.len);
+            try t.expectEqual(@as(usize, 64), owned.inspected);
+            try t.expectEqual(.complete, owned.completion);
+            try t.expectEqualStrings("in-bound", owned.entries[0].id);
+            try t.expectEqualStrings("Literal red", owned.entries[63].title.?);
+        }
+    };
+    try t.checkAllAllocationFailures(a, TitleSelectionFault.copy, .{&fault_window});
+    try t.expectEqualStrings("in-bound", title_rows[0].id);
+    try t.expectEqualStrings("Literal red", title_rows[63].name);
+    try t.expectEqualStrings("outside-scan", title_rows[4096].id);
+    try TitleSelectionFault.copy(a, &fault_window);
 }
 
 test "SDK cancels exactly one retry, never broadens permission and recovers in the same history" {
