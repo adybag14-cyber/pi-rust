@@ -247,16 +247,16 @@ fn exposureView(ctx: *Case) !void {
     try request(ctx, "original-exposure.json", base);
     const url = try addMcp(ctx, base);
     try ctx.write("selected-exposure.json", try std.mem.concat(ctx.a, u8, &.{
-        "{\"mcpServers\":{\"demo\":{\"url\":\"", url,
-        "\",\"description\":\"CONFIG_MARKER\",\"exposure\":\"deferred\",\"toolExposure\":",
-        "{\"read*\":\"direct\",\"read.*\":\"hidden\",\"read.data\":\"deferred\",\"hide*\":\"hidden\",\"say\":\"codemode-deferred\"}},",
-        "\"unselected\":{\"url\":\"", url, "\",\"exposure\":\"IGNORED_INVALID_MODE\"}}}",
+        "{\"mcpServers\":{\"demo\":{\"url\":\"",                                            url,
+        "\",\"description\":\"CONFIG_MARKER\",\"exposure\":\"deferred\",\"toolExposure\":", "{\"read*\":\"direct\",\"read.*\":\"hidden\",\"read.data\":\"deferred\",\"hide*\":\"hidden\",\"say\":\"codemode-deferred\"}},",
+        "\"unselected\":{\"url\":\"",                                                       url,
+        "\",\"exposure\":\"IGNORED_INVALID_MODE\"}}}",
     }));
     try ctx.env.put("PI_API_KEY", "NO_EXPOSURE_AUTH");
     const original = try ctx.pi(&.{ "mcp", "list", "--config", "original-exposure.json", "--probe", "demo", "--port", port, "--json" }, .{ .mock = false });
     try eql("", original.stderr);
     try eql(try std.mem.concat(ctx.a, u8, &.{
-        "{\"name\":\"demo\",\"port\":", port, ",\"protocolVersion\":\"2025-11-25\",",
+        "{\"name\":\"demo\",\"port\":",                                                port, ",\"protocolVersion\":\"2025-11-25\",",
         "\"tools\":[\"read.data\",\"read.note\",\"hide.entry\",\"say\",\"other\"]}\n",
     }), original.stdout);
     const common = [_][]const u8{ "mcp", "list", "--config", "selected-exposure.json", "--probe", "demo", "--port", port, "--tool-exposure" };
