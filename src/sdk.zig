@@ -382,10 +382,21 @@ pub const NativeExtension = struct {
     /// Requires an explicit v2 session-transitions interest. This callback sees
     /// completed structural changes only and cannot veto or amend a session.
     observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void = null,
+    /// Requires the v2 session-preflight interest. This trusted synchronous
+    /// callback receives only its supplied host context and an operation kind.
+    /// It may refuse, not amend or start a transition. Do not reenter the SDK.
+    before_session_transition: ?*const fn (?*anyopaque, NativeSessionOperation) NativeSessionDecision = null,
     /// Requires the v2 read-execution interest. This synchronous callback
     /// cannot grant a read; keep context alive and do not reenter the session.
     observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void = null,
 };
+
+/// The preflight subset is limited to selected-entry forks and changed
+/// planned tree navigation. This is not another way to authorize either.
+pub const NativeSessionOperation = enum { fork, tree };
+
+/// Permit only continues the original validation and Store transaction.
+pub const NativeSessionDecision = enum { permit, refuse };
 
 /// Redacted summary of a prompt that entered the engine. No error details,
 /// session state, message content or extension privileges are provided.
@@ -449,7 +460,7 @@ pub const NativeLifecycleEvent = struct {
     kind: enum { session_start, shutdown },
 };
 
-const NativeInterest = enum { lifecycle, prompt_outcomes, prompt_activity, session_transitions, read_execution };
+const NativeInterest = enum { lifecycle, prompt_outcomes, prompt_activity, session_transitions, read_execution, session_preflight };
 const NativeInterests = std.enums.EnumSet(NativeInterest);
 
 fn nativeInterestName(name: []const u8) ?NativeInterest {
@@ -458,6 +469,7 @@ fn nativeInterestName(name: []const u8) ?NativeInterest {
     if (std.mem.eql(u8, name, "prompt-activity")) return .prompt_activity;
     if (std.mem.eql(u8, name, "session-transitions")) return .session_transitions;
     if (std.mem.eql(u8, name, "read-execution")) return .read_execution;
+    if (std.mem.eql(u8, name, "session-preflight")) return .session_preflight;
     return null;
 }
 
@@ -477,8 +489,19 @@ fn manifestInterests(decoded: std.json.Value, version: i64) !NativeInterests {
         },
         2 => {
             const interests = decoded.object.get("capabilities") orelse return error.InvalidNativeExtensionManifest;
-            if (interests != .array or interests.array.items.len == 0 or interests.array.items.len > std.meta.fields(NativeInterest).len)
+            const maximum = std.meta.fields(NativeInterest).len;
+            if (interests != .array or interests.array.items.len == 0 or interests.array.items.len > maximum)
                 return error.InvalidNativeExtensionManifest;
+            if (interests.array.items.len == maximum) {
+                // Preserve the old length refusal unless the caller opted into the new interest.
+                const requested = blk: {
+                    for (interests.array.items) |item| {
+                        if (item == .string and std.mem.eql(u8, item.string, "session-preflight")) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (!requested) return error.InvalidNativeExtensionManifest;
+            }
             for (interests.array.items) |item| {
                 if (item != .string) return error.InvalidNativeExtensionManifest;
                 const key = nativeInterestName(item.string) orelse return error.NativeExtensionNotAuthorized;
@@ -501,6 +524,7 @@ const NativeExtensionLease = struct {
     observe_activity: ?*const fn (?*anyopaque, NativePromptActivity) void,
     observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void,
     observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void,
+    before_session_transition: ?*const fn (?*anyopaque, NativeSessionOperation) NativeSessionDecision,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -519,7 +543,8 @@ const NativeExtensionLease = struct {
         if (flags.contains(.prompt_outcomes) != (extension.observe_prompt != null) or
             flags.contains(.prompt_activity) != (extension.observe_activity != null) or
             flags.contains(.session_transitions) != (extension.observe_session != null) or
-            flags.contains(.read_execution) != (extension.observe_read_execution != null))
+            flags.contains(.read_execution) != (extension.observe_read_execution != null) or
+            flags.contains(.session_preflight) != (extension.before_session_transition != null))
             return error.NativeExtensionNotAuthorized;
         return .{
             .id = try a.dupe(u8, extension.id),
@@ -529,6 +554,7 @@ const NativeExtensionLease = struct {
             .observe_activity = extension.observe_activity,
             .observe_session = extension.observe_session,
             .observe_read_execution = extension.observe_read_execution,
+            .before_session_transition = extension.before_session_transition,
         };
     }
 
@@ -2330,6 +2356,33 @@ pub const AgentSession = struct {
         try self.store.commitProjection(self.io, staged);
     }
 
+    const NativePreflight = union(enum) {
+        fork_before: ?[]const u8,
+        fork_branch,
+        tree,
+    };
+
+    fn checkNativeSessionPreflight(self: *AgentSession, preflight: NativePreflight) !void {
+        const extension = self.native_extension orelse return;
+        const callback = extension.before_session_transition orelse return;
+        if (self.running or self.queue.busy()) return error.AgentBusy;
+        const operation: NativeSessionOperation = switch (preflight) {
+            .fork_before => |parent| blk: {
+                // The legacy Store checks this immediate anchor on entry.
+                // Do not report an invalid candidate to the preflight.
+                if (parent) |id| if (!self.store.session.index.contains(id)) return error.UnknownEntry;
+                break :blk .fork;
+            },
+            .fork_branch => .fork,
+            .tree => .tree,
+        };
+        // Use the same callback fence and cleanup as the native observer.
+        // The queue stays inactive, so this cannot admit a new prompt draft.
+        self.running = true;
+        defer self.finishDelivery();
+        if (callback(extension.context, operation) == .refuse) return error.NativeSessionTransitionRefused;
+    }
+
     fn observeCommitted(self: *AgentSession, change: NativeSessionChange) void {
         switch (change) {
             .created, .cloned, .forked, .switched, .imported, .compacted, .tree_moved => self.history_selection_stamp = null,
@@ -2672,8 +2725,8 @@ pub const AgentSession = struct {
 
     /// Recompute the plan and persist the new branch position. A user
     /// or custom target becomes an unsent draft, *not* model input.
-    /// No model call or branch summary. Only an explicitly declared trusted
-    /// after-commit observer can see a structural tree-moved marker.
+    /// No model call or branch summary. An explicitly declared host may veto
+    /// a changed selection; the separate tree-moved marker follows commit.
     pub fn navigateTree(self: *AgentSession, allocator: Allocator, entry_id: []const u8) !TreeNavigation {
         var move = try self.previewTreeNavigation(allocator, entry_id);
         errdefer move.deinit();
@@ -2682,15 +2735,14 @@ pub const AgentSession = struct {
     }
 
     fn applyTreeNavigation(self: *AgentSession, move: *const TreeNavigation) !void {
-        const changed = if (move.new_leaf) |next| blk: {
-            const different = if (move.previous_leaf) |old| !std.mem.eql(u8, old, next) else true;
-            if (move.editor_text == null and !different) return;
+        const changed = !TreeNavigation.sameOptionalText(move.previous_leaf, move.new_leaf);
+        if (changed) try self.checkNativeSessionPreflight(.tree);
+        if (move.new_leaf) |next| {
+            if (move.editor_text == null and !changed) return;
             try self.store.selectLeaf(self.io, next);
-            break :blk different;
-        } else blk: {
+        } else {
             try self.store.resetLeaf(self.io);
-            break :blk move.previous_leaf != null;
-        };
+        }
         if (changed) self.observeCommitted(.tree_moved);
     }
 
@@ -2732,16 +2784,19 @@ pub const AgentSession = struct {
             .empty_root => .{ .tip = null, .destination = .{ .branch = null }, .event = .forked },
         };
         try boundBranchCopy(&self.store.session, plan.tip);
+        if (selection == .inclusive_entry) try self.checkNativeSessionPreflight(.fork_branch);
         try self.store.switchTo(self.io, plan.destination);
         self.observeCommitted(plan.event);
     }
 
     /// Copy ancestors up to (but not including) the selected user message.
     /// Return its literal text for review. Free with allocator. Nothing is sent.
+    /// An opted-in host may veto before the draft is copied or the Store runs.
     pub fn forkBefore(self: *AgentSession, allocator: Allocator, entry_id: []const u8) ![]u8 {
         try self.ensureSwitchable();
         const entry = self.store.session.entry(entry_id) orelse return error.UnknownEntry;
         if (entry.kind == .summary or !std.mem.eql(u8, entry.role, "user")) return error.NotUserMessage;
+        try self.checkNativeSessionPreflight(.{ .fork_before = entry.parent_id });
         const draft = try allocator.dupe(u8, entry.content);
         errdefer allocator.free(draft);
         try self.store.switchTo(self.io, .{ .branch = entry.parent_id });
@@ -9447,4 +9502,289 @@ test "SDK reopens and switches recorded prices without repricing or duplicating 
     try t.expect(unpriced.cost == .null and unpriced.costBasis == .unknown and unpriced.costRecords == 0);
     try t.expectEqual(@as(usize, 0), unused.index);
     try t.expectEqual(@as(usize, 2), scripted.index);
+}
+
+test "SDK native session preflight pairs exact v2 interest with an explicit callback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const PreflightManifestWitness = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+        calls: usize = 0,
+
+        fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .session_start => self.starts += 1,
+                .shutdown => self.stops += 1,
+            }
+        }
+
+        fn before(raw: ?*anyopaque, _: NativeSessionOperation) NativeSessionDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return .refuse;
+        }
+    };
+    const literal = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\"]}";
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var witness: PreflightManifestWitness = .{};
+    var options: Options = .{
+        .client = mock.client(),
+        .native_extension = .{
+            .id = "preflight.fixture",
+            .manifest = literal,
+            .context = &witness,
+            .receive = PreflightManifestWitness.receive,
+        },
+    };
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, options));
+    options.native_extension.?.before_session_transition = PreflightManifestWitness.before;
+    options.native_extension.?.manifest = "{\"id\":\"preflight.fixture\",\"version\":1,\"capability\":\"lifecycle\"}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\"]}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"session-preflight\"]}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-Preflight\"]}";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\",\"session-preflight\"]}";
+    try t.expectError(error.InvalidNativeExtensionManifest, createAgentSession(a, t.io, options));
+    options.native_extension.?.manifest = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"prompt-outcomes\",\"prompt-activity\",\"session-transitions\",\"read-execution\",\"unknown\"]}";
+    try t.expectError(error.InvalidNativeExtensionManifest, createAgentSession(a, t.io, options));
+    try t.expectEqualDeep(PreflightManifestWitness{}, witness);
+
+    options.native_extension.?.manifest = literal;
+    {
+        var owner = try createAgentSession(a, t.io, options);
+        defer owner.deinit();
+        try t.expectEqualDeep(PreflightManifestWitness{ .starts = 1 }, witness);
+        try t.expect(try owner.detachNativeExtension());
+        try t.expect(!(try owner.detachNativeExtension()));
+    }
+    try t.expectEqualDeep(PreflightManifestWitness{ .starts = 1, .stops = 1 }, witness);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "SDK native session preflight vetoes only validated fork and changed tree commits without admitting work" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mark = enum { before_fork, before_tree, forked, tree_moved, cloned };
+    const NativePreflightWitness = struct {
+        owner: *AgentSession = undefined,
+        trace: [16]Mark = undefined,
+        count: usize = 0,
+        decision: NativeSessionDecision = .refuse,
+        leaf: ?[]const u8 = null,
+        stamp: ?HistorySelectionStamp = null,
+        clean: bool = true,
+
+        fn receive(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn mark(self: *@This(), event: Mark) void {
+            if (self.count == self.trace.len) {
+                self.clean = false;
+                return;
+            }
+            self.trace[self.count] = event;
+            self.count += 1;
+        }
+
+        fn before(raw: ?*anyopaque, operation: NativeSessionOperation) NativeSessionDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const owner = self.owner;
+            self.mark(switch (operation) {
+                .fork => .before_fork,
+                .tree => .before_tree,
+            });
+            if (!owner.running or owner.queue.busy() or owner.pending() != 0 or
+                owner.history_selection_stamp != self.stamp or
+                !TreeNavigation.sameOptionalText(owner.store.session.lastEntryId(), self.leaf))
+            {
+                self.clean = false;
+                return .refuse;
+            }
+            t.expectError(error.AgentBusy, owner.copyBranch(.{ .inclusive_entry = "m1" })) catch {
+                self.clean = false;
+            };
+            t.expectError(error.AgentBusy, owner.detachNativeExtension()) catch {
+                self.clean = false;
+            };
+            t.expectError(error.AgentBusy, owner.clearQueue()) catch {
+                self.clean = false;
+            };
+            t.expectError(error.TurnAlreadyFinished, owner.followUp("not admitted")) catch {
+                self.clean = false;
+            };
+            if (owner.abort()) self.clean = false;
+            if (owner.prompt("not started", null)) |value| {
+                var unexpected = value;
+                unexpected.deinit(owner.gpa);
+                self.clean = false;
+            } else |reason| {
+                if (reason != error.AgentBusy) self.clean = false;
+            }
+            return self.decision;
+        }
+
+        fn after(raw: ?*anyopaque, change: NativeSessionChange) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.owner.history_selection_stamp != null or !self.owner.running) self.clean = false;
+            self.mark(switch (change) {
+                .forked => .forked,
+                .tree_moved => .tree_moved,
+                .cloned => .cloned,
+                else => {
+                    self.clean = false;
+                    return;
+                },
+            });
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var witness: NativePreflightWitness = .{};
+    var owner = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .native_extension = .{
+            .id = "preflight.fixture",
+            .manifest = "{\"id\":\"preflight.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\",\"session-transitions\"]}",
+            .context = &witness,
+            .receive = NativePreflightWitness.receive,
+            .observe_session = NativePreflightWitness.after,
+            .before_session_transition = NativePreflightWitness.before,
+        },
+    });
+    defer owner.deinit();
+    witness.owner = &owner;
+    const stored = &owner.store.session;
+    _ = try stored.appendMessage(null, "user", "shared fixture", null, null);
+    _ = try stored.appendMessage("m1", "assistant", "left fixture", null, null);
+    _ = try stored.appendMessage("m1", "assistant", "right fixture", null, null);
+    _ = try stored.appendMessage("m2", "user", "local fixture draft", null, null);
+    // The old low-level selectLeaf is deliberately not the planned tree hook.
+    try owner.selectLeaf("m2");
+    try t.expectEqualSlices(Mark, &.{.tree_moved}, witness.trace[0..witness.count]);
+    witness.count = 0;
+    witness.leaf = "m2";
+    const initial = try owner.checkpointActiveHistory();
+    witness.stamp = initial.stamp;
+
+    try t.expectError(error.UnknownEntry, owner.forkBefore(a, "missing"));
+    try t.expectError(error.NotUserMessage, owner.forkBefore(a, "m2"));
+    try t.expectError(error.UnknownEntry, owner.copyBranch(.{ .inclusive_entry = "missing" }));
+    try t.expectError(error.UnknownEntry, owner.navigateTree(a, "missing"));
+    var preview = try owner.previewTreeNavigation(a, "m3");
+    defer preview.deinit();
+    var prepared = try owner.prepareTreeNavigation(a, "m3");
+    defer prepared.deinit();
+    try t.expect(preview.matchesReview(&prepared.preview));
+    var unchanged = try owner.prepareTreeNavigation(a, "m2");
+    defer unchanged.deinit();
+    try owner.commitPreparedTreeNavigation(&unchanged);
+    {
+        var same_leaf_draft = try owner.navigateTree(a, "m4");
+        defer same_leaf_draft.deinit();
+        try t.expectEqualStrings("local fixture draft", same_leaf_draft.editor_text.?);
+        try t.expectEqualStrings("m2", same_leaf_draft.new_leaf.?);
+    }
+    {
+        const destination = prepared.preview.new_leaf;
+        prepared.preview.new_leaf = "m1";
+        defer prepared.preview.new_leaf = destination;
+        try t.expectError(error.StalePreparedTreeNavigation, owner.commitPreparedTreeNavigation(&prepared));
+    }
+    {
+        owner.running = true;
+        defer owner.running = false;
+        try t.expectError(error.AgentBusy, owner.commitPreparedTreeNavigation(&prepared));
+    }
+    {
+        owner.queue.begin(2);
+        defer owner.queue.finish();
+        try t.expectError(error.AgentBusy, owner.commitPreparedTreeNavigation(&prepared));
+        try owner.followUp("owned pending fixture");
+    }
+    try t.expectError(error.PendingMessages, owner.forkBefore(a, "m4"));
+    try t.expectError(error.PendingMessages, owner.commitPreparedTreeNavigation(&prepared));
+    try owner.clearQueue();
+    try t.expectEqual(@as(usize, 0), witness.count);
+
+    const original = try stored.toJsonl(a);
+    defer a.free(original);
+    const original_dirty = stored.dirty;
+    const idle_queue = owner.inspectPendingQueue(null).?;
+    var refuse_copy = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.NativeSessionTransitionRefused, owner.forkBefore(refuse_copy.allocator(), "m4"));
+    try t.expect(!refuse_copy.has_induced_failure);
+    try t.expectError(error.NativeSessionTransitionRefused, owner.copyBranch(.{ .inclusive_entry = "m2" }));
+    // The direct root move would otherwise return an editable user draft.
+    try t.expectError(error.NativeSessionTransitionRefused, owner.navigateTree(a, "m1"));
+    try t.expectError(error.NativeSessionTransitionRefused, owner.commitPreparedTreeNavigation(&prepared));
+    try t.expectEqualSlices(Mark, &.{ .before_fork, .before_fork, .before_tree, .before_tree }, witness.trace[0..witness.count]);
+
+    // A permit is not a success marker: the old caller allocation can fail.
+    witness.decision = .permit;
+    try t.expectError(error.OutOfMemory, owner.forkBefore(refuse_copy.allocator(), "m4"));
+    try t.expect(refuse_copy.has_induced_failure);
+    const after_refusal = try stored.toJsonl(a);
+    defer a.free(after_refusal);
+    try t.expectEqualStrings(original, after_refusal);
+    try t.expectEqual(original_dirty, stored.dirty);
+    try t.expectEqualDeep(initial, try owner.checkpointActiveHistory());
+    try t.expectEqualDeep(idle_queue, owner.inspectPendingQueue(null).?);
+    try t.expect(!owner.running and !owner.queue.busy());
+
+    try owner.commitPreparedTreeNavigation(&prepared);
+    try t.expectEqualStrings("m3", owner.store.session.lastEntryId().?);
+    try t.expectError(error.StalePreparedTreeNavigation, owner.commitPreparedTreeNavigation(&prepared));
+
+    witness.leaf = "m3";
+    witness.stamp = (try owner.checkpointActiveHistory()).stamp;
+    {
+        var to_root = try owner.navigateTree(a, "m1");
+        defer to_root.deinit();
+        try t.expect(to_root.new_leaf == null and owner.store.session.lastEntryId() == null);
+        try t.expectEqualStrings("shared fixture", to_root.editor_text.?);
+        try t.expectEqual(@as(usize, 4), try owner.getEntryCount());
+    }
+    witness.leaf = null;
+    witness.stamp = (try owner.checkpointActiveHistory()).stamp;
+    const draft = try owner.forkBefore(a, "m4");
+    defer a.free(draft);
+    try t.expectEqualStrings("local fixture draft", draft);
+    try t.expectEqualStrings("m2", owner.store.session.lastEntryId().?);
+    try t.expectEqual(@as(usize, 2), try owner.getEntryCount());
+
+    witness.leaf = "m2";
+    witness.stamp = (try owner.checkpointActiveHistory()).stamp;
+    try owner.copyBranch(.{ .inclusive_entry = "m1" });
+    try t.expectEqualStrings("m1", owner.store.session.lastEntryId().?);
+    witness.decision = .refuse;
+    try owner.cloneSession();
+    try owner.copyBranch(.active);
+    try owner.copyBranch(.empty_root);
+    try t.expect(owner.store.session.lastEntryId() == null);
+    try t.expectEqualSlices(Mark, &.{
+        .before_fork,
+        .before_fork,
+        .before_tree,
+        .before_tree,
+        .before_fork, // Permitted, then caller allocation failed.
+        .before_tree,
+        .tree_moved,
+        .before_tree,
+        .tree_moved,
+        .before_fork,
+        .forked,
+        .before_fork,
+        .forked,
+        .cloned,
+        .cloned,
+        .forked,
+    }, witness.trace[0..witness.count]);
+    try t.expect(witness.clean and !owner.running and !owner.queue.busy() and owner.store.path == null);
+    try t.expectEqualDeep(idle_queue, owner.inspectPendingQueue(null).?);
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
