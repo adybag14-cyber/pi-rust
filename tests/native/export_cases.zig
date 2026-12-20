@@ -735,9 +735,10 @@ fn cliArchiveStdinNamedFiles(ctx: *Case) !void {
     try eql("", oversized.stdout);
     try Case.expectLine(oversized.stderr, "pi: SessionTooLarge");
     for ([_][]const u8{
-        "not-jsonl.html", "not-html.jsonl", "extra-a.jsonl", "extra-b.jsonl",
-        "tree-out.jsonl", "migrate-out.jsonl", "strict-out.jsonl", "model-list.jsonl",
-        "session-out.html", "legacy-out.html", "no-html-opt-in.html", "missing-parent", "oversized.jsonl",
+        "not-jsonl.html",   "not-html.jsonl",    "extra-a.jsonl",       "extra-b.jsonl",
+        "tree-out.jsonl",   "migrate-out.jsonl", "strict-out.jsonl",    "model-list.jsonl",
+        "session-out.html", "legacy-out.html",   "no-html-opt-in.html", "missing-parent",
+        "oversized.jsonl",
     }) |path| try expect(!(try ctx.exists(path)));
     try eql(literal, try ctx.read("-"));
     try expect((try ctx.sessionFiles()).len == 0);
