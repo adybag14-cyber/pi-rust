@@ -1273,6 +1273,8 @@ pub const Session = struct {
     }
 
     pub const OriginalUsageEvidence = live_usage.Report;
+    pub const OriginalUsageReceiptKind = live_usage.ReceiptKind;
+    pub const OriginalUsageReconciliation = live_usage.Reconciliation;
     pub const OriginalUsageCursor = live_usage.Cursor;
     pub const max_original_import_rows = usage_evidence.max_entries;
 
@@ -1402,6 +1404,12 @@ pub const Session = struct {
 
     pub fn originalActiveUsageEvidence(self: *const Session) !OriginalUsageEvidence {
         return self.original_usage.report(try self.originalActiveCursor());
+    }
+
+    /// Split the exact same original active frontier used by the old report.
+    /// No history is reconstructed or read from persistent storage.
+    pub fn reconcileOriginalActiveUsage(self: *const Session, kind: OriginalUsageReceiptKind) !OriginalUsageReconciliation {
+        return self.original_usage.reconcile(try self.originalActiveCursor(), kind);
     }
 
     pub fn originalBranchUsageEvidence(self: *const Session, anchor: UsageBranchAnchor) !OriginalUsageEvidence {
