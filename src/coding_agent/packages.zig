@@ -80,8 +80,7 @@ pub fn configOptions(args: []const []const u8) !ConfigOptions {
         } else if (eq(arg, "--resource")) {
             i += 1;
             if (i >= args.len or resource_path != null) return error.InvalidPackageArguments;
-            try validateResourceKey(args[i]);
-            resource_path = args[i];
+            resource_path = try configResourceKey(args[i]);
         } else if (eq(arg, "--enable") or eq(arg, "--disable")) {
             i += 1;
             if (i >= args.len or change != null) return error.InvalidPackageArguments;
@@ -216,6 +215,13 @@ fn validateResourceKey(path: []const u8) !void {
         if (part.len == 0 or eq(part, ".") or eq(part, "..") or part[0] == ' ' or part[part.len - 1] == ' ' or part[part.len - 1] == '.')
             return error.InvalidPackageResourcePath;
     }
+}
+
+// A single portable "./" marker is spelling only, never a path lookup.
+fn configResourceKey(spelling: []const u8) ![]const u8 {
+    const key = if (std.mem.startsWith(u8, spelling, "./")) spelling[2..] else spelling;
+    try validateResourceKey(key);
+    return key;
 }
 
 fn resourceSep(c: u8) bool {
@@ -1620,13 +1626,13 @@ pub fn listResourceFilesInCategory(a: Allocator, io: Io, agent_dir: []const u8, 
 
 /// Only an explicit file from the selected manifest category is eligible.
 fn changeExcludedFile(a: Allocator, io: Io, pkg: *Package, change: ConfigChange, spelling: []const u8) !bool {
-    try validateResourceKey(spelling);
+    const normalized_spelling = try configResourceKey(spelling);
     const prefer_skills = change.category == .skills;
     const info = try manifestForRegisteredConfig(a, io, pkg.*, prefer_skills, !prefer_skills);
     const relative = for (if (prefer_skills) info.skills else info.prompts) |item| {
         if (!item.file) continue;
         const path = resourceRelative(pkg.path, item.path) orelse return error.UnsafeResourcePath;
-        if (sameResourcePath(path, spelling)) break path;
+        if (sameResourcePath(path, normalized_spelling)) break path;
     } else return error.PackageResourceNotDeclared;
     const current = pkg.exclusions(change.category);
     var next: std.ArrayList([]const u8) = .empty;
@@ -1830,6 +1836,12 @@ test "package config parses only named category operations" {
     try t.expect(selected.local and selected.inspect_category.? == .skills and selected.change == null);
     try t.expectError(error.InvalidPackageArguments, configOptions(&.{ "exact", "--category", "skills" }));
     try t.expectError(error.MissingPackageName, configOptions(&.{ "--resources", "--category", "prompts" }));
+
+    const alias = try configOptions(&.{ "exact", "--disable", "prompts", "--resource", "./prompts/check.md" });
+    try t.expectEqualStrings("prompts/check.md", alias.change.?.resource.?);
+    for ([_][]const u8{ "././prompts/check.md", "./../check.md", "./prompts//check.md", ".\\prompts\\check.md" }) |invalid|
+        try t.expectError(error.InvalidPackageResourcePath, configOptions(&.{ "exact", "--disable", "prompts", "--resource", invalid }));
+    try t.expectError(error.InvalidPackageResourcePath, validateResourceKey("./prompts/check.md"));
 }
 
 test "registered package config binds the manifest name before member probes" {
