@@ -117,6 +117,7 @@ jobs:
             --test-filter 'SDK no-save exact-ID replacement invalidates only the replaced history owner' \
             --test-filter 'SDK first-prompt compaction forecast matches the guarded runtime cutoff without dispatch' \
             --test-filter 'SDK compaction forecast distinguishes active bounds, model policy and unavailable usage anchors' \
+            --test-filter 'SDK prepared manual compaction' \
             --test-filter 'pending lane preview is bounded and preserves claimed work at a saturated revision' \
             --test-filter 'SDK pending lane kinds explain the idle attachment-head refusal without taking drafts' \
             --test-filter 'SDK active history pages advance selected rows and can poll later appends' \

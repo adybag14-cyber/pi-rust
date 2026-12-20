@@ -756,6 +756,36 @@ pub const PreparedTreeNavigation = struct {
     }
 };
 
+/// An owned, detached review. Only numeric plan metadata is public.
+/// Keep its allocator alive, do not copy the lease, and call deinit.
+pub const PreparedManualCompaction = struct {
+    preview: agent.compaction.Preview,
+    seal: *OpaqueSeal,
+
+    const OpaqueSeal = opaque {};
+    const OwnedSeal = struct {
+        allocator: Allocator,
+        proof: *agent.compaction.ManualReviewProof,
+        options: agent.compaction.CompactOptions,
+        origin: ActiveHistoryCheckpoint,
+        sequence: u64,
+        originals: agent.Session.OriginalUsageCursor,
+    };
+
+    fn binding(self: *const PreparedManualCompaction) *const OwnedSeal {
+        return @ptrCast(@alignCast(self.seal));
+    }
+
+    pub fn deinit(self: *PreparedManualCompaction) void {
+        const state: *OwnedSeal = @ptrCast(@alignCast(self.seal));
+        state.proof.deinit();
+        const allocator = state.allocator;
+        allocator.free(state.options.focus);
+        allocator.destroy(state);
+        self.* = undefined;
+    }
+};
+
 const PreparedTreeInputs = struct {
     const max_rows = 4096;
     const max_identifier_bytes = 256 * 1024;
@@ -2724,6 +2754,62 @@ pub const AgentSession = struct {
         const result = try agent.compaction.compactStored(&self.store, self.io, options, before.tokens);
         if (result != null) self.observeCommitted(.compacted);
         return result;
+    }
+
+    /// Review the existing local manual projection without mutating the
+    /// session. Null means the old planner would not apply a projection.
+    /// No bytes of history, generated summary or focus are returned.
+    pub fn prepareManualCompaction(self: *AgentSession, allocator: Allocator, options: agent.compaction.CompactOptions) !?PreparedManualCompaction {
+        try self.ensureSwitchable();
+        var focus_buffer: [agent.compaction.manual_review_focus_limit]u8 = undefined;
+        if (options.focus.len > focus_buffer.len) return error.InvalidCompactionFocus;
+        const focus = focus_buffer[0..options.focus.len];
+        @memcpy(focus, options.focus);
+        var copied_options = options;
+        copied_options.focus = focus;
+        const session = &self.store.session;
+        const proof = (try agent.compaction.ManualReviewProof.capture(allocator, session, copied_options)) orelse return null;
+        errdefer proof.deinit();
+        const originals = try session.originalActiveCursor();
+        copied_options.focus = try allocator.dupe(u8, focus);
+        errdefer allocator.free(copied_options.focus);
+        const bound = try allocator.create(PreparedManualCompaction.OwnedSeal);
+        errdefer allocator.destroy(bound);
+        const origin = try self.checkpointActiveHistory();
+        bound.* = .{
+            .allocator = allocator,
+            .proof = proof,
+            .options = copied_options,
+            .origin = origin,
+            .sequence = session.next_seq,
+            .originals = originals,
+        };
+        return .{ .preview = proof.numericPreview(), .seal = @ptrCast(bound) };
+    }
+
+    /// Revalidate the same local plan on the exact owning frontier before
+    /// applying it through the old Store transaction. No new event or text.
+    pub fn commitPreparedManualCompaction(self: *AgentSession, review: *const PreparedManualCompaction) !void {
+        try self.ensureSwitchable();
+        const bound = review.binding();
+        const stamp = self.history_selection_stamp orelse return error.StalePreparedManualCompaction;
+        const session = &self.store.session;
+        if (stamp != bound.origin.stamp or session.next_seq != bound.sequence or
+            session.entries.items.len != bound.origin.rows_before or
+            !std.meta.eql(review.preview, bound.proof.numericPreview()))
+            return error.StalePreparedManualCompaction;
+        if (!try bound.proof.matches(session, bound.options)) return error.StalePreparedManualCompaction;
+        const tip: ?usize = if (session.lastEntryId()) |id| blk: {
+            break :blk session.index.get(id) orelse return error.InvalidSession;
+        } else null;
+        if (tip != bound.origin.ordinal) return error.StalePreparedManualCompaction;
+        const originals = try session.originalActiveCursor();
+        if (originals.tail != bound.originals.tail or originals.complete != bound.originals.complete)
+            return error.StalePreparedManualCompaction;
+
+        // The one-owner operation performs no user callback between the
+        // recheck and the old transaction's preparation and save.
+        if ((try self.compact(bound.options)) == null) return error.StalePreparedManualCompaction;
     }
 
     /// A bounded active-branch exchange, not a complete session backup.
@@ -6237,6 +6323,244 @@ test "tree navigation matches independent ancestor sets across roots and sibling
         try t.expectEqual(0, leaving);
         if (cursor) |i| try t.expectEqualStrings(ids[i], plan.common_ancestor.?) else try t.expect(plan.common_ancestor == null);
     }
+}
+
+const ManualCompactionReviewFixture = struct {
+    applied: usize = 0,
+
+    fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+    fn change(raw: ?*anyopaque, event: NativeSessionChange) void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (event == .compacted) self.applied += 1;
+    }
+
+    fn extension(self: *@This()) NativeExtension {
+        return .{
+            .id = "manual-compact.fixture",
+            .manifest = "{\"id\":\"manual-compact.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = self,
+            .receive = lifecycle,
+            .observe_session = change,
+        };
+    }
+
+    fn seed(owner: *AgentSession) !void {
+        const tree = &owner.store.session;
+        for (0..7) |i| {
+            const role = if ((i & 1) == 0) "user" else "assistant";
+            _ = try tree.appendMessage(tree.lastEntryId(), role, "alpha local fictional history", null, null);
+        }
+    }
+};
+
+test "SDK prepared manual compaction owns exact options and commits the reviewed projection once" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var marks: ManualCompactionReviewFixture = .{};
+    var detached = owned: {
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "prepared-manual-review",
+            .native_extension = marks.extension(),
+        });
+        defer live.deinit();
+        const opts: agent.compaction.CompactOptions = .{ .keep_recent = 2 };
+        try t.expect((try live.prepareManualCompaction(a, opts)) == null);
+        try t.expect(live.history_selection_stamp == null);
+
+        try ManualCompactionReviewFixture.seed(&live);
+        const tree = &live.store.session;
+        _ = try tree.appendMessage("m1", "user", "inactive sibling", null, null);
+        try tree.setTip("m7");
+        tree.dirty = false;
+        const rows_before = try live.getEntryCount();
+        const before = try tree.toJsonl(a);
+        defer a.free(before);
+        var focus = "alpha".*;
+        const chosen: agent.compaction.CompactOptions = .{ .keep_recent = 2, .focus = &focus };
+        const expected = (try agent.compaction.preview(tree, chosen)) orelse return error.MissingFixturePlan;
+        var review = (try live.prepareManualCompaction(a, chosen)) orelse return error.MissingFixtureReview;
+        errdefer review.deinit();
+        try t.expectEqualDeep(expected, review.preview);
+        try t.expectEqual(@as(usize, 5), review.preview.replaced);
+        try t.expectEqual(@as(usize, 2), review.preview.retained);
+        const after_review = try tree.toJsonl(a);
+        defer a.free(after_review);
+        try t.expectEqualStrings(before, after_review);
+        try t.expect(!tree.dirty and marks.applied == 0);
+
+        // Proof of ownership: the original focus slice is no longer valid
+        // input for the legacy planner, but the reviewed option is unchanged.
+        @memset(&focus, 0);
+        try t.expectError(error.InvalidCompactionFocus, agent.compaction.preview(tree, chosen));
+        var changed = review;
+        changed.preview.summary_bytes += 1;
+        try t.expectError(error.StalePreparedManualCompaction, live.commitPreparedManualCompaction(&changed));
+        try t.expectEqual(@as(usize, 0), marks.applied);
+        try live.commitPreparedManualCompaction(&review);
+        const projected = try tree.branchEntries(a);
+        defer a.free(projected);
+        try t.expectEqual(expected.retained + 1, projected.len);
+        try t.expectEqual(expected.summary_bytes, projected[0].content.len);
+        try t.expect(projected[0].kind == .summary and projected[1].kind == .replay and projected[2].kind == .replay);
+        try t.expectEqual(rows_before + projected.len, try live.getEntryCount());
+        try t.expectEqualStrings("inactive sibling", tree.entry("m8").?.content);
+        try t.expectError(error.StalePreparedManualCompaction, live.commitPreparedManualCompaction(&review));
+        try t.expectEqual(@as(usize, 1), marks.applied);
+        try t.expect(live.store.path == null and mock.index == 0);
+        break :owned review;
+    };
+    defer detached.deinit();
+    try t.expect(detached.preview.summary_bytes != 0 and detached.preview.retained == 2);
+}
+
+test "SDK prepared manual compaction rejects exact-count source changes and guarded stale owners" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{ .client = mock.client(), .id = "same-review-fixture" };
+    var live = try createAgentSession(a, t.io, options);
+    defer live.deinit();
+    var other = try createAgentSession(a, t.io, options);
+    defer other.deinit();
+    try ManualCompactionReviewFixture.seed(&live);
+    try ManualCompactionReviewFixture.seed(&other);
+    const tree = &live.store.session;
+    const opts: agent.compaction.CompactOptions = .{ .keep_recent = 2 };
+    var no_memory = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, live.prepareManualCompaction(no_memory.allocator(), opts));
+    try t.expect(live.history_selection_stamp == null);
+    try t.expectError(error.PreparedManualCompactionLimit, live.prepareManualCompaction(no_memory.allocator(), .{ .keep_recent = 2, .max_summary_bytes = 64 * 1024 + 1 }));
+    try t.expect(live.history_selection_stamp == null);
+
+    var review = (try live.prepareManualCompaction(a, opts)) orelse return error.MissingFixtureReview;
+    defer review.deinit();
+    const first = try live.checkpointActiveHistory();
+    _ = try other.checkpointActiveHistory();
+    try t.expectError(error.StalePreparedManualCompaction, other.commitPreparedManualCompaction(&review));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.prepareManualCompaction(a, opts));
+        try t.expectError(error.AgentBusy, live.commitPreparedManualCompaction(&review));
+    }
+    try live.queue.push(.followUp, "keep pending fixture", false);
+    const pending_before = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.prepareManualCompaction(a, opts));
+    try t.expectError(error.PendingMessages, live.commitPreparedManualCompaction(&review));
+    try t.expectEqualDeep(pending_before, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+
+    // Synthetic same-length edit: the shared numeric preview is identical
+    // even though the exact source and summary changed.
+    {
+        const row = &tree.entries.items[0];
+        const original = row.content;
+        const replacement = try a.dupe(u8, original);
+        defer a.free(replacement);
+        replacement[0] = 'A';
+        row.content = replacement;
+        defer row.content = original;
+        const counts = (try agent.compaction.preview(tree, opts)) orelse return error.MissingFixturePlan;
+        try t.expectEqualDeep(review.preview, counts);
+        try t.expectError(error.StalePreparedManualCompaction, live.commitPreparedManualCompaction(&review));
+    }
+    try live.label("m1", "different selected bookmark");
+    const counts = (try agent.compaction.preview(tree, opts)) orelse return error.MissingFixturePlan;
+    try t.expectEqualDeep(review.preview, counts);
+    try t.expectEqualDeep(first, try live.checkpointActiveHistory());
+    try t.expectError(error.StalePreparedManualCompaction, live.commitPreparedManualCompaction(&review));
+    try t.expectEqual(@as(usize, 7), try live.getEntryCount());
+    var latest = (try live.prepareManualCompaction(a, opts)) orelse return error.MissingFixtureReview;
+    defer latest.deinit();
+    try live.selectLeaf("m6");
+    try live.selectLeaf("m7");
+    try t.expectError(error.StalePreparedManualCompaction, live.commitPreparedManualCompaction(&latest));
+    try t.expectEqual(@as(usize, 7), try live.getEntryCount());
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "SDK prepared manual compaction distinguishes an original receipt frontier at the same physical tip" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "review-original-frontier" });
+    defer live.deinit();
+    const raw =
+        \\{"type":"session","version":3,"id":"raw-with-tail","cwd":"inert-cwd"}
+        \\{"type":"message","id":"q0","parentId":null,"message":{"role":"user","content":"old question"}}
+        \\{"type":"message","id":"a0","parentId":"q0","message":{"role":"assistant","content":"old answer","usage":{"input":5,"output":1}}}
+        \\{"type":"message","id":"q1","parentId":"a0","message":{"role":"user","content":"kept question"}}
+        \\{"type":"message","id":"a1","parentId":"q1","message":{"role":"assistant","content":"kept answer","usage":{"input":7,"output":1}}}
+        \\{"type":"usage","id":"tail","parentId":"a1","usage":{"input":11,"output":0}}
+    ;
+    try live.importJsonl(raw, .{ .leaf = "tail" });
+    const tree = &live.store.session;
+    const opts: agent.compaction.CompactOptions = .{ .keep_recent = 1 };
+    var review = (try live.prepareManualCompaction(a, opts)) orelse return error.MissingFixtureReview;
+    defer review.deinit();
+    const origin = try live.checkpointActiveHistory();
+    const selected = try live.originalActiveUsageEvidence();
+    try t.expectEqual(@as(usize, 1), selected.by_kind.usage);
+
+    // The existing literal selection can drop the active-only tail even
+    // when the structural stamp and physical result do not change.
+    try live.selectLeaf("a1");
+    try t.expectEqualDeep(origin, try live.checkpointActiveHistory());
+    try t.expectEqual(@as(usize, 0), (try live.originalActiveUsageEvidence()).by_kind.usage);
+    const legacy = (try agent.compaction.preview(tree, opts)) orelse return error.MissingFixturePlan;
+    try t.expectEqualDeep(review.preview, legacy);
+    try t.expectError(error.StalePreparedManualCompaction, live.commitPreparedManualCompaction(&review));
+    try t.expectEqual(@as(usize, 4), try live.getEntryCount());
+    try t.expectEqualStrings("a1", live.state().active_leaf.?);
+    try t.expect(live.store.path == null and mock.index == 0);
+}
+
+test "SDK prepared manual compaction leaves current history and saved bytes intact after an old Store refusal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var temporary = t.tmpDir(.{});
+    defer temporary.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buffer[0..try temporary.dir.realPath(t.io, &path_buffer)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var marks: ManualCompactionReviewFixture = .{};
+    const persistent: Options = .{ .client = mock.client(), .id = "prepared-stale-save", .cwd = directory, .directory = directory };
+    var observed = persistent;
+    observed.native_extension = marks.extension();
+    var live = try createAgentSession(a, t.io, observed);
+    defer live.deinit();
+    try ManualCompactionReviewFixture.seed(&live);
+    try live.store.save(t.io);
+    const tree = &live.store.session;
+    var review = (try live.prepareManualCompaction(a, .{ .keep_recent = 2 })) orelse return error.MissingFixtureReview;
+    defer review.deinit();
+    const origin = try live.checkpointActiveHistory();
+    const memory_before = try tree.toJsonl(a);
+    defer a.free(memory_before);
+    const basename = std.fs.path.basename(live.state().session_file.?);
+    {
+        var alternate = try createAgentSession(a, t.io, persistent);
+        defer alternate.deinit();
+        try alternate.sendCustomMessage(.{ .custom_type = "fixture", .content = "new owned bytes", .display = false });
+    }
+    const disk_before = try temporary.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(disk_before);
+    try t.expectError(error.SessionChanged, live.commitPreparedManualCompaction(&review));
+    const disk_after = try temporary.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(disk_after);
+    const memory_after = try tree.toJsonl(a);
+    defer a.free(memory_after);
+    try t.expectEqualStrings(disk_before, disk_after);
+    try t.expectEqualStrings(memory_before, memory_after);
+    try t.expectEqualDeep(origin, try live.checkpointActiveHistory());
+    try t.expect(!tree.dirty and marks.applied == 0 and mock.index == 0);
 }
 
 test "SDK first-prompt compaction forecast matches the guarded runtime cutoff without dispatch" {
