@@ -27,6 +27,7 @@ pub const cases = .{
     .{ "test_repl_quiet_startup_keeps_replies_and_honours_verbose_override", quietStartup },
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
+    .{ "test_local_package_commands_keep_same_name_registries_separate", scopedSameNamePackageCommands },
     .{ "test_registered_package_identity_project_filter_shadows_personal_duplicate_only", packageIdentity },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
@@ -862,6 +863,58 @@ fn localPackage(ctx: *Case) !void {
             if (entry.kind == .directory) try dirs.append(ctx.a, try std.fs.path.join(ctx.a, &.{ base, entry.name }));
         }
     }
+}
+
+fn scopedSameNamePackageCommands(ctx: *Case) !void {
+    const registered_name = "@local/scoped-twin";
+    const personal_registry = "agent/packages.json";
+    const project_registry = ".pi/packages.json";
+    const personal_leaf = "scoped-personal/package.json";
+    const project_leaf = "scoped-project/package.json";
+    const valid_manifest = "{\"name\":\"" ++ registered_name ++ "\",\"pi\":{\"prompts\":[\"./prompts/picked.md\"]}}";
+    const invalid_manifest = "{\"name\":\"" ++ registered_name ++ "\",\"pi\":false}";
+    const fixture_files = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = personal_leaf, .data = valid_manifest },
+        .{ .path = project_leaf, .data = valid_manifest },
+        .{ .path = "scoped-personal/prompts/picked.md", .data = "Owned personal prompt." },
+        .{ .path = "scoped-project/prompts/picked.md", .data = "Owned project prompt." },
+    };
+    try ctx.env.put("PI_OFFLINE", "1");
+    for (fixture_files) |file| try ctx.write(file.path, file.data);
+
+    const personal_root = try ctx.path("scoped-personal");
+    const project_root = try ctx.path("scoped-project");
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const personal_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{.{ .name = registered_name, .path = personal_root }}, .{ .whitespace = .indent_2 });
+    const project_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{.{ .name = registered_name, .path = project_root }}, .{ .whitespace = .indent_2 });
+    try ctx.write(personal_registry, personal_before);
+    try ctx.write(project_registry, project_before);
+
+    const personal_row = try std.fmt.allocPrint(ctx.a, "{s}\t{s}\n", .{ registered_name, personal_root });
+    const project_row = try std.fmt.allocPrint(ctx.a, "{s}\t{s}\n", .{ registered_name, project_root });
+    try eql(personal_row, (try ctx.pi(&.{"list"}, .{ .mock = false })).stdout);
+    try eql(project_row, (try ctx.pi(&.{ "list", "--local" }, .{ .mock = false })).stdout);
+
+    // The other scope has the identical name but cannot validate its manifest.
+    try ctx.write(personal_leaf, invalid_manifest);
+    const validated = "Validated 1 local package(s). Their files are loaded directly; no downloads.\n";
+    try eql(validated, (try ctx.pi(&.{ "update", "-l", registered_name }, .{ .mock = false })).stdout);
+    const refused = try ctx.pi(&.{ "update", registered_name }, .{ .success = false, .mock = false });
+    try expect(refused.term == .exited and refused.term.exited == 1);
+    try eql("", refused.stdout);
+    try eql("pi: BadPackageManifest", std.mem.trimEnd(u8, refused.stderr, "\r\n"));
+    try eql(invalid_manifest, try ctx.read(personal_leaf));
+    try eql(personal_before, try ctx.read(personal_registry));
+    try eql(project_before, try ctx.read(project_registry));
+    try ctx.write(personal_leaf, valid_manifest);
+
+    try eql("Removed.\n", (try ctx.pi(&.{ "remove", "--local", registered_name }, .{ .mock = false })).stdout);
+    try ctx.expectJson("[]", try ctx.parse(try ctx.read(project_registry)));
+    try eql("(no packages)\n", (try ctx.pi(&.{ "list", "--local" }, .{ .mock = false })).stdout);
+    try eql(personal_row, (try ctx.pi(&.{"list"}, .{ .mock = false })).stdout);
+    try eql(validated, (try ctx.pi(&.{ "update", registered_name }, .{ .mock = false })).stdout);
+    try eql(personal_before, try ctx.read(personal_registry));
+    for (fixture_files) |file| try eql(file.data, try ctx.read(file.path));
 }
 
 fn packageIdentity(ctx: *Case) !void {
