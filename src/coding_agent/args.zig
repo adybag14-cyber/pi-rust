@@ -170,8 +170,13 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         if (args[0].len == 0 or std.mem.startsWith(u8, args[0], "-")) return error.ExpectedMigrationArguments;
         result.migrate_source = args[0];
         if (args.len == 3) {
-            if (!std.mem.eql(u8, args[1], "--write") or args[2].len == 0 or std.mem.startsWith(u8, args[2], "-")) return error.ExpectedMigrationArguments;
-            result.migrate_output = args[2];
+            if (std.mem.eql(u8, args[1], "--mode")) {
+                if (!std.mem.eql(u8, args[2], "json")) return error.ExpectedMigrationArguments;
+                result.mode = .json;
+            } else {
+                if (!std.mem.eql(u8, args[1], "--write") or args[2].len == 0 or std.mem.startsWith(u8, args[2], "-")) return error.ExpectedMigrationArguments;
+                result.migrate_output = args[2];
+            }
         }
         return result;
     }
@@ -751,8 +756,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --require-unprojected-jsonl
         \\                            With --export-jsonl FILE OUT, reject projected active ancestry
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
-        \\  --migrate-session IN [--write NEW]
-        \\                            Validate Pi JSONL; optionally create a new v3 file
+        \\  --migrate-session IN [--write NEW | --mode json]
+        \\                            Validate Pi JSONL, report validation as JSON, or create a new v3 file
         \\  --export IN [OUT]          Local HTML (default) or Pi v3 (.jsonl)
         \\  -p MSG --export OUT.html   Run a prompt, then export the result
         \\  --session IN --export OUT  Also supports the native spelling
@@ -811,6 +816,22 @@ pub fn printHelp(writer: anytype) !void {
         \\  /login /logout /settings /resume /commands /thinking /skill:<name>
         \\
     );
+}
+
+test "standalone migration JSON validation rejects mixed or write forms" {
+    const a = std.testing.allocator;
+    const report = try parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "json" });
+    try std.testing.expectEqual(Mode.json, report.mode);
+    try std.testing.expectEqualStrings("archive.jsonl", report.migrate_source.?);
+    try std.testing.expect(report.migrate_output == null);
+    try std.testing.expect(report.messages.items.len == 0);
+
+    const write = try parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--write", "copy.jsonl" });
+    try std.testing.expectEqual(Mode.text, write.mode);
+    try std.testing.expectEqualStrings("copy.jsonl", write.migrate_output.?);
+    try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "rpc" }));
+    try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "json", "--write", "copy.jsonl" }));
+    try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode" }));
 }
 
 test "parse print and tools" {

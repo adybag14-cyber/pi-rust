@@ -134,8 +134,19 @@ fn start(init: std.process.Init) !void {
     }
 
     if (cli.migrate_source) |input| {
+        if (cli.mode == .json and cli.migrate_output != null) return error.ExpectedMigrationArguments;
         const info = try coding.pi_archive.migrateCopy(gpa, io, input, cli.migrate_output);
         // Do not print any session text, identifiers, or file paths.
+        if (cli.mode == .json) {
+            const report = try std.json.Stringify.valueAlloc(arena, .{
+                .scope = "session-migration-validation",
+                .sourceVersion = info.original_version,
+                .targetVersion = @as(u8, 3),
+                .entries = info.entries,
+            }, .{});
+            try tui.render.writeAll(io, report);
+            return tui.render.writeAll(io, "\n");
+        }
         const action = if (cli.migrate_output == null) "validated" else "wrote new copy";
         const unit = if (info.entries == 1) "entry" else "entries";
         return tui.render.printLine(io, try std.fmt.allocPrint(arena, "Pi session v{d} -> v3: {d} {s}; {s}", .{ info.original_version, info.entries, unit, action }));

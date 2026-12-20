@@ -233,15 +233,15 @@ jobs:
             --test-filter 'Chat cutoff keeps only a whole bounded UTF-8 prefix' \
             --cache-dir "$node_proof_cache/chat-transport-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Chat transport selected graph complete'
-          for source in src/coding_agent/args.zig src/coding_agent/pi_archive.zig src/main.zig tests/native/export_cases.zig; do
+          for source in src/coding_agent/args.zig src/coding_agent/pi_archive.zig src/main.zig tests/native/export_cases.zig tests/native/archive_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'Selected archive source differs from canonical Git blob: %s\n' "$source" >&2
               exit 1
             fi
           done
           printf '%s\n' 'Selected archive source matches canonical Git blobs'
-          if ! zig fmt --check src/coding_agent/args.zig src/coding_agent/pi_archive.zig src/main.zig tests/native/export_cases.zig; then
-            for source in src/coding_agent/args.zig src/coding_agent/pi_archive.zig src/main.zig tests/native/export_cases.zig; do
+          if ! zig fmt --check src/coding_agent/args.zig src/coding_agent/pi_archive.zig src/main.zig tests/native/export_cases.zig tests/native/archive_cases.zig; then
+            for source in src/coding_agent/args.zig src/coding_agent/pi_archive.zig src/main.zig tests/native/export_cases.zig tests/native/archive_cases.zig; do
               if zig fmt --check "$source"; then continue; fi
               fmt="$(mktemp "$PWD/.zig-cache/archive-selection-format.XXXXXX")"
               zig fmt --stdin < "$source" > "$fmt"
@@ -252,6 +252,10 @@ jobs:
             exit 1
           fi
           printf '%s\n' 'Selected archive source format accepted'
+          zig test -OReleaseSafe -j2 src/root.zig \
+            --test-filter 'standalone migration JSON validation rejects mixed or write forms' \
+            --cache-dir "$node_proof_cache/archive-migration-acceptance" --global-cache-dir "$node_proof_cache/global" 2>&1
+          printf '%s\n' 'Archive migration JSON selected graph complete'
           for source in src/coding_agent/rpc.zig tests/native/persist_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'Active recorded RPC usage source differs from canonical Git blob: %s\n' "$source" >&2
