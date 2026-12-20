@@ -229,9 +229,101 @@ fn prose(line: *Line, p: Palette, text: []const u8, links: bool) void {
     }
 }
 
+fn angleDestination(text: []const u8, opening: usize) ?Destination {
+    const start = opening + 1;
+    const end = std.mem.indexOfScalarPos(u8, text, start, '>') orelse return null;
+    if ((opening != 0 and text[opening - 1] == '<') or
+        (end + 1 < text.len and text[end + 1] == '>')) return null;
+    return if (safeLinkTarget(text[start..end])) .{ .start = start, .end = end } else null;
+}
+
+// A quote or list can start an indented code body after its marker.
+fn plainAngleLine(body: []const u8) bool {
+    if (body.len == 0) return true;
+    if (body[0] == '>') return false;
+    if (body.len > 1 and (body[1] == ' ' or body[1] == '\t') and
+        (body[0] == '-' or body[0] == '+' or body[0] == '*')) return false;
+    var n: usize = 0;
+    while (n < @min(body.len, 9) and std.ascii.isDigit(body[n])) n += 1;
+    return n == 0 or n + 1 >= body.len or (body[n] != '.' and body[n] != ')') or
+        (body[n + 1] != ' ' and body[n + 1] != '\t');
+}
+
+/// Admit only an unambiguous line of the existing prose subset. Unknown
+/// markup may continue on later lines, so its caller withholds only this
+/// new link form for the rest of the answer.
+fn addAngleLinks(line: *Line, style: []const u8, text: []const u8, decorate: bool) bool {
+    if (text.len > max_line) return false;
+    for (text) |byte| if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return false;
+
+    var targets: [128]Destination = undefined;
+    const capacity = line.spans.len - line.used;
+    var count: usize = 0;
+    var slot: usize = 0;
+    var bold_end: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        const byte = text[i];
+        i += 1;
+        switch (byte) {
+            '\\' => {
+                if (i < text.len) i += 1;
+            },
+            '\x60' => i = linkedCodeEnd(text, start) orelse return false,
+            '*' => {
+                if (start >= bold_end and i < text.len and text[i] == '*') {
+                    const end = std.mem.indexOfPos(u8, text, i + 1, "**") orelse return false;
+                    bold_end = end + 2;
+                    i += 1;
+                }
+            },
+            '[' => {
+                // The old span pass may accept more syntax. Only a simple
+                // complete label and known safe destination prove closure here.
+                const split = std.mem.indexOfPos(u8, text, i, "](") orelse return false;
+                const end = std.mem.indexOfScalarPos(u8, text, split + 2, ')') orelse return false;
+                if (std.mem.indexOfAny(u8, text[i..split], "[]<>\\\x60") != null or
+                    !safeLinkTarget(text[split + 2 .. end])) return false;
+                i = end + 1;
+            },
+            '~' => {
+                // An opener within a list/quote isn't a recognized outer fence.
+                if (std.mem.startsWith(u8, text[start..], "~~~")) return false;
+            },
+            '<' => {
+                const target = angleDestination(text, start) orelse return false;
+                i = target.end + 1;
+                if (!decorate or count == capacity) continue;
+                // Existing spans have priority, including over angle text
+                // containing an old style delimiter.
+                while (slot < line.used and line.spans[slot].end <= start) slot += 1;
+                if (slot < line.used and line.spans[slot].start < i) continue;
+                targets[count] = target;
+                count += 1;
+            },
+            else => {},
+        }
+    }
+
+    // Commit only after the whole line proves safe, without displacing any
+    // old bracket, code or color span or putting its delimiters in the OSC.
+    slot = 0;
+    for (targets[0..count]) |target| {
+        while (slot < line.used and line.spans[slot].end <= target.start) slot += 1;
+        var j = line.used;
+        while (j > slot) : (j -= 1) line.spans[j] = line.spans[j - 1];
+        line.spans[slot] = .{ .start = target.start, .end = target.end, .style = style, .destination = target };
+        line.used += 1;
+        slot += 1;
+    }
+    return true;
+}
+
 pub const Formatter = struct {
     links: bool = false,
     fence: ?Fence = null,
+    angle_links_withheld: bool = false,
 
     pub fn outsideCode(self: *const Formatter) bool {
         return self.fence == null;
@@ -244,6 +336,8 @@ pub const Formatter = struct {
     }
 
     pub fn classify(self: *Formatter, line: *Line, p: Palette, text: []const u8) void {
+        // An opt-in must not retrospectively trust previously unexamined text.
+        if (!self.links) self.angle_links_withheld = true;
         line.used = 0;
         line.base = "";
         line.code_body = false;
@@ -265,6 +359,10 @@ pub const Formatter = struct {
                 source(line, p, f.syntax, text);
             }
         } else if (n >= 3) {
+            // Do not infer angle-link context from a legacy/ambiguous fence.
+            if (self.links and (!standard_indent or text.len > max_line or
+                (marker == '\x60' and std.mem.indexOfScalar(u8, body[n..], '\x60') != null)))
+                self.angle_links_withheld = true;
             // Keep both admission and closing behavior for legacy indented
             // openers. Ordinary openers only close at ordinary indentation.
             self.fence = .{
@@ -274,7 +372,13 @@ pub const Formatter = struct {
                 .strict_closer_indent = standard_indent,
             };
             line.base = p.mdCodeBlockBorder;
-        } else prose(line, p, text, self.links);
+        } else {
+            prose(line, p, text, self.links);
+            if (self.links and !self.angle_links_withheld) {
+                const decorate = standard_indent and plainAngleLine(body);
+                if (!addAngleLinks(line, p.mdLinkUrl, text, decorate)) self.angle_links_withheld = true;
+            }
+        }
     }
 };
 
@@ -320,6 +424,128 @@ test "explicit Markdown URL links are visible bounded and closed independently" 
         try line.drawWithColor(&plain.writer, fixture, false);
         try t.expectEqualStrings(fixture, plain.written());
     }
+}
+
+fn expectAngleWire(fmt: *Formatter, text: []const u8, expected: []const u8) !void {
+    var line: Line = .{};
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    fmt.classify(&line, .{}, text);
+    try line.drawWithColor(&out.writer, text, false);
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+test "explicit Markdown angle links keep punctuation outside each bounded OSC pair" {
+    const first = "https://docs.example.invalid/a?q=12#part";
+    const second = "http://other.example.invalid/path";
+    const first_osc = link_open ++ first ++ link_separate ++ first ++ link_close;
+    const second_osc = link_open ++ second ++ link_separate ++ second ++ link_close;
+    const input = "Read (<" ++ first ++ ">), [old](" ++ second ++ ") and <" ++ second ++ "> later.";
+    var off: Formatter = .{};
+    try expectAngleWire(&off, input, input);
+
+    var on: Formatter = .{ .links = true };
+    try expectAngleWire(&on, input, "Read (<" ++ first_osc ++ ">), [old](" ++ second_osc ++ ") and <" ++ second_osc ++ "> later.");
+
+    // Keep 126 existing code spans and both existing bracket spans.
+    const dense = "<" ++ first ++ "> " ++ ("\x60x\x60 " ** 126) ++ "[old](" ++ second ++ ")";
+    try expectAngleWire(&on, dense, "<" ++ first ++ "> " ++ ("\x60x\x60 " ** 126) ++ "[old](" ++ second_osc ++ ")");
+
+    // A valid URL must not steal an existing bold span.
+    const overlap = "<https://docs.example.invalid/a**b**c>";
+    var previous: Formatter = .{};
+    var current: Formatter = .{ .links = true };
+    var old_line: Line = .{};
+    var new_line: Line = .{};
+    previous.classify(&old_line, .{}, overlap);
+    current.classify(&new_line, .{}, overlap);
+    var old_buf: [256]u8 = undefined;
+    var new_buf: [256]u8 = undefined;
+    var old_wire = std.Io.Writer.fixed(&old_buf);
+    var new_wire = std.Io.Writer.fixed(&new_buf);
+    try old_line.draw(&old_wire, overlap);
+    try new_line.draw(&new_wire, overlap);
+    try std.testing.expectEqualStrings(old_wire.buffered(), new_wire.buffered());
+}
+
+test "ambiguous Markdown angle text stays literal inside and after opaque syntax" {
+    const url = "https://docs.example.invalid/a";
+    const angle = "<" ++ url ++ ">";
+    const linked = "<" ++ link_open ++ url ++ link_separate ++ url ++ link_close ++ ">";
+    for ([_][]const u8{
+        "\\" ++ angle,
+        "<" ++ angle ++ ">",
+        angle ++ ">",
+        "<unfinished " ++ angle,
+        "<" ++ url,
+        url,
+        "    " ++ angle,
+        "\t" ++ angle,
+        "\x60" ++ angle ++ "\x60",
+        "\x60\x60" ++ angle ++ "\x60\x60",
+        "**unclosed " ++ angle,
+        "![inside " ++ angle ++ "](" ++ url ++ ")",
+        "![image](" ++ angle ++ ")",
+        "[caption](" ++ angle ++ ")",
+        "<a href=\"" ++ url ++ "\">raw</a>",
+        "<div>" ++ angle ++ "</div>",
+        "(" ++ angle ++ " <unfinished)",
+        "<file:///tmp/unused>",
+        "<mailto:nobody@example.invalid>",
+        "<https://name@docs.example.invalid/a>",
+        "<http://127.0.0.1/a>",
+        "<https://docs.example.invalid/a%20b>",
+        "<https://docs.example.invalid/" ++ ("q" ** 1024) ++ ">",
+        ("x" ** max_line) ++ angle,
+    }) |literal| {
+        var fmt: Formatter = .{ .links = true };
+        try expectAngleWire(&fmt, literal, literal);
+    }
+    var controls: Formatter = .{ .links = true };
+    try expectAngleWire(&controls, "<" ++ url ++ "\x07>", "<" ++ url ++ "\u{fffd}>");
+
+    const opaque_cases = [_][]const []const u8{
+        &.{ "<div>", angle, "</div>", angle },
+        &.{ "<!-- start", angle, "-->", angle },
+        &.{ "\x60unfinished code", angle, "closing\x60", angle },
+        &.{ "**unfinished emphasis", angle, "closing**", angle },
+        &.{ "![unfinished image", angle, "](image.png)", angle },
+        &.{ "> ~~~", "> " ++ angle, "> ~~~", angle },
+    };
+    for (opaque_cases) |lines| {
+        var fmt: Formatter = .{ .links = true };
+        for (lines) |literal| try expectAngleWire(&fmt, literal, literal);
+    }
+
+    // Keeping a legacy bracket link doesn't grant authority to a new angle.
+    var blocked: Formatter = .{ .links = true };
+    try expectAngleWire(&blocked, "<div>", "<div>");
+    try expectAngleWire(&blocked, "</div>", "</div>");
+    try expectAngleWire(&blocked, "[old](" ++ url ++ ") " ++ angle, "[old](" ++ link_open ++ url ++ link_separate ++ url ++ link_close ++ ") " ++ angle);
+
+    var container: Formatter = .{ .links = true };
+    try expectAngleWire(&container, ">     " ++ angle, ">     " ++ angle);
+    try expectAngleWire(&container, "-     " ++ angle, "-     " ++ angle);
+    try expectAngleWire(&container, "1.     " ++ angle, "1.     " ++ angle);
+    try expectAngleWire(&container, angle, linked);
+
+    var fenced: Formatter = .{ .links = true };
+    try expectAngleWire(&fenced, "~~~", "~~~");
+    try expectAngleWire(&fenced, angle, angle);
+    try expectAngleWire(&fenced, "~~~", "~~~");
+    try expectAngleWire(&fenced, angle, linked);
+    var legacy_fence: Formatter = .{ .links = true };
+    for ([_][]const u8{ "    ~~~", "<div>", "    ~~~", angle }) |literal|
+        try expectAngleWire(&legacy_fence, literal, literal);
+    var ambiguous_fence: Formatter = .{ .links = true };
+    for ([_][]const u8{ "\x60\x60\x60lang\x60", "<div>", "\x60\x60\x60", angle }) |literal|
+        try expectAngleWire(&ambiguous_fence, literal, literal);
+    var previously_off: Formatter = .{};
+    try expectAngleWire(&previously_off, "<div>", "<div>");
+    previously_off.links = true;
+    try expectAngleWire(&previously_off, angle, angle);
+    var separate_answer: Formatter = .{ .links = true };
+    try expectAngleWire(&separate_answer, angle, linked);
 }
 
 test "ordinary Markdown fences ignore over-indented closing markers without linking code" {
