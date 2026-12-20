@@ -1066,7 +1066,19 @@ pub const Server = struct {
             defer report.deinit();
             return req.ok(.{ .scope = "stored_messages", .byModel = report });
         }
-        if (eq(cmd, "get_session_stats")) return req.ok(try self.live.agent_cfg.sessionStats(arena, sess, self.store.path));
+        if (eq(cmd, "get_session_stats")) {
+            const include_active_usage = obj.object.get("includeActiveUsage") orelse Value{ .bool = false };
+            if (include_active_usage != .bool) return error.InvalidActiveUsageOption;
+            if (include_active_usage.bool) {
+                // Report only retained numeric evidence on the stored active
+                // ancestry, not whole-tree stats, pricing, or session identity.
+                return req.ok(.{
+                    .scope = "active-recorded-ancestry",
+                    .activeUsage = try sess.activeUsageEvidence(),
+                });
+            }
+            return req.ok(try self.live.agent_cfg.sessionStats(arena, sess, self.store.path));
+        }
         if (eq(cmd, "get_available_models")) return req.ok(.{ .models = self.live.available });
         if (eq(cmd, "get_scoped_models") or eq(cmd, "reset_scoped_models") or eq(cmd, "set_scoped_models")) {
             if (eq(cmd, "set_scoped_models")) {

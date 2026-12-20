@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
     .{ "test_rpc_current_turn_assistant_text_requires_a_visible_completed_answer", currentTurnAssistantProjection },
+    .{ "test_rpc_active_recorded_usage_is_selected_and_keeps_unavailable_distinct", activeRecordedUsageStats },
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_same_effective_title_keeps_clean_native_archive_bytes", sameEffectiveRpcTitle },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
@@ -809,7 +810,8 @@ fn currentTurnAssistantProjection(ctx: *Case) !void {
     for (scenarios) |scenario| {
         const select = try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "set_leaf", .id = "select", .entryId = scenario.leaf }, .{});
         try input.appendSlice(ctx.a, select);
-        try input.appendSlice(ctx.a,
+        try input.appendSlice(
+            ctx.a,
             "\n{\"id\":\"current\",\"type\":\"get_last_assistant_text\",\"assistantTextScope\":\"current-turn\"}\n" ++
                 "{\"id\":\"legacy\",\"type\":\"get_last_assistant_text\"}\n",
         );
@@ -891,6 +893,88 @@ fn currentTurnAssistantProjection(ctx: *Case) !void {
     try eql("AssistantTurnTooLarge", try text(bounded[0], "error"));
     try expect(!bounded[0].object.contains("data"));
     try eql(large, try ctx.read(large_file));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn activeRecordedUsageStats(ctx: *Case) !void {
+    const usage_file = "owned-active-recorded-usage.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-usage-scope","cwd":".","name":"fictional local title","tipId":"unmeasured"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional local prompt"}
+        \\{"type":"message","id":"measured","parentId":"root","role":"assistant","content":"fictional selected text","usage":{"input":0,"output":4,"cacheRead":0,"cacheWrite":0,"totalTokens":4}}
+        \\{"type":"message","id":"sibling","parentId":"root","role":"assistant","content":"fictional off-branch text","usage":{"input":99,"output":7,"cacheRead":0,"cacheWrite":0,"totalTokens":106}}
+        \\{"type":"message","id":"summary","parentId":"measured","role":"user","piZigEntryKind":"summary","content":"fictional summary text"}
+        \\{"type":"message","id":"replay","parentId":"summary","role":"assistant","piZigEntryKind":"replay","content":"fictional replay text"}
+        \\{"type":"message","id":"unmeasured","parentId":"replay","role":"assistant","content":"fictional unmeasured text"}
+        \\
+    ;
+    try ctx.write(usage_file, source);
+    try ctx.answers(&.{});
+    const commands =
+        \\{"type":"get_session_stats","id":"legacy"}
+        \\{"type":"get_session_stats","id":"legacy","includeActiveUsage":false}
+        \\{"type":"get_session_stats","id":"active","includeActiveUsage":true}
+        \\{"type":"get_session_stats","id":"bad","includeActiveUsage":null}
+        \\{"type":"get_session_stats","id":"legacy"}
+        \\
+    ;
+    const result = try ctx.pi(&.{ "--mode", "rpc", "--session", usage_file, "--no-tools", "--no-mcp" }, .{ .input = commands });
+    try eql("", result.stderr);
+    const rows = try ctx.jsonLines(result.stdout);
+    try expect(rows.len == 5);
+    for (rows, 0..) |row, row_i| {
+        try eql("response", try text(row, "type"));
+        try eql("get_session_stats", try text(row, "command"));
+        try expect((try truth(row, "success")) == (row_i != 3));
+    }
+
+    // Omitted and explicit false keep the exact old whole-session response,
+    // both before and after an opted-in read and its malformed-option control.
+    var raw_lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    const whole_line = raw_lines.next() orelse return error.ExpectedLine;
+    try eql(whole_line, raw_lines.next() orelse return error.ExpectedLine);
+    _ = raw_lines.next() orelse return error.ExpectedLine;
+    _ = raw_lines.next() orelse return error.ExpectedLine;
+    try eql(whole_line, raw_lines.next() orelse return error.ExpectedLine);
+    try eql("legacy", try text(rows[0], "id"));
+    const whole = try Case.data(rows[0]);
+    try eql("fictional-usage-scope", try text(whole, "sessionId"));
+    try expect(!whole.object.contains("activeUsage"));
+    try expect(try num(try field(whole, "tokens"), "input") == 99);
+    try expect(try num(whole, "projectionEntries") == 2);
+
+    try eql("active", try text(rows[2], "id"));
+    const active_view = try Case.data(rows[2]);
+    try expect(active_view.object.count() == 2);
+    try eql("active-recorded-ancestry", try text(active_view, "scope"));
+    const usage = try field(active_view, "activeUsage");
+    try expect(usage.object.count() == 9);
+    try expect(try num(usage, "eligible_entries") == 2);
+    try expect(try num(usage, "usage_entries") == 1);
+    const input_metric = try field(usage, "input");
+    const input_total = try field(input_metric, "subtotal");
+    try eql("observed", try text(input_total, "source"));
+    try expect(try num(input_total, "tokens") == 0);
+    try expect(try num(input_metric, "observed_entries") == 1);
+    try expect(!try truth(input_metric, "complete"));
+    try expect(try num(try field(try field(usage, "output"), "subtotal"), "tokens") == 4);
+
+    const cache_metric = try field(usage, "cache_read");
+    const cache_total = try field(cache_metric, "subtotal");
+    try eql("unavailable", try text(cache_total, "source"));
+    try expect(!cache_total.object.contains("tokens"));
+    try expect(try num(cache_metric, "ambiguous_zero_entries") == 1);
+    const reasoning_metric = try field(usage, "reasoning");
+    const reasoning_total = try field(reasoning_metric, "subtotal");
+    try eql("unavailable", try text(reasoning_total, "source"));
+    try expect(!reasoning_total.object.contains("tokens"));
+    try expect(try num(reasoning_metric, "ambiguous_zero_entries") == 0);
+    try expect(!try truth(reasoning_metric, "complete"));
+
+    try eql("bad", try text(rows[3], "id"));
+    try eql("InvalidActiveUsageOption", try text(rows[3], "error"));
+    try expect(!rows[3].object.contains("data"));
+    try eql(source, try ctx.read(usage_file));
     try expect((try ctx.sessionFiles()).len == 0);
 }
 
