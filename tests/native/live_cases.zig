@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_live_rpc_cooperative_abort", abort },
     .{ "test_live_rpc_settled_marks_complete_queue_or_abort_only_once", settlement },
     .{ "test_rpc_settlement_correlates_only_started_opt_in_prompt_ids", settlementRequestId },
+    .{ "test_direct_rpc_shell_model_environment_is_explicit_and_uses_owned_selection", rpcShellModelEnvironment },
     .{ "test_live_abort_retry_prevents_reissue", stopRetry },
     .{ "test_live_canceling_only_retry_reports_settlement_without_prompt_abort", retrySettlement },
     .{ "test_live_retry_attempt_events_distinguish_backoff_abort_and_queue_drain", observedRetryStopAndQueue },
@@ -434,6 +435,132 @@ fn runWithRetryObservation(ctx: *Case, cancel: bool, settled: bool, observe: boo
         try eql("last", try text(final.array.items[final.array.items.len - 1], "content"));
         try expect((try ctx.jsonLines(try ctx.read("live.jsonl"))).len == 8);
     }
+}
+
+fn shellModelEnvironmentProbe(ctx: *Case, quoted_command: []const u8, id: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(ctx.a, "{{\"type\":\"bash\",\"id\":\"{s}\",\"command\":{s}{s}}}\n", .{ id, quoted_command, extra });
+}
+
+fn shellModelEnvironmentResult(row: Json, expected: []const u8) !void {
+    try eql("response", try text(row, "type"));
+    try eql("bash", try text(row, "command"));
+    try expect(try truth(row, "success"));
+    const result = try Case.data(row);
+    try expect(result.object.count() == 4);
+    try expect(try num(result, "exitCode") == 0);
+    try expect(!try truth(result, "cancelled") and !try truth(result, "truncated"));
+    try Case.contains(try text(result, "output"), expected);
+}
+
+fn rpcShellModelEnvironment(ctx: *Case) !void {
+    // Fictional inherited values are left alone on unopted commands.
+    try ctx.env.put("PI_PROVIDER", "fixture-parent-provider");
+    const inherited_model_key = if (@import("builtin").os.tag == .windows) "pI_mOdEl" else "PI_MODEL";
+    try ctx.env.put(inherited_model_key, "fixture-parent-model");
+    try ctx.env.put("PI_REASONING_LEVEL", "fixture-parent-level");
+    const archive = "shell-model-environment.jsonl";
+    const archive_bytes =
+        \\ {"type":"header","id":"owned-shell-environment","cwd":".","tipId":"root"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional retained archive"}
+        \\
+    ;
+    try ctx.write(archive, archive_bytes);
+
+    var endpoint: Endpoint = undefined;
+    const url = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+    const common: []const []const u8 = &.{
+        "--mode", "rpc", "--provider", "openai", "--base-url", url, "--api-key", "dummy",
+        "--model", "gpt-4o", "--no-mcp", "--session", archive,
+    };
+    const shell_args = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{ "--rpc-shell", "--tools", "bash" } });
+    const command = if (@import("builtin").os.tag == .windows)
+        "echo env-probe-%PI_PROVIDER%/%PI_MODEL%/%PI_REASONING_LEVEL%"
+    else
+        "printf 'env-probe-%s/%s/%s\\n' \"$PI_PROVIDER\" \"$PI_MODEL\" \"$PI_REASONING_LEVEL\"";
+    const quoted = try std.json.Stringify.valueAlloc(ctx.a, command, .{});
+    const opt = ",\"includeModelEnvironment\":true,\"excludeFromContext\":true";
+    const enabled_probe = try shellModelEnvironmentProbe(ctx, quoted, "opted", opt);
+
+    const denied = try ctx.pi(common, .{ .mock = false, .input = enabled_probe });
+    const denied_rows = try ctx.jsonLines(denied.stdout);
+    try expect(denied_rows.len == 1 and !(try truth(denied_rows[0], "success")));
+    try eql("DirectShellDisabled", try text(denied_rows[0], "error"));
+    try expect(!denied_rows[0].object.contains("data"));
+    const tool_denied = try std.mem.concat(ctx.a, []const u8, &.{ common, &.{ "--rpc-shell", "--no-tools" } });
+    const filtered = try ctx.pi(tool_denied, .{ .mock = false, .input = enabled_probe });
+    const filtered_rows = try ctx.jsonLines(filtered.stdout);
+    try expect(filtered_rows.len == 1 and !(try truth(filtered_rows[0], "success")));
+    try eql("DirectShellDisabled", try text(filtered_rows[0], "error"));
+
+    const original = try shellModelEnvironmentProbe(ctx, quoted, "legacy", "");
+    const explicit_false = try shellModelEnvironmentProbe(ctx, quoted, "legacy", ",\"includeModelEnvironment\":false");
+    const batch = try std.mem.concat(ctx.a, u8, &.{
+        original,
+        enabled_probe,
+        explicit_false,
+        try shellModelEnvironmentProbe(ctx, quoted, "no-exclusion", ",\"includeModelEnvironment\":true"),
+        try shellModelEnvironmentProbe(ctx, quoted, "retained", ",\"includeModelEnvironment\":true,\"excludeFromContext\":false"),
+        try shellModelEnvironmentProbe(ctx, quoted, "malformed", ",\"includeModelEnvironment\":null,\"excludeFromContext\":true"),
+        "{\"id\":\"unlisted-selection\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-unlisted-model\"}\n",
+        try shellModelEnvironmentProbe(ctx, quoted, "unlisted", opt),
+        original,
+    });
+    const serial = try ctx.pi(shell_args, .{ .mock = false, .input = batch });
+    try eql("", serial.stderr);
+    const rows = try ctx.jsonLines(serial.stdout);
+    const order = [_][]const u8{ "legacy", "opted", "legacy", "no-exclusion", "retained", "malformed", "unlisted-selection", "unlisted", "legacy" };
+    try expect(rows.len == order.len);
+    for (rows, order) |row, expected| {
+        try eql("response", try text(row, "type"));
+        try eql(expected, try text(row, "id"));
+    }
+    const inherited = "env-probe-fixture-parent-provider/fixture-parent-model/fixture-parent-level";
+    try shellModelEnvironmentResult(rows[0], inherited);
+    try shellModelEnvironmentResult(rows[1], "env-probe-openai/gpt-4o/off");
+    try shellModelEnvironmentResult(rows[2], inherited);
+    try shellModelEnvironmentResult(rows[8], inherited);
+    try expect(try truth(rows[6], "success"));
+    for ([_]usize{ 3, 4, 5, 7 }, [_][]const u8{
+        "ShellModelEnvironmentRequiresExplicitExclusion", "ShellModelEnvironmentRequiresExplicitExclusion",
+        "InvalidShellModelEnvironmentOption", "DirectShellModelEnvironmentUnavailable",
+    }) |i, reason| {
+        try eql("bash", try text(rows[i], "command"));
+        try expect(!try truth(rows[i], "success"));
+        try eql(reason, try text(rows[i], "error"));
+        try expect(!rows[i].object.contains("data"));
+    }
+    var raw = std.mem.splitScalar(u8, serial.stdout, '\n');
+    var original_line: []const u8 = undefined;
+    for (0..order.len) |i| {
+        const line = raw.next() orelse return error.ExpectedLine;
+        if (i == 0) original_line = line;
+        if (i == 2 or i == 8) try eql(original_line, line);
+    }
+
+    const concurrent_args = try std.mem.concat(ctx.a, []const u8, &.{ shell_args, &.{"--rpc-async"} });
+    const concurrent_input = try std.mem.concat(ctx.a, u8, &.{
+        "{\"id\":\"model\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"gpt-4o-mini\"}\n",
+        "{\"id\":\"level\",\"type\":\"set_thinking_level\",\"level\":\"high\"}\n",
+        try shellModelEnvironmentProbe(ctx, quoted, "owned-worker", opt),
+        "{\"id\":\"join\",\"type\":\"quit\"}\n",
+    });
+    const archived = try ctx.pi(concurrent_args, .{ .mock = false, .input = concurrent_input });
+    try eql("", archived.stderr);
+    const replies = try ctx.jsonLines(archived.stdout);
+    try expect(replies.len == 4);
+    for (replies, [_][]const u8{ "model", "level", "owned-worker", "join" }) |row, id| {
+        try eql("response", try text(row, "type"));
+        try eql(id, try text(row, "id"));
+        try expect(try truth(row, "success"));
+    }
+    try shellModelEnvironmentResult(replies[2], "env-probe-openai/gpt-4o-mini/high");
+    try eql("fixture-parent-provider", ctx.env.get("PI_PROVIDER").?);
+    try eql("fixture-parent-model", ctx.env.get(inherited_model_key).?);
+    try eql("fixture-parent-level", ctx.env.get("PI_REASONING_LEVEL").?);
+    try eql(archive_bytes, try ctx.read(archive));
+    try expect((try endpoint.finish()).len == 0);
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn observedRetryStopAndQueue(ctx: *Case) !void {
