@@ -1,0 +1,20 @@
+# Build only from a clean, fixed source context. Allowlist the standard build inputs.
+**
+!Dockerfile.pi-zig
+!Dockerfile.pi-zig.dockerignore
+!zig-x86_64-linux-0.16.0.tar.xz
+!build.zig
+!build.zig.zon
+!README.md
+!src/
+!src/**
+!tests/
+!tests/**
+!tools/
+!tools/**
+!examples/
+!examples/**
+!LICENSES/
+!LICENSES/**
+!docs/
+!docs/**

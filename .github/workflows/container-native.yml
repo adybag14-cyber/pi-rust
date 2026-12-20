@@ -1,0 +1,267 @@
+name: Native container (Linux amd64)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/container-native.yml'
+      - 'Dockerfile.pi-zig'
+      - 'Dockerfile.pi-zig.dockerignore'
+      - 'examples/container-offline-answer.json'
+      - 'build.zig'
+      - 'build.zig.zon'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/container-native.yml'
+      - 'Dockerfile.pi-zig'
+      - 'Dockerfile.pi-zig.dockerignore'
+      - 'examples/container-offline-answer.json'
+      - 'build.zig'
+      - 'build.zig.zon'
+
+permissions:
+  contents: read
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the exact event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Build and verify the native offline image
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          fail() {
+            printf 'container qualification: %s\n' "$*" >&2
+            exit 1
+          }
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]] ||
+            fail "requires the GitHub-hosted Linux x64 runner"
+          [[ "$(uname -sm)" == "Linux x86_64" ]] || fail "not a native Linux x86-64 host"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid event SHA"
+          assert_checkout() {
+            local head status
+            head=$(git --no-replace-objects rev-parse --verify HEAD) || fail "cannot read checkout"
+            [[ "$head" == "$GITHUB_SHA" ]] || fail "wrong checkout"
+            status=$(git --no-replace-objects status --porcelain=v1) || fail "cannot read checkout state"
+            [[ -z "$status" ]] || fail "checkout is not clean"
+          }
+          assert_checkout
+
+          work=$(mktemp -d "$RUNNER_TEMP/pi-container-native.XXXXXXXX")
+          context="$work/context"
+          mkdir "$context" "$work/docker-config"
+          export DOCKER_CONFIG="$work/docker-config"
+          unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDX_BUILDER BUILDKIT_HOST
+          docker_local=(docker --host unix:///var/run/docker.sock)
+          engine=$("${docker_local[@]}" info --format '{{.OSType}}/{{.Architecture}}') || fail "cannot read local Docker server"
+          [[ "$engine" == linux/x86_64 ]] || fail "non-native local Docker server"
+          "${docker_local[@]}" version --format 'Docker server {{.Server.Version}}'
+          printf 'source_commit=%s runner=%s/%s\n' "$GITHUB_SHA" "$RUNNER_OS" "$RUNNER_ARCH"
+
+          # Create a context from exact committed blobs, without .git, caches or
+          # any untracked files. Refuse other file types before creating a member.
+          python3 - "$GITHUB_SHA" "$context" <<'PY'
+          import hashlib
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          rev, root = sys.argv[1], Path(sys.argv[2])
+          leaves = {"Dockerfile.pi-zig", "Dockerfile.pi-zig.dockerignore", "build.zig", "build.zig.zon", "README.md"}
+          directories = {"src", "tests", "tools", "examples", "LICENSES", "docs"}
+          pins = {
+              "Dockerfile.pi-zig": "13c77f1ee69a90851c0b4e5055a72a0db457e9f9e6430a82f03120c4f449b8a1",
+              "Dockerfile.pi-zig.dockerignore": "5d434dfdac6437701248eb388ec96932180acceaa49a8a2e255ef6ac78980531",
+              "examples/container-offline-answer.json": "549fe548e6592dc24395ce8a163c716fee64ba92070886c4d50258ac74542d1f",
+              "build.zig": "3eb76ffdba628f4878d0e3b085e0082c5b52ac4556b60567446459db932cf0e1",
+              "build.zig.zon": "44a59da5c61e04cf9e61abc49500a9eed693514dbb0a7118fe2e27d9a14eefab",
+          }
+
+          def git(*args):
+              return subprocess.check_output(["git", "--no-replace-objects", *args])
+
+          tree = git("ls-tree", "-r", "-z", rev, "--", *sorted(leaves | directories))
+          if not tree or not tree.endswith(b"\0"):
+              raise SystemExit("invalid source tree framing")
+          seen = set()
+          for record in tree[:-1].split(b"\0"):
+              header, raw_path = record.split(b"\t", 1)
+              mode, kind, oid = header.decode("ascii").split()
+              name = raw_path.decode("utf-8")
+              parts = name.split("/")
+              if (
+                  mode not in {"100644", "100755"} or kind != "blob" or name in seen
+                  or re.fullmatch("[0-9a-f]{40}", oid) is None
+                  or any(p in {"", ".", "..", ".git"} for p in parts)
+                  or any(ord(ch) < 32 or ch in {"\x7f", "\\"} for ch in name)
+                  or (name not in leaves and (len(parts) == 1 or parts[0] not in directories))
+              ):
+                  raise SystemExit("unexpected committed build member")
+              payload = git("cat-file", "blob", oid)
+              if hashlib.sha1(b"blob " + str(len(payload)).encode("ascii") + b"\0" + payload).hexdigest() != oid:
+                  raise SystemExit("source blob mismatch")
+              if name in pins and (mode != "100644" or hashlib.sha256(payload).hexdigest() != pins[name]):
+                  raise SystemExit(f"changed qualification input: {name}")
+              dest = root.joinpath(*parts)
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              with dest.open("xb") as writer:
+                  writer.write(payload)
+              dest.chmod(int(mode[-3:], 8))
+              seen.add(name)
+          if not (leaves | set(pins)).issubset(seen):
+              raise SystemExit("missing required build member")
+          if not all((root / name).is_dir() for name in directories):
+              raise SystemExit("missing build source directory")
+          print(f"committed_context={len(seen)} tree_records_sha256={hashlib.sha256(tree).hexdigest()}")
+          PY
+
+          zig_name='zig-x86_64-linux-0.16.0.tar.xz'
+          zig_url='https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz'
+          zig_sha='70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
+          base_digest='sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b'
+          base="docker.io/library/debian@$base_digest"
+          curl --disable --fail --silent --show-error --proto '=https' --tlsv1.2 \
+            --max-time 180 --max-filesize 55478392 --output "$context/$zig_name" "$zig_url"
+          [[ "$(stat -c %s -- "$context/$zig_name")" == 55478392 ]] || fail "wrong Zig archive length"
+          sha=$(sha256sum < "$context/$zig_name")
+          [[ "${sha%% *}" == "$zig_sha" ]] || fail "wrong Zig archive SHA-256"
+          printf 'zig_archive_bytes=55478392 sha256=%s\n' "$zig_sha"
+
+          "${docker_local[@]}" pull --platform linux/amd64 "$base"
+          "${docker_local[@]}" image inspect "$base" > "$work/base.json"
+          python3 - "$work/base.json" "$base_digest" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as reader:
+              [image] = json.load(reader)
+          digest = sys.argv[2]
+          expected = {f"{name}@{digest}" for name in ("debian", "library/debian", "docker.io/library/debian")}
+          if image["Os"] != "linux" or image["Architecture"] != "amd64" or not (expected & set(image.get("RepoDigests") or [])):
+              raise SystemExit("official amd64 base manifest mismatch")
+          print(f"official_debian_linux_amd64={digest}")
+          PY
+
+          # The Dockerfile also independently verifies the archive and declares
+          # network=none on both RUNs. There is no remote ADD or Dockerfile frontend.
+          DOCKER_BUILDKIT=1 "${docker_local[@]}" build --platform linux/amd64 --pull=false \
+            --network=none --no-cache --progress=plain --iidfile "$work/image.id" \
+            -f "$context/Dockerfile.pi-zig" "$context"
+          image_id=$(< "$work/image.id")
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "invalid local image ID"
+
+          "${docker_local[@]}" image inspect "$image_id" > "$work/image.json"
+          python3 - "$work/image.json" "$image_id" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as reader:
+              [image] = json.load(reader)
+          config = image["Config"]
+          records = config.get("Env") or []
+          env = dict(record.split("=", 1) for record in records)
+          if (
+              image["Id"] != sys.argv[2] or image["Os"] != "linux" or image["Architecture"] != "amd64"
+              or config["User"] != "65532:65532" or config["WorkingDir"] != "/workspace"
+              or config["Entrypoint"] != ["/usr/local/bin/pi"] or config["Cmd"] != ["--help"]
+              or config.get("Volumes") or config.get("ExposedPorts") or config.get("OnBuild")
+              or len(env) != len(records) or set(env) - {"PATH", "HOME", "PI_OFFLINE", "NO_COLOR"}
+              or env.get("HOME") != "/home/pi" or env.get("PI_OFFLINE") != "1" or env.get("NO_COLOR") != "1"
+          ):
+              raise SystemExit("unexpected offline runtime configuration")
+          print(f"scratch_image={image['Id']} runtime_user={config['User']}")
+          PY
+
+          # Inspect the compiled program without starting this temporary container.
+          # docker cp is a local read of the stopped image, not a bind mount.
+          isolated=(--pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges=true)
+          probe=$("${docker_local[@]}" create "${isolated[@]}" "$image_id")
+          [[ "$probe" =~ ^[0-9a-f]{64}$ ]] || fail "invalid inspection container ID"
+          remove_probe() {
+            if [[ -n "$probe" ]]; then
+              "${docker_local[@]}" rm "$probe" >/dev/null 2>&1 || :
+            fi
+          }
+          trap remove_probe EXIT
+          identity=$("${docker_local[@]}" inspect --type container \
+            --format '{{.Image}}/{{.State.Status}}/{{.HostConfig.NetworkMode}}/{{.HostConfig.ReadonlyRootfs}}/{{len .Mounts}}' "$probe")
+          [[ "$identity" == "$image_id/created/none/true/0" ]] ||
+            fail "inspection container is not the expected created, isolated instance"
+          "${docker_local[@]}" cp "$probe:/usr/local/bin/pi" "$work/pi"
+          "${docker_local[@]}" rm "$probe" >/dev/null
+          probe=
+          [[ -f "$work/pi" && ! -L "$work/pi" && -x "$work/pi" ]] || fail "missing ordinary executable"
+          readelf -hW "$work/pi" > "$work/elf.header"
+          readelf -lW "$work/pi" > "$work/elf.program"
+          readelf -dW "$work/pi" > "$work/elf.dynamic"
+          grep -Eq 'Class:[[:space:]]+ELF64[[:space:]]*$' "$work/elf.header" || fail "not ELF64"
+          grep -Eq 'Type:[[:space:]]+(EXEC|DYN)([[:space:]]|$)' "$work/elf.header" || fail "not an executable ELF"
+          grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64[[:space:]]*$' "$work/elf.header" ||
+            fail "not native x86-64 ELF"
+          if grep -Eq '(^|[[:space:]])INTERP([[:space:]]|$)' "$work/elf.program" ||
+              grep -Fq '(NEEDED)' "$work/elf.dynamic"; then
+            fail "expected self-contained executable, found dynamic loader or dependency"
+          fi
+          binary=$(sha256sum < "$work/pi")
+          printf 'static_pi_sha256=%s\n' "${binary%% *}"
+
+          # Record the real process exit and both streams; pass only by comparison.
+          capture() {
+            local label=$1 rc=0
+            shift
+            "${docker_local[@]}" run --rm "${isolated[@]}" "$image_id" "$@" \
+              > "$work/$label.stdout" 2> "$work/$label.stderr" || rc=$?
+            printf '%s\n' "$rc" > "$work/$label.status"
+          }
+          receipt() {
+            local label=$1 result=$2 out err
+            out=$(sha256sum < "$work/$label.stdout")
+            err=$(sha256sum < "$work/$label.stderr")
+            printf '%s exit=%s stdout_bytes=%s stdout_sha256=%s stderr_bytes=%s stderr_sha256=%s\n' \
+              "$result" "$(< "$work/$label.status")" \
+              "$(stat -c %s -- "$work/$label.stdout")" "${out%% *}" \
+              "$(stat -c %s -- "$work/$label.stderr")" "${err%% *}"
+          }
+          help_case=container-default-help
+          capture "$help_case"
+          if [[ "$(< "$work/$help_case.status")" != 0 || -s "$work/$help_case.stderr" ]] ||
+              ! grep -Fxq 'Usage:' "$work/$help_case.stdout" ||
+              ! grep -Fxq '  pi [options] [@files...] [messages...]' "$work/$help_case.stdout"; then
+            receipt "$help_case" "REFUSED default_help" >&2
+            fail "default help did not match"
+          fi
+
+          guards=(--no-approve --no-tools --no-session --no-mcp --no-context-files --no-prompt-templates --no-skills --no-themes)
+          prompt=(-p 'Container smoke fixture')
+          positive=container-scripted-print-offline
+          printf '%s\n' 'Hello from the Pi Zig container.' > "$work/scripted.expected"
+          capture "$positive" "${guards[@]}" --mock-script /opt/pi-zig/answers.json "${prompt[@]}"
+          if [[ "$(< "$work/$positive.status")" != 0 || -s "$work/$positive.stderr" ]] ||
+              ! cmp -s "$work/scripted.expected" "$work/$positive.stdout"; then
+            receipt "$positive" "REFUSED scripted_print" >&2
+            fail "scripted offline print did not match"
+          fi
+
+          negative=container-offline-without-script-refuses
+          printf '%s\n' 'pi: ExpectedMockScript' > "$work/refusal.expected"
+          capture "$negative" "${guards[@]}" "${prompt[@]}"
+          if [[ "$(< "$work/$negative.status")" != 1 || -s "$work/$negative.stdout" ]] ||
+              ! cmp -s "$work/refusal.expected" "$work/$negative.stderr"; then
+            receipt "$negative" "REFUSED missing_script" >&2
+            fail "missing script did not refuse with the expected terminal"
+          fi
+
+          assert_checkout
+          receipt "$help_case" "PASS $help_case"
+          receipt "$positive" "PASS $positive"
+          receipt "$negative" "PASS $negative"

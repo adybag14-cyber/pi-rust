@@ -1,0 +1,30 @@
+# Requires a modern BuildKit builder and the local, pinned linux/amd64 Zig archive.
+FROM docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b AS build
+ARG TARGETPLATFORM
+WORKDIR /src
+COPY zig-x86_64-linux-0.16.0.tar.xz /tmp/zig-x86_64-linux-0.16.0.tar.xz
+RUN --network=none test "$TARGETPLATFORM" = linux/amd64 \
+    && printf '%s  %s\n' '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00' '/tmp/zig-x86_64-linux-0.16.0.tar.xz' \
+       | sha256sum --strict --check -
+# BuildKit extracts the same checked archive from the local build context.
+ADD zig-x86_64-linux-0.16.0.tar.xz /opt/zig/
+
+COPY build.zig build.zig.zon README.md ./
+COPY src/ ./src/
+COPY tests/ ./tests/
+COPY tools/ ./tools/
+COPY examples/ ./examples/
+COPY LICENSES/ ./LICENSES/
+COPY docs/ ./docs/
+RUN --network=none test "$(/opt/zig/zig-x86_64-linux-0.16.0/zig version)" = 0.16.0 \
+    && /opt/zig/zig-x86_64-linux-0.16.0/zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -j1
+
+FROM scratch
+WORKDIR /workspace
+ENV HOME=/home/pi PI_OFFLINE=1 NO_COLOR=1
+COPY --from=build /src/zig-out/bin/pi /usr/local/bin/pi
+COPY --from=build /src/LICENSES/ /usr/share/licenses/pi-zig/
+COPY --from=build /src/examples/container-offline-answer.json /opt/pi-zig/answers.json
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/pi"]
+CMD ["--help"]
