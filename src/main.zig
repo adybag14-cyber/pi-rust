@@ -245,11 +245,17 @@ fn start(init: std.process.Init) !void {
                     try coding.export_html.writeStdoutOmittingHiddenCustom(gpa, io, &archived);
                 } else try coding.export_html.writeStdout(gpa, io, &archived);
             } else if (cli.require_unprojected_jsonl) {
-                try coding.pi_archive.writeUnprojectedActiveStdout(gpa, io, &archived);
+                if (cli.unprojected_entry) |id| {
+                    try coding.pi_archive.writeUnprojectedBranchStdout(gpa, io, &archived, id);
+                } else try coding.pi_archive.writeUnprojectedActiveStdout(gpa, io, &archived);
             } else try coding.pi_archive.writeActiveStdout(gpa, io, &archived, cli.export_omit_hidden_custom);
             return;
         }
         if (cli.require_unprojected_jsonl) {
+            if (cli.unprojected_entry) |id| {
+                try coding.pi_archive.writeUnprojectedBranchFile(gpa, io, &archived, cli.messages.items[0], id);
+                return tui.render.printLine(io, "Exported selected ancestry in Pi v3 format.");
+            }
             try coding.pi_archive.writeUnprojectedActiveFile(gpa, io, &archived, cli.messages.items[0]);
         } else if (cli.export_omit_hidden_custom) {
             try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, cli.messages.items[0], null);

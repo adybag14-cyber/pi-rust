@@ -172,23 +172,28 @@ pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
 /// The CLI has already chosen the exact branch and required redirected
 /// stdout. Serialize fully before the first byte leaves the process.
 pub fn writeActiveStdout(gpa: Allocator, io: Io, sess: *const session.Session, omit_hidden_custom: bool) !void {
-    return writeActiveStdoutView(gpa, io, sess, if (omit_hidden_custom) .omit_hidden_custom else .ordinary);
+    return writeActiveStdoutView(gpa, io, sess, null, if (omit_hidden_custom) .omit_hidden_custom else .ordinary);
 }
 
 pub fn writeUnprojectedActiveStdout(gpa: Allocator, io: Io, sess: *const session.Session) !void {
-    return writeActiveStdoutView(gpa, io, sess, .require_unprojected);
+    return writeActiveStdoutView(gpa, io, sess, null, .require_unprojected);
 }
 
-fn writeActiveStdoutView(gpa: Allocator, io: Io, sess: *const session.Session, view: ActiveView) !void {
-    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), null, view);
+/// Check the exact stored ancestry before creating any detached branch view.
+pub fn writeUnprojectedBranchStdout(gpa: Allocator, io: Io, sess: *const session.Session, entry_id: []const u8) !void {
+    return writeActiveStdoutView(gpa, io, sess, entry_id, .require_unprojected);
+}
+
+fn writeActiveStdoutView(gpa: Allocator, io: Io, sess: *const session.Session, from: ?[]const u8, view: ActiveView) !void {
+    const bytes = try renderAt(gpa, sess, @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), from, view);
     defer gpa.free(bytes);
     try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
 fn renderAt(gpa: Allocator, sess: *const session.Session, now: i64, from: ?[]const u8, view: ActiveView) ![]u8 {
-    // Foreign input or a preselected derived view may already have erased
-    // projection markers. An explicit tip cannot substitute for the stored tip.
-    if (view == .require_unprojected and (sess.foreign_source or from != null))
+    // Foreign and detached branch views may have erased projection markers.
+    // The optional ID is looked up on this still-intact native tree.
+    if (view == .require_unprojected and sess.foreign_source)
         return error.UnprojectedNativeArchiveRequired;
 
     const active = try sess.branchEntriesAt(gpa, from);
@@ -320,6 +325,10 @@ pub fn writeFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []c
 
 pub fn writeUnprojectedActiveFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8) !void {
     try writeFileAt(gpa, io, sess, path, null, .require_unprojected);
+}
+
+pub fn writeUnprojectedBranchFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8, entry_id: []const u8) !void {
+    try writeFileAt(gpa, io, sess, path, entry_id, .require_unprojected);
 }
 
 /// Project the named ancestry, including its own labels, without selecting it

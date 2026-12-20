@@ -68,6 +68,7 @@ pub const Args = struct {
     export_archive_stdin: bool = false,
     export_omit_hidden_custom: bool = false,
     require_unprojected_jsonl: bool = false,
+    unprojected_entry: ?[]const u8 = null,
     migrate_source: ?[]const u8 = null,
     migrate_output: ?[]const u8 = null,
     convert_tree: bool = false,
@@ -436,6 +437,14 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.export_omit_hidden_custom = true;
         } else if (std.mem.eql(u8, arg, "--require-unprojected-jsonl")) {
             result.require_unprojected_jsonl = true;
+        } else if (std.mem.eql(u8, arg, "--unprojected-entry")) {
+            if (result.unprojected_entry != null) return error.ConflictingExport;
+            i += 1;
+            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            const id = raw_args[i];
+            if (id.len == 0 or id.len > 512 or std.mem.indexOfScalar(u8, id, 0) != null or !std.unicode.utf8ValidateSlice(id))
+                return error.InvalidUnprojectedEntry;
+            result.unprojected_entry = id;
         } else if (std.mem.eql(u8, arg, "--export")) {
             i += 1;
             if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
@@ -582,6 +591,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         return error.ExpectedPiRetryAttemptStream;
     if (result.pi_all_request_retry_events and !result.pi_retry_attempt_events)
         return error.ExpectedPiRetryAttemptStream;
+    if (result.unprojected_entry != null and !result.help and !result.version and
+        (!result.require_unprojected_jsonl or result.command != null or result.migrate_source != null or
+            result.view_session != null or result.list_branches != null or result.session_stats != null or
+            result.list_sessions or result.resume_session or result.name != null or result.report_output_cutoff))
+        return error.ExpectedUnprojectedJsonlExport;
     if (result.require_unprojected_jsonl and !result.help and !result.version) {
         const archive_input = result.archive_path orelse return error.ExpectedUnprojectedJsonlExport;
         if (archive_input.len == 0 or std.mem.eql(u8, archive_input, "-") or
@@ -658,6 +672,24 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
         (result.view_session != null or result.list_branches != null or result.session_stats != null))
         return error.ConflictingSessions;
     return result;
+}
+
+test "explicit unprojected export entry requires the strict named archive route" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const parsed = try parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--require-unprojected-jsonl", "--unprojected-entry", "leaf-2" });
+    try t.expectEqualStrings("leaf-2", parsed.unprojected_entry.?);
+    try t.expect(parsed.session_leaf == null and parsed.archiveStdout());
+    try t.expectError(error.ExpectedUnprojectedJsonlExport, parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--unprojected-entry", "leaf-2" }));
+    try t.expectError(error.ExpectedUnprojectedJsonlExport, parseArgs(a, &.{ "pi", "--archive-stdin", "--export-jsonl", "-", "-", "--require-unprojected-jsonl", "--unprojected-entry", "leaf-2" }));
+    try t.expectError(error.ExpectedUnprojectedJsonlExport, parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--require-unprojected-jsonl", "--session-leaf", "ordinary", "--unprojected-entry", "leaf-2" }));
+    try t.expectError(error.ConflictingExport, parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--require-unprojected-jsonl", "--unprojected-entry", "leaf-2", "--unprojected-entry", "another" }));
+    try t.expectError(error.InvalidUnprojectedEntry, parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--require-unprojected-jsonl", "--unprojected-entry", "" }));
+    try t.expectError(error.InvalidUnprojectedEntry, parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--require-unprojected-jsonl", "--unprojected-entry", "x" ** 513 }));
+    const old = try parseArgs(a, &.{ "pi", "--export-jsonl", "owned.jsonl", "-", "--require-unprojected-jsonl" });
+    try t.expect(old.unprojected_entry == null and old.require_unprojected_jsonl);
 }
 
 fn splitCsv(arena: std.mem.Allocator, s: []const u8) ![]const []const u8 {
@@ -755,6 +787,7 @@ pub fn printHelp(writer: anytype) !void {
         \\                            With --export-jsonl or piped --export-html, omit hidden custom rows and their bookmarks
         \\  --require-unprojected-jsonl
         \\                            With --export-jsonl FILE OUT, reject projected active ancestry
+        \\  --unprojected-entry ID     Check one exact stored ancestry instead; requires --require-unprojected-jsonl
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
         \\  --migrate-session IN [--write NEW | --mode json]
         \\                            Validate Pi JSONL, report validation as JSON, or create a new v3 file
