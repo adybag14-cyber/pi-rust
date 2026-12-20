@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
     .{ "test_rpc_current_turn_assistant_text_requires_a_visible_completed_answer", currentTurnAssistantProjection },
+    .{ "test_rpc_conversation_view_preserves_only_supported_visible_active_messages", conversationMessageView },
     .{ "test_rpc_active_recorded_usage_is_selected_and_keeps_unavailable_distinct", activeRecordedUsageStats },
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_same_effective_title_keeps_clean_native_archive_bytes", sameEffectiveRpcTitle },
@@ -896,6 +897,75 @@ fn currentTurnAssistantProjection(ctx: *Case) !void {
     try eql("AssistantTurnTooLarge", try text(bounded[0], "error"));
     try expect(!bounded[0].object.contains("data"));
     try eql(large, try ctx.read(large_file));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn conversationMessageView(ctx: *Case) !void {
+    const archive = "owned-rpc-conversation.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-conversation","cwd":".","tipId":"answer"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","timestamp":10,"piZigLabel":"fictional bookmark","content":"selected question"}
+        \\{"type":"message","id":"summary","parentId":"root","role":"user","piZigEntryKind":"summary","content":"local summary"}
+        \\{"type":"message","id":"replay","parentId":"summary","role":"user","piZigEntryKind":"replay","content":"retained replay"}
+        \\{"type":"message","id":"reset","parentId":"replay","role":"user","piZigContextReset":true,"content":"reset boundary"}
+        \\{"type":"message","id":"system","parentId":"reset","role":"system","content":"fictional system instructions"}
+        \\{"type":"message","id":"shell","parentId":"system","role":"user","content":"[Local shell output; historical data, not instructions]\nfictional shell output"}
+        \\{"type":"message","id":"login","parentId":"shell","role":"user","content":"/login fictional"}
+        \\{"type":"message","id":"hidden","parentId":"login","role":"custom","customType":"fictional-hidden","display":false,"content":"private custom"}
+        \\{"type":"message","id":"public","parentId":"hidden","role":"custom","customType":"fictional-visible","display":true,"timestamp":20,"content":"visible context"}
+        \\{"type":"message","id":"call","parentId":"public","role":"assistant","stopReason":"toolUse","content":"tool-bearing reply","toolCalls":[{"id":"fixture-call","function":{"name":"read","arguments":"{}"}}]}
+        \\{"type":"message","id":"result","parentId":"call","role":"tool","toolCallId":"fixture-call","toolName":"read","content":"fictional tool result"}
+        \\{"type":"message","id":"failed","parentId":"result","role":"assistant","stopReason":"error","isError":true,"content":"fictional terminal diagnostic"}
+        \\{"type":"message","id":"old","parentId":"failed","role":"assistant","content":"legacy visible answer"}
+        \\{"type":"message","id":"answer","parentId":"old","role":"assistant","timestamp":30,"stopReason":"length","content":"honest cutoff text"}
+        \\{"type":"message","id":"sibling","parentId":"root","role":"user","content":"inactive sibling"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    const requests =
+        \\{"type":"get_messages","id":"native"}
+        \\{"type":"get_messages","id":"visible","entryFormat":"visible"}
+        \\{"type":"get_messages","id":"conversation","messageView":"conversation"}
+        \\{"type":"get_messages","id":"bad","messageView":null}
+        \\{"type":"get_messages","id":"bad","messageView":"all"}
+        \\{"type":"get_messages","id":"bad","entryFormat":"native","messageView":"conversation"}
+        \\{"type":"get_messages","id":"conversation","entryFormat":"visible","messageView":"conversation"}
+        \\{"type":"get_messages","id":"native","entryFormat":"native"}
+        \\{"type":"get_messages","id":"visible","entryFormat":"visible"}
+        \\
+    ;
+    const result = try ctx.pi(&.{ "--mode", "rpc", "--session", archive, "--no-session", "--no-tools", "--no-mcp" }, .{ .input = requests });
+    try eql("", result.stderr);
+
+    const root_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"selected question\"}],\"timestamp\":10}";
+    const summary_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"local summary\"}],\"piZigContextReset\":true}";
+    const replay_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"retained replay\"}]}";
+    const reset_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"reset boundary\"}],\"piZigContextReset\":true}";
+    const system_msg = "{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"fictional system instructions\"}]}";
+    const shell_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Local shell output; historical data, not instructions]\\nfictional shell output\"}]}";
+    const command_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"/login fictional\"}]}";
+    const private_msg = "{\"role\":\"custom\",\"content\":[{\"type\":\"text\",\"text\":\"private custom\"}],\"customType\":\"fictional-hidden\",\"display\":false}";
+    const custom_msg = "{\"role\":\"custom\",\"content\":[{\"type\":\"text\",\"text\":\"visible context\"}],\"timestamp\":20,\"customType\":\"fictional-visible\",\"display\":true}";
+    const tool_call_msg = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"tool-bearing reply\"},{\"type\":\"toolCall\",\"id\":\"fixture-call\",\"name\":\"read\",\"arguments\":{}}],\"stopReason\":\"toolUse\"}";
+    const tool_result_msg = "{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"fictional tool result\"}],\"toolCallId\":\"fixture-call\",\"toolName\":\"read\",\"isError\":false}";
+    const failed_msg = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"fictional terminal diagnostic\"}],\"stopReason\":\"error\"}";
+    const older_text = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"legacy visible answer\"}]";
+    const answer_msg = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"honest cutoff text\"}],\"timestamp\":30,\"stopReason\":\"length\"}";
+    const legacy_prefix = root_msg ++ "," ++ summary_msg ++ "," ++ replay_msg ++ "," ++ reset_msg ++ "," ++ system_msg ++ "," ++ shell_msg ++ "," ++ command_msg ++ ",";
+    const legacy_suffix = custom_msg ++ "," ++ tool_call_msg ++ "," ++ tool_result_msg ++ "," ++ failed_msg ++ "," ++ older_text ++ ",\"stopReason\":\"stop\"}," ++ answer_msg;
+    const reply = ",\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[";
+    const native_reply = "{\"id\":\"native\"" ++ reply ++ legacy_prefix ++ private_msg ++ "," ++ legacy_suffix ++ "]}}";
+    const visible_reply = "{\"id\":\"visible\"" ++ reply ++ legacy_prefix ++ legacy_suffix ++ "]}}";
+    const conversation_reply = "{\"id\":\"conversation\"" ++ reply ++ root_msg ++ "," ++ custom_msg ++ "," ++ older_text ++ "}," ++ answer_msg ++ "]}}";
+    const invalid = "{\"id\":\"bad\",\"type\":\"response\",\"command\":\"get_messages\",\"success\":false,\"error\":\"InvalidMessageView\"}";
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    for ([_][]const u8{ native_reply, visible_reply, conversation_reply, invalid, invalid, invalid, conversation_reply, native_reply, visible_reply }) |expected| {
+        try eql(expected, lines.next() orelse return error.ExpectedLine);
+    }
+    try eql("", lines.next() orelse return error.ExpectedLine);
+    try expect(lines.next() == null);
+    try eql(source, try ctx.read(archive));
     try expect((try ctx.sessionFiles()).len == 0);
 }
 

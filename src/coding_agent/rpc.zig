@@ -200,6 +200,14 @@ fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]sessio
     return rows.toOwnedSlice(arena);
 }
 
+/// This visible subset is a stored conversation, not reconstructed agent
+/// state. Keep protected rows, context copies, and tool payloads out.
+fn visibleConversationMessage(entry: *const session.SessionEntry) bool {
+    if (entry.kind != .message or entry.context_reset or entry.is_error or entry.terminalDiagnostic() or
+        entry.tool_calls_json != null or entry.tool_call_id != null or entry.tool_name != null) return false;
+    return agent.transcript.hidden(entry) == null;
+}
+
 const CurrentAssistantText = struct {
     text: Value = .null,
     status: enum { complete, incomplete, terminalDiagnostic, toolOnly, noVisibleText } = .incomplete,
@@ -1177,12 +1185,19 @@ pub const Server = struct {
         }
         if (eq(cmd, "get_messages")) {
             const format = try EntryFormat.parse(obj);
+            const conversation = if (obj.object.get("messageView")) |view| blk: {
+                if (view != .string or !eq(view.string, "conversation") or
+                    (obj.object.contains("entryFormat") and format != .visible)) return error.InvalidMessageView;
+                break :blk true;
+            } else false;
             const branch = try sess.branchEntries(arena);
             const messages = try arena.alloc(Message, branch.len);
             var count: usize = 0;
             for (branch) |e| {
-                if (format.redacts(e)) continue;
+                if (format.redacts(e) or (conversation and !visibleConversationMessage(e))) continue;
                 messages[count] = try Message.from(arena, e);
+                // Do not turn a legacy text row into evidence of a normal stop.
+                if (conversation and e.stop_reason == null) messages[count].stopReason = null;
                 count += 1;
             }
             return req.ok(.{ .messages = messages[0..count] });
