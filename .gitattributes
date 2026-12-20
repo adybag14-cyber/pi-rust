@@ -57,3 +57,6 @@ src/agent/loop.zig text eol=lf
 # Preserve committed line endings for scoped MCP source checks.
 src/coding_agent/mcp.zig text eol=lf
 tests/native/mcp_cases.zig text eol=lf
+
+# Preserve committed line endings for the scoped SDK tool read checks.
+src/agent/tools.zig text eol=lf

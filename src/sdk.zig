@@ -123,6 +123,8 @@ pub const resolveModelReference = @import("coding_agent/model_reference.zig").re
 
 pub const ReadTool = enum { read, grep, find, ls };
 pub const ToolSet = std.enums.EnumSet(ReadTool);
+pub const ReadPolicy = agent.tools.ReadPolicy;
+pub const ReadPolicyDecision = agent.tools.ReadPolicyDecision;
 
 /// Optional context-accounting hints for a caller-supplied model. They
 /// never enable automatic compaction or change the model's context window.
@@ -584,6 +586,12 @@ pub const Options = struct {
     context: []const u8 = "",
     /// Only opt in for trusted data. Read-only does not sandbox the filesystem.
     tools: []const ReadTool = &.{},
+    /// A synchronous veto of an already enabled built-in read, not a grant.
+    /// Path admission (which may inspect metadata) and parameter checks come
+    /// first. The callback receives only its trusted, caller-supplied context,
+    /// borrowed until deinit. It runs under ordinary prompt/queue admission;
+    /// do not reenter this session. This is not a process sandbox.
+    read_policy: ?ReadPolicy = null,
     /// Explicit absolute home for tilde-prefixed paths in granted read tools.
     /// No environment lookup; null keeps a literal tilde.
     tool_home: ?[]const u8 = null,
@@ -1729,6 +1737,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .compaction = options.compaction,
         .tool_filter = .{ .allow = toolNames(names, granted), .read_only = true },
         .tool_home = try copied(a, options.tool_home),
+        .read_policy = options.read_policy,
     };
     const result: AgentSession = .{
         .gpa = gpa,
@@ -9037,6 +9046,202 @@ test "native SDK read execution reports no marks for a granted but aborted call"
     try t.expectEqual(@as(usize, 0), witness.executions);
     try t.expectEqual(@as(usize, 1), mock.index);
     try t.expect(session.state().active_tools.contains(.read));
+}
+
+test "SDK read veto follows admission and suppresses the actual reader and its observer" {
+    const t = std.testing;
+    const a = t.allocator;
+    const body = "fictional admitted read body";
+    const valid = "{\"path\":\"read-policy.txt\"}";
+    const Mark = enum { tool_call, decision, started, opened, body_read, finished, tool_result };
+    const rejected: []const Mark = &.{ .tool_call, .tool_result };
+    const vetoed: []const Mark = &.{ .tool_call, .decision, .tool_result };
+    const permitted: []const Mark = &.{ .tool_call, .decision, .started, .opened, .body_read, .finished, .tool_result };
+    const default_read: []const Mark = &.{ .tool_call, .started, .opened, .body_read, .finished, .tool_result };
+    const ReadVetoWitness = struct {
+        // Preserve the original Io backend and userdata. Only this test's
+        // exact owned file is forwarded, on the synchronous call thread.
+        threadlocal var io_probe: ?*@This() = null;
+        const OpenSig = @typeInfo(@typeInfo(@FieldType(Io.VTable, "dirOpenFile")).pointer.child).@"fn";
+        const ReadSig = @typeInfo(@typeInfo(@FieldType(Io.VTable, "fileReadPositional")).pointer.child).@"fn";
+
+        owner: ?*AgentSession = null,
+        file_path: []const u8,
+        expected_text: []const u8,
+        exact_text: bool,
+        expect_error: bool,
+        choice: ReadPolicyDecision,
+        trace: [7]Mark = undefined,
+        used: usize = 0,
+        opens: usize = 0,
+        reads: usize = 0,
+        opened: ?Io.File = null,
+        clean: bool = true,
+
+        fn record(self: *@This(), mark: Mark) void {
+            if (self.used == self.trace.len) {
+                self.clean = false;
+                return;
+            }
+            self.trace[self.used] = mark;
+            self.used += 1;
+        }
+
+        fn openBody(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: OpenSig.params[3].type.?) OpenSig.return_type.? {
+            const self = io_probe orelse return error.FileNotFound;
+            self.opens += 1;
+            self.record(.opened);
+            if (!std.mem.eql(u8, path, self.file_path)) {
+                self.clean = false;
+                return error.FileNotFound;
+            }
+            const file = try t.io.vtable.dirOpenFile(userdata, dir, path, options);
+            self.opened = file;
+            return file;
+        }
+
+        fn readBody(userdata: ?*anyopaque, file: Io.File, data: ReadSig.params[2].type.?, offset: u64) ReadSig.return_type.? {
+            const self = io_probe orelse return error.NotOpenForReading;
+            if (self.reads == 0) self.record(.body_read);
+            self.reads += 1;
+            if (self.opened == null or self.opened.?.handle != file.handle) {
+                self.clean = false;
+                return error.NotOpenForReading;
+            }
+            return t.io.vtable.fileReadPositional(userdata, file, data, offset);
+        }
+
+        fn decide(raw: ?*anyopaque) ReadPolicyDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.record(.decision);
+            const owner = self.owner.?;
+            if (!owner.state().running or !owner.queue.busy()) self.clean = false;
+            t.expectError(error.AgentBusy, owner.setActiveTools(&.{})) catch {
+                self.clean = false;
+            };
+            return self.choice;
+        }
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn execution(raw: ?*anyopaque, kind: NativeReadExecution) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.record(switch (kind) {
+                .started => .started,
+                .finished => .finished,
+            });
+        }
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (value.kind) {
+                .tool_call => self.record(.tool_call),
+                .tool_result => {
+                    self.record(.tool_result);
+                    const matches = if (self.exact_text)
+                        std.mem.eql(u8, value.text, self.expected_text)
+                    else
+                        std.mem.indexOf(u8, value.text, self.expected_text) != null;
+                    if (!matches or value.is_error != self.expect_error or value.read_truncation != null)
+                        self.clean = false;
+                },
+                else => {},
+            }
+        }
+    };
+
+    const Case = struct {
+        args: []const u8 = valid,
+        result: []const u8,
+        trace: []const Mark = rejected,
+        grant: bool = true,
+        active: bool = true,
+        policy: ?ReadPolicyDecision = .deny,
+        expect_error: bool = true,
+        exact_text: bool = true,
+        body_read: bool = false,
+
+        fn script(comptime self: @This()) []const u8 {
+            const enabled = if (self.grant and self.active) "[\"read\"]" else "[]";
+            const failed = if (self.expect_error) "true" else "false";
+            return "[{\"expect\":{\"tools\":" ++ enabled ++
+                "},\"tool_calls\":[{\"id\":\"read-policy\",\"name\":\"read\",\"arguments\":" ++ self.args ++ "}]}" ++
+                ",{\"content\":\"fictional read complete\",\"expect\":{\"last_tool_call_id\":\"read-policy\",\"last_contains\":\"" ++
+                self.result ++ "\",\"last_is_error\":" ++ failed ++ "}}]";
+        }
+    };
+    const cases = [_]Case{
+        .{ .result = "tool disabled: read", .grant = false, .policy = .permit },
+        .{ .result = "tool disabled: read", .active = false, .policy = .permit },
+        .{ .args = "{\"path\":7}", .result = "invalid parameters", .exact_text = false },
+        .{ .args = "{\"path\":\"file://\"}", .result = "read failed: InvalidFileUrl" },
+        .{ .args = "{\"path\":\"read-policy.txt\",\"offset\":0}", .result = "read failed: ExpectedPositiveLineNumber" },
+        .{ .args = "{\"path\":\"read-policy.txt\",\"limit\":0}", .result = "read failed: ExpectedPositiveLineNumber" },
+        .{ .result = "read denied by host policy", .trace = vetoed },
+        .{ .result = body, .trace = permitted, .policy = .permit, .expect_error = false, .body_read = true },
+        .{ .result = body, .trace = default_read, .policy = null, .expect_error = false, .body_read = true },
+        .{
+            .args = "{\"path\":\"read-policy.txt\",\"offset\":9}",
+            .result = "beyond end of file",
+            .trace = permitted,
+            .policy = .permit,
+            .exact_text = false,
+            .body_read = true,
+        },
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "read-policy.txt", .data = body });
+    var cwd_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buffer[0..try tmp.dir.realPath(t.io, &cwd_buffer)];
+    const expected_path = try std.fs.path.resolve(a, &.{ cwd, "read-policy.txt" });
+    defer a.free(expected_path);
+    var vtable = t.io.vtable.*;
+    vtable.dirOpenFile = ReadVetoWitness.openBody;
+    vtable.fileReadPositional = ReadVetoWitness.readBody;
+    const measured_io: Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+
+    inline for (cases) |case| {
+        var mock = try ai.mock.MockModel.loadFromJson(a, comptime case.script());
+        defer mock.deinit(a);
+        var witness: ReadVetoWitness = .{
+            .file_path = expected_path,
+            .expected_text = case.result,
+            .exact_text = case.exact_text,
+            .expect_error = case.expect_error,
+            .choice = case.policy orelse .deny,
+        };
+        var owner = try createAgentSession(a, measured_io, .{
+            .client = mock.client(),
+            .cwd = cwd,
+            .tools = if (case.grant) &.{.read} else &.{},
+            .read_policy = if (case.policy != null) .{ .context = &witness, .decide = ReadVetoWitness.decide } else null,
+            .native_extension = .{
+                .id = "owned.read-policy",
+                .manifest = "{\"id\":\"owned.read-policy\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+                .context = &witness,
+                .receive = ReadVetoWitness.lifecycle,
+                .observe_read_execution = ReadVetoWitness.execution,
+            },
+        });
+        defer owner.deinit();
+        if (!case.active) try owner.setActiveTools(&.{});
+        witness.owner = &owner;
+        try t.expect(ReadVetoWitness.io_probe == null);
+        ReadVetoWitness.io_probe = &witness;
+        defer ReadVetoWitness.io_probe = null;
+        var result = try owner.prompt("Inspect the owned synthetic fixture", .{ .context = &witness, .receive = ReadVetoWitness.event });
+        defer result.deinit(a);
+        try t.expectEqualStrings("fictional read complete", result.final_text);
+        try t.expectEqualSlices(Mark, case.trace, witness.trace[0..witness.used]);
+        try t.expectEqual(@as(usize, @intFromBool(case.body_read)), witness.opens);
+        try t.expectEqual(case.body_read, witness.reads != 0);
+        try t.expect(witness.clean and !owner.state().running and owner.pending() == 0);
+        try t.expectEqual(case.grant, owner.getGrantedTools().contains(.read));
+        try t.expectEqual(case.grant and case.active, owner.getActiveTools().contains(.read));
+        try t.expectEqual(@as(usize, 2), mock.index);
+    }
 }
 
 test "native session observation flags are explicit independent and bounded" {

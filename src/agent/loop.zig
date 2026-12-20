@@ -151,6 +151,7 @@ pub const AgentConfig = struct {
     fuzzy_edits: bool = false,
     /// Observes an already enabled built-in read only; never changes the filter.
     read_execution: ?tools.ReadExecutionObserver = null,
+    read_policy: ?tools.ReadPolicy = null,
     verbose: bool = false,
     stream: bool = false,
     api: ?[]const u8 = null,
@@ -730,6 +731,7 @@ fn runObserved(
             .mutation_queue = config.mutation_queue,
             .fuzzy_edits = config.fuzzy_edits,
             .read_execution = config.read_execution,
+            .read_policy = config.read_policy,
         };
         for (response.tool_calls) |tc| {
             emit(on_event, event_ctx, .{ .kind = .tool_call, .name = tc.name, .id = tc.id, .text = tc.arguments });

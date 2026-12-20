@@ -62,15 +62,15 @@ jobs:
           source tests/native/no_node_ci.sh
           guard_node_aliases "$PWD" check
           zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
-          for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig; do
+          for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig src/agent/tools.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'SDK source differs from canonical Git blob: %s\n' "$source" >&2
               exit 1
             fi
           done
           printf '%s\n' 'SDK source matches canonical Git blobs'
-          if ! zig fmt --check src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig; then
-            for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig; do
+          if ! zig fmt --check src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig src/agent/tools.zig; then
+            for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig src/agent/tools.zig; do
               if zig fmt --check "$source"; then continue; fi
               canonical="$(mktemp "$PWD/.zig-cache/sdk-owner-budget-format.XXXXXX")"
               zig fmt --stdin < "$source" > "$canonical"
@@ -137,6 +137,7 @@ jobs:
             --test-filter 'saved picker title rename refuses stale generations and keeps sibling bytes' \
             --test-filter 'SDK native session preflight pairs exact v2 interest with an explicit callback' \
             --test-filter 'SDK native session preflight vetoes only validated fork and changed tree commits without admitting work' \
+            --test-filter 'SDK read veto follows admission and suppresses the actual reader and its observer' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig tests/native/profile_cases.zig src/coding_agent/mcp.zig tests/native/mcp_cases.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then

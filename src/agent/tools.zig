@@ -35,6 +35,15 @@ pub const ReadExecutionObserver = struct {
     receive: *const fn (?*anyopaque, ReadExecution) void,
 };
 
+pub const ReadPolicyDecision = enum { permit, deny };
+
+/// Narrow an already admitted built-in read. No request data or authority
+/// passes through the callback; a permit just keeps the old reader.
+pub const ReadPolicy = struct {
+    context: ?*anyopaque = null,
+    decide: *const fn (?*anyopaque) ReadPolicyDecision,
+};
+
 pub const ToolContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -48,6 +57,7 @@ pub const ToolContext = struct {
     /// Only a trusted host may opt in. Tool JSON cannot grant this behavior.
     fuzzy_edits: bool = false,
     read_execution: ?ReadExecutionObserver = null,
+    read_policy: ?ReadPolicy = null,
 };
 
 /// Defense in depth only: a shell running as the current user is not a sandbox.
@@ -240,6 +250,7 @@ fn executeRead(ctx: ToolContext, arguments_json: []const u8) !ToolResult {
     const data = readWithObserver(ctx, full, req, &total) catch |err| switch (err) {
         error.OffsetBeyondEndOfFile => return errMsg(ctx.gpa, "read failed: Offset {d} is beyond end of file ({d} lines total)", .{ req.offset, total }),
         error.FileNotFound => return errMsg(ctx.gpa, "read failed: FileNotFound (ENOENT)", .{}),
+        error.ReadDeniedByHostPolicy => return errMsg(ctx.gpa, "read denied by host policy", .{}),
         else => return errMsg(ctx.gpa, "read failed: {s}", .{@errorName(err)}),
     };
     return .{
@@ -254,6 +265,9 @@ fn readWithObserver(ctx: ToolContext, full: []const u8, req: files.Read, total: 
     // Match the reader's argument guard before publishing an execution mark.
     // A valid attempt may still fail in the reader; neither mark reports why.
     if (req.offset == 0 or req.limit == 0) return error.ExpectedPositiveLineNumber;
+    if (ctx.read_policy) |policy| {
+        if (policy.decide(policy.context) == .deny) return error.ReadDeniedByHostPolicy;
+    }
     if (ctx.read_execution) |observer| observer.receive(observer.context, .started);
     defer if (ctx.read_execution) |observer| observer.receive(observer.context, .finished);
     return files.readReportingEof(ctx.gpa, ctx.io, full, req.offset, req.limit, total);
