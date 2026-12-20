@@ -140,7 +140,7 @@ pub fn savedSessionWithTitles(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader
     const saved = try a.alloc(picker.Saved, rows.len);
     for (rows, 0..) |row, i| {
         saved[i] = .{
-            .named = std.mem.trim(u8, row.name, " \t\r\n").len != 0,
+            .named = @import("../agent/command_space.zig").trim(row.name).len != 0,
             .path = row.path,
             .parent_hint = parent_hints.get(row.path),
         };
