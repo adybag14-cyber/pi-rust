@@ -504,7 +504,7 @@ test "ambiguous Markdown angle text stays literal inside and after opaque syntax
     var controls: Formatter = .{ .links = true };
     try expectAngleWire(&controls, "<" ++ url ++ "\x07>", "<" ++ url ++ "\u{fffd}>");
 
-    const opaque = [_][]const []const u8{
+    const opaque_cases = [_][]const []const u8{
         &.{ "<div>", angle, "</div>", angle },
         &.{ "<!-- start", angle, "-->", angle },
         &.{ "\x60unfinished code", angle, "closing\x60", angle },
@@ -512,7 +512,7 @@ test "ambiguous Markdown angle text stays literal inside and after opaque syntax
         &.{ "![unfinished image", angle, "](image.png)", angle },
         &.{ "> ~~~", "> " ++ angle, "> ~~~", angle },
     };
-    for (opaque) |lines| {
+    for (opaque_cases) |lines| {
         var fmt: Formatter = .{ .links = true };
         for (lines) |literal| try expectAngleWire(&fmt, literal, literal);
     }
