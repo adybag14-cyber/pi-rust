@@ -1716,7 +1716,8 @@ fn treeNeighborhoodEdges(ctx: *Case) !void {
         \\
     );
     for (0..65) |i| {
-        const line = try std.fmt.allocPrint(ctx.a,
+        const line = try std.fmt.allocPrint(
+            ctx.a,
             "{{\"type\":\"message\",\"id\":\"wide-{d}\",\"parentId\":\"wide\",\"role\":\"user\",\"content\":\"fictional\"}}\n",
             .{i},
         );
