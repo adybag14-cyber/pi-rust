@@ -43,6 +43,7 @@ pub const cases = .{
     .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
+    .{ "test_local_fullscreen_exit_reload_uses_last_good_owner_choice_and_keeps_trusted_startup", reloadFullscreenExitOutput },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
     .{ "test_fullscreen_explicit_escape_interrupt_requires_a_complete_key_report", interruptEscape },
@@ -469,6 +470,95 @@ fn historyDraft(ctx: *Case) !void {
     try ctx.expectUsers("windows.jsonl", &.{ "first", "second", "first", "a👩‍💻!b", "second" });
     try Case.contains(output, "restored receipt");
     try Case.contains(output, "deduped receipt");
+}
+
+fn reloadFullscreenExitOutput(ctx: *Case) !void {
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const initial = "{\"fullscreenExitOutput\":\"resume-hint\"}";
+    const updated = "{\"fullscreenExitOutput\":\"transcript\"}";
+    const invalid = "{\"fullscreenExitOutput\":true}";
+    const saved = "Saved session ID: owner-exit-reload";
+    const recap = "Recent conversation (active branch):";
+    const active = "owned active exit reply";
+    const hidden = "INACTIVE-OWNER-EXIT-RELOAD";
+    const leave = "\x1b[?1049l";
+    const archive_source =
+        \\{"type":"header","id":"owner-exit-reload","cwd":".","tipId":"m3","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"owned active exit question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"INACTIVE-OWNER-EXIT-RELOAD"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"owned active exit reply"}
+        \\
+    ;
+    const owned = struct {
+        fn change(c: *Case, content: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = content } },
+            } }, .{}));
+        }
+    };
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |name| {
+        _ = ctx.env.swapRemove(name);
+    }
+    try ctx.write(project, updated);
+    for ([_]bool{ false, true }) |trusted| {
+        const archive = if (trusted) "exit-reload-trusted.jsonl" else "exit-reload-owner.jsonl";
+        const trust_marker = if (trusted) "Project resources: approved for this run." else "Project resources: ignored.";
+        try ctx.write(profile, initial);
+        try ctx.write(archive, archive_source);
+        try ctx.answersValue([_]Case.Json{
+            try owned.change(ctx, updated, "owner-exit-good"),
+            try ctx.parse("{\"content\":\"owned exit choice written\"}"),
+            try owned.change(ctx, invalid, "owner-exit-bad"),
+            try ctx.parse("{\"content\":\"owned invalid exit choice written\"}"),
+        });
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .flags = if (trusted) &.{ "--approve", "--tools", "write" } else &.{ "--tools", "write" },
+            .stages = &.{
+                .{ .keys = "/trust\r" },
+                .{ .wait_for = .{ .saw = trust_marker }, .keys = "write the owned exit choice\r" },
+                .{ .wait_for = .{ .saw = "owned exit choice written" }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "write the invalid owned exit choice\r" },
+                .{ .wait_for = .{ .saw = "owned invalid exit choice written" }, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, trust_marker);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Reloaded:"));
+        const end = std.mem.lastIndexOf(u8, output, leave) orelse return error.ScreenNotRestored;
+        try Case.absent(output[0..end], recap);
+        try Case.absent(output[0..end], saved);
+        try Case.absent(output, hidden);
+        if (trusted) {
+            try Case.contains(output[end..], saved);
+            try Case.absent(output, recap);
+            try Case.absent(output[end..], active);
+        } else {
+            try Case.contains(output[end..], recap);
+            try Case.contains(output[end..], "assistant: " ++ active);
+            try Case.absent(output, saved);
+        }
+        try std.testing.expectEqualStrings(invalid, try ctx.read(profile));
+        try std.testing.expectEqualStrings(updated, try ctx.read(project));
+    }
+
+    try ctx.write(profile, updated);
+    const pipe_archive = "exit-reload-pipe.jsonl";
+    try ctx.write(pipe_archive, archive_source);
+    const pipe = try ctx.pi(&.{ "-i", "--tui-mode", "fullscreen", "--session", pipe_archive, "--no-tools" }, .{
+        .input = "/reload\n/quit\n",
+    });
+    try Case.contains(pipe.stdout, "Reloaded:");
+    try Case.absent(pipe.stdout, recap);
+    try Case.absent(pipe.stdout, saved);
+    try Case.absent(pipe.stdout, active);
+    try Case.absent(pipe.stdout, hidden);
+    try Case.absent(pipe.stdout, "\x1b[?1049h");
+    try Case.absent(pipe.stdout, leave);
+    try std.testing.expectEqualStrings(archive_source, try ctx.read(pipe_archive));
 }
 
 fn exitOutput(ctx: *Case) !void {
