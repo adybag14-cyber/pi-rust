@@ -348,6 +348,12 @@ pub const CustomMessage = struct {
     /// This controls presentation only. Future turns still send the content
     /// to the configured client as user-level context.
     display: bool,
+
+    fn validateForStorage(message: CustomMessage) !void {
+        if (!agent.session.validLabel(message.custom_type)) return error.InvalidCustomType;
+        if (message.content.len > 64 * 1024) return error.CustomMessageTooLarge;
+        try validate(message.content);
+    }
 };
 
 /// Binary attachments, not paths or URLs. Bytes need only outlive the call.
@@ -685,17 +691,111 @@ pub const PromptCompletion = union(enum) {
     }
 };
 
+pub const DeferredCustomAdmission = enum { staged };
+
+/// The auxiliary append is independent of the old prompt result.
+pub const DeferredCustomSettlement = union(enum) {
+    not_staged,
+    stage_refused: anyerror,
+    discarded: enum { not_started, aborted, run_failed, turn_limit, owner_changed },
+    append_refused: anyerror,
+    committed,
+};
+
+pub const PromptWithDeferredCustom = struct {
+    prompt: PromptCompletion,
+    custom: DeferredCustomSettlement,
+
+    /// Use the same allocator as the prompt's owning session.
+    pub fn deinit(self: *PromptWithDeferredCustom, allocator: Allocator) void {
+        self.prompt.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+const DeferredCustomStage = struct {
+    gpa: Allocator,
+    message: ?CustomMessage = null,
+    refused: ?anyerror = null,
+    store_owner: ?*const agent.session.Store = null,
+    destination_allocation: ?usize = null,
+    stamp: ?HistorySelectionStamp = null,
+    // Native Store IDs are bounded to 128 bytes. Keep this private and copy
+    // it: a valid same-owner projection may release the old ID allocation.
+    owner_id: [128]u8 = undefined,
+    owner_id_len: usize = 0,
+
+    fn clear(self: *DeferredCustomStage) void {
+        if (self.message) |message| {
+            self.gpa.free(message.custom_type);
+            self.gpa.free(message.content);
+        }
+        self.message = null;
+        self.store_owner = null;
+        self.destination_allocation = null;
+        self.stamp = null;
+        self.owner_id_len = 0;
+    }
+
+    fn admit(self: *DeferredCustomStage, owner: *AgentSession, message: CustomMessage) !DeferredCustomAdmission {
+        if (self.refused != null) return error.DeferredCustomAdmissionClosed;
+        self.copyOne(owner, message) catch |err| {
+            self.clear();
+            self.refused = err;
+            return err;
+        };
+        return .staged;
+    }
+
+    fn copyOne(self: *DeferredCustomStage, owner: *AgentSession, message: CustomMessage) !void {
+        if (owner.queue.aborted()) return error.Aborted;
+        if (self.message != null) return error.DeferredCustomAlreadyStaged;
+        try message.validateForStorage();
+        const id = owner.store.session.id;
+        if (id.len == 0 or id.len > self.owner_id.len) return error.DeferredCustomOwnerChanged;
+        const kind = try self.gpa.dupe(u8, message.custom_type);
+        errdefer self.gpa.free(kind);
+        const content = try self.gpa.dupe(u8, message.content);
+        @memcpy(self.owner_id[0..id.len], id);
+        self.owner_id_len = id.len;
+        self.store_owner = &owner.store;
+        self.destination_allocation = destinationAllocation(owner);
+        self.stamp = owner.history_selection_stamp;
+        self.message = .{ .custom_type = kind, .content = content, .display = message.display };
+    }
+
+    fn destinationAllocation(owner: *const AgentSession) ?usize {
+        // A projection keeps the same destination allocation; reopening
+        // even the same ID owns a different one. Never read or copy the path.
+        return if (owner.store.path) |owned| @intFromPtr(owned.ptr) else null;
+    }
+
+    fn sameOwner(self: *const DeferredCustomStage, owner: *const AgentSession) bool {
+        return self.store_owner == &owner.store and self.destination_allocation == destinationAllocation(owner) and
+            self.stamp == owner.history_selection_stamp and
+            std.mem.eql(u8, self.owner_id[0..self.owner_id_len], owner.store.session.id);
+    }
+};
+
 const CallListener = union(enum) {
     legacy: Listener,
     controlled: PerCallListener,
+    deferred_custom: struct { listener: Listener, stage: *DeferredCustomStage },
 
-    fn deliver(self: CallListener, value: agent.AgentEvent) PerCallListenerDecision {
+    fn deliver(self: CallListener, owner: *AgentSession, value: agent.AgentEvent) PerCallListenerDecision {
         return switch (self) {
             .legacy => |local| blk: {
                 local.deliver(value);
                 break :blk .continue_receiving;
             },
             .controlled => |local| local.receive(local.context, projectListenerEvent(value)),
+            .deferred_custom => |local| blk: {
+                std.debug.assert(owner.deferred_custom_delivery == null);
+                owner.deferred_custom_delivery = local.stage;
+                defer owner.deferred_custom_delivery = null;
+                local.listener.deliver(value);
+                break :blk .continue_receiving;
+            },
         };
     }
 };
@@ -765,7 +865,7 @@ const Delivery = struct {
             if (slot.listener) |listener| listener.deliver(event);
         }
         if (delivery.local) |local| {
-            if (local.deliver(event) == .stop_receiving) delivery.local = null;
+            if (local.deliver(delivery.session, event) == .stop_receiving) delivery.local = null;
         }
         if (NativePromptActivity.fromEngine(event.kind)) |activity|
             delivery.session.notifyNativeActivity(activity);
@@ -1771,6 +1871,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
 /// One owner. Do not copy, move or deinitialize while running. This synchronous
 /// facade does not spawn threads. From a listener, use only queue operations
 /// (except clearQueue), state, unsubscribe, abort, isRetrying and abortRetry.
+/// Only the explicit local deferred-custom listener may stage a custom row.
 /// Do not mutate fields directly.
 pub const AgentSession = struct {
     base_system: []const u8,
@@ -1797,6 +1898,7 @@ pub const AgentSession = struct {
     observers: std.ArrayList(ObserverSlot) = .empty,
     native_extension: ?NativeExtensionLease = null,
     history_selection_stamp: ?HistorySelectionStamp = null,
+    deferred_custom_delivery: ?*DeferredCustomStage = null,
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
@@ -1912,13 +2014,56 @@ pub const AgentSession = struct {
     /// Run the same single prompt with an explicit local completion. Submitted
     /// to the local engine does not mean a provider received the request.
     pub fn promptInputWithOutcome(self: *AgentSession, input: Input, listener: ?Listener) PromptCompletion {
+        return self.runPromptCompletion(input, if (listener) |local| CallListener{ .legacy = local } else null);
+    }
+
+    /// Run one ordinary prompt with an explicitly chosen synchronous listener.
+    /// The listener can stage at most one inert custom message. Only a
+    /// completed, uncancelled run attempts an append, after tool results and
+    /// the old run's Store/queue cleanup. No extra turn or callback is started.
+    pub fn promptInputWithDeferredCustomMessage(self: *AgentSession, input: Input, listener: Listener) PromptWithDeferredCustom {
+        var slot: DeferredCustomStage = .{ .gpa = self.gpa };
+        defer slot.clear();
+        const prompt = self.runPromptCompletion(input, .{ .deferred_custom = .{ .listener = listener, .stage = &slot } });
+        return .{ .prompt = prompt, .custom = self.settleDeferredCustom(&slot, std.meta.activeTag(prompt)) };
+    }
+
+    fn runPromptCompletion(self: *AgentSession, input: Input, listener: ?CallListener) PromptCompletion {
         var entered_run = false;
-        const result = self.runPromptInput(input, if (listener) |local| CallListener{ .legacy = local } else null, &entered_run) catch |err| {
+        const result = self.runPromptInput(input, listener, &entered_run) catch |err| {
             if (!entered_run) return .{ .not_started = err };
             if (err == error.Aborted) return .aborted;
             return .{ .run_failed = err };
         };
         return if (result.hit_turn_limit) .{ .turn_limit = result } else .{ .completed = result };
+    }
+
+    /// Copies bytes immediately, and never mutates history on this stack.
+    /// Only the local listener of promptInputWithDeferredCustomMessage may
+    /// call it. A refused admission closes this run's slot and frees any
+    /// prior tentative copy. Stage success is not a committed message.
+    pub fn stageCustomMessageAfterRun(self: *AgentSession, message: CustomMessage) !DeferredCustomAdmission {
+        const slot = self.deferred_custom_delivery orelse return error.DeferredCustomNotInLocalListener;
+        return slot.admit(self, message);
+    }
+
+    fn settleDeferredCustom(self: *AgentSession, slot: *const DeferredCustomStage, prompt: std.meta.Tag(PromptCompletion)) DeferredCustomSettlement {
+        if (slot.refused) |err| return .{ .stage_refused = err };
+        const message = slot.message orelse return .not_staged;
+        switch (prompt) {
+            .not_started => return .{ .discarded = .not_started },
+            .aborted => return .{ .discarded = .aborted },
+            .run_failed => return .{ .discarded = .run_failed },
+            .turn_limit => return .{ .discarded = .turn_limit },
+            .completed => {},
+        }
+        // Honor the old cancellation latch independently of the outcome.
+        // The normal done path already closes Inbox admission.
+        if (self.queue.aborted()) return .{ .discarded = .aborted };
+        if (!slot.sameOwner(self)) return .{ .discarded = .owner_changed };
+        if (self.queue.busy()) return .{ .append_refused = error.AgentBusy };
+        self.sendCustomMessage(message) catch |err| return .{ .append_refused = err };
+        return .committed;
     }
 
     fn runPromptInput(self: *AgentSession, input: Input, listener: ?CallListener, entered_run: ?*bool) !agent.RunResult {
@@ -2344,9 +2489,7 @@ pub const AgentSession = struct {
     /// command. The previous tree remains live until persistence succeeds.
     pub fn sendCustomMessage(self: *AgentSession, message: CustomMessage) !void {
         try self.ensureSwitchable();
-        if (!agent.session.validLabel(message.custom_type)) return error.InvalidCustomType;
-        if (message.content.len > 64 * 1024) return error.CustomMessageTooLarge;
-        try validate(message.content);
+        try message.validateForStorage();
 
         const original = &self.store.session;
         var staged = try original.fork(self.gpa, original.id);
@@ -3795,6 +3938,421 @@ test "SDK idle custom messages append atomically, copy input and never trigger t
     defer result.deinit(a);
     try std.testing.expectEqualStrings("ok", result.final_text);
     try std.testing.expectEqual(1, (try resumed.stats()).userMessages);
+}
+
+test "SDK deferred custom message stays out of the tool pair and waits for prompt settlement" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Witness = struct {
+        owner: *AgentSession = undefined,
+        phase: enum { before_tool, staged, read_admitted, result, done, old_outcome } = .before_tool,
+        rejected_scopes: usize = 0,
+        clean: bool = true,
+
+        fn checkOutside(self: *@This()) void {
+            t.expectError(error.DeferredCustomNotInLocalListener, self.owner.stageCustomMessageAfterRun(.{
+                .custom_type = "outside",
+                .content = "must not append",
+                .display = true,
+            })) catch {
+                self.clean = false;
+                return;
+            };
+            self.rejected_scopes += 1;
+        }
+
+        fn onRegistered(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .tool_call or value.kind == .tool_result) self.checkOutside();
+        }
+
+        fn onRead(raw: ?*anyopaque) ReadPolicyDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checkOutside();
+            if (self.phase != .staged or self.owner.store.session.entries.items.len != 2) self.clean = false;
+            self.phase = .read_admitted;
+            return .permit;
+        }
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn onForkReview(raw: ?*anyopaque, operation: NativeSessionOperation) NativeSessionDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checkOutside();
+            if (operation != .fork or self.phase != .old_outcome) self.clean = false;
+            return .refuse;
+        }
+
+        fn onOutcome(raw: ?*anyopaque, value: NativePromptOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checkOutside();
+            if (value != .succeeded or self.phase != .done or self.owner.store.session.entries.items.len != 4)
+                self.clean = false;
+            self.phase = .old_outcome;
+        }
+
+        fn local(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const owner = self.owner;
+            switch (value.kind) {
+                .tool_call => {
+                    if (self.phase != .before_tool or owner.store.session.entries.items.len != 2) self.clean = false;
+                    var kind = "literal:fixture".*;
+                    var bytes = "/not-an-action deferred fixture".*;
+                    const message = CustomMessage{ .custom_type = &kind, .content = &bytes, .display = false };
+                    t.expectError(error.AgentBusy, owner.sendCustomMessage(message)) catch {
+                        self.clean = false;
+                    };
+                    t.expectError(error.AgentBusy, owner.newSession()) catch {
+                        self.clean = false;
+                    };
+                    var nested = owner.promptInputWithOutcome(.{ .text = "must not reenter" }, null);
+                    defer nested.deinit(owner.gpa);
+                    if (nested != .not_started or nested.not_started != error.AgentBusy) self.clean = false;
+                    const admitted = owner.stageCustomMessageAfterRun(message) catch {
+                        self.clean = false;
+                        return;
+                    };
+                    if (admitted != .staged or owner.pending() != 0 or owner.store.session.entries.items.len != 2)
+                        self.clean = false;
+                    @memset(&kind, '!');
+                    @memset(&bytes, '!');
+                    self.phase = .staged;
+                },
+                .tool_result => {
+                    if (self.phase != .read_admitted or value.is_error or
+                        !std.mem.eql(u8, value.text, "owned synthetic text") or
+                        owner.store.session.entries.items.len != 3)
+                        self.clean = false;
+                    self.phase = .result;
+                },
+                .done => {
+                    if (self.phase != .result or owner.store.session.entries.items.len != 4 or owner.abort())
+                        self.clean = false;
+                    t.expectError(error.TurnAlreadyFinished, owner.followUp("ordinary admission is closed")) catch {
+                        self.clean = false;
+                    };
+                    self.phase = .done;
+                },
+                else => {},
+            }
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "custom-fixture.txt", .data = "owned synthetic text" });
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buffer[0..try tmp.dir.realPath(t.io, &path_buffer)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[
+        \\ {"expect":{"tools":["read"]},"tool_calls":[{"id":"owned-pair","name":"read","arguments":{"path":"custom-fixture.txt"}}]},
+        \\ {"content":"settled answer","expect":{"roles":["system","user","assistant","tool"],"last_tool_call_id":"owned-pair","last_contains":"owned synthetic text","last_is_error":false}},
+        \\ {"content":"explicit next answer","expect":{"roles":["system","user","assistant","tool","assistant","user","user"],"last_contains":"explicit host request"}}
+        \\]
+    );
+    defer mock.deinit(a);
+    var witness: Witness = .{};
+    var owner = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "deferred-custom-fixture",
+        .cwd = dir,
+        .directory = dir,
+        .tools = &.{.read},
+        .read_policy = .{ .context = &witness, .decide = Witness.onRead },
+        .native_extension = .{
+            .id = "deferred.custom",
+            .manifest = "{\"id\":\"deferred.custom\",\"version\":2,\"capabilities\":[\"lifecycle\",\"prompt-outcomes\",\"session-preflight\"]}",
+            .context = &witness,
+            .receive = Witness.lifecycle,
+            .observe_prompt = Witness.onOutcome,
+            .before_session_transition = Witness.onForkReview,
+        },
+    });
+    defer owner.deinit();
+    witness.owner = &owner;
+    _ = try owner.subscribe(.{ .context = &witness, .receive = Witness.onRegistered });
+    const outside: CustomMessage = .{ .custom_type = "outside", .content = "no", .display = true };
+    try t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(outside));
+    const opening = try owner.checkpointActiveHistory();
+    var cold = owner.promptInputWithDeferredCustomMessage(.{ .text = " " }, .{ .context = &witness, .receive = Witness.local });
+    defer cold.deinit(a);
+    try t.expect(cold.prompt == .not_started and cold.prompt.not_started == error.EmptyPrompt and cold.custom == .not_staged);
+    try t.expect(owner.deferred_custom_delivery == null and mock.index == 0);
+    var answer = owner.promptInputWithDeferredCustomMessage(.{ .text = "run the owned read fixture" }, .{ .context = &witness, .receive = Witness.local });
+    defer answer.deinit(a);
+    try t.expectEqual(.completed, std.meta.activeTag(answer.prompt));
+    try t.expectEqualStrings("settled answer", answer.prompt.completed.final_text);
+    try t.expectEqual(.committed, std.meta.activeTag(answer.custom));
+    try t.expectEqual(@as(usize, 2), mock.index);
+    try t.expect(witness.clean and witness.phase == .old_outcome and !owner.running and !owner.queue.busy());
+    try t.expectEqual(@as(usize, 4), witness.rejected_scopes);
+    try t.expect(!owner.state().compacting and owner.pending() == 0);
+    try t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(outside));
+    try t.expectError(error.NativeSessionTransitionRefused, owner.forkBefore(a, "m1"));
+    try t.expect(witness.clean);
+    try t.expectEqual(@as(usize, 5), witness.rejected_scopes);
+    var delivered = try owner.getActiveEntriesSinceCheckpoint(a, opening);
+    defer delivered.deinit();
+    try t.expectEqual(@as(usize, 5), delivered.entries.len);
+
+    var reopened = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "deferred-custom-fixture", .cwd = dir, .directory = dir });
+    defer reopened.deinit();
+    var history = try reopened.getMessages(a);
+    defer history.deinit();
+    try t.expectEqual(@as(usize, 5), history.entries.len);
+    try t.expectEqualStrings("assistant", history.entries[1].role);
+    try t.expect(history.entries[1].tool_calls_json != null);
+    try t.expectEqualStrings(history.entries[1].id, history.entries[2].parent_id.?);
+    try t.expectEqualStrings("tool", history.entries[2].role);
+    try t.expectEqualStrings("owned-pair", history.entries[2].tool_call_id.?);
+    try t.expectEqualStrings("settled answer", history.entries[3].content);
+    const custom = history.entries[4];
+    try t.expectEqualStrings(history.entries[3].id, custom.parent_id.?);
+    try t.expectEqualStrings("custom", custom.role);
+    try t.expectEqualStrings("literal:fixture", custom.custom_type.?);
+    try t.expectEqualStrings("/not-an-action deferred fixture", custom.content);
+    try t.expect(!custom.display.? and custom.timestamp_ms != null);
+    var display = try reopened.transcript(a);
+    defer display.deinit();
+    try t.expect(display.rows[4].text == null);
+    var next = try reopened.prompt("explicit host request", null);
+    defer next.deinit(a);
+    try t.expectEqualStrings("explicit next answer", next.final_text);
+    try t.expectEqual(@as(usize, 3), mock.index);
+}
+
+test "SDK deferred custom staging and append failures preserve the old prompt disposition" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fault = enum { bad_type, oversized, duplicate, stage_oom, abort_early, abort_at_assistant, exhausted_turn, run_failed, pending_limit, append_oom };
+    const Witness = struct {
+        owner: *AgentSession,
+        failures: *t.FailingAllocator,
+        fault: Fault,
+        acted: bool = false,
+        clean: bool = true,
+        action_ok: bool = false,
+
+        const message: CustomMessage = .{ .custom_type = "literal", .content = "must not survive these fixtures", .display = true };
+
+        fn local(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user and !self.acted) {
+                self.acted = true;
+                self.onInput();
+            }
+            if (value.kind == .assistant) switch (self.fault) {
+                .abort_at_assistant => self.action_ok = self.owner.abort(),
+                .pending_limit => {
+                    self.owner.followUp("owned pending at limit") catch {
+                        self.clean = false;
+                        return;
+                    };
+                    self.action_ok = true;
+                },
+                else => {},
+            };
+            if (value.kind == .done and self.fault == .append_oom) {
+                // Nonpersistent old run: its final save needs no allocation.
+                self.failures.fail_index = self.failures.alloc_index;
+                self.action_ok = true;
+            }
+        }
+
+        fn onInput(self: *@This()) void {
+            const owner = self.owner;
+            switch (self.fault) {
+                .bad_type => {
+                    t.expectError(error.InvalidCustomType, owner.stageCustomMessageAfterRun(.{
+                        .custom_type = "bad\x1b",
+                        .content = message.content,
+                        .display = message.display,
+                    })) catch {
+                        self.clean = false;
+                    };
+                    return self.closed();
+                },
+                .oversized => {
+                    t.expectError(error.CustomMessageTooLarge, owner.stageCustomMessageAfterRun(.{
+                        .custom_type = message.custom_type,
+                        .content = "x" ** 65537,
+                        .display = message.display,
+                    })) catch {
+                        self.clean = false;
+                    };
+                    return self.closed();
+                },
+                .stage_oom => {
+                    const previous = self.failures.fail_index;
+                    // Count the copied label, then fail the content allocation.
+                    self.failures.fail_index = self.failures.alloc_index + 1;
+                    defer self.failures.fail_index = previous;
+                    t.expectError(error.OutOfMemory, owner.stageCustomMessageAfterRun(message)) catch {
+                        self.clean = false;
+                    };
+                    return self.closed();
+                },
+                else => {},
+            }
+            const stage = owner.stageCustomMessageAfterRun(message) catch {
+                self.clean = false;
+                return;
+            };
+            if (stage != .staged) self.clean = false;
+            switch (self.fault) {
+                .duplicate => {
+                    t.expectError(error.DeferredCustomAlreadyStaged, owner.stageCustomMessageAfterRun(message)) catch {
+                        self.clean = false;
+                    };
+                    self.closed();
+                },
+                .abort_early => self.action_ok = owner.abort(),
+                else => {},
+            }
+        }
+
+        fn closed(self: *@This()) void {
+            t.expectError(error.DeferredCustomAdmissionClosed, self.owner.stageCustomMessageAfterRun(message)) catch {
+                self.clean = false;
+            };
+        }
+    };
+    const completed = "[{\"content\":\"old answer\",\"expect\":{\"tools\":[]}}]";
+    const cases = [_]struct {
+        fault: Fault,
+        fixture: []const u8 = completed,
+        prompt: std.meta.Tag(PromptCompletion) = .completed,
+        settlement: std.meta.Tag(DeferredCustomSettlement) = .stage_refused,
+        reason: ?anyerror = null,
+        records: usize = 2,
+        consumed: usize = 1,
+    }{
+        .{ .fault = .bad_type, .reason = error.InvalidCustomType },
+        .{ .fault = .oversized, .reason = error.CustomMessageTooLarge },
+        .{ .fault = .duplicate, .reason = error.DeferredCustomAlreadyStaged },
+        .{ .fault = .stage_oom, .reason = error.OutOfMemory },
+        .{ .fault = .abort_early, .prompt = .aborted, .settlement = .discarded, .records = 0, .consumed = 0 },
+        .{ .fault = .abort_at_assistant, .prompt = .aborted, .settlement = .discarded },
+        .{
+            .fault = .exhausted_turn,
+            .fixture = "[{\"tool_calls\":[{\"id\":\"blocked\",\"name\":\"read\",\"arguments\":{\"path\":\"not-opened\"}}]}]",
+            .prompt = .turn_limit,
+            .settlement = .discarded,
+            .records = 3,
+        },
+        .{ .fault = .run_failed, .fixture = "[{\"failure\":\"unavailable\"}]", .prompt = .run_failed, .settlement = .discarded, .records = 0 },
+        .{ .fault = .pending_limit, .prompt = .turn_limit, .settlement = .discarded },
+        .{
+            .fault = .append_oom,
+            .fixture = "[{\"content\":\"old answer\"},{\"content\":\"clean next answer\",\"expect\":{\"roles\":[\"system\",\"user\",\"assistant\",\"user\"]}}]",
+            .settlement = .append_refused,
+            .reason = error.OutOfMemory,
+        },
+    };
+    for (cases) |case| {
+        var mock = try ai.mock.MockModel.loadFromJson(a, case.fixture);
+        defer mock.deinit(a);
+        var failures = t.FailingAllocator.init(a, .{});
+        var owner = try createAgentSession(failures.allocator(), t.io, .{
+            .client = mock.client(),
+            .id = "deferred-custom-fault",
+            .max_turns = if (case.fault == .exhausted_turn or case.fault == .pending_limit) 1 else 16,
+        });
+        defer owner.deinit();
+        const old_fail = failures.fail_index;
+        var witness: Witness = .{ .owner = &owner, .failures = &failures, .fault = case.fault };
+        var answer = owner.promptInputWithDeferredCustomMessage(.{ .text = "fictional guarded turn" }, .{ .context = &witness, .receive = Witness.local });
+        defer answer.deinit(owner.gpa);
+        failures.fail_index = old_fail;
+        try t.expect(witness.clean and witness.acted);
+        try t.expectEqual(case.prompt, std.meta.activeTag(answer.prompt));
+        try t.expectEqual(case.settlement, std.meta.activeTag(answer.custom));
+        switch (answer.prompt) {
+            .completed => |result| try t.expectEqualStrings("old answer", result.final_text),
+            .run_failed => |err| try t.expect(err == error.ProviderUnavailable),
+            .turn_limit => |result| try t.expect(result.hit_turn_limit),
+            else => {},
+        }
+        switch (answer.custom) {
+            .stage_refused, .append_refused => |err| try t.expect(err == case.reason.?),
+            .discarded => |reason| {
+                const expected: @TypeOf(reason) = switch (case.fault) {
+                    .abort_early, .abort_at_assistant => .aborted,
+                    .exhausted_turn, .pending_limit => .turn_limit,
+                    .run_failed => .run_failed,
+                    else => return error.UnexpectedDiscard,
+                };
+                try t.expectEqual(expected, reason);
+            },
+            else => return error.UnexpectedDeferredCustomSettlement,
+        }
+        switch (case.fault) {
+            .abort_early, .abort_at_assistant, .pending_limit, .append_oom => try t.expect(witness.action_ok),
+            else => {},
+        }
+        try t.expectEqual(case.fault == .stage_oom or case.fault == .append_oom, failures.has_induced_failure);
+        try t.expectEqual(@as(usize, @intFromBool(case.fault == .pending_limit)), owner.pending());
+        if (case.fault == .pending_limit) {
+            var queued = try owner.getQueue(a);
+            defer queued.deinit();
+            try t.expectEqual(@as(usize, 1), queued.follow_up.len);
+            try t.expectEqualStrings("owned pending at limit", queued.follow_up[0]);
+        }
+        try t.expectEqual(case.consumed, mock.index);
+        try t.expectEqual(case.records, try owner.getEntryCount());
+        for (owner.store.session.entries.items) |entry| try t.expect(!std.mem.eql(u8, entry.role, "custom"));
+        try t.expect(owner.deferred_custom_delivery == null and !owner.running and !owner.queue.busy() and owner.store.path == null);
+        try t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(Witness.message));
+        if (case.fault == .append_oom) {
+            var next = try owner.prompt("explicit recovery request", null);
+            defer next.deinit(owner.gpa);
+            try t.expectEqualStrings("clean next answer", next.final_text);
+            try t.expectEqual(@as(usize, 2), mock.index);
+            try t.expectEqual(@as(usize, 4), try owner.getEntryCount());
+        }
+    }
+}
+
+test "SDK deferred custom settlement rejects a different or replaced owner without rerouting" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var owner = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-fictional-id" });
+    defer owner.deinit();
+    var other = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-fictional-id" });
+    defer other.deinit();
+    var bound: DeferredCustomStage = .{ .gpa = a };
+    defer bound.clear();
+    // A private owner fence control only; the public slot cannot outlive
+    // its synchronous prompt or be given to another owning facade.
+    _ = try bound.admit(&owner, .{ .custom_type = "owned", .content = "must not reroute", .display = true });
+    const foreign = other.settleDeferredCustom(&bound, .completed);
+    try t.expect(foreign == .discarded and foreign.discarded == .owner_changed);
+    try owner.newSession();
+    const replaced = owner.settleDeferredCustom(&bound, .completed);
+    try t.expect(replaced == .discarded and replaced.discarded == .owner_changed);
+    try t.expectEqual(@as(usize, 0), try owner.getEntryCount());
+    try t.expectEqual(@as(usize, 0), try other.getEntryCount());
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buffer[0..try tmp.dir.realPath(t.io, &path_buffer)];
+    var saved = try createAgentSession(a, t.io, .{ .client = mock.client(), .cwd = dir, .directory = dir, .id = "same-saved-id" });
+    defer saved.deinit();
+    try saved.sendCustomMessage(.{ .custom_type = "control", .content = "old settled row", .display = true });
+    var saved_binding: DeferredCustomStage = .{ .gpa = a };
+    defer saved_binding.clear();
+    _ = try saved_binding.admit(&saved, .{ .custom_type = "owned", .content = "must not cross a reopen", .display = true });
+    try t.expect(saved_binding.stamp == null and saved.history_selection_stamp == null);
+    try saved.switchSession("same-saved-id");
+    try t.expect(saved.history_selection_stamp == null);
+    const reopened = saved.settleDeferredCustom(&saved_binding, .completed);
+    try t.expect(reopened == .discarded and reopened.discarded == .owner_changed);
+    try t.expectEqual(@as(usize, 1), try saved.getEntryCount());
+    try t.expectEqualStrings("old settled row", saved.store.session.entries.items[0].content);
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "typed history outlives compact, fork, clone and session replacement without provider secrets" {
