@@ -376,6 +376,24 @@ pub const QueueSnapshot = struct {
     }
 };
 
+/// Borrowed pending text and lane order from one owning SDK session. Empty
+/// text for an uncaptioned image is the same as getQueue; no image data.
+pub const PendingQueueText = struct {
+    steering: []const []const u8,
+    follow_up: []const []const u8,
+};
+
+/// An explicitly registered synchronous read-only host callback. Its borrowed
+/// text expires on return; copy it if needed. Read-only queue snapshots and
+/// inspection are allowed. Do not reenter queue mutations, prompts or
+/// session management, or move/deinitialize the owning session in this call.
+/// Legacy mutations reached against this contract keep their usual result;
+/// delivery never nests and can reconcile once after the borrow ends.
+pub const PendingQueueListener = struct {
+    context: ?*anyopaque = null,
+    receive: *const fn (?*anyopaque, PendingQueueText) void,
+};
+
 /// A compile-time host callback selected by an explicit inert manifest. The
 /// runtime never imports code from the manifest, searches paths, or assigns
 /// tools or data permissions. A callback is trusted native application code.
@@ -1955,6 +1973,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .thinking_level = level,
         .granted_tools = granted,
         .retry_granted = options.retry.enabled and options.retry.max_retries != 0,
+        .retry_limit_ceiling = if (options.retry.enabled) options.retry.max_retries else 0,
         .active_tools = granted,
         .tool_names = names,
         .cwd = cwd,
@@ -1991,12 +2010,14 @@ pub const AgentSession = struct {
     scope: ?Scope = null,
     granted_tools: ToolSet,
     retry_granted: bool,
+    retry_limit_ceiling: usize = 0,
     active_tools: ToolSet,
     tool_names: [][]const u8,
     cwd: []const u8,
     client: ai.ModelClient,
     config: agent.AgentConfig,
     store: agent.session.Store,
+    pending_queue_listener: ?PendingQueueListener = null,
     queue: agent.inbox.Inbox,
     running: bool = false,
     observers: std.ArrayList(ObserverSlot) = .empty,
@@ -2006,6 +2027,7 @@ pub const AgentSession = struct {
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
+        if (self.pending_queue_listener != null) _ = self.unsubscribePendingQueue() catch unreachable;
         _ = self.detachNativeExtension() catch unreachable;
         self.observers.deinit(self.gpa);
         if (self.guided_system) |system| self.gpa.free(system);
@@ -2049,6 +2071,36 @@ pub const AgentSession = struct {
             return true;
         }
         return false;
+    }
+
+    /// Register one trusted callback on this owner between turns. No initial
+    /// event: use getQueue for the current text. Reserve the existing Inbox
+    /// byte bound now; on OOM the session stays unchanged and unregistered.
+    /// Registration does not alter ordinary or per-call listener delivery.
+    pub fn subscribePendingQueue(self: *AgentSession, listener: PendingQueueListener) !void {
+        if (self.running) return error.AgentBusy;
+        try self.queue.attachPendingTextObserver(deliverPendingQueueText);
+        self.pending_queue_listener = listener;
+    }
+
+    /// Remove only this owner's registration, without delivering an event.
+    /// Keep the borrowed context alive through removal or session deinit.
+    pub fn unsubscribePendingQueue(self: *AgentSession) !bool {
+        if (self.running) return error.AgentBusy;
+        if (!try self.queue.detachPendingTextObserver()) return false;
+        self.pending_queue_listener = null;
+        return true;
+    }
+
+    fn deliverPendingQueueText(inbox: *agent.inbox.Inbox, text: agent.inbox.Snapshot) void {
+        // The bridge is installed only on the queue field of this owner. No
+        // pointer to the caller's movable idle AgentSession is kept at rest.
+        const self: *AgentSession = @fieldParentPtr("queue", inbox);
+        const listener = self.pending_queue_listener.?;
+        const was_running = self.running;
+        self.running = true;
+        defer if (!was_running) self.finishDelivery();
+        listener.receive(listener.context, .{ .steering = text.steering, .follow_up = text.followUp });
     }
 
     fn finishDelivery(self: *AgentSession) void {
@@ -2313,6 +2365,16 @@ pub const AgentSession = struct {
 
     pub fn autoRetryEnabled(self: *const AgentSession) bool {
         return self.config.retry.enabled and self.config.retry.max_retries != 0;
+    }
+
+    /// Change only the retry count granted at construction. Zero suspends
+    /// retries without changing the enabled toggle. Backoff and the separate
+    /// total model-turn limit are unchanged.
+    pub fn setAutoRetryLimit(self: *AgentSession, max_retries: usize) !void {
+        try self.ensureSwitchable();
+        if (!self.retry_granted) return error.RetryNotGranted;
+        if (max_retries > self.retry_limit_ceiling) return error.RetryLimitExceedsGrant;
+        self.config.retry.max_retries = max_retries;
     }
 
     /// Restore or narrow only the retry budget the owner opted into.
@@ -4992,6 +5054,284 @@ test "SDK pulls plain text from one queue lane without losing images or the acti
     try t.expectEqualStrings("image-only kept", reply.final_text);
 }
 
+test "SDK pending queue subscription observes committed drafts before old user delivery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const QueueNoticeTrace = struct {
+        owner: *AgentSession,
+        watching: bool,
+        notices: usize = 0,
+        registered_events: usize = 0,
+        call_events: usize = 0,
+        failure: ?anyerror = null,
+
+        const ordinary = [_]agent.EventKind{ .user, .assistant, .user, .assistant, .user, .assistant, .done };
+        const pending_frames = [_]PendingQueueText{
+            .{ .steering = &.{"draft α"}, .follow_up = &.{} },
+            .{ .steering = &.{ "draft α", "caption" }, .follow_up = &.{} },
+            .{ .steering = &.{ "draft α", "caption" }, .follow_up = &.{""} },
+            .{ .steering = &.{ "draft α", "caption" }, .follow_up = &.{ "", "later draft" } },
+            .{ .steering = &.{}, .follow_up = &.{} },
+            .{ .steering = &.{}, .follow_up = &.{} },
+            .{ .steering = &.{"delivered steer"}, .follow_up = &.{} },
+            .{ .steering = &.{"delivered steer"}, .follow_up = &.{"delivered follow"} },
+            .{ .steering = &.{}, .follow_up = &.{"delivered follow"} },
+            .{ .steering = &.{}, .follow_up = &.{} },
+            .{ .steering = &.{}, .follow_up = &.{} },
+        };
+
+        fn equalText(expected: []const []const u8, actual: []const []const u8) !void {
+            try t.expectEqual(expected.len, actual.len);
+            for (expected, actual) |wanted, got| try t.expectEqualStrings(wanted, got);
+        }
+
+        fn notice(raw: ?*anyopaque, snapshot: PendingQueueText) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (trace.failure != null) return;
+            trace.checkNotice(snapshot) catch |err| {
+                trace.failure = err;
+            };
+        }
+
+        fn checkNotice(trace: *@This(), snapshot: PendingQueueText) !void {
+            try t.expect(trace.watching and trace.notices < pending_frames.len);
+            const expected = pending_frames[trace.notices];
+            try equalText(expected.steering, snapshot.steering);
+            try equalText(expected.follow_up, snapshot.follow_up);
+
+            // These existing reads would deadlock if the observer held mu.
+            var readback = try trace.owner.getQueue(a);
+            defer readback.deinit();
+            try equalText(snapshot.steering, readback.steering);
+            try equalText(snapshot.follow_up, readback.follow_up);
+            try t.expectEqual(snapshot.steering.len + snapshot.follow_up.len, trace.owner.pending());
+            if (trace.notices == 0 or trace.notices + 1 == pending_frames.len) {
+                try t.expectError(error.AgentBusy, trace.owner.unsubscribePendingQueue());
+                try t.expectError(error.AgentBusy, trace.owner.subscribePendingQueue(.{ .context = trace, .receive = notice }));
+                try t.expectError(error.AgentBusy, trace.owner.clearQueue());
+            }
+            trace.notices += 1;
+        }
+
+        fn registered(raw: ?*anyopaque, event: Event) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (trace.failure != null) return;
+            trace.checkRegistered(event) catch |err| {
+                trace.failure = err;
+            };
+        }
+
+        fn checkRegistered(trace: *@This(), event: Event) !void {
+            try t.expect(trace.registered_events < ordinary.len);
+            try t.expectEqual(trace.call_events, trace.registered_events);
+            try t.expectEqual(ordinary[trace.registered_events], event.kind);
+            if (event.kind == .user) {
+                const expected: struct { text: []const u8, notices: usize } = switch (trace.registered_events) {
+                    0 => .{ .text = "initial fixture", .notices = 0 },
+                    2 => .{ .text = "delivered steer", .notices = 9 },
+                    4 => .{ .text = "delivered follow", .notices = 10 },
+                    else => return error.UnexpectedQueueFixtureUser,
+                };
+                try t.expectEqualStrings(expected.text, event.text);
+                try t.expectEqual(if (trace.watching) expected.notices else 0, trace.notices);
+            }
+            trace.registered_events += 1;
+        }
+
+        fn call(raw: ?*anyopaque, event: Event) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (trace.failure != null) return;
+            trace.checkCall(event) catch |err| {
+                trace.failure = err;
+            };
+        }
+
+        fn checkCall(trace: *@This(), event: Event) !void {
+            try t.expect(trace.call_events < ordinary.len);
+            try t.expectEqual(trace.call_events + 1, trace.registered_events);
+            try t.expectEqual(ordinary[trace.call_events], event.kind);
+            trace.call_events += 1;
+            if (trace.call_events != 1) return;
+
+            try trace.owner.steer("draft α");
+            try trace.owner.queueInput(.steer, .{ .text = "caption", .images = &.{"GIF89a0000"} });
+            try trace.owner.queueInput(.followUp, .{ .images = &.{"GIF89a0000"} });
+            try trace.owner.followUp("later draft");
+            const before = trace.owner.inspectPendingQueue(null).?;
+            var zero: [0]u8 = undefined;
+            var no_space = std.heap.FixedBufferAllocator.init(&zero);
+            try t.expectError(error.OutOfMemory, trace.owner.takePendingQueue(no_space.allocator()));
+            try t.expectError(error.AgentBusy, trace.owner.clearQueue());
+            try t.expect(trace.owner.inspectPendingQueue(before.revision) == null);
+            try t.expectEqual(@as(usize, if (trace.watching) 4 else 0), trace.notices);
+
+            var removed = try trace.owner.takePendingQueue(a);
+            defer removed.deinit();
+            try equalText(&.{ "draft α", "caption" }, removed.steering);
+            try equalText(&.{ "", "later draft" }, removed.follow_up);
+            var empty = try trace.owner.takePendingQueue(a);
+            defer empty.deinit();
+            try t.expectEqual(@as(usize, 0), empty.steering.len + empty.follow_up.len);
+            try trace.owner.steer("delivered steer");
+            try trace.owner.followUp("delivered follow");
+        }
+    };
+
+    // Run the same real legacy listener contract with and without the opt-in.
+    for ([_]bool{ false, true }) |watching| {
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"content":"initial reply","expect":{"last_images":0,"last_contains":"initial fixture"}},
+            \\ {"content":"steering reply","expect":{"last_images":0,"last_contains":"delivered steer"}},
+            \\ {"content":"surviving reply","expect":{"last_images":0,"last_contains":"delivered follow"}}]
+        );
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "owned-queue-notification-fixture", .allow_images = true, .stream = false });
+        defer live.deinit();
+        var trace: QueueNoticeTrace = .{ .owner = &live, .watching = watching };
+        const ordinary_token = try live.subscribe(.{ .context = &trace, .receive = QueueNoticeTrace.registered });
+        if (watching) try live.subscribePendingQueue(.{ .context = &trace, .receive = QueueNoticeTrace.notice });
+        try t.expectEqual(@as(usize, 0), trace.notices);
+
+        var reply = try live.prompt("initial fixture", .{ .context = &trace, .receive = QueueNoticeTrace.call });
+        defer reply.deinit(a);
+        if (trace.failure) |err| return err;
+        try t.expectEqualStrings("surviving reply", reply.final_text);
+        try t.expectEqual(@as(usize, 3), reply.turns);
+        try t.expectEqual(@as(usize, 3), mock.index);
+        try t.expectEqual(QueueNoticeTrace.ordinary.len, trace.registered_events);
+        try t.expectEqual(QueueNoticeTrace.ordinary.len, trace.call_events);
+        try t.expectEqual(@as(usize, if (watching) 10 else 0), trace.notices);
+
+        const empty_revision = live.inspectPendingQueue(null).?.revision;
+        try live.clearQueue();
+        if (trace.failure) |err| return err;
+        try t.expect(live.inspectPendingQueue(empty_revision) == null);
+        try t.expectEqual(@as(usize, if (watching) QueueNoticeTrace.pending_frames.len else 0), trace.notices);
+        try t.expectEqual(watching, try live.unsubscribePendingQueue());
+        try t.expect(live.unsubscribe(ordinary_token));
+        try t.expect(live.store.path == null);
+    }
+}
+
+test "SDK pending queue subscription retains borrowed rows across legacy reentry and saturation" {
+    const t = std.testing;
+    const a = t.allocator;
+    const SaturatedQueueNoticeProbe = struct {
+        owner: *AgentSession,
+        notifications: usize = 0,
+        in_notice: bool = false,
+        failure: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, snapshot: PendingQueueText) void {
+            const probe: *@This() = @ptrCast(@alignCast(raw.?));
+            if (probe.failure != null) return;
+            if (probe.in_notice) {
+                probe.failure = error.NestedQueueNotification;
+                return;
+            }
+            probe.in_notice = true;
+            defer probe.in_notice = false;
+            probe.observe(snapshot) catch |err| {
+                probe.failure = err;
+            };
+        }
+
+        fn observe(probe: *@This(), snapshot: PendingQueueText) !void {
+            const stage = probe.notifications;
+            probe.notifications += 1;
+            var current = try probe.owner.getQueue(a);
+            defer current.deinit();
+            try t.expectEqualDeep(current.steering, snapshot.steering);
+            try t.expectEqualDeep(current.follow_up, snapshot.follow_up);
+            if (stage > 1) return;
+            try t.expectEqual(@as(usize, 1), snapshot.steering.len);
+            try t.expectEqualStrings("original pending fixture", snapshot.steering[0]);
+            if (stage == 0) {
+                try t.expectEqual(@as(usize, 0), snapshot.follow_up.len);
+                // Defensive contrast only: this is outside the read-only
+                // callback contract, but the legacy active call really commits.
+                try probe.owner.followUp("nested pending fixture");
+                try t.expectEqual(@as(usize, 1), probe.notifications);
+                try t.expectEqual(@as(usize, 0), snapshot.follow_up.len);
+                try t.expectEqualStrings("original pending fixture", snapshot.steering[0]);
+            } else {
+                try t.expectEqual(@as(usize, 1), snapshot.follow_up.len);
+                try t.expectEqualStrings("nested pending fixture", snapshot.follow_up[0]);
+                var taken = try probe.owner.takePendingQueue(a);
+                defer taken.deinit();
+                try t.expectEqualDeep(snapshot.steering, taken.steering);
+                try t.expectEqualDeep(snapshot.follow_up, taken.follow_up);
+                try t.expectEqual(@as(usize, 0), probe.owner.pending());
+                try t.expectEqualStrings("nested pending fixture", snapshot.follow_up[0]);
+            }
+        }
+    };
+
+    var faults = t.FailingAllocator.init(a, .{});
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(faults.allocator(), t.io, .{ .client = mock.client(), .id = "bounded-queue-observer-fixture" });
+    defer live.deinit();
+    var probe: SaturatedQueueNoticeProbe = .{ .owner = &live };
+    const listener: PendingQueueListener = .{ .context = &probe, .receive = SaturatedQueueNoticeProbe.receive };
+    {
+        const old_fail = faults.fail_index;
+        faults.fail_index = faults.alloc_index;
+        defer faults.fail_index = old_fail;
+        try t.expectError(error.OutOfMemory, live.subscribePendingQueue(listener));
+        try t.expect(!try live.unsubscribePendingQueue());
+    }
+    try live.subscribePendingQueue(listener);
+    try t.expectError(error.PendingQueueListenerAlreadyRegistered, live.subscribePendingQueue(listener));
+    try t.expectEqual(@as(usize, 0), probe.notifications);
+
+    live.queue.mu.lockUncancelable(t.io);
+    live.queue.revision = std.math.maxInt(u64);
+    live.queue.mu.unlock(t.io);
+    {
+        live.running = true;
+        defer live.running = false;
+        live.queue.begin(0);
+        defer live.queue.finish();
+        try live.steer("original pending fixture");
+        if (probe.failure) |err| return err;
+        try t.expectEqual(@as(usize, 2), probe.notifications);
+        try t.expectEqual(@as(usize, 0), live.pending());
+        // The second, unsupported mutation cannot force a recursion loop or
+        // turn a subsequent invalid enqueue into a notification.
+        try t.expectError(error.EmptyPrompt, live.steer(""));
+        try t.expectEqual(@as(usize, 2), probe.notifications);
+        try live.followUp("to be aborted");
+        try t.expect(live.abort());
+        try t.expectEqual(@as(usize, 4), probe.notifications);
+        try t.expectEqual(@as(usize, 0), live.pending());
+    }
+
+    try live.queue.push(.steer, "to be moved", false);
+    try live.queue.push(.followUp, "earlier follow-up", false);
+    try t.expectEqual(@as(usize, 1), try live.movePendingLane(.steer, .followUp));
+    const oldest = (try live.takeFrontPendingTextDraft(a, .followUp)) orelse return error.MissingQueueFixtureText;
+    defer a.free(oldest);
+    try t.expectEqualStrings("earlier follow-up", oldest);
+    var remaining = try live.takePendingTextDrafts(a, .followUp);
+    defer remaining.deinit();
+    try t.expectEqual(@as(usize, 1), remaining.follow_up.len);
+    try t.expectEqualStrings("to be moved", remaining.follow_up[0]);
+    try live.queue.push(.steer, "to be discarded", false);
+    try t.expectEqual(@as(usize, 1), live.discardPendingLane(.steer));
+    try t.expectEqual(@as(usize, 0), live.discardPendingLane(.steer));
+    if (probe.failure) |err| return err;
+    try t.expectEqual(@as(usize, 11), probe.notifications);
+    try t.expectEqual(@as(u64, std.math.maxInt(u64)), live.inspectPendingQueue(null).?.revision);
+    try t.expectEqual(@as(usize, 0), live.pending());
+    try t.expect(try live.unsubscribePendingQueue());
+    try live.clearQueue();
+    try t.expectEqual(@as(usize, 11), probe.notifications);
+    // Deinit also releases a later registration silently, not through a callback.
+    try live.subscribePendingQueue(listener);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
 test "SDK discards one pending lane without revoking an already claimed batch" {
     const t = std.testing;
     const a = t.allocator;
@@ -5908,6 +6248,99 @@ test "SDK cancels exactly one retry, never broadens permission and recovers in t
     defer result.deinit(a);
     try t.expectEqual(2, result.turns);
     try t.expectEqualStrings("fresh", result.final_text);
+}
+
+test "SDK idle retry limit narrows and restores only the original constructor grant" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const admitted: agent.loop.RetryPolicy = .{
+        .enabled = true,
+        .max_retries = 3,
+        .base_delay_ms = 25,
+        .max_agent_delay_ms = 40,
+    };
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-retry-limit",
+        .retry = admitted,
+        .max_turns = 7,
+    });
+    defer live.deinit();
+    try t.expectEqualDeep(admitted, live.config.retry);
+
+    var expected = admitted;
+    try live.setAutoRetryLimit(2);
+    expected.max_retries = 2;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(live.autoRetryEnabled());
+    try t.expectError(error.RetryLimitExceedsGrant, live.setAutoRetryLimit(4));
+    try t.expectEqualDeep(expected, live.config.retry);
+
+    try live.setAutoRetryLimit(0);
+    expected.max_retries = 0;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(!live.autoRetryEnabled());
+    try live.setAutoRetryEnabled(true);
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(!live.autoRetryEnabled());
+
+    try live.setAutoRetryLimit(1);
+    expected.max_retries = 1;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(live.autoRetryEnabled());
+    try live.setAutoRetryEnabled(false);
+    expected.enabled = false;
+    try live.setAutoRetryLimit(3);
+    expected.max_retries = 3;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(!live.autoRetryEnabled());
+    try live.setAutoRetryEnabled(true);
+    try t.expectEqualDeep(admitted, live.config.retry);
+    try t.expect(live.autoRetryEnabled());
+
+    try live.queue.push(.steer, "fictional pending draft", false);
+    const before_pending = live.inspectPendingQueue(null) orelse return error.MissingRetryLimitFixtureInventory;
+    try t.expectError(error.PendingMessages, live.setAutoRetryLimit(0));
+    try t.expectError(error.PendingMessages, live.setAutoRetryEnabled(false));
+    try t.expectEqualDeep(admitted, live.config.retry);
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.setAutoRetryLimit(4));
+        try t.expectError(error.AgentBusy, live.setAutoRetryEnabled(false));
+        try t.expectEqualDeep(admitted, live.config.retry);
+    }
+    try t.expectEqual(@as(usize, 1), live.pending());
+    try t.expect(live.inspectPendingQueue(before_pending.revision) == null);
+    try t.expectEqual(@as(usize, 7), live.config.max_turns);
+    try t.expect(!live.isRetrying());
+
+    var disabled = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-retry-disabled",
+        .retry = .{ .enabled = false, .max_retries = 3 },
+    });
+    defer disabled.deinit();
+    const disabled_policy = disabled.config.retry;
+    try t.expectError(error.RetryNotGranted, disabled.setAutoRetryLimit(0));
+    try t.expectError(error.RetryNotGranted, disabled.setAutoRetryLimit(1));
+    try t.expectError(error.RetryNotGranted, disabled.setAutoRetryEnabled(true));
+    try t.expectEqualDeep(disabled_policy, disabled.config.retry);
+
+    var initially_zero = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-retry-no-budget",
+        .retry = .{ .enabled = true, .max_retries = 0 },
+    });
+    defer initially_zero.deinit();
+    const no_budget = initially_zero.config.retry;
+    try t.expectError(error.RetryNotGranted, initially_zero.setAutoRetryLimit(1));
+    try t.expectError(error.RetryNotGranted, initially_zero.setAutoRetryEnabled(true));
+    try t.expectEqualDeep(no_budget, initially_zero.config.retry);
+    try t.expect(!initially_zero.autoRetryEnabled() and !disabled.autoRetryEnabled());
+    try t.expect(mock.index == 0 and live.store.path == null and disabled.store.path == null and initially_zero.store.path == null);
 }
 
 test "imported SDK history is discoverable only under its local project" {

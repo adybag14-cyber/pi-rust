@@ -29,6 +29,7 @@ pub const cases = .{
     .{ "test_cli_jsonl_requires_unprojected_stored_active_ancestry", cliJsonlUnprojectedActive },
     .{ "test_cli_jsonl_checks_exact_stored_entry_before_any_archive_projection", cliJsonlUnprojectedEntry },
     .{ "test_cli_html_export_stdout_matches_the_selected_offline_document", cliHtmlStdout },
+    .{ "test_cli_html_export_stdout_escapes_only_complete_indented_assistant_fences", cliHtmlIndentedFences },
     .{ "test_cli_piped_html_can_omit_hidden_rows_and_bookmarks", cliHtmlOmitHidden },
     .{ "test_cli_archive_stdin_requires_explicit_piped_export_and_keeps_branch_rules", cliArchiveStdin },
     .{ "test_cli_piped_selected_archive_writes_only_explicit_new_files", cliArchiveStdinNamedFiles },
@@ -872,6 +873,74 @@ fn cliHtmlStdout(ctx: *Case) !void {
     try expect(!(try ctx.exists("not-created.html")));
     try expect(!(try ctx.exists("-")));
     try eql(input, try ctx.read(source));
+}
+
+fn cliHtmlIndentedFences(ctx: *Case) !void {
+    const archive = "owned-fence-stdout-source.jsonl";
+    const input =
+        \\{"type":"header","id":"confined-fences-stdout","cwd":".","tipId":"off-view-fence-row"}
+        \\{"type":"message","id":"user-fence-row","parentId":null,"role":"user","content":"  ~~~user\n<user-plain>\n  ~~~"}
+        \\{"type":"message","id":"off-view-fence-row","parentId":"user-fence-row","role":"assistant","content":" ```off\n<inactive-fence-marker>\n   ```"}
+        \\{"type":"message","id":"private-fence-row","parentId":"user-fence-row","role":"custom","content":"   ~~~hide\n<hidden-fence-marker>\n ~~~","display":false,"piZigLabel":"private fixture bookmark"}
+        \\{"type":"message","id":"four-space-fence-row","parentId":"private-fence-row","role":"assistant","content":"four prefix\n    ~~~text\n<four-plain>\n    ~~~\nend"}
+        \\{"type":"message","id":"unclosed-fence-row","parentId":"four-space-fence-row","role":"assistant","content":"unclosed prefix\n   ```zig\n<unclosed-plain>\n    ```\n"}
+        \\{"type":"message","id":"legacy-fence-row","parentId":"unclosed-fence-row","role":"assistant","content":"old before\n~~~zig\n <legacy>&\n~~~ \t\nold after"}
+        \\{"type":"message","id":"answer-fence-row","parentId":"legacy-fence-row","role":"assistant","content":"new before\n ```zig<&>\r\n  <chosen>&\"'\r\n   ```` \t\r\nnew after"}
+        \\
+    ;
+    try ctx.write(archive, input);
+    const original = try ctx.read(archive);
+    try eql(input, original);
+
+    const ordinary = try ctx.pi(
+        &.{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "answer-fence-row", "--offline" },
+        .{ .mock = false, .input = original },
+    );
+    const filtered = try ctx.pi(
+        &.{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "answer-fence-row", "--export-omit-hidden-custom", "--offline" },
+        .{ .mock = false, .input = original },
+    );
+    try expect(ordinary.term == .exited and ordinary.term.exited == 0);
+    try expect(filtered.term == .exited and filtered.term.exited == 0);
+    try eql("", ordinary.stderr);
+    try eql("", filtered.stderr);
+    for ([_][]const u8{ ordinary.stdout, filtered.stdout }) |document| {
+        try expect(std.mem.startsWith(u8, document, "<!DOCTYPE html>"));
+        try expect(std.mem.endsWith(u8, document, "</body></html>\n"));
+        try has(document, "Content-Security-Policy");
+        try expect(std.mem.count(u8, document, "<pre class=\"code\"><code>") == 2);
+        try expect(std.mem.count(u8, document, "</code></pre>") == 2);
+        for ([_][]const u8{
+            "<pre>  ~~~user\n&lt;user-plain&gt;\n  ~~~</pre>",
+            "<pre>four prefix\n    ~~~text\n&lt;four-plain&gt;\n    ~~~\nend</pre>",
+            "<pre>unclosed prefix\n   ```zig\n&lt;unclosed-plain&gt;\n    ```\n</pre>",
+            "<pre>old before\n</pre><pre class=\"code\"><code>~~~zig\n &lt;legacy&gt;&amp;\n~~~ \t\n</code></pre><pre>old after</pre>",
+            "<pre>new before\n</pre><pre class=\"code\"><code> ```zig&lt;&amp;&gt;\r\n  &lt;chosen&gt;&amp;&quot;&#39;\r\n   ```` \t\r\n</code></pre><pre>new after</pre>",
+        }) |fragment| try has(document, fragment);
+        for ([_][]const u8{
+            "<chosen>",
+            "<legacy>",
+            "<user-plain>",
+            "<four-plain>",
+            "<unclosed-plain>",
+            "off-view-fence-row",
+            "inactive-fence-marker",
+            "hidden-fence-marker",
+            "Exported to:",
+        }) |omitted| try not(document, omitted);
+    }
+
+    try has(ordinary.stdout, "<dt>Context entries</dt><dd>6</dd>");
+    try has(ordinary.stdout, "private-fence-row");
+    try has(ordinary.stdout, "<pre>[hidden custom message]</pre>");
+    try has(filtered.stdout, "<dt>Context entries</dt><dd>5</dd>");
+    try not(filtered.stdout, "private-fence-row");
+    try not(filtered.stdout, "private fixture bookmark");
+    try not(filtered.stdout, "[hidden custom message]");
+    try eql(input, original);
+    try eql(input, try ctx.read(archive));
+    try expect(!(try ctx.exists("-")));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn cliHtmlOmitHidden(ctx: *Case) !void {

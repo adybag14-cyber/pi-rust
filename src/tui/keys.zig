@@ -86,9 +86,10 @@ pub const Key = enum {
     @"ctrl+alt+]",
     @"alt+z",
     escape,
+    @"ctrl+d", // Only the native tree may receive or bind this key.
 
-    /// Raw Ctrl+C, Ctrl+D, CR, LF and Tab deliberately have no
-    /// configurable identity. Windows ASCII LF is not distinguishable
+    /// Raw Ctrl+C, Ctrl+D, CR, LF and Tab have no generic editor identity.
+    /// Windows ASCII LF is not distinguishable
     /// from Enter; an unambiguous CSI-u Ctrl+J is supported below.
     pub fn editorControl(b: u8) ?Key {
         return switch (b) {
@@ -286,6 +287,7 @@ pub const Key = enum {
     }
 
     fn parse(name: []const u8) !Key {
+        if (std.mem.eql(u8, name, "ctrl+d")) return error.UnknownEditorKey;
         if (std.mem.eql(u8, name, "shift+ctrl+p")) return .@"ctrl+shift+p";
         if (std.mem.eql(u8, name, "shift+ctrl+o")) return .@"ctrl+shift+o";
         if (std.mem.eql(u8, name, "alt+ctrl+]")) return .@"ctrl+alt+]";
@@ -474,7 +476,7 @@ const tree_defaults: TreeMap = blk: {
     values[@intFromEnum(Key.@"alt+left")] = .@"app.tree.foldOrUp";
     values[@intFromEnum(Key.@"ctrl+right")] = .@"app.tree.unfoldOrDown";
     values[@intFromEnum(Key.@"alt+right")] = .@"app.tree.unfoldOrDown";
-    // Ctrl+D remains EOF/cancel, not upstream's default-mode binding.
+    values[@intFromEnum(Key.@"ctrl+d")] = .@"app.tree.filter.default";
     break :blk values;
 };
 
@@ -966,10 +968,14 @@ pub const Bindings = struct {
                 .array => |items| items.items,
                 else => return error.InvalidKeybindings,
             };
-            if (list.len > keys.len) return error.InvalidKeybindings;
+            // The tree-only Ctrl+D identity does not enlarge a binding list.
+            if (list.len > keys.len - 1) return error.InvalidKeybindings;
             for (list) |item| {
                 if (item != .string) return error.InvalidKeybindings;
-                const key = try Key.parse(item.string);
+                const key = if (tree_action == .@"app.tree.filter.default" and std.mem.eql(u8, item.string, "ctrl+d"))
+                    Key.@"ctrl+d"
+                else
+                    try Key.parse(item.string);
                 const index = @intFromEnum(key);
                 if (action == .@"app.message.copy") switch (key) {
                     .@"ctrl+x", .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {},
@@ -1004,6 +1010,7 @@ pub const Bindings = struct {
                         }
                     } else {
                         switch (key) {
+                            .@"ctrl+d" => if (filter != .@"app.tree.filter.default") return error.UnknownTreeFilterKey,
                             .@"ctrl+u" => if (filter != .@"app.tree.filter.userOnly") return error.UnknownTreeFilterKey,
                             .@"shift+t" => if (filter != .@"app.tree.toggleLabelTimestamp") return error.UnknownTreeFilterKey,
                             .@"ctrl+left", .@"ctrl+right", .@"alt+left", .@"alt+right" => {
@@ -1388,9 +1395,10 @@ test "tree filter keys replace only the bounded actions of the tree menu" {
     try t.expectEqual(ResumeAction.@"app.session.togglePath", map.resume_keys.get(.f4).?);
     try t.expectEqualStrings("/help", map.lookup(.f4).?);
     try t.expectEqual(Key.@"ctrl+shift+o", Key.sequence("111;6u").?);
-    try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
+    const explicit_default = try Bindings.parse(a,
         \\{"app.tree.filter.default":"ctrl+d"}
-    ));
+    );
+    try t.expectEqual(TreeAction.@"app.tree.filter.default", explicit_default.tree_keys.get(.@"ctrl+d").?);
     try t.expectError(error.UnknownTreeFilterKey, Bindings.parse(a,
         \\{"app.tree.filter.default":"ctrl+u"}
     ));
@@ -1431,6 +1439,37 @@ test "resume shortcuts override defaults only in their own menu and preserve pro
     try t.expectError(error.UnknownEditorKey, Bindings.parse(a,
         \\{"pi.help":"ctrl+s"}
     ));
+}
+
+test "Ctrl+D is exclusively configurable as the native Default tree filter" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctrl_d = Key.@"ctrl+d";
+    const action = TreeAction.@"app.tree.filter.default";
+    const stock = try Bindings.parse(a, "{}");
+    try t.expectEqual(@as(?TreeAction, action), stock.tree_keys.get(ctrl_d));
+    try t.expect(stock.lookup(ctrl_d) == null and stock.gesture(ctrl_d) == null);
+    try t.expect(stock.resume_keys.get(ctrl_d) == null and stock.scope_keys.get(ctrl_d) == null);
+    try t.expect(stock.picker_moves.get(ctrl_d) == null and stock.transcript_moves.get(ctrl_d) == null);
+    try t.expect(Key.control(0x04) == null and Key.editorControl(0x04) == null);
+    try t.expect(Key.editorSequence("100;5u", true) == null);
+
+    const remapped = try Bindings.parse(a, "{\"app.tree.filter.default\":[\"f5\",\"f6\"]}");
+    try t.expect(remapped.tree_keys.get(ctrl_d) == null);
+    try t.expectEqual(@as(?TreeAction, action), remapped.tree_keys.get(.f5));
+    try t.expectEqual(@as(?TreeAction, action), remapped.tree_keys.get(.f6));
+    const disabled = try Bindings.parse(a, "{\"app.tree.filter.default\":[]}");
+    try t.expect(disabled.tree_keys.get(ctrl_d) == null and disabled.tree_keys.get(.f5) == null);
+    for ([_][]const u8{
+        "{\"app.tree.filter.userOnly\":\"ctrl+d\"}",
+        "{\"app.session.toggleSort\":\"ctrl+d\"}",
+        "{\"app.models.enableAll\":\"ctrl+d\"}",
+        "{\"tui.select.cancel\":\"ctrl+d\"}",
+        "{\"tui.editor.cursorLeft\":\"ctrl+d\"}",
+        "{\"pi.help\":\"ctrl+d\"}",
+    }) |unsupported| try t.expectError(error.UnknownEditorKey, Bindings.parse(a, unsupported));
 }
 
 test "direct tree filter bindings replace defaults without changing User Only or other views" {
