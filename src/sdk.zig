@@ -1973,6 +1973,7 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
         .thinking_level = level,
         .granted_tools = granted,
         .retry_granted = options.retry.enabled and options.retry.max_retries != 0,
+        .retry_limit_ceiling = if (options.retry.enabled) options.retry.max_retries else 0,
         .active_tools = granted,
         .tool_names = names,
         .cwd = cwd,
@@ -2009,6 +2010,7 @@ pub const AgentSession = struct {
     scope: ?Scope = null,
     granted_tools: ToolSet,
     retry_granted: bool,
+    retry_limit_ceiling: usize = 0,
     active_tools: ToolSet,
     tool_names: [][]const u8,
     cwd: []const u8,
@@ -2363,6 +2365,16 @@ pub const AgentSession = struct {
 
     pub fn autoRetryEnabled(self: *const AgentSession) bool {
         return self.config.retry.enabled and self.config.retry.max_retries != 0;
+    }
+
+    /// Change only the retry count granted at construction. Zero suspends
+    /// retries without changing the enabled toggle. Backoff and the separate
+    /// total model-turn limit are unchanged.
+    pub fn setAutoRetryLimit(self: *AgentSession, max_retries: usize) !void {
+        try self.ensureSwitchable();
+        if (!self.retry_granted) return error.RetryNotGranted;
+        if (max_retries > self.retry_limit_ceiling) return error.RetryLimitExceedsGrant;
+        self.config.retry.max_retries = max_retries;
     }
 
     /// Restore or narrow only the retry budget the owner opted into.
@@ -6236,6 +6248,99 @@ test "SDK cancels exactly one retry, never broadens permission and recovers in t
     defer result.deinit(a);
     try t.expectEqual(2, result.turns);
     try t.expectEqualStrings("fresh", result.final_text);
+}
+
+test "SDK idle retry limit narrows and restores only the original constructor grant" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const admitted: agent.loop.RetryPolicy = .{
+        .enabled = true,
+        .max_retries = 3,
+        .base_delay_ms = 25,
+        .max_agent_delay_ms = 40,
+    };
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-retry-limit",
+        .retry = admitted,
+        .max_turns = 7,
+    });
+    defer live.deinit();
+    try t.expectEqualDeep(admitted, live.config.retry);
+
+    var expected = admitted;
+    try live.setAutoRetryLimit(2);
+    expected.max_retries = 2;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(live.autoRetryEnabled());
+    try t.expectError(error.RetryLimitExceedsGrant, live.setAutoRetryLimit(4));
+    try t.expectEqualDeep(expected, live.config.retry);
+
+    try live.setAutoRetryLimit(0);
+    expected.max_retries = 0;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(!live.autoRetryEnabled());
+    try live.setAutoRetryEnabled(true);
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(!live.autoRetryEnabled());
+
+    try live.setAutoRetryLimit(1);
+    expected.max_retries = 1;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(live.autoRetryEnabled());
+    try live.setAutoRetryEnabled(false);
+    expected.enabled = false;
+    try live.setAutoRetryLimit(3);
+    expected.max_retries = 3;
+    try t.expectEqualDeep(expected, live.config.retry);
+    try t.expect(!live.autoRetryEnabled());
+    try live.setAutoRetryEnabled(true);
+    try t.expectEqualDeep(admitted, live.config.retry);
+    try t.expect(live.autoRetryEnabled());
+
+    try live.queue.push(.steer, "fictional pending draft", false);
+    const before_pending = live.inspectPendingQueue(null) orelse return error.MissingRetryLimitFixtureInventory;
+    try t.expectError(error.PendingMessages, live.setAutoRetryLimit(0));
+    try t.expectError(error.PendingMessages, live.setAutoRetryEnabled(false));
+    try t.expectEqualDeep(admitted, live.config.retry);
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.setAutoRetryLimit(4));
+        try t.expectError(error.AgentBusy, live.setAutoRetryEnabled(false));
+        try t.expectEqualDeep(admitted, live.config.retry);
+    }
+    try t.expectEqual(@as(usize, 1), live.pending());
+    try t.expect(live.inspectPendingQueue(before_pending.revision) == null);
+    try t.expectEqual(@as(usize, 7), live.config.max_turns);
+    try t.expect(!live.isRetrying());
+
+    var disabled = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-retry-disabled",
+        .retry = .{ .enabled = false, .max_retries = 3 },
+    });
+    defer disabled.deinit();
+    const disabled_policy = disabled.config.retry;
+    try t.expectError(error.RetryNotGranted, disabled.setAutoRetryLimit(0));
+    try t.expectError(error.RetryNotGranted, disabled.setAutoRetryLimit(1));
+    try t.expectError(error.RetryNotGranted, disabled.setAutoRetryEnabled(true));
+    try t.expectEqualDeep(disabled_policy, disabled.config.retry);
+
+    var initially_zero = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "fictional-retry-no-budget",
+        .retry = .{ .enabled = true, .max_retries = 0 },
+    });
+    defer initially_zero.deinit();
+    const no_budget = initially_zero.config.retry;
+    try t.expectError(error.RetryNotGranted, initially_zero.setAutoRetryLimit(1));
+    try t.expectError(error.RetryNotGranted, initially_zero.setAutoRetryEnabled(true));
+    try t.expectEqualDeep(no_budget, initially_zero.config.retry);
+    try t.expect(!initially_zero.autoRetryEnabled() and !disabled.autoRetryEnabled());
+    try t.expect(mock.index == 0 and live.store.path == null and disabled.store.path == null and initially_zero.store.path == null);
 }
 
 test "imported SDK history is discoverable only under its local project" {
