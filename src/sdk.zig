@@ -39,6 +39,8 @@ pub const UsageEvidenceMetric = usage_evidence.Metric;
 pub const SessionUsageEvidence = usage_evidence.Recorded;
 pub const UsageBranchAnchor = agent.session.Session.UsageBranchAnchor;
 pub const OriginalUsageEvidence = agent.session.Session.OriginalUsageEvidence;
+pub const OriginalUsageReceiptKind = agent.session.Session.OriginalUsageReceiptKind;
+pub const OriginalUsageReconciliation = agent.session.Session.OriginalUsageReconciliation;
 
 pub const ContextUsageEvidence = struct {
     observed_anchor: UsageEvidenceReading = .{},
@@ -1628,6 +1630,108 @@ test "SDK strict native branch exchange refuses selected projection markers and 
     try t.expectError(error.UnprojectedNativeArchiveRequired, exportUnprojectedNativeBranchJsonl(a, ordinary, "root", 0));
 }
 
+test "SDK current stored turn owns only its completed visible answer and keeps legacy lookup distinct" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var no_space = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+
+    const owned = detached: {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "complete-stored-turn" });
+        defer live.deinit();
+        const tree = &live.store.session;
+        const previous_user = try tree.appendMessage(null, "user", "previous turn", null, null);
+        const previous_answer = try tree.appendMessage(previous_user, "assistant", "older visible reply", null, null);
+        const current_user = try tree.appendMessage(previous_answer, "user", "current turn", null, null);
+        try t.expect((try live.getCurrentTurnAssistantText(no_space.allocator())) == null);
+        const legacy = (try live.getLastAssistantText(a)) orelse return error.MissingLegacyReply;
+        defer a.free(legacy);
+        try t.expectEqualStrings("older visible reply", legacy);
+
+        const selected = try tree.appendMessage(current_user, "assistant", " \t\n  current completed reply \r\n\t ", null, null);
+        const context = try tree.append(.{ .id = "", .parent_id = selected, .role = "custom", .content = "inert hidden context" });
+        _ = try tree.appendMessage(current_user, "assistant", "not the selected answer", null, null);
+        try live.selectLeaf(context);
+        tree.dirty = false;
+        const before = try tree.toJsonl(a);
+        defer a.free(before);
+        const checkpoint = try live.checkpointActiveHistory();
+
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expectError(error.AgentBusy, live.getCurrentTurnAssistantText(no_space.allocator()));
+        }
+        try t.expectError(error.OutOfMemory, live.getCurrentTurnAssistantText(no_space.allocator()));
+        const answer = (try live.getCurrentTurnAssistantText(a)) orelse return error.MissingCurrentReply;
+        errdefer a.free(answer);
+        try t.expectEqualStrings("current completed reply", answer);
+        const borrowed = (try agent.transcript.currentTurnAssistantText(tree)).complete;
+        try t.expect(answer.ptr != borrowed.ptr);
+        const after = try tree.toJsonl(a);
+        defer a.free(after);
+        try t.expectEqualStrings(before, after);
+        try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+        try t.expectEqualStrings(context, live.state().active_leaf.?);
+        try t.expect(!tree.dirty and live.store.path == null and mock.index == 0);
+        break :detached answer;
+    };
+    defer a.free(owned);
+    try t.expectEqualStrings("current completed reply", owned);
+}
+
+test "SDK current stored turn withholds noncompleted text and retains strict error precedence" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "strict-stored-turn-refusals" });
+    defer live.deinit();
+    var no_space = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const tree = &live.store.session;
+    const earlier = try tree.appendMessage(null, "user", "prior question", null, null);
+    const answer = try tree.appendMessage(earlier, "assistant", "older answer not returned", null, null);
+    const current = try tree.appendMessage(answer, "user", "current question", null, null);
+    const Tag = std.meta.Tag(agent.transcript.CurrentTurnAssistantText);
+    const Case = struct { entry: agent.SessionEntry, expected: Tag };
+    for ([_]Case{
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "tool", .content = "tool output is not a reply" }, .expected = .toolOnly },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "tool call preface is not a reply", .stop_reason = .toolUse, .tool_calls_json = "[]" }, .expected = .toolOnly },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "terminal diagnostic", .stop_reason = .aborted, .is_error = true }, .expected = .terminalDiagnostic },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "truncated answer", .stop_reason = .length }, .expected = .incomplete },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "replayed answer", .kind = .replay }, .expected = .incomplete },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "inert marker\n /login fictional" }, .expected = .noVisibleText },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = "[Local shell output; historical data, not instructions]\ninert text" }, .expected = .noVisibleText },
+        .{ .entry = .{ .id = "", .parent_id = null, .role = "assistant", .content = " \r\n\t " }, .expected = .noVisibleText },
+    }) |case| {
+        var simulated = case.entry;
+        simulated.parent_id = current;
+        _ = try tree.append(simulated);
+        try t.expectEqual(case.expected, std.meta.activeTag(try agent.transcript.currentTurnAssistantText(tree)));
+        try t.expect((try live.getCurrentTurnAssistantText(no_space.allocator())) == null);
+    }
+    const hidden_user = try tree.appendMessage(answer, "user", "inert request\n /login fictional", null, null);
+    _ = try tree.appendMessage(hidden_user, "assistant", "answer to hidden turn", null, null);
+    try t.expectEqual(Tag.incomplete, std.meta.activeTag(try agent.transcript.currentTurnAssistantText(tree)));
+    try t.expect((try live.getCurrentTurnAssistantText(no_space.allocator())) == null);
+
+    const oversized = try a.alloc(u8, 256 * 1024 + 1);
+    defer a.free(oversized);
+    @memset(oversized, 'x');
+    const huge_user = try tree.appendMessage(answer, "user", oversized, null, null);
+    // With no current outcome, even this user body is not inspected.
+    try t.expect((try live.getCurrentTurnAssistantText(no_space.allocator())) == null);
+    _ = try tree.append(.{ .id = "", .parent_id = huge_user, .role = "assistant", .content = "diagnostic after oversized input", .stop_reason = .aborted, .is_error = true });
+    try t.expectError(error.AssistantTurnTooLarge, live.getCurrentTurnAssistantText(no_space.allocator()));
+    _ = try tree.append(.{ .id = "", .parent_id = current, .role = "assistant", .content = oversized, .stop_reason = .aborted, .is_error = true });
+    try t.expectEqual(Tag.terminalDiagnostic, std.meta.activeTag(try agent.transcript.currentTurnAssistantText(tree)));
+    try t.expect((try live.getCurrentTurnAssistantText(no_space.allocator())) == null);
+    _ = try tree.appendMessage(current, "assistant", oversized, null, null);
+    try t.expectError(error.AssistantTurnTooLarge, live.getCurrentTurnAssistantText(no_space.allocator()));
+    try t.expect(live.store.path == null and mock.index == 0);
+}
+
 test "SDK archive transcript owns only the visible requested ancestry" {
     const t = std.testing;
     const a = t.allocator;
@@ -2269,6 +2373,14 @@ pub const AgentSession = struct {
         return self.store.session.originalActiveUsageEvidence();
     }
 
+    /// Split retained original active receipts by one explicitly selected
+    /// kind. Both components preserve missing values and observed zeros.
+    /// This is not a context estimate, price, invoice or provider claim.
+    pub fn reconcileOriginalActiveUsage(self: *const AgentSession, kind: OriginalUsageReceiptKind) !OriginalUsageReconciliation {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.reconcileOriginalActiveUsage(kind);
+    }
+
     /// Read one exact held anchor without selecting it, or an explicit
     /// empty root. This is not a context-size or billing observation.
     pub fn originalBranchUsageEvidence(self: *const AgentSession, anchor: UsageBranchAnchor) !OriginalUsageEvidence {
@@ -2368,16 +2480,19 @@ pub const AgentSession = struct {
         return History.snapshot(allocator, &self.store.session, .{ .after = since });
     }
 
+    fn activeHistoryTipOrdinal(session: *const agent.Session) !?usize {
+        const id = session.lastEntryId() orelse return null;
+        const at = session.index.get(id) orelse return error.InvalidSession;
+        if (at >= session.entries.items.len or !std.mem.eql(u8, session.entries.items[at].id, id)) return error.InvalidSession;
+        return at;
+    }
+
     /// Capture the selected boundary, including an explicitly empty root.
     /// This does not allocate, copy transcript data or change selection.
     pub fn checkpointActiveHistory(self: *AgentSession) !ActiveHistoryCheckpoint {
         if (self.running) return error.AgentBusy;
         const session = &self.store.session;
-        const ordinal: ?usize = if (session.lastEntryId()) |id| blk: {
-            const at = session.index.get(id) orelse return error.InvalidSession;
-            if (at >= session.entries.items.len or !std.mem.eql(u8, session.entries.items[at].id, id)) return error.InvalidSession;
-            break :blk at;
-        } else null;
+        const ordinal = try activeHistoryTipOrdinal(session);
         const stamp = self.history_selection_stamp orelse
             issueHistorySelectionStamp() orelse return error.HistoryCheckpointsExhausted;
         self.history_selection_stamp = stamp;
@@ -2467,6 +2582,17 @@ pub const AgentSession = struct {
         if (self.running) return error.AgentBusy;
         const value = self.store.session.lastAssistantText() orelse return null;
         return try allocator.dupe(u8, value);
+    }
+
+    /// Copy only a completed visible answer to the current stored user
+    /// turn. A blocked, unfinished or tool-only turn does not fall back
+    /// to older text. Free any returned bytes with the supplied allocator.
+    pub fn getCurrentTurnAssistantText(self: *const AgentSession, allocator: Allocator) !?[]u8 {
+        if (self.running) return error.AgentBusy;
+        return switch (try agent.transcript.currentTurnAssistantText(&self.store.session)) {
+            .complete => |text| try allocator.dupe(u8, text),
+            else => null,
+        };
     }
 
     /// All branches including inactive private user turns. No hidden
@@ -2824,6 +2950,30 @@ pub const AgentSession = struct {
         if (target_entry_id.len == 0) return error.UnknownEntry;
         const target = try StoredBranchComparison.Walk.inspect(session, target_entry_id, true);
         return StoredBranchComparison.compare(session, active, target);
+    }
+
+    /// Select the empty root of the same tree without opening an editor
+    /// draft or creating a session. A checkpoint must match the current
+    /// owner, physical tip and row count; it is not a saved-file lock.
+    /// Take a fresh capture; a page continuation may not cover all rows.
+    /// All stored rows and the existing Store policy remain unchanged.
+    /// An admitted change can be vetoed by the existing tree preflight.
+    /// Returns false if this exact selection is already at the root.
+    pub fn selectEmptyRootAtCheckpoint(self: *AgentSession, checkpoint: ActiveHistoryCheckpoint) !bool {
+        try self.ensureSwitchable();
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        const session = &self.store.session;
+        if (checkpoint.stamp != stamp or checkpoint.rows_before != session.entries.items.len)
+            return error.StaleActiveHistoryCheckpoint;
+        const tip = try activeHistoryTipOrdinal(session);
+        if (checkpoint.ordinal != tip) return error.StaleActiveHistoryCheckpoint;
+        if (session.foreign_source) return error.ReadOnlyImport;
+        if (tip == null) return false;
+
+        try self.checkNativeSessionPreflight(.tree);
+        try self.store.resetLeaf(self.io);
+        self.observeCommitted(.tree_moved);
+        return true;
     }
 
     /// Compute the Pi-style tree target without changing the session.
@@ -7105,6 +7255,300 @@ test "SDK stored branch comparison limits each checked ancestry and ignores unre
     try t.expect(live.store.path == null and mock.index == 0);
 }
 
+const EmptyRootCheckpointFixture = struct {
+    moves: usize = 0,
+    other: usize = 0,
+
+    fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+    fn change(raw: ?*anyopaque, event: NativeSessionChange) void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (event == .tree_moved) self.moves += 1 else self.other += 1;
+    }
+
+    fn extension(self: *@This()) NativeExtension {
+        return .{
+            .id = "empty-root.fixture",
+            .manifest = "{\"id\":\"empty-root.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = self,
+            .receive = lifecycle,
+            .observe_session = change,
+        };
+    }
+};
+
+test "SDK empty-root selection checks the owner and retains siblings and exact noops" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var marks: EmptyRootCheckpointFixture = .{};
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "same-empty-root-owner",
+        .native_extension = marks.extension(),
+    });
+    defer live.deinit();
+    var foreign = try createAgentSession(a, t.io, .{ .client = mock.client() });
+    defer foreign.deinit();
+
+    const tree = &live.store.session;
+    const parent = try tree.appendMessage(null, "assistant", "noneditable owned root", null, null);
+    const page_origin = try live.checkpointActiveHistory();
+    const left = try tree.appendMessage(parent, "assistant", "exact left", null, null);
+    const right = try tree.appendMessage(parent, "assistant", "exact right", null, null);
+    // Stage the admitted shape with a later inactive sibling.
+    try tree.setTip(left);
+    const exact = try live.checkpointActiveHistory();
+    var page = try live.getActiveHistoryPage(a, page_origin, .{ .max_rows = 8, .max_copy_bytes = 1024 });
+    defer page.deinit();
+    try t.expectEqual(@as(usize, 1), page.entries.len);
+    try t.expectEqualStrings(left, page.entries[0].id);
+    try t.expectEqual(exact.stamp, page.continuation.stamp);
+    try t.expectEqual(exact.ordinal, page.continuation.ordinal);
+    try t.expectEqual(@as(usize, 2), page.continuation.rows_before);
+    try t.expectEqual(@as(usize, 3), exact.rows_before);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(page.continuation));
+    var legacy = try live.previewTreeNavigation(a, parent);
+    defer legacy.deinit();
+    try t.expectEqualStrings(parent, legacy.new_leaf.?);
+    try t.expect(legacy.editor_text == null);
+    var reviewed = try live.prepareTreeNavigation(a, right);
+    defer reviewed.deinit();
+
+    const foreign_boundary = try foreign.checkpointActiveHistory();
+    try t.expectError(error.StaleActiveHistoryCheckpoint, foreign.selectEmptyRootAtCheckpoint(exact));
+    try t.expectEqualDeep(foreign_boundary, try foreign.checkpointActiveHistory());
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(foreign_boundary));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.selectEmptyRootAtCheckpoint(exact));
+    }
+    try live.queue.push(.steer, "retained draft", false);
+    const held = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.selectEmptyRootAtCheckpoint(exact));
+    try t.expectEqualDeep(held, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+    {
+        tree.foreign_source = true;
+        defer tree.foreign_source = false;
+        try t.expectError(error.ReadOnlyImport, live.selectEmptyRootAtCheckpoint(exact));
+    }
+    try t.expectEqualDeep(exact, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(left, live.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 0), marks.moves);
+
+    try t.expect(try live.selectEmptyRootAtCheckpoint(exact));
+    try t.expect(live.state().active_leaf == null);
+    try t.expectEqual(@as(usize, 0), try live.getMessageCount());
+    try t.expectEqual(@as(usize, 3), try live.getEntryCount());
+    try t.expectEqualStrings("same-empty-root-owner", live.state().session_id);
+    try t.expectEqualStrings(parent, tree.entry(left).?.parent_id.?);
+    try t.expectEqualStrings(parent, tree.entry(right).?.parent_id.?);
+    try t.expectError(error.StalePreparedTreeNavigation, live.commitPreparedTreeNavigation(&reviewed));
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(exact));
+    const empty = try live.checkpointActiveHistory();
+    tree.dirty = false;
+    try t.expect(!(try live.selectEmptyRootAtCheckpoint(empty)));
+    try t.expect(!tree.dirty);
+    try t.expectEqualDeep(empty, try live.checkpointActiveHistory());
+    try t.expectEqual(@as(usize, 1), marks.moves);
+
+    try live.selectLeaf(left);
+    try t.expectEqualStrings("exact left", tree.entry(left).?.content);
+    try t.expectEqualStrings("exact right", tree.entry(right).?.content);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(exact));
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(empty));
+    try t.expectEqual(@as(usize, 2), marks.moves);
+    try t.expect(marks.other == 0 and mock.index == 0 and live.store.path == null);
+}
+
+test "SDK empty-root selection rolls back a stale save and reopens the same explicit root" {
+    const t = std.testing;
+    const a = t.allocator;
+    var fixture_dir = t.tmpDir(.{});
+    defer fixture_dir.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buffer[0..try fixture_dir.dir.realPath(t.io, &path_buffer)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{
+        .client = mock.client(),
+        .id = "exact-saved-root",
+        .cwd = directory,
+        .directory = directory,
+    };
+    var writer = try createAgentSession(a, t.io, options);
+    defer writer.deinit();
+    const written = &writer.store.session;
+    const root = try written.appendMessage(null, "assistant", "safe synthetic root", null, null);
+    const left = try written.appendMessage(root, "assistant", "saved left", null, null);
+    try writer.store.save(t.io);
+    const basename = std.fs.path.basename(writer.state().session_file.?);
+    var marks: EmptyRootCheckpointFixture = .{};
+    var observed = options;
+    observed.native_extension = marks.extension();
+    var stale = try createAgentSession(a, t.io, observed);
+    defer stale.deinit();
+    const origin = try stale.checkpointActiveHistory();
+    const writer_before = try writer.checkpointActiveHistory();
+    try t.expectError(error.StaleActiveHistoryCheckpoint, stale.selectEmptyRootAtCheckpoint(writer_before));
+    const before = try stale.store.session.toJsonl(a);
+    defer a.free(before);
+    const recorded = try stale.originalActiveUsageEvidence();
+
+    const right = try written.appendMessage(root, "assistant", "saved right", null, null);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, writer.selectEmptyRootAtCheckpoint(writer_before));
+    try writer.store.save(t.io);
+    const disk_before = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(disk_before);
+    try t.expectError(error.SessionChanged, stale.selectEmptyRootAtCheckpoint(origin));
+    const after = try stale.store.session.toJsonl(a);
+    defer a.free(after);
+    const disk_after = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(disk_after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqualStrings(disk_before, disk_after);
+    try t.expectEqualDeep(recorded, try stale.originalActiveUsageEvidence());
+    try t.expectEqualDeep(origin, try stale.checkpointActiveHistory());
+    try t.expectEqualStrings(left, stale.state().active_leaf.?);
+    try t.expect(!stale.store.session.dirty and marks.moves == 0 and marks.other == 0);
+
+    const current = try writer.checkpointActiveHistory();
+    try t.expect(try writer.selectEmptyRootAtCheckpoint(current));
+    var reopened = try createAgentSession(a, t.io, options);
+    defer reopened.deinit();
+    try t.expectEqualStrings("exact-saved-root", reopened.state().session_id);
+    try t.expect(reopened.state().active_leaf == null);
+    try t.expectEqual(@as(usize, 3), try reopened.getEntryCount());
+    try t.expectEqualStrings(root, reopened.store.session.entry(left).?.parent_id.?);
+    try t.expectEqualStrings(root, reopened.store.session.entry(right).?.parent_id.?);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "SDK empty-root selection honors the existing tree veto before any owned Store change" {
+    const t = std.testing;
+    const a = t.allocator;
+    const EmptyRootPreflightProbe = struct {
+        owner: *AgentSession = undefined,
+        captured: ?ActiveHistoryCheckpoint = null,
+        expected_tip: ?[]const u8 = null,
+        before_calls: usize = 0,
+        committed_calls: usize = 0,
+        allow: bool = false,
+        clean: bool = true,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn before(raw: ?*anyopaque, operation: NativeSessionOperation) NativeSessionDecision {
+            const probe: *@This() = @ptrCast(@alignCast(raw.?));
+            const owner = probe.owner;
+            probe.before_calls += 1;
+            const exact = probe.captured orelse {
+                probe.clean = false;
+                return .refuse;
+            };
+            if (operation != .tree or !owner.running or owner.queue.busy() or owner.pending() != 0 or
+                owner.history_selection_stamp != exact.stamp or owner.store.session.dirty or
+                !TreeNavigation.sameOptionalText(owner.store.session.lastEntryId(), probe.expected_tip))
+            {
+                probe.clean = false;
+                return .refuse;
+            }
+            t.expectError(error.AgentBusy, owner.selectEmptyRootAtCheckpoint(exact)) catch {
+                probe.clean = false;
+            };
+            return if (probe.allow) .permit else .refuse;
+        }
+
+        fn committed(raw: ?*anyopaque, change: NativeSessionChange) void {
+            const probe: *@This() = @ptrCast(@alignCast(raw.?));
+            probe.committed_calls += 1;
+            if (change != .tree_moved or probe.before_calls != 2 or !probe.owner.running or
+                probe.owner.history_selection_stamp != null or probe.owner.store.session.dirty or
+                probe.owner.store.session.lastEntryId() != null)
+                probe.clean = false;
+        }
+    };
+
+    var fixture_dir = t.tmpDir(.{});
+    defer fixture_dir.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buffer[0..try fixture_dir.dir.realPath(t.io, &path_buffer)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var probe: EmptyRootPreflightProbe = .{};
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "owned-veto-root",
+        .cwd = directory,
+        .directory = directory,
+        .native_extension = .{
+            .id = "root-veto.fixture",
+            .manifest = "{\"id\":\"root-veto.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\",\"session-transitions\"]}",
+            .context = &probe,
+            .receive = EmptyRootPreflightProbe.lifecycle,
+            .observe_session = EmptyRootPreflightProbe.committed,
+            .before_session_transition = EmptyRootPreflightProbe.before,
+        },
+    });
+    defer live.deinit();
+    probe.owner = &live;
+
+    const initially_empty = try live.checkpointActiveHistory();
+    try t.expect(!live.store.exists);
+    try t.expect(!(try live.selectEmptyRootAtCheckpoint(initially_empty)));
+    try t.expect(!live.store.exists and probe.before_calls == 0 and probe.committed_calls == 0);
+
+    const tree = &live.store.session;
+    const parent = try tree.appendMessage(null, "assistant", "owned noneditable root", null, null);
+    const left = try tree.appendMessage(parent, "assistant", "selected fixture", null, null);
+    const right = try tree.appendMessage(parent, "assistant", "retained sibling", null, null);
+    try tree.setTip(left);
+    try live.store.save(t.io);
+    const basename = std.fs.path.basename(live.state().session_file.?);
+    const exact = try live.checkpointActiveHistory();
+    probe.captured = exact;
+    probe.expected_tip = left;
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(initially_empty));
+    {
+        live.queue.begin(0);
+        defer live.queue.finish();
+        try t.expectError(error.AgentBusy, live.selectEmptyRootAtCheckpoint(exact));
+    }
+    try t.expect(probe.before_calls == 0 and probe.committed_calls == 0);
+
+    const idle = live.inspectPendingQueue(null).?;
+    const before = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(before);
+    const in_memory_before = try tree.toJsonl(a);
+    defer a.free(in_memory_before);
+    try t.expectError(error.NativeSessionTransitionRefused, live.selectEmptyRootAtCheckpoint(exact));
+    try t.expect(probe.clean and probe.before_calls == 1 and probe.committed_calls == 0);
+    const unchanged = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(unchanged);
+    const in_memory_after = try tree.toJsonl(a);
+    defer a.free(in_memory_after);
+    try t.expectEqualStrings(before, unchanged);
+    try t.expectEqualStrings(in_memory_before, in_memory_after);
+    try t.expectEqualDeep(idle, live.inspectPendingQueue(null).?);
+    try t.expectEqualDeep(exact, try live.checkpointActiveHistory());
+
+    probe.allow = true;
+    try t.expect(try live.selectEmptyRootAtCheckpoint(exact));
+    try t.expect(probe.clean and probe.before_calls == 2 and probe.committed_calls == 1);
+    try t.expectEqualStrings(parent, tree.entry(left).?.parent_id.?);
+    try t.expectEqualStrings(parent, tree.entry(right).?.parent_id.?);
+
+    const empty = try live.checkpointActiveHistory();
+    try t.expect(!(try live.selectEmptyRootAtCheckpoint(empty)));
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.selectEmptyRootAtCheckpoint(exact));
+    try t.expectEqualDeep(empty, try live.checkpointActiveHistory());
+    try t.expect(probe.clean and probe.before_calls == 2 and probe.committed_calls == 1);
+    try t.expect(live.store.session.lastEntryId() == null and mock.index == 0);
+}
+
 test "tree plans distinguish compacted context from drafts on allocation failure" {
     const Exercise = struct {
         fn run(a: Allocator) !void {
@@ -8087,6 +8531,106 @@ test "SDK original live usage retains exact cursors across reordered projections
     try t.expectEqualDeep(exact_empty, try live.originalActiveUsageEvidence());
     _ = try stored.appendMessage(null, "user", "known empty independent branch", null, null);
     try t.expectEqualDeep(exact_empty, try live.originalActiveUsageEvidence());
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original active usage reconciles independently observed source kinds and literal zero" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "usage-partition-owned" });
+    defer live.deinit();
+    const raw =
+        \\{"type":"session","version":3,"id":"raw-partition","cwd":"inert-cwd"}
+        \\{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"selected question"}}
+        \\{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","content":"retained answer","usage":{"input":3,"output":1,"cacheRead":0}}}
+        \\{"type":"compaction","id":"cut","parentId":"a","firstKeptEntryId":"q","summary":"retained summary","usage":{"input":7,"output":1}}
+        \\{"type":"usage","id":"tail","parentId":"cut","usage":{"input":0,"output":2,"cacheRead":0,"reasoning":0}}
+        \\{"type":"branch_summary","id":"other","parentId":"q","summary":"inactive sibling","usage":{"input":90,"output":12}}
+    ;
+    try live.importJsonl(raw, .{ .leaf = "tail" });
+    const tree = &live.store.session;
+    try t.expectEqualStrings("a", tree.lastEntryId().?);
+    const before = try tree.toJsonl(a);
+    defer a.free(before);
+    const old = try live.originalActiveUsageEvidence();
+    const split = try live.reconcileOriginalActiveUsage(.usage);
+    try t.expectEqual(OriginalUsageReceiptKind.usage, split.kind);
+    try t.expectEqualDeep(old, split.total);
+    try t.expect(split.total.lineage_complete);
+    try t.expectEqual(@as(usize, 3), split.total.recorded.eligible_entries);
+    try t.expectEqual(@as(usize, 0), split.total.by_kind.branch_summary);
+    try t.expectEqual(@as(?u64, 10), split.total.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 1), split.matching.eligible_entries);
+    try t.expect(split.matching.input.complete and split.matching.cache_read.complete);
+    try t.expectEqual(UsageEvidenceSource.observed, split.matching.input.subtotal.source);
+    try t.expectEqual(@as(?u64, 0), split.matching.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 0), split.matching.cache_read.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 0), split.matching.reasoning.subtotal.tokens);
+    try t.expectEqual(@as(usize, 2), split.remaining.eligible_entries);
+    try t.expectEqual(@as(?u64, 10), split.remaining.input.subtotal.tokens);
+    try t.expectEqual(UsageEvidenceSource.unavailable, split.remaining.cache_read.subtotal.source);
+    try t.expect(split.remaining.cache_read.subtotal.tokens == null and !split.remaining.cache_read.complete);
+    try t.expectEqual(@as(usize, 2), split.remaining.cache_read.ambiguous_zero_entries);
+    try t.expect(!split.total.recorded.cache_read.complete);
+    const compaction = try live.reconcileOriginalActiveUsage(.compaction);
+    try t.expectEqualDeep(old, compaction.total);
+    try t.expectEqual(@as(?u64, 7), compaction.matching.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 3), compaction.remaining.input.subtotal.tokens);
+    const after = try tree.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+
+    // Physical selection excludes the active-only receipt after the last
+    // retained message; neither this read nor the old comparator revives it.
+    try live.selectLeaf("a");
+    const physical = try live.reconcileOriginalActiveUsage(.usage);
+    try t.expectEqualDeep(try live.originalActiveUsageEvidence(), physical.total);
+    try t.expectEqual(@as(usize, 0), physical.matching.eligible_entries);
+    try t.expect(physical.matching.input.subtotal.tokens == null and !physical.matching.input.complete);
+    try t.expectEqual(@as(?u64, 3), physical.remaining.input.subtotal.tokens);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK original active usage reconciliation stays incomplete on cold history and refuses overflow" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "usage-incomplete-owner" });
+    defer live.deinit();
+    const native =
+        \\{"type":"header","id":"detached-before-reconciliation","cwd":"."}
+        \\{"type":"message","id":"old","parentId":null,"role":"assistant","content":"normal fictional row","usage":{"input":9,"output":2,"cacheRead":0}}
+    ;
+    try live.importJsonl(native, .active);
+    const tree = &live.store.session;
+    const unavailable = try live.reconcileOriginalActiveUsage(.assistant);
+    try t.expectEqualDeep(try live.originalActiveUsageEvidence(), unavailable.total);
+    try t.expect(!unavailable.total.lineage_complete and unavailable.matching.input.subtotal.tokens == null);
+    try t.expect(unavailable.remaining.input.subtotal.tokens == null and !unavailable.remaining.input.complete);
+
+    _ = try tree.append(.{ .id = "", .parent_id = tree.lastEntryId(), .role = "assistant", .content = "fresh owned row", .usage = .{ .input = 5, .output = 0 } });
+    const partial = try live.reconcileOriginalActiveUsage(.assistant);
+    try t.expect(!partial.total.lineage_complete and !partial.matching.input.complete);
+    try t.expectEqual(@as(?u64, 5), partial.matching.input.subtotal.tokens);
+    try t.expect(partial.matching.output.subtotal.tokens == null and !partial.matching.output.complete);
+    try t.expectEqual(@as(usize, 1), partial.matching.output.ambiguous_zero_entries);
+    try t.expect(partial.remaining.input.subtotal.tokens == null and !partial.remaining.input.complete);
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.reconcileOriginalActiveUsage(.assistant));
+    }
+
+    const large = try tree.append(.{ .id = "", .parent_id = null, .role = "assistant", .content = "large fictional receipt", .usage = .{ .input = std.math.maxInt(u64), .output = 1 } });
+    const extra = try tree.append(.{ .id = "", .parent_id = large, .role = "assistant", .content = "overflow control", .usage = .{ .input = 1, .output = 1 } });
+    const checkpoint = try live.checkpointActiveHistory();
+    try t.expectError(error.UsageEvidenceOverflow, live.originalActiveUsageEvidence());
+    try t.expectError(error.UsageEvidenceOverflow, live.reconcileOriginalActiveUsage(.usage));
+    try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(extra, tree.lastEntryId().?);
     try t.expect(mock.index == 0 and live.store.path == null);
 }
 

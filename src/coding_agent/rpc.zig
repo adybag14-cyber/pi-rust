@@ -213,46 +213,14 @@ const CurrentAssistantText = struct {
     status: enum { complete, incomplete, terminalDiagnostic, toolOnly, noVisibleText } = .incomplete,
 };
 
-const current_assistant_max_rows: usize = 4096;
-const current_assistant_max_bytes: usize = 256 * 1024;
-
-/// The most recent assistant/tool outcome must belong to an actual user
-/// turn on this selected ancestry. Do not cross ambiguous or replayed
-/// boundaries, and only inspect text once the relevant row is known.
 fn currentTurnAssistantText(sess: *const session.Session) !CurrentAssistantText {
-    var current = sess.lastEntryId();
-    var latest: ?*const session.SessionEntry = null;
-    var scanned: usize = 0;
-    while (current) |id| {
-        if (scanned >= sess.entries.items.len) return error.InvalidSession;
-        if (scanned == current_assistant_max_rows) return error.AssistantTurnTooDeep;
-        scanned += 1;
-        const row = sess.entry(id) orelse return error.InvalidSession;
-        current = row.parent_id;
-        if (row.kind != .message) return .{};
-
-        if (eq(row.role, "user")) {
-            const selected = latest orelse return .{};
-            if (row.is_error or row.tool_call_id != null or row.tool_name != null or row.tool_calls_json != null) return .{};
-            if (row.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
-            if (agent.transcript.hidden(row) != null) return .{};
-
-            const reason = selected.stopReason() orelse return .{ .status = .toolOnly };
-            if (selected.is_error or reason.failure()) return .{ .status = .terminalDiagnostic };
-            if (reason == .toolUse) return .{ .status = .toolOnly };
-            if (reason != .stop or selected.tool_call_id != null or selected.tool_name != null) return .{};
-            if (selected.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
-            if (agent.transcript.hidden(selected) != null) return .{ .status = .noVisibleText };
-            const answer_text = @import("../agent/command_space.zig").trim(selected.content);
-            if (answer_text.len == 0) return .{ .status = .noVisibleText };
-            return .{ .status = .complete, .text = nullable(answer_text) };
-        }
-
-        if (eq(row.role, "assistant") or eq(row.role, "tool")) {
-            if (latest == null) latest = row;
-        } else if (!eq(row.role, "custom") and !eq(row.role, "system")) return .{};
-    }
-    return .{};
+    return switch (try agent.transcript.currentTurnAssistantText(sess)) {
+        .complete => |text| .{ .status = .complete, .text = nullable(text) },
+        .incomplete => .{},
+        .terminalDiagnostic => .{ .status = .terminalDiagnostic },
+        .toolOnly => .{ .status = .toolOnly },
+        .noVisibleText => .{ .status = .noVisibleText },
+    };
 }
 
 const VisibleForkTarget = struct {
@@ -1295,6 +1263,17 @@ pub const Server = struct {
         if (eq(cmd, "get_session_stats")) {
             const include_active_usage = obj.object.get("includeActiveUsage") orelse Value{ .bool = false };
             if (include_active_usage != .bool) return error.InvalidActiveUsageOption;
+            const include_original = obj.object.get("includeOriginalActiveUsage") orelse Value{ .bool = false };
+            if (include_original != .bool) return error.InvalidOriginalActiveUsageOption;
+            if (include_original.bool) {
+                if (include_active_usage.bool) return error.ConflictingActiveUsageOptions;
+                // The already-admitted receipt frontier may differ from the
+                // projected transcript. Do not reread or identify its source.
+                return req.ok(.{
+                    .scope = "original-active-receipts",
+                    .originalActiveUsage = try sess.originalActiveUsageEvidence(),
+                });
+            }
             if (include_active_usage.bool) {
                 // Report only retained numeric evidence on the stored active
                 // ancestry, not whole-tree stats, pricing, or session identity.
