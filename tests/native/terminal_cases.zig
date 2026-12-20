@@ -1307,11 +1307,12 @@ fn pickerResizes(ctx: *Case) !void {
         .session = archive,
         .fixture_url = address,
         .timeout_ms = 16000,
+        .report_timeout_state = true,
         .stages = &.{
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "[16/16] all Filter:" }, .keys = "\x1b[H" },
-            .{ .wait_for = .{ .saw = "[1/16] all Filter:" }, .resize = .{ .columns = 64, .rows = 8 }, .keys = "\x1b[6~" },
-            .{ .wait_for = .{ .saw = "[4/16] all Filter:" }, .resize = .{ .columns = 100, .rows = 14 }, .keys = "\x1b[6~" },
+            .{ .wait_for = .{ .saw = "[1/16] all Filter:" }, .resize = .{ .columns = 64, .rows = 8 }, .confirm_windows_resize = true, .keys = "\x1b[6~" },
+            .{ .wait_for = .{ .saw = "[4/16] all Filter:" }, .resize = .{ .columns = 100, .rows = 14 }, .confirm_windows_resize = true, .keys = "\x1b[6~" },
             .{ .wait_for = .{ .saw = "[13/16] all Filter:" }, .keys = "\x03/quit\r" },
         },
     }));
