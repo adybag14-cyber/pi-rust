@@ -62,14 +62,24 @@ jobs:
           source tests/native/no_node_ci.sh
           guard_node_aliases "$PWD" check
           zig build check -Doptimize=ReleaseSafe -j2 --summary all --cache-dir "$node_proof_cache/cache" --global-cache-dir "$node_proof_cache/global"
-          for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig; do
+          for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then
               printf 'SDK source differs from canonical Git blob: %s\n' "$source" >&2
               exit 1
             fi
           done
           printf '%s\n' 'SDK source matches canonical Git blobs'
-          zig fmt --check src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig
+          if ! zig fmt --check src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig; then
+            for source in src/agent/accounting.zig src/agent/compaction.zig src/agent/inbox.zig src/agent/live_usage.zig src/agent/pi_session.zig src/agent/session.zig src/agent/usage_evidence.zig src/sdk.zig src/agent/loop.zig; do
+              if zig fmt --check "$source"; then continue; fi
+              canonical="$(mktemp "$PWD/.zig-cache/sdk-owner-budget-format.XXXXXX")"
+              zig fmt --stdin < "$source" > "$canonical"
+              difference=0
+              git -c color.ui=never --no-pager diff --no-index --no-ext-diff --unified=3 -- "$source" "$canonical" || difference=$?
+              [[ "$difference" == 1 ]]
+            done
+            exit 1
+          fi
           printf '%s\n' 'SDK source format accepted'
           zig test -OReleaseSafe -j2 src/root.zig \
             --test-filter 'SDK moves idle pending drafts in FIFO order without copying payloads or losing them on failure' \
@@ -102,6 +112,11 @@ jobs:
             --test-filter 'SDK prepared navigation refuses foreign, reselected and replaced trees using the existing history owner' \
             --test-filter 'SDK active history checkpoint rejects foreign and reselected branches before copying' \
             --test-filter 'SDK active history checkpoint rejects projected roots and never treats replacement as continuation' \
+            --test-filter 'guarded no-save selection refuses a stale staged target without swapping or writing' \
+            --test-filter 'SDK switches only to an exact current saved native session without saving on refusal' \
+            --test-filter 'SDK no-save exact-ID replacement invalidates only the replaced history owner' \
+            --test-filter 'SDK first-prompt compaction forecast matches the guarded runtime cutoff without dispatch' \
+            --test-filter 'SDK compaction forecast distinguishes active bounds, model policy and unavailable usage anchors' \
             --cache-dir "$node_proof_cache/sdk-acceptance" --global-cache-dir "$node_proof_cache/global"
           for source in src/coding_agent/configured_files.zig src/coding_agent/context.zig src/coding_agent/live_state.zig src/coding_agent/package_selection.zig src/coding_agent/packages.zig src/coding_agent/resources.zig; do
             if ! git cat-file blob "HEAD:$source" | cmp -s - "$source"; then

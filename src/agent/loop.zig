@@ -4,6 +4,7 @@ const Io = std.Io;
 const tools = @import("tools.zig");
 const session_mod = @import("session.zig");
 const context_budget = @import("budget.zig");
+const compaction_mod = @import("compaction.zig");
 const Inbox = @import("inbox.zig").Inbox;
 const ai = @import("../ai/root.zig");
 
@@ -62,6 +63,62 @@ pub const RequestMonitor = struct {
             try tick(io, until).sleep(io);
         }
     }
+};
+
+const first_compaction_min_entries = 3;
+const max_forecast_rows = 4096;
+const max_forecast_input_bytes = 8 * 1024 * 1024;
+const max_forecast_summary_bytes = 64 * 1024;
+const max_forecast_pending_tokens = 1_000_000_000;
+
+pub const FirstPromptCompactionForecast = union(enum) {
+    disabled,
+    insufficient_history,
+    pending_estimate_out_of_range,
+    unavailable: Unavailable,
+    policy_did_not_select: Estimate,
+    projection_not_admitted: Estimate,
+    would_project: Projection,
+
+    pub const Unavailable = struct {
+        reason: enum { active_source_limit, summary_size_limit },
+        estimate: ?Estimate = null,
+    };
+
+    pub const Estimate = struct {
+        context_tokens: u64,
+        pending_tokens: usize,
+        context_window: ?usize,
+        reserve_tokens: @FieldType(context_budget.Usage, "reserveTokens"),
+        threshold: @FieldType(context_budget.Usage, "threshold"),
+        recorded_anchor_tokens: ?u64,
+        awaiting_fresh_usage: bool,
+
+        fn from(usage: context_budget.Usage, pending: usize) Estimate {
+            const recorded = if (usage.method == .usage_plus_tail and !usage.awaitingFreshUsage and
+                (usage.lastUsageTokens orelse 0) > 0)
+                usage.lastUsageTokens
+            else
+                null;
+            return .{
+                .context_tokens = usage.tokens,
+                .pending_tokens = pending,
+                .context_window = usage.contextWindow,
+                .reserve_tokens = usage.reserveTokens,
+                .threshold = usage.threshold,
+                .recorded_anchor_tokens = recorded,
+                .awaiting_fresh_usage = usage.awaitingFreshUsage,
+            };
+        }
+    };
+
+    pub const Projection = struct {
+        estimate: Estimate,
+        replaced: usize,
+        retained: usize,
+        summary_bytes: usize,
+        first_kept_active_index: ?usize,
+    };
 };
 
 pub const AgentConfig = struct {
@@ -125,7 +182,68 @@ pub const AgentConfig = struct {
         defer gpa.free(schemas);
         return config.usage(active, schemas);
     }
+
+    pub fn forecastFirstCompaction(config: AgentConfig, gpa: std.mem.Allocator, sess: *const session_mod.Session, pending_tokens_estimate: usize) !FirstPromptCompactionForecast {
+        if (pending_tokens_estimate > max_forecast_pending_tokens) return .pending_estimate_out_of_range;
+        if (!config.auto_compact) return .disabled;
+        if (sess.entries.items.len < first_compaction_min_entries) return .insufficient_history;
+        if (!try fitsFirstCompactionForecast(config, sess)) return .{ .unavailable = .{ .reason = .active_source_limit } };
+
+        const active = try sess.branchEntries(gpa);
+        defer gpa.free(active);
+        const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
+        defer gpa.free(schemas);
+        const current = config.usage(active, schemas);
+        const estimate = FirstPromptCompactionForecast.Estimate.from(current, pending_tokens_estimate);
+        const plan = context_budget.plan(active, current, @intCast(pending_tokens_estimate)) orelse
+            return .{ .policy_did_not_select = estimate };
+        const options = automaticCompactionOptions(plan, current);
+        if (options.max_summary_bytes > max_forecast_summary_bytes)
+            return .{ .unavailable = .{ .reason = .summary_size_limit, .estimate = estimate } };
+
+        const projected = (try compaction_mod.preview(sess, options)) orelse
+            return .{ .projection_not_admitted = estimate };
+        return .{ .would_project = .{
+            .estimate = estimate,
+            .replaced = projected.replaced,
+            .retained = projected.retained,
+            .summary_bytes = projected.summary_bytes,
+            .first_kept_active_index = if (projected.retained == 0) null else projected.replaced,
+        } };
+    }
 };
+
+fn fitsFirstCompactionForecast(config: AgentConfig, sess: *const session_mod.Session) !bool {
+    var bytes = config.system_prompt.len +| config.context_prompt.len;
+    if (bytes > max_forecast_input_bytes) return false;
+    var current = sess.lastEntryId();
+    var before = sess.entries.items.len;
+    var rows: usize = 0;
+    while (current) |id| {
+        if (rows == max_forecast_rows) return false;
+        bytes +|= id.len;
+        if (bytes > max_forecast_input_bytes) return false;
+        const at = sess.index.get(id) orelse return error.InvalidSession;
+        if (at >= before) return error.InvalidSession;
+        const row = &sess.entries.items[at];
+        if (!std.mem.eql(u8, row.id, id)) return error.InvalidSession;
+        bytes +|= row.content.len +| row.role.len;
+        if (row.tool_calls_json) |calls| bytes +|= calls.len;
+        if (bytes > max_forecast_input_bytes) return false;
+        current = row.parent_id;
+        before = at;
+        rows += 1;
+    }
+    return true;
+}
+
+fn automaticCompactionOptions(plan: context_budget.Plan, usage: context_budget.Usage) compaction_mod.CompactOptions {
+    return .{
+        .keep_recent = plan.keep,
+        .max_summary_bytes = plan.summary_bytes,
+        .only_if_smaller = usage.threshold != null,
+    };
+}
 
 pub const EventKind = enum {
     user,
@@ -512,7 +630,7 @@ fn runObserved(
     }
     const schemas = try tools.toolSchemasJson(gpa, config.tool_filter);
     defer gpa.free(schemas);
-    if (config.auto_compact and sess.entries.items.len >= 3) {
+    if (config.auto_compact and sess.entries.items.len >= first_compaction_min_entries) {
         const active = try sess.branchEntries(gpa);
         defer gpa.free(active);
         const usage = config.usage(active, schemas);
@@ -686,13 +804,8 @@ fn automaticProjection(io: Io, sess: *session_mod.Session, config: AgentConfig, 
         emit(on_event, ctx, .{ .kind = .compaction_end, .is_error = true, .text = "Aborted" });
         return error.Aborted;
     };
-    const compaction = @import("compaction.zig");
-    const options = compaction.CompactOptions{
-        .keep_recent = plan.keep,
-        .max_summary_bytes = plan.summary_bytes,
-        .only_if_smaller = usage.threshold != null,
-    };
-    const compacted = (if (config.checkpoint) |store| compaction.compactStored(store, io, options, usage.tokens) else compaction.compactWithResult(sess, options, usage.tokens)) catch |err| {
+    const options = automaticCompactionOptions(plan, usage);
+    const compacted = (if (config.checkpoint) |store| compaction_mod.compactStored(store, io, options, usage.tokens) else compaction_mod.compactWithResult(sess, options, usage.tokens)) catch |err| {
         emit(on_event, ctx, .{ .kind = .compaction_end, .is_error = true, .text = @errorName(err) });
         return err;
     };
