@@ -1,6 +1,6 @@
-//! Explicit, read-only MCP diagnostics. Optional bounded resource counts,
-//! without resource reads, subprocesses, model tools, external hosts,
-//! redirects or credential expansion.
+//! Explicit, read-only MCP diagnostics: optional bounded resource counts and
+//! tool exposure. No resource reads, subprocesses, model tools, external
+//! hosts, redirects or credential expansion.
 //! Streamable HTTP subset: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
 const std = @import("std");
 const Io = std.Io;
@@ -11,6 +11,7 @@ const render = @import("../tui/render.zig");
 
 const max_bytes = 256 * 1024;
 const max_tools = 256;
+const max_exposure_rules = 128;
 const max_resources = 256;
 const max_pages = 8;
 const protocol = "2025-11-25";
@@ -18,6 +19,26 @@ const Kind = enum { stdio, http, loopback, override };
 const Server = struct { name: []const u8, enabled: bool, kind: Kind, port: ?u16 = null };
 const Probe = struct { name: []const u8, port: u16, protocolVersion: []const u8, tools: []const []const u8 };
 const ResourceSummary = struct { advertised: bool = false, count: usize = 0, pages: usize = 0 };
+
+const ExposureMode = enum { codemode, deferred, direct, hidden };
+const ExposureRule = struct { pattern: []const u8, mode: ExposureMode, wildcard: bool };
+const ExposureRow = struct { name: []const u8, mode: ExposureMode };
+const ExposureSelection = struct { name: []const u8, port: u16, configuration: ?Value = null };
+
+const ExposurePolicy = struct {
+    inherited: ExposureMode = .codemode,
+    rules: []const ExposureRule = &.{},
+
+    fn modeFor(self: ExposurePolicy, name: []const u8) ExposureMode {
+        for (self.rules) |rule| {
+            if (!rule.wildcard and eq(rule.pattern, name)) return rule.mode;
+        }
+        for (self.rules) |rule| {
+            if (rule.wildcard and matchesExposurePattern(rule.pattern, name)) return rule.mode;
+        }
+        return self.inherited;
+    }
+};
 
 /// Literal, explicitly admitted SDK loopback target. Config bytes are inert;
 /// no config file, environment, permission or credentials are consulted.
@@ -45,6 +66,67 @@ fn valid(s: []const u8, tool: bool) bool {
     return true;
 }
 
+fn exposureMode(value: Value) !ExposureMode {
+    if (value != .string) return error.InvalidMcpToolExposure;
+    if (eq(value.string, "codemode") or eq(value.string, "codemode-deferred")) return .codemode;
+    if (eq(value.string, "deferred")) return .deferred;
+    if (eq(value.string, "direct")) return .direct;
+    if (eq(value.string, "hidden")) return .hidden;
+    return error.InvalidMcpToolExposure;
+}
+
+fn parseExposurePolicy(a: Allocator, server: Value) !ExposurePolicy {
+    if (server != .object) return error.InvalidMcpToolExposure;
+    var policy: ExposurePolicy = .{};
+    if (server.object.get("exposure")) |value| policy.inherited = try exposureMode(value);
+    if (server.object.get("toolExposure")) |value| {
+        if (value != .object or value.object.count() > max_exposure_rules) return error.InvalidMcpToolExposure;
+        const rules = try a.alloc(ExposureRule, value.object.count());
+        // Value.ObjectMap iterates in JSON insertion order. Do not sort
+        // wildcard rules; the first matching declaration is significant.
+        var it = value.object.iterator();
+        for (rules) |*rule| {
+            const item = it.next().?;
+            const pattern = item.key_ptr.*;
+            if (pattern.len == 0 or pattern.len > 128) return error.InvalidMcpToolExposure;
+            var parts = std.mem.splitScalar(u8, pattern, '*');
+            while (parts.next()) |part| {
+                if (part.len != 0 and !valid(part, true)) return error.InvalidMcpToolExposure;
+            }
+            rule.* = .{
+                .pattern = pattern,
+                .mode = try exposureMode(item.value_ptr.*),
+                .wildcard = std.mem.indexOfScalar(u8, pattern, '*') != null,
+            };
+        }
+        policy.rules = rules;
+    }
+    return policy;
+}
+
+fn matchesExposurePattern(pattern: []const u8, name: []const u8) bool {
+    const first = std.mem.indexOfScalar(u8, pattern, '*') orelse return eq(pattern, name);
+    var last = first;
+    for (pattern, 0..) |ch, index| {
+        if (ch == '*') last = index;
+    }
+    const prefix = pattern[0..first];
+    const suffix = pattern[last + 1 ..];
+    if (prefix.len + suffix.len > name.len or !std.mem.startsWith(u8, name, prefix) or
+        !std.mem.endsWith(u8, name, suffix)) return false;
+    if (first == last) return true;
+    // Every inner literal has an unconstrained star on both sides. Its
+    // first occurrence leaves maximal room for the remaining literals.
+    var remaining = name[prefix.len .. name.len - suffix.len];
+    var parts = std.mem.splitScalar(u8, pattern[first + 1 .. last], '*');
+    while (parts.next()) |part| {
+        if (part.len == 0) continue;
+        const at = std.mem.indexOf(u8, remaining, part) orelse return false;
+        remaining = remaining[at + part.len ..];
+    }
+    return true;
+}
+
 fn portNumber(s: []const u8) !u16 {
     if (s.len < 4 or s.len > 5 or s[0] == '0') return error.InvalidMcpPort;
     for (s) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidMcpPort;
@@ -67,6 +149,10 @@ fn inspect(a: Allocator, bytes: []const u8) ![]const Server {
 }
 
 fn inspectFor(a: Allocator, bytes: []const u8, project: bool) ![]const Server {
+    return inspectServers(a, bytes, project, null);
+}
+
+fn inspectServers(a: Allocator, bytes: []const u8, project: bool, selection: ?*ExposureSelection) ![]const Server {
     if (bytes.len > max_bytes) return error.McpConfigTooLarge;
     try wire.checkJson(a, bytes);
     const root = try std.json.parseFromSliceLeaky(Value, a, bytes, .{});
@@ -95,16 +181,28 @@ fn inspectFor(a: Allocator, bytes: []const u8, project: bool) ![]const Server {
         } else if (v.object.get("url")) |url| {
             if (url != .string or url.string.len == 0) return error.InvalidMcpConfig;
             info.kind = .http;
+            // The opted, exact base row may carry only these inert policy keys.
+            // It must still pass the same enabled literal-loopback/port gate.
+            const view: ?*ExposureSelection = view: {
+                if (project) break :view null;
+                const candidate = selection orelse break :view null;
+                break :view if (eq(name, candidate.name)) candidate else null;
+            };
             var plain = true;
             var fields = v.object.iterator();
             while (fields.next()) |kv| {
                 const key = kv.key_ptr.*;
-                if (!eq(key, "url") and !eq(key, "enabled") and !eq(key, "description")) plain = false;
+                if (eq(key, "url") or eq(key, "enabled") or eq(key, "description")) continue;
+                if (view != null and (eq(key, "exposure") or eq(key, "toolExposure"))) continue;
+                plain = false;
             }
             if (plain) {
                 if (loopback(url.string)) |port| {
                     info.kind = .loopback;
                     info.port = port;
+                    if (view) |selected| {
+                        if (info.enabled and port == selected.port) selected.configuration = v;
+                    }
                 }
             }
         } else if (!v.object.contains("enabled")) return error.InvalidMcpConfig;
@@ -738,6 +836,19 @@ fn print(a: Allocator, io: Io, json: bool, value: anytype, line: []const u8) !vo
     } else try render.printLine(io, line);
 }
 
+fn printExposureView(a: Allocator, io: Io, json: bool, policy: ExposurePolicy, names: []const []const u8) !void {
+    var rows: std.ArrayList(ExposureRow) = .empty;
+    for (names) |name| {
+        const mode = policy.modeFor(name);
+        if (mode != .hidden) try rows.append(a, .{ .name = name, .mode = mode });
+    }
+    if (json) return print(a, io, true, .{ .tools = rows.items }, "");
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    for (rows.items) |row| try output.writer.print("{s}\t{s}\n", .{ row.name, @tagName(row.mode) });
+    try render.writeAll(io, output.written());
+}
+
 /// No automatic connections. Even a matching mcp.json entry requires both
 /// an explicit server name and an independently pinned high-numbered port.
 pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const u8, offline: bool) !void {
@@ -751,6 +862,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     var port: ?u16 = null;
     var json = false;
     var resource_summary = false;
+    var tool_exposure = false;
     var local_only = offline;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -762,6 +874,11 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         if (eq(flag, "--resource-summary")) {
             if (resource_summary) return error.InvalidMcpArguments;
             resource_summary = true;
+            continue;
+        }
+        if (eq(flag, "--tool-exposure")) {
+            if (tool_exposure) return error.InvalidMcpArguments;
+            tool_exposure = true;
             continue;
         }
         if (eq(flag, "--offline") or eq(flag, "--no-mcp") or eq(flag, "--no-extensions") or eq(flag, "-ne")) {
@@ -782,7 +899,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     }
     if (project) |project_path| {
         // An overlay never activates a project configuration.
-        if (port != null or name != null or resource_summary) return error.McpProbeDisabled;
+        if (port != null or name != null or resource_summary or tool_exposure) return error.McpProbeDisabled;
         const base_path = explicit orelse return error.InvalidMcpArguments;
         const base_start = try checkPreviewPath(base_path);
         const project_start = try checkPreviewPath(project_path);
@@ -799,7 +916,8 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         return;
     }
     if ((port == null) != (name == null) or (port != null and explicit == null) or
-        (resource_summary and name == null)) return error.InvalidMcpArguments;
+        (resource_summary and name == null) or (tool_exposure and (name == null or resource_summary)))
+        return error.InvalidMcpArguments;
     if (port != null and local_only) return error.McpProbeDisabled;
     const path = explicit orelse try std.fs.path.join(a, &.{ agent_dir orelse return error.NoAgentDir, "mcp.json" });
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -810,12 +928,22 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         else => return err,
     };
     if (stat.kind != .file) return error.InvalidMcpConfig;
-    const servers = try inspect(a, try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes)));
+    const config_bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes));
+    var selection: ExposureSelection = .{ .name = name orelse "", .port = port orelse 0 };
+    const servers = if (tool_exposure)
+        try inspectServers(a, config_bytes, false, &selection)
+    else
+        try inspect(a, config_bytes);
     for (servers) |entry| {
         if (name) |which| {
             if (!eq(which, entry.name)) continue;
+            const policy: ?ExposurePolicy = if (tool_exposure)
+                try parseExposurePolicy(a, selection.configuration orelse return error.McpProbeNotPermitted)
+            else
+                null;
             const result = try probe(a, io, entry, port.?, resource_summary);
             const report = result.report;
+            if (policy) |chosen| return printExposureView(a, io, json, chosen, report.tools);
             const text = try std.fmt.allocPrint(a, "{s}  MCP {s}  {d} tool(s)", .{ entry.name, report.protocolVersion, report.tools.len });
             if (result.resourceSummary) |summary| {
                 if (json) {
@@ -920,6 +1048,58 @@ test "MCP diagnostics accept only explicit numeric loopback targets without extr
     try std.testing.expectError(error.DuplicateMcpServer, inspect(store.allocator(),
         \\{"mcpServers":{"a-b":{"enabled":true},"a_b":{"enabled":false}}}
     ));
+}
+
+test "MCP exposure policy resolves exact names before ordered wildcard rules and server defaults" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const policy = try parseExposurePolicy(a, try std.json.parseFromSliceLeaky(Value, a,
+        \\{"exposure":"hidden","toolExposure":{"read*":"deferred","read.*":"hidden","read.data":"direct",
+        \\"say":"codemode-deferred","start*mid**end":"direct","x*y":"direct","*only":"deferred"}}
+    , .{}));
+    for ([_]struct { name: []const u8, mode: ExposureMode }{
+        .{ .name = "read.data", .mode = .direct },
+        .{ .name = "read.note", .mode = .deferred },
+        .{ .name = "read", .mode = .deferred },
+        .{ .name = "Read.note", .mode = .hidden },
+        .{ .name = "say", .mode = .codemode },
+        .{ .name = "startmidend", .mode = .direct },
+        .{ .name = "start.end", .mode = .hidden },
+        .{ .name = "startmidend.more", .mode = .hidden },
+        .{ .name = "xy", .mode = .direct },
+        .{ .name = "only", .mode = .deferred },
+        .{ .name = "other", .mode = .hidden },
+    }) |entry| try t.expectEqual(entry.mode, policy.modeFor(entry.name));
+    const implied = try parseExposurePolicy(a, try std.json.parseFromSliceLeaky(Value, a, "{}", .{}));
+    try t.expectEqual(ExposureMode.codemode, implied.modeFor("other"));
+    const all = try parseExposurePolicy(a, try std.json.parseFromSliceLeaky(Value, a,
+        \\{"exposure":"codemode-deferred","toolExposure":{"*":"deferred","say":"direct"}}
+    , .{}));
+    try t.expectEqual(ExposureMode.codemode, all.inherited);
+    try t.expectEqual(ExposureMode.direct, all.modeFor("say"));
+    try t.expectEqual(ExposureMode.deferred, all.modeFor("elsewhere"));
+    for ([_][]const u8{
+        "{\"exposure\":\"bogus\"}",
+        "{\"exposure\":null}",
+        "{\"toolExposure\":[]}",
+        "{\"toolExposure\":{\"\":\"hidden\"}}",
+        "{\"toolExposure\":{\"x?\":\"hidden\"}}",
+        "{\"toolExposure\":{\"x*\":false}}",
+    }) |bad| {
+        const value = try std.json.parseFromSliceLeaky(Value, a, bad, .{});
+        try t.expectError(error.InvalidMcpToolExposure, parseExposurePolicy(a, value));
+    }
+    var over: Io.Writer.Allocating = .init(a);
+    defer over.deinit();
+    try over.writer.writeAll("{\"toolExposure\":{");
+    for (0..max_exposure_rules + 1) |i| {
+        if (i != 0) try over.writer.writeByte(',');
+        try over.writer.print("\"item{d}\":\"hidden\"", .{i});
+    }
+    try over.writer.writeAll("}}");
+    try t.expectError(error.InvalidMcpToolExposure, parseExposurePolicy(a, try std.json.parseFromSliceLeaky(Value, a, over.written(), .{})));
 }
 
 test "MCP event parser consumes a single bounded reply and requires matching identity" {

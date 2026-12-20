@@ -53,3 +53,7 @@ tests/native/persist_cases.zig text eol=lf
 
 # Preserve exact source for the scoped SDK forecast checks.
 src/agent/loop.zig text eol=lf
+
+# Preserve committed line endings for scoped MCP source checks.
+src/coding_agent/mcp.zig text eol=lf
+tests/native/mcp_cases.zig text eol=lf
