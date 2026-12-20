@@ -1196,6 +1196,10 @@ fn start(init: std.process.Init) !void {
             presentation.codeBlockIndent(settings.project_markdown_code_indent)
         else
             code_indent;
+        const turn_progress = presentation.laterTurnProgress(
+            fullscreen and settings.terminal_progress,
+            local_fullscreen_terminal and screen_open and paste_enabled and !trust_project,
+        );
         if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
             if (!local_fullscreen_terminal) {
                 try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
@@ -1230,7 +1234,7 @@ fn start(init: std.process.Init) !void {
                 defer attachment.clear(gpa);
                 var with_attachment = agent_cfg;
                 with_attachment.input_images = attachment.view();
-                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, fullscreen and settings.terminal_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, turn_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                 try store.save(io);
             } else {
                 try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
@@ -1245,7 +1249,7 @@ fn start(init: std.process.Init) !void {
                     defer gpa.free(held);
                     // The held text is data; never reparse a slash command
                     // or automatically replay an attempted provider message.
-                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, turn_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                     try store.save(io);
                     try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
                 } else try tui.render.printLine(io, "No follow-up draft is queued.");
@@ -1339,7 +1343,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, turn_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         try store.save(io);
     }
 
