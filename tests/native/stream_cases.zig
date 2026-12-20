@@ -1018,6 +1018,7 @@ fn compactCutoffLifecycle(ctx: *Case) !void {
         const result = try ctx.pi(try opts(ctx, url, args), .{ .mock = false, .success = false });
         try expect(result.term == .exited and result.term.exited == 1);
         try eql("pi: OutputTruncated", std.mem.trimEnd(u8, result.stderr, "\r\n"));
+        try expect(std.mem.endsWith(u8, result.stdout, "}\n"));
 
         const rows = try ctx.jsonLines(result.stdout);
         const starts = try messagesFor(ctx, rows, "message_start", "assistant");
@@ -1033,12 +1034,19 @@ fn compactCutoffLifecycle(ctx: *Case) !void {
         };
         const expected_markers: []const TextMarkerFixture = if (item.marked) &want else &.{};
         try expectTextLifecycleOrder(rows, expected_markers, &.{"OutputTruncated"});
+        try expect((try ctx.pick(rows, "type", "agent_end")).len == 1);
 
         const closing_turn = try index(rows, 0, "turn_end");
         const distance: usize = if (item.marked) 2 else 1;
         try expect(closing_turn >= distance and closing_turn + 4 == rows.len);
-        try eql("message_end", try text(rows[closing_turn - distance], "type"));
-        try expect(Case.jsonEqual(ends[0], try field(rows[closing_turn - distance], "message")));
+        const assistant_close = closing_turn - distance;
+        try eql("message_end", try text(rows[assistant_close], "type"));
+        try expect(Case.jsonEqual(ends[0], try field(rows[assistant_close], "message")));
+
+        const assistant_open = for (rows[0..assistant_close], 0..) |frame, frame_i| {
+            if (!Case.eql("message_start", try text(frame, "type"))) continue;
+            if (Case.eql("assistant", try text(try field(frame, "message"), "role"))) break frame_i;
+        } else return error.ExpectedAssistantStart;
         try expect(Case.jsonEqual(ends[0], try field(rows[closing_turn], "message")));
         try eql("error", try text(rows[closing_turn + 1], "type"));
         try eql("OutputTruncated", try text(rows[closing_turn + 1], "error"));
@@ -1046,16 +1054,23 @@ fn compactCutoffLifecycle(ctx: *Case) !void {
         try eql("agent_settled", try text(rows[closing_turn + 3], "type"));
         try expect(!try truth(rows[closing_turn + 3], "aborted"));
 
-        var seen: std.ArrayList(u8) = .empty;
+        const expected_deltas = [_][]const u8{ "fictional ", "prefix" };
         var delta_count: usize = 0;
-        for (try framesBefore(ctx, rows, closing_turn, false)) |frame| {
-            if (Case.eql(try text(frame, "type"), "text_delta")) {
-                try seen.appendSlice(ctx.a, try text(frame, "delta"));
-                delta_count += 1;
+        for (rows, 0..) |frame, frame_i| {
+            if (!Case.eql("message_update", try text(frame, "type"))) continue;
+            const update = try field(frame, "assistantMessageEvent");
+            if (!Case.eql("text_delta", try text(update, "type"))) continue;
+            try expect(item.has_text and delta_count < expected_deltas.len);
+            try expect(frame_i > assistant_open and frame_i < assistant_close);
+            try eql(expected_deltas[delta_count], try text(update, "delta"));
+            if (item.marked and delta_count == 0) {
+                const marker = (try textLifecycleMarker(rows[frame_i + 1])) orelse return error.ExpectedTextLifecycleStart;
+                try eql("start", try text(marker, "type"));
             }
+            delta_count += 1;
         }
-        try eql(if (item.has_text) "fictional prefix" else "", seen.items);
-        try expect(delta_count == @as(usize, if (item.has_text) 2 else 0));
+        const expected_count: usize = if (item.has_text) expected_deltas.len else 0;
+        try expect(delta_count == expected_count);
         for ([_][]const u8{ "auto_retry_start", "auto_retry_end", "tool_execution_start" }) |tag|
             try expect((try ctx.pick(rows, "type", tag)).len == 0);
         try expect(!try ctx.exists(archive));
