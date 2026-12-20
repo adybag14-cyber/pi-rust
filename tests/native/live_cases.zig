@@ -608,8 +608,8 @@ fn expectLaterQueueControlOrders(ctx: *Case) !void {
     const in_between = try ctx.parse("{\"type\":\"auto_retry_end\",\"success\":false}");
     for (cases_to_check) |spec| {
         const ack = try ctx.parse(spec.ack);
-        const settlement = try ctx.parse(spec.settlement);
-        for ([_][2]Json{ .{ ack, settlement }, .{ settlement, ack } }) |order| {
+        const expected_settlement = try ctx.parse(spec.settlement);
+        for ([_][2]Json{ .{ ack, expected_settlement }, .{ expected_settlement, ack } }) |order| {
             var pair: LaterQueueControlPair = .{};
             try pair.observe(order[0], spec.command, spec.ack_field);
             try expect(!pair.complete());
@@ -618,7 +618,7 @@ fn expectLaterQueueControlOrders(ctx: *Case) !void {
             try pair.observe(order[1], spec.command, spec.ack_field);
             try expect(pair.complete());
             try expect(Case.jsonEqual(ack, pair.ack.?));
-            try expect(Case.jsonEqual(settlement, pair.settlement.?));
+            try expect(Case.jsonEqual(expected_settlement, pair.settlement.?));
         }
     }
 }
