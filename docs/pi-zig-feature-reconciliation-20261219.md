@@ -153,3 +153,11 @@ The overlay includes 255 evidence records for the same 771 frozen checklist rows
 **KEY-061 moves from Missing to Partial.** `app.session.rename` is configurable in the direct-owned local fullscreen saved chooser for an admitted inactive native session in the same project. Renaming itself does not resume or reorder the selection. This does not cover unrestricted chooser routes, foreign or active sessions, or interprocess locking.
 
 The overlay now records 256 pieces of evidence for the same 771 frozen checklist rows: **164 Verified, 353 Partial, 240 Missing, and 14 Not applicable**. This is one bounded acceptance update, not a parity percentage.
+
+### KEY-053: configurable clipboard-image action and consent refusal
+
+The existing `test_clipboard_image_chord_without_consent_keeps_the_draft` fixture passed in [#152’s exact preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50591235660) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/50592118215) on Windows, macOS, and Ubuntu. It configures `app.clipboard.pasteImage` on F6, removes image-capture consent, and verifies the refusal. The draft stays unchanged and is sent only by a separate Enter press, with no PNG staged.
+
+**KEY-053 moves from Missing to Partial.** The configurable action and consent refusal are established. This records an existing witness, not a new product change or evidence of real image capture or successful Windows clipboard access.
+
+The overlay now contains 257 evidence records for the same 771 frozen leaves: **164 Verified, 354 Partial, 239 Missing, and 14 Not applicable**. No other acceptance grade changes.
