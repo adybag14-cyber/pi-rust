@@ -161,3 +161,11 @@ The existing `test_clipboard_image_chord_without_consent_keeps_the_draft` fixtur
 **KEY-053 moves from Missing to Partial.** The configurable action and consent refusal are established. This records an existing witness, not a new product change or evidence of real image capture or successful Windows clipboard access.
 
 The overlay now contains 257 evidence records for the same 771 frozen leaves: **164 Verified, 354 Partial, 239 Missing, and 14 Not applicable**. No other acceptance grade changes.
+
+### BLD-007: locked native Nix install on Linux x86_64
+
+[#156’s exact Nix preview](https://github.com/adybag14-cyber/pi-rust/actions/runs/50598775944) and [independent Nix main run](https://github.com/adybag14-cyber/pi-rust/actions/runs/50599503255) verified the pinned inputs without rewriting the lock, built a static Linux x86_64 Pi binary, and installed it with `nix profile add` into a disposable profile. The installed executable reported its version and returned the exact scripted reply in a network-isolated smoke test. Without a mock script it exited 1, wrote no stdout, and reported `ExpectedMockScript`.
+
+**BLD-007 moves from Missing to Partial.** This establishes the native Linux x86_64 profile installation only. ARM64, Darwin Nix, the upstream installer, and broader parity remain unverified.
+
+The overlay now contains 258 evidence records for the same 771 frozen leaves: **164 Verified, 355 Partial, 238 Missing, and 14 Not applicable**. No other acceptance grade changes.
