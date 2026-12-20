@@ -11,6 +11,7 @@ const not = Case.absent;
 
 pub const cases = .{
     .{ "test_mcp_inventory_is_redacted_and_never_auto_connects_or_executes", inventory },
+    .{ "test_mcp_inventory_document_is_one_redacted_offline_snapshot", inventoryDocument },
     .{ "test_mcp_project_preview_is_redacted_explicit_and_never_probes", projectPreview },
     .{ "test_mcp_explicit_loopback_handshake_and_paginated_read_only_inventory", handshake },
     .{ "test_mcp_opted_tool_exposure_projects_only_validated_loopback_inventory", exposureView },
@@ -23,6 +24,95 @@ pub const cases = .{
 fn hide(out: @import("process.zig").Output, pattern: []const u8) !void {
     try not(out.stdout, pattern);
     try not(out.stderr, pattern);
+}
+
+fn inventoryDocument(ctx: *Case) !void {
+    const flag = "--json-document";
+    const base_path = "agent/mcp.json";
+    const project_path = "document-project-preview.json";
+    const empty_document = "{\"servers\":[],\"errors\":[]}\n";
+    try ctx.env.put("PI_OFFLINE", "1");
+    const missing = try ctx.pi(&.{ "mcp", "list", flag }, .{ .mock = false });
+    try eql(empty_document, missing.stdout);
+    try eql("", missing.stderr);
+    const old_missing = try ctx.pi(&.{ "mcp", "list", "--json" }, .{ .mock = false });
+    try eql("", old_missing.stdout);
+
+    try ctx.write(base_path, "{\"mcpServers\":{}}");
+    const empty = try ctx.pi(&.{ "mcp", "list", "--config", base_path, flag }, .{ .mock = false });
+    try eql(empty_document, empty.stdout);
+    try eql("", empty.stderr);
+    const base_bytes = "{\"mcpServers\":{" ++
+        "\"keep\":{\"command\":\"never-run-document-fixture\",\"env\":{\"TEXT\":\"DOCUMENT_PRIVATE_MARKER\"}}," ++
+        "\"off\":{\"url\":\"https://fixture.invalid/DOCUMENT_PATH_MARKER\",\"headers\":{\"Authorization\":\"DOCUMENT_PRIVATE_MARKER\"},\"enabled\":false}," ++
+        "\"overlaid\":{\"command\":\"never-run-document-fixture\"}}}";
+    const project_bytes = "{\"mcpServers\":{" ++
+        "\"overlaid\":{\"enabled\":false}," ++
+        "\"addition\":{\"command\":\"never-run-document-fixture\",\"env\":{\"TEXT\":\"DOCUMENT_PRIVATE_MARKER\"}}}}";
+    try ctx.write(base_path, base_bytes);
+    try ctx.write(project_path, project_bytes);
+
+    const ordinary = try ctx.pi(&.{ "mcp", "list", flag }, .{ .mock = false });
+    try eql("{\"servers\":[" ++
+        "{\"name\":\"keep\",\"enabled\":true,\"scope\":\"user\"}," ++
+        "{\"name\":\"off\",\"enabled\":false,\"scope\":\"user\"}," ++
+        "{\"name\":\"overlaid\",\"enabled\":true,\"scope\":\"user\"}],\"errors\":[]}\n", ordinary.stdout);
+    try eql("", ordinary.stderr);
+    const scoped_args = [_][]const u8{ "mcp", "list", "--config", base_path, "--project-config", project_path, flag };
+    const scoped = try ctx.pi(&scoped_args, .{ .mock = false });
+    try eql("{\"servers\":[" ++
+        "{\"name\":\"keep\",\"enabled\":true,\"scope\":\"user\"}," ++
+        "{\"name\":\"off\",\"enabled\":false,\"scope\":\"user\"}," ++
+        "{\"name\":\"overlaid\",\"enabled\":false,\"scope\":\"project_override\"}," ++
+        "{\"name\":\"addition\",\"enabled\":true,\"scope\":\"project\"}],\"errors\":[]}\n", scoped.stdout);
+    try eql("", scoped.stderr);
+
+    const ndjson = try ctx.pi(&.{ "mcp", "list", "--json" }, .{ .mock = false });
+    try eql("{\"name\":\"keep\",\"enabled\":true,\"kind\":\"stdio\",\"port\":null}\n" ++
+        "{\"name\":\"off\",\"enabled\":false,\"kind\":\"http\",\"port\":null}\n" ++
+        "{\"name\":\"overlaid\",\"enabled\":true,\"kind\":\"stdio\",\"port\":null}\n", ndjson.stdout);
+    try eql("", ndjson.stderr);
+    const plain = try ctx.pi(&.{ "mcp", "list" }, .{ .mock = false });
+    try eql("keep\tstdio\tenabled\t(not connected)\n" ++
+        "off\thttp\tdisabled\t(not connected)\n" ++
+        "overlaid\tstdio\tenabled\t(not connected)\n", plain.stdout);
+    try eql("", plain.stderr);
+    try eql(base_bytes, try ctx.read(base_path));
+    try eql(project_bytes, try ctx.read(project_path));
+
+    const Fixture = struct {
+        fn rejectDoc(ctx_ref: *Case, argv: []const []const u8, expected: []const u8) !void {
+            const result = try ctx_ref.pi(argv, .{ .mock = false, .success = false });
+            try eql("", result.stdout);
+            try has(result.stderr, expected);
+            try not(result.stderr, "DOCUMENT_PRIVATE_MARKER");
+            try not(result.stderr, "DOCUMENT_PATH_MARKER");
+        }
+    };
+    const not_opened: []const []const u8 = &.{ "mcp", "list", "--config", "document-config-not-opened.json" };
+    const document: []const []const u8 = &.{flag};
+    for ([_][]const []const u8{
+        &.{"--json"},
+        &.{flag},
+        &.{ "--probe", "keep", "--port", "49640" },
+        &.{ "--port", "49640" },
+        &.{"--resource-summary"},
+        &.{"--tool-exposure"},
+        &.{ "--read-resource", "urn:fixture:document" },
+        &.{"--resource-uris"},
+    }) |mixed| {
+        try Fixture.rejectDoc(ctx, try std.mem.concat(ctx.a, []const u8, &.{ not_opened, document, mixed }), "InvalidMcpArguments");
+        try Fixture.rejectDoc(ctx, try std.mem.concat(ctx.a, []const u8, &.{ not_opened, mixed, document }), "InvalidMcpArguments");
+    }
+    try Fixture.rejectDoc(ctx, &.{ "mcp", "list", "--project-config", project_path, flag }, "InvalidMcpArguments");
+    const bad_overlay = "{\"mcpServers\":{\"overlaid\":{\"enabled\":false},\"late\":{\"enabled\":\"invalid\"}}}";
+    try ctx.write(project_path, bad_overlay);
+    try Fixture.rejectDoc(ctx, &scoped_args, "InvalidMcpConfig");
+    try eql(bad_overlay, try ctx.read(project_path));
+    const bad_base = "{\"mcpServers\":{\"keep\":{\"command\":\"never-run-document-fixture\"},\"late\":null}}";
+    try ctx.write(base_path, bad_base);
+    try Fixture.rejectDoc(ctx, &.{ "mcp", "list", flag }, "InvalidMcpConfig");
+    try eql(bad_base, try ctx.read(base_path));
 }
 
 fn addMcp(ctx: *Case, endpoint: []const u8) ![]const u8 {

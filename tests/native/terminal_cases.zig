@@ -34,6 +34,7 @@ pub const cases = .{
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
+    .{ "test_fullscreen_saved_resume_named_and_path_aliases_preserve_exact_selection", resumeNamedPathAliases },
     .{ "test_posix_explicit_wrapped_transcript_resize_keeps_current_original_and_anchor", wrappedTranscriptLeaseResize },
     .{ "test_posix_wrapped_transcript_reflows_while_idle_and_keeps_its_original_anchor", idleWrappedTranscript },
     .{ "test_branch_summary_requires_local_fullscreen_and_affirmative_choice", localBranchSummaryChoice },
@@ -1306,11 +1307,12 @@ fn pickerResizes(ctx: *Case) !void {
         .session = archive,
         .fixture_url = address,
         .timeout_ms = 16000,
+        .report_timeout_state = true,
         .stages = &.{
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "[16/16] all Filter:" }, .keys = "\x1b[H" },
-            .{ .wait_for = .{ .saw = "[1/16] all Filter:" }, .resize = .{ .columns = 64, .rows = 8 }, .keys = "\x1b[6~" },
-            .{ .wait_for = .{ .saw = "[4/16] all Filter:" }, .resize = .{ .columns = 100, .rows = 14 }, .keys = "\x1b[6~" },
+            .{ .wait_for = .{ .saw = "[1/16] all Filter:" }, .resize = .{ .columns = 64, .rows = 8 }, .confirm_windows_resize = true, .keys = "\x1b[6~" },
+            .{ .wait_for = .{ .saw = "[4/16] all Filter:" }, .resize = .{ .columns = 100, .rows = 14 }, .confirm_windows_resize = true, .keys = "\x1b[6~" },
             .{ .wait_for = .{ .saw = "[13/16] all Filter:" }, .keys = "\x03/quit\r" },
         },
     }));
@@ -3442,6 +3444,122 @@ fn escapeTimeoutEditor(ctx: *Case) !void {
     try Case.contains(out, "lone escape reply");
     try Case.contains(out, "deliberate alt reply");
     try ctx.expectUsers(archive, &.{ "abcb", "one Xtwo" });
+}
+
+fn resumeNamedPathAliases(ctx: *Case) !void {
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const active = "bindings-active.jsonl";
+        const Header = struct { path: []const u8, id: []const u8, title: []const u8, seed: []const u8, stamp: i64 };
+
+        fn archive(c: *Case, id: []const u8, title: []const u8, seed: []const u8) ![]const u8 {
+            const header = try std.json.Stringify.valueAlloc(c.a, .{
+                .type = "header",
+                .id = id,
+                .cwd = c.root,
+                .name = title,
+                .tipId = "u1",
+                .next_seq = @as(usize, 2),
+            }, .{});
+            const row = try std.json.Stringify.valueAlloc(c.a, .{
+                .type = "message",
+                .id = "u1",
+                .parentId = @as(?[]const u8, null),
+                .role = "user",
+                .content = seed,
+            }, .{});
+            return std.fmt.allocPrint(c.a, "{s}\n{s}\n", .{ header, row });
+        }
+
+        fn drive(c: *Case, rows: []const Header, startup: bool, profile: []const u8, first: []const u8, rest: []const Stage) ![]const u8 {
+            // Reestablish the same fictional recency before each owned launch.
+            for (rows) |row| try c.setSeconds(row.path, row.stamp);
+            var stages: std.ArrayList(Stage) = .empty;
+            if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            try stages.append(c.a, .{
+                .wait_for = if (startup) .initial else .{ .saw = "[1/3] recent Filter:" },
+                .keys = first,
+            });
+            try stages.appendSlice(c.a, rest);
+            return checkTerm(try terminal.run(c, .{
+                .session = active,
+                .resume_mode = startup,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages.items,
+            }));
+        }
+    };
+
+    const fixtures = [_]Fixture.Header{
+        .{ .path = "sessions/shared-key-newer.jsonl", .id = "alias-dup-new", .title = "same owned title", .seed = "newer seed", .stamp = 1_700_000_030 },
+        .{ .path = "sessions/shared-key-basename-probe-u1.jsonl", .id = "alias-untitled", .title = "", .seed = "untitled seed", .stamp = 1_700_000_020 },
+        .{ .path = "sessions/shared-key-older.jsonl", .id = "alias-dup-old", .title = "same owned title", .seed = "older seed", .stamp = 1_700_000_010 },
+    };
+    for (fixtures) |row| try ctx.write(row.path, try Fixture.archive(ctx, row.id, row.title, row.seed));
+    const active = try Fixture.archive(ctx, "alias-active", "original owner", "original seed");
+    try ctx.write(Fixture.active, active);
+    const aliases = "resume-name-path-aliases.json";
+    const disabled = "resume-name-path-disabled.json";
+    try ctx.write(aliases,
+        \\{"app.session.toggleNamedFilter":["f5","f6"],"app.session.togglePath":["f7","f9"]}
+    );
+    try ctx.write(disabled,
+        \\{"app.session.toggleNamedFilter":[],"app.session.togglePath":[]}
+    );
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, 3), before.paths.len);
+
+    // A common basename fragment forces a new query receipt in all rows.
+    const retired_then_down = "\x0e\x10shared-key\x1b[B";
+    const named_a = "\x1b[15~";
+    const named_b = "\x1b[17~";
+    const path_a = "\x1b[18~";
+    const path_b = "\x1b[20~";
+    for ([_]bool{ true, false }) |startup| {
+        // Old Ctrl+N / Ctrl+P must still leave all three entries and title
+        // display. Both alias pairs then change the actual received view.
+        const selected = try Fixture.drive(ctx, &fixtures, startup, aliases, retired_then_down, &.{
+            .{ .wait_for = .{ .saw = "[2/3] recent Filter: shared-key" }, .keys = named_a ++ path_a },
+            .{ .wait_for = .{ .saw = "[2/2] recent named paths Filter: shared-key" }, .keys = named_b ++ path_b },
+            .{ .wait_for = .{ .saw = "[3/3] recent Filter: shared-key" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=alias-dup-old" }, .keys = "/quit\r" },
+        });
+        try Case.absent(selected, "session id=alias-dup-new");
+        try Case.absent(selected, "session id=alias-untitled");
+        try before.verify(ctx, null, true);
+
+        // A basename remains positive search evidence through the disabled
+        // map. Use fresh distinct query edits, not an identical repaint.
+        const untitled = try Fixture.drive(ctx, &fixtures, startup, disabled, retired_then_down, &.{
+            .{ .wait_for = .{ .saw = "[2/3] recent Filter: shared-key" }, .keys = named_a ++ path_a ++ "\x15basename-probe" },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: basename-probe" }, .keys = named_b ++ path_b ++ "\x15probe-u1.jsonl" },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: probe-u1.jsonl" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=alias-untitled" }, .keys = "/quit\r" },
+        });
+        try Case.absent(untitled, "named Filter:");
+        try Case.absent(untitled, "paths Filter:");
+        try Case.absent(untitled, "session id=alias-dup-");
+        try before.verify(ctx, null, true);
+
+        // 'sessions' is a directory component in every displayed path,
+        // but is not in any searchable title, ID, seed or basename.
+        const empty = [_]Fixture.Stage{
+            .{ .wait_for = .{ .saw = "[1/3] recent paths Filter: shared-key" }, .keys = "\x15sessions" },
+            .{ .wait_for = .{ .saw = "[0/0] recent paths Filter: sessions" }, .keys = "\r" ++ path_b ++ "\x15no-choice-z" },
+            .{ .wait_for = .{ .saw = "[0/0] recent Filter: no-choice-z" }, .keys = if (startup) "\x03" else "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=alias-active" }, .keys = "/quit\r" },
+        };
+        const empty_count: usize = if (startup) 3 else empty.len;
+        const cancelled = try Fixture.drive(ctx, &fixtures, startup, aliases, path_a ++ "shared-key", empty[0..empty_count]);
+        try Case.absent(cancelled, "Session resumed.");
+        try Case.absent(cancelled, "session id=alias-dup-");
+        try Case.absent(cancelled, "session id=alias-untitled");
+        if (startup) try Case.absent(cancelled, "session id=");
+        try before.verify(ctx, null, true);
+        try std.testing.expectEqualStrings(active, try ctx.read(Fixture.active));
+    }
 }
 
 fn transcriptScrollbar(ctx: *Case) !void {
