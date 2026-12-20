@@ -810,7 +810,8 @@ fn currentTurnAssistantProjection(ctx: *Case) !void {
     for (scenarios) |scenario| {
         const select = try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "set_leaf", .id = "select", .entryId = scenario.leaf }, .{});
         try input.appendSlice(ctx.a, select);
-        try input.appendSlice(ctx.a,
+        try input.appendSlice(
+            ctx.a,
             "\n{\"id\":\"current\",\"type\":\"get_last_assistant_text\",\"assistantTextScope\":\"current-turn\"}\n" ++
                 "{\"id\":\"legacy\",\"type\":\"get_last_assistant_text\"}\n",
         );
