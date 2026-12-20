@@ -428,6 +428,10 @@ const Menu = struct {
         }
         self.mode = mode;
         self.direct_tree_filter_active = direct;
+        self.refilterTreeAt(row);
+    }
+
+    fn refilterTreeAt(self: *Menu, row: usize) void {
         self.filter();
         // Keep the original row when possible, otherwise move to the
         // nearest remaining row at or after it (or the new last row).
@@ -719,8 +723,7 @@ const Menu = struct {
                 edit.rows[row] = updated.row_text;
                 nodes[row].labeled = value.len != 0;
                 nodes[row].label_stamp = updated.stamp;
-                self.filter();
-                if (std.mem.indexOfScalar(usize, self.matches[0..self.count], row)) |position| self.pos = position;
+                self.refilterTreeAt(row);
                 if (io) |channel| try hintLine(channel, width, if (value.len == 0) "Label cleared." else "Label saved.");
             },
         }
@@ -1562,6 +1565,129 @@ test "native direct tree filters reset folds toggle to default and keep original
     var flat: Menu = .{ .labels = &labels, .matches = &legacy_matches };
     try t.expect(!flat.treeShortcut(.@"ctrl+t"));
     try t.expect(!flat.treeShortcut(.@"ctrl+l"));
+}
+
+test "tree label edits retain the original or choose the next surviving preorder row" {
+    const t = std.testing;
+    const old_stamp = "2026-12-19T00:00:00.000Z".*;
+    const labels_before = [_][]const u8{ "root tagged", "folded branch", "hidden child", "middle tagged sole-needle", "between unrelated", "last tagged" };
+    const nodes_before = [_]Node{
+        .{ .parent = null, .end = 5, .labeled = true, .label_stamp = old_stamp },
+        .{ .parent = 0, .end = 3, .folded = true },
+        .{ .parent = 1, .end = 3 },
+        .{ .parent = 0, .end = 4, .labeled = true, .label_stamp = old_stamp },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = null, .end = 6, .labeled = true, .label_stamp = old_stamp },
+    };
+    const Fixture = struct {
+        const stamp = "2026-12-20T00:00:00.000Z".*;
+        expected_value: ?[]const u8,
+        replacement: []const u8,
+        refuse: bool,
+        asked: ?usize = null,
+        applied: ?usize = null,
+        calls: usize = 0,
+        matches_value: bool = false,
+        committed: bool = false,
+
+        fn current(context: *anyopaque, row: usize) ?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.asked = row;
+            return "owned label";
+        }
+
+        fn apply(context: *anyopaque, row: usize, value: ?[]const u8) anyerror!TreeLabelEditor.Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.applied = row;
+            self.calls += 1;
+            self.matches_value = if (self.expected_value) |expected|
+                if (value) |received| std.mem.eql(u8, expected, received) else false
+            else
+                value == null;
+            if (!self.matches_value or self.refuse) return error.FixtureRefusal;
+            self.committed = true;
+            return .{ .row_text = self.replacement, .stamp = if (value != null) stamp else null };
+        }
+    };
+    const Outcome = enum { accepted, refused, cancelled, unchanged, rejected };
+    const scenarios = [_]struct {
+        row: usize = 3,
+        mode: Filter = .labeled,
+        query: []const u8 = "",
+        keys: []const u8 = "\x15\rZ",
+        value: ?[]const u8 = null,
+        replacement: []const u8 = "renamed excerpt",
+        outcome: Outcome = .accepted,
+        visible: []const usize,
+        focus: ?usize,
+    }{
+        .{ .visible = &.{ 0, 5 }, .focus = 5 },
+        .{ .row = 5, .visible = &.{ 0, 3 }, .focus = 3 },
+        .{ .mode = .all, .query = "tagged", .keys = "\x15new label\rZ", .value = "new label", .visible = &.{ 0, 5 }, .focus = 5 },
+        .{ .mode = .all, .query = "sole-needle", .keys = "\x15new label\rZ", .value = "new label", .visible = &.{}, .focus = null },
+        .{ .mode = .all, .query = "tagged", .keys = "\x15new label\rZ", .value = "new label", .replacement = "middle tagged revision", .visible = &.{ 0, 3, 5 }, .focus = 3 },
+        .{ .mode = .default, .visible = &.{ 0, 1, 3, 4, 5 }, .focus = 3 },
+        .{ .outcome = .refused, .visible = &.{ 0, 3, 5 }, .focus = 3 },
+        .{ .keys = "\x15new label\x03Z", .outcome = .cancelled, .visible = &.{ 0, 3, 5 }, .focus = 3 },
+        .{ .keys = "\rZ", .outcome = .unchanged, .visible = &.{ 0, 3, 5 }, .focus = 3 },
+        .{ .keys = "\x0b\rZ", .outcome = .rejected, .visible = &.{ 0, 3, 5 }, .focus = 3 },
+    };
+    for (scenarios) |scenario| {
+        var labels = labels_before;
+        var nodes = nodes_before;
+        var indices: [labels_before.len]usize = undefined;
+        var fixture: Fixture = .{
+            .expected_value = scenario.value,
+            .replacement = scenario.replacement,
+            .refuse = scenario.outcome == .refused,
+        };
+        const direct = scenario.mode == .labeled;
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &indices,
+            .tree = &nodes,
+            .editable_tree = .{ .context = &fixture, .rows = &labels, .current = Fixture.current, .apply = Fixture.apply },
+            .mode = scenario.mode,
+            .initial_mode = .default,
+            .configured_tree = true,
+            .direct_tree_filter_toggles = true,
+            .direct_tree_filter_active = direct,
+            .show_label_times = true,
+        };
+        @memcpy(menu.query[0..scenario.query.len], scenario.query);
+        menu.len = scenario.query.len;
+        menu.filter();
+        menu.pos = std.mem.indexOfScalar(usize, menu.matches[0..menu.count], scenario.row) orelse return error.MissingFixture;
+        var reader = Io.Reader.fixed(scenario.keys);
+        try menu.editLabel(t.allocator, &reader, null, 80);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+
+        const accept = scenario.outcome == .accepted;
+        const attempt = accept or scenario.outcome == .refused;
+        try t.expectEqual(@as(?usize, scenario.row), fixture.asked);
+        try t.expectEqual(@as(usize, @intFromBool(attempt)), fixture.calls);
+        try t.expectEqual(if (attempt) @as(?usize, scenario.row) else null, fixture.applied);
+        try t.expectEqual(attempt, fixture.matches_value);
+        try t.expectEqual(accept, fixture.committed);
+        try t.expectEqualSlices(usize, scenario.visible, menu.matches[0..menu.count]);
+        try t.expectEqual(scenario.focus, if (menu.count != 0) menu.matches[menu.pos] else null);
+        if (menu.count == 0) try t.expectEqual(@as(usize, 0), menu.pos);
+
+        try t.expectEqual(scenario.mode, menu.mode);
+        try t.expectEqual(Filter.default, menu.initial_mode);
+        try t.expect(menu.configured_tree and menu.direct_tree_filter_toggles and menu.show_label_times);
+        try t.expectEqual(direct, menu.direct_tree_filter_active);
+        try t.expectEqualStrings(scenario.query, menu.query[0..menu.len]);
+        for (nodes, nodes_before, labels, labels_before, 0..) |node, prior, label, prior_label, row| {
+            var expected = prior;
+            if (accept and row == scenario.row) {
+                expected.labeled = scenario.value != null;
+                expected.label_stamp = if (scenario.value != null) Fixture.stamp else null;
+            }
+            try t.expectEqualDeep(expected, node);
+            try t.expectEqualStrings(if (accept and row == scenario.row) scenario.replacement else prior_label, label);
+        }
+    }
 }
 
 test "label timestamps use validated display-only UTC text and fit narrow views" {

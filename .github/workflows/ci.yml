@@ -232,6 +232,7 @@ jobs:
             --test-filter 'system and paired themes resolve without changing named palettes or failed selections' \
             --test-filter 'theme discovery off admits explicit palettes only and keeps that gate on reload' \
             --test-filter 'saved rename binding replaces or disables only the picker gesture' \
+            --test-filter 'tree label edits retain the original or choose the next surviving preorder row' \
             --cache-dir "$node_proof_cache/display-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Display selected graph complete'
           for source in src/ai/openai.zig src/ai/sse.zig src/ai/wire.zig src/coding_agent/args.zig src/coding_agent/rpc.zig src/main.zig tests/native/stream_cases.zig; do
