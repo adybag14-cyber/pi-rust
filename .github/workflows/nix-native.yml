@@ -1,0 +1,209 @@
+name: Native Nix
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/nix-native.yml
+      - flake.nix
+      - flake.lock
+      - docs/nix-install-native.md
+      - build.zig
+      - build.zig.zon
+      - 'src/**'
+      - 'LICENSES/**'
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/nix-native.yml
+      - flake.nix
+      - flake.lock
+      - docs/nix-install-native.md
+      - build.zig
+      - build.zig.zon
+      - 'src/**'
+      - 'LICENSES/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Native Nix profile (Linux x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Bootstrap pinned Nix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s).$(uname -m)" = Linux.x86_64
+          test "$(id -u)" -ne 0
+          test ! -e /nix
+          test ! -L /nix
+          scratch="$(mktemp -d "$RUNNER_TEMP/nix-native.XXXXXX")"
+          mkdir "$scratch/home" "$scratch/unpack"
+          archive="$scratch/nix-2.35.6-x86_64-linux.tar.xz"
+          # Digest from the fixed official Nix 2.35.6 release installer.
+          curl --fail --silent --show-error --location --max-time 180 \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            'https://releases.nixos.org/nix/nix-2.35.6/nix-2.35.6-x86_64-linux.tar.xz' \
+            --output "$archive"
+          printf '%s  %s\n' b12ab64a291e41846b9da37b7f56eafa7683deaa267bafb2ed43440ab2f45f13 "$archive" \
+            | sha256sum --check --status
+          tar -xJf "$archive" -C "$scratch/unpack" --no-same-owner --no-same-permissions
+          sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /nix
+          env -i HOME="$scratch/home" USER="$(id -un)" PATH=/usr/bin:/bin \
+            NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+            "$scratch/unpack/nix-2.35.6-x86_64-linux/install" \
+            --no-daemon --no-channel-add --no-modify-profile
+          test "$("$scratch/home/.nix-profile/bin/nix" --version)" = 'nix (Nix) 2.35.6'
+          printf 'NIX_PROOF_ROOT=%s\n' "$scratch" >> "$GITHUB_ENV"
+          printf '%s\n' 'NIX native Linux x86_64 bootstrap archive and version verified'
+
+      - name: Verify the lock, build and install the native package
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$NIX_PROOF_ROOT/home"
+          export PATH="$HOME/.nix-profile/bin:/usr/bin:/bin"
+          export NIX_REMOTE=local
+          export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+          export NIX_USER_CONF_FILES=/dev/null
+          export NIX_CONFIG='experimental-features = nix-command flakes
+          accept-flake-config = false
+          substituters = https://cache.nixos.org/
+          require-sigs = true
+          build-users-group =
+          max-jobs = 1
+          builders =
+          keep-build-log = true
+          sandbox = true
+          sandbox-fallback = false'
+          unset NIX_PATH
+          export LC_ALL=C
+
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'NIX qualified checkout: %s\n' "$GITHUB_SHA"
+          git cat-file blob HEAD:flake.lock > "$NIX_PROOF_ROOT/lock.original"
+          cmp -s flake.lock "$NIX_PROOF_ROOT/lock.original"
+          lock_flags=(--no-update-lock-file --no-write-lock-file --no-use-registries)
+          nix flake metadata --json "${lock_flags[@]}" . > "$NIX_PROOF_ROOT/metadata.json"
+          jq -e --slurpfile original "$NIX_PROOF_ROOT/lock.original" \
+            '.locks == $original[0]' "$NIX_PROOF_ROOT/metadata.json" >/dev/null
+          nix flake archive --json "${lock_flags[@]}" . > "$NIX_PROOF_ROOT/inputs.json"
+          nixpkgs="$(jq -er '.inputs.nixpkgs.path' "$NIX_PROOF_ROOT/inputs.json")"
+          nar_hash="$(nix hash path --format sri "$nixpkgs")"
+          test "$nar_hash" = "$(jq -er '.nodes.nixpkgs.locked.narHash' flake.lock)"
+          printf 'NIX locked Nixpkgs local NAR: %s\n' "$nar_hash"
+
+          nix derivation show "${lock_flags[@]}" .#pi > "$NIX_PROOF_ROOT/derivation.json"
+          drv="$(nix eval --raw "${lock_flags[@]}" '.#packages.x86_64-linux.pi.drvPath')"
+          out="$(nix-store --query --outputs "$drv")"
+          test "$(nix eval --raw "${lock_flags[@]}" '.#apps.x86_64-linux.pi.program')" = "$out/bin/pi"
+          test ! -e "$out"
+          test ! -L "$out"
+          zig_drv="$(nix-store --query --references "$drv" | grep -E '/[^/]+-zig-x86_64-linux-0[.]16[.]0[.]tar[.]xz[.]drv$')"
+          if ! nix build --no-link --print-out-paths --print-build-logs --log-format raw \
+              "${lock_flags[@]}" .#pi > "$NIX_PROOF_ROOT/build.out" 2> "$NIX_PROOF_ROOT/build.log"; then
+            cat "$NIX_PROOF_ROOT/build.log" >&2
+            exit 1
+          fi
+          cat "$NIX_PROOF_ROOT/build.log" >&2
+          test "$(cat "$NIX_PROOF_ROOT/build.out")" = "$out"
+          grep -Fq "building '$drv'" "$NIX_PROOF_ROOT/build.log"
+          printf 'NIX built local derivation: %s\n' "$drv"
+          nix-store --read-log "$drv" > "$NIX_PROOF_ROOT/local-derivation.log"
+          for phase in buildPhase installPhase; do
+            if ! grep -Fq "Running phase: $phase" "$NIX_PROOF_ROOT/local-derivation.log"; then
+              printf 'Missing %s in the saved local derivation log\n' "$phase" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' 'NIX local build and install phases verified'
+          zig_archive="$(nix-store --query --outputs "$zig_drv")"
+          test "$(wc -c < "$zig_archive")" -eq 55478392
+          printf '%s  %s\n' 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 "$zig_archive" \
+            | sha256sum --check --status
+          printf '%s\n' 'NIX official Zig 0.16.0 archive verified; Pi built locally'
+
+          test -x "$out/bin/pi"
+          test "$(find "$out/bin" -mindepth 1 -maxdepth 1 -printf '%f\n')" = pi
+          diff -r LICENSES "$out/share/licenses/pi-zig"
+          readelf -hW "$out/bin/pi" > "$NIX_PROOF_ROOT/elf-header"
+          readelf -lW "$out/bin/pi" > "$NIX_PROOF_ROOT/elf-segments"
+          grep -Eq 'Class:[[:space:]]+ELF64$' "$NIX_PROOF_ROOT/elf-header"
+          grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' "$NIX_PROOF_ROOT/elf-header"
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' "$NIX_PROOF_ROOT/elf-segments"; then exit 1; fi
+          digest="$(sha256sum "$out/bin/pi" | cut -d ' ' -f 1)"
+          printf 'NIX static Linux x86_64 ELF SHA-256: %s\n' "$digest"
+
+          test "$(nix run --offline "${lock_flags[@]}" .#pi -- --version)" = 'pi (pi-zig) coding agent 0.2.0'
+          nix profile add --offline "${lock_flags[@]}" --profile "$NIX_PROOF_ROOT/profile" .#pi
+          test "$(readlink -f "$NIX_PROOF_ROOT/profile/bin/pi")" = "$out/bin/pi"
+          cmp -s flake.lock "$NIX_PROOF_ROOT/lock.original"
+          git diff --exit-code HEAD -- flake.nix flake.lock
+          printf '%s\n' 'NIX PASS nix-locked-native-pi-version'
+
+      - name: Smoke test the installed profile with no network
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$NIX_PROOF_ROOT/smoke.XXXXXX")"
+          mkdir "$work/home" "$work/agent" "$work/cwd"
+          printf '%s\n' '[{"content":"Hello from the Pi Zig Nix profile."}]' > "$work/answers.json"
+          cat > "$work/probe.sh" <<'SMOKE'
+          set -euo pipefail
+          work="$1"
+          pi="$2"
+          test "$(id -u)" = "$3"
+          test "$3" -ne 0
+          test "$(readlink /proc/self/ns/net)" != "$4"
+          awk -F: 'NR>2 { if ($1 ~ /^ *lo *$/) seen=1; else unexpected=1 } END { exit (unexpected || !seen) }' \
+            /proc/net/dev
+          cd "$work/cwd"
+          invoke() { /usr/bin/env -i HOME="$work/home" NO_COLOR=1 "$pi" "$@"; }
+          args=(--agent-dir "$work/agent" --offline --no-approve --no-tools --no-session
+                --no-mcp --no-context-files --no-prompt-templates --no-skills --no-themes)
+          invoke --version > "$work/version.out" 2> "$work/version.err"
+          printf '%s\n' 'pi (pi-zig) coding agent 0.2.0' | cmp -s - "$work/version.out"
+          test ! -s "$work/version.err"
+          invoke "${args[@]}" --mock-script "$work/answers.json" -p 'Native Nix smoke fixture' \
+            > "$work/positive.out" 2> "$work/positive.err"
+          printf '%s\n' 'Hello from the Pi Zig Nix profile.' | cmp -s - "$work/positive.out"
+          test ! -s "$work/positive.err"
+          rc=0
+          invoke "${args[@]}" -p 'Native Nix smoke fixture' \
+            > "$work/refused.out" 2> "$work/refused.err" || rc=$?
+          test "$rc" -eq 1
+          test ! -s "$work/refused.out"
+          printf '%s\n' 'pi: ExpectedMockScript' | cmp -s - "$work/refused.err"
+          printf '%s\n' "$rc" > "$work/refused.status"
+          printf '%s\n' 'isolated-unprivileged' > "$work/completed"
+          SMOKE
+          uid="$(id -u)"
+          gid="$(id -g)"
+          host_net="$(readlink /proc/self/ns/net)"
+          sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv \
+            --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs -- \
+            /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
+            /usr/bin/timeout 45s /bin/bash "$work/probe.sh" "$work" \
+              "$NIX_PROOF_ROOT/profile/bin/pi" "$uid" "$host_net"
+          printf '%s\n' 'isolated-unprivileged' | cmp -s - "$work/completed"
+          printf '%s\n' 'pi (pi-zig) coding agent 0.2.0' | cmp -s - "$work/version.out"
+          test -f "$work/version.err"
+          test ! -s "$work/version.err"
+          printf '%s\n' 'Hello from the Pi Zig Nix profile.' | cmp -s - "$work/positive.out"
+          test -f "$work/positive.err"
+          test ! -s "$work/positive.err"
+          printf '%s\n' 'NIX PASS nix-profile-scripted-offline'
+          printf '%s\n' '1' | cmp -s - "$work/refused.status"
+          test -f "$work/refused.out"
+          test ! -s "$work/refused.out"
+          printf '%s\n' 'pi: ExpectedMockScript' | cmp -s - "$work/refused.err"
+          printf '%s\n' 'NIX PASS nix-profile-offline-refuses-without-script'
