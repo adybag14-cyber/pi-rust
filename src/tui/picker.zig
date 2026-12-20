@@ -161,6 +161,8 @@ test "tree case-folding matches all terms only in the visible label" {
 }
 
 const hidden_branch_index = std.math.maxInt(usize);
+// The native /tree caller already bounds its admitted preorder at this size.
+const projected_fold_cap = 20_000;
 
 const VisibleBranch = struct {
     nearest: usize,
@@ -192,6 +194,8 @@ const Menu = struct {
     matches: []usize,
     tree: ?[]Node = null,
     branch_view: []VisibleBranch = &.{},
+    // Modal-only flags keyed by original rows, not by match positions.
+    projected_folds: []bool = &.{},
     saved: ?[]Saved = null,
     resume_keys: keymap.ResumeBindings = .{},
     editable_saved: ?SavedTitleEditor = null,
@@ -238,6 +242,16 @@ const Menu = struct {
         return self.mode == .all or self.mode == .default;
     }
 
+    fn activeProjectedFolds(self: Menu) ?[]bool {
+        if (!self.direct_tree_filter_toggles or self.tree == null or
+            (self.len == 0 and self.canFold()) or self.projected_folds.len != self.labels.len) return null;
+        return self.projected_folds;
+    }
+
+    fn resetProjectedFolds(self: *Menu) void {
+        @memset(self.projected_folds, false);
+    }
+
     fn threadView(self: Menu) ?[]const session_threads.Row {
         if (!self.threaded or self.len != 0 or self.named_only) return null;
         return self.threads;
@@ -278,6 +292,8 @@ const Menu = struct {
             return;
         }
         var hidden_until: usize = 0;
+        var projected_until: usize = 0;
+        const projected = self.activeProjectedFolds();
         const tree_terms: ?TreeTerms = if (self.tree != null and self.len > 0)
             TreeTerms.init(self.query[0..self.len]) catch return
         else
@@ -303,6 +319,12 @@ const Menu = struct {
             } else if (saved_query) |*query| {
                 self.saved.?[i].offset = (query.first(label) catch continue) orelse continue;
             } else if (self.len > 0 and std.ascii.indexOfIgnoreCase(label, self.query[0..self.len]) == null) continue;
+            // Only an already admitted folded row may hide later originals
+            // in its validated preorder interval. Do not change matching.
+            if (projected) |folds| {
+                if (i < projected_until) continue;
+                if (folds[i]) projected_until = self.tree.?[i].end;
+            }
             self.matches[self.count] = i;
             self.count += 1;
         }
@@ -448,6 +470,8 @@ const Menu = struct {
     fn applyTreeFilter(self: *Menu, mode: Filter, direct: bool) void {
         const nodes = self.tree orelse return;
         const row = if (self.count > 0) self.matches[self.pos] else 0;
+        const strict_before = self.configured_tree or self.direct_tree_filter_active;
+        if (self.mode != mode or strict_before != (self.configured_tree or direct)) self.resetProjectedFolds();
         if (direct) {
             // These two explicit tree toggles expand only the current view.
             for (nodes) |*node| node.folded = false;
@@ -526,6 +550,13 @@ const Menu = struct {
             self.pos = @min(start, self.count -| 1);
             return;
         }
+        if (self.activeProjectedFolds()) |folds| {
+            if ((forward and folds[row]) or (!forward and !folds[row] and is_segment and visible[row].children != 0)) {
+                folds[row] = !forward;
+                self.refilterTreeAt(row);
+                return;
+            }
+        }
         var current = row;
         if (forward) {
             while (visible[current].first != hidden) {
@@ -566,6 +597,7 @@ const Menu = struct {
             .hidden => false,
         };
         const thumb = if (show_scrollbar) ScrollThumb.forPage(self.count, self.page, first) else null;
+        const projected = self.activeProjectedFolds();
         for (first..first + self.page) |i| {
             try writer.writeByte('\n');
             const index = if (i < self.count) self.matches[i] else null;
@@ -576,7 +608,8 @@ const Menu = struct {
             var stamp_buf: [32]u8 = undefined;
             if (index) |row| if (self.tree) |nodes| {
                 const node = nodes[row];
-                gutter = if (node.end <= row + 1 or !self.canFold() or self.len != 0) "  " else if (node.folded) "+ " else "- ";
+                const locally_folded = if (projected) |folds| folds[row] else false;
+                gutter = if (locally_folded) "+ " else if (node.end <= row + 1 or !self.canFold() or self.len != 0) "  " else if (node.folded) "+ " else "- ";
                 if (self.show_label_times and node.labeled) {
                     if (node.label_stamp) |stamp| gutter = try labelTimeGutter(&stamp_buf, gutter, &stamp, width);
                 }
@@ -761,6 +794,7 @@ const Menu = struct {
         const nodes = self.tree orelse return false;
         const row = if (self.count != 0) self.matches[self.pos] else 0;
         self.len = 0;
+        self.resetProjectedFolds();
         for (nodes) |*node| node.folded = false;
         self.refilterTreeAt(row);
         return true;
@@ -1032,6 +1066,22 @@ const Menu = struct {
         if (selected) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse self.pos;
     }
 
+    fn changeQueryLength(self: *Menu, next_len: usize) void {
+        var anchor: ?usize = null;
+        if (next_len != self.len) {
+            if (self.activeProjectedFolds()) |folds| {
+                if (self.count != 0 and std.mem.indexOfScalar(bool, folds, true) != null)
+                    anchor = self.matches[self.pos];
+            }
+            self.resetProjectedFolds();
+        }
+        self.len = next_len;
+        self.editQuery();
+        // Only the expiry of the new projected fold keeps a surviving
+        // original through this edit. The normal query fallback is unchanged.
+        if (anchor) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse self.pos;
+    }
+
     fn selectedTranscriptText(self: *const Menu) ?transcript_view.Original {
         const originals = self.transcript_originals orelse return null;
         const row = self.selectedTranscript() orelse return null;
@@ -1140,6 +1190,7 @@ const Menu = struct {
 
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         self.len = 0;
+        self.resetProjectedFolds();
         self.mode = self.initial_mode;
         self.direct_tree_filter_active = false;
         self.named_only = false;
@@ -1271,14 +1322,8 @@ const Menu = struct {
                 0x01, 0x18 => {
                     if (self.checked) |checked| @memset(checked, b == 0x01);
                 },
-                0x15 => {
-                    self.len = 0;
-                    self.editQuery();
-                },
-                8, 127 => {
-                    self.len = @import("grapheme.zig").previous(self.query[0..self.len], self.len);
-                    self.editQuery();
-                },
+                0x15 => self.changeQueryLength(0),
+                8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
                     var shortcut: ?Key = null;
                     var motion: ?@import("wheel.zig").Motion = null;
@@ -1366,8 +1411,7 @@ const Menu = struct {
                     if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
                     if (self.len + n > self.query.len) continue;
                     @memcpy(self.query[self.len..][0..n], bytes[0..n]);
-                    self.len += n;
-                    self.editQuery();
+                    self.changeQueryLength(self.len + n);
                 },
             }
         }
@@ -1515,6 +1559,11 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     defer a.free(matches);
     const branch_view = try a.alloc(VisibleBranch, if (tree != null) labels.len else 0);
     defer a.free(branch_view);
+    const projected_folds: []bool = if (bindings.direct_tree_filter_toggles and labels.len <= projected_fold_cap)
+        try a.alloc(bool, labels.len)
+    else
+        &.{};
+    defer if (projected_folds.len != 0) a.free(projected_folds);
     const model_items = switch (layout) {
         .model_select => layout.model_select,
         .models => layout.models.items,
@@ -1530,6 +1579,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .matches = matches,
         .tree = tree,
         .branch_view = branch_view,
+        .projected_folds = projected_folds,
         .initial_mode = if (configured_tree) layout.tree_with_filter.initial else .all,
         .configured_tree = configured_tree,
         .checked = checked,
@@ -1983,6 +2033,87 @@ test "scoped model keys act only on scratch matching rows and the explicit provi
     try t.expectEqualSlices(bool, &.{ true, true, true, true }, &flags);
     menu.order = null;
     try t.expect(!menu.modelScopeShortcut(.@"ctrl+p"));
+}
+
+test "owned tree branch keys fold only admitted search rows and preserve the selected original" {
+    const t = std.testing;
+    var settings_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer settings_arena.deinit();
+    const bindings = try keymap.Bindings.parse(settings_arena.allocator(),
+        \\{"app.tree.foldOrUp":"f7","app.tree.unfoldOrDown":"f8","tui.select.cancel":"f9"}
+    );
+    const disabled = try keymap.Bindings.parse(settings_arena.allocator(),
+        \\{"app.tree.foldOrUp":[],"app.tree.unfoldOrDown":[]}
+    );
+    const labels = [_][]const u8{ "unmatched root", "probepeer", "probe segment", "unmatched bridge", "probe child" };
+    const original = [_]Node{
+        .{ .parent = null, .end = 5, .user_turn = true },
+        .{ .parent = 0, .end = 2, .user_turn = true },
+        .{ .parent = 0, .end = 5, .user_turn = true },
+        .{ .parent = 2, .end = 5, .tool_result = true },
+        .{ .parent = 3, .end = 5, .user_turn = true },
+    };
+    const focus = "probe\x1b[B";
+    const fold_key = "\x1b[18~";
+    const expand_key = "\x1b[19~";
+    const hits: []const usize = &.{ 1, 2, 4 };
+    const folded_hits: []const usize = &.{ 1, 2 };
+    const arms = [_]struct {
+        input: []const u8,
+        visible: []const usize = hits,
+        selected: usize = 2,
+        query: []const u8 = "probe",
+        mode: Filter = .all,
+        initial_mode: Filter = .all,
+        initial: usize = 0,
+        projected: bool = false,
+        owned: bool = true,
+        unbound: bool = false,
+    }{
+        .{ .input = focus ++ fold_key, .visible = folded_hits, .projected = true },
+        .{ .input = focus ++ fold_key ++ expand_key },
+        .{ .input = focus ++ fold_key ++ "\x1b[C", .visible = folded_hits, .projected = true },
+        .{ .input = focus ++ "\x1b[C", .selected = 4 },
+        .{ .input = focus ++ fold_key ++ "\x7f", .query = "prob" },
+        .{ .input = focus ++ fold_key ++ "p", .visible = &.{1}, .selected = 1, .query = "probep" },
+        .{ .input = focus ++ fold_key ++ "\x14", .mode = .no_tools },
+        .{ .input = focus ++ fold_key ++ "\x01", .visible = folded_hits, .projected = true },
+        .{ .input = focus ++ fold_key ++ "\x1b[20~", .visible = &.{ 0, 1, 2, 3, 4 }, .query = "" },
+        .{ .input = fold_key, .visible = &.{ 0, 1, 2 }, .query = "", .mode = .users, .initial_mode = .users, .initial = 2, .projected = true },
+        .{ .input = fold_key ++ "\x7f", .visible = &.{ 0, 1, 2 }, .selected = 0, .query = "", .mode = .users, .initial_mode = .users, .initial = 2, .projected = true },
+        .{ .input = focus ++ fold_key ++ "\x1b[1;5D" ++ expand_key ++ "\x1b[B", .selected = 4, .unbound = true },
+        .{ .input = focus ++ fold_key, .owned = false },
+    };
+    for (arms) |arm| {
+        var nodes = original;
+        var matches: [labels.len]usize = undefined;
+        var view: [labels.len]VisibleBranch = undefined;
+        var flags: [labels.len]bool = undefined;
+        const keys = if (arm.unbound) disabled else bindings;
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &matches,
+            .tree = &nodes,
+            .branch_view = &view,
+            .projected_folds = &flags,
+            .tree_keys = keys.tree_keys,
+            .picker_moves = keys.picker_moves,
+            .initial_mode = arm.initial_mode,
+            .direct_tree_filter_toggles = arm.owned,
+        };
+        const payload = try std.mem.concat(t.allocator, u8, &.{ arm.input, "\rZ" });
+        defer t.allocator.free(payload);
+        var reader = Io.Reader.fixed(payload);
+        try t.expectEqual(@as(?usize, arm.selected), try menu.choose(t.allocator, &reader, null, 80, arm.initial));
+        try t.expectEqualSlices(usize, arm.visible, menu.matches[0..menu.count]);
+        try t.expectEqual(arm.mode, menu.mode);
+        try t.expectEqualStrings(arm.query, menu.query[0..menu.len]);
+        for (flags, nodes, 0..) |flag, node, i| {
+            try t.expectEqual(arm.projected and i == 2, flag);
+            try t.expect(!node.folded);
+        }
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
 }
 
 test "tree segment projection skips hidden parents without folding search hits" {
