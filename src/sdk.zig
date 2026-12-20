@@ -1307,6 +1307,19 @@ pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !Histo
     return History.snapshot(gpa, &loaded, .{ .after = null });
 }
 
+/// Export one exact, unprojected branch of caller-supplied native JSONL as
+/// Pi v3. Both archives use the existing size limit. The caller supplies a
+/// fallback Unix time in milliseconds and frees the owned result with gpa.
+/// This is ordinary archive exchange, not a redacted transcript or backup:
+/// selected content and ordinary header/label metadata can be sensitive.
+pub fn exportUnprojectedNativeBranchJsonl(gpa: Allocator, native_jsonl: []const u8, entry_id: []const u8, fallback_timestamp_ms: i64) ![]u8 {
+    // Keep every native projection marker until the strict renderer checks
+    // the requested physical ancestry. parseArchive(.leaf) would pre-fork it.
+    var loaded = try agent.Session.parseJsonl(gpa, native_jsonl);
+    defer loaded.deinit();
+    return @import("coding_agent/pi_archive.zig").renderUnprojectedBranch(gpa, &loaded, fallback_timestamp_ms, entry_id);
+}
+
 /// Inspect one branch of caller-supplied archive bytes using the same
 /// presentation rules as the live transcript. This opens no paths and
 /// does not borrow the bytes; call deinit on the returned snapshot.
@@ -1316,6 +1329,79 @@ pub fn inspectJsonlTranscript(gpa: Allocator, bytes: []const u8, leaf_id: ?[]con
     var loaded = try agent.Session.parseArchive(gpa, bytes, view);
     defer loaded.deinit();
     return Transcript.init(gpa, &loaded);
+}
+
+test "SDK strict native branch exchange owns the exact ancestry despite a projected sibling" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fallback_ms = 1709164801234;
+    const native =
+        \\{"type":"header","id":"exact-native","cwd":"fictional-local","name":"local title","parentSession":"opaque-parent-not-opened.jsonl","tipId":"replay"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"selected root","piZigLabel":"saved bookmark","timestamp":1709164800012}
+        \\{"type":"message","id":"ordinary","parentId":"root","role":"assistant","content":"chosen ordinary body","api":"mock","provider":"local","model":"test","continuation":"never a replay input"}
+        \\{"type":"message","id":"sibling","parentId":"root","role":"assistant","content":"not the selected branch"}
+        \\{"type":"message","id":"replay","parentId":"sibling","role":"user","content":"not an original row","piZigEntryKind":"replay"}
+    ;
+    const mutable = try a.dupe(u8, native);
+    defer a.free(mutable);
+    const exported = try exportUnprojectedNativeBranchJsonl(a, mutable, "ordinary", fallback_ms);
+    defer a.free(exported);
+    try t.expectEqualStrings(native, mutable);
+    @memset(mutable, 0);
+
+    var restored = try agent.Session.parseJsonl(a, exported);
+    defer restored.deinit();
+    try t.expect(restored.foreign_source);
+    try t.expectEqualStrings("exact-native", restored.id);
+    try t.expectEqualStrings("local title", restored.name);
+    try t.expectEqualStrings("ordinary", restored.lastEntryId().?);
+    try t.expectEqual(@as(usize, 2), restored.entries.items.len);
+    const root = restored.entries.items[0];
+    const chosen = restored.entries.items[1];
+    try t.expectEqualStrings("root", root.id);
+    try t.expect(root.parent_id == null);
+    try t.expectEqualStrings("selected root", root.content);
+    try t.expectEqualStrings("saved bookmark", root.label.?);
+    try t.expectEqual(@as(?i64, 1709164800012), root.timestamp_ms);
+    try t.expectEqualStrings("ordinary", chosen.id);
+    try t.expectEqualStrings("root", chosen.parent_id.?);
+    try t.expectEqualStrings("chosen ordinary body", chosen.content);
+    try t.expectEqualStrings("test", chosen.model.?);
+    try t.expect(chosen.timestamp_ms == null and chosen.continuation == null and chosen.usage == null);
+    try t.expect(restored.entry("sibling") == null and restored.entry("replay") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "not the selected branch") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "never a replay input") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "opaque-parent-not-opened") == null);
+}
+
+test "SDK strict native branch exchange refuses selected projection markers and never falls back" {
+    const t = std.testing;
+    const a = t.allocator;
+    const native =
+        \\{"type":"header","id":"strict-refusals","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"ordinary retained root"}
+        \\{"type":"message","id":"replay","parentId":"root","role":"user","content":"copied","piZigEntryKind":"replay"}
+        \\{"type":"message","id":"after-replay","parentId":"replay","role":"assistant","content":"not a safe exchange"}
+        \\{"type":"message","id":"summary","parentId":null,"role":"user","content":"projected","piZigEntryKind":"summary"}
+        \\{"type":"message","id":"reset","parentId":"root","role":"user","content":"reset","piZigContextReset":true}
+    ;
+    for ([_][]const u8{ "replay", "after-replay", "summary", "reset" }) |entry_id| {
+        try t.expectError(error.ActiveArchiveRequiresProjection, exportUnprojectedNativeBranchJsonl(a, native, entry_id, 0));
+    }
+    try t.expectError(error.UnknownEntry, exportUnprojectedNativeBranchJsonl(a, native, "missing", 0));
+    try t.expectError(error.UnknownEntry, exportUnprojectedNativeBranchJsonl(a, native, "", 0));
+
+    var zero: [0]u8 = undefined;
+    var no_memory = std.heap.FixedBufferAllocator.init(&zero);
+    try t.expectError(error.OutOfMemory, exportUnprojectedNativeBranchJsonl(no_memory.allocator(), native, "root", 0));
+    const ordinary = try exportUnprojectedNativeBranchJsonl(a, native, "root", 0);
+    defer a.free(ordinary);
+    var restored = try agent.Session.parseJsonl(a, ordinary);
+    defer restored.deinit();
+    try t.expectEqual(@as(usize, 1), restored.entries.items.len);
+    try t.expectEqualStrings("root", restored.lastEntryId().?);
+    try t.expectEqualStrings("ordinary retained root", restored.entries.items[0].content);
+    try t.expectError(error.UnprojectedNativeArchiveRequired, exportUnprojectedNativeBranchJsonl(a, ordinary, "root", 0));
 }
 
 test "SDK archive transcript owns only the visible requested ancestry" {
