@@ -204,6 +204,7 @@ const Menu = struct {
     transcript_moves: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
     transcript_originals: ?[]const []const u8 = null,
+    owned_wrapped_idle: bool = false,
     transcript_scroll: transcript_view.Scroll = .{},
     transcript_scrollbar: Scrollbar = .hidden,
     transcript_search: bool = false,
@@ -987,7 +988,10 @@ const Menu = struct {
     }
 
     fn wrappedGeometry(io: Io) ?transcript_view.Geometry {
-        const size = tty.viewport(io) orelse return null;
+        return wrappedSize(tty.viewport(io) orelse return null);
+    }
+
+    fn wrappedSize(size: tty.Viewport) ?transcript_view.Geometry {
         if (size.columns < 5 or size.rows < 2) return null;
         return .{ .columns = size.columns, .rows = size.rows };
     }
@@ -1029,12 +1033,15 @@ const Menu = struct {
         try drawTranscriptPane(writer, lease);
     }
 
-    fn paintWrapped(self: Menu, channel: Io, size: transcript_view.Geometry, layout: transcript_view.Layout, footprint: *transcript_view.Footprint) !bool {
-        const lease = switch (self.wrappedPlan(size, layout, footprint.*)) {
+    fn paintWrapped(self: Menu, channel: Io, size: transcript_view.Geometry, layout: transcript_view.Layout, footprint: *transcript_view.Footprint, fresh_line: bool) !bool {
+        var lease = switch (self.wrappedPlan(size, layout, footprint.*)) {
             .unchanged => return true,
             .withheld => return false,
             .frame => |approved| approved,
         };
+        // A resize may precede the very first accepted frame. Never reuse
+        // the old cursor row or pretend a previous footprint was published.
+        if (fresh_line) lease.forward = true;
         var storage: [8192]u8 = undefined;
         var writer = Io.Writer.fixed(&storage);
         try self.formatWrapped(&writer, lease);
@@ -1044,6 +1051,31 @@ const Menu = struct {
         try render.writeAll(channel, ready.bytes);
         footprint.record(ready);
         return true;
+    }
+
+    fn waitWrappedInput(self: *Menu, reader: *Io.Reader, channel: Io, columns: *usize, geometry: *?transcript_view.Geometry, footprint: *transcript_view.Footprint) !void {
+        var last_sample = geometry.*;
+        while (reader.bufferedLen() == 0) {
+            const observed: ?transcript_view.Geometry = switch (tty.waitOwnedPickerViewport(reader, channel)) {
+                .input, .use_original_read => return,
+                .idle => null,
+                .resized => |size| wrappedSize(size),
+            };
+            if (observed) |size| {
+                if (last_sample) |previous| if (previous.equal(size)) continue;
+            } else if (last_sample == null) continue;
+            last_sample = observed;
+            geometry.* = observed;
+            footprint.invalidate();
+            if (observed) |size| {
+                const layout = self.wrappedLayout(size);
+                self.page = layout.list;
+                columns.* = size.columns;
+                // A rejected frame never becomes a receipt. Do not keep
+                // retrying the same sample while waiting for the next key.
+                if (!try self.paintWrapped(channel, size, layout, footprint, true)) geometry.* = null;
+            }
+        }
     }
 
     fn wrappedExcerptMotion(self: *Menu, key: Key, geometry: ?transcript_view.Geometry) bool {
@@ -1089,7 +1121,7 @@ const Menu = struct {
                         const layout = self.wrappedLayout(size);
                         self.page = layout.list;
                         columns = size.columns;
-                        if (!try self.paintWrapped(channel, size, layout, &wrapped_footprint)) {
+                        if (!try self.paintWrapped(channel, size, layout, &wrapped_footprint, false)) {
                             wrapped_geometry = null;
                             wrapped_footprint.invalidate();
                         }
@@ -1102,6 +1134,13 @@ const Menu = struct {
                 try self.draw(&writer, columns);
                 try render.writeAll(channel, writer.buffered());
                 first = false;
+            }
+            if (comptime tty.idle_composer_resize) {
+                // This loop owns no input. The original reader still gets
+                // every byte, after a full previous key or paste atom.
+                if (self.owned_wrapped_idle and reader.bufferedLen() == 0 and render.terminalWritesEnabled()) {
+                    if (io) |channel| try self.waitWrappedInput(reader, channel, &columns, &wrapped_geometry, &wrapped_footprint);
+                }
             }
             // Sample once at a key boundary, not per UTF-8/paste byte.
             // An actual resize leaves unknown scrollback reflow; start a
@@ -1336,6 +1375,9 @@ pub const PickerKeys = struct {
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
     transcript_originals: ?[]const []const u8 = null,
+    // Only a direct caller holding the fullscreen screen/paste and the
+    // original stdin reader may opt in. Merely supplying text is not enough.
+    owned_wrapped_idle: bool = false,
     transcript_scrollbar: Scrollbar = .auto,
     transcript_search: bool = false,
     transcript_wheel: ?@import("wheel.zig").Preference = null,
@@ -1457,6 +1499,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     };
     defer if (menu.threads) |rows| a.free(rows);
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
+    menu.owned_wrapped_idle = tty.idle_composer_resize and bindings.owned_wrapped_idle and menu.transcript_originals != null;
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
     menu.terminal_rows = keyboard.rows;

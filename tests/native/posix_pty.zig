@@ -206,9 +206,27 @@ pub const IdleComposerFrame = struct {
     repaint: []const u8,
 };
 
+fn logicalFrameAtCaptureEnd(output: []const u8, frame: []const u8, onlcr: bool) bool {
+    const bytes = frame.len + if (onlcr) std.mem.countScalar(u8, frame, '\n') else @as(usize, 0);
+    if (output.len < bytes) return false;
+    const suffix = output[output.len - bytes ..];
+    var pos: usize = 0;
+    for (frame) |byte| {
+        if (byte == '\n' and onlcr) {
+            if (suffix[pos] != '\r') return false;
+            pos += 1;
+        }
+        if (suffix[pos] != byte) return false;
+        pos += 1;
+    }
+    return true;
+}
+
 const IdleComposer = struct {
     initial_frame: []const u8,
     frames: []const IdleComposerFrame,
+    at_stage: usize = 1,
+    picker_frames: ?struct { open: []const u8, next_key: []const u8 } = null,
     index: usize = 0,
     capture_start: ?usize = null,
 
@@ -229,7 +247,11 @@ const IdleComposer = struct {
         if (self.complete()) return true;
         const next = self.frames[self.index];
         if (self.capture_start == null) {
-            if (self.index == 0 and !std.mem.endsWith(u8, output[prior_cursor..], self.initial_frame)) return false;
+            if (self.index == 0) {
+                if (self.picker_frames != null) {
+                    if (!logicalFrameAtCaptureEnd(output[prior_cursor..], self.initial_frame, onlcr)) return false;
+                } else if (!std.mem.endsWith(u8, output[prior_cursor..], self.initial_frame)) return false;
+            }
             const old = try viewport(slave);
             if ((old.col == next.size.columns) == (old.row == next.size.rows))
                 return error.PtyIdleResizeMustChangeOneAxis;
@@ -283,6 +305,33 @@ pub fn runIdleComposer(ctx: *Case, options: Options, initial_frame: []const u8, 
     return runMode(ctx, options, false, &idle);
 }
 
+/// The first send opens the modal and may briefly restore normal
+/// termios. Only a full, raw modal frame admits the separate anchor key
+/// stage; the actual idle resize witness is armed after that stage.
+pub fn runIdleWrappedPicker(ctx: *Case, options: Options, open_frame: []const u8, anchor_frame: []const u8, frames: []const IdleComposerFrame, next_key_frame: []const u8) !Result {
+    if (options.stages.len != 5 or options.keys.len != 0 or frames.len != 3 or
+        open_frame.len == 0 or open_frame.len > 1024 or anchor_frame.len == 0 or anchor_frame.len > 1024 or
+        next_key_frame.len == 0 or next_key_frame.len > 1024)
+        return error.InvalidIdleWrappedPickerFixture;
+    for (options.stages) |stage| {
+        if (stage.wait_for != .saw or stage.wait_for.saw.len == 0 or stage.wait_for.saw.len > 256 or
+            stage.resize != null or stage.confirm_windows_resize or stage.release != null)
+            return error.InvalidIdleWrappedPickerFixture;
+    }
+    for (frames) |frame| {
+        if (frame.size.columns < 8 or frame.size.columns > 200 or frame.size.rows < 2 or
+            frame.size.rows > 80 or frame.repaint.len == 0 or frame.repaint.len > 1024)
+            return error.InvalidIdleWrappedPickerFixture;
+    }
+    var idle: IdleComposer = .{
+        .initial_frame = anchor_frame,
+        .frames = frames,
+        .at_stage = 2,
+        .picker_frames = .{ .open = open_frame, .next_key = next_key_frame },
+    };
+    return runMode(ctx, options, false, &idle);
+}
+
 fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Result {
     // XNU revokes the controlling tty when our session-leader supervisor
     // exits. The supervisor checks the exact saved settings while the tty is
@@ -329,7 +378,22 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
         // Keep the next real input stage unstarted throughout the idle
         // geometry changes and the full fresh-frame receipts.
         if (idle) |witness| {
-            if (drive.index == 1 and !witness.complete()) {
+            if (witness.picker_frames) |frames| {
+                const expected: ?[]const u8 = switch (drive.index) {
+                    1 => frames.open,
+                    3 => frames.next_key,
+                    else => null,
+                };
+                if (expected) |frame| {
+                    if (!drive.started and (!try isRaw(pty.slave.handle) or
+                        !logicalFrameAtCaptureEnd(output.items[drive.cursor..], frame, initial.oflag.OPOST and initial.oflag.ONLCR)))
+                    {
+                        if (chunk == null) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+                        continue;
+                    }
+                }
+            }
+            if (drive.index == witness.at_stage and !witness.complete()) {
                 if (!try isRaw(pty.slave.handle)) return error.PtyIdleComposerNotRaw;
                 if (!try witness.step(pty.slave.handle, output.items, drive.cursor, initial.oflag.OPOST and initial.oflag.ONLCR)) {
                     if (chunk == null) try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
