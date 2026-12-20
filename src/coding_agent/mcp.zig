@@ -910,6 +910,16 @@ fn print(a: Allocator, io: Io, json: bool, value: anytype, line: []const u8) !vo
     } else try render.printLine(io, line);
 }
 
+fn printInventoryDocument(a: Allocator, io: Io, rows: []const ConfigServer) !void {
+    const DocumentServer = struct { name: []const u8, enabled: bool, scope: ConfigScope };
+    const servers = try a.alloc(DocumentServer, rows.len);
+    for (rows, servers) |row, *projected| {
+        projected.* = .{ .name = row.name, .enabled = row.enabled, .scope = row.scope };
+    }
+    // Validation errors still fail the entire command rather than emitting data.
+    return print(a, io, true, .{ .servers = servers, .errors = @as([]const []const u8, &.{}) }, "");
+}
+
 fn printExposureView(a: Allocator, io: Io, json: bool, policy: ExposurePolicy, names: []const []const u8) !void {
     var rows: std.ArrayList(ExposureRow) = .empty;
     for (names) |name| {
@@ -931,6 +941,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     const a = scratch.allocator();
     if (args.len == 0 or !eq(args[0], "list")) return error.ExpectedMcpList;
     var explicit: ?[]const u8 = null;
+    var json_document = false;
     var project: ?[]const u8 = null;
     var name: ?[]const u8 = null;
     var port: ?u16 = null;
@@ -942,6 +953,11 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
+        if (eq(flag, "--json-document")) {
+            if (json_document) return error.InvalidMcpArguments;
+            json_document = true;
+            continue;
+        }
         if (eq(flag, "--json")) {
             json = true;
             continue;
@@ -975,6 +991,8 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
             resource_uri = args[i];
         } else return error.InvalidMcpArguments;
     }
+    if (json_document and (json or port != null or name != null or resource_summary or tool_exposure or resource_uri != null))
+        return error.InvalidMcpArguments;
     if (project) |project_path| {
         // An overlay never activates a project configuration.
         if (port != null or name != null or resource_summary or tool_exposure or resource_uri != null) return error.McpProbeDisabled;
@@ -984,6 +1002,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         const base = try inspect(a, try readPreviewInput(a, io, base_path, base_start));
         const overlay = try inspectFor(a, try readPreviewInput(a, io, project_path, project_start), true);
         const rows = try preview(a, base, overlay);
+        if (json_document) return printInventoryDocument(a, io, rows);
         for (rows) |row| {
             const line = try std.fmt.allocPrint(a, "{s}\t{s}\t{s}\t{s}\t(not connected)", .{
                 row.name, @tagName(row.kind), if (row.enabled) "enabled" else "disabled", @tagName(row.scope),
@@ -1001,6 +1020,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     const path = explicit orelse try std.fs.path.join(a, &.{ agent_dir orelse return error.NoAgentDir, "mcp.json" });
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => if (explicit == null) {
+            if (json_document) return printInventoryDocument(a, io, &.{});
             if (!json) try render.printLine(io, "No user MCP configuration.");
             return;
         } else return err,
@@ -1013,6 +1033,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         try inspectServers(a, config_bytes, false, &selection)
     else
         try inspect(a, config_bytes);
+    if (json_document) return printInventoryDocument(a, io, try preview(a, servers, &.{}));
     for (servers) |entry| {
         if (name) |which| {
             if (!eq(which, entry.name)) continue;
