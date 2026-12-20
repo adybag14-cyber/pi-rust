@@ -2538,13 +2538,13 @@ test "saved picker title rename refuses stale generations and keeps sibling byte
     try t.expectEqualStrings("revised title", independent.name);
     _ = try independent.appendMessage(tip, "assistant", "separately written result", null, null);
     try independent.save(t.io, picked.path.?);
-    const newer = try Session.readBytes(a, t.io, picked.path.?);
-    defer a.free(newer);
+    const newer_fixture_bytes = try Session.readBytes(a, t.io, picked.path.?);
+    defer a.free(newer_fixture_bytes);
     const stale: PickerTitleRevision = .{ .title = "revised title", .digest = next };
     try t.expectError(error.SessionChanged, Store.renameListedTitle(a, t.io, dir, dir, chosen, stale, "stale revision"));
     const retained = try Session.readBytes(a, t.io, picked.path.?);
     defer a.free(retained);
-    try t.expectEqualStrings(newer, retained);
+    try t.expectEqualStrings(newer_fixture_bytes, retained);
     const other = try Session.readBytes(a, t.io, sibling.path.?);
     defer a.free(other);
     try t.expectEqualStrings(sibling_before, other);
