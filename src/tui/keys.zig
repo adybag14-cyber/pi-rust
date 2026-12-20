@@ -1155,7 +1155,8 @@ test "saved rename binding replaces or disables only the picker gesture" {
     try t.expectEqualStrings("/reload", remapped.lookup(.@"ctrl+r").?);
     const disabled = try Bindings.parse(a, "{\"app.session.rename\":[]}");
     try t.expect(disabled.resume_keys.get(.@"ctrl+r") == null);
-    try t.expectError(error.UnknownResumeKey, Bindings.parse(a, "{\"app.session.rename\":\"ctrl+c\"}"));
+    try t.expectError(error.UnknownEditorKey, Bindings.parse(a, "{\"app.session.rename\":\"ctrl+c\"}"));
+    try t.expectError(error.UnknownResumeKey, Bindings.parse(a, "{\"app.session.rename\":\"ctrl+t\"}"));
     try t.expectError(error.DuplicateResumeKey, Bindings.parse(a, "{\"app.session.rename\":\"f5\",\"app.session.toggleSort\":\"f5\"}"));
 }
 

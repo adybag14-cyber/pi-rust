@@ -1518,8 +1518,8 @@ fn resumeBindings(ctx: *Case) !void {
 }
 
 fn resumeRename(ctx: *Case) !void {
-    const target = "sessions/rename-picked.jsonl";
-    const sibling = "sessions/rename-other.jsonl";
+    const target = try std.fs.path.join(ctx.a, &.{ "sessions", "rename-picked.jsonl" });
+    const sibling = try std.fs.path.join(ctx.a, &.{ "sessions", "rename-other.jsonl" });
     const Header = struct {
         type: []const u8 = "header",
         id: []const u8,
