@@ -1317,14 +1317,18 @@ fn start(init: std.process.Init) !void {
     }
 
     try store.save(io);
-    if (screen_open and settings.fullscreen_exit_output != .unchanged) {
+    const exit_output = presentation.exitOutput(
+        settings.fullscreen_exit_output,
+        screen_open and local_fullscreen_terminal and !trust_project,
+    );
+    if (screen_open and exit_output != .unchanged) {
         try tui.render.writeAll(io, exit_screen);
         screen_open = false;
         if (paste_enabled) {
             try tui.render.writeAll(io, tui.input.disable_paste);
             paste_enabled = false;
         }
-        switch (settings.fullscreen_exit_output) {
+        switch (exit_output) {
             .unchanged => unreachable,
             .transcript => try tui.render.exitTranscript(io, gpa, sess),
             .@"resume-hint" => if (store.exists and store.path != null) try tui.render.exitResumeHint(io, sess.id),

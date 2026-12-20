@@ -193,6 +193,8 @@ pub const LocalPresentation = struct {
     autocomplete_max_visible: usize = default_autocomplete_limit,
     // A present malformed indent leaves the last good decoration in place.
     code_block_indent: ?CodeIndent = CodeIndent.standard,
+    // A present malformed exit preference holds the last good owner choice.
+    fullscreen_exit_output: ?FullscreenExitOutput = .unchanged,
 
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
@@ -202,6 +204,7 @@ pub const LocalPresentation = struct {
             .output_pad = s.output_pad,
             .autocomplete_max_visible = s.autocomplete_max_visible,
             .code_block_indent = s.markdown_code_indent,
+            .fullscreen_exit_output = s.fullscreen_exit_output,
         };
     }
 
@@ -216,9 +219,22 @@ pub const LocalPresentation = struct {
         return startup_project orelse (self.code_block_indent orelse CodeIndent.standard);
     }
 
+    /// Only normal exit from an owned local fullscreen may use the committed
+    /// choice. Trusted launches keep their original startup-effective value.
+    pub fn exitOutput(self: LocalPresentation, startup: FullscreenExitOutput, owner_reload_allowed: bool) FullscreenExitOutput {
+        if (!owner_reload_allowed) return startup;
+        return self.fullscreen_exit_output orelse startup;
+    }
+
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
         var out = self;
         if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
+        if (obj.get("fullscreenExitOutput")) |value| {
+            out.fullscreen_exit_output = if (value == .string)
+                std.meta.stringToEnum(FullscreenExitOutput, value.string)
+            else
+                null;
+        }
         if (obj.get("doubleEscapeAction")) |value| {
             if (value != .string) return error.InvalidDoubleEscapeAction;
             out.double_escape = std.meta.stringToEnum(Escape, value.string) orelse return error.InvalidDoubleEscapeAction;
@@ -250,9 +266,11 @@ pub const LocalPresentation = struct {
     pub fn commit(self: *LocalPresentation, staged: LocalPresentation) void {
         const last_good_pad = self.output_pad orelse false;
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
+        const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
         self.* = staged;
         if (self.output_pad == null) self.output_pad = last_good_pad;
         if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
+        if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
     }
 
     /// Stage the exact owner-selected user profile only. A malformed or
@@ -977,6 +995,39 @@ test "only an explicit user profile opts into native Mermaid text presentation" 
     try t.expect(settings.markdown_mermaid_streaming);
     try layer(t.allocator, &settings, "{\"markdown\":{\"mermaid\":\"off\"}}");
     try t.expect(!settings.markdown_mermaid_final and !settings.markdown_mermaid_streaming);
+}
+
+test "local fullscreen exit reload keeps the last good owner choice" {
+    const t = std.testing;
+    const startup: FullscreenExitOutput = .@"resume-hint";
+    var committed = LocalPresentation.fromStartup(.{ .fullscreen_exit_output = startup });
+    try t.expectEqual(startup, committed.exitOutput(startup, true));
+    try t.expectEqual(FullscreenExitOutput.unchanged, (LocalPresentation{}).exitOutput(.unchanged, true));
+
+    const scenarios = [_]struct {
+        document: []const u8,
+        staged: ?FullscreenExitOutput,
+        after: FullscreenExitOutput,
+    }{
+        .{ .document = "{\"fullscreenExitOutput\":\"transcript\"}", .staged = .transcript, .after = .transcript },
+        .{ .document = "{\"fullscreenExitOutput\":true}", .staged = null, .after = .transcript },
+        .{ .document = "{\"fullscreenExitOutput\":\"off\"}", .staged = null, .after = .transcript },
+        .{ .document = "{\"fullscreenExitOutput\":\"resume-hint\"}", .staged = .@"resume-hint", .after = .@"resume-hint" },
+        .{ .document = "{\"fullscreenExitOutput\":\"unchanged\"}", .staged = .unchanged, .after = .unchanged },
+        .{ .document = "{\"fullscreenExitOutput\":\"transcript\"}", .staged = .transcript, .after = .transcript },
+        .{ .document = "{}", .staged = .unchanged, .after = .unchanged },
+    };
+    for (scenarios) |scenario| {
+        const before = committed.exitOutput(startup, true);
+        const parsed = try std.json.parseFromSlice(Value, t.allocator, scenario.document, .{});
+        defer parsed.deinit();
+        const staged = try (LocalPresentation{}).merged(parsed.value.object);
+        try t.expectEqual(scenario.staged, staged.fullscreen_exit_output);
+        try t.expectEqual(before, committed.exitOutput(startup, true));
+        committed.commit(staged);
+        try t.expectEqual(scenario.after, committed.exitOutput(startup, true));
+        try t.expectEqual(startup, committed.exitOutput(startup, false));
+    }
 }
 
 test "local presentation reload stages only approved scalar settings" {
