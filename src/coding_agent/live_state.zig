@@ -1264,6 +1264,221 @@ test "trusted project resource reload consumes one settings generation or keeps 
     try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(4096)));
 }
 
+test "ordinary trusted project Markdown reload uses one settings generation" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Fixture = struct {
+        fn expectPair(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, generation: []const u8) !void {
+            try t.expectEqual(@as(usize, 1), snapshot.found.len);
+            try t.expectEqual(@as(usize, 1), snapshot.templates.len);
+            try t.expect(snapshot.found[0].explicit_only);
+            try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+            for ([_]struct { name: []const u8, description: []const u8 }{
+                .{ .name = "skill:joint-inspect", .description = "Joint skill " },
+                .{ .name = "joint-choice", .description = "Joint prompt " },
+            }) |expected| {
+                const item = for (snapshot.commands) |command| {
+                    if (std.mem.eql(u8, command.name, expected.name)) break command;
+                } else return error.TestUnexpectedResult;
+                try t.expectEqualStrings("project", item.sourceInfo.scope);
+                try t.expectEqualStrings("top-level", item.sourceInfo.origin);
+                try t.expectEqualStrings(try std.mem.concat(alloc, u8, &.{ expected.description, generation }), item.description);
+            }
+            const skill = (try snapshot.expand(alloc, "/skill:joint-inspect", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, skill, try std.mem.concat(alloc, u8, &.{ "joint-skill-body-", generation })) != null);
+            const prompt = (try snapshot.expand(alloc, "/joint-choice", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(try std.mem.concat(alloc, u8, &.{ "joint-prompt-body-", generation }), prompt);
+        }
+    };
+
+    const Probe = struct {
+        const Item = enum { settings, skill, prompt, absent };
+        threadlocal var project: []const u8 = "";
+        threadlocal var trace: [8]Item = undefined;
+        threadlocal var used: usize = 0;
+        threadlocal var settings_count: usize = 0;
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const entry: ?Item = if (std.mem.eql(u8, path, "settings.json"))
+                .settings
+            else if (std.mem.eql(u8, path, "joint-inspect.md"))
+                .skill
+            else if (std.mem.eql(u8, path, "joint-choice.md"))
+                .prompt
+            else if (std.mem.eql(u8, path, "joint-absent.md"))
+                .absent
+            else
+                null;
+            if (entry) |item| {
+                if (options.follow_symlinks or dir.handle == Io.Dir.cwd().handle or used == trace.len) return error.AccessDenied;
+                trace[used] = item;
+                used += 1;
+                if (item == .settings) {
+                    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+                    const len = dir.realPath(t.io, &buffer) catch return error.AccessDenied;
+                    if (!std.mem.eql(u8, buffer[0..len], project)) return error.AccessDenied;
+                    settings_count += 1;
+                    // Fail a duplicate request without interleaving any write.
+                    if (settings_count != 1) return error.AccessDenied;
+                }
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn begin() void {
+            used = 0;
+            settings_count = 0;
+        }
+
+        fn expectTrace(expected: []const Item) !void {
+            try t.expectEqualSlices(Item, expected, trace[0..used]);
+        }
+    };
+
+    for ([_][]const u8{ "a", "b" }) |generation| {
+        const dir = try std.fmt.allocPrint(a, "work/.pi/gen-{s}", .{generation});
+        try tmp.dir.createDirPath(plain, dir);
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fs.path.join(a, &.{ dir, "joint-inspect.md" }),
+            .data = try std.fmt.allocPrint(a, "---\ndescription: Joint skill {s}\n---\njoint-skill-body-{s}", .{ generation, generation }),
+        });
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fs.path.join(a, &.{ dir, "joint-choice.md" }),
+            .data = try std.fmt.allocPrint(a, "---\ndescription: Joint prompt {s}\n---\njoint-prompt-body-{s}", .{ generation, generation }),
+        });
+    }
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    Probe.project = try tmp.dir.realPathFileAlloc(plain, "work/.pi", a);
+    defer {
+        Probe.project = "";
+        Probe.begin();
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .system_prompt = "one ordinary fictional project generation",
+        .no_default_append_system_prompt = true,
+    };
+    const settings_path = "work/.pi/settings.json";
+    const first = "{\"skills\":[\"gen-a/joint-inspect.md\"],\"prompts\":[\"gen-a/joint-choice.md\"]}";
+    const second = "{\"skills\":[\"gen-b/joint-inspect.md\"],\"prompts\":[\"gen-b/joint-choice.md\"]}";
+    const pair_trace: []const Probe.Item = &.{ .settings, .skill, .skill, .prompt, .prompt };
+
+    Probe.begin();
+    var absent = try resources.Snapshot.load(gpa, io, cwd, null, opts);
+    defer absent.deinit();
+    try Probe.expectTrace(&.{.settings});
+    try t.expectEqual(@as(usize, 0), absent.commands.len);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = first });
+    Probe.begin();
+    var current = try resources.Snapshot.load(gpa, io, cwd, null, opts);
+    defer current.deinit();
+    try Probe.expectTrace(pair_trace);
+    try Fixture.expectPair(a, &current, "a");
+
+    var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, current.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = null,
+        .trust_project = true,
+        .snapshot = &current,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = second });
+    Probe.begin();
+    const report = try applyReload(&live);
+    defer gpa.free(report);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 1 skill(s), 1 template(s)", report);
+    try Probe.expectTrace(pair_trace);
+    try Fixture.expectPair(a, &current, "b");
+
+    var typed = opts;
+    typed.project_package_member_filters = true;
+    Probe.begin();
+    var comparison = try resources.Snapshot.load(gpa, io, cwd, null, typed);
+    defer comparison.deinit();
+    try Probe.expectTrace(pair_trace);
+    try Fixture.expectPair(a, &comparison, "b");
+
+    for ([_]bool{ true, false }) |enable_skill| {
+        var one = opts;
+        one.no_skills = !enable_skill;
+        one.no_prompt_templates = enable_skill;
+        Probe.begin();
+        var single = try resources.Snapshot.load(gpa, io, cwd, null, one);
+        defer single.deinit();
+        if (enable_skill) {
+            try Probe.expectTrace(&.{ .settings, .skill, .skill });
+        } else {
+            try Probe.expectTrace(&.{ .settings, .prompt, .prompt });
+        }
+        try t.expectEqual(@as(usize, 1), single.commands.len);
+        try t.expectEqualStrings(if (enable_skill) "skill:joint-inspect" else "joint-choice", single.commands[0].name);
+    }
+
+    const old_commands = current.commands.ptr;
+    const old_system = cfg.system_prompt.ptr;
+    const old_context = cfg.context_prompt.ptr;
+    const refusals = [_]struct { data: []const u8, err: anyerror, expected: []const Probe.Item }{
+        .{
+            .data = "{\"skills\":[\"gen-a/joint-inspect.md\"],\"prompts\":[\"joint-absent.md\"]}",
+            .err = error.ConfiguredResourceMissing,
+            .expected = &.{ .settings, .skill, .skill, .absent },
+        },
+        .{
+            .data = "{\"skills\":[\"gen-a/joint-inspect.md\"],\"prompts\":false}",
+            .err = error.InvalidConfiguredPromptList,
+            .expected = &.{ .settings, .skill, .skill },
+        },
+        .{
+            .data = "{\"skills\":false,\"prompts\":false}",
+            .err = error.InvalidConfiguredSkillList,
+            .expected = &.{.settings},
+        },
+    };
+    for (refusals) |item| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = item.data });
+        Probe.begin();
+        try t.expectError(item.err, applyReload(&live));
+        try Probe.expectTrace(item.expected);
+        try t.expect(current.commands.ptr == old_commands);
+        try t.expect(cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+        try Fixture.expectPair(a, &current, "b");
+    }
+
+    var disabled = opts;
+    disabled.no_skills = true;
+    disabled.no_prompt_templates = true;
+    Probe.begin();
+    var neither = try resources.Snapshot.load(gpa, io, cwd, null, disabled);
+    defer neither.deinit();
+    try Probe.expectTrace(&.{});
+    try t.expectEqual(@as(usize, 0), neither.commands.len);
+}
+
 test "foreground reload skips a fully denied typed package before any root or manifest probe" {
     const t = std.testing;
     const gpa = t.allocator;

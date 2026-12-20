@@ -483,6 +483,13 @@ const Inventory = struct {
                         members = try package_selection.projectMembersFromSettings(a, scope.parsed.value, cwd, planned.project);
                     }
                 }
+            } else if (!opts.no_skills and !opts.no_prompt_templates) {
+                // The two enabled categories share the same admitted project settings.
+                if (try configured_files.ScopeSettings.open(a, io, project)) |scope| {
+                    defer scope.deinit(a);
+                    for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
+                    for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
+                }
             } else {
                 if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
                 if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);

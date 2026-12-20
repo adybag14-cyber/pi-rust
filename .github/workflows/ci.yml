@@ -185,6 +185,7 @@ jobs:
             --test-filter 'registered package config binds the manifest name before member probes' \
             --test-filter 'local package update and removal refuse ambiguous exact registry selectors before effects' \
             --test-filter 'package config parses only named category operations' \
+            --test-filter 'ordinary trusted project Markdown reload uses one settings generation' \
             --cache-dir "$node_proof_cache/resource-acceptance" --global-cache-dir "$node_proof_cache/global"
           printf '%s\n' 'Resource selected graph complete'
           for source in src/coding_agent/settings.zig src/main.zig src/coding_agent/slash.zig src/coding_agent/pickers.zig src/tui/picker.zig src/tui/render.zig tests/native/terminal_cases.zig; do
