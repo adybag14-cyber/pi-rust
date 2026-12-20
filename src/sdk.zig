@@ -336,6 +336,9 @@ pub const QueueMode = agent.inbox.Mode;
 pub const QueueLaneInventory = agent.inbox.LaneInventory;
 pub const QueueInventory = agent.inbox.Inventory;
 
+pub const QueueDraftKind = agent.inbox.PendingDraftKind;
+pub const QueueLanePreview = agent.inbox.PendingLanePreview;
+
 /// Non-executable extension text. Bytes need only outlive the call.
 pub const CustomMessage = struct {
     custom_type: []const u8,
@@ -1676,6 +1679,14 @@ pub const AgentSession = struct {
     /// pass null as the argument for a fresh inventory regardless of revision.
     pub fn inspectPendingQueue(self: *AgentSession, after_revision: ?u64) ?QueueInventory {
         return self.queue.inspect(after_revision);
+    }
+
+    /// Fresh, kind-only preview of one pending lane in that lane's FIFO
+    /// order. Safe from a listener. Supply a positive limit up to
+    /// QueueLanePreview.maximum_items. This does not reserve work or say
+    /// whether an item may be taken at the moment.
+    pub fn previewPendingLane(self: *AgentSession, kind: QueueKind, limit: usize) error{InvalidQueuePreviewLimit}!QueueLanePreview {
+        return self.queue.previewPendingLane(kind, limit);
     }
 
     /// Atomically take pending steering and follow-up texts in admission order.
@@ -4177,6 +4188,64 @@ test "SDK queue inventory reports lane and attachment counts without taking draf
     session.queue.mu.unlock(session.io);
     const still_reported = session.inspectPendingQueue(saturated) orelse return error.ExpectedQueueInventory;
     try t.expectEqual(saturated, still_reported.revision);
+}
+
+test "SDK pending lane kinds explain the idle attachment-head refusal without taking drafts" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{
+        .client = mock.client(),
+        .id = "pending-kind-fixture",
+        .allow_images = true,
+    });
+    defer live.deinit();
+    try t.expectEqual(@as(usize, 0), (try live.previewPendingLane(.followUp, 1)).count);
+    try t.expectError(error.InvalidQueuePreviewLimit, live.previewPendingLane(.steer, 0));
+
+    const image = "GIF89a0000";
+    const while_running = blk: {
+        live.running = true;
+        defer live.running = false;
+        live.queue.begin(0);
+        defer live.queue.finish();
+        try live.steer("editable fixture");
+        try live.queueInput(.followUp, .{ .text = "other caption", .images = &.{image} });
+        try live.queueInput(.steer, .{ .images = &.{image} });
+        try live.steer("later fixture");
+        const inventory = live.inspectPendingQueue(null).?;
+        const inspected = try live.previewPendingLane(.steer, 2);
+        try t.expectEqual(inventory.revision, inspected.revision);
+        try t.expectEqual(@as(usize, 2), inspected.count);
+        try t.expectEqual(@as(?QueueDraftKind, .text_only), inspected.kinds[0]);
+        try t.expectEqual(@as(?QueueDraftKind, .attachment_only), inspected.kinds[1]);
+        try t.expect(inspected.has_more and inspected.kinds[2] == null);
+        try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraft(a, .steer));
+        try t.expect(live.inspectPendingQueue(inventory.revision) == null);
+        break :blk inspected;
+    };
+    const first_text = (try live.takeFrontPendingTextDraft(a, .steer)) orelse return error.MissingQueueFixtureText;
+    defer a.free(first_text);
+    try t.expectEqualStrings("editable fixture", first_text);
+
+    const head = try live.previewPendingLane(.steer, QueueLanePreview.maximum_items);
+    try t.expectEqual(while_running.revision + 1, head.revision);
+    try t.expectEqual(@as(usize, 2), head.count);
+    try t.expect(!head.has_more);
+    try t.expectEqual(@as(?QueueDraftKind, .attachment_only), head.kinds[0]);
+    try t.expectEqual(@as(?QueueDraftKind, .text_only), head.kinds[1]);
+    const before_refusal = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingDraftHasAttachments, live.takeFrontPendingTextDraft(a, .steer));
+    try t.expectEqualDeep(head, try live.previewPendingLane(.steer, QueueLanePreview.maximum_items));
+    try t.expect(live.inspectPendingQueue(before_refusal.revision) == null);
+
+    const other = try live.previewPendingLane(.followUp, 1);
+    try t.expectEqual(@as(usize, 1), other.count);
+    try t.expect(!other.has_more);
+    try t.expectEqual(@as(?QueueDraftKind, .text_with_attachments), other.kinds[0]);
+    try t.expectEqual(@as(?QueueDraftKind, .text_only), while_running.kinds[0]);
+    try t.expect(live.store.path == null and mock.index == 0);
 }
 
 test "SDK uses copied tier rates and reports opt-in retry facts" {

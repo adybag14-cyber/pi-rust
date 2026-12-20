@@ -55,6 +55,21 @@ pub const Inventory = struct {
     follow_up: LaneInventory,
 };
 
+/// Classification only: no content, lengths, image identities or paths.
+pub const PendingDraftKind = enum(u8) { text_only, attachment_only, text_with_attachments };
+
+/// A value snapshot of one still-pending lane, never a claimed batch.
+/// Only kinds[0..count] are populated. Revision is inbox-wide and saturates;
+/// equal revisions do not guarantee equal previews.
+pub const PendingLanePreview = struct {
+    pub const maximum_items = 16;
+
+    revision: u64,
+    count: usize,
+    kinds: [maximum_items]?PendingDraftKind,
+    has_more: bool,
+};
+
 const Channel = struct {
     pending: List = .empty,
     mode: Mode = .@"one-at-a-time",
@@ -196,6 +211,32 @@ pub const Inbox = struct {
             .steering = self.steering.inventory(),
             .follow_up = self.follow.inventory(),
         };
+    }
+
+    /// Inspect the oldest still-pending drafts in one lane. The bound is
+    /// explicit, and this fresh observation neither reserves nor takes a draft.
+    pub fn previewPendingLane(self: *Inbox, kind: Kind, limit: usize) error{InvalidQueuePreviewLimit}!PendingLanePreview {
+        if (limit == 0 or limit > PendingLanePreview.maximum_items) return error.InvalidQueuePreviewLimit;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const pending = self.channel(kind).pending.items;
+        const prefix_len = @min(limit, pending.len);
+        var result: PendingLanePreview = .{
+            .revision = self.revision,
+            .count = prefix_len,
+            .kinds = [_]?PendingDraftKind{null} ** PendingLanePreview.maximum_items,
+            .has_more = prefix_len < pending.len,
+        };
+        for (pending[0..prefix_len], 0..) |*item, slot| {
+            result.kinds[slot] = if (item.images.len == 0)
+                .text_only
+            else if (item.text.len == 0)
+                .attachment_only
+            else
+                .text_with_attachments;
+        }
+        return result;
     }
 
     fn len(self: *Inbox) usize {
@@ -389,6 +430,112 @@ pub const Inbox = struct {
         return .{ .allocator = self.gpa, .items = batch };
     }
 };
+
+test "pending lane preview is bounded and preserves claimed work at a saturated revision" {
+    const t = std.testing;
+    const a = t.allocator;
+    var faults = t.FailingAllocator.init(a, .{});
+    var queue: Inbox = .{ .gpa = faults.allocator(), .io = t.io };
+    defer queue.deinit();
+    const maximum = PendingLanePreview.maximum_items;
+    const empty = try queue.previewPendingLane(.steer, 1);
+    try t.expectEqual(@as(u64, 0), empty.revision);
+    try t.expectEqual(@as(usize, 0), empty.count);
+    try t.expect(!empty.has_more);
+    for (empty.kinds) |entry| try t.expect(entry == null);
+    try t.expectError(error.InvalidQueuePreviewLimit, queue.previewPendingLane(.steer, 0));
+    try t.expectError(error.InvalidQueuePreviewLimit, queue.previewPendingLane(.followUp, maximum + 1));
+    try t.expectError(error.InvalidQueuePreviewLimit, queue.previewPendingLane(.steer, std.math.maxInt(usize)));
+    try t.expect(queue.inspect(empty.revision) == null);
+
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var picture: media.Builder = .{};
+    try picture.add(scratch.allocator(), "GIF89a0000");
+    const images = picture.items.items;
+
+    queue.setMode(.steer, .@"one-at-a-time");
+    queue.setMode(.followUp, .all);
+    queue.begin(0);
+    defer queue.finish();
+    try queue.pushInput(.steer, "claimed fixture", images, true);
+    const held = (try queue.pop(false)) orelse return error.MissingClaimedFixture;
+    defer held.deinit();
+    const held_image = held.items[0].images.ptr;
+    try queue.push(.followUp, "other oldest", true);
+    try queue.pushInput(.steer, "", images, true);
+    try queue.push(.steer, "plain next", true);
+    try queue.pushInput(.followUp, "other caption", images, true);
+    try queue.pushInput(.steer, "captioned next", images, true);
+    for (3..maximum + 1) |_| try queue.push(.steer, "more pending", true);
+    const bytes_before = queue.bytes;
+    const revision_before = queue.inspect(null).?.revision;
+
+    const first = blk: {
+        const fail_at = faults.fail_index;
+        faults.fail_index = faults.alloc_index;
+        defer faults.fail_index = fail_at;
+        const single = try queue.previewPendingLane(.steer, 1);
+        try t.expectEqual(@as(usize, 1), single.count);
+        try t.expectEqual(@as(?PendingDraftKind, .attachment_only), single.kinds[0]);
+        try t.expect(single.has_more);
+        for (single.kinds[1..]) |entry| try t.expect(entry == null);
+
+        const capped = try queue.previewPendingLane(.steer, maximum);
+        try t.expectEqual(@as(usize, maximum), capped.count);
+        try t.expectEqual(revision_before, capped.revision);
+        try t.expect(capped.has_more);
+        try t.expectEqual(@as(?PendingDraftKind, .text_only), capped.kinds[1]);
+        try t.expectEqual(@as(?PendingDraftKind, .text_with_attachments), capped.kinds[2]);
+        try t.expectEqual(@as(?PendingDraftKind, .text_only), capped.kinds[maximum - 1]);
+
+        const other = try queue.previewPendingLane(.followUp, maximum);
+        try t.expectEqual(@as(usize, 2), other.count);
+        try t.expectEqual(revision_before, other.revision);
+        try t.expect(!other.has_more);
+        try t.expectEqual(@as(?PendingDraftKind, .text_only), other.kinds[0]);
+        try t.expectEqual(@as(?PendingDraftKind, .text_with_attachments), other.kinds[1]);
+        for (other.kinds[2..]) |entry| try t.expect(entry == null);
+        break :blk capped;
+    };
+    try t.expect(!faults.has_induced_failure);
+    try t.expectEqual(bytes_before, queue.bytes);
+    try t.expect(queue.inspect(revision_before) == null);
+    try t.expectEqual(@as(usize, maximum + 3), queue.count());
+    try t.expectEqual(@as(usize, 1), held.items.len);
+    try t.expect(held.items[0].images.ptr == held_image);
+    try t.expectEqual(.@"one-at-a-time", queue.modeFor(.steer));
+    try t.expectEqual(.all, queue.modeFor(.followUp));
+
+    try queue.push(.followUp, "changed only other lane", true);
+    const after_other = try queue.previewPendingLane(.steer, maximum);
+    try t.expectEqual(first.revision + 1, after_other.revision);
+    try t.expectEqual(first.count, after_other.count);
+    try t.expectEqualDeep(first.kinds, after_other.kinds);
+    try t.expectEqual(first.has_more, after_other.has_more);
+    const other_before_claim = try queue.previewPendingLane(.followUp, maximum);
+
+    const saturated = std.math.maxInt(u64);
+    queue.mu.lockUncancelable(t.io);
+    queue.revision = saturated;
+    queue.mu.unlock(t.io);
+    const old_at_cap = try queue.previewPendingLane(.steer, maximum);
+    const next_claim = (try queue.pop(false)) orelse return error.MissingClaimedFixture;
+    defer next_claim.deinit();
+    const new_at_cap = try queue.previewPendingLane(.steer, maximum);
+    try t.expectEqual(@as(u64, saturated), old_at_cap.revision);
+    try t.expectEqual(old_at_cap.revision, new_at_cap.revision);
+    try t.expectEqual(@as(?PendingDraftKind, .attachment_only), old_at_cap.kinds[0]);
+    try t.expectEqual(@as(?PendingDraftKind, .text_only), new_at_cap.kinds[0]);
+    try t.expectEqual(@as(usize, maximum), new_at_cap.count);
+    try t.expect(old_at_cap.has_more and !new_at_cap.has_more);
+    try t.expectEqual(@as(?PendingDraftKind, .attachment_only), first.kinds[0]);
+    const other_after_claim = try queue.previewPendingLane(.followUp, maximum);
+    try t.expectEqual(other_before_claim.count, other_after_claim.count);
+    try t.expectEqual(other_before_claim.has_more, other_after_claim.has_more);
+    try t.expectEqualDeep(other_before_claim.kinds, other_after_claim.kinds);
+    try t.expect(held.items[0].images.ptr == held_image);
+}
 
 test "queue versions capture only real changes and copy ordered text without ownership leaks" {
     const t = std.testing;
