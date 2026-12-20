@@ -7466,6 +7466,165 @@ test "SDK prepared navigation keeps true noops and failed reviews from moving si
     try t.expect(mock.index == 0 and owner.store.path == null);
 }
 
+test "SDK persisted prepared tree navigation rolls back a stale save and reopens both siblings" {
+    const t = std.testing;
+    const a = t.allocator;
+    const PersistedPreparedFixtureTrace = struct {
+        attempts: usize = 0,
+        moves: usize = 0,
+        unexpected: bool = false,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn preflight(raw: ?*anyopaque, op: NativeSessionOperation) NativeSessionDecision {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (op != .tree) {
+                trace.unexpected = true;
+                return .refuse;
+            }
+            trace.attempts += 1;
+            return .permit;
+        }
+
+        fn observe(raw: ?*anyopaque, event: NativeSessionChange) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event == .tree_moved) {
+                trace.moves += 1;
+            } else {
+                trace.unexpected = true;
+            }
+        }
+
+        fn attached(trace: *@This()) NativeExtension {
+            return .{
+                .id = "persisted-prepared-fixture",
+                .manifest = "{\"version\":2,\"id\":\"persisted-prepared-fixture\",\"capabilities\":[\"lifecycle\",\"session-preflight\",\"session-transitions\"]}",
+                .context = trace,
+                .receive = lifecycle,
+                .before_session_transition = preflight,
+                .observe_session = observe,
+            };
+        }
+
+        fn siblings(owner: *const AgentSession, root: []const u8, left: []const u8, right: []const u8) !void {
+            const tree = &owner.store.session;
+            try t.expectEqual(@as(usize, 3), tree.entries.items.len);
+            try t.expect(tree.entry(root).?.parent_id == null);
+            try t.expectEqualStrings(root, tree.entry(left).?.parent_id.?);
+            try t.expectEqualStrings(root, tree.entry(right).?.parent_id.?);
+            try t.expectEqualStrings("left reply", tree.entry(left).?.content);
+            try t.expectEqualStrings("right reply", tree.entry(right).?.content);
+        }
+    };
+
+    var fixture_dir = t.tmpDir(.{});
+    defer fixture_dir.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = dir_buf[0..try fixture_dir.dir.realPath(t.io, &dir_buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{
+        .client = mock.client(),
+        .id = "persisted-prepared-tree",
+        .cwd = directory,
+        .directory = directory,
+    };
+    var stale_trace: PersistedPreparedFixtureTrace = .{};
+    var stale_options = options;
+    stale_options.native_extension = stale_trace.attached();
+    var stale = try createAgentSession(a, t.io, stale_options);
+    defer stale.deinit();
+    const stored = &stale.store.session;
+    try stored.setName("first owned tree");
+    const root = try stored.appendMessage(null, "user", "shared parent", null, null);
+    const right = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "right reply", .usage = .{ .input = 29, .output = 1 } });
+    const left = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "left reply", .usage = .{ .input = 11, .output = 2 } });
+    try t.expectEqualStrings("m3", left);
+    try stale.store.save(t.io);
+    const basename = std.fs.path.basename(stale.state().session_file.?);
+
+    // Admit one fictional standalone original receipt beyond the selected
+    // row. Losing selected on rollback would now change the warm total.
+    var tail = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"usage\",\"id\":\"tail\",\"parentId\":\"m3\",\"usage\":{\"input\":5,\"output\":0}}", .{});
+    defer tail.deinit();
+    const original_cursor = try stored.originalActiveCursor();
+    const with_tail = try stored.capturePiOriginal(original_cursor, tail.value, "usage");
+    stored.retainOriginalActiveCursor(with_tail);
+    const held_selection = stored.original_usage.selected;
+    try t.expect(held_selection != null);
+    const warm = try stale.originalActiveUsageEvidence();
+    const physical = try stale.activeUsageEvidence();
+    try t.expect(warm.lineage_complete);
+    try t.expectEqual(@as(?u64, 16), warm.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 11), physical.input.subtotal.tokens);
+
+    var reviewed = try stale.prepareTreeNavigation(a, right);
+    defer reviewed.deinit();
+    try t.expectEqualStrings(left, reviewed.preview.previous_leaf.?);
+    try t.expectEqualStrings(right, reviewed.preview.new_leaf.?);
+    try t.expect(reviewed.preview.editor_text == null and !stored.dirty and stale.store.exists);
+    try t.expectEqual(@as(usize, 0), stale_trace.attempts);
+    const old_dirty = stored.dirty;
+    const old_hash = stored.saved_hash;
+    const old_tree = try stored.toJsonl(a);
+    defer a.free(old_tree);
+
+    var writer = try createAgentSession(a, t.io, options);
+    defer writer.deinit();
+    try writer.setSessionName("new writer title");
+    const winning_bytes = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(winning_bytes);
+    try t.expect(!std.mem.eql(u8, old_tree, winning_bytes));
+
+    // The reviewed shape is still current in memory. The existing Store
+    // discovers the other owner's actual saved bytes only at commit.
+    try t.expectError(error.SessionChanged, stale.commitPreparedTreeNavigation(&reviewed));
+    try t.expectEqual(@as(usize, 1), stale_trace.attempts);
+    try t.expect(stale_trace.moves == 0 and !stale_trace.unexpected);
+    try t.expectEqualStrings(left, stale.state().active_leaf.?);
+    try t.expectEqual(old_dirty, stored.dirty);
+    try t.expectEqualDeep(old_hash, stored.saved_hash);
+    try t.expectEqualDeep(held_selection, stored.original_usage.selected);
+    try t.expectEqualDeep(warm, try stale.originalActiveUsageEvidence());
+    try t.expectEqualDeep(physical, try stale.activeUsageEvidence());
+    try t.expectEqualDeep(reviewed.origin, try stale.checkpointActiveHistory());
+    try PersistedPreparedFixtureTrace.siblings(&stale, root, left, right);
+
+    const rolled_back = try stored.toJsonl(a);
+    defer a.free(rolled_back);
+    try t.expectEqualStrings(old_tree, rolled_back);
+    const after_refusal = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(after_refusal);
+    try t.expectEqualStrings(winning_bytes, after_refusal);
+
+    var current_trace: PersistedPreparedFixtureTrace = .{};
+    var current_options = options;
+    current_options.native_extension = current_trace.attached();
+    var current_owner = try createAgentSession(a, t.io, current_options);
+    defer current_owner.deinit();
+    try t.expectEqualStrings("new writer title", current_owner.store.session.name);
+    try t.expectEqualStrings(left, current_owner.state().active_leaf.?);
+    try PersistedPreparedFixtureTrace.siblings(&current_owner, root, left, right);
+    try t.expect(!(try current_owner.originalActiveUsageEvidence()).lineage_complete);
+    var current_plan = try current_owner.prepareTreeNavigation(a, right);
+    defer current_plan.deinit();
+    try t.expectEqual(@as(usize, 0), current_trace.attempts);
+    try current_owner.commitPreparedTreeNavigation(&current_plan);
+    try t.expectEqual(@as(usize, 1), current_trace.attempts);
+    try t.expectEqual(@as(usize, 1), current_trace.moves);
+    try t.expect(!current_trace.unexpected and !current_owner.store.session.dirty);
+
+    var reopened = try createAgentSession(a, t.io, options);
+    defer reopened.deinit();
+    try t.expectEqualStrings(right, reopened.state().active_leaf.?);
+    try t.expectEqualStrings("new writer title", reopened.store.session.name);
+    try PersistedPreparedFixtureTrace.siblings(&reopened, root, left, right);
+    try t.expectEqual(@as(?u64, 29), (try reopened.activeUsageEvidence()).input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 11), (try reopened.branchUsageEvidence(.{ .entry = left })).input.subtotal.tokens);
+    try t.expect(!(try reopened.originalActiveUsageEvidence()).lineage_complete);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
 test "SDK prepared navigation refuses foreign, reselected and replaced trees using the existing history owner" {
     const t = std.testing;
     const a = t.allocator;
