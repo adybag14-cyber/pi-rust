@@ -829,6 +829,21 @@ pub const Server = struct {
             });
         }
         if (eq(cmd, "clear_queue")) {
+            if (obj.object.get("lane")) |lane_option| {
+                if (lane_option != .string) return error.InvalidQueueLane;
+                const queue_lane: agent.inbox.Kind = if (eq(lane_option.string, "steering"))
+                    .steer
+                else if (eq(lane_option.string, "followUp"))
+                    .followUp
+                else
+                    return error.InvalidQueueLane;
+                const discarded_count = self.queue.discardPendingLane(queue_lane);
+                if (discarded_count != 0) try self.publishQueue();
+                return req.ok(.{
+                    .lane = if (queue_lane == .steer) "steering" else "followUp",
+                    .discardedCount = discarded_count,
+                });
+            }
             const removed = try self.queue.snapshot(arena, true);
             try self.publishQueue();
             return req.ok(removed);
