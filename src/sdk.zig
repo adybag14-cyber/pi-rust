@@ -1161,6 +1161,113 @@ pub const History = struct {
     }
 };
 
+/// One caller-owned page of the existing selected-history row projection.
+/// Rows can still contain sensitive local transcript text; opaque provider
+/// continuations are omitted just as they are in History.
+pub const ActiveHistoryPage = struct {
+    entries: []const History.Entry,
+    /// Copy this value before deinit and pass it to the next read. It is
+    /// not an authorization token and borrows no page or session memory.
+    continuation: ActiveHistoryCheckpoint,
+    completion: Completion,
+    memory: std.heap.ArenaAllocator,
+
+    pub const maximum_rows = 64;
+    pub const maximum_copy_bytes = 16 * 1024 * 1024;
+
+    pub const Limits = struct {
+        max_rows: usize,
+        /// Aggregate copied string bytes. Fixed row structs and allocator
+        /// overhead are not included.
+        max_copy_bytes: usize,
+    };
+
+    pub const Completion = enum {
+        /// No further currently admitted row. Poll again on later append.
+        complete,
+        /// Additional admitted rows at the time of this read.
+        row_limit,
+        /// The next admitted row did not fit the remaining string budget.
+        copy_byte_limit,
+    };
+
+    pub fn deinit(self: *ActiveHistoryPage) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+
+    // Keep this list aligned with the strings copied by History.Entry.from.
+    // Scalar metadata and private, unreturned continuation data do not count.
+    fn copiedStrings(row: *const agent.SessionEntry) usize {
+        var bytes = row.id.len +| row.role.len +| row.content.len;
+        for ([_]?[]const u8{
+            row.parent_id,
+            row.tool_call_id,
+            row.tool_calls_json,
+            row.tool_name,
+            row.provider,
+            row.api,
+            row.model,
+            row.custom_type,
+            row.label,
+        }) |value| {
+            if (value) |field| bytes +|= field.len;
+        }
+        return bytes;
+    }
+
+    fn snapshot(allocator: Allocator, session: *const agent.Session, origin: ActiveHistoryCheckpoint, unread: usize, limits: Limits) !ActiveHistoryPage {
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        if (unread == 0) return .{
+            .entries = &.{},
+            .continuation = origin,
+            .completion = .complete,
+            .memory = memory,
+        };
+
+        // The same owning, non-running access already validated the entire
+        // unread suffix. A second bounded walk retains only its oldest page.
+        const candidate_count = @min(unread, limits.max_rows);
+        var positions: [maximum_rows]usize = undefined;
+        var remaining = unread;
+        var tip = session.lastEntryId();
+        while (remaining != 0) {
+            const id = tip orelse return error.InvalidSession;
+            const position = session.index.get(id) orelse return error.InvalidSession;
+            if (position >= session.entries.items.len) return error.InvalidSession;
+            remaining -= 1;
+            if (remaining < candidate_count) positions[remaining] = position;
+            tip = session.entries.items[position].parent_id;
+        }
+
+        var bytes_left = limits.max_copy_bytes;
+        var count: usize = 0;
+        for (positions[0..candidate_count]) |position| {
+            const bytes = copiedStrings(&session.entries.items[position]);
+            if (bytes > bytes_left) break;
+            bytes_left -= bytes;
+            count += 1;
+        }
+        // Never return a non-advancing empty page for an oversized first
+        // unconsumed row, nor skip or split that row to reach another one.
+        if (count == 0) return error.ActiveHistoryPageByteLimitTooSmall;
+
+        const a = memory.allocator();
+        const entries = try a.alloc(History.Entry, count);
+        for (entries, positions[0..count]) |*dest, position| {
+            dest.* = try History.Entry.from(a, &session.entries.items[position]);
+        }
+        const last = positions[count - 1];
+        return .{
+            .entries = entries,
+            .continuation = .{ .stamp = origin.stamp, .ordinal = last, .rows_before = last + 1 },
+            .completion = if (count < candidate_count) .copy_byte_limit else if (count < unread) .row_limit else .complete,
+            .memory = memory,
+        };
+    }
+};
+
 /// One owned entry, including tool arguments and result text when present.
 /// As with History, provider-private continuations are not included.
 pub const EntrySnapshot = struct {
@@ -1961,6 +2068,22 @@ pub const AgentSession = struct {
         const session = &self.store.session;
         const count = try activeHistorySuffixCount(session, checkpoint);
         return History.snapshot(allocator, session, .{ .active_suffix = count });
+    }
+
+    /// Read an oldest-first page from an existing active history checkpoint.
+    /// This may scan the same entire bounded unread suffix as the legacy
+    /// checkpoint read, but copies only admitted page rows. A complete page
+    /// is not a frozen snapshot: its continuation can poll later appends.
+    pub fn getActiveHistoryPage(self: *const AgentSession, allocator: Allocator, origin: ActiveHistoryCheckpoint, limits: ActiveHistoryPage.Limits) !ActiveHistoryPage {
+        if (self.running) return error.AgentBusy;
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        if (stamp != origin.stamp) return error.StaleActiveHistoryCheckpoint;
+        if (limits.max_rows == 0 or limits.max_rows > ActiveHistoryPage.maximum_rows or
+            limits.max_copy_bytes == 0 or limits.max_copy_bytes > ActiveHistoryPage.maximum_copy_bytes)
+            return error.InvalidActiveHistoryPageLimits;
+        const session = &self.store.session;
+        const unread = try activeHistorySuffixCount(session, origin);
+        return ActiveHistoryPage.snapshot(allocator, session, origin, unread, limits);
     }
 
     /// Caller owns the result. Only active ancestry, in context order. Does
@@ -7003,6 +7126,299 @@ test "SDK active history checkpoint rejects projected roots and never treats rep
         try t.expectError(error.AgentBusy, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), new_root));
     }
     try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK active history pages advance selected rows and can poll later appends" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "owned-history-page-fixture" });
+    defer live.deinit();
+    const limits: ActiveHistoryPage.Limits = .{ .max_rows = 2, .max_copy_bytes = 256 };
+
+    _ = try live.store.session.appendMessage(null, "user", "common input", null, null);
+    _ = try live.store.session.appendMessage("m1", "assistant", "inactive sibling", null, null);
+    try live.selectLeaf("m1");
+    const origin = try live.checkpointActiveHistory();
+    {
+        var no_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        var page = try live.getActiveHistoryPage(no_alloc.allocator(), origin, limits);
+        defer page.deinit();
+        try t.expectEqual(.complete, page.completion);
+        try t.expectEqual(@as(usize, 0), page.entries.len);
+        try t.expectEqualDeep(origin, page.continuation);
+        try t.expect(!no_alloc.has_induced_failure);
+    }
+
+    _ = try live.store.session.appendMessage("m1", "assistant", "selected first", null, null);
+    _ = try live.store.session.appendMessage("m3", "user", "selected second", null, null);
+    _ = try live.store.session.appendMessage("m4", "assistant", "selected third", null, null);
+    const next = blk: {
+        var first = try live.getActiveHistoryPage(a, origin, limits);
+        defer first.deinit();
+        try t.expectEqual(.row_limit, first.completion);
+        try t.expectEqual(@as(usize, 2), first.entries.len);
+        try t.expectEqualStrings("m3", first.entries[0].id);
+        try t.expectEqualStrings("m1", first.entries[0].parent_id.?);
+        try t.expectEqualStrings("selected first", first.entries[0].content);
+        try t.expectEqualStrings("m4", first.entries[1].id);
+        try t.expectEqualStrings("m3", first.entries[1].parent_id.?);
+        try t.expectEqualStrings("selected second", first.entries[1].content);
+        try t.expectEqual(origin.stamp, first.continuation.stamp);
+        break :blk first.continuation;
+    };
+    try live.sendCustomMessage(.{ .custom_type = "page-fixture", .content = "same-owner append", .display = false });
+    var second = try live.getActiveHistoryPage(a, next, limits);
+    defer second.deinit();
+    try t.expectEqual(.complete, second.completion);
+    try t.expectEqual(@as(usize, 2), second.entries.len);
+    try t.expectEqualStrings("m5", second.entries[0].id);
+    try t.expectEqualStrings("m4", second.entries[0].parent_id.?);
+    try t.expectEqualStrings("m6", second.entries[1].id);
+    try t.expectEqualStrings("m5", second.entries[1].parent_id.?);
+    try t.expectEqualStrings("same-owner append", second.entries[1].content);
+    try t.expectEqual(@as(?bool, false), second.entries[1].display);
+    try t.expectEqual(origin.stamp, second.continuation.stamp);
+
+    var legacy = try live.getActiveEntriesSinceCheckpoint(a, next);
+    defer legacy.deinit();
+    try t.expectEqualDeep(legacy.entries, second.entries);
+    const final_position = second.continuation;
+    try live.sendCustomMessage(.{ .custom_type = "page-fixture", .content = "append after complete", .display = true });
+    var poll = try live.getActiveHistoryPage(a, final_position, limits);
+    defer poll.deinit();
+    try t.expectEqual(.complete, poll.completion);
+    try t.expectEqual(@as(usize, 1), poll.entries.len);
+    try t.expectEqualStrings("m7", poll.entries[0].id);
+    try t.expectEqualStrings("m6", poll.entries[0].parent_id.?);
+    try t.expectEqualStrings("append after complete", poll.entries[0].content);
+    try t.expectEqual(@as(?bool, true), poll.entries[0].display);
+    try t.expectEqualStrings("same-owner append", second.entries[1].content);
+    try t.expectEqualStrings("inactive sibling", live.store.session.entry("m2").?.content);
+    try t.expect(live.store.path == null and mock.index == 0);
+}
+
+test "SDK active history pages reject foreign and reselected cursors before copying" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-page-label" });
+    defer live.deinit();
+    var foreign = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "same-page-label" });
+    defer foreign.deinit();
+
+    const limits: ActiveHistoryPage.Limits = .{ .max_rows = 1, .max_copy_bytes = 256 };
+    for ([_]*AgentSession{ &live, &foreign }) |owner| {
+        _ = try owner.store.session.appendMessage(null, "user", "common fictional root", null, null);
+        _ = try owner.store.session.appendMessage("m1", "assistant", "sibling", null, null);
+        try owner.selectLeaf("m1");
+    }
+    const origin = try live.checkpointActiveHistory();
+    _ = try foreign.checkpointActiveHistory();
+    for ([_]*AgentSession{ &live, &foreign }) |owner| {
+        _ = try owner.store.session.appendMessage("m1", "assistant", "selected first", null, null);
+        _ = try owner.store.session.appendMessage("m3", "user", "selected next", null, null);
+    }
+    var page = try live.getActiveHistoryPage(a, origin, limits);
+    defer page.deinit();
+    const next = page.continuation;
+    try t.expectEqual(.row_limit, page.completion);
+    var no_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.StaleActiveHistoryCheckpoint, foreign.getActiveHistoryPage(no_alloc.allocator(), next, limits));
+    var malformed = next;
+    malformed.ordinal = malformed.rows_before;
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveHistoryPage(no_alloc.allocator(), malformed, limits));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.getActiveHistoryPage(no_alloc.allocator(), next, limits));
+    }
+
+    try live.selectLeaf("m4");
+    try t.expectError(error.UnknownEntry, live.selectLeaf("missing"));
+    var same = try live.getActiveHistoryPage(a, next, limits);
+    defer same.deinit();
+    try t.expectEqual(@as(usize, 1), same.entries.len);
+    try t.expectEqualStrings("m4", same.entries[0].id);
+    try t.expectEqual(next.stamp, same.continuation.stamp);
+    try live.selectLeaf("m2");
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveHistoryPage(no_alloc.allocator(), next, limits));
+    try live.selectLeaf("m4");
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveHistoryPage(no_alloc.allocator(), same.continuation, limits));
+    try t.expect(!no_alloc.has_induced_failure);
+
+    const fresh = try live.checkpointActiveHistory();
+    try t.expect(fresh.stamp != next.stamp);
+    var current = try live.getActiveHistoryPage(no_alloc.allocator(), fresh, limits);
+    defer current.deinit();
+    try t.expectEqual(.complete, current.completion);
+    try t.expectEqual(@as(usize, 0), current.entries.len);
+    try t.expectEqualStrings("selected first", page.entries[0].content);
+    try t.expect(!no_alloc.has_induced_failure);
+    try t.expect(live.store.path == null and foreign.store.path == null and mock.index == 0);
+}
+
+test "SDK active history page cursor cannot resume a real same-ID reopen" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const fixture_id = "same-page-reopen";
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .directory = directory, .id = fixture_id });
+    defer live.deinit();
+
+    _ = try live.store.session.appendMessage(null, "user", "fictional saved root", null, null);
+    const origin = try live.checkpointActiveHistory();
+    _ = try live.store.session.appendMessage("m1", "assistant", "first saved suffix", null, null);
+    _ = try live.store.session.appendMessage("m2", "user", "second saved suffix", null, null);
+    const limits: ActiveHistoryPage.Limits = .{ .max_rows = 1, .max_copy_bytes = 128 };
+    var first = try live.getActiveHistoryPage(a, origin, limits);
+    defer first.deinit();
+    try t.expectEqual(.row_limit, first.completion);
+    const expected_path = try a.dupe(u8, live.store.path.?);
+    defer a.free(expected_path);
+
+    // The existing public persistence route really reopens the same file.
+    // Its old replacement invalidation must also invalidate the page cursor.
+    try live.switchSession(fixture_id);
+    try t.expect(live.store.exists);
+    try t.expectEqualStrings(expected_path, live.store.path.?);
+    try t.expectEqualStrings(fixture_id, live.state().session_id);
+    try t.expectEqualStrings("m3", live.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 3), try live.getEntryCount());
+    var no_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveHistoryPage(no_alloc.allocator(), first.continuation, limits));
+    try t.expect(!no_alloc.has_induced_failure);
+    try t.expectEqualStrings("first saved suffix", first.entries[0].content);
+    try t.expect(mock.index == 0);
+}
+
+test "SDK active history pages enforce exact copy bounds and roll back every failed allocation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "page-copy-bounds" });
+    defer live.deinit();
+    const origin = try live.checkpointActiveHistory();
+    const large = "x" ** (32 * 1024);
+    _ = try live.store.session.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "first",
+        .provider = "fictional",
+        .api = "mock",
+        .model = "tiny",
+        .tool_calls_json = "[]",
+        .label = "kept",
+        .continuation = "private-fixture-continuation",
+    });
+    _ = try live.store.session.appendMessage("m1", "user", large, null, null);
+    _ = try live.store.session.appendMessage("m2", "user", "tail", null, null);
+    try t.expect(!@hasField(History.Entry, "continuation"));
+
+    const first_bytes = "m1".len + "assistant".len + "first".len + "fictional".len + "mock".len + "tiny".len + "[]".len + "kept".len;
+    const second_bytes = "m2".len + "m1".len + "user".len + large.len;
+    const tail_bytes = "m3".len + "m2".len + "user".len + "tail".len;
+    var no_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.ActiveHistoryPageByteLimitTooSmall, live.getActiveHistoryPage(no_alloc.allocator(), origin, .{
+        .max_rows = 2,
+        .max_copy_bytes = first_bytes - 1,
+    }));
+    try t.expectError(error.InvalidActiveHistoryPageLimits, live.getActiveHistoryPage(no_alloc.allocator(), origin, .{
+        .max_rows = ActiveHistoryPage.maximum_rows + 1,
+        .max_copy_bytes = first_bytes,
+    }));
+    try t.expectError(error.InvalidActiveHistoryPageLimits, live.getActiveHistoryPage(no_alloc.allocator(), origin, .{
+        .max_rows = 1,
+        .max_copy_bytes = 0,
+    }));
+    try t.expectError(error.InvalidActiveHistoryPageLimits, live.getActiveHistoryPage(no_alloc.allocator(), origin, .{
+        .max_rows = 1,
+        .max_copy_bytes = ActiveHistoryPage.maximum_copy_bytes + 1,
+    }));
+    try t.expect(!no_alloc.has_induced_failure);
+
+    var first = try live.getActiveHistoryPage(a, origin, .{ .max_rows = 3, .max_copy_bytes = first_bytes });
+    defer first.deinit();
+    try t.expectEqual(.copy_byte_limit, first.completion);
+    try t.expectEqual(@as(usize, 1), first.entries.len);
+    try t.expectEqualStrings("m1", first.entries[0].id);
+    try t.expectEqualStrings("[]", first.entries[0].tool_calls_json.?);
+    try t.expectEqualStrings("kept", first.entries[0].label.?);
+    const next = first.continuation;
+    // The smaller third row would fit, but may not bypass the large head.
+    try t.expectError(error.ActiveHistoryPageByteLimitTooSmall, live.getActiveHistoryPage(no_alloc.allocator(), next, .{
+        .max_rows = 2,
+        .max_copy_bytes = tail_bytes,
+    }));
+    try t.expect(!no_alloc.has_induced_failure);
+
+    const selected_before = try live.checkpointActiveHistory();
+    const before = try live.store.session.toJsonl(a);
+    defer a.free(before);
+    const Fault = struct {
+        fn copy(page_allocator: Allocator, owner: *const AgentSession, cursor: ActiveHistoryCheckpoint, limits: ActiveHistoryPage.Limits) !void {
+            var all = try owner.getActiveHistoryPage(page_allocator, cursor, limits);
+            defer all.deinit();
+            try t.expectEqual(@as(usize, 3), all.entries.len);
+            try t.expectEqual(.complete, all.completion);
+        }
+    };
+    const const_owner: *const AgentSession = &live;
+    const all_limits: ActiveHistoryPage.Limits = .{ .max_rows = 3, .max_copy_bytes = first_bytes + second_bytes + tail_bytes };
+    try t.checkAllAllocationFailures(a, Fault.copy, .{ const_owner, origin, all_limits });
+    const after = try live.store.session.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqualDeep(selected_before, try live.checkpointActiveHistory());
+
+    var retried = try live.getActiveHistoryPage(a, next, .{ .max_rows = 2, .max_copy_bytes = second_bytes + tail_bytes });
+    defer retried.deinit();
+    try t.expectEqual(.complete, retried.completion);
+    try t.expectEqual(@as(usize, 2), retried.entries.len);
+    try t.expectEqualStrings("m2", retried.entries[0].id);
+    try t.expectEqualStrings(large, retried.entries[0].content);
+    try t.expectEqualStrings("m3", retried.entries[1].id);
+    try t.expectEqualStrings("m2", retried.entries[1].parent_id.?);
+    try t.expectEqualStrings("tail", retried.entries[1].content);
+    try t.expect(live.store.path == null and mock.index == 0);
+}
+
+test "SDK active history pages retain the physical unread ancestry bound" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "history-page-scan-limit" });
+    defer live.deinit();
+    const origin = try live.checkpointActiveHistory();
+    const limit: ActiveHistoryPage.Limits = .{ .max_rows = 1, .max_copy_bytes = 64 };
+    for (0..AgentSession.max_active_history_checkpoint_rows) |_| {
+        _ = try live.store.session.appendMessage(live.store.session.lastEntryId(), "user", "x", null, null);
+    }
+    var first = try live.getActiveHistoryPage(a, origin, limit);
+    defer first.deinit();
+    try t.expectEqualStrings("m1", first.entries[0].id);
+    try t.expectEqual(.row_limit, first.completion);
+    _ = try live.store.session.appendMessage(live.store.session.lastEntryId(), "user", "new", null, null);
+
+    var no_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.ActiveHistoryCheckpointTooManyRows, live.getActiveHistoryPage(no_alloc.allocator(), origin, limit));
+    try t.expect(!no_alloc.has_induced_failure);
+    var next = try live.getActiveHistoryPage(a, first.continuation, limit);
+    defer next.deinit();
+    try t.expectEqualStrings("m2", next.entries[0].id);
+    try t.expectEqualStrings("m1", next.entries[0].parent_id.?);
+    try t.expectEqual(.row_limit, next.completion);
+    try t.expect(live.store.path == null and mock.index == 0);
 }
 
 test "SDK reads an inactive branch's original usage without switching its live session" {
