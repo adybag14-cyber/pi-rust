@@ -35,6 +35,7 @@ pub const cases = .{
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
     .{ "test_posix_explicit_wrapped_transcript_resize_keeps_current_original_and_anchor", wrappedTranscriptLeaseResize },
+    .{ "test_posix_wrapped_transcript_reflows_while_idle_and_keeps_its_original_anchor", idleWrappedTranscript },
     .{ "test_branch_summary_requires_local_fullscreen_and_affirmative_choice", localBranchSummaryChoice },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
@@ -702,6 +703,81 @@ fn wrappedTranscriptLeaseResize(ctx: *Case) !void {
     try Case.absent(output, "HIDDEN-WRAP-LEASE-MARKER");
     try Case.absent(output, "Branch selected.");
     try std.testing.expectEqualStrings(archive, try ctx.read(leaf));
+    try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
+}
+
+fn idleWrappedTranscript(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    const profile = "{\"fullscreenScrollbar\":\"hidden\",\"showHardwareCursor\":true}";
+    try ctx.write("agent/settings.json", profile);
+    const first = "start-original-marker";
+    const anchor = "ABCDEFGHIJKLMNO123456"; // Exactly the 21 cells of a 25-column body row.
+    const tail_part = "AnchorTailABC";
+    const third = "nextOriginalRow";
+    const fourth = "fourthOriginal";
+    const fifth = "fifthOriginal";
+    const latest = "latest-unselected";
+    const archive = "{\"type\":\"header\",\"id\":\"wrap-idle\",\"cwd\":\".\",\"tipId\":\"b\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"role\":\"user\",\"content\":\"" ++
+        first ++ "\\n" ++ anchor ++ tail_part ++ "\\n" ++ third ++ "\\n" ++ fourth ++ "\\n" ++ fifth ++ "\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"other\",\"parentId\":\"a\",\"role\":\"assistant\",\"content\":\"INACTIVE-IDLE-WRAP-MARKER\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"hidden\",\"parentId\":\"a\",\"role\":\"user\",\"content\":\"/login only HIDDEN-IDLE-WRAP-MARKER\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"hidden\",\"role\":\"assistant\",\"content\":\"" ++ latest ++ "\"}\n";
+    const leaf = "wrapped-idle.jsonl";
+    try ctx.write(leaf, archive);
+    var endpoint: Endpoint = undefined;
+    const address = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+
+    // Compare complete app-emitted frames. The owned slave translates
+    // only line endings according to its actual ONLCR setting.
+    const row = "\r\x1b[2K";
+    const blank = "\n" ++ row ++ "  ";
+    const active = "\n" ++ row ++ "> ";
+    const target = "user: " ++ first ++ " " ++ anchor ++ tail_part ++ " " ++ third ++ " " ++ fourth ++ " " ++ fifth;
+    const other = "assistant: " ++ latest;
+    const open = row ++ "  [1/2] Filter: " ++ active ++ other ++ blank ++ target[0..77] ++ (blank ** 7) ++
+        blank ++ "Excerpt" ++ blank ++ latest ++ (blank ** 3);
+    const selected = "\r\n" ++ row ++ "  [2/2] Filter: ";
+    const list_80 = selected ++ blank ++ other ++ active ++ target[0..77] ++ (blank ** 7);
+    const list_25 = selected ++ blank ++ other[0..22] ++ active ++ target[0..22] ++ (blank ** 7);
+    const list_64 = selected ++ blank ++ other ++ active ++ target[0..61] ++ (blank ** 7);
+    const short_list = selected ++ blank ++ other ++ active ++ target[0..61] ++ (blank ** 2);
+    const pane = blank ++ "Excerpt (partial)";
+    const anchored = list_80 ++ pane ++ blank ++ anchor ++ tail_part ++ blank ++ third ++ blank ++ fourth ++ blank ++ fifth;
+    const narrow = list_25 ++ pane ++ blank ++ anchor ++ blank ++ tail_part ++ blank ++ third ++ blank ++ fourth;
+    const wide = list_64 ++ pane ++ blank ++ anchor ++ tail_part ++ blank ++ third ++ blank ++ fourth ++ blank ++ fifth;
+    const short = short_list ++ pane ++ blank ++ anchor ++ tail_part ++ blank ++ third;
+    const after_next_key = short_list ++ pane ++ blank ++ third ++ blank ++ fourth;
+    const output = try checkTerm(try terminal.runIdleWrappedPicker(ctx, .{
+        .session = leaf,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .wait_for = .{ .saw = "> " }, .keys = "/session browse-wrap\r" },
+            .{ .wait_for = .{ .saw = row ++ "  " ++ latest }, .keys = "\x1b[B\x1b[1;3B" },
+            .{ .wait_for = .{ .saw = row ++ "  " ++ third }, .keys = "\x1b[1;3B" },
+            .{ .wait_for = .{ .saw = row ++ "  " ++ fourth }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=wrap-idle" }, .keys = "/quit\r" },
+        },
+    }, open, anchored, &.{
+        .{ .size = .{ .columns = 25, .rows = 24 }, .repaint = narrow },
+        .{ .size = .{ .columns = 64, .rows = 24 }, .repaint = wide },
+        .{ .size = .{ .columns = 64, .rows = 10 }, .repaint = short },
+    }, after_next_key));
+    try Case.contains(output, "session id=wrap-idle");
+    try Case.contains(output, "\x1b[?2004l");
+    try Case.contains(output, "\x1b[?1049l");
+    try Case.absent(output, "[a] user excerpt:");
+    try Case.absent(output, "[b] assistant excerpt:");
+    try Case.absent(output, "INACTIVE-IDLE-WRAP-MARKER");
+    try Case.absent(output, "HIDDEN-IDLE-WRAP-MARKER");
+    try Case.absent(output, "Branch selected.");
+    try std.testing.expectEqualStrings(archive, try ctx.read(leaf));
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
     try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
 }
 

@@ -266,6 +266,7 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool, w
         .transcript = transcript_moves,
         .transcript_prompts = user_rows,
         .transcript_originals = originals,
+        .owned_wrapped_idle = originals != null and ctx.local_transcript_viewport,
         .transcript_scrollbar = ctx.transcript_scrollbar,
         .transcript_search = search,
         .transcript_wheel = ctx.transcript_wheel,

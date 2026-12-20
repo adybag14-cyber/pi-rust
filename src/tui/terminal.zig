@@ -95,10 +95,20 @@ pub const ComposerWait = union(enum) {
     resized: Viewport,
 };
 
-/// Only the direct fullscreen composer calls this between complete input
-/// units while it still owns raw mode. Neither poll nor the geometry query
-/// consumes input or registers a process signal handler.
+/// The direct fullscreen composer retains the ordinary same-size idle result.
 pub fn waitOwnedComposer(reader: *Io.Reader, io: Io, previous: Viewport) ComposerWait {
+    return waitOwnedViewport(reader, io, previous);
+}
+
+/// The admitted raw picker samples without discarding same-size observations.
+/// Here .idle means geometry is unavailable; .resized carries any known size.
+pub fn waitOwnedPickerViewport(reader: *Io.Reader, io: Io) ComposerWait {
+    return waitOwnedViewport(reader, io, null);
+}
+
+/// Neither the bounded poll nor the geometry query consumes input or installs
+/// a signal handler. Call only between complete units in an owned raw view.
+fn waitOwnedViewport(reader: *Io.Reader, io: Io, previous: ?Viewport) ComposerWait {
     if (comptime !idle_composer_resize) return .use_original_read;
     if (reader.bufferedLen() != 0) return .input;
     var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -109,7 +119,7 @@ pub fn waitOwnedComposer(reader: *Io.Reader, io: Io, previous: Viewport) Compose
         return .use_original_read;
     }
     const observed = viewport(io) orelse return .idle;
-    if (observed.columns == previous.columns and observed.rows == previous.rows) return .idle;
+    if (previous) |known| if (observed.columns == known.columns and observed.rows == known.rows) return .idle;
     return .{ .resized = observed };
 }
 
