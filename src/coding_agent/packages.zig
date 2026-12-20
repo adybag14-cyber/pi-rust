@@ -1327,7 +1327,7 @@ pub fn literalSkillMember(raw: []const u8) ![]const u8 {
     return literalMarkdownPath(raw) orelse return error.InvalidPackageSkillPath;
 }
 
-fn matchMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const u8, excluded: []const []const u8) !?[]const u8 {
+fn matchMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const u8, excluded: []const []const u8, denied: []const []const u8) !?[]const u8 {
     const selector = try splitSelector(spec, skill);
     var parts = std.mem.tokenizeScalar(u8, selector.relative, '/');
     while (parts.next()) |part| try checkSelectorSegment(part);
@@ -1336,13 +1336,16 @@ fn matchMemberDeclaration(spec: []const u8, skill: bool, allow: []const []const 
     // Use the existing registry member identity, not the settings spelling,
     // so explicitly selecting an excluded member can't cause even a stat.
     if (isExcludedMember(excluded, name)) return null;
+    // The project delta is an exact subtraction, not a registry exclusion
+    // or a case/separator alias. It cannot match outside the typed lane.
+    for (denied) |path| if (eq(path, name)) return null;
     for (allow) |entry| {
         if (eq(name, literalMarkdownPath(entry) orelse continue)) return name;
     }
     return null;
 }
 
-fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, members: ?[]const []const u8, excluded: []const []const u8, hold_members: bool) ![]const Resource {
+fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, members: ?[]const []const u8, excluded: []const []const u8, denied: []const []const u8, hold_members: bool) ![]const Resource {
     const key = if (skill) "skills" else "prompts";
     var found: std.ArrayList(Resource) = .empty;
     var matched: [@max(max_skill_members, max_prompt_members)][]const u8 = undefined;
@@ -1353,7 +1356,7 @@ fn resources(a: Allocator, io: Io, base: []const u8, pi: ?Value, skill: bool, me
         declarations: for (paths.array.items) |item| {
             if (item != .string) return error.BadPackageManifest;
             if (members) |allow| {
-                const member = (try matchMemberDeclaration(item.string, skill, allow, excluded)) orelse continue;
+                const member = (try matchMemberDeclaration(item.string, skill, allow, excluded, denied)) orelse continue;
                 // Match only the exact literal already admitted by the
                 // typed policy. Repeats keep the first declaration's place.
                 for (matched[0..matched_count]) |prior| {
@@ -1390,9 +1393,15 @@ pub fn manifest(a: Allocator, io: Io, base: []const u8) !Manifest {
     return manifestFor(a, io, base, true, true);
 }
 
+pub const MemberDenials = struct {
+    skills: []const []const u8 = &.{},
+    prompts: []const []const u8 = &.{},
+};
+
 pub const MemberFilters = struct {
     skills: ?[]const []const u8 = null,
     prompts: ?[]const []const u8 = null,
+    denied: MemberDenials = .{},
 };
 
 pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, load_prompts: bool) !Manifest {
@@ -1457,6 +1466,18 @@ pub fn manifestForHeldProjectMembers(a: Allocator, io: Io, root: Io.Dir, pkg: Pa
     return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), root);
 }
 
+fn validateTypedDenials(denied: []const []const u8, typed: bool, comptime skill: bool) !void {
+    if (denied.len == 0) return;
+    if (!typed) return error.ProjectPackageDeltaRequiresTypedMembers;
+    const max = if (skill) max_skill_members else max_prompt_members;
+    const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
+    if (denied.len > max) return invalid;
+    for (denied) |name| {
+        const literal = if (skill) try literalSkillMember(name) else try literalPromptMember(name);
+        if (!eq(literal, name)) return invalid;
+    }
+}
+
 fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8, held_root: ?Io.Dir) !Manifest {
     const prompt_members = if (load_prompts) filters.prompts else null;
     if (prompt_members) |allow| {
@@ -1470,6 +1491,10 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
         if (allow.len > max_skill_members) return error.InvalidPackageSkillFilter;
         for (allow) |name| _ = try literalSkillMember(name);
     }
+    // Keep the original load flags and declared-shape checks. Do not turn
+    // an excluded typed category into an untyped scan or an early empty list.
+    if (load_prompts) try validateTypedDenials(filters.denied.prompts, prompt_members != null, false);
+    if (load_skills) try validateTypedDenials(filters.denied.skills, skill_members != null, true);
     if (held_root == null and (try Io.Dir.cwd().statFile(io, base, .{ .follow_symlinks = false })).kind != .directory)
         return error.PackageNotDirectory;
     var name = std.fs.path.basename(base);
@@ -1493,8 +1518,8 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
     }
     return .{
         .name = name,
-        .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts, held_root != null) else &.{},
-        .skills = if (load_skills) try resources(a, io, base, pi, true, skill_members, excluded_skills, held_root != null) else &.{},
+        .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts, filters.denied.prompts, held_root != null) else &.{},
+        .skills = if (load_skills) try resources(a, io, base, pi, true, skill_members, excluded_skills, filters.denied.skills, held_root != null) else &.{},
     };
 }
 

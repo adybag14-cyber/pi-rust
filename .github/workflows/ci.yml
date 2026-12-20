@@ -187,6 +187,7 @@ jobs:
             --test-filter 'project relative member keys use only literal CWD and ordinary portable segments' \
             --test-filter 'captured exact personal Markdown needs no relative profile base' \
             --test-filter 'typed registered Markdown probes and opens each exact declared member once' \
+            --test-filter 'trusted autoload-false package delta only subtracts retained typed personal Markdown before probes' \
             --test-filter 'configured resource precedence requires explicit foreground selection' \
             --test-filter 'configured local resource precedence is coherent across startup and transactional reload' \
             --test-filter 'trusted project resource reload consumes one settings generation or keeps the last good snapshot' \
