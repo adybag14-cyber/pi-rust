@@ -21,9 +21,15 @@ pub fn terminalAppearance(hint: ?[]const u8) Appearance {
     const raw = hint orelse return .dark;
     const start = if (std.mem.lastIndexOfScalar(u8, raw, ';')) |last| last + 1 else 0;
     const bg = std.mem.trim(u8, raw[start..], " \t\r\n");
-    if (bg.len == 0 or bg.len > 2) return .dark;
+    if (bg.len == 0 or bg.len > 3) return .dark;
     for (bg) |digit| if (!std.ascii.isDigit(digit)) return .dark;
     const index = std.fmt.parseInt(u8, bg, 10) catch return .dark;
+    if (bg.len == 3) {
+        if (index < 232) return .dark;
+        // Match the xterm grayscale ramp used by color_depth.paletteIndex.
+        const intensity: u8 = 8 + 10 * (index - 232);
+        return if (intensity >= 128) .light else .dark;
+    }
     return if (index == 7 or (index >= 9 and index <= 15)) .light else .dark;
 }
 
@@ -365,6 +371,14 @@ test "theme appearance follows only a valid ANSI background hint" {
     for ([_][]const u8{ "", "0;", "15;0", "15;6", "15;8", "0;16", "0;42", "0;default", "0;-7", "0;0x7", "0;007", "0;\x1b[7m" }) |hint|
         try t.expectEqual(Appearance.dark, terminalAppearance(hint));
     try t.expectEqual(Appearance.dark, terminalAppearance(null));
+}
+
+test "theme appearance handles canonical xterm grayscale without guessing other indices" {
+    const t = std.testing;
+    for ([_][]const u8{ "0;232", "0;243", "0;231", "0;256", "0;0244", "0;24x" }) |hint|
+        try t.expectEqual(Appearance.dark, terminalAppearance(hint));
+    for ([_][]const u8{ "0;244", "0;255", "244", "0; 244 " }) |hint|
+        try t.expectEqual(Appearance.light, terminalAppearance(hint));
 }
 
 test "system and paired themes resolve without changing named palettes or failed selections" {

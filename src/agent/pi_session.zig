@@ -148,7 +148,7 @@ fn record(context: *Context, session: *const Session, branch: []const Row, start
         const edit = if (editable) edits.get(row.id) else null;
         entry.* = .{
             .id = try a.dupe(u8, row.id),
-            .kind = try a.dupe(u8, row.kind),
+            .kind = if (eq(row.kind, "message")) "message" else try a.dupe(u8, row.kind),
             .source_index = index.get(row.id).?,
             .edit_id = if (edit) |e| try a.dupe(u8, e.id) else null,
             .message_index = if (projected) next else null,
@@ -510,4 +510,47 @@ test "v1 migration counts the header and v2 hookMessage is text, never executabl
     try std.testing.expectError(error.InvalidCompaction, project(gpa, v2 ++ "\n" ++
         \\{"type":"compaction","id":"b","parentId":"a","firstKeptEntryId":"missing","summary":"x"}
     ));
+}
+
+test "Pi provenance shares canonical message kinds and owns other retained kinds" {
+    const gpa = std.testing.allocator;
+    const data =
+        \\{"type":"session","version":3,"id":"owned-provenance","cwd":"."}
+        \\{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"original"}}
+        \\{"type":"message","id":"sibling","parentId":"first","message":{"role":"assistant","content":"not selected"}}
+        \\{"type":"message","id":"second","parentId":"first","message":{"role":"assistant","content":"kept"}}
+        \\{"type":"label","id":"label-record","parentId":"second","targetId":"second","label":"reviewed"}
+        \\{"type":"context_edit","id":"edit","parentId":"label-record","targetId":"first","replacement":{"content":"revised"}}
+    ;
+    const raw = try gpa.dupe(u8, data);
+    defer gpa.free(raw);
+    var ctx: Context = undefined;
+    var sess = try explain(gpa, raw, "edit", &ctx);
+    defer sess.deinit();
+    defer ctx.deinit();
+    @memset(raw, 0);
+
+    try std.testing.expectEqualStrings("edit", ctx.selected_leaf.?);
+    const entries = ctx.entries;
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    for (entries, [_][]const u8{ "first", "second", "label-record", "edit" }, [_]usize{ 0, 2, 3, 4 }) |entry, id, source_index| {
+        try std.testing.expectEqualStrings(id, entry.id);
+        try std.testing.expectEqual(source_index, entry.source_index);
+    }
+    try std.testing.expectEqualStrings("message", entries[0].kind);
+    try std.testing.expectEqualStrings("message", entries[1].kind);
+    try std.testing.expect(entries[0].kind.ptr == entries[1].kind.ptr);
+    try std.testing.expectEqualStrings("label", entries[2].kind);
+    try std.testing.expectEqualStrings("context_edit", entries[3].kind);
+    try std.testing.expectEqualStrings("edit", entries[0].edit_id.?);
+    for (entries[1..]) |entry| try std.testing.expect(entry.edit_id == null);
+    try std.testing.expectEqual(@as(?usize, 0), entries[0].message_index);
+    try std.testing.expectEqual(@as(?usize, 1), entries[1].message_index);
+    try std.testing.expect(entries[2].message_index == null and entries[3].message_index == null);
+
+    try std.testing.expectEqual(@as(usize, 2), sess.entries.items.len);
+    try std.testing.expectEqualStrings("first", sess.entries.items[0].id);
+    try std.testing.expectEqualStrings("revised", sess.entries.items[0].content);
+    try std.testing.expectEqualStrings("second", sess.entries.items[1].id);
+    try std.testing.expectEqualStrings("kept", sess.entries.items[1].content);
 }
