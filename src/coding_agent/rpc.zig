@@ -166,6 +166,38 @@ const visible_fork_max_rows: usize = 256;
 const visible_fork_max_bytes: usize = 64 * 1024;
 const visible_fork_max_scanned_text: usize = 256 * 1024;
 
+const visible_stored_fork_max_physical_rows: usize = 4096;
+
+/// The explicit stored view only filters the public native fork candidates.
+/// Walk the already loaded physical records, never resolve another branch.
+fn visibleStoredForkMessages(arena: Allocator, sess: *const session.Session) ![]session.Session.ForkMessage {
+    if (sess.entries.items.len > visible_stored_fork_max_physical_rows) return error.VisibleForkProjectionTooLarge;
+
+    const ForkMessage = session.Session.ForkMessage;
+    var rows: std.ArrayList(ForkMessage) = .empty;
+    errdefer rows.deinit(arena);
+    var remaining = visible_fork_max_bytes;
+    var inspect_remaining = visible_fork_max_scanned_text;
+    for (sess.entries.items) |*entry| {
+        if (entry.kind != .message or !entry.canForkBefore() or entry.content.len == 0 or entry.context_reset or
+            entry.is_error or entry.terminalDiagnostic() or entry.tool_call_id != null or
+            entry.tool_calls_json != null or entry.tool_name != null) continue;
+
+        // Charge potentially visible text before asking the same presentation
+        // predicate, including text that will turn out to be local or hidden.
+        if (entry.content.len > inspect_remaining) return error.VisibleForkProjectionTooLarge;
+        inspect_remaining -= entry.content.len;
+        if (agent.transcript.hidden(entry) != null) continue;
+
+        if (rows.items.len == visible_fork_max_rows or entry.id.len > remaining) return error.VisibleForkProjectionTooLarge;
+        remaining -= entry.id.len;
+        if (entry.content.len > remaining) return error.VisibleForkProjectionTooLarge;
+        remaining -= entry.content.len;
+        try rows.append(arena, .{ .entryId = entry.id, .text = entry.content });
+    }
+    return rows.toOwnedSlice(arena);
+}
+
 fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]session.Session.ForkMessage {
     const ForkMessage = session.Session.ForkMessage;
     var rows: std.ArrayList(ForkMessage) = .empty;
@@ -1069,6 +1101,17 @@ pub const Server = struct {
             return self.start(req, arena, command, &.{}, .{ .req = req, .exclude = exclude.bool, .model_environment = selected }, null);
         }
         if (self.queue.count() != 0 and (eq(cmd, "new_session") or eq(cmd, "set_leaf") or eq(cmd, "switch_session") or eq(cmd, "clone") or eq(cmd, "fork") or eq(cmd, "set_model") or eq(cmd, "cycle_model") or eq(cmd, "set_scoped_models") or eq(cmd, "reset_scoped_models"))) return error.PendingMessages;
+        // This view is not a target page. Bind its opt-in before borrowing
+        // the session; the existing fork views below remain unchanged.
+        if (eq(cmd, "get_fork_messages")) {
+            if (obj.object.get("forkView")) |view| {
+                if (view == .string and eq(view.string, "visible-stored")) {
+                    const format = try EntryFormat.parse(obj);
+                    if (format != .visible or obj.object.contains("forkTargetPage")) return error.InvalidForkView;
+                    return req.ok(.{ .messages = try visibleStoredForkMessages(arena, &self.store.session) });
+                }
+            }
+        }
         const sess = &self.store.session;
         if (eq(cmd, "get_commands")) {
             const commands: []const resources.Command = if (self.live.snapshot) |snap| snap.commands else &.{};

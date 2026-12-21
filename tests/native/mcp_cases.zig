@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_mcp_resource_summary_is_explicit_bounded_and_redacted", countedResources },
     .{ "test_mcp_resource_summary_rejects_duplicate_items_without_partial_stdout", duplicateResources },
     .{ "test_mcp_stateless_resource_read_requires_one_admitted_text_result", statelessResourceRead },
+    .{ "test_mcp_stateless_resource_uris_are_ordered_filtered_and_fail_closed", statelessResourceUris },
     .{ "test_mcp_redirects_remote_errors_and_unmatched_ids_fail_closed", refused },
 } ++ @import("sdk_mcp_templates.zig").cases;
 
@@ -648,6 +649,149 @@ fn resourceReadResponseRefusals(ctx: *Case) !void {
         try has(out.stderr, scenario.tag);
         for ([_][]const u8{ read_urn, "NON_OUTPUT_MARKER", "SESSION_DO_NOT_ACCEPT" }) |marker| try hide(out, marker);
         try expectResourceReadSteps(try endpoint.finish(), &expected);
+    }
+}
+
+const uri_view_first: Endpoint.Reply = .{ .body =
+    \\{"jsonrpc":"2.0","id":10,"result":{"resources":[{"uri":"urn:Fixture:zulu","name":"FIRST_URI_LABEL","description":"URI_VIEW_DESCRIPTION"},{"uri":"file:///URI_VIEW_FILE","name":"FILE_URI_LABEL"},{"uri":"https://fixture.invalid/URI_VIEW_HTTP","name":"HTTP_URI_LABEL"},{"uri":"urn:fixture:alpha","name":"SECOND_URI_LABEL"}],"nextCursor":"URI_VIEW_PAGE_TWO"}}
+};
+
+fn callResourceUris(ctx: *Case, config: []const u8, endpoint: []const u8, success: bool) !@import("process.zig").Output {
+    return ctx.pi(&.{
+        "mcp", "list", "--config", config, "--probe", "demo", "--port", try number(endpoint), "--json", "--resource-uris",
+    }, .{ .mock = false, .success = success });
+}
+
+fn resourceUriArgumentRefusals(ctx: *Case) !void {
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{});
+    defer endpoint.destroy();
+    const port = try number(base);
+    const before = [_][]const u8{ "mcp", "list", "--config", "not-opened-for-uris.json", "--probe", "demo", "--port", port };
+    for ([_]struct { flags: []const []const u8, tag: []const u8 }{
+        .{ .flags = &.{"--resource-summary"}, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{"--tool-exposure"}, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--read-resource", read_urn }, .tag = "InvalidMcpArguments" },
+        .{ .flags = &.{ "--project-config", "unopened-uri-overlay.json" }, .tag = "McpProbeDisabled" },
+        .{ .flags = &.{"--offline"}, .tag = "McpProbeDisabled" },
+    }) |scenario| {
+        for ([_]bool{ false, true }) |uri_first| {
+            const with_uris: []const []const u8 = &.{"--resource-uris"};
+            const left = if (uri_first) with_uris else scenario.flags;
+            const right = if (uri_first) scenario.flags else with_uris;
+            const args = try std.mem.concat(ctx.a, []const u8, &.{ &before, &.{"--json"}, left, right });
+            const out = try ctx.pi(args, .{ .mock = false, .success = false });
+            try eql("", out.stdout);
+            try has(out.stderr, scenario.tag);
+        }
+    }
+    for ([_][]const []const u8{
+        &.{"--resource-uris"},
+        &.{ "--json", "--resource-uris", "--resource-uris" },
+    }) |flags| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ &before, flags });
+        const out = try ctx.pi(args, .{ .mock = false, .success = false });
+        try eql("", out.stdout);
+        try has(out.stderr, "InvalidMcpArguments");
+    }
+    const no_probe = try ctx.pi(&.{
+        "mcp", "list", "--config", "not-opened-for-uris.json", "--json", "--resource-uris",
+    }, .{ .mock = false, .success = false });
+    try eql("", no_probe.stdout);
+    try has(no_probe.stderr, "InvalidMcpArguments");
+    const no_config = try ctx.pi(&.{
+        "mcp", "list", "--probe", "demo", "--port", port, "--json", "--resource-uris",
+    }, .{ .mock = false, .success = false });
+    try eql("", no_config.stdout);
+    try has(no_config.stderr, "InvalidMcpArguments");
+    try writeExposureConfig(ctx, "uri-policy-refused.json", base, ",\"exposure\":\"direct\"");
+    try writeExposureConfig(ctx, "uri-disabled-refused.json", base, ",\"enabled\":false");
+    for ([_][]const u8{ "uri-policy-refused.json", "uri-disabled-refused.json" }) |path| {
+        const out = try callResourceUris(ctx, path, base, false);
+        try eql("", out.stdout);
+        try has(out.stderr, "McpProbeNotPermitted");
+    }
+    try expect((try endpoint.finish()).len == 0);
+}
+
+fn statelessResourceUris(ctx: *Case) !void {
+    try ctx.env.put("PI_API_KEY", "RESOURCE_READ_FAKE_KEY");
+    try resourceUriArgumentRefusals(ctx);
+    var boundary: [257]u8 = undefined;
+    @memset(&boundary, 'z');
+    const prefix = "urn:fixture:";
+    @memcpy(boundary[0..prefix.len], prefix);
+    const at_limit = boundary[0..256];
+    const second = try std.mem.concat(ctx.a, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[{\"uri\":\"",
+        at_limit,
+        "\",\"name\":\"BOUNDARY_URI_LABEL\"},{\"uri\":\"",
+        &boundary,
+        "\",\"name\":\"OVERLONG_URI_LABEL\"},{\"uri\":\"urn:fixture:middle\",\"name\":\"LAST_URI_LABEL\"}]}}",
+    });
+    var endpoint: Endpoint = undefined;
+    const base = try endpoint.create(ctx, &.{ read_boot, read_notify, uri_view_first, .{ .body = second } });
+    defer endpoint.destroy();
+    try request(ctx, "uri-view.json", base);
+    const out = try callResourceUris(ctx, "uri-view.json", base, true);
+    try eql("", out.stderr);
+    try eql(try std.mem.concat(ctx.a, u8, &.{
+        "{\"uris\":[\"urn:Fixture:zulu\",\"urn:fixture:alpha\",\"",
+        at_limit,
+        "\",\"urn:fixture:middle\"]}\n",
+    }), out.stdout);
+    for ([_][]const u8{
+        "URI_VIEW_DESCRIPTION",
+        "URI_VIEW_FILE",
+        "URI_VIEW_HTTP",
+        "URI_VIEW_PAGE_TWO",
+        "FIRST_URI_LABEL",
+        "BOUNDARY_URI_LABEL",
+        &boundary,
+        base,
+        "RESOURCE_READ_FAKE_KEY",
+    }) |marker| try hide(out, marker);
+    const receipts = try endpoint.finish();
+    const expected = read_steps ++ [_]ResourceReadStep{read_page_two};
+    try expectResourceReadSteps(receipts, &expected);
+    try eql("URI_VIEW_PAGE_TWO", try text(try field(receipts[3].body, "params"), "cursor"));
+    try resourceUriEmptyAndLateRefusals(ctx, &expected);
+}
+
+fn resourceUriEmptyAndLateRefusals(ctx: *Case, expected: []const ResourceReadStep) !void {
+    {
+        var endpoint: Endpoint = undefined;
+        const base = try endpoint.create(ctx, &.{
+            .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}" },
+            read_notify,
+        });
+        defer endpoint.destroy();
+        try request(ctx, "uri-view-empty.json", base);
+        const out = try callResourceUris(ctx, "uri-view-empty.json", base, true);
+        try eql("", out.stderr);
+        try eql("{\"uris\":[]}\n", out.stdout);
+        try expectResourceReadSteps(try endpoint.finish(), read_steps[0..2]);
+    }
+
+    const repeated_unsupported = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[{\"uri\":\"file:///URI_VIEW_FILE\",\"name\":\"DUPLICATE_LABEL\"}]}}";
+    const replayed_cursor = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[],\"nextCursor\":\"URI_VIEW_PAGE_TWO\"}}";
+    const empty_page = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"resources\":[]}}";
+    for ([_]struct { reply: Endpoint.Reply, tag: []const u8 }{
+        .{ .reply = .{ .body = repeated_unsupported }, .tag = "DuplicateMcpResource" },
+        .{ .reply = .{ .body = replayed_cursor }, .tag = "InvalidMcpCursor" },
+        .{ .reply = .{ .extra_headers = "Mcp-Session-Id: URI_VIEW_SESSION\r\n", .body = empty_page }, .tag = "McpResourceSessionNotPermitted" },
+    }, 0..) |scenario, index| {
+        var endpoint: Endpoint = undefined;
+        const base = try endpoint.create(ctx, &.{ read_boot, read_notify, uri_view_first, scenario.reply });
+        defer endpoint.destroy();
+        const path = try std.fmt.allocPrint(ctx.a, "uri-view-late-{d}.json", .{index});
+        try request(ctx, path, base);
+        const out = try callResourceUris(ctx, path, base, false);
+        try eql("", out.stdout);
+        try has(out.stderr, scenario.tag);
+        try hide(out, "urn:Fixture:zulu");
+        try hide(out, "URI_VIEW_SESSION");
+        try expectResourceReadSteps(try endpoint.finish(), expected);
     }
 }
 

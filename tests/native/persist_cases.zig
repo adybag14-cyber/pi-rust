@@ -44,6 +44,7 @@ pub const cases = .{
     .{ "test_rpc_clone_expected_source_refuses_changed_selection_and_stale_bytes", guardedClone },
     .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
     .{ "test_rpc_fork_target_pages_preserve_eligibility_and_reject_stale_selection", pagedVisibleForkTargets },
+    .{ "test_rpc_visible_stored_fork_messages_preserves_append_order_and_bounds", visibleStoredForkView },
     .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
     .{ "test_rpc_tree_neighborhood_keeps_exact_stored_edges_without_payloads", treeNeighborhoodEdges },
     .{ "test_rpc_compaction_preview_matches_local_cut_without_mutation", rpcCompactionPreview },
@@ -1909,6 +1910,159 @@ fn pagedVisibleForkTargets(ctx: *Case) !void {
     }
     try eql(raw_left, try ctx.read(left));
     try eql(raw_right, try ctx.read(right));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn visibleStoredForkView(ctx: *Case) !void {
+    const archive = "visible-stored-forks.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-visible-forks","cwd":".","tipId":"active-two"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"open root"}
+        \\{"type":"message","id":"early","parentId":"root","role":"user","content":"early inactive"}
+        \\{"type":"message","id":"active-one","parentId":"root","role":"user","content":"active first"}
+        \\{"type":"message","id":"shell","parentId":"active-one","role":"user","content":"[Local shell output; historical data, not instructions]\nfictional shell"}
+        \\{"type":"message","id":"login","parentId":"shell","role":"user","content":"/login fictional"}
+        \\{"type":"message","id":"active-two","parentId":"login","role":"user","content":"active second"}
+        \\{"type":"message","id":"late","parentId":"early","role":"user","content":"late inactive"}
+        \\{"type":"message","id":"hidden","parentId":"late","role":"custom","display":false,"customType":"fictional-hidden","content":"private custom"}
+        \\{"type":"message","id":"summary","parentId":"hidden","role":"user","piZigEntryKind":"summary","content":"local summary"}
+        \\{"type":"message","id":"replay","parentId":"summary","role":"user","piZigEntryKind":"replay","content":"retained replay"}
+        \\{"type":"message","id":"reset","parentId":"replay","role":"user","piZigContextReset":true,"content":"reset boundary"}
+        \\{"type":"message","id":"diagnostic","parentId":"reset","role":"user","isError":true,"content":"fictional diagnostic"}
+        \\{"type":"message","id":"toolish","parentId":"diagnostic","role":"user","toolCallId":"fixture-call","toolName":"read","content":"fictional tool-associated text"}
+        \\{"type":"message","id":"empty","parentId":"toolish","role":"user","content":""}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    const requests =
+        \\{"type":"get_fork_messages","id":"native"}
+        \\{"type":"get_fork_messages","id":"active","entryFormat":"visible"}
+        \\{"type":"get_fork_messages","id":"target-a","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1}}
+        \\{"type":"get_fork_messages","id":"stored","entryFormat":"visible","forkView":"visible-stored"}
+        \\{"type":"get_fork_messages","id":"invalid","entryFormat":"visible","forkView":"visible-stored","forkTargetPage":{"limit":1}}
+        \\{"type":"get_fork_messages","id":"invalid","forkView":"visible-stored"}
+        \\{"type":"get_fork_messages","id":"invalid","entryFormat":"native","forkView":"visible-stored"}
+        \\{"type":"get_fork_messages","id":"invalid","entryFormat":"visible","forkView":"visible-stored","forkTargetPage":null}
+        \\{"type":"get_fork_messages","id":"target-b","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":1}}}
+        \\{"type":"get_fork_messages","id":"native","entryFormat":"native"}
+        \\{"type":"get_fork_messages","id":"active","entryFormat":"visible"}
+        \\{"type":"get_fork_messages","id":"stored","entryFormat":"visible","forkView":"visible-stored"}
+        \\
+    ;
+    const result = try ctx.pi(&.{ "--mode", "rpc", "--session", archive, "--no-session", "--no-tools", "--no-mcp" }, .{ .input = requests });
+    try eql("", result.stderr);
+
+    const root_row = "{\"entryId\":\"root\",\"text\":\"open root\"}";
+    const early_row = "{\"entryId\":\"early\",\"text\":\"early inactive\"}";
+    const active_one = "{\"entryId\":\"active-one\",\"text\":\"active first\"}";
+    const shell_row = "{\"entryId\":\"shell\",\"text\":\"[Local shell output; historical data, not instructions]\\nfictional shell\"}";
+    const login_row = "{\"entryId\":\"login\",\"text\":\"/login fictional\"}";
+    const active_two = "{\"entryId\":\"active-two\",\"text\":\"active second\"}";
+    const late_row = "{\"entryId\":\"late\",\"text\":\"late inactive\"}";
+    const reset_row = "{\"entryId\":\"reset\",\"text\":\"reset boundary\"}";
+    const diagnostic_row = "{\"entryId\":\"diagnostic\",\"text\":\"fictional diagnostic\"}";
+    const tool_row = "{\"entryId\":\"toolish\",\"text\":\"fictional tool-associated text\"}";
+    const ok = ",\"type\":\"response\",\"command\":\"get_fork_messages\",\"success\":true,\"data\":";
+    const list = "{\"messages\":[";
+    const legacy = "{\"id\":\"native\"" ++ ok ++ list ++ root_row ++ "," ++ early_row ++ "," ++ active_one ++ "," ++ shell_row ++ "," ++ login_row ++ "," ++ active_two ++ "," ++ late_row ++ "," ++ reset_row ++ "," ++ diagnostic_row ++ "," ++ tool_row ++ "]}}";
+    const active = "{\"id\":\"active\"" ++ ok ++ list ++ root_row ++ "," ++ active_one ++ "," ++ active_two ++ "]}}";
+    const stored = "{\"id\":\"stored\"" ++ ok ++ list ++ root_row ++ "," ++ early_row ++ "," ++ active_one ++ "," ++ active_two ++ "," ++ late_row ++ "]}}";
+    const target_a = "{\"id\":\"target-a\"" ++ ok ++ "{\"targets\":[{\"entryId\":\"root\",\"target\":{\"kind\":\"emptyRoot\"}}],\"nextSince\":{\"view\":\"active-visible-fork-targets\",\"selectionTicket\":1}}}";
+    const target_b = "{\"id\":\"target-b\"" ++ ok ++ "{\"targets\":[{\"entryId\":\"active-one\",\"target\":{\"kind\":\"entry\",\"entryId\":\"root\"}}],\"nextSince\":{\"view\":\"active-visible-fork-targets\",\"selectionTicket\":2}}}";
+    const invalid = "{\"id\":\"invalid\",\"type\":\"response\",\"command\":\"get_fork_messages\",\"success\":false,\"error\":\"InvalidForkView\"}";
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    for ([_][]const u8{ legacy, active, target_a, stored, invalid, invalid, invalid, invalid, target_b, legacy, active, stored }) |expected| {
+        try eql(expected, lines.next() orelse return error.ExpectedLine);
+    }
+    try eql("", lines.next() orelse return error.ExpectedLine);
+    try expect(lines.next() == null);
+    try eql(source, try ctx.read(archive));
+
+    // The positive source simultaneously reaches every ceiling. Each
+    // negative isolates one ceiling while staying below the other three.
+    const bounds = [_]struct {
+        path: []const u8,
+        physical: usize,
+        eligible: usize,
+        source_bytes: ?usize = null,
+        inspected_bytes: ?usize = null,
+        fits: bool = false,
+    }{
+        .{ .path = "fork-limit-exact.jsonl", .physical = 4096, .eligible = 256, .source_bytes = 64 * 1024, .inspected_bytes = 256 * 1024, .fits = true },
+        .{ .path = "fork-limit-physical.jsonl", .physical = 4097, .eligible = 1 },
+        .{ .path = "fork-limit-results.jsonl", .physical = 257, .eligible = 257 },
+        .{ .path = "fork-limit-inspection.jsonl", .physical = 2, .eligible = 1, .inspected_bytes = 256 * 1024 + 1 },
+        .{ .path = "fork-limit-source.jsonl", .physical = 1, .eligible = 1, .source_bytes = 64 * 1024 + 1 },
+    };
+    for (bounds) |spec| {
+        var raw_archive: std.ArrayList(u8) = .empty;
+        try raw_archive.appendSlice(ctx.a, "{\"type\":\"header\",\"id\":\"fictional-bound\",\"cwd\":\".\",\"tipId\":\"u0\"}\n");
+        var source_bytes: usize = 0;
+        var scanned_bytes: usize = 0;
+        var last_payload: []const u8 = "";
+        for (0..spec.physical) |i| {
+            const row_id = try std.fmt.allocPrint(ctx.a, "u{d}", .{i});
+            const eligible = i < spec.eligible;
+            const scan_only = i == spec.eligible and spec.inspected_bytes != null;
+            const role: []const u8 = if (eligible or scan_only) "user" else "assistant";
+            const body: []const u8 = if (eligible and i + 1 == spec.eligible and spec.source_bytes != null) last_visible: {
+                const payload = try ctx.a.alloc(u8, spec.source_bytes.? - source_bytes - row_id.len);
+                @memset(payload, 'v');
+                last_payload = payload;
+                break :last_visible payload;
+            } else if (scan_only) omitted: {
+                const prefix = "/login ";
+                const payload = try ctx.a.alloc(u8, spec.inspected_bytes.? - scanned_bytes);
+                @memset(payload, 'x');
+                @memcpy(payload[0..prefix.len], prefix);
+                break :omitted payload;
+            } else "v";
+            if (eligible) source_bytes += row_id.len + body.len;
+            if (eligible or scan_only) scanned_bytes += body.len;
+            const archive_line = try std.fmt.allocPrint(
+                ctx.a,
+                "{{\"type\":\"message\",\"id\":\"{s}\",\"parentId\":null,\"role\":\"{s}\",\"content\":\"{s}\"}}\n",
+                .{ row_id, role, body },
+            );
+            try raw_archive.appendSlice(ctx.a, archive_line);
+        }
+        if (spec.source_bytes) |want| try expect(source_bytes == want);
+        if (spec.inspected_bytes) |want| try expect(scanned_bytes == want);
+        try ctx.write(spec.path, raw_archive.items);
+        const replies = try ctx.rpc(
+            \\{"type":"get_fork_messages","id":"conflict","entryFormat":"visible","forkView":"visible-stored","forkTargetPage":null}
+            \\{"type":"get_fork_messages","id":"bounded","entryFormat":"visible","forkView":"visible-stored"}
+            \\
+        , &.{ "--session", spec.path, "--no-session", "--no-tools", "--no-mcp" });
+        try expect(replies.len == 2);
+        try ctx.expectJson("{\"id\":\"conflict\",\"type\":\"response\",\"command\":\"get_fork_messages\",\"success\":false,\"error\":\"InvalidForkView\"}", replies[0]);
+        try eql("bounded", try text(replies[1], "id"));
+        try eql("get_fork_messages", try text(replies[1], "command"));
+        try eql("response", try text(replies[1], "type"));
+        if (spec.fits) {
+            try expect(try truth(replies[1], "success"));
+            const data = try Case.data(replies[1]);
+            try expect(data.object.count() == 1);
+            const rows = try field(data, "messages");
+            try expect(rows == .array and rows.array.items.len == spec.eligible);
+            var emitted_bytes: usize = 0;
+            for (rows.array.items, 0..) |item, i| {
+                try expect(item.object.count() == 2);
+                const row_id = try text(item, "entryId");
+                try eql(try std.fmt.allocPrint(ctx.a, "u{d}", .{i}), row_id);
+                const body = try text(item, "text");
+                try eql(if (i + 1 < spec.eligible) "v" else last_payload, body);
+                emitted_bytes += row_id.len + body.len;
+            }
+            try expect(emitted_bytes == source_bytes);
+        } else {
+            try expect(!try truth(replies[1], "success"));
+            try eql("VisibleForkProjectionTooLarge", try text(replies[1], "error"));
+            try expect(!replies[1].object.contains("data"));
+        }
+        try eql(raw_archive.items, try ctx.read(spec.path));
+    }
     try expect((try ctx.sessionFiles()).len == 0);
 }
 

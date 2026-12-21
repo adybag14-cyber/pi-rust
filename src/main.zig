@@ -1452,6 +1452,11 @@ fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void 
     }
 }
 
+fn packageUsageError(cmd: []const u8, err: anyerror) anyerror {
+    if (coding.packages.commandUsage(cmd)) |help| std.debug.print("Usage: {s}\n", .{help.usage});
+    return err;
+}
+
 fn runPackageCommand(
     gpa: std.mem.Allocator,
     io: Io,
@@ -1461,7 +1466,7 @@ fn runPackageCommand(
     cmd_args: []const []const u8,
 ) !void {
     if (std.mem.eql(u8, cmd, "config")) {
-        const choice = try coding.packages.configOptions(cmd_args);
+        const choice = coding.packages.configOptions(cmd_args) catch |err| return packageUsageError(cmd, err);
         const cwd = try std.process.currentPathAlloc(io, arena);
         const registry = if (choice.local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
         if (choice.inspect) |name| {
@@ -1497,17 +1502,23 @@ fn runPackageCommand(
         }
         return;
     }
-    const cwd = try std.process.currentPathAlloc(io, arena);
     var local = false;
     var source: ?[]const u8 = null;
     for (cmd_args) |arg| {
         if (std.mem.eql(u8, arg, "--local") or std.mem.eql(u8, arg, "-l")) {
             local = true;
         } else {
-            if (source != null or std.mem.startsWith(u8, arg, "-")) return error.InvalidPackageArguments;
+            if (source != null or std.mem.startsWith(u8, arg, "-")) return packageUsageError(cmd, error.InvalidPackageArguments);
             source = arg;
         }
     }
+    if (source == null) {
+        if (std.mem.eql(u8, cmd, "install")) return packageUsageError(cmd, error.MissingPackagePath);
+        if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall"))
+            return packageUsageError(cmd, error.MissingPackageName);
+    } else if (std.mem.eql(u8, cmd, "list")) return packageUsageError(cmd, error.InvalidPackageArguments);
+
+    const cwd = try std.process.currentPathAlloc(io, arena);
     const agent_dir = if (local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
     if (std.mem.eql(u8, cmd, "update")) {
         const count = try coding.packages.verify(gpa, io, agent_dir, source);
@@ -1515,12 +1526,11 @@ fn runPackageCommand(
         return;
     }
     if (std.mem.eql(u8, cmd, "install")) {
-        var installed = try coding.packages.install(gpa, io, agent_dir, source orelse return error.MissingPackagePath, cwd);
+        var installed = try coding.packages.install(gpa, io, agent_dir, source.?, cwd);
         defer installed.deinit(gpa);
         const msg = try std.fmt.allocPrint(arena, "Installed package {s} -> {s}", .{ installed.name, installed.path });
         try tui.render.printLine(io, msg);
     } else if (std.mem.eql(u8, cmd, "list")) {
-        if (source != null) return error.InvalidPackageArguments;
         const packages = try coding.packages.list(gpa, io, agent_dir);
         defer {
             for (packages) |*p| {
@@ -1538,7 +1548,7 @@ fn runPackageCommand(
             }
         }
     } else if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall")) {
-        if (try coding.packages.remove(gpa, io, agent_dir, source orelse return error.MissingPackageName)) {
+        if (try coding.packages.remove(gpa, io, agent_dir, source.?)) {
             try tui.render.printLine(io, "Removed.");
         } else {
             return error.PackageNotFound;
