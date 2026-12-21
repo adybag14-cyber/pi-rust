@@ -2511,6 +2511,15 @@ pub const AgentSession = struct {
         return self.queue.takeFrontTextDraft(allocator, kind);
     }
 
+    /// Use the preview revision for this lane of this same live session.
+    /// Pending changes in either lane can make it stale; a saturated
+    /// revision is unusable. This is not an owner or lifetime token.
+    /// A fresh empty lane returns null. Free any returned text with allocator.
+    pub fn takeFrontPendingTextDraftAtRevision(self: *AgentSession, allocator: Allocator, kind: QueueKind, reviewed_revision: u64) !?[]u8 {
+        if (self.running) return error.AgentBusy;
+        return self.queue.takeFrontTextDraftAtRevision(allocator, kind, reviewed_revision);
+    }
+
     pub fn abort(self: *AgentSession) bool {
         return self.queue.abort();
     }
@@ -5790,6 +5799,101 @@ test "SDK takes only the idle plaintext head and refuses to bypass an attachment
     try t.expect(live.store.path == null);
 }
 
+test "SDK checked head take notifies once on commit and not on refusal or empty" {
+    const t = std.testing;
+    const a = t.allocator;
+    const CheckedHeadNoticeTrace = struct {
+        owner: *AgentSession,
+        expected_revision: u64,
+        notices: usize = 0,
+        failure: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, snapshot: PendingQueueText) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            trace.notices += 1;
+            trace.verify(snapshot) catch |err| {
+                if (trace.failure == null) trace.failure = err;
+            };
+        }
+
+        fn verify(trace: *@This(), snapshot: PendingQueueText) !void {
+            try t.expectEqual(@as(usize, 1), trace.notices);
+            try t.expectEqual(@as(usize, 0), snapshot.steering.len);
+            try t.expectEqual(@as(usize, 2), snapshot.follow_up.len);
+            try t.expectEqualStrings("kept follow-up one", snapshot.follow_up[0]);
+            try t.expectEqualStrings("kept follow-up two", snapshot.follow_up[1]);
+
+            // This read locks the same Inbox and sees the committed removal.
+            const inventory = trace.owner.inspectPendingQueue(null).?;
+            try t.expectEqual(trace.expected_revision, inventory.revision);
+            try t.expectEqual(@as(usize, 0), inventory.steering.text_only);
+            try t.expectEqual(@as(usize, 2), inventory.follow_up.text_only);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var checked_head_copy: ?[]u8 = null;
+    defer if (checked_head_copy) |text_copy| a.free(text_copy);
+    {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "checked-head-notice-fixture" });
+        defer live.deinit();
+        try live.queue.push(.steer, "owned checked head", false);
+        try live.queue.push(.followUp, "kept follow-up one", false);
+        const earlier = try live.previewPendingLane(.steer, 1);
+        // A real mutation of the other lane invalidates the Inbox-wide review.
+        try live.queue.push(.followUp, "kept follow-up two", false);
+        const reviewed = try live.previewPendingLane(.steer, 1);
+        try t.expectEqual(@as(usize, 1), reviewed.count);
+        try t.expect(earlier.revision != reviewed.revision);
+        const queue_before = live.inspectPendingQueue(null).?;
+        const steering_mode = live.queueMode(.steer);
+        const follow_mode = live.queueMode(.followUp);
+        try t.expectEqual(reviewed.revision, queue_before.revision);
+        var trace: CheckedHeadNoticeTrace = .{ .owner = &live, .expected_revision = reviewed.revision + 1 };
+        try live.subscribePendingQueue(.{ .context = &trace, .receive = CheckedHeadNoticeTrace.receive });
+
+        var forbidden_copy = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const no_copy_allocator = forbidden_copy.allocator();
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, earlier.revision));
+        }
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, earlier.revision));
+        }
+        try t.expectError(error.StaleQueueRevision, live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, earlier.revision));
+        var copy_fault = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.OutOfMemory, live.takeFrontPendingTextDraftAtRevision(copy_fault.allocator(), .steer, reviewed.revision));
+        try t.expect(copy_fault.has_induced_failure);
+        try t.expectEqual(@as(usize, 0), trace.notices);
+        try t.expectEqualDeep(queue_before, live.inspectPendingQueue(null).?);
+
+        checked_head_copy = (try live.takeFrontPendingTextDraftAtRevision(a, .steer, reviewed.revision)) orelse return error.MissingCheckedHeadNoticeDraft;
+        if (trace.failure) |err| return err;
+        try t.expectEqual(@as(usize, 1), trace.notices);
+        const queue_after = live.inspectPendingQueue(null).?;
+        try t.expectEqual(reviewed.revision + 1, queue_after.revision);
+        try t.expectEqualDeep(queue_before.follow_up, queue_after.follow_up);
+        try t.expectEqual(steering_mode, live.queueMode(.steer));
+        try t.expectEqual(follow_mode, live.queueMode(.followUp));
+
+        const empty = try live.previewPendingLane(.steer, 1);
+        try t.expectEqual(@as(usize, 0), empty.count);
+        try t.expectEqual(queue_after.revision, empty.revision);
+        try t.expect(try live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, empty.revision) == null);
+        try t.expect(!forbidden_copy.has_induced_failure);
+        try t.expectEqual(@as(usize, 1), trace.notices);
+        try t.expectEqualDeep(queue_after, live.inspectPendingQueue(null).?);
+        try t.expect(try live.unsubscribePendingQueue());
+        try t.expect(live.store.path == null and mock.index == 0);
+    }
+    try t.expectEqualStrings("owned checked head", checked_head_copy.?);
+}
+
 test "SDK queue inventory reports lane and attachment counts without taking drafts" {
     const t = std.testing;
     const Fixture = struct {
@@ -5923,6 +6027,90 @@ test "SDK pending lane kinds explain the idle attachment-head refusal without ta
     try t.expectEqual(@as(?QueueDraftKind, .text_with_attachments), other.kinds[0]);
     try t.expectEqual(@as(?QueueDraftKind, .text_only), while_running.kinds[0]);
     try t.expect(live.store.path == null and mock.index == 0);
+}
+
+test "SDK reviewed pending text take rejects stale and busy heads and returns independently owned text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const copy = blk: {
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "reviewed-head-fixture",
+            .allow_images = true,
+        });
+        defer live.deinit();
+        var forbidden = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const no_copy = forbidden.allocator();
+        const empty = try live.previewPendingLane(.steer, 1);
+        try t.expect(try live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, empty.revision) == null);
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try live.steer("first reviewed head");
+            try live.followUp("unchanged other lane");
+        }
+        const reviewed = try live.previewPendingLane(.steer, 1);
+        const old_head = (try live.takeFrontPendingTextDraft(a, .steer)) orelse return error.MissingOldReviewedHead;
+        defer a.free(old_head);
+        try t.expectEqualStrings("first reviewed head", old_head);
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try live.steer("owned replacement head");
+            try t.expect(!live.running and live.queue.busy());
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, reviewed.revision));
+        }
+        const replacement = try live.previewPendingLane(.steer, 1);
+        try t.expectEqualDeep(reviewed.kinds, replacement.kinds);
+        try t.expectEqual(reviewed.count, replacement.count);
+        try t.expectEqual(reviewed.revision + 2, replacement.revision);
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expect(!live.queue.busy());
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, reviewed.revision));
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, replacement.revision));
+        }
+        try t.expectError(error.StaleQueueRevision, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, reviewed.revision));
+        try t.expect(!forbidden.has_induced_failure);
+
+        const before = live.inspectPendingQueue(null).?;
+        var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.OutOfMemory, live.takeFrontPendingTextDraftAtRevision(failing.allocator(), .steer, replacement.revision));
+        try t.expect(failing.has_induced_failure);
+        try t.expectEqualDeep(before, live.inspectPendingQueue(null).?);
+        const owned = (try live.takeFrontPendingTextDraftAtRevision(a, .steer, replacement.revision)) orelse return error.MissingReplacementHead;
+        errdefer a.free(owned);
+        try t.expectEqualStrings("owned replacement head", owned);
+        const drained = try live.previewPendingLane(.steer, 1);
+        try t.expectEqual(replacement.revision + 1, drained.revision);
+        try t.expectEqual(@as(usize, 0), drained.count);
+        try t.expect(try live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, drained.revision) == null);
+
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try live.queueInput(.steer, .{ .images = &.{"GIF89a0000"} });
+            try live.steer("not skipped");
+        }
+        const attached = try live.previewPendingLane(.steer, 2);
+        try t.expectEqual(@as(?QueueDraftKind, .attachment_only), attached.kinds[0]);
+        try t.expectEqual(@as(?QueueDraftKind, .text_only), attached.kinds[1]);
+        try t.expectError(error.PendingDraftHasAttachments, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, attached.revision));
+        try t.expectEqualDeep(attached, try live.previewPendingLane(.steer, 2));
+        try t.expect(!forbidden.has_induced_failure);
+        var remaining = try live.getQueue(a);
+        defer remaining.deinit();
+        try t.expectEqual(@as(usize, 1), remaining.follow_up.len);
+        try t.expectEqualStrings("unchanged other lane", remaining.follow_up[0]);
+        try t.expect(live.store.path == null and mock.index == 0);
+        break :blk owned;
+    };
+    defer a.free(copy);
+    try t.expectEqualStrings("owned replacement head", copy);
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK uses copied tier rates and reports opt-in retry facts" {
