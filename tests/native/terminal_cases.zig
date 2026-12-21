@@ -126,6 +126,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
     .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
+    .{ "test_fullscreen_saved_named_filter_excludes_ecmascript_blank_archive_titles", resumeNamedUnicodeBlank },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
     .{ "test_fullscreen_prompt_recall_survives_failed_session_navigation", recallSurvivesFailedNavigation },
 };
@@ -2012,6 +2013,103 @@ const Snapshot = struct {
         }
     }
 };
+
+fn resumeNamedUnicodeBlank(ctx: *Case) !void {
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const active = "unicode-named-active.jsonl";
+        const Record = struct { path: []const u8, id: []const u8, title: []const u8, stamp: i64 };
+
+        fn archive(c: *Case, id: []const u8, title: []const u8) ![]const u8 {
+            const header = try std.json.Stringify.valueAlloc(c.a, .{
+                .type = "header",
+                .id = id,
+                .cwd = c.root,
+                .name = title,
+                .tipId = "u1",
+                .next_seq = @as(usize, 2),
+            }, .{});
+            const row = "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"role\":\"user\",\"content\":\"owned fictional seed\"}";
+            return std.fmt.allocPrint(c.a, "{s}\n{s}\n", .{ header, row });
+        }
+
+        fn drive(c: *Case, rows: []const Record, startup: bool, profile: []const u8, rest: []const Stage) ![]const u8 {
+            for (rows) |row| try c.setSeconds(row.path, row.stamp);
+            var stages: std.ArrayList(Stage) = .empty;
+            if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            try stages.append(c.a, .{
+                .wait_for = if (startup) .initial else .{ .saw = "[1/5] recent Filter:" },
+                .keys = "space-scope",
+            });
+            try stages.appendSlice(c.a, rest);
+            return checkTerm(try terminal.run(c, .{
+                .session = active,
+                .resume_mode = startup,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages.items,
+            }));
+        }
+    };
+
+    // Legacy titles are supplied directly to the fictional archives. The
+    // runtime change is only the chooser's named test, not a title rewrite.
+    const rows = [_]Fixture.Record{
+        .{ .path = "sessions/space-scope-one.jsonl", .id = "k60-named-top", .title = "ordinary named", .stamp = 1_700_000_050 },
+        .{ .path = "sessions/space-scope-two.jsonl", .id = "k60-only-nbsp", .title = "\u{a0}", .stamp = 1_700_000_040 },
+        .{ .path = "sessions/space-scope-three.jsonl", .id = "k60-named-unicode", .title = "\u{a0}ชื่อ\u{3000}", .stamp = 1_700_000_030 },
+        .{ .path = "sessions/space-scope-four.jsonl", .id = "k60-only-bom", .title = "\u{feff}", .stamp = 1_700_000_020 },
+        .{ .path = "sessions/space-scope-five.jsonl", .id = "k60-only-ideo", .title = "\u{3000}", .stamp = 1_700_000_010 },
+    };
+    const aliases = "unicode-named-aliases.json";
+    const disabled = "unicode-named-disabled.json";
+    const alias_map = "{\"app.session.toggleNamedFilter\":[\"f5\",\"f6\"]}";
+    const disabled_map = "{\"app.session.toggleNamedFilter\":[]}";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(aliases, alias_map);
+    try ctx.write(disabled, disabled_map);
+    for (rows) |row| try ctx.write(row.path, try Fixture.archive(ctx, row.id, row.title));
+    const active = try Fixture.archive(ctx, "k60-original-active", "owned original");
+    try ctx.write(Fixture.active, active);
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, rows.len), before.paths.len);
+
+    const retired = "\x0e";
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    const down = "\x1b[B";
+    for ([_]bool{ true, false }) |startup| {
+        const selected = try Fixture.drive(ctx, &rows, startup, aliases, &.{
+            .{ .wait_for = .{ .saw = "[1/5] recent Filter: space-scope" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/5] recent Filter: space-scope" }, .keys = f5 },
+            // The NBSP-only selected row disappears. The next surviving
+            // original is the nonblank Unicode title, not the first row.
+            .{ .wait_for = .{ .saw = "[2/2] recent named Filter: space-scope" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "[3/5] recent Filter: space-scope" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "[2/2] recent named Filter: space-scope" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=k60-named-unicode " }, .keys = "/quit\r" },
+        });
+        try Case.absent(selected, "session id=k60-named-top ");
+        try Case.absent(selected, "session id=k60-only-");
+
+        const unchanged = try Fixture.drive(ctx, &rows, startup, disabled, &.{
+            .{ .wait_for = .{ .saw = "[1/5] recent Filter: space-scope" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/5] recent Filter: space-scope" }, .keys = f5 ++ down },
+            .{ .wait_for = .{ .saw = "[3/5] recent Filter: space-scope" }, .keys = f6 ++ down },
+            .{ .wait_for = .{ .saw = "[4/5] recent Filter: space-scope" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[5/5] recent Filter: space-scope" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[1/5] recent Filter: space-scope" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=k60-named-top " }, .keys = "/quit\r" },
+        });
+        try Case.absent(unchanged, "named Filter:");
+        try Case.absent(unchanged, "session id=k60-named-unicode ");
+        try Case.absent(unchanged, "session id=k60-only-");
+    }
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(active, try ctx.read(Fixture.active));
+    try std.testing.expectEqualStrings(alias_map, try ctx.read(aliases));
+    try std.testing.expectEqualStrings(disabled_map, try ctx.read(disabled));
+}
 
 fn resumePaste(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--name", "target-λ", "-p", "start" }, .{});
