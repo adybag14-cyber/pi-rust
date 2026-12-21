@@ -69,6 +69,7 @@ pub const cases = .{
     .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
     .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
     .{ "test_explicit_pi_follow_up_chords_require_literal_review_before_sending", compatibleFollowUpChords },
+    .{ "test_fullscreen_follow_up_and_dequeue_keep_drawable_completion_until_submit", followUpCompletionOwnership },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
     .{ "test_local_fullscreen_reload_applies_only_later_autocomplete_row_limits", reloadAutocompleteLimit },
@@ -85,6 +86,7 @@ pub const cases = .{
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
+    .{ "test_fullscreen_tree_branch_actions_follow_filtered_segments_and_disable_cleanly", filteredTreeBranchBindings },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_direct_tree_filters_toggle_back_to_default_without_selecting", directTreeFilterToggles },
@@ -92,6 +94,7 @@ pub const cases = .{
     .{ "test_posix_tree_default_and_user_toggles_preserve_query_and_focus", treeDefaultAndUserToggles },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
+    .{ "test_posix_owned_tree_branch_keys_fold_and_unfold_live_filtered_rows", treeScopedProjectionFolds },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_tree_label_edit_rebinds_and_disables_on_filtered_rows", scopedTreeLabelEdit },
@@ -1262,6 +1265,118 @@ fn treeBranchChords(ctx: *Case) !void {
     try std.testing.expectEqualStrings(fixture, try ctx.read(name));
 }
 
+fn treeScopedProjectionFolds(ctx: *Case) !void {
+    // This proves complete current raw rows, not a changing ConPTY caption.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Witness = struct {
+        const archive = "tree-scoped-fold-owned.jsonl";
+        const profile = "tree-scoped-fold-keys.json";
+        const bindings = "{\"app.tree.foldOrUp\":\"f7\",\"app.tree.unfoldOrDown\":\"f8\"}";
+        const history =
+            \\{"type":"header","id":"scoped-fold-owner","name":"fold proof","cwd":".","tipId":"pf-peer","next_seq":6}
+            \\{"type":"message","id":"pf-base","parentId":null,"role":"user","content":"unmatched root"}
+            \\{"type":"message","id":"pf-branch","parentId":"pf-base","role":"user","content":"foldproof branch"}
+            \\{"type":"message","id":"pf-bridge","parentId":"pf-branch","role":"assistant","content":"unmatched bridge"}
+            \\{"type":"message","id":"pf-child","parentId":"pf-bridge","role":"user","content":"foldproof child"}
+            \\{"type":"message","id":"pf-peer","parentId":"pf-base","role":"user","content":"foldproof peer"}
+            \\
+        ;
+        const wipe = "\r\x1b[2K";
+        const initial = wipe ++ "  [2/5] all Filter: ";
+        const users = wipe ++ "  [2/4] users Filter: ";
+        const first_hit = wipe ++ "  [1/3] users Filter: foldproof";
+        const focus = wipe ++ "  [2/3] users Filter: foldproof";
+        const folded = wipe ++ "  [2/2] users Filter: foldproof";
+        const child_focus = wipe ++ "  [3/3] users Filter: foldproof";
+        const edited = wipe ++ "  [2/3] users Filter: foldproof ";
+        const default_focus = wipe ++ "  [2/3] default Filter: foldproof ";
+        const default_folded = wipe ++ "  [2/2] default Filter: foldproof ";
+        const final = "session id=scoped-fold-owner name=fold proof messages=5 tip=pf-peer";
+        const rows = [_][]const u8{
+            "* | pf-peer user   foldproof peer",
+            "  | pf-branch user   foldproof branch",
+            "  | pf-child user   foldproof child",
+        };
+        const selected_branch = wipe ++ "> " ++ "  " ++ rows[1];
+        const selected_fold = wipe ++ "> " ++ "+ " ++ rows[1];
+        const selected_child = wipe ++ "> " ++ "  " ++ rows[2];
+
+        fn takeRow(rest: *[]const u8) ![]const u8 {
+            const newline = std.mem.indexOfScalar(u8, rest.*, '\n') orelse return error.MissingProjectionRow;
+            const bytes = rest.*[0..newline];
+            rest.* = rest.*[newline + 1 ..];
+            return if (std.mem.endsWith(u8, bytes, "\r")) bytes[0 .. bytes.len - 1] else bytes;
+        }
+
+        fn frame(rest: *[]const u8, heading: []const u8, selected: usize, branch_folded: bool) !void {
+            const start = std.mem.indexOf(u8, rest.*, heading) orelse return error.MissingProjectionFrame;
+            rest.* = rest.*[start..];
+            try std.testing.expectEqualStrings(heading, try takeRow(rest));
+            const count: usize = if (branch_folded) 2 else rows.len;
+            for (rows[0..count], 0..) |row, i| {
+                var storage: [96]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&storage, "{s}{s}{s}{s}", .{
+                    wipe,
+                    if (i == selected) "> " else "  ",
+                    if (branch_folded and i == 1) "+ " else "  ",
+                    row,
+                });
+                try std.testing.expectEqualStrings(expected, try takeRow(rest));
+            }
+            try std.testing.expectEqualStrings(wipe ++ "  ", try takeRow(rest));
+        }
+    };
+
+    try ctx.write(Witness.archive, Witness.history);
+    try ctx.write(Witness.profile, Witness.bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const fold_key = "\x1b[18~";
+    const expand_key = "\x1b[19~";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = Witness.archive,
+        .flags = &.{ "--keybindings", Witness.profile, "--no-tools" },
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = Witness.initial }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = Witness.users }, .keys = "foldproof" },
+            .{ .wait_for = .{ .saw = Witness.first_hit }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = fold_key },
+            .{ .wait_for = .{ .saw = Witness.selected_fold }, .keys = expand_key },
+            .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = Witness.selected_child }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = fold_key },
+            .{ .wait_for = .{ .saw = Witness.selected_fold }, .keys = " " },
+            .{ .wait_for = .{ .saw = Witness.edited }, .keys = "\x04" },
+            .{ .wait_for = .{ .saw = Witness.default_focus }, .keys = fold_key },
+            .{ .wait_for = .{ .saw = Witness.default_folded }, .keys = "\x04" },
+            .{ .wait_for = .{ .saw = Witness.default_focus }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = Witness.final }, .keys = "/quit\r" },
+        },
+    }));
+    var capture = output;
+    try Witness.frame(&capture, Witness.first_hit, 0, false);
+    try Witness.frame(&capture, Witness.focus, 1, false);
+    try Witness.frame(&capture, Witness.folded, 1, true);
+    try Witness.frame(&capture, Witness.focus, 1, false);
+    try Witness.frame(&capture, Witness.child_focus, 2, false);
+    try Witness.frame(&capture, Witness.focus, 1, false);
+    try Witness.frame(&capture, Witness.folded, 1, true);
+    // The single trailing space changes query bytes without changing its
+    // words. The same selected original stays and its matching child returns.
+    try Witness.frame(&capture, Witness.edited, 1, false);
+    // Both Default actions keep the query and selected original; the second
+    // restores the matching child from a folded Default frame.
+    try Witness.frame(&capture, Witness.default_focus, 1, false);
+    try Witness.frame(&capture, Witness.default_folded, 1, true);
+    try Witness.frame(&capture, Witness.default_focus, 1, false);
+    try Case.contains(capture, Witness.final);
+    try Case.absent(output, "Branch selected.");
+    try std.testing.expectEqualStrings(Witness.history, try ctx.read(Witness.archive));
+    try std.testing.expectEqualStrings(Witness.bindings, try ctx.read(Witness.profile));
+}
+
 fn pickerMotionBindings(ctx: *Case) !void {
     const fixture =
         \\{"type":"header","id":"picker-motion-fixture","cwd":".","tipId":"four","next_seq":5}
@@ -1728,6 +1843,87 @@ fn idleComposerWindowsWithProof(ctx: *Case, pilot: bool) !void {
     try std.testing.expectEqualStrings(fixture_settings, try ctx.read("agent/settings.json"));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
     try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
+}
+
+fn filteredTreeBranchBindings(ctx: *Case) !void {
+    // The active arm comes first in the native preorder. The search skips
+    // both quiet links, leaving root, start, middle, tip and older sibling.
+    const fixture =
+        \\{"type":"header","id":"tree-projection-keys","cwd":".","tipId":"proj-tip","next_seq":9}
+        \\{"type":"message","id":"proj-root","parentId":null,"role":"user","content":"twig-marker root"}
+        \\{"type":"message","id":"proj-sibling","parentId":"proj-root","role":"assistant","content":"twig-marker older sibling"}
+        \\{"type":"message","id":"proj-start","parentId":"proj-root","role":"user","content":"twig-marker segment start"}
+        \\{"type":"message","id":"quiet-a","parentId":"proj-start","role":"assistant","content":"first intermediate link"}
+        \\{"type":"message","id":"proj-middle","parentId":"quiet-a","role":"user","content":"twig-marker interior"}
+        \\{"type":"message","id":"quiet-b","parentId":"proj-middle","role":"assistant","content":"second intermediate link"}
+        \\{"type":"message","id":"proj-tip","parentId":"quiet-b","role":"user","content":"twig-marker active end"}
+        \\
+    ;
+    const archive = "tree-projection-keys.jsonl";
+    const rebound = "{\"app.tree.foldOrUp\":\"f5\",\"app.tree.unfoldOrDown\":\"f6\"}";
+    const disabled = "{\"app.tree.foldOrUp\":[],\"app.tree.unfoldOrDown\":[]}";
+    const up = "\x1b[A";
+    const down = "\x1b[B";
+    const ctrl_left = "\x1b[1;5D";
+    const alt_left = "\x1b[1;3D";
+    const ctrl_right = "\x1b[1;5C";
+    const alt_right = "\x1b[1;3C";
+    try ctx.write(archive, fixture);
+    try ctx.write("tree-projection-rebound.json", rebound);
+    try ctx.write("tree-projection-disabled.json", disabled);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const projected = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "tree-projection-rebound.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "twig-marker" },
+            .{ .wait_for = .{ .saw = "[1/5] all Filter: twig-marker" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = "\x1b[17~" },
+            // Slot 3 is another visible member of the same projected arm:
+            // one adjacent move cannot satisfy either branch transition.
+            .{ .wait_for = .{ .saw = "[4/5] all Filter: twig-marker" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = ("\x7f" ** "twig-marker".len) ++ "proj-sibling" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: proj-sibling" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-projection-keys" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(projected, "tip=proj-tip");
+    try Case.absent(projected, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+
+    const inert = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "tree-projection-disabled.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "twig-marker" },
+            .{ .wait_for = .{ .saw = "[1/5] all Filter: twig-marker" }, .keys = down ++ down },
+            // Every retired chord starts at the middle. The final ordinary
+            // arrow must reach a different slot, rather than rely on an
+            // identical redraw after an ignored key.
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = ctrl_left ++ down },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter: twig-marker" }, .keys = up },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = alt_left ++ down },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter: twig-marker" }, .keys = up },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = ctrl_right ++ up },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = alt_right ++ up },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = ("\x7f" ** "twig-marker".len) ++ "proj-sibling" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: proj-sibling" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-projection-keys" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(inert, "tip=proj-tip");
+    try Case.absent(inert, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+    try std.testing.expectEqualStrings(rebound, try ctx.read("tree-projection-rebound.json"));
+    try std.testing.expectEqualStrings(disabled, try ctx.read("tree-projection-disabled.json"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {
@@ -4164,6 +4360,72 @@ fn compatibleFollowUpChords(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Recovered follow-up draft for review."));
     try ctx.expectUsers(archive, &.{ "first chord", "/tree" });
+}
+
+fn followUpCompletionOwnership(ctx: *Case) !void {
+    const bindings = "{\"app.message.followUp\":\"alt+enter\",\"app.message.dequeue\":\"alt+q\"}";
+    const key_file = "completion-owner-keys.json";
+    const first = "fc-owner-a";
+    const selected = "fc-owner-b";
+    const menu = ">/" ++ first;
+    const draft = "> /" ++ selected;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(key_file, bindings);
+    try ctx.write("agent/prompts/" ++ first ++ ".md", "Unselected fixture $1");
+    try ctx.write("agent/prompts/" ++ selected ++ ".md", "Selected fixture $1");
+
+    for ([_]struct {
+        archive: []const u8,
+        to_first_enter: []const u8,
+        argument: []const u8,
+        answer: []const u8,
+    }{
+        .{
+            .archive = "completed-after-follow-up.jsonl",
+            .to_first_enter = "\x1b[B\x1b\r\r",
+            .argument = "late-hold-argument",
+            .answer = "offline hold completion receipt",
+        },
+        .{
+            .archive = "completed-after-dequeue.jsonl",
+            .to_first_enter = "\x1b[B\x1bq\r",
+            .argument = "late-dequeue-argument",
+            .answer = "offline dequeue completion receipt",
+        },
+    }) |arm| {
+        try ctx.answers(&.{arm.answer});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = arm.archive,
+            .flags = &.{ "--keybindings", key_file },
+            .timeout_ms = 16000,
+            .stages = &.{
+                .{ .keys = "/fc-owner-\t" },
+                // The live menu renders ">/". Down selects the other row
+                // before the configured intent and the first ordinary Enter.
+                .{ .wait_for = .{ .saw = menu }, .keys = arm.to_first_enter },
+                // Only the editable composer renders "> /". The argument did
+                // not exist when Enter accepted the selected completion.
+                .{ .wait_for = .{ .saw = draft }, .keys = arm.argument },
+                .{ .wait_for = .{ .saw = arm.argument }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = arm.answer }, .keys = "/quit\r" },
+            },
+        }));
+        const menu_at = std.mem.indexOf(u8, output, menu) orelse return error.ExpectedSubstring;
+        const draft_at = std.mem.indexOf(u8, output, draft) orelse return error.ExpectedSubstring;
+        const argument_at = std.mem.indexOf(u8, output, arm.argument) orelse return error.ExpectedSubstring;
+        const answer_at = std.mem.indexOf(u8, output, arm.answer) orelse return error.ExpectedSubstring;
+        try std.testing.expect(menu_at < draft_at and draft_at < argument_at and argument_at < answer_at);
+        for ([_][]const u8{ "Follow-up draft held locally; not sent.", "Recovered follow-up draft for review.", "UnknownSkill" }) |marker|
+            try Case.absent(output, marker);
+
+        // Even a finishing paint can resemble a draft. If the first Enter
+        // sent it, this later argument cannot be in that one archived input.
+        const expected = try std.fmt.allocPrint(ctx.a, "Selected fixture {s}", .{arm.argument});
+        try ctx.expectUsers(arm.archive, &.{expected});
+    }
+    try std.testing.expectEqualStrings(bindings, try ctx.read(key_file));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn modelThinkingAndTheme(ctx: *Case) !void {
