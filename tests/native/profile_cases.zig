@@ -34,6 +34,7 @@ pub const cases = .{
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
     .{ "test_explicit_skill_and_prompt_paths_classify_owned_files_and_directories_offline", explicitResourceKinds },
     .{ "test_discovery_flags_gate_configured_and_registered_markdown_across_reload", configuredRegisteredDiscoveryFlags },
+    .{ "test_short_skill_and_prompt_discovery_flags_keep_first_explicit_sibling_winners_across_reload", combinedDiscoveryFlagsKeepSiblingWinners },
     .{ "test_explicit_resource_kind_guard_keeps_names_and_legacy_explicit_paths", explicitResourceControls },
     .{ "test_legacy_explicit_sibling_prompt_refuses_reserved_file_stem", legacyReservedSiblingPrompt },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
@@ -1609,6 +1610,7 @@ fn explicitMarkdownCollisions(ctx: *Case) !void {
         .{ .flags = &.{}, .explicit = true, .skills = true, .prompts = true },
         .{ .flags = &.{"--no-skills"}, .explicit = true, .skills = false, .prompts = true },
         .{ .flags = &.{"--no-prompt-templates"}, .explicit = true, .skills = true, .prompts = false },
+        .{ .flags = &.{ "-ns", "-np" }, .explicit = true, .skills = false, .prompts = false },
     };
     for (trials) |trial| {
         const extras: []const []const u8 = if (trial.explicit) &literals else &.{};
@@ -1641,5 +1643,93 @@ fn explicitMarkdownCollisions(ctx: *Case) !void {
     try eql(collision_settings_json, try ctx.read("agent/settings.json"));
     try eql(registry, try ctx.read(".pi/packages.json"));
     try eql(manifest, try ctx.read("collision-package/package.json"));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn combinedDiscoveryFlagsKeepSiblingWinners(ctx: *Case) !void {
+    const Fixture = struct {
+        fn expectRows(output: []const u8, wanted: []const []const u8) !void {
+            var seen = [_]bool{false} ** 6;
+            try expect(wanted.len <= seen.len);
+            var lines = std.mem.splitScalar(u8, output, '\n');
+            while (lines.next()) |line| {
+                const skill = std.mem.indexOf(u8, line, "/skill:short-both-");
+                const start = skill orelse (std.mem.indexOf(u8, line, "/short-both-") orelse continue);
+                const row = std.mem.trimEnd(u8, line[start..], "\r");
+                for (wanted, 0..) |expected, i| {
+                    if (!Case.eql(expected, row)) continue;
+                    try expect(!seen[i]);
+                    seen[i] = true;
+                    break;
+                } else return error.UnexpectedShortDiscoveryCommand;
+            }
+            for (seen[0..wanted.len]) |present| try expect(present);
+        }
+    };
+
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.answers(&.{});
+    try ctx.makeDir("child");
+
+    try ctx.write("agent/skills/short-both-ambient/SKILL.md", "---\nname: short-both-ambient\ndescription: eligible profile skill\n---\nFictional profile skill.\n");
+    try ctx.write("agent/prompts/short-both-ambient.md", "---\ndescription: eligible profile prompt\n---\nFictional profile prompt.\n");
+    try ctx.write("z-first-skills/short-both-shared/SKILL.md", "---\nname: short-both-shared\ndescription: first sibling skill\n---\nFictional first skill.\n");
+    try ctx.write("a-second-skills/short-both-shared/SKILL.md", "---\nname: short-both-shared\ndescription: later sibling skill\n---\nFictional later skill.\n");
+    try ctx.write("a-second-skills/short-both-second/SKILL.md", "---\nname: short-both-second\ndescription: distinct later skill\n---\nFictional distinct skill.\n");
+    try ctx.write("z-first-prompts/short-both-shared.md", "---\ndescription: first sibling prompt\n---\nFictional first prompt.\n");
+    try ctx.write("a-second-prompts/short-both-shared.md", "---\ndescription: later sibling prompt\n---\nFictional later prompt.\n");
+    try ctx.write("a-second-prompts/short-both-second.md", "---\ndescription: distinct later prompt\n---\nFictional distinct prompt.\n");
+
+    const argv = [_][]const u8{
+        "-i",
+        "--no-session",
+        "--no-approve",
+        "--no-tools",
+        "--no-context-files",
+        "--no-themes",
+        "--no-mcp",
+        "--no-default-append-system-prompt",
+        "--system-prompt",
+        "Fictional system",
+        "--skill",
+        try ctx.path("z-first-skills"),
+        "--skill",
+        try ctx.path("a-second-skills"),
+        "--prompt-template",
+        try ctx.path("z-first-prompts"),
+        "--prompt-template",
+        try ctx.path("a-second-prompts"),
+    };
+    const explicit_rows = [_][]const u8{
+        "/skill:short-both-shared [temporary] first sibling skill",
+        "/skill:short-both-second [temporary] distinct later skill",
+        "/short-both-shared [temporary] first sibling prompt",
+        "/short-both-second [temporary] distinct later prompt",
+    };
+    const eligible_rows = explicit_rows ++ [_][]const u8{
+        "/skill:short-both-ambient [user] eligible profile skill",
+        "/short-both-ambient [user] eligible profile prompt",
+    };
+    const eligible = try ctx.pi(&argv, .{
+        .cwd = "child",
+        .input = "/commands\n/quit\n",
+    });
+    try Fixture.expectRows(eligible.stdout, &eligible_rows);
+
+    const disabled = try ctx.pi(&(argv ++ [_][]const u8{ "-ns", "-np" }), .{
+        .cwd = "child",
+        .input = "/commands\n/reload\n/commands\n/quit\n",
+    });
+    const boundary = "Reloaded: 0 context file(s), 2 skill(s), 2 template(s)";
+    var snapshots = std.mem.splitSequence(u8, disabled.stdout, boundary);
+    const before = snapshots.next() orelse return error.MissingShortDiscoveryReload;
+    const after = snapshots.next() orelse return error.MissingShortDiscoveryReload;
+    try expect(snapshots.next() == null);
+    try Fixture.expectRows(before, &explicit_rows);
+    try Fixture.expectRows(after, &explicit_rows);
+    try not(eligible.stdout, "MockExhausted");
+    try not(eligible.stderr, "MockExhausted");
+    try not(disabled.stdout, "MockExhausted");
+    try not(disabled.stderr, "MockExhausted");
     try expect((try ctx.sessionFiles()).len == 0);
 }

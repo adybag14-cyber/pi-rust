@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_rpc_discovery_and_thinking_state", discovery },
     .{ "test_prompt_template_unicode_boundaries_and_empty_values_from_pi", templates },
     .{ "test_markdown_commands_trust_precedence_and_arguments", markdown },
+    .{ "test_no_prompt_templates_keeps_first_legacy_sibling_prompt_offline", legacySiblingPrompts },
     .{ "test_skill_root_flat_markdown_and_scoped_ignore_files", skillScopes },
     .{ "test_exhausted_mock_provider_is_not_a_successful_completion", noReply },
     .{ "test_repeated_text_attachments_have_a_combined_limit", attachments },
@@ -329,6 +330,75 @@ fn markdown(ctx: *Case) !void {
     try Case.absent(skill, "disable-model-invocation");
     try std.testing.expect(std.mem.endsWith(u8, skill, "extra context"));
     _ = try ctx.pi(&.{ "--no-approve", "--no-session", "-p", "/skill:chosen" }, .{ .success = false });
+}
+
+fn legacySiblingPrompts(ctx: *Case) !void {
+    const t = std.testing;
+    const get_commands = "{\"type\":\"get_commands\"}\n";
+    try ctx.makeDir("child");
+    try ctx.write("agent/prompts/case-ambient.md", "---\ndescription: automatic profile prompt\n---\nautomatic body");
+    try ctx.write("z-first/owned-review.md", "---\ndescription: first sibling prompt\n---\nfirst sibling body $1");
+    try ctx.write("a-second/owned-review.md", "---\ndescription: later sibling prompt\n---\na later sibling body $1");
+    try ctx.write("a-second/second-only.md", "---\ndescription: second sibling control\n---\nsecond-only body");
+
+    const ambient = try ctx.pi(&.{ "--mode", "rpc", "--no-session", "--no-tools", "--no-approve" }, .{ .cwd = "child", .input = get_commands });
+    const ambient_rows = try ctx.jsonLines(ambient.stdout);
+    try t.expectEqual(@as(usize, 1), ambient_rows.len);
+    try t.expect(try Case.truth(ambient_rows[0], "success"));
+    const automatic = try Case.field(try Case.data(ambient_rows[0]), "commands");
+    try t.expectEqual(@as(usize, 1), automatic.array.items.len);
+    try t.expectEqualStrings("case-ambient", try Case.text(automatic.array.items[0], "name"));
+
+    const first = try ctx.path("z-first");
+    const later = try ctx.path("a-second");
+    const listed = try ctx.pi(&.{
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-tools",
+        "--no-approve",
+        "-np",
+        "--prompt-template",
+        first,
+        "--prompt-template",
+        later,
+    }, .{ .cwd = "child", .input = get_commands });
+    const rows = try ctx.jsonLines(listed.stdout);
+    try t.expectEqual(@as(usize, 1), rows.len);
+    try t.expect(try Case.truth(rows[0], "success"));
+    const commands = try Case.field(try Case.data(rows[0]), "commands");
+    try t.expectEqual(@as(usize, 2), commands.array.items.len);
+    const winner = commands.array.items[0];
+    try t.expectEqualStrings("owned-review", try Case.text(winner, "name"));
+    try t.expectEqualStrings("prompt", try Case.text(winner, "source"));
+    try t.expectEqualStrings("first sibling prompt", try Case.text(winner, "description"));
+    const winner_source = try Case.field(winner, "sourceInfo");
+    try t.expectEqualStrings("temporary", try Case.text(winner_source, "scope"));
+    try t.expectEqualStrings(try ctx.path("z-first" ++ std.fs.path.sep_str ++ "owned-review.md"), try Case.text(winner_source, "path"));
+    const second = commands.array.items[1];
+    try t.expectEqualStrings("second-only", try Case.text(second, "name"));
+    const second_source = try Case.field(second, "sourceInfo");
+    try t.expectEqualStrings("temporary", try Case.text(second_source, "scope"));
+    try t.expectEqualStrings(try ctx.path("a-second" ++ std.fs.path.sep_str ++ "second-only.md"), try Case.text(second_source, "path"));
+
+    const reply = "fictional legacy prompt reply";
+    try ctx.answers(&.{reply});
+    const archive = "child/legacy-prompt-winner.jsonl";
+    const invoked = try ctx.pi(&.{
+        "--no-tools",
+        "--no-approve",
+        "-np",
+        "--prompt-template",
+        first,
+        "--prompt-template",
+        later,
+        "--session",
+        try ctx.path(archive),
+        "-p",
+        "/owned-review chosen",
+    }, .{ .cwd = "child" });
+    try Case.contains(invoked.stdout, reply);
+    try ctx.expectUsers(archive, &.{"first sibling body chosen"});
 }
 
 fn skillScopes(ctx: *Case) !void {
