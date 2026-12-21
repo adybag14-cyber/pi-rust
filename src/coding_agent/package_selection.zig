@@ -379,8 +379,9 @@ fn parseMarkdownDenials(a: Allocator, value: std.json.Value, comptime skill: boo
         if (item != .string or item.string.len < 2 or item.string[0] != '-') return invalid;
         const path = item.string[1..];
         const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
-        // This opt-in is an exact portable path, not another spelling of it.
-        if (!std.mem.eql(u8, path, literal)) return invalid;
+        // Only the exact literal and one portable "./" spelling are admitted.
+        const spelling = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+        if (!std.mem.eql(u8, spelling, literal)) return invalid;
         for (normalized[0..i]) |prior| {
             if (std.mem.eql(u8, prior, literal)) return duplicate;
         }
@@ -836,5 +837,58 @@ test "package settings preserve missing versus explicit empty and reject unsuppo
         const bytes = try std.fmt.allocPrint(t.allocator, "{{\"packages\":[\"./alpha\",{s}]}}", .{unsupported});
         defer t.allocator.free(bytes);
         try t.expectError(error.UnsupportedPackageSelectionSource, parse(t.allocator, bytes, fixture_base));
+    }
+}
+
+test "project Markdown denials retain exact members with one portable dot prefix" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn readDenialList(alloc: Allocator, input: anytype, comptime for_skills: bool) ![]const []const u8 {
+            const bytes = try std.json.Stringify.valueAlloc(alloc, input, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+            defer parsed.deinit();
+            return parseMarkdownDenials(alloc, parsed.value, for_skills);
+        }
+    };
+
+    inline for (.{ true, false }) |skill| {
+        const member = if (skill) "skills/example/SKILL.md" else "prompts/example.md";
+        const bare = try std.fmt.allocPrint(a, "-{s}", .{member});
+        const dotted = try std.fmt.allocPrint(a, "-./{s}", .{member});
+        const plain = try Fixture.readDenialList(a, [_][]const u8{bare}, skill);
+        const prefixed = try Fixture.readDenialList(a, [_][]const u8{dotted}, skill);
+        try t.expectEqual(@as(usize, 1), plain.len);
+        try t.expectEqual(@as(usize, 1), prefixed.len);
+        try t.expectEqualStrings(member, plain[0]);
+        try t.expectEqualStrings(plain[0], prefixed[0]);
+        try t.expectEqual(@as(usize, 0), (try Fixture.readDenialList(a, [_][]const u8{}, skill)).len);
+
+        const duplicate = if (skill) error.DuplicatePackageSkillPath else error.DuplicatePackagePromptPath;
+        try t.expectError(duplicate, Fixture.readDenialList(a, [_][]const u8{ bare, dotted }, skill));
+        try t.expectError(duplicate, Fixture.readDenialList(a, [_][]const u8{ dotted, bare }, skill));
+        try t.expectError(duplicate, Fixture.readDenialList(a, [_][]const u8{ dotted, dotted }, skill));
+
+        const bad_filter = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
+        try t.expectError(bad_filter, Fixture.readDenialList(a, [_][]const u8{"+./prompts/example.md"}, skill));
+        try t.expectError(bad_filter, Fixture.readDenialList(a, [_]bool{false}, skill));
+        try t.expectError(bad_filter, Fixture.readDenialList(a, true, skill));
+
+        const bad_path = if (skill) error.InvalidPackageSkillPath else error.InvalidPackagePromptPath;
+        for ([_][]const u8{
+            "-./",
+            "-././prompts/example.md",
+            "-./../prompts/example.md",
+            "-../prompts/example.md",
+            "-/prompts/example.md",
+            "-C:/prompts/example.md",
+            "-.\\prompts\\example.md",
+            "-./prompts\\example.md",
+            "-./prompts//example.md",
+            "-./prompts/./example.md",
+            "-./prompts/*.md",
+        }) |invalid_path| try t.expectError(bad_path, Fixture.readDenialList(a, [_][]const u8{invalid_path}, skill));
     }
 }
