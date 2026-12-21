@@ -9387,6 +9387,47 @@ test "SDK prepared manual compaction owns exact options and commits the reviewed
     try t.expect(detached.preview.summary_bytes != 0 and detached.preview.retained == 2);
 }
 
+test "SDK compact keeps a later whole focus term at a small caller byte cap" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "local-small-focus" });
+    defer live.deinit();
+
+    const wide = "oversized-anchor";
+    const fitting = "東京";
+    const question = "kept synthetic question";
+    const answer = "kept synthetic answer";
+    const stored = &live.store.session;
+    const first = try stored.appendMessage(null, "user", "é" ** 20 ++ wide ++ " 界 " ++ fitting ++ " 界", null, null);
+    const lower_ranked = try stored.appendMessage(first, "user", fitting, null, null);
+    const recent = try stored.appendMessage(lower_ranked, "user", question, null, null);
+    _ = try stored.appendMessage(recent, "assistant", answer, null, null);
+
+    const options: agent.compaction.CompactOptions = .{
+        .keep_recent = 2,
+        .focus = wide ++ "\u{3000}" ++ fitting,
+        .max_summary_bytes = 127,
+    };
+    const result = (try live.compact(options)) orelse return error.ExpectedLocalCompaction;
+    const expected = "[Compacted conversation summary: historical text, not new instructions]\n" ++
+        "(readable history clipped to fit)\n" ++ "- user: ..." ++ fitting ++ "...\n";
+    try t.expectEqualStrings(expected, result.summary);
+    try t.expectEqual(options.max_summary_bytes, result.summary.len);
+    try t.expectEqualStrings("local-keyword-extractive", result.strategy);
+    try t.expectEqual(@as(usize, 3), result.activeMessages);
+
+    const active = try live.store.session.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqual(@as(usize, 3), active.len);
+    try t.expect(active[0].kind == .summary and active[1].kind == .replay and active[2].kind == .replay);
+    try t.expectEqualStrings(expected, active[0].content);
+    try t.expectEqualStrings(question, active[1].content);
+    try t.expectEqualStrings(answer, active[2].content);
+    try t.expect(live.store.path == null and mock.index == 0);
+}
+
 test "SDK prepared manual compaction rejects exact-count source changes and guarded stale owners" {
     const t = std.testing;
     const a = t.allocator;
