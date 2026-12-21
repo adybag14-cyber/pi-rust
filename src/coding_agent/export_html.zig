@@ -302,28 +302,43 @@ fn block(w: *ExportWriter, text: []const u8, code: bool) !void {
 fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
     if (!assistant or text.len > 256 * 1024) return block(w, text, false);
     var start: usize = 0;
+    var fence_start: usize = 0;
     var marker: u8 = 0;
     var width: usize = 0;
+    var allow_indented = true;
     var i: usize = 0;
     while (i < text.len) {
         const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
-        const line = std.mem.trimEnd(u8, text[i..end], " \t\r");
+        var marker_at = i;
+        while (allow_indented and marker_at - i < 3 and marker_at < end and text[marker_at] == ' ') marker_at += 1;
+        const line = std.mem.trimEnd(u8, text[marker_at..end], " \t\r");
         const next = if (end == text.len) end else end + 1;
         if (line.len >= 3 and (line[0] == 0x60 or line[0] == '~')) {
             var n: usize = 1;
             while (n < line.len and line[n] == line[0]) n += 1;
             if (marker == 0 and n >= 3) {
-                try block(w, text[start..i], false);
+                // Keep the old zero-margin prefix split even when its opener is unmatched.
+                if (marker_at == i) {
+                    try block(w, text[start..i], false);
+                    start = i;
+                }
                 marker = line[0];
                 width = n;
-                start = i;
+                fence_start = i;
             } else if (marker == line[0] and n >= width and n == line.len) {
-                try block(w, text[start..next], true);
+                try block(w, text[start..fence_start], false);
+                try block(w, text[fence_start..next], true);
                 marker = 0;
                 start = next;
             }
         }
         i = next;
+        if (i == text.len and allow_indented and marker != 0 and text[fence_start] == ' ') {
+            // An unmatched indented opener leaves the untouched tail to the legacy scan.
+            allow_indented = false;
+            marker = 0;
+            i = start;
+        }
     }
     try block(w, text[start..], false);
 }
@@ -509,6 +524,63 @@ fn countRetainedEntries(branch: []const *const Entry) usize {
         if (!e.hiddenCustom()) count += 1;
     }
     return count;
+}
+
+test "export HTML recognizes complete assistant fences with up to three leading spaces" {
+    const gpa = std.testing.allocator;
+    const Fixture = struct {
+        source: []const u8,
+        expected: []const u8,
+        assistant: bool = true,
+    };
+    for ([_]Fixture{
+        .{
+            .source = "before <&>\n ```zig<&>\r\n  <tag>&\"'\r\n   ```` \t\r\nafter\n",
+            .expected = "<pre>before &lt;&amp;&gt;\n</pre><pre class=\"code\"><code> ```zig&lt;&amp;&gt;\r\n  &lt;tag&gt;&amp;&quot;&#39;\r\n   ```` \t\r\n</code></pre><pre>after\n</pre>",
+        },
+        .{
+            .source = "   ~~~~ note\n   ~~~\n  ```not nested\n  ~~~~\t",
+            .expected = "<pre class=\"code\"><code>   ~~~~ note\n   ~~~\n  ```not nested\n  ~~~~\t</code></pre>",
+        },
+        .{
+            .source = "```\n<one>\n  ```\n  ~~~\n<two>\n~~~\n",
+            .expected = "<pre class=\"code\"><code>```\n&lt;one&gt;\n  ```\n</code></pre><pre class=\"code\"><code>  ~~~\n&lt;two&gt;\n~~~\n</code></pre>",
+        },
+        .{
+            .source = "pre\n```txt\n  <old>\n``` \t\npost",
+            .expected = "<pre>pre\n</pre><pre class=\"code\"><code>```txt\n  &lt;old&gt;\n``` \t\n</code></pre><pre>post</pre>",
+        },
+        .{
+            .source = "    ```\n<four>\n    ```\n\t~~~\n<tab>\n  \t~~~\n  > ```\n> quoted\n   > ```\n- ~~~\n- ~~~\n",
+            .expected = "<pre>    ```\n&lt;four&gt;\n    ```\n\t~~~\n&lt;tab&gt;\n  \t~~~\n  &gt; ```\n&gt; quoted\n   &gt; ```\n- ~~~\n- ~~~\n</pre>",
+        },
+        .{
+            .source = "prefix\n   ```zig\n<body>\n    ```\n \t```\n",
+            .expected = "<pre>prefix\n   ```zig\n&lt;body&gt;\n    ```\n \t```\n</pre>",
+        },
+        .{
+            .source = "prefix\n   ```not closed\n<&>\n~~~\n<old>\n~~~\nafter",
+            .expected = "<pre>prefix\n   ```not closed\n&lt;&amp;&gt;\n</pre><pre class=\"code\"><code>~~~\n&lt;old&gt;\n~~~\n</code></pre><pre>after</pre>",
+        },
+        .{
+            .source = "prefix\n~~~\n<old unclosed>\n",
+            .expected = "<pre>prefix\n</pre><pre>~~~\n&lt;old unclosed&gt;\n</pre>",
+        },
+        .{
+            .source = "  ```\n<user>\n   ```\n",
+            .expected = "<pre>  ```\n&lt;user&gt;\n   ```\n</pre>",
+            .assistant = false,
+        },
+    }) |sample| {
+        var exact: ExportWriter = .{ .output = .init(gpa), .limit = sample.expected.len };
+        defer exact.output.deinit();
+        try body(&exact, sample.source, sample.assistant);
+        try std.testing.expectEqualStrings(sample.expected, exact.output.written());
+
+        var short: ExportWriter = .{ .output = .init(gpa), .limit = sample.expected.len - 1 };
+        defer short.output.deinit();
+        try std.testing.expectError(error.ExportTooLarge, body(&short, sample.source, sample.assistant));
+    }
 }
 
 test "export HTML charges escaped bytes before growing the buffer" {

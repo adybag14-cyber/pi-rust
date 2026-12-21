@@ -756,10 +756,20 @@ const Menu = struct {
         return true;
     }
 
+    fn clearTreeQueryForCancel(self: *Menu) bool {
+        if (!self.direct_tree_filter_toggles or self.len == 0) return false;
+        const nodes = self.tree orelse return false;
+        const row = if (self.count != 0) self.matches[self.pos] else 0;
+        self.len = 0;
+        for (nodes) |*node| node.folded = false;
+        self.refilterTreeAt(row);
+        return true;
+    }
+
     fn treeShortcut(self: *Menu, key: Key) bool {
-        if (self.tree == null) return false;
-        // Ctrl+U still clears an edited query rather than capturing it.
-        if (key == .@"ctrl+u" and self.len != 0) return false;
+        if (self.tree == null or (key == .@"ctrl+d" and !self.direct_tree_filter_toggles)) return false;
+        // Only the native toggle context separates User Only from clearing.
+        if (key == .@"ctrl+u" and self.len != 0 and !self.direct_tree_filter_toggles) return false;
         if (self.tree_keys.get(key)) |action| {
             // Label editing needs the separate field; a direct control byte
             // never takes that path, even with a custom profile.
@@ -779,7 +789,9 @@ const Menu = struct {
             }
             if (self.direct_tree_filter_toggles) {
                 const target: ?Filter = switch (action) {
+                    .@"app.tree.filter.default" => .default,
                     .@"app.tree.filter.noTools" => .no_tools,
+                    .@"app.tree.filter.userOnly" => .users,
                     .@"app.tree.filter.labeledOnly" => .labeled,
                     else => null,
                 };
@@ -1241,12 +1253,16 @@ const Menu = struct {
             if (self.tree != null) {
                 const direct: ?Key = switch (b) {
                     0x01 => .@"ctrl+a",
+                    0x04 => if (self.direct_tree_filter_toggles) .@"ctrl+d" else null,
                     0x15 => .@"ctrl+u",
                     else => Key.control(b),
                 };
                 if (direct) |key| {
                     if (self.shortcutCopy(key)) |row| return row;
                     if (self.treeShortcut(key)) continue;
+                    // Displaced tree filter chords do not fall through to
+                    // EOF or query clearing in this scoped picker.
+                    if (self.direct_tree_filter_toggles and (key == .@"ctrl+d" or key == .@"ctrl+u")) continue;
                 }
             }
             switch (b) {
@@ -1302,7 +1318,10 @@ const Menu = struct {
                                 if (self.count > 0) return self.matches[self.pos];
                                 continue;
                             },
-                            .@"tui.select.cancel" => return null,
+                            .@"tui.select.cancel" => {
+                                if (self.clearTreeQueryForCancel()) continue;
+                                return null;
+                            },
                             else => {},
                         };
                         if (self.pickerMoveShortcut(key)) continue;
@@ -1689,12 +1708,11 @@ test "native direct tree filters reset folds toggle to default and keep original
         try t.expectEqualDeep(expected, row);
     }
 
-    // Existing direct User Only is not one of the two pinned toggles.
     try t.expect(menu.treeShortcut(.@"ctrl+u"));
     try t.expectEqual(Filter.users, menu.mode);
-    try t.expect(!menu.direct_tree_filter_active);
+    try t.expect(menu.direct_tree_filter_active);
     try t.expect(menu.treeShortcut(.@"ctrl+u"));
-    try t.expectEqual(Filter.users, menu.mode);
+    try t.expectEqual(Filter.default, menu.mode);
 
     var legacy_nodes = original;
     var legacy_matches: [labels.len]usize = undefined;
@@ -1708,6 +1726,71 @@ test "native direct tree filters reset folds toggle to default and keep original
     var flat: Menu = .{ .labels = &labels, .matches = &legacy_matches };
     try t.expect(!flat.treeShortcut(.@"ctrl+t"));
     try t.expect(!flat.treeShortcut(.@"ctrl+l"));
+}
+
+test "native tree Default and User Only preserve search and selected original while cancel owns clearing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const labels: []const []const u8 = &.{ "needle root", "needle assistant", "needle user", "active tail", "needle bookkeeping" };
+    const original = [_]Node{
+        .{ .parent = null, .end = 5, .user_turn = true, .folded = true },
+        .{ .parent = 0, .end = 5 },
+        .{ .parent = 1, .end = 3, .user_turn = true },
+        .{ .parent = 1, .end = 4 },
+        .{ .parent = 1, .end = 5, .bookkeeping = true },
+    };
+    const selected_query = "needle\x1b[B\x1b[B";
+    const aliases = "{\"app.tree.filter.userOnly\":[\"f2\",\"f3\"],\"app.tree.filter.default\":[\"f5\",\"f6\"],\"tui.select.cancel\":\"f8\"}";
+    const disabled = "{\"app.tree.filter.userOnly\":[],\"app.tree.filter.default\":[]}";
+    for ([_]struct {
+        keys: []const u8,
+        config: []const u8 = "{}",
+        query: []const u8 = "needle",
+        wanted: ?usize = 2,
+        mode: Filter = .default,
+        count: usize = 3,
+        expanded: bool = true,
+        strict: bool = true,
+        compatible: bool = true,
+    }{
+        .{ .keys = selected_query ++ "\x04\r" },
+        .{ .keys = selected_query ++ "\x15\r", .mode = .users, .count = 2 },
+        .{ .keys = selected_query ++ "\x15\x15\r" },
+        .{ .keys = selected_query ++ "\x1b[117;5u\x1b[117;5u\r" },
+        .{ .keys = selected_query ++ "\x04\x15\x1b[12~\x1b[13~\r", .config = aliases },
+        .{ .keys = selected_query ++ "\x1b[12~\x1b[15~\r", .config = aliases },
+        .{ .keys = selected_query ++ "\x04\x15\x1b[12~\x1b[15~\r", .config = disabled, .mode = .all, .count = 4, .expanded = false, .strict = false },
+        .{ .keys = selected_query ++ "\x1b[19~\r", .config = aliases, .query = "", .mode = .all, .count = 5, .strict = false },
+        .{ .keys = selected_query ++ "\x1b[12~\x1b[19~\r", .config = aliases, .query = "", .mode = .users, .count = 2 },
+        .{ .keys = selected_query ++ "\x1b[19~\x1b[19~Z", .config = aliases, .query = "", .mode = .all, .count = 5, .strict = false, .wanted = null },
+        .{ .keys = selected_query ++ "\x03Z", .mode = .all, .count = 4, .expanded = false, .strict = false, .wanted = null },
+        .{ .keys = selected_query ++ "\x04Z", .mode = .all, .count = 4, .expanded = false, .strict = false, .wanted = null, .compatible = false },
+        .{ .keys = selected_query ++ "\x15\r", .query = "", .mode = .all, .count = 1, .expanded = false, .strict = false, .wanted = 0, .compatible = false },
+    }) |scenario| {
+        const bindings = try keymap.Bindings.parse(a, scenario.config);
+        var nodes = original;
+        var matches: [labels.len]usize = undefined;
+        var menu: Menu = .{
+            .labels = labels,
+            .matches = &matches,
+            .tree = &nodes,
+            .tree_keys = bindings.tree_keys,
+            .picker_moves = bindings.picker_moves,
+            .direct_tree_filter_toggles = scenario.compatible,
+        };
+        var input = Io.Reader.fixed(scenario.keys);
+        try t.expectEqual(scenario.wanted, try menu.choose(a, &input, null, 80, 0));
+        try t.expectEqual(scenario.mode, menu.mode);
+        try t.expectEqual(scenario.count, menu.count);
+        try t.expectEqualStrings(scenario.query, menu.query[0..menu.len]);
+        try t.expectEqual(!scenario.expanded, nodes[0].folded);
+        try t.expectEqual(scenario.strict, menu.direct_tree_filter_active);
+        if (scenario.wanted == null) {
+            try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+        }
+    }
 }
 
 test "tree label edits retain the original or choose the next surviving preorder row" {

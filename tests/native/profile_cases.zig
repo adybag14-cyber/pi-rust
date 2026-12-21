@@ -35,6 +35,7 @@ pub const cases = .{
     .{ "test_explicit_resource_kind_guard_keeps_names_and_legacy_explicit_paths", explicitResourceControls },
     .{ "test_legacy_explicit_sibling_prompt_refuses_reserved_file_stem", legacyReservedSiblingPrompt },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
+    .{ "test_explicit_owned_prompt_file_rejects_missing_stem", explicitOwnedStemlessPrompt },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
@@ -554,6 +555,60 @@ fn configuredResourceFilters(ctx: *Case) !void {
     try std.testing.expectEqualStrings("SYNTHETIC KEPT example", try Case.text(saved[1], "content"));
     try std.testing.expectEqualStrings(user_settings, try ctx.read("agent/settings.json"));
     try std.testing.expectEqualStrings(project_settings, try ctx.read(".pi/settings.json"));
+}
+
+fn explicitOwnedStemlessPrompt(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.answers(&.{});
+    const stemless_body = "plain fictional Markdown with no filename stem";
+    const hidden_body = "plain fictional Markdown with a hidden filename stem";
+    const base = [_][]const u8{
+        "--no-session", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve", "--mode", "rpc",
+    };
+    for ([_][]const u8{ "stemless-plain-cwd", "stemless cwd with space" }) |case_cwd| {
+        const stemless_path = try std.fs.path.join(ctx.a, &.{ case_cwd, ".md" });
+        const hidden_path = try std.fs.path.join(ctx.a, &.{ case_cwd, ".hidden.md" });
+        try ctx.write(stemless_path, stemless_body);
+        try ctx.write(hidden_path, hidden_body);
+
+        const kept = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "./.hidden.md" }), .{
+            .cwd = case_cwd,
+            .input = commands,
+        });
+        const rows = try ctx.jsonLines(kept.stdout);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        const listed = (try field(try Case.data(rows[0]), "commands")).array.items;
+        try std.testing.expectEqual(@as(usize, 1), listed.len);
+        try eql(".hidden", try text(listed[0], "name"));
+        try eql("temporary", try text(try field(listed[0], "sourceInfo"), "scope"));
+
+        const refused = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "./.md" }), .{
+            .cwd = case_cwd,
+            .input = commands,
+            .success = false,
+        });
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        try eql("", refused.stdout);
+        try has(refused.stderr, "NoResourcesAtPath");
+        try not(refused.stderr, "InvalidMarkdown");
+        try eql(stemless_body, try ctx.read(stemless_path));
+        try eql(hidden_body, try ctx.read(hidden_path));
+    }
+
+    // The already admitted leaf still reports the old encoding error first.
+    const malformed_path = "stemless-plain-cwd/.md";
+    try ctx.write(malformed_path, "\xff");
+    const malformed = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "./.md" }), .{
+        .cwd = "stemless-plain-cwd",
+        .input = commands,
+        .success = false,
+    });
+    try expect(malformed.term == .exited and malformed.term.exited == 1);
+    try eql("", malformed.stdout);
+    try has(malformed.stderr, "InvalidMarkdown");
+    try not(malformed.stderr, "NoResourcesAtPath");
+    try eql("\xff", try ctx.read(malformed_path));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn localAuth(ctx: *Case, argv: []const []const u8, code: u8) ![]const u8 {
