@@ -1115,6 +1115,35 @@ pub const Server = struct {
         const sess = &self.store.session;
         if (eq(cmd, "get_commands")) {
             const commands: []const resources.Command = if (self.live.snapshot) |snap| snap.commands else &.{};
+            if (obj.object.get("commandFormat")) |format| {
+                if (format != .string or !eq(format.string, "pi")) return error.InvalidCommandFormat;
+                if (commands.len > resources.max_commands) return error.TooManyResources;
+
+                const PiCommand = struct {
+                    name: []const u8,
+                    description: @FieldType(resources.Command, "description"),
+                    source: []const u8,
+                    sourceInfo: @FieldType(resources.Command, "sourceInfo"),
+                };
+                const projected = try arena.alloc(PiCommand, commands.len);
+                var count: usize = 0;
+                // Stable partition of the existing admitted rows, without
+                // reloading resources or copying anything from their bodies.
+                for ([_][]const u8{ "prompt", "skill" }) |source| {
+                    for (commands) |item| {
+                        if (!eq(item.source, source)) continue;
+                        projected[count] = .{
+                            .name = item.name,
+                            .description = item.description,
+                            .source = item.source,
+                            .sourceInfo = item.sourceInfo,
+                        };
+                        count += 1;
+                    }
+                }
+                if (count != commands.len) return error.InvalidCommandSource;
+                return req.ok(.{ .commands = projected });
+            }
             return req.ok(.{ .commands = commands });
         }
         if (eq(cmd, "reload")) {

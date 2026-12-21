@@ -6,6 +6,7 @@ const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ pi
 pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
     .{ "test_rpc_queue_inventory_reports_only_lane_counts", queueInventory },
+    .{ "test_rpc_pi_command_format_preserves_admitted_resource_provenance_and_order", piCommandFormat },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
     .{ "test_rpc_tree_topology_keeps_order_ids_and_leaf_without_text", treeTopologyOnly },
@@ -880,6 +881,117 @@ const commands = [_]Request{
 fn byCommand(responses: []const Case.Json, command: []const u8) !Case.Json {
     for (responses) |row| if (Case.eql(try Case.text(row, "command"), command)) return Case.data(row);
     return error.MissingWireResponse;
+}
+
+fn piCommandFormat(ctx: *Case) !void {
+    const skill_z = "owned-command-format/skills/z-wire-skill/SKILL.md";
+    const skill_a = "owned-command-format/skills/a-wire-skill/SKILL.md";
+    const prompt_z = "owned-command-format/prompts/z-wire-prompt.md";
+    const prompt_a = "owned-command-format/prompts/a-wire-prompt.md";
+    const ambient = "agent/prompts/not-admitted-format.md";
+    const paths = [_][]const u8{ skill_z, skill_a, prompt_z, prompt_a, ambient };
+    const sources = [_][]const u8{
+        "---\nname: z-wire-skill\ndescription: Z skill fixture\n---\nfictional unexecuted skill body",
+        "---\nname: a-wire-skill\ndescription: A skill fixture\n---\nfictional unexecuted skill body",
+        "---\ndescription: Z prompt fixture\nargument-hint: \"<fixture-value>\"\n---\nfictional unexecuted prompt body",
+        "---\ndescription: A prompt fixture\n---\nfictional unexecuted prompt body",
+        "fictional unlisted ambient body",
+    };
+    for (paths, sources) |path, source| try ctx.write(path, source);
+    try ctx.answers(&.{});
+
+    const basic = [_][]const u8{ "--mode", "rpc", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-prompt-templates" };
+    // Nonalphabetic explicit order makes an accidental intra-kind sort
+    // observable. Only the explicitly admitted ordinary files are loaded.
+    const opts = basic ++ [_][]const u8{ "--skill", skill_z, "--skill", skill_a, "--prompt-template", prompt_z, "--prompt-template", prompt_a };
+    const input =
+        \\{"type":"get_commands","id":"legacy"}
+        \\{"type":"get_commands","id":"pi","commandFormat":"pi"}
+        \\{"type":"get_commands","id":"bad-null","commandFormat":null}
+        \\{"type":"get_commands","id":"bad-empty","commandFormat":""}
+        \\{"type":"get_commands","id":"bad-false","commandFormat":false}
+        \\{"type":"get_commands","id":"bad-native","commandFormat":"native"}
+        \\{"type":"get_commands","id":"legacy"}
+        \\
+    ;
+    const captured = try ctx.pi(&opts, .{ .input = input });
+    try std.testing.expectEqualStrings("", captured.stderr);
+    const frames = try ctx.jsonLines(captured.stdout);
+    const ids = [_][]const u8{ "legacy", "pi", "bad-null", "bad-empty", "bad-false", "bad-native", "legacy" };
+    try std.testing.expectEqual(@as(usize, ids.len), frames.len);
+    for (frames, ids, 0..) |frame, id, index| {
+        try std.testing.expectEqualStrings("response", try Case.text(frame, "type"));
+        try std.testing.expectEqualStrings("get_commands", try Case.text(frame, "command"));
+        try std.testing.expectEqualStrings(id, try Case.text(frame, "id"));
+        try std.testing.expect((try Case.truth(frame, "success")) == (index < 2 or index == 6));
+    }
+    for (frames[2..6]) |frame| {
+        try std.testing.expectEqualStrings("InvalidCommandFormat", try Case.text(frame, "error"));
+        try std.testing.expect(!frame.object.contains("data"));
+    }
+
+    var raw_frames = std.mem.splitScalar(u8, captured.stdout, '\n');
+    const original = raw_frames.next() orelse return error.ExpectedLine;
+    for (0..5) |_| _ = raw_frames.next() orelse return error.ExpectedLine;
+    try std.testing.expectEqualStrings(original, raw_frames.next() orelse return error.ExpectedLine);
+    try std.testing.expectEqualStrings("", raw_frames.next() orelse return error.ExpectedLine);
+    try std.testing.expect(raw_frames.next() == null);
+
+    const old_data = try Case.data(frames[0]);
+    const pi_data = try Case.data(frames[1]);
+    try std.testing.expect(old_data.object.count() == 1 and pi_data.object.count() == 1);
+    const old_rows = try Case.field(old_data, "commands");
+    const pi_rows = try Case.field(pi_data, "commands");
+    try std.testing.expect(old_rows == .array and old_rows.array.items.len == 4);
+    try std.testing.expect(pi_rows == .array and pi_rows.array.items.len == 4);
+    const expected_names = [_][]const u8{ "skill:z-wire-skill", "skill:a-wire-skill", "z-wire-prompt", "a-wire-prompt" };
+    const expected_descriptions = [_][]const u8{ "Z skill fixture", "A skill fixture", "Z prompt fixture", "A prompt fixture" };
+    for (old_rows.array.items, expected_names, expected_descriptions, paths[0..4], 0..) |item, expected_name, description, path, index| {
+        try std.testing.expectEqualStrings(expected_name, try Case.text(item, "name"));
+        try std.testing.expectEqualStrings(description, try Case.text(item, "description"));
+        try std.testing.expectEqualStrings(if (index < 2) "skill" else "prompt", try Case.text(item, "source"));
+        const provenance = try Case.field(item, "sourceInfo");
+        try std.testing.expectEqualStrings("temporary", try Case.text(provenance, "scope"));
+        try std.testing.expectEqualStrings("cli", try Case.text(provenance, "source"));
+        try std.testing.expectEqualStrings("top-level", try Case.text(provenance, "origin"));
+        const admitted_path = try Case.text(provenance, "path");
+        try std.testing.expect(std.fs.path.isAbsolute(admitted_path));
+        try std.testing.expectEqualStrings(std.fs.path.basename(path), std.fs.path.basename(admitted_path));
+        try std.testing.expectEqualStrings(
+            std.fs.path.basename(std.fs.path.dirname(path).?),
+            std.fs.path.basename(std.fs.path.dirname(admitted_path).?),
+        );
+        if (index == 2) {
+            try std.testing.expectEqualStrings("<fixture-value>", try Case.text(item, "argumentHint"));
+            try std.testing.expectEqual(@as(usize, 5), item.object.count());
+        } else {
+            try std.testing.expectEqual(@as(usize, 4), item.object.count());
+        }
+    }
+    for (pi_rows.array.items, [_]usize{ 2, 3, 0, 1 }) |item, old_index| {
+        const admitted = old_rows.array.items[old_index];
+        try std.testing.expectEqual(@as(usize, 4), item.object.count());
+        for ([_][]const u8{ "name", "description", "source", "sourceInfo" }) |field_name| {
+            try std.testing.expect(Case.jsonEqual(try Case.field(admitted, field_name), try Case.field(item, field_name)));
+        }
+        try std.testing.expect(!item.object.contains("argumentHint"));
+    }
+    try Case.absent(captured.stdout, "not-admitted-format");
+    try Case.absent(captured.stdout, "fictional unexecuted");
+
+    const empty = try ctx.pi(&basic, .{ .input =
+        \\{"type":"get_commands","id":"empty-old"}
+        \\{"type":"get_commands","id":"empty-pi","commandFormat":"pi"}
+        \\
+    });
+    try std.testing.expectEqualStrings("", empty.stderr);
+    try std.testing.expectEqualStrings(
+        "{\"id\":\"empty-old\",\"type\":\"response\",\"command\":\"get_commands\",\"success\":true,\"data\":{\"commands\":[]}}\n" ++
+            "{\"id\":\"empty-pi\",\"type\":\"response\",\"command\":\"get_commands\",\"success\":true,\"data\":{\"commands\":[]}}\n",
+        empty.stdout,
+    );
+    for (paths, sources) |path, source| try std.testing.expectEqualStrings(source, try ctx.read(path));
+    try std.testing.expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn localReadShape(ctx: *Case) !void {
