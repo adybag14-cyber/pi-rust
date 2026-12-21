@@ -218,7 +218,11 @@ fn prose(line: *Line, p: Palette, text: []const u8, links: bool) void {
             const destination = line.used;
             line.add(split + 1, end + 1, p.mdLinkUrl);
             if (links and line.used != destination and (start == 0 or text[start - 1] != '!') and safeLinkTarget(text[split + 2 .. end])) {
-                line.spans[destination].destination = .{ .start = split + 2, .end = end };
+                // Keep the chosen span and scan position even when its label closer is escaped.
+                var label_end = split;
+                while (label_end > i and text[label_end - 1] == '\\') label_end -= 1;
+                if ((split - label_end) % 2 == 0)
+                    line.spans[destination].destination = .{ .start = split + 2, .end = end };
             }
             i = end + 1;
         } else if (c == '*' and i < text.len and text[i] == '*') {
@@ -423,6 +427,39 @@ test "explicit Markdown URL links are visible bounded and closed independently" 
         formatter.classify(&line, .{}, fixture);
         try line.drawWithColor(&plain.writer, fixture, false);
         try t.expectEqualStrings(fixture, plain.written());
+    }
+}
+
+test "escaped Markdown label closers retain literal spans without OSC attachment" {
+    const t = std.testing;
+    const url = "https://caption.example.invalid/item";
+    const later = "https://later.example.invalid/item";
+    const osc = link_open ++ url ++ link_separate ++ url ++ link_close;
+    const odd = "prefix [note\x5c](" ++ url ++ ") suffix";
+    const three = "prefix [note\x5c\x5c\x5c](" ++ url ++ ") suffix";
+    const later_split = "prefix [note\x5c](" ++ url ++ ") tail](" ++ later ++ ") suffix";
+    const Fixture = struct { input: []const u8, expected: []const u8 };
+    for ([_]Fixture{
+        .{ .input = "prefix [note](" ++ url ++ ") suffix", .expected = "prefix [note](" ++ osc ++ ") suffix" },
+        .{ .input = "prefix [note\x5c\x5c](" ++ url ++ ") suffix", .expected = "prefix [note\x5c\x5c](" ++ osc ++ ") suffix" },
+        .{ .input = odd, .expected = odd },
+        .{ .input = three, .expected = three },
+        .{ .input = later_split, .expected = later_split },
+    }) |fixture| {
+        var formatter: Formatter = .{ .links = true };
+        var line: Line = .{};
+        formatter.classify(&line, .{}, fixture.input);
+        if (std.mem.eql(u8, fixture.input, fixture.expected)) {
+            var legacy: Formatter = .{};
+            var old_line: Line = .{};
+            legacy.classify(&old_line, .{}, fixture.input);
+            try t.expectEqual(@as(usize, 2), line.used);
+            try t.expectEqualDeep(old_line.spans[0..old_line.used], line.spans[0..line.used]);
+        }
+        var out = std.Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try line.drawWithColor(&out.writer, fixture.input, false);
+        try t.expectEqualStrings(fixture.expected, out.written());
     }
 }
 
