@@ -230,6 +230,24 @@ pub fn renderTree(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 
     return renderEntries(gpa, sess, now, all, sess.lastEntryId(), true, false);
 }
 
+const FallbackStamp = struct {
+    now: i64,
+    bytes: [24]u8 = undefined,
+    ready: bool = false,
+
+    fn remember(self: *FallbackStamp, stamp: []const u8) void {
+        self.bytes = stamp[0..24].*;
+        self.ready = true;
+    }
+
+    fn get(self: *FallbackStamp, scratch: Allocator) ![]const u8 {
+        // Leave the formatter's first allocation in the same scratch
+        // lifetime; the inline copy survives all later per-row resets.
+        if (!self.ready) self.remember(try iso(scratch, self.now));
+        return &self.bytes;
+    }
+};
+
 fn renderEntries(
     gpa: Allocator,
     sess: *const session.Session,
@@ -241,11 +259,13 @@ fn renderEntries(
 ) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    const start = for (active) |entry| {
-        if (!omit_hidden_custom or !entry.hiddenCustom()) break entry.timestamp_ms orelse now;
-    } else now;
-    const stamp = try iso(gpa, start);
+    const recorded_start: ?i64 = for (active) |entry| {
+        if (!omit_hidden_custom or !entry.hiddenCustom()) break entry.timestamp_ms;
+    } else null;
+    const stamp = try iso(gpa, recorded_start orelse now);
     defer gpa.free(stamp);
+    var fallback: FallbackStamp = .{ .now = now };
+    if (recorded_start == null) fallback.remember(stamp);
     try line(&out, .{ .type = "session", .version = @as(usize, 3), .id = sess.id, .cwd = sess.cwd, .timestamp = stamp });
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -255,7 +275,8 @@ fn renderEntries(
         if (omit_hidden_custom and entry.hiddenCustom()) continue;
         defer _ = scratch.reset(.retain_capacity);
         var message = try Message.from(a, entry);
-        if (message.timestamp == null) {
+        const timestamp_missing = message.timestamp == null;
+        if (timestamp_missing) {
             message.timestamp = now;
             message.piZigTimestampKnown = false;
         }
@@ -281,7 +302,12 @@ fn renderEntries(
             .type = "message",
             .id = entry.id,
             .parentId = nullable(if (omit_hidden_custom) retained_tip else entry.parent_id),
-            .timestamp = if (entry.source_stamp) |*stamp_value| stamp_value[0..] else try iso(a, message.timestamp.?),
+            .timestamp = if (entry.source_stamp) |*stamp_value|
+                stamp_value[0..]
+            else if (timestamp_missing)
+                try fallback.get(a)
+            else
+                try iso(a, message.timestamp.?),
             .message = message,
         });
         if (omit_hidden_custom) retained_tip = entry.id;
@@ -306,7 +332,7 @@ fn renderEntries(
             .targetId = entry.id,
             .parentId = nullable(parent),
             .label = label,
-            .timestamp = if (entry.label_stamp) |*label_stamp| label_stamp[0..] else try iso(a, now),
+            .timestamp = if (entry.label_stamp) |*label_stamp| label_stamp[0..] else try fallback.get(a),
         });
         // The per-message arena is kept alive through all metadata records.
         parent = try a.dupe(u8, id);
@@ -320,7 +346,7 @@ fn renderEntries(
             const candidate = try std.fmt.bufPrint(&buf, "pi-zig-info-{d}", .{counter});
             if (sess.entry(candidate) == null) break candidate;
         };
-        try line(&out, .{ .type = "session_info", .id = id, .parentId = nullable(parent), .name = sess.name, .timestamp = try iso(a, now) });
+        try line(&out, .{ .type = "session_info", .id = id, .parentId = nullable(parent), .name = sess.name, .timestamp = try fallback.get(a) });
     }
     return out.toOwnedSlice();
 }
@@ -443,6 +469,96 @@ test "archive active branch, model metadata, millisecond timestamps and unknown 
     try std.testing.expectEqualStrings("test", back.entries.items[1].model.?);
     try std.testing.expect(back.entries.items[1].usage == null);
     try std.testing.expect(back.entries.items[1].timestamp_ms == null);
+}
+
+test "Pi archive reuses only the caller fallback stamp across row resets" {
+    const t = std.testing;
+    const a = t.allocator;
+    const recorded_ms: i64 = 1_709_164_800_012;
+    const fallback_ms: i64 = 1_709_164_801_234;
+    const source_ms: i64 = 1_709_164_800_013;
+    const recorded = "2024-02-29T00:00:00.012Z";
+    const supplied = "2024-02-29T00:00:01.234Z";
+    const source_stamp = "2024-02-29T00:00:00.013Z";
+    const label_stamp = "2024-02-29T00:00:00.014Z";
+
+    const Witness = struct {
+        const Row = struct { kind: []const u8, stamp: []const u8, placeholder: ?i64 = null };
+
+        fn check(allocator: Allocator, raw: []const u8, rows: []const Row) !void {
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            for (rows) |row| {
+                const bytes = lines.next() orelse return error.MissingFixtureArchiveRow;
+                const document = try std.json.parseFromSlice(Value, allocator, bytes, .{});
+                defer document.deinit();
+                try std.testing.expect(document.value == .object);
+                const kind = document.value.object.get("type").?;
+                const timestamp = document.value.object.get("timestamp").?;
+                try std.testing.expect(kind == .string and timestamp == .string);
+                try std.testing.expectEqualStrings(row.kind, kind.string);
+                try std.testing.expectEqualStrings(row.stamp, timestamp.string);
+                if (eq(row.kind, "message")) {
+                    const message = document.value.object.get("message").?;
+                    try std.testing.expect(message == .object);
+                    if (row.placeholder) |expected| {
+                        const known = message.object.get("piZigTimestampKnown").?;
+                        const millis = message.object.get("timestamp").?;
+                        try std.testing.expect(known == .bool and !known.bool and millis == .integer);
+                        try std.testing.expectEqual(expected, millis.integer);
+                    } else {
+                        try std.testing.expect(!message.object.contains("piZigTimestampKnown"));
+                    }
+                }
+            }
+            try std.testing.expectEqualStrings("", lines.next() orelse return error.ExpectedArchiveLineEnd);
+            try std.testing.expect(lines.next() == null);
+        }
+    };
+
+    var many = try session.Session.init(a, "fallback-stamp-fixture", ".");
+    defer many.deinit();
+    try many.setName("Owned archive fixture");
+    const root = try many.append(.{ .id = "", .parent_id = null, .role = "user", .content = "recorded", .timestamp_ms = recorded_ms });
+    const first = try many.append(.{ .id = "", .parent_id = root, .role = "user", .content = "first", .label = "Label one" });
+    const next = try many.append(.{ .id = "", .parent_id = first, .role = "user", .content = "second", .label = "Label two" });
+    _ = try many.append(.{
+        .id = "", .parent_id = next, .role = "user", .content = "raw stamp",
+        .timestamp_ms = source_ms,
+        .source_stamp = source_stamp[0..24].*,
+        .label = "Stored label",
+        .label_stamp = label_stamp[0..24].*,
+    });
+    const bytes = try render(a, &many, fallback_ms);
+    defer a.free(bytes);
+    try Witness.check(a, bytes, &.{
+        .{ .kind = "session", .stamp = recorded },
+        .{ .kind = "message", .stamp = recorded },
+        .{ .kind = "message", .stamp = supplied, .placeholder = fallback_ms },
+        .{ .kind = "message", .stamp = supplied, .placeholder = fallback_ms },
+        .{ .kind = "message", .stamp = source_stamp },
+        .{ .kind = "label", .stamp = supplied },
+        .{ .kind = "label", .stamp = supplied },
+        .{ .kind = "label", .stamp = label_stamp },
+        .{ .kind = "session_info", .stamp = supplied },
+    });
+    try t.expectError(error.InvalidTimestamp, render(a, &many, -1));
+
+    var exact = try session.Session.init(a, "no-fallback-stamp-fixture", ".");
+    defer exact.deinit();
+    _ = try exact.append(.{
+        .id = "", .parent_id = null, .role = "user", .content = "from exact stamp",
+        .timestamp_ms = source_ms,
+        .source_stamp = source_stamp[0..24].*,
+        .label = "Stored label",
+        .label_stamp = label_stamp[0..24].*,
+    });
+    const untouched = try render(a, &exact, -1);
+    defer a.free(untouched);
+    try Witness.check(a, untouched, &.{
+        .{ .kind = "session", .stamp = source_stamp },
+        .{ .kind = "message", .stamp = source_stamp },
+        .{ .kind = "label", .stamp = label_stamp },
+    });
 }
 
 test "explicit Pi tree retains a nonterminal selection and checks projection boundaries" {
