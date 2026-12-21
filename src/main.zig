@@ -1521,7 +1521,10 @@ fn runPackageCommand(
     const cwd = try std.process.currentPathAlloc(io, arena);
     const agent_dir = if (local) try std.fs.path.join(arena, &.{ cwd, ".pi" }) else try config.agentDir(arena, environ);
     if (std.mem.eql(u8, cmd, "update")) {
-        const count = try coding.packages.verify(gpa, io, agent_dir, source);
+        const count = if (source) |selector|
+            try coding.packages.verifyFromCwd(gpa, io, agent_dir, cwd, selector)
+        else
+            try coding.packages.verify(gpa, io, agent_dir, null);
         try tui.render.printLine(io, try std.fmt.allocPrint(arena, "Validated {d} local package(s). Their files are loaded directly; no downloads.", .{count}));
         return;
     }

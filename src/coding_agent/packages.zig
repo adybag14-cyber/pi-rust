@@ -1694,15 +1694,49 @@ pub fn setCategory(gpa: Allocator, io: Io, agent_dir: []const u8, change: Config
     return error.PackageNotFound;
 }
 
+/// Read an alternate selector as registry identity only. Never resolve or
+/// open the spelling. The caller supplies the already selected registry.
+fn directRegistrySelector(rows: []const Package, cwd: ?[]const u8, selector: []const u8) !?usize {
+    const base = cwd orelse return null;
+    if (!std.mem.startsWith(u8, selector, "./")) return null;
+    const leaf = selector[2..];
+    if (std.mem.indexOfScalar(u8, leaf, '/') != null or std.mem.indexOf(u8, leaf, "..") != null or
+        !@import("configured_files.zig").isPortableRelativePath(leaf) or !isLiteralLocalRegistryIdentity(base))
+        return null;
+    if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, base, '/') != null)
+        return null;
+
+    for (rows) |row| {
+        if (row.path.len != base.len + 1 + leaf.len or !std.mem.startsWith(u8, row.path, base) or
+            row.path[base.len] != std.fs.path.sep_str[0] or !eq(row.path[base.len + 1 ..], leaf))
+            continue;
+        if (!isLiteralLocalRegistryIdentity(row.path)) return null;
+        // This is an exact stored path. Retain the old cross-field refusal.
+        return uniqueRegistrySelector(rows, row.path);
+    }
+    return null;
+}
+
 /// Local packages are referenced by path, so update only revalidates them.
 pub fn verify(gpa: Allocator, io: Io, agent_dir: []const u8, name: ?[]const u8) !usize {
+    return verifyRegistered(gpa, io, agent_dir, name, null);
+}
+
+pub fn verifyFromCwd(gpa: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8, selector: []const u8) !usize {
+    return verifyRegistered(gpa, io, agent_dir, selector, cwd);
+}
+
+fn verifyRegistered(gpa: Allocator, io: Io, agent_dir: []const u8, name: ?[]const u8, cwd: ?[]const u8) !usize {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
     const registry = try Registry.load(a, io, agent_dir);
     const rows = registry.items.items;
     const selected: []const Package = if (name) |selector| exact: {
-        const index = (try uniqueRegistrySelector(rows, selector)) orelse return error.PackageNotFound;
+        const index = if (try uniqueRegistrySelector(rows, selector)) |exact_index|
+            exact_index
+        else
+            (try directRegistrySelector(rows, cwd, selector)) orelse return error.PackageNotFound;
         break :exact rows[index..][0..1];
     } else rows;
     var count: usize = 0;

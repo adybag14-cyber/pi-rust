@@ -45,6 +45,7 @@ pub const cases = .{
     .{ "test_local_package_resource_inventory_reports_only_declared_choices", listResourceFiles },
     .{ "test_local_package_resource_inventory_inspects_only_the_named_category", listResourceCategory },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
+    .{ "test_local_package_update_matches_one_direct_registered_source", updatePackageDirectSource },
 };
 
 fn quietStartup(ctx: *Case) !void {
@@ -1382,6 +1383,74 @@ fn listResourceCategory(ctx: *Case) !void {
     }
     try ctx.write(registry, disabled);
     try expect(!(try ctx.exists("agent/packages.json")));
+}
+
+fn updatePackageDirectSource(ctx: *Case) !void {
+    const personal_name = "@local/direct-update-personal";
+    const project_name = "@local/direct-update-project";
+    const user_file = "agent/packages.json";
+    const project_file = ".pi/packages.json";
+    const user_manifest = "{\"name\":\"" ++ personal_name ++ "\",\"pi\":{\"prompts\":[\"./prompts/picked.md\"]}}";
+    const project_manifest = "{\"name\":\"" ++ project_name ++ "\",\"pi\":{\"prompts\":[\"./prompts/picked.md\"]}}";
+    const invalid_manifest = "{\"name\":\"unused-fixture\",\"pi\":false}";
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write("ordinary/package.json", user_manifest);
+    try ctx.write("ordinary/prompts/picked.md", "Owned personal prompt.");
+    try ctx.write("local-ordinary/package.json", project_manifest);
+    try ctx.write("local-ordinary/prompts/picked.md", "Owned project prompt.");
+    try ctx.write("unregistered/package.json", invalid_manifest);
+
+    const Fixture = struct {
+        fn refuse(case_ctx: *Case, call_args: []const []const u8, diagnostic: []const u8) !void {
+            const rejected = try case_ctx.pi(call_args, .{ .success = false, .mock = false });
+            try expect(rejected.term == .exited and rejected.term.exited == 1);
+            try eql("", rejected.stdout);
+            try eql(diagnostic, std.mem.trimEnd(u8, rejected.stderr, "\r\n"));
+        }
+    };
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const personal_row: RegistryRow = .{ .name = personal_name, .path = try ctx.path("ordinary") };
+    const project_row: RegistryRow = .{ .name = project_name, .path = try ctx.path("local-ordinary") };
+    const unused_path = try ctx.path("unregistered");
+    const personal_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{personal_row}, .{});
+    const project_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{project_row}, .{});
+    try ctx.write(user_file, personal_before);
+    try ctx.write(project_file, project_before);
+
+    const validated = "Validated 1 local package(s). Their files are loaded directly; no downloads.\n";
+    for ([_][]const u8{ personal_name, personal_row.path, "./ordinary" }) |source_arg| {
+        try eql(validated, (try ctx.pi(&.{ "update", source_arg }, .{ .mock = false })).stdout);
+    }
+    try eql(validated, (try ctx.pi(&.{ "update", "--local", "./local-ordinary" }, .{ .mock = false })).stdout);
+    try Fixture.refuse(ctx, &.{ "update", "--local", "./ordinary" }, "pi: PackageNotFound");
+    for ([_][]const u8{ "./local-ordinary", "./unregistered", "././ordinary", "./../ordinary", ".\\ordinary", "path:./ordinary", "./ordinary/" }) |source_arg| {
+        try Fixture.refuse(ctx, &.{ "update", source_arg }, "pi: PackageNotFound");
+    }
+    try eql(personal_before, try ctx.read(user_file));
+    try eql(project_before, try ctx.read(project_file));
+
+    const ambiguous = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{
+        personal_row,
+        .{ .name = personal_row.path, .path = unused_path },
+    }, .{});
+    try ctx.write(user_file, ambiguous);
+    try Fixture.refuse(ctx, &.{ "update", personal_row.path }, "pi: AmbiguousPackageSelector");
+    try Fixture.refuse(ctx, &.{ "update", "./ordinary" }, "pi: AmbiguousPackageSelector");
+    try eql(ambiguous, try ctx.read(user_file));
+
+    // A raw exact registered name still wins, even if the alternate path has
+    // a valid manifest. Only the old name's malformed manifest can fail here.
+    const exact_name = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{
+        personal_row,
+        .{ .name = "./ordinary", .path = unused_path },
+    }, .{});
+    try ctx.write(user_file, exact_name);
+    try Fixture.refuse(ctx, &.{ "update", "./ordinary" }, "pi: BadPackageManifest");
+    try eql(exact_name, try ctx.read(user_file));
+    try eql(project_before, try ctx.read(project_file));
+    try eql(user_manifest, try ctx.read("ordinary/package.json"));
+    try eql(project_manifest, try ctx.read("local-ordinary/package.json"));
+    try eql(invalid_manifest, try ctx.read("unregistered/package.json"));
 }
 
 fn badPackage(ctx: *Case) !void {
