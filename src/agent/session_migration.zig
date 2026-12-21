@@ -175,10 +175,27 @@ const Tree = struct {
     }
 };
 
+pub const Validation = struct {
+    original_version: u8,
+    entries: usize,
+    output_bytes: usize,
+};
+
 /// Explicit copy, never an implicit migration during load. For already-v3
 /// input, the same framing and bytes are returned in a new allocation.
 pub fn migrate(gpa: Allocator, input: []const u8) !Archive {
-    if (input.len > Session.max_session_bytes) return error.SessionTooLarge;
+    return walkMigration(Archive, gpa, input, Session.max_session_bytes);
+}
+
+/// Check the same whole archive and report the exact would-be copy length
+/// without creating an owned output. Older versions still encode each row.
+pub fn validate(gpa: Allocator, input: []const u8) !Validation {
+    return walkMigration(Validation, gpa, input, Session.max_session_bytes);
+}
+
+fn walkMigration(comptime Result: type, gpa: Allocator, input: []const u8, max_bytes: usize) !Result {
+    const materialize = Result == Archive;
+    if (input.len > max_bytes) return error.SessionTooLarge;
     var retained = std.heap.ArenaAllocator.init(gpa);
     defer retained.deinit();
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -189,6 +206,7 @@ pub fn migrate(gpa: Allocator, input: []const u8) !Archive {
         std.crypto.secureZero(u8, output.items);
         output.deinit(gpa);
     }
+    var output_bytes: usize = 0;
     var version: u8 = 0;
     var lines = std.mem.splitScalar(u8, input, '\n');
     while (lines.next()) |line| {
@@ -213,16 +231,24 @@ pub fn migrate(gpa: Allocator, input: []const u8) !Archive {
         }
         if (version == 3) continue;
         const encoded = try std.json.Stringify.valueAlloc(a, row, .{});
-        if (encoded.len >= Session.max_session_bytes - output.items.len) return error.SessionTooLarge;
-        try output.appendSlice(gpa, encoded);
-        try output.append(gpa, '\n');
+        // The row and its following LF must both fit, even in count-only mode.
+        if (encoded.len >= max_bytes - output_bytes) return error.SessionTooLarge;
+        if (materialize) {
+            try output.appendSlice(gpa, encoded);
+            try output.append(gpa, '\n');
+        }
+        output_bytes += encoded.len + 1;
     }
     if (version == 0) return error.InvalidSession;
-    return .{
+    return if (materialize) .{
         .allocator = gpa,
         .bytes = if (version == 3) try gpa.dupe(u8, input) else try output.toOwnedSlice(gpa),
         .entries = tree.nodes.items.len,
         .original_version = version,
+    } else .{
+        .original_version = version,
+        .entries = tree.nodes.items.len,
+        .output_bytes = if (version == 3) input.len else output_bytes,
     };
 }
 
@@ -409,4 +435,79 @@ test "migration refuses ambiguous trees, future schema and unrelated compaction 
         \\{"type":"custom","id":"b","parentId":null}
         \\{"type":"compaction","id":"c","parentId":"b","firstKeptEntryId":"a"}
     ));
+}
+
+test "migration validation counts exact copy bytes without materializing output" {
+    const t = std.testing;
+    const a = t.allocator;
+    const legacy = "{\"type\":\"session\",\"id\":\"v1\",\"cwd\":\".\"}\n" ++
+        "{\"type\":\"custom\",\"data\":{\"amount\":1.0700e-3,\"note\":\"a\\nb\"}}\n" ++
+        "{\"type\":\"custom\"}\n" ++
+        "{\"type\":\"custom\"}";
+    const structured = "{\"type\":\"session\",\"version\":2,\"id\":\"v2\",\"cwd\":\".\"}\n" ++
+        "{\"type\":\"custom\",\"id\":\"root\",\"parentId\":null,\"data\":{\"amount\":1.0700e-3,\"note\":\"a\\nb\"}}";
+    const framed = "\r\n{\"type\":\"session\",\"version\":3,\"id\":\"v3\",\"cwd\":\".\"}\r\n" ++
+        "{\"type\":\"custom\",\"id\":\"root\",\"parentId\":null}\r\n" ++
+        "{\"type\":\"custom\",\"id\":\"left\",\"parentId\":\"root\"}\r\n" ++
+        "{\"type\":\"custom\",\"id\":\"right\",\"parentId\":\"root\"}\r\n\r\n";
+    const scenarios = [_]struct { input: []const u8, version: u8, entries: usize }{
+        .{ .input = legacy, .version = 1, .entries = 3 },
+        .{ .input = structured, .version = 2, .entries = 1 },
+        .{ .input = framed, .version = 3, .entries = 3 },
+    };
+    for (scenarios) |scenario| {
+        var owned = try migrate(a, scenario.input);
+        defer owned.deinit();
+        const report = try validate(a, scenario.input);
+        try t.expectEqual(Validation{ .original_version = scenario.version, .entries = scenario.entries, .output_bytes = owned.bytes.len }, report);
+        if (scenario.version == 3) {
+            try t.expectEqualStrings(scenario.input, owned.bytes);
+            try t.expect(scenario.input.ptr != owned.bytes.ptr);
+        } else {
+            try t.expect(std.mem.indexOf(u8, owned.bytes, "\"amount\":1.0700e-3,\"note\":\"a\\nb\"") != null);
+            const cap = owned.bytes.len;
+            // The cap-minus-one case must pass the input gate and fail on the
+            // emitted row plus LF, not on oversized source bytes.
+            try t.expect(scenario.input.len < cap);
+            try t.expectEqual(report, try walkMigration(Validation, a, scenario.input, cap));
+            var exactly = try walkMigration(Archive, a, scenario.input, cap);
+            defer exactly.deinit();
+            try t.expectEqualStrings(owned.bytes, exactly.bytes);
+            try t.expectError(error.SessionTooLarge, walkMigration(Validation, a, scenario.input, cap - 1));
+            try t.expectError(error.SessionTooLarge, walkMigration(Archive, a, scenario.input, cap - 1));
+        }
+    }
+
+    const legacy_limit = (try validate(a, legacy)).output_bytes;
+    const invalid_legacy = legacy ++ "\n{\"type\":\"context_edit\"}\n";
+    try t.expect(invalid_legacy.len < legacy_limit);
+    try t.expectError(error.SessionTooLarge, walkMigration(Validation, a, invalid_legacy, legacy_limit - 1));
+    try t.expectError(error.SessionTooLarge, walkMigration(Archive, a, invalid_legacy, legacy_limit - 1));
+    try t.expectError(error.AmbiguousLegacyTree, walkMigration(Validation, a, invalid_legacy, legacy_limit));
+    try t.expectError(error.AmbiguousLegacyTree, walkMigration(Archive, a, invalid_legacy, legacy_limit));
+
+    const bad_link = framed ++
+        "{\"type\":\"context_edit\",\"id\":\"edit\",\"parentId\":\"left\",\"targetId\":\"right\",\"replacement\":null}\r\n";
+    try t.expectError(error.InvalidSession, validate(a, bad_link));
+    try t.expectError(error.InvalidSession, migrate(a, bad_link));
+
+    var measured = std.testing.FailingAllocator.init(a, .{});
+    const checked = try validate(measured.allocator(), framed);
+    const stop_at = measured.alloc_index;
+    try t.expect(stop_at > 0);
+    try t.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+
+    // The same allocator boundary admits the count but refuses the extra
+    // v3 transfer. No allocation ordinal is hard-coded.
+    var count_only = std.testing.FailingAllocator.init(a, .{ .fail_index = stop_at });
+    try t.expectEqual(checked, try validate(count_only.allocator(), framed));
+    try t.expect(!count_only.has_induced_failure);
+    var with_copy = std.testing.FailingAllocator.init(a, .{ .fail_index = stop_at });
+    if (migrate(with_copy.allocator(), framed)) |unexpected| {
+        var owned = unexpected;
+        defer owned.deinit();
+        return error.ExpectedCopyAllocationFailure;
+    } else |err| try t.expect(err == error.OutOfMemory);
+    try t.expect(with_copy.has_induced_failure);
+    try t.expectEqual(with_copy.allocated_bytes, with_copy.freed_bytes);
 }
