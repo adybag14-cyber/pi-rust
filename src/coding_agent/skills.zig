@@ -345,6 +345,17 @@ fn appendXml(out: *std.ArrayList(u8), a: Allocator, value: []const u8) !void {
     try out.appendSlice(a, value[start..]);
 }
 
+fn appendXmlDescription(out: *std.ArrayList(u8), a: Allocator, doc: markdown.Document) !void {
+    const limit = 1024;
+    if (doc.style == .plain and doc.description.len <= limit) {
+        // The skill owns these bytes until the XML writer copies them.
+        return appendXml(out, a, doc.description);
+    }
+    const description = try doc.describe(a, limit);
+    defer a.free(description);
+    return appendXml(out, a, description);
+}
+
 pub fn invocation(a: Allocator, skill: Skill, cwd: []const u8, args: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -377,17 +388,59 @@ pub fn summarizeFor(a: Allocator, skills: []const Skill, reader: Reader) ![]u8 {
         try out.appendSlice(a, "</name>\n    <description>");
         // Legacy native skills may lack metadata. Never promote their
         // first body line to a system instruction.
-        if (doc.has_description) {
-            const description = try doc.describe(a, 1024);
-            defer a.free(description);
-            try appendXml(&out, a, description);
-        }
+        if (doc.has_description) try appendXmlDescription(&out, a, doc);
         try out.appendSlice(a, "</description>\n    <location>");
         try appendXml(&out, a, skill.path);
         try out.appendSlice(a, "</location>\n  </skill>\n");
     }
     if (out.items.len > 0) try out.appendSlice(a, "</available_skills>");
     return out.toOwnedSlice(a);
+}
+
+test "skill summaries escape borrowed plain descriptions without allocating a copy" {
+    const t = std.testing;
+    const plain = markdown.parse("---\ndescription: 'A < B & C > D \"quoted\"'\n---\nfictional body");
+    const escaped = "A &lt; B &amp; C &gt; D &quot;quoted&quot;";
+    var backing: [escaped.len]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&backing);
+    const limited = fixed.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(limited);
+    try out.ensureTotalCapacityPrecise(limited, escaped.len);
+    try t.expectError(error.OutOfMemory, limited.alloc(u8, 1));
+    try appendXmlDescription(&out, limited, plain);
+    try t.expectEqualStrings(escaped, out.items);
+
+    const clipped = [_]u8{'x'} ** 1023;
+    const cases = [_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "---\ndescription: " ++ clipped ++ "\xc3\xa9tail\n---\nowned body",
+            .expected = &clipped,
+        },
+        .{
+            .source = "---\ndescription: >\n  folded &\n  next <\n---\nowned body",
+            .expected = "folded &amp; next &lt;",
+        },
+        .{
+            .source = "---\ndescription: |\n  literal &\n    indented >\n---\nowned body",
+            .expected = "literal &amp;   indented &gt;",
+        },
+    };
+    for (cases) |item| {
+        var xml: std.ArrayList(u8) = .empty;
+        defer xml.deinit(t.allocator);
+        try appendXmlDescription(&xml, t.allocator, markdown.parse(item.source));
+        try t.expectEqualStrings(item.expected, xml.items);
+    }
+
+    const summary = try summarize(t.allocator, &.{.{
+        .name = "legacy",
+        .path = "owned/legacy/SKILL.md",
+        .content = "# Fictional legacy body marker\n",
+    }});
+    defer t.allocator.free(summary);
+    try t.expect(std.mem.indexOf(u8, summary, "<description></description>") != null);
+    try t.expect(std.mem.indexOf(u8, summary, "legacy body marker") == null);
 }
 
 test "discover skills from temp dir" {
