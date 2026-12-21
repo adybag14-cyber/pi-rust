@@ -30,6 +30,7 @@ pub const cases = .{
     .{ "test_cli_jsonl_checks_exact_stored_entry_before_any_archive_projection", cliJsonlUnprojectedEntry },
     .{ "test_cli_html_export_stdout_matches_the_selected_offline_document", cliHtmlStdout },
     .{ "test_cli_html_export_stdout_escapes_only_complete_indented_assistant_fences", cliHtmlIndentedFences },
+    .{ "test_cli_and_rpc_html_export_keep_malformed_backtick_info_plain", htmlBacktickInfo },
     .{ "test_cli_piped_html_can_omit_hidden_rows_and_bookmarks", cliHtmlOmitHidden },
     .{ "test_cli_archive_stdin_requires_explicit_piped_export_and_keeps_branch_rules", cliArchiveStdin },
     .{ "test_cli_piped_selected_archive_writes_only_explicit_new_files", cliArchiveStdinNamedFiles },
@@ -940,6 +941,46 @@ fn cliHtmlIndentedFences(ctx: *Case) !void {
     try eql(input, original);
     try eql(input, try ctx.read(archive));
     try expect(!(try ctx.exists("-")));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn htmlBacktickInfo(ctx: *Case) !void {
+    const source = "owned-fence-info.jsonl";
+    const cli_path = "owned-fence-info-cli.html";
+    const rpc_path = "owned-fence-info-rpc.html";
+    // Keep the malformed block last so its would-be closer exercises the
+    // ordinary unmatched-indented fallback without spanning another block.
+    const input =
+        \\{"type":"header","id":"fence-info-fixture","cwd":".","name":"Fictional fence info","tipId":"answer"}
+        \\{"type":"message","id":"answer","parentId":null,"role":"assistant","content":"```zig\n<ordinary-fence-kept>&\n```\n  ~~~~tilde`info\r\n<tilde-info-kept>&\r\n ~~~~ \t\r\n  ```zig`info\r\n<malformed-info-literal>&\"'\r\n ``` \t\r\n"}
+        \\
+    ;
+    try ctx.write(source, input);
+    try expect(!(try ctx.exists(cli_path)) and !(try ctx.exists(rpc_path)));
+    const cli = try ctx.pi(&.{ "--export", source, cli_path, "--offline", "--no-tools", "--no-mcp", "--no-approve" }, .{ .mock = false });
+    try eql("Exported to: " ++ cli_path ++ "\n", cli.stdout);
+    try eql("", cli.stderr);
+
+    try ctx.answers(&.{});
+    const replies = try ctx.rpc(
+        "{\"type\":\"export_html\",\"id\":\"info\",\"outputPath\":\"" ++ rpc_path ++ "\"}\n",
+        &.{ "--session", source, "--no-tools", "--no-mcp", "--no-approve" },
+    );
+    try expect(replies.len == 1);
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"info\",\"command\":\"export_html\",\"success\":true,\"data\":{\"path\":\"" ++ rpc_path ++ "\"}}", replies[0]);
+
+    const cli_document = try ctx.read(cli_path);
+    const rpc_document = try ctx.read(rpc_path);
+    try eql(cli_document, rpc_document);
+    try expect(std.mem.startsWith(u8, cli_document, "<!DOCTYPE html>"));
+    try expect(std.mem.endsWith(u8, cli_document, "</body></html>\n"));
+    try has(cli_document, "<pre class=\"code\"><code>```zig\n&lt;ordinary-fence-kept&gt;&amp;\n```\n</code></pre>" ++
+        "<pre class=\"code\"><code>  ~~~~tilde`info\r\n&lt;tilde-info-kept&gt;&amp;\r\n ~~~~ \t\r\n</code></pre>" ++
+        "<pre>  ```zig`info\r\n&lt;malformed-info-literal&gt;&amp;&quot;&#39;\r\n ``` \t\r\n</pre>");
+    try expect(std.mem.count(u8, cli_document, "<pre class=\"code\"><code>") == 2);
+    try expect(std.mem.count(u8, cli_document, "</code></pre>") == 2);
+    try not(cli_document, "<malformed-info-literal>");
+    try eql(input, try ctx.read(source));
     try expect((try ctx.sessionFiles()).len == 0);
 }
 

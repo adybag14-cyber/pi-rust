@@ -316,7 +316,9 @@ fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
         if (line.len >= 3 and (line[0] == 0x60 or line[0] == '~')) {
             var n: usize = 1;
             while (n < line.len and line[n] == line[0]) n += 1;
-            if (marker == 0 and n >= 3) {
+            if (marker == 0 and n >= 3 and
+                (line[0] != 0x60 or std.mem.indexOfScalar(u8, line[n..], 0x60) == null))
+            {
                 // Keep the old zero-margin prefix split even when its opener is unmatched.
                 if (marker_at == i) {
                     try block(w, text[start..i], false);
@@ -569,6 +571,44 @@ test "export HTML recognizes complete assistant fences with up to three leading 
         .{
             .source = "  ```\n<user>\n   ```\n",
             .expected = "<pre>  ```\n&lt;user&gt;\n   ```\n</pre>",
+            .assistant = false,
+        },
+    }) |sample| {
+        var exact: ExportWriter = .{ .output = .init(gpa), .limit = sample.expected.len };
+        defer exact.output.deinit();
+        try body(&exact, sample.source, sample.assistant);
+        try std.testing.expectEqualStrings(sample.expected, exact.output.written());
+
+        var short: ExportWriter = .{ .output = .init(gpa), .limit = sample.expected.len - 1 };
+        defer short.output.deinit();
+        try std.testing.expectError(error.ExportTooLarge, body(&short, sample.source, sample.assistant));
+    }
+}
+
+test "export HTML leaves backtick info containing a backtick as plain text" {
+    const gpa = std.testing.allocator;
+    const backtick_body = "```zig\n<tag>&\"'\n```\n";
+    const Fixture = struct {
+        source: []const u8,
+        expected: []const u8,
+        assistant: bool = true,
+    };
+    for ([_]Fixture{
+        .{
+            .source = "  ```zig`info\r\n<tag>&\"'\r\n ``` \t\r\n",
+            .expected = "<pre>  ```zig`info\r\n&lt;tag&gt;&amp;&quot;&#39;\r\n ``` \t\r\n</pre>",
+        },
+        .{
+            .source = "  ~~~~zig`info\r\n<tag>&\"'\r\n ~~~~ \t\r\n",
+            .expected = "<pre class=\"code\"><code>  ~~~~zig`info\r\n&lt;tag&gt;&amp;&quot;&#39;\r\n ~~~~ \t\r\n</code></pre>",
+        },
+        .{
+            .source = backtick_body,
+            .expected = "<pre class=\"code\"><code>```zig\n&lt;tag&gt;&amp;&quot;&#39;\n```\n</code></pre>",
+        },
+        .{
+            .source = backtick_body,
+            .expected = "<pre>```zig\n&lt;tag&gt;&amp;&quot;&#39;\n```\n</pre>",
             .assistant = false,
         },
     }) |sample| {
