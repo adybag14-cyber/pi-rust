@@ -1103,6 +1103,7 @@ fn start(init: std.process.Init) !void {
     defer if (next_draft) |draft| gpa.free(draft);
     var follow_up_drafts: coding.followup_drafts.Queue = .{};
     defer follow_up_drafts.deinit(gpa);
+    var follow_up_review_pending = false;
     var attachment: coding.local_attachment.Pending = .{};
     defer attachment.clear(gpa);
     var history: tui.editor.History = .{};
@@ -1131,7 +1132,14 @@ fn start(init: std.process.Init) !void {
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
         const autocomplete_limit = presentation.autocompleteLimit(&settings, local_fullscreen_terminal);
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, draft, .{ .autocomplete_max_visible = autocomplete_limit, .editor_padding_x = settings.editor_padding_x, .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
+        const queued_review = if (follow_up_review_pending and draft == null)
+            follow_up_drafts.latestForReview(sess.id, sess.tip_id)
+        else
+            null;
+        follow_up_review_pending = false;
+        var queued_review_entered = false;
+        const initial_literal: ?[]const u8 = if (queued_review) |text| text else draft;
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = settings.editor_padding_x, .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -1141,7 +1149,13 @@ fn start(init: std.process.Init) !void {
         };
         defer gpa.free(input.text);
         switch (input.intent) {
-            .submit => {},
+            .submit => {
+                if (queued_review_entered) {
+                    const reviewed = queued_review orelse continue;
+                    const taken = follow_up_drafts.takeReviewedLatest(gpa, sess.id, sess.tip_id, reviewed) orelse continue;
+                    gpa.free(taken);
+                }
+            },
             .hold_follow_up => {
                 follow_up_drafts.stage(gpa, input.text, sess.id, sess.tip_id) catch |err| switch (err) {
                     error.FollowUpDraftQueueFull, error.InvalidFollowUpDraft, error.FollowUpDraftContextChanged => {
@@ -1184,8 +1198,8 @@ fn start(init: std.process.Init) !void {
                 continue;
             },
             .restore_follow_up => {
-                next_draft = follow_up_drafts.take(gpa, true);
-                try tui.render.printLine(io, if (next_draft != null)
+                follow_up_review_pending = follow_up_drafts.len() != 0;
+                try tui.render.printLine(io, if (follow_up_review_pending)
                     "Recovered follow-up draft for review."
                 else
                     "No follow-up draft is queued.");

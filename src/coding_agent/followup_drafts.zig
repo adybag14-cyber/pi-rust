@@ -79,6 +79,19 @@ pub const Queue = struct {
         if (new_owner) |created| self.owner = created;
     }
 
+    // Borrow only across the existing synchronous foreground editor read.
+    pub fn latestForReview(self: *const Queue, session: []const u8, leaf: ?[]const u8) ?[]const u8 {
+        const bound = self.owner orelse return null;
+        if (!bound.matches(session, leaf) or self.len() == 0) return null;
+        return self.items.items[self.len() - 1];
+    }
+
+    pub fn takeReviewedLatest(self: *Queue, a: Allocator, session: []const u8, leaf: ?[]const u8, reviewed: []const u8) ?[]u8 {
+        const latest = self.latestForReview(session, leaf) orelse return null;
+        if (latest.ptr != reviewed.ptr or latest.len != reviewed.len) return null;
+        return self.take(a, true);
+    }
+
     /// Transfer one allocation to the caller exactly once.
     pub fn take(self: *Queue, a: Allocator, recent: bool) ?[]u8 {
         if (self.len() == 0) return null;
@@ -124,6 +137,35 @@ test "follow-up drafts preserve exact FIFO and latest restore without following 
     try q.stage(a, "only original branch", "session", "tip-2");
     try t.expect(q.sync(a, "session", "other-tip"));
     try t.expect(q.take(a, false) == null);
+}
+
+test "held review only takes the same newest allocation under the same owner" {
+    const t = std.testing;
+    const a = t.allocator;
+    var q: Queue = .{};
+    defer q.deinit(a);
+    try q.stage(a, "older", "owned", "tip");
+    try q.stage(a, "newer", "owned", "tip");
+    const older = q.items.items[0];
+    const newest = q.latestForReview("owned", "tip").?;
+    try t.expectEqualStrings("newer", newest);
+    try t.expect(q.latestForReview("different", "tip") == null);
+    try t.expect(q.takeReviewedLatest(a, "owned", "other-tip", newest) == null);
+    try t.expect(q.takeReviewedLatest(a, "owned", "tip", older) == null);
+    const equal_copy = try a.dupe(u8, newest);
+    defer a.free(equal_copy);
+    try t.expect(q.takeReviewedLatest(a, "owned", "tip", equal_copy) == null);
+    try t.expectEqual(@as(usize, 2), q.len());
+    try t.expectEqual(@as(usize, 10), q.bytes);
+    try t.expect(q.latestForReview("owned", "tip").?.ptr == newest.ptr);
+
+    const consumed = q.takeReviewedLatest(a, "owned", "tip", newest).?;
+    defer a.free(consumed);
+    try t.expectEqualStrings("newer", consumed);
+    try t.expectEqual(@as(usize, 1), q.len());
+    try t.expectEqual(@as(usize, 5), q.bytes);
+    try t.expect(q.latestForReview("owned", "tip").?.ptr == older.ptr);
+    try t.expectEqualStrings("older", older);
 }
 
 test "follow-up draft queue caps count and retained UTF-8 bytes" {

@@ -88,6 +88,8 @@ pub const DraftPreferences = struct {
     draft_copy_on_select: bool = false,
     fullscreen_ownership: ?FullscreenOwnership = null,
     external_editor: ?ExternalEditor = null,
+    // Optional foreground-only acknowledgement, never set by line fallback.
+    seeded_literal_entered: ?*bool = null,
 };
 
 pub const ExternalEditor = struct {
@@ -176,6 +178,7 @@ pub const ComposerJob = struct {
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
+    if (prefs.seeded_literal_entered) |entered| entered.* = false;
     var keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
         if (initial_literal != null) try render.printLine(io, "Cannot edit here; no draft was sent.");
         try render.prompt(io);
@@ -222,7 +225,14 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
     try keyboard.restore();
     restore = false;
     if (message.intent == .submit) try history.remember(a, message);
+    if (prefs.seeded_literal_entered) |entered| entered.* = didEnterLiteralSeed(initial_literal, message);
     return message;
+}
+
+// Called only after a successful raw editor read. A non-null seed is copied
+// before reading, and only Enter returns its literal framing. Ctrl+C does not.
+fn didEnterLiteralSeed(raw_editor_seed: ?[]const u8, message: Message) bool {
+    return raw_editor_seed != null and message.literal and message.intent == .submit;
 }
 
 fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool) !PhysicalLine {
@@ -347,6 +357,41 @@ test "discard, fail closed on malformed framing, enforce one aggregate budget" {
     try std.testing.expectError(error.LineTooLong, readBounded(&many, a, null, 14, null));
     var secret = Io.Reader.fixed("/paste\n /login demo fixture\n/send\n");
     try std.testing.expectError(error.CredentialsInPaste, read(&secret, a, null));
+}
+
+test "only a seeded raw Enter can acknowledge a follow-up review" {
+    const t = std.testing;
+    const a = t.allocator;
+    const seed = "held draft";
+    const opts = editor.Options{ .history = &.{}, .commands = &.{}, .initial_literal = seed };
+
+    var cancel = Io.Reader.fixed("\x03");
+    const discarded = try readBounded(&cancel, a, null, 1024, opts);
+    defer a.free(discarded.text);
+    try t.expectEqualStrings("", discarded.text);
+    try t.expect(!discarded.literal);
+    try t.expect(!didEnterLiteralSeed(seed, discarded));
+
+    var enter = Io.Reader.fixed("!\r");
+    const reviewed = try readBounded(&enter, a, null, 1024, opts);
+    defer a.free(reviewed.text);
+    try t.expectEqualStrings("held draft!", reviewed.text);
+    try t.expect(didEnterLiteralSeed(seed, reviewed));
+
+    var clear_enter = Io.Reader.fixed("\x15\r");
+    const cleared = try readBounded(&clear_enter, a, null, 1024, opts);
+    defer a.free(cleared.text);
+    try t.expectEqualStrings("", cleared.text);
+    try t.expect(didEnterLiteralSeed(seed, cleared));
+
+    var fallback = Io.Reader.fixed("/paste\n/send\n");
+    const plain = try readBounded(&fallback, a, null, 1024, null);
+    defer a.free(plain.text);
+    try t.expectEqualStrings(cleared.text, plain.text);
+    try t.expectEqual(cleared.literal, plain.literal);
+    try t.expectEqual(cleared.intent, plain.intent);
+    try t.expectEqual(cleared.unconfirmed_plain_submission, plain.unconfirmed_plain_submission);
+    try t.expect(!didEnterLiteralSeed(null, plain));
 }
 
 test "key editor shares multiline framing and protects pasted local commands" {

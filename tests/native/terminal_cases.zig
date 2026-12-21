@@ -70,6 +70,7 @@ pub const cases = .{
     .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
     .{ "test_fullscreen_follow_up_drafts_require_dispatch_or_return_as_literal_review", heldFollowUps },
     .{ "test_explicit_pi_follow_up_chords_require_literal_review_before_sending", compatibleFollowUpChords },
+    .{ "test_posix_fullscreen_dequeue_cancel_keeps_latest_until_deliberate_clear", cancelledFollowUpReview },
     .{ "test_fullscreen_follow_up_and_dequeue_keep_drawable_completion_until_submit", followUpCompletionOwnership },
     .{ "test_fullscreen_completion_does_not_rewrite_existing_arguments", suggestionsBeforeArguments },
     .{ "test_fullscreen_autocomplete_visible_limit_is_only_presentation", viewportLimits },
@@ -5147,6 +5148,55 @@ fn compatibleFollowUpChords(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Recovered follow-up draft for review."));
     try ctx.expectUsers(archive, &.{ "first chord", "/tree" });
+}
+
+fn cancelledFollowUpReview(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const source =
+        \\{"type":"header","id":"dequeue-cancel-owner","cwd":".","tipId":"m1","next_seq":2}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"original dequeue fixture entry"}
+        \\
+    ;
+    const archive = "dequeue-cancel-review.jsonl";
+    const bindings = "{\"app.message.followUp\":\"f9\",\"app.message.dequeue\":\"f10\"}";
+    const older = "q74-older";
+    const latest = "q74-latest";
+    const hold = "\x1b[20~";
+    const dequeue = "\x1b[21~";
+    try ctx.write(archive, source);
+    try ctx.write("agent/keybindings.json", bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{"--no-tools"},
+        .timeout_ms = 16000,
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = older ++ hold },
+            .{ .wait_for = .prompt, .keys = latest ++ hold },
+            .{ .wait_for = .prompt, .keys = dequeue },
+            .{ .wait_for = .{ .saw = "| " ++ latest }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = dequeue },
+            // This is a new raw frame after cancel and another F10, not the earlier review.
+            .{ .wait_for = .{ .saw = "| " ++ latest }, .keys = "\x15\r" },
+            .{ .wait_for = .prompt, .keys = dequeue },
+            .{ .wait_for = .{ .saw = "| " ++ older }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Follow-up draft held locally; not sent."));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, "Recovered follow-up draft for review."));
+    try Case.absent(output, "No follow-up draft is queued.");
+    try Case.absent(output, "Turn failed:");
+    try Case.absent(output, "Model request cancelled.");
+    try Case.absent(output, "hello"); // First reply of the existing unused offline fixture.
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try ctx.expectUsers(archive, &.{"original dequeue fixture entry"});
+    try std.testing.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
 }
 
 fn followUpCompletionOwnership(ctx: *Case) !void {
