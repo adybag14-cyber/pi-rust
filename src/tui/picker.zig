@@ -678,11 +678,13 @@ const Menu = struct {
             if (index) |row| if (self.checked) |checked| {
                 gutter = if (checked[row]) "[x] " else "[ ] ";
             };
-            const text = if (index) |row| blk: {
-                if (self.show_paths) if (self.saved) |rows| break :blk rows[row].path;
-                break :blk self.labels[row];
-            } else "";
-            try line(writer, text, width, i == self.pos and self.count > 0, gutter);
+            const text = if (index) |row| self.labels[row] else "";
+            const active = i == self.pos and self.count > 0;
+            if (self.show_paths) if (self.saved) |rows| if (index) |row| {
+                try lineWithSavedPath(writer, text, rows[row].path, width, active, gutter);
+                continue;
+            };
+            try line(writer, text, width, active, gutter);
         }
     }
 
@@ -731,15 +733,30 @@ const Menu = struct {
         return .{ .fits = .{ .bytes = end, .remaining = remaining } };
     }
 
+    const row_cell_cap = 240;
+    // The legacy malformed-scalar repair writes at most 12 bytes for a
+    // high lead charged two cells. Other paths use no more bytes per cell.
+    const row_clip_bytes = 6 * row_cell_cap;
+    const ClippedRowText = struct { consumed: usize, remaining: usize };
+
+    fn rowLead(w: *Io.Writer, width: usize, active: bool, gutter: []const u8) !?usize {
+        try w.writeAll("\r\x1b[2K");
+        if (width <= 4) return null;
+        try w.writeAll(if (active) "> " else "  ");
+        if (width <= 3 + gutter.len) return null;
+        try w.writeAll(gutter);
+        return @min(width - 3 - gutter.len, row_cell_cap);
+    }
+
     // Imported labels still use the existing safe text writer. A bounded
     // clean grapheme either fits whole or is left out of the current row.
     fn line(w: *Io.Writer, label: []const u8, width: usize, active: bool, gutter: []const u8) !void {
-        try w.writeAll("\r\x1b[2K");
-        if (width <= 4) return;
-        try w.writeAll(if (active) "> " else "  ");
-        if (width <= 3 + gutter.len) return;
-        try w.writeAll(gutter);
-        var cells: usize = @min(width - 3 - gutter.len, 240);
+        const budget = (try rowLead(w, width, active, gutter)) orelse return;
+        _ = try clipRowText(w, label, budget);
+    }
+
+    fn clipRowText(w: *Io.Writer, label: []const u8, budget: usize) !ClippedRowText {
+        var cells = budget;
         var i: usize = 0;
         while (i < label.len and cells > 0) {
             switch (completeLabelCluster(label[i..], cells)) {
@@ -776,6 +793,51 @@ const Menu = struct {
             cells -= cost;
             i += n;
         }
+        return .{ .consumed = i, .remaining = cells };
+    }
+
+    fn lineWithSavedPath(w: *Io.Writer, label: []const u8, path: []const u8, width: usize, active: bool, gutter: []const u8) !void {
+        const budget = @min(width -| 3 -| gutter.len, row_cell_cap);
+        const gap = 2;
+        if (budget < 20 or label.len == 0 or path.len == 0) return line(w, label, width, active, gutter);
+
+        // Preserve space for the title and ID first. Reuse the unchanged
+        // clipper for both sides, including its malformed-input rules.
+        const path_floor = @min(@as(usize, 24), (budget - gap) / 2);
+        const label_limit = budget - gap - path_floor;
+        var row_bytes: [row_clip_bytes]u8 = undefined;
+        var body = Io.Writer.fixed(&row_bytes);
+        const left = try clipRowText(&body, label, label_limit);
+        const title_end = body.buffered().len;
+        if (title_end == 0) return line(w, label, width, active, gutter);
+
+        const path_limit = budget - gap - (label_limit - left.remaining);
+        var path_bytes: [row_clip_bytes]u8 = undefined;
+        var right = Io.Writer.fixed(&path_bytes);
+        var fitted = try clipRowText(&right, path, path_limit);
+        const clipped = fitted.consumed != path.len;
+        const omission = "...";
+        if (clipped) {
+            right = Io.Writer.fixed(&path_bytes);
+            fitted = try clipRowText(&right, path, path_limit - omission.len);
+            if (right.buffered().len == 0) return line(w, label, width, active, gutter);
+            try right.writeAll(omission);
+        }
+        if (right.buffered().len == 0) return line(w, label, width, active, gutter);
+        const blanks = [_]u8{' '} ** row_cell_cap;
+        try body.writeAll(blanks[0 .. gap + fitted.remaining]);
+        const path_start = body.buffered().len;
+        try body.writeAll(right.buffered());
+
+        // A leading mark or trailing prepend must not join independent
+        // columns or the ASCII omission cue. Check only this bounded row.
+        const grapheme = @import("grapheme.zig");
+        const ready = body.buffered();
+        if (!grapheme.boundary(ready, title_end) or !grapheme.boundary(ready, path_start) or
+            (clipped and !grapheme.boundary(ready, ready.len - omission.len)))
+            return line(w, label, width, active, gutter);
+        _ = try rowLead(w, width, active, gutter);
+        try w.writeAll(ready);
     }
 
     fn cycleResumeSort(self: *Menu, a: Allocator) !void {
@@ -2275,6 +2337,64 @@ test "picker line keeps ASCII gutters and legacy scalar repairs without embedded
         try t.expectEqualStrings(case.expected, writer.buffered());
         try t.expect(std.mem.indexOfAny(u8, writer.buffered(), "\n\t") == null);
     }
+}
+
+test "saved picker path mode keeps the title and right path on one owned row" {
+    const t = std.testing;
+    const title = "Example  own-id";
+    const path = "/owned/sessions/local.jsonl";
+    const prefix = "\r\x1b[2K> ";
+    var saved = [_]Saved{.{ .path = path }};
+    var indices: [1]usize = undefined;
+    var menu = Menu{ .labels = &.{title}, .matches = &indices, .saved = &saved, .page = 1 };
+    var storage: [512]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    menu.filter();
+    try menu.draw(&writer, 80);
+    try t.expectEqualStrings("\r\x1b[2K  [1/1] recent Filter: \n" ++ prefix ++ title, writer.buffered());
+
+    menu.show_paths = true;
+    writer = Io.Writer.fixed(&storage);
+    try menu.draw(&writer, 80);
+    const gap = " " ** (80 - 3 - title.len - path.len);
+    try t.expectEqualStrings("\r\x1b[2K  [1/1] recent paths Filter: \n" ++ prefix ++ title ++ gap ++ path, writer.buffered());
+
+    // The already admitted thread gutter still reserves its own cells.
+    writer = Io.Writer.fixed(&storage);
+    try Menu.lineWithSavedPath(&writer, title, path, 80, false, "| ");
+    const thread_gap = " " ** (80 - 3 - "| ".len - title.len - path.len);
+    try t.expectEqualStrings("\r\x1b[2K  | " ++ title ++ thread_gap ++ path, writer.buffered());
+}
+
+test "saved title and path clipping keeps clusters, separators and the cell cap" {
+    const t = std.testing;
+    const prefix = "\r\x1b[2K> ";
+    const accent = "e\u{0301}";
+    const joined = "\u{1f469}\u{200d}\u{1f4bb}";
+    const cases = [_]struct { label: []const u8, path: []const u8, width: usize, expected: []const u8 }{
+        .{ .label = "local title", .path = "/owned/leaf", .width = 18, .expected = "local title" },
+        .{ .label = "abcdefghijklm" ++ accent, .path = "/tmp/a", .width = 32, .expected = "abcdefghijklm" ++ " " ** 10 ++ "/tmp/a" },
+        .{ .label = "title:id", .path = "/owned/sessions" ++ joined ++ "/bar", .width = 32, .expected = "title:id   /owned/sessions..." },
+        .{ .label = accent ++ " Unit", .path = "/x/" ++ joined ++ "a", .width = 80, .expected = accent ++ " Unit" ++ " " ** 59 ++ "/x/" ++ joined ++ "a" },
+        .{ .label = "left", .path = "\u{0301}/owned", .width = 80, .expected = "left" },
+        .{ .label = "left\u{0600}", .path = "/owned", .width = 80, .expected = "left\u{0600}" },
+        .{ .label = "A" ** 280, .path = "/" ++ "p" ** 300, .width = 500, .expected = "A" ** 214 ++ "  /" ++ "p" ** 20 ++ "..." },
+    };
+    for (cases) |example| {
+        var storage: [512]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try Menu.lineWithSavedPath(&writer, example.label, example.path, example.width, true, "");
+        try t.expectEqualStrings(prefix ++ example.expected, writer.buffered());
+    }
+
+    var storage: [512]u8 = undefined;
+    var writer = Io.Writer.fixed(&storage);
+    try Menu.lineWithSavedPath(&writer, "title:id", "/owned/\xc2\nX\t\x1b[2J", 80, true, "");
+    const actual = writer.buffered();
+    try t.expect(std.mem.startsWith(u8, actual, prefix ++ "title:id  "));
+    try t.expect(std.mem.indexOf(u8, actual, "/owned/") != null);
+    try t.expect(std.mem.indexOfAny(u8, actual, "\n\t") == null);
+    try t.expect(std.mem.indexOf(u8, actual, "\x1b[2J") == null);
 }
 
 test "picker renders only owned frame controls, clips labels and contains line breaks" {
