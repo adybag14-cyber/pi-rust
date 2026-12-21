@@ -11488,6 +11488,143 @@ test "SDK native command metadata owns raw registrations and disappears on detac
     try t.expectEqualStrings("top-level", NativeCommandSourceInfo.origin);
 }
 
+test "SDK lifecycle handoff retains inert command metadata and refuses callback reads" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Tape = struct {
+        const Self = @This();
+        const Owner = enum { previous, replacement };
+        const Mark = struct {
+            owner: Owner,
+            phase: @FieldType(NativeLifecycleEvent, "kind"),
+        };
+        marks: [4]Mark = undefined,
+        count: usize = 0,
+        exact: bool = true,
+
+        const Receiver = struct {
+            side: Owner,
+            tape: *Self,
+            refused_allocator: Allocator,
+            during_handoff: ?*const AgentSession = null,
+            attempted: usize = 0,
+            busy_reads: usize = 0,
+
+            fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (self.tape.count == self.tape.marks.len or !std.mem.eql(u8, event.extension_id, "metadata-handoff.fixture")) {
+                    self.tape.exact = false;
+                    return;
+                }
+                self.tape.marks[self.tape.count] = .{ .owner = self.side, .phase = event.kind };
+                self.tape.count += 1;
+                // Only the two real handoff callbacks may probe the same
+                // live owner. The constructor and detach only record phases.
+                const live = self.during_handoff orelse return;
+                self.attempted += 1;
+                if (live.getNativeExtensionCommands(self.refused_allocator)) |unexpected| {
+                    var snapshot = unexpected;
+                    snapshot.deinit();
+                } else |err| {
+                    if (err == error.AgentBusy) self.busy_reads += 1;
+                }
+            }
+        };
+
+        fn expectMetadata(snapshot: *const NativeCommandSnapshot) !void {
+            try t.expectEqual(@as(usize, 2), snapshot.rows.len);
+            try t.expectEqualStrings("alpha.fixture", snapshot.rows[0].name);
+            try t.expectEqualStrings("First owned description", snapshot.rows[0].description orelse return error.MissingFixtureDescription);
+            try t.expectEqualStrings("beta.fixture", snapshot.rows[1].name);
+            try t.expect(snapshot.rows[1].description == null);
+            const provenance = snapshot.source_info orelse return error.MissingFixtureProvenance;
+            try t.expectEqualStrings("metadata-handoff.fixture", provenance.extension_id);
+            try t.expectEqualStrings("<native:metadata-handoff.fixture>", provenance.path);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var refuse_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var tape: Tape = .{};
+    var previous: Tape.Receiver = .{ .side = .previous, .tape = &tape, .refused_allocator = refuse_allocation.allocator() };
+    var replacement: Tape.Receiver = .{ .side = .replacement, .tape = &tape, .refused_allocator = refuse_allocation.allocator() };
+    var old_snapshot: NativeCommandSnapshot = .{};
+    defer old_snapshot.deinit();
+    var new_snapshot: NativeCommandSnapshot = .{};
+    defer new_snapshot.deinit();
+
+    {
+        var original_name = "alpha.fixture".*;
+        var original_description = "First owned description".*;
+        const declarations = [_]NativeCommandDescriptor{
+            .{ .name = &original_name, .description = &original_description },
+            .{ .name = "beta.fixture" },
+        };
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "owned-metadata-handoff",
+            .native_extension = .{
+                .id = "metadata-handoff.fixture",
+                .manifest = "{\"id\":\"metadata-handoff.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
+                .context = &previous,
+                .receive = Tape.Receiver.receive,
+                .commands = &declarations,
+            },
+        });
+        defer live.deinit();
+
+        try t.expectEqual(@as(usize, 1), tape.count);
+        @memset(original_name[0..], 'x');
+        @memset(original_description[0..], 'x');
+        old_snapshot = try live.getNativeExtensionCommands(a);
+        try Tape.expectMetadata(&old_snapshot);
+
+        const registered_rows = (live.native_extension orelse return error.MissingFixtureLease).commands;
+        previous.during_handoff = &live;
+        replacement.during_handoff = &live;
+        {
+            defer {
+                previous.during_handoff = null;
+                replacement.during_handoff = null;
+            }
+            try t.expect(try live.handoffNativeExtensionContext(&previous, &replacement));
+        }
+        try t.expectEqual(@as(usize, 3), tape.count);
+        try t.expectEqual(@as(usize, 1), previous.attempted);
+        try t.expectEqual(@as(usize, 1), previous.busy_reads);
+        try t.expectEqual(@as(usize, 1), replacement.attempted);
+        try t.expectEqual(@as(usize, 1), replacement.busy_reads);
+        try t.expect(!refuse_allocation.has_induced_failure);
+
+        const live_lease = live.native_extension orelse return error.MissingFixtureLease;
+        try t.expect(live_lease.context == @as(?*anyopaque, &replacement));
+        try t.expect(live_lease.commands.ptr == registered_rows.ptr);
+        new_snapshot = try live.getNativeExtensionCommands(a);
+        try Tape.expectMetadata(&new_snapshot);
+        try t.expect(old_snapshot.rows.ptr != new_snapshot.rows.ptr);
+
+        try t.expect(try live.detachNativeExtension());
+        try t.expect(!try live.detachNativeExtension());
+        var detached = try live.getNativeExtensionCommands(refuse_allocation.allocator());
+        defer detached.deinit();
+        try t.expect(detached.rows.len == 0 and detached.source_info == null and detached.memory == null);
+        try t.expect(!refuse_allocation.has_induced_failure);
+        try t.expect(live.store.path == null and live.pending() == 0 and mock.index == 0);
+    }
+
+    try t.expect(tape.exact);
+    try t.expectEqual(@as(usize, 4), tape.count);
+    try t.expectEqualDeep([_]Tape.Mark{
+        .{ .owner = .previous, .phase = .session_start },
+        .{ .owner = .previous, .phase = .shutdown },
+        .{ .owner = .replacement, .phase = .session_start },
+        .{ .owner = .replacement, .phase = .shutdown },
+    }, tape.marks);
+    try Tape.expectMetadata(&old_snapshot);
+    try Tape.expectMetadata(&new_snapshot);
+}
+
 test "native SDK manifests are inert bounded data and rejected before lifecycle" {
     const t = std.testing;
     var fixture: NativeLifecycleFixture = .{};
