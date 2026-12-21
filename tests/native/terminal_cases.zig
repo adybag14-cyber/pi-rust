@@ -2040,10 +2040,9 @@ fn resumeNamedUnicodeBlank(ctx: *Case) !void {
             for (rows) |row| try c.setSeconds(row.path, row.stamp);
             var stages: std.ArrayList(Stage) = .empty;
             if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
-            try stages.append(c.a, .{
-                .wait_for = if (startup) .initial else .{ .saw = "[1/5] recent Filter:" },
-                .keys = "space-scope",
-            });
+            // Keep these Named and movement checks in real Recent order.
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "threaded Filter:" }, .keys = "\x13" });
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "recent Filter:" }, .keys = "space-scope" });
             try stages.appendSlice(c.a, rest);
             return checkTerm(try terminal.run(c, .{
                 .session = active,
@@ -2165,10 +2164,9 @@ fn resumePathDrawsSelectedPath(ctx: *Case) !void {
             try c.setSeconds(chosen, 1_700_000_010);
             var stages: std.ArrayList(Stage) = .empty;
             if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
-            try stages.append(c.a, .{
-                .wait_for = if (startup) .initial else .{ .saw = "[1/2] recent Filter:" },
-                .keys = "needle58",
-            });
+            // Exercise the exact path/title witnesses in explicitly selected Recent.
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "[1/2] threaded Filter:" }, .keys = "\x13" });
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "[1/2] recent Filter:" }, .keys = "needle58" });
             try stages.appendSlice(c.a, rest);
             return checkTerm(try terminal.run(c, .{
                 .session = active,
@@ -2659,6 +2657,8 @@ fn resumeLaunchTitle(ctx: *Case) !void {
     const before = try Snapshot.save(ctx);
     const invalid_title = "z" ** 257;
     const refused_flags = [_][]const u8{ "--name", invalid_title, "--provider", "fixture-unregistered-title-provider", "--no-tools", "--no-mcp" };
+    const launch_threaded = "threaded Filter:";
+    const launch_recent = "recent Filter:";
     const filtered = "[1/1] recent Filter: launch-title-picked";
 
     const listed = try ctx.pi(&([_][]const u8{"--resume"} ++ refused_flags), .{});
@@ -2682,7 +2682,8 @@ fn resumeLaunchTitle(ctx: *Case) !void {
         .resume_mode = true,
         .flags = &refused_flags,
         .stages = &.{
-            .{ .keys = "launch-title-picked" },
+            .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
+            .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
             .{ .wait_for = .{ .saw = filtered }, .keys = "\x03" },
         },
     }));
@@ -2699,7 +2700,8 @@ fn resumeLaunchTitle(ctx: *Case) !void {
             .resume_mode = true,
             .flags = flags,
             .stages = &.{
-                .{ .keys = "launch-title-picked" },
+                .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
+                .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
                 .{ .wait_for = .{ .saw = filtered }, .keys = "\r" },
             },
         });
@@ -2714,7 +2716,8 @@ fn resumeLaunchTitle(ctx: *Case) !void {
         .resume_mode = true,
         .flags = &.{ "-n", exact_name, "--no-tools", "--no-mcp" },
         .stages = &.{
-            .{ .keys = "launch-title-picked" },
+            .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
+            .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
             .{ .wait_for = .{ .saw = filtered }, .keys = "\r/session\r" },
             .{ .wait_for = .{ .saw = "session id=launch-title-picked" }, .keys = "/quit\r" },
         },
