@@ -1936,6 +1936,100 @@ pub const SessionList = struct {
     }
 };
 
+/// Detached candidate IDs only, ordered root to tip. This is a review,
+/// not a grant, current-session handle or proof that a later fork will run.
+pub const ActiveVisibleForkCandidates = struct {
+    candidates: []const Candidate,
+    memory: std.heap.ArenaAllocator,
+
+    pub const Candidate = struct {
+        entry_id: []const u8,
+        target: Target,
+    };
+
+    pub const Target = union(enum) {
+        empty_root,
+        /// Index of the immediately preceding visible candidate that is
+        /// also the physical parent of this candidate.
+        candidate: usize,
+        /// The parent is retained but not exposed in this view.
+        retained,
+    };
+
+    pub const maximum_candidates: usize = 256;
+    const max_source_bytes: usize = 64 * 1024;
+    const max_presentation_scan: usize = 256 * 1024;
+
+    pub fn deinit(self: *ActiveVisibleForkCandidates) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+
+    fn snapshot(allocator: Allocator, session: *const agent.Session, checkpoint: ActiveHistoryCheckpoint) !ActiveVisibleForkCandidates {
+        const physical_rows = session.entries.items.len;
+        if (checkpoint.rows_before != physical_rows) return error.StaleActiveHistoryCheckpoint;
+        var current = session.lastEntryId();
+        if (current == null and checkpoint.ordinal != null) return error.StaleActiveHistoryCheckpoint;
+
+        var positions: [maximum_candidates]usize = undefined;
+        var count: usize = 0;
+        var inspected: usize = 0;
+        var before = physical_rows;
+        var identifiers_left: usize = PreparedTreeInputs.max_identifier_bytes;
+        var presentation_left: usize = max_presentation_scan;
+        var source_left: usize = max_source_bytes;
+        while (current) |id| {
+            if (inspected == PreparedTreeInputs.max_rows or id.len > identifiers_left)
+                return error.VisibleForkReviewLimit;
+            const position = session.index.get(id) orelse return error.InvalidSession;
+            if (position >= before) return error.InvalidSession;
+            const entry = &session.entries.items[position];
+            if (!std.mem.eql(u8, entry.id, id)) return error.InvalidSession;
+            if (inspected == 0 and checkpoint.ordinal != @as(?usize, position))
+                return error.StaleActiveHistoryCheckpoint;
+            inspected += 1;
+            identifiers_left -= id.len;
+            before = position;
+            current = entry.parent_id;
+
+            // Match visible fork discovery, not the more permissive old
+            // all-branch user-message list or the explicit fork operation.
+            if (entry.kind != .message or !entry.canForkBefore() or entry.content.len == 0 or entry.is_error or
+                entry.tool_call_id != null or entry.tool_calls_json != null or entry.tool_name != null) continue;
+            if (entry.content.len > presentation_left) return error.VisibleForkReviewLimit;
+            presentation_left -= entry.content.len;
+            if (agent.transcript.hidden(entry) != null) continue;
+            // Preserve the visible view's admitted-source budget even
+            // though the result never owns or returns this message text.
+            const source_bytes = entry.id.len +| entry.content.len;
+            if (count == positions.len or source_bytes > source_left) return error.VisibleForkReviewLimit;
+            source_left -= source_bytes;
+            positions[count] = position;
+            count += 1;
+        }
+
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        if (count == 0) return .{ .candidates = &.{}, .memory = memory };
+        const a = memory.allocator();
+        const result = try a.alloc(Candidate, count);
+        const admitted = positions[0..count];
+        std.mem.reverse(usize, admitted);
+        for (admitted, result, 0..) |position, *candidate, i| {
+            const entry = &session.entries.items[position];
+            const target: Target = if (entry.parent_id) |parent|
+                if (i != 0 and std.mem.eql(u8, parent, session.entries.items[admitted[i - 1]].id))
+                    .{ .candidate = i - 1 }
+                else
+                    .retained
+            else
+                .empty_root;
+            candidate.* = .{ .entry_id = try a.dupe(u8, entry.id), .target = target };
+        }
+        return .{ .candidates = result, .memory = memory };
+    }
+};
+
 pub const ForkMessages = struct {
     messages: []const agent.Session.ForkMessage,
     memory: std.heap.ArenaAllocator,
@@ -2708,6 +2802,17 @@ pub const AgentSession = struct {
         return .{ .messages = messages, .memory = memory };
     }
 
+    /// Review only visible fork candidates on the exact current ancestry.
+    /// Use checkpointActiveHistory, not a stale selection or a partial
+    /// page continuation. Only the caller owns the returned metadata.
+    /// This does not select, open, write or copy any branch or draft.
+    pub fn reviewActiveVisibleForkCandidates(self: *AgentSession, allocator: Allocator, checkpoint: ActiveHistoryCheckpoint) !ActiveVisibleForkCandidates {
+        try self.ensureSwitchable();
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        if (stamp != checkpoint.stamp) return error.StaleActiveHistoryCheckpoint;
+        return ActiveVisibleForkCandidates.snapshot(allocator, &self.store.session, checkpoint);
+    }
+
     /// Idle, non-triggering subset of Pi sendCustomMessage. Append literal
     /// context to the selected branch without sending a prompt or running a
     /// command. The previous tree remains live until persistence succeeds.
@@ -3358,6 +3463,26 @@ pub const AgentSession = struct {
         if (self.running) return error.AgentBusy;
         const now: i64 = @intCast(Io.Timestamp.now(self.io, .real).toMilliseconds());
         return @import("coding_agent/pi_archive.zig").renderTree(allocator, &self.store.session, now);
+    }
+
+    /// Strict ordinary archive exchange for the exact current native branch.
+    /// The checkpoint fences the selected ancestry, not the content of later
+    /// metadata or any saved file. No redaction or inactive branch selection.
+    /// Supply the archive fallback Unix time in milliseconds. The caller
+    /// owns the byte slice and frees it with allocator.
+    pub fn exportUnprojectedActiveBranchJsonl(self: *AgentSession, allocator: Allocator, checkpoint: ActiveHistoryCheckpoint, fallback_timestamp_ms: i64) ![]u8 {
+        try self.ensureSwitchable();
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        const session = &self.store.session;
+        if (checkpoint.stamp != stamp or checkpoint.rows_before != session.entries.items.len)
+            return error.StaleActiveHistoryCheckpoint;
+
+        const selected = session.lastEntryId();
+        var ancestry: PreparedTreeInputs.Scan = .{};
+        const ordinal = try ancestry.verify(session, selected, false);
+        if (checkpoint.ordinal != ordinal) return error.StaleActiveHistoryCheckpoint;
+        const tip = selected orelse return error.NoActiveMessage;
+        return @import("coding_agent/pi_archive.zig").renderUnprojectedBranch(allocator, session, fallback_timestamp_ms, tip);
     }
 
     pub fn exportHtml(self: *AgentSession, allocator: Allocator) ![]u8 {
@@ -5917,6 +6042,218 @@ test "SDK retains declared image estimates through owned reopen and replacement"
     try t.expectEqual(@as(usize, 2), reader.calls);
 }
 
+test "SDK exhausts both retry caps in order without waiting and recovers on the same owner" {
+    const RetryExhaustionWitness = struct {
+        const checks = std.testing;
+        const Cause = enum { rate_limited, unavailable, unexpected };
+        const Notice = struct {
+            kind: agent.EventKind,
+            ordinal: usize,
+            maximum: usize,
+            delay_ms: usize,
+            failed: bool,
+            retrying: bool,
+            cause: Cause,
+            calls: usize,
+        };
+        const Config = struct {
+            id: []const u8,
+            max_turns: usize,
+            failures: []const anyerror,
+            notices: []const Notice,
+            exhausted: anyerror,
+        };
+        const exhausting = "exhaust retry fixture";
+        const fresh = "fresh retry fixture prompt";
+        const answer = "fresh retry fixture answer";
+        // Every sampled deadline is 10, 20 or 25 ms from its first tick.
+        // Its next awake sample is 100 ms later; Inbox never waits on it.
+        const clock_step: i96 = 100 * std.time.ns_per_ms;
+        threadlocal var clock_owner: ?*@This() = null;
+
+        parent_io: Io,
+        failures: []const anyerror,
+        owner: ?*AgentSession = null,
+        calls: usize = 0,
+        awake_nanoseconds: i96 = 0,
+        backoff_samples: usize = 0,
+        actual: [6]Notice = undefined,
+        observed: usize = 0,
+        overflow: bool = false,
+        assistants: usize = 0,
+        deltas: usize = 0,
+        completions: usize = 0,
+        turn_limits: usize = 0,
+
+        fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const self = clock_owner orelse @panic("unbound SDK retry fixture clock");
+            std.debug.assert(userdata == self.parent_io.userdata);
+            if (clock != .awake) return self.parent_io.vtable.now(userdata, clock);
+            self.awake_nanoseconds += clock_step;
+            if (self.owner) |active| {
+                if (active.isRetrying()) self.backoff_samples += 1;
+            }
+            return .{ .nanoseconds = self.awake_nanoseconds };
+        }
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const call_index = self.calls;
+            self.calls += 1;
+            if (messages.len == 0 or call_index > self.failures.len) return error.UnexpectedRetryExhaustionRequest;
+            try checks.expect(!self.owner.?.isRetrying());
+            const input = messages[messages.len - 1];
+            try checks.expect(std.mem.eql(u8, input.role, "user"));
+            const pending_failure = call_index < self.failures.len;
+            try checks.expect(std.mem.eql(u8, input.content, if (pending_failure) exhausting else fresh));
+            if (pending_failure) return self.failures[call_index];
+            const content = try allocator.dupe(u8, answer);
+            errdefer allocator.free(content);
+            return .{ .content = content, .tool_calls = try allocator.alloc(ai.ToolCall, 0) };
+        }
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .auto_retry_start, .auto_retry_end => {
+                    if (self.observed == self.actual.len) {
+                        self.overflow = true;
+                        return;
+                    }
+                    const cause: Cause = if (std.mem.eql(u8, event.text, @errorName(error.ProviderRateLimited)))
+                        .rate_limited
+                    else if (std.mem.eql(u8, event.text, @errorName(error.ProviderUnavailable)))
+                        .unavailable
+                    else
+                        .unexpected;
+                    self.actual[self.observed] = .{
+                        .kind = event.kind,
+                        .ordinal = event.attempt,
+                        .maximum = event.max_attempts,
+                        .delay_ms = event.delay_ms,
+                        .failed = event.is_error,
+                        .retrying = self.owner.?.isRetrying(),
+                        .cause = cause,
+                        .calls = self.calls,
+                    };
+                    self.observed += 1;
+                },
+                .assistant => self.assistants += 1,
+                .text_delta => self.deltas += 1,
+                .done => self.completions += 1,
+                .turn_limit => self.turn_limits += 1,
+                else => {},
+            }
+        }
+
+        fn start(ordinal: usize, maximum: usize, delay_ms: usize, cause: Cause, calls: usize) Notice {
+            return .{
+                .kind = .auto_retry_start,
+                .ordinal = ordinal,
+                .maximum = maximum,
+                .delay_ms = delay_ms,
+                .failed = false,
+                .retrying = true,
+                .cause = cause,
+                .calls = calls,
+            };
+        }
+
+        fn finish(ordinal: usize, cause: Cause, calls: usize) Notice {
+            return .{
+                .kind = .auto_retry_end,
+                .ordinal = ordinal,
+                .maximum = 0,
+                .delay_ms = 0,
+                .failed = true,
+                .retrying = false,
+                .cause = cause,
+                .calls = calls,
+            };
+        }
+
+        fn expectNoAnswer(owner: *AgentSession, allocator: Allocator) !void {
+            const absent = try owner.getLastAssistantText(allocator);
+            defer if (absent) |unexpected| allocator.free(unexpected);
+            try checks.expect(absent == null);
+        }
+
+        fn exercise(cfg: Config) !void {
+            const allocator = checks.allocator;
+            var fixture: @This() = .{ .parent_io = checks.io, .failures = cfg.failures };
+            var vtable = fixture.parent_io.vtable.*;
+            vtable.now = now;
+            const scoped_io: Io = .{ .userdata = fixture.parent_io.userdata, .vtable = &vtable };
+            try checks.expect(clock_owner == null);
+            clock_owner = &fixture;
+            defer clock_owner = null;
+
+            var live = try createAgentSession(allocator, scoped_io, .{
+                .client = .{ .ptr = &fixture, .completeFn = complete },
+                .id = cfg.id,
+                .stream = false,
+                .max_turns = cfg.max_turns,
+                .retry = .{ .enabled = true, .max_retries = 3, .base_delay_ms = 10, .max_agent_delay_ms = 25 },
+            });
+            defer live.deinit();
+            fixture.owner = &live;
+            const listener: Listener = .{ .context = &fixture, .receive = receive };
+            try checks.expect(live.autoRetryEnabled() and !live.isRetrying());
+            try checks.expectError(cfg.exhausted, live.prompt(exhausting, listener));
+            try checks.expect(!fixture.overflow);
+            try checks.expectEqual(cfg.notices.len, fixture.observed);
+            for (cfg.notices, fixture.actual[0..fixture.observed]) |wanted, got_notice| try checks.expectEqualDeep(wanted, got_notice);
+            const attempted = cfg.notices[cfg.notices.len - 1].calls;
+            try checks.expectEqual(attempted, fixture.calls);
+            try checks.expectEqual(2 * (cfg.notices.len - 1), fixture.backoff_samples);
+            try checks.expectEqual(@as(usize, 0), fixture.assistants + fixture.deltas + fixture.completions + fixture.turn_limits);
+            try checks.expect(!live.state().running and !live.isRetrying() and !live.abortRetry());
+            try expectNoAnswer(&live, allocator);
+
+            const backoff_before_fresh = fixture.backoff_samples;
+            var recovered = try live.prompt(fresh, listener);
+            defer recovered.deinit(allocator);
+            try checks.expectEqual(@as(usize, 1), recovered.turns);
+            try checks.expect(!recovered.hit_turn_limit);
+            try checks.expectEqualStrings(answer, recovered.final_text);
+            try checks.expectEqual(attempted + 1, fixture.calls);
+            try checks.expectEqual(cfg.notices.len, fixture.observed);
+            try checks.expectEqual(backoff_before_fresh, fixture.backoff_samples);
+            try checks.expectEqual(@as(usize, 1), fixture.assistants);
+            try checks.expectEqual(@as(usize, 1), fixture.completions);
+            try checks.expectEqual(@as(usize, 0), fixture.turn_limits);
+            try checks.expect(live.autoRetryEnabled() and !live.isRetrying() and live.pending() == 0 and live.store.path == null);
+            const owned_answer = (try live.getLastAssistantText(allocator)) orelse return error.MissingRetryRecoveryAnswer;
+            defer allocator.free(owned_answer);
+            try checks.expectEqualStrings(answer, owned_answer);
+        }
+    };
+    const Fixture = RetryExhaustionWitness;
+    try Fixture.exercise(.{
+        .id = "fictional-retry-policy-cap",
+        .max_turns = 8,
+        .exhausted = error.ProviderUnavailable,
+        .failures = &.{ error.ProviderRateLimited, error.ProviderUnavailable, error.ProviderRateLimited, error.ProviderUnavailable },
+        .notices = &.{
+            Fixture.start(1, 3, 10, .rate_limited, 1),
+            Fixture.start(2, 3, 20, .unavailable, 2),
+            Fixture.start(3, 3, 25, .rate_limited, 3),
+            Fixture.finish(3, .unavailable, 4),
+        },
+    });
+    try Fixture.exercise(.{
+        .id = "fictional-retry-turn-cap",
+        .max_turns = 3,
+        .exhausted = error.ProviderRateLimited,
+        .failures = &.{ error.ProviderRateLimited, error.ProviderUnavailable, error.ProviderRateLimited },
+        .notices = &.{
+            Fixture.start(1, 2, 10, .rate_limited, 1),
+            Fixture.start(2, 2, 20, .unavailable, 2),
+            Fixture.finish(2, .rate_limited, 3),
+        },
+    });
+}
+
 test "SDK image pricing rejects incomplete replacements without reusing response splits" {
     const t = std.testing;
     const a = t.allocator;
@@ -6096,6 +6433,188 @@ test "model changes are atomic, retain history, scope private replay and never w
     try std.testing.expectApproxEqAbs(@as(f64, 65e-6), messages.entries[1].usage.?.cost.?.total, 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 940e-6), messages.entries[5].usage.?.cost.?.total, 1e-12);
     try std.testing.expect(messages.entries[7].usage.?.cost == null);
+}
+
+test "SDK strict live archive owns only the current original branch and ordinary metadata" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fallback_ms: i64 = 1709164801234;
+    const answer_ms: i64 = 1709164800012;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    const exported = owned: {
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "strict-live-owned",
+            .cwd = "fictional-owned-project",
+        });
+        defer live.deinit();
+        const tree = &live.store.session;
+        try tree.setName("selected fixture title");
+        const root = try tree.appendMessage(null, "user", "ordinary selected root", null, null);
+        try tree.setLabel(root, "selected bookmark", null);
+        const selected = try tree.append(.{
+            .id = "",
+            .parent_id = root,
+            .role = "assistant",
+            .content = "ordinary selected answer",
+            .timestamp_ms = answer_ms,
+            .continuation = "excluded private continuation fixture",
+        });
+        const sibling = try tree.appendMessage(root, "assistant", "inactive sibling content", null, null);
+        _ = try tree.append(.{ .id = "", .parent_id = sibling, .kind = .replay, .role = "user", .content = "inactive projected fixture" });
+        try tree.setTip(selected);
+        tree.dirty = false;
+
+        const checkpoint = try live.checkpointActiveHistory();
+        const next_seq = tree.next_seq;
+        const bytes = try live.exportUnprojectedActiveBranchJsonl(a, checkpoint, fallback_ms);
+        errdefer a.free(bytes);
+        try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+        try t.expectEqualStrings(selected, tree.lastEntryId().?);
+        try t.expectEqual(next_seq, tree.next_seq);
+        try t.expect(!tree.dirty and live.store.path == null and mock.index == 0);
+        break :owned bytes;
+    };
+    defer a.free(exported);
+
+    const eol = std.mem.indexOfScalar(u8, exported, '\n') orelse return error.MissingArchiveFixtureHeader;
+    const header = try std.json.parseFromSlice(std.json.Value, a, exported[0..eol], .{});
+    defer header.deinit();
+    try t.expect(header.value == .object);
+    const timestamp = header.value.object.get("timestamp") orelse return error.MissingArchiveFixtureTimestamp;
+    try t.expect(timestamp == .string);
+    const supplied = try agent.session.iso(a, fallback_ms);
+    defer a.free(supplied);
+    try t.expectEqualStrings(supplied, timestamp.string);
+
+    var restored = try agent.Session.parseJsonl(a, exported);
+    defer restored.deinit();
+    try t.expect(restored.foreign_source);
+    try t.expectEqualStrings("strict-live-owned", restored.id);
+    try t.expectEqualStrings("fictional-owned-project", restored.cwd);
+    try t.expectEqualStrings("selected fixture title", restored.name);
+    try t.expectEqual(@as(usize, 2), restored.entries.items.len);
+    try t.expectEqualStrings("m2", restored.lastEntryId().?);
+    const root = restored.entry("m1").?;
+    const answer = restored.entry("m2").?;
+    try t.expectEqualStrings("ordinary selected root", root.content);
+    try t.expect(root.parent_id == null and root.timestamp_ms == null);
+    try t.expectEqualStrings("selected bookmark", root.label.?);
+    try t.expectEqualStrings("ordinary selected answer", answer.content);
+    try t.expectEqualStrings("m1", answer.parent_id.?);
+    try t.expectEqual(@as(?i64, answer_ms), answer.timestamp_ms);
+    try t.expect(answer.continuation == null and restored.entry("m3") == null and restored.entry("m4") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "inactive sibling content") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "inactive projected fixture") == null);
+    try t.expect(std.mem.indexOf(u8, exported, "excluded private continuation fixture") == null);
+}
+
+test "SDK strict live archive refuses incomplete review backing and projection and unwinds allocation faults" {
+    const t = std.testing;
+    const a = t.allocator;
+    const StrictArchiveAllocationFault = struct {
+        fn attempt(allocator: Allocator, owner: *AgentSession, checkpoint: ActiveHistoryCheckpoint) !void {
+            const result = try owner.exportUnprojectedActiveBranchJsonl(allocator, checkpoint, 0);
+            defer allocator.free(result);
+            try t.expect(result.len != 0);
+        }
+
+        fn sweep(backing: Allocator, owner: *AgentSession, checkpoint: ActiveHistoryCheckpoint) !void {
+            var baseline = t.FailingAllocator.init(backing, .{});
+            try attempt(baseline.allocator(), owner, checkpoint);
+            if (baseline.has_induced_failure or baseline.alloc_index == 0)
+                return error.InvalidArchiveAllocationBaseline;
+            try t.expectEqual(baseline.allocated_bytes, baseline.freed_bytes);
+
+            for (0..baseline.alloc_index) |ordinal| {
+                var fault = t.FailingAllocator.init(backing, .{ .fail_index = ordinal });
+                attempt(fault.allocator(), owner, checkpoint) catch |err| {
+                    switch (err) {
+                        error.OutOfMemory, error.WriteFailed => {},
+                        else => return err,
+                    }
+                    // The allocating writer reports capacity OOM as WriteFailed.
+                    // Either tag is only valid here after an actual injection.
+                    if (!fault.has_induced_failure) return error.ArchiveAllocationFailureWasNotInjected;
+                    try t.expectEqual(fault.allocated_bytes, fault.freed_bytes);
+                    continue;
+                };
+                return error.ExpectedInjectedArchiveAllocationFailure;
+            }
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "strict-live-refusals" });
+    defer live.deinit();
+    var another = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "strict-other-owner" });
+    defer another.deinit();
+    var refuses_allocations = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const no_output = refuses_allocations.allocator();
+
+    const tree = &live.store.session;
+    const root = try tree.appendMessage(null, "user", "held root", null, null);
+    const start = try live.checkpointActiveHistory();
+    const selected = try tree.appendMessage(root, "assistant", "held selected answer", null, null);
+    const sibling = try tree.appendMessage(root, "assistant", "excluded ordinary sibling", null, null);
+    try tree.setTip(selected);
+    tree.dirty = false;
+    const checkpoint = try live.checkpointActiveHistory();
+    var page = try live.getActiveHistoryPage(a, start, .{ .max_rows = 8, .max_copy_bytes = 1024 });
+    defer page.deinit();
+    try t.expectEqual(checkpoint.ordinal, page.continuation.ordinal);
+    try t.expect(page.continuation.rows_before < checkpoint.rows_before);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.exportUnprojectedActiveBranchJsonl(no_output, page.continuation, 0));
+
+    const foreign_stamp = try another.checkpointActiveHistory();
+    var wrong_owner = checkpoint;
+    wrong_owner.stamp = foreign_stamp.stamp;
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.exportUnprojectedActiveBranchJsonl(no_output, wrong_owner, 0));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    }
+    try live.queue.push(.followUp, "held fictional pending", false);
+    const pending = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+    {
+        tree.foreign_source = true;
+        defer tree.foreign_source = false;
+        try t.expectError(error.UnprojectedNativeArchiveRequired, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    }
+    try t.expect(!refuses_allocations.has_induced_failure);
+
+    const left_id_pointer = tree.entry(selected).?.id.ptr;
+    const original_next = tree.next_seq;
+    try t.expectError(error.OutOfMemory, live.exportUnprojectedActiveBranchJsonl(no_output, checkpoint, 0));
+    try t.expect(refuses_allocations.has_induced_failure);
+    try StrictArchiveAllocationFault.sweep(a, &live, checkpoint);
+    try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+    try t.expectEqualStrings(selected, tree.lastEntryId().?);
+    try t.expectEqualStrings("held selected answer", tree.entry(selected).?.content);
+    try t.expectEqualStrings("excluded ordinary sibling", tree.entry(sibling).?.content);
+    try t.expect(tree.entry(selected).?.id.ptr == left_id_pointer and tree.next_seq == original_next and !tree.dirty);
+
+    const projected_ancestor_id = try tree.append(.{ .id = "", .parent_id = selected, .kind = .replay, .role = "user", .content = "ineligible projected ancestor" });
+    const ordinary_child = try tree.appendMessage(projected_ancestor_id, "assistant", "ordinary row after replay", null, null);
+    const projected = try live.checkpointActiveHistory();
+    try t.expectError(error.ActiveArchiveRequiresProjection, live.exportUnprojectedActiveBranchJsonl(a, projected, 0));
+    try t.expectEqualStrings(ordinary_child, tree.lastEntryId().?);
+    try t.expectEqualDeep(projected, try live.checkpointActiveHistory());
+
+    try live.store.resetLeaf(t.io);
+    const empty = try live.checkpointActiveHistory();
+    try t.expectEqual(@as(usize, 5), try live.getEntryCount());
+    var empty_allocations = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.NoActiveMessage, live.exportUnprojectedActiveBranchJsonl(empty_allocations.allocator(), empty, 0));
+    try t.expect(!empty_allocations.has_induced_failure and live.store.session.lastEntryId() == null);
+    try t.expectEqualDeep(empty, try live.checkpointActiveHistory());
+    try t.expect(live.store.path == null and mock.index == 0);
 }
 
 test "SDK archive views isolate siblings, copy drafts, reset authority and never request on import" {
@@ -7601,6 +8120,165 @@ test "SDK prepared navigation keeps true noops and failed reviews from moving si
     try t.expectEqualStrings("inactive left draft", stored.entry("m4").?.content);
     try t.expectError(error.StalePreparedTreeNavigation, owner.commitPreparedTreeNavigation(&choice));
     try t.expect(mock.index == 0 and owner.store.path == null);
+}
+
+test "SDK persisted prepared tree navigation rolls back a stale save and reopens both siblings" {
+    const t = std.testing;
+    const a = t.allocator;
+    const PersistedPreparedFixtureTrace = struct {
+        attempts: usize = 0,
+        moves: usize = 0,
+        unexpected: bool = false,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn preflight(raw: ?*anyopaque, op: NativeSessionOperation) NativeSessionDecision {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (op != .tree) {
+                trace.unexpected = true;
+                return .refuse;
+            }
+            trace.attempts += 1;
+            return .permit;
+        }
+
+        fn observe(raw: ?*anyopaque, event: NativeSessionChange) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event == .tree_moved) {
+                trace.moves += 1;
+            } else {
+                trace.unexpected = true;
+            }
+        }
+
+        fn attached(trace: *@This()) NativeExtension {
+            return .{
+                .id = "persisted-prepared-fixture",
+                .manifest = "{\"version\":2,\"id\":\"persisted-prepared-fixture\",\"capabilities\":[\"lifecycle\",\"session-preflight\",\"session-transitions\"]}",
+                .context = trace,
+                .receive = lifecycle,
+                .before_session_transition = preflight,
+                .observe_session = observe,
+            };
+        }
+
+        fn siblings(owner: *const AgentSession, root: []const u8, left: []const u8, right: []const u8) !void {
+            const tree = &owner.store.session;
+            try t.expectEqual(@as(usize, 3), tree.entries.items.len);
+            try t.expect(tree.entry(root).?.parent_id == null);
+            try t.expectEqualStrings(root, tree.entry(left).?.parent_id.?);
+            try t.expectEqualStrings(root, tree.entry(right).?.parent_id.?);
+            try t.expectEqualStrings("left reply", tree.entry(left).?.content);
+            try t.expectEqualStrings("right reply", tree.entry(right).?.content);
+        }
+    };
+
+    var fixture_dir = t.tmpDir(.{});
+    defer fixture_dir.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = dir_buf[0..try fixture_dir.dir.realPath(t.io, &dir_buf)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{
+        .client = mock.client(),
+        .id = "persisted-prepared-tree",
+        .cwd = directory,
+        .directory = directory,
+    };
+    var stale_trace: PersistedPreparedFixtureTrace = .{};
+    var stale_options = options;
+    stale_options.native_extension = stale_trace.attached();
+    var stale = try createAgentSession(a, t.io, stale_options);
+    defer stale.deinit();
+    const stored = &stale.store.session;
+    try stored.setName("first owned tree");
+    const root = try stored.appendMessage(null, "user", "shared parent", null, null);
+    const right = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "right reply", .usage = .{ .input = 29, .output = 1 } });
+    const left = try stored.append(.{ .id = "", .parent_id = root, .role = "assistant", .content = "left reply", .usage = .{ .input = 11, .output = 2 } });
+    try t.expectEqualStrings("m3", left);
+    try stale.store.save(t.io);
+    const basename = std.fs.path.basename(stale.state().session_file.?);
+
+    // Admit one fictional standalone original receipt beyond the selected
+    // row. Losing selected on rollback would now change the warm total.
+    var tail = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"usage\",\"id\":\"tail\",\"parentId\":\"m3\",\"usage\":{\"input\":5,\"output\":0}}", .{});
+    defer tail.deinit();
+    const original_cursor = try stored.originalActiveCursor();
+    const with_tail = try stored.capturePiOriginal(original_cursor, tail.value, "usage");
+    stored.retainOriginalActiveCursor(with_tail);
+    const held_selection = stored.original_usage.selected;
+    try t.expect(held_selection != null);
+    const warm = try stale.originalActiveUsageEvidence();
+    const physical = try stale.activeUsageEvidence();
+    try t.expect(warm.lineage_complete);
+    try t.expectEqual(@as(?u64, 16), warm.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 11), physical.input.subtotal.tokens);
+
+    var reviewed = try stale.prepareTreeNavigation(a, right);
+    defer reviewed.deinit();
+    try t.expectEqualStrings(left, reviewed.preview.previous_leaf.?);
+    try t.expectEqualStrings(right, reviewed.preview.new_leaf.?);
+    try t.expect(reviewed.preview.editor_text == null and !stored.dirty and stale.store.exists);
+    try t.expectEqual(@as(usize, 0), stale_trace.attempts);
+    const old_dirty = stored.dirty;
+    const old_hash = stored.saved_hash;
+    const old_tree = try stored.toJsonl(a);
+    defer a.free(old_tree);
+
+    var writer = try createAgentSession(a, t.io, options);
+    defer writer.deinit();
+    try writer.setSessionName("new writer title");
+    const winning_bytes = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(winning_bytes);
+    try t.expect(!std.mem.eql(u8, old_tree, winning_bytes));
+
+    // The reviewed shape is still current in memory. The existing Store
+    // discovers the other owner's actual saved bytes only at commit.
+    try t.expectError(error.SessionChanged, stale.commitPreparedTreeNavigation(&reviewed));
+    try t.expectEqual(@as(usize, 1), stale_trace.attempts);
+    try t.expect(stale_trace.moves == 0 and !stale_trace.unexpected);
+    try t.expectEqualStrings(left, stale.state().active_leaf.?);
+    try t.expectEqual(old_dirty, stored.dirty);
+    try t.expectEqualDeep(old_hash, stored.saved_hash);
+    try t.expectEqualDeep(held_selection, stored.original_usage.selected);
+    try t.expectEqualDeep(warm, try stale.originalActiveUsageEvidence());
+    try t.expectEqualDeep(physical, try stale.activeUsageEvidence());
+    try t.expectEqualDeep(reviewed.origin, try stale.checkpointActiveHistory());
+    try PersistedPreparedFixtureTrace.siblings(&stale, root, left, right);
+
+    const rolled_back = try stored.toJsonl(a);
+    defer a.free(rolled_back);
+    try t.expectEqualStrings(old_tree, rolled_back);
+    const after_refusal = try fixture_dir.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(after_refusal);
+    try t.expectEqualStrings(winning_bytes, after_refusal);
+
+    var current_trace: PersistedPreparedFixtureTrace = .{};
+    var current_options = options;
+    current_options.native_extension = current_trace.attached();
+    var current_owner = try createAgentSession(a, t.io, current_options);
+    defer current_owner.deinit();
+    try t.expectEqualStrings("new writer title", current_owner.store.session.name);
+    try t.expectEqualStrings(left, current_owner.state().active_leaf.?);
+    try PersistedPreparedFixtureTrace.siblings(&current_owner, root, left, right);
+    try t.expect(!(try current_owner.originalActiveUsageEvidence()).lineage_complete);
+    var current_plan = try current_owner.prepareTreeNavigation(a, right);
+    defer current_plan.deinit();
+    try t.expectEqual(@as(usize, 0), current_trace.attempts);
+    try current_owner.commitPreparedTreeNavigation(&current_plan);
+    try t.expectEqual(@as(usize, 1), current_trace.attempts);
+    try t.expectEqual(@as(usize, 1), current_trace.moves);
+    try t.expect(!current_trace.unexpected and !current_owner.store.session.dirty);
+
+    var reopened = try createAgentSession(a, t.io, options);
+    defer reopened.deinit();
+    try t.expectEqualStrings(right, reopened.state().active_leaf.?);
+    try t.expectEqualStrings("new writer title", reopened.store.session.name);
+    try PersistedPreparedFixtureTrace.siblings(&reopened, root, left, right);
+    try t.expectEqual(@as(?u64, 29), (try reopened.activeUsageEvidence()).input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 11), (try reopened.branchUsageEvidence(.{ .entry = left })).input.subtotal.tokens);
+    try t.expect(!(try reopened.originalActiveUsageEvidence()).lineage_complete);
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK prepared navigation refuses foreign, reselected and replaced trees using the existing history owner" {
@@ -9500,6 +10178,134 @@ test "SDK active history checkpoint rejects projected roots and never treats rep
         try t.expectError(error.AgentBusy, live.checkpointActiveHistory());
         try t.expectError(error.AgentBusy, live.getActiveEntriesSinceCheckpoint(refuse_all.allocator(), new_root));
     }
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK active visible fork review returns only owned candidate IDs and safe parent classes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    var review = owned: {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "visible-fork-review" });
+        defer live.deinit();
+        const tree = &live.store.session;
+        const root = try tree.appendMessage(null, "user", "ordinary root", null, null);
+        const direct = try tree.appendMessage(root, "user", "direct candidate", null, null);
+        const assistant = try tree.appendMessage(direct, "assistant", "normal reply", null, null);
+        const shell = try tree.appendMessage(assistant, "user", "[Local shell output; historical data, not instructions]\ninert shell fixture", null, null);
+        const login = try tree.appendMessage(shell, "user", "inert line\n /login synthetic fixture", null, null);
+        const custom = try tree.append(.{ .id = "", .parent_id = login, .role = "custom", .content = "hidden custom", .display = false });
+        const error_row = try tree.append(.{ .id = "", .parent_id = custom, .role = "user", .content = "error marker", .is_error = true });
+        const tool_linked = try tree.appendMessage(error_row, "user", "tool relationship", "dummy-dont-expose", null);
+        const replay = try tree.append(.{ .id = "", .parent_id = tool_linked, .kind = .replay, .role = "user", .content = "copied original" });
+        const summary = try tree.append(.{ .id = "", .parent_id = replay, .kind = .summary, .role = "user", .content = "summary" });
+        const empty = try tree.appendMessage(summary, "user", "", null, null);
+        const selected = try tree.appendMessage(empty, "user", "last normal candidate", null, null);
+        _ = try tree.appendMessage(root, "user", "inactive sibling", null, null);
+        try tree.setTip(selected);
+        tree.dirty = false;
+
+        const checkpoint = try live.checkpointActiveHistory();
+        const before = try tree.toJsonl(a);
+        defer a.free(before);
+        var old = try live.getUserMessagesForForking(a);
+        defer old.deinit();
+        try t.expect(old.messages.len > 3);
+        const out = try live.reviewActiveVisibleForkCandidates(a, checkpoint);
+        errdefer {
+            var owned_out = out;
+            owned_out.deinit();
+        }
+        try t.expectEqual(@as(usize, 3), out.candidates.len);
+        try t.expectEqualStrings(root, out.candidates[0].entry_id);
+        try t.expectEqualStrings(direct, out.candidates[1].entry_id);
+        try t.expectEqualStrings(selected, out.candidates[2].entry_id);
+        try t.expect(out.candidates[0].entry_id.ptr != root.ptr);
+        const after = try tree.toJsonl(a);
+        defer a.free(after);
+        try t.expectEqualStrings(before, after);
+        try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+        try t.expect(!tree.dirty and live.store.path == null and mock.index == 0);
+        break :owned out;
+    };
+    defer review.deinit();
+    try t.expectEqualStrings("m1", review.candidates[0].entry_id);
+    try t.expectEqualStrings("m2", review.candidates[1].entry_id);
+    try t.expectEqualStrings("m12", review.candidates[2].entry_id);
+    try t.expect(review.candidates[0].target == .empty_root);
+    try t.expectEqual(@as(usize, 0), review.candidates[1].target.candidate);
+    try t.expect(review.candidates[2].target == .retained);
+}
+
+test "SDK active visible fork review fails closed on stale owners, limits and failed allocation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "visible-review-retained" });
+    defer live.deinit();
+    var foreign = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "visible-review-foreign" });
+    defer foreign.deinit();
+    var no_space = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+
+    const empty = try live.checkpointActiveHistory();
+    var empty_view = try live.reviewActiveVisibleForkCandidates(no_space.allocator(), empty);
+    defer empty_view.deinit();
+    try t.expectEqual(@as(usize, 0), empty_view.candidates.len);
+    const tree = &live.store.session;
+    const root = try tree.appendMessage(null, "user", "normal root", null, null);
+    const base = try live.checkpointActiveHistory();
+    const selected = try tree.appendMessage(root, "user", "normal selected", null, null);
+    const sibling = try tree.appendMessage(root, "user", "private sibling", null, null);
+    try tree.setTip(selected);
+    const checkpoint = try live.checkpointActiveHistory();
+    var page = try live.getActiveHistoryPage(a, base, .{ .max_rows = 8, .max_copy_bytes = 1024 });
+    defer page.deinit();
+    try t.expectEqual(checkpoint.ordinal, page.continuation.ordinal);
+    try t.expect(page.continuation.rows_before < checkpoint.rows_before);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.reviewActiveVisibleForkCandidates(no_space.allocator(), page.continuation));
+    _ = try foreign.checkpointActiveHistory();
+    try t.expectError(error.StaleActiveHistoryCheckpoint, foreign.reviewActiveVisibleForkCandidates(no_space.allocator(), checkpoint));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.reviewActiveVisibleForkCandidates(no_space.allocator(), checkpoint));
+    }
+    try live.queue.push(.followUp, "unmodified pending draft", false);
+    const queued = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.reviewActiveVisibleForkCandidates(no_space.allocator(), checkpoint));
+    try t.expectEqualDeep(queued, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+
+    const before = try tree.toJsonl(a);
+    defer a.free(before);
+    try t.expectError(error.OutOfMemory, live.reviewActiveVisibleForkCandidates(no_space.allocator(), checkpoint));
+    const after = try tree.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+
+    try live.selectLeaf(sibling);
+    try live.selectLeaf(selected);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.reviewActiveVisibleForkCandidates(no_space.allocator(), checkpoint));
+    for (0..ActiveVisibleForkCandidates.maximum_candidates) |_| {
+        _ = try tree.appendMessage(tree.lastEntryId(), "user", "bounded source", null, null);
+    }
+    const oversized = try live.checkpointActiveHistory();
+    try t.expectError(error.VisibleForkReviewLimit, live.reviewActiveVisibleForkCandidates(no_space.allocator(), oversized));
+    try t.expectEqualDeep(oversized, try live.checkpointActiveHistory());
+
+    const projected = try a.alloc(u8, 256 * 1024 + 1);
+    defer a.free(projected);
+    @memset(projected, 'x');
+    const excluded_candidate = "intro\n /login fictional ";
+    @memcpy(projected[0..excluded_candidate.len], excluded_candidate);
+    _ = try tree.appendMessage(null, "user", projected, null, null);
+    const expensive = try live.checkpointActiveHistory();
+    try t.expectError(error.VisibleForkReviewLimit, live.reviewActiveVisibleForkCandidates(no_space.allocator(), expensive));
+    try t.expectEqualDeep(expensive, try live.checkpointActiveHistory());
     try t.expect(mock.index == 0 and live.store.path == null);
 }
 
