@@ -35,10 +35,18 @@ const max_scanned = 128;
 const max_bytes = 64 * 1024 * 1024;
 const preview_bytes = 160;
 
+const PreviewClip = enum { scalar, cluster };
+
 fn summarize(a: Allocator, text: []const u8) ![]const u8 {
+    return summarizePreview(a, text, .scalar);
+}
+
+fn summarizePreview(a: Allocator, text: []const u8, clip: PreviewClip) ![]const u8 {
     const view = try std.unicode.Utf8View.init(text);
     var it = view.iterator();
-    var buf: [preview_bytes]u8 = undefined;
+    const body_limit = preview_bytes - 3;
+    // At most one collapsed space and the first rejected UTF-8 scalar.
+    var buf: [body_limit + 1 + 4]u8 = undefined;
     var n: usize = 0;
     var space = false;
     while (it.nextCodepoint()) |cp| {
@@ -50,7 +58,18 @@ fn summarize(a: Allocator, text: []const u8) ![]const u8 {
             else => {},
         }
         const width = try std.unicode.utf8CodepointSequenceLength(cp);
-        if (n + @as(usize, @intFromBool(space)) + width > buf.len - 3) {
+        if (n + @as(usize, @intFromBool(space)) + width > body_limit) {
+            if (clip == .cluster) {
+                var lookahead = n;
+                if (space) {
+                    buf[lookahead] = ' ';
+                    lookahead += 1;
+                }
+                lookahead += try std.unicode.utf8Encode(cp, buf[lookahead..]);
+                const grapheme = @import("../tui/grapheme.zig");
+                const context = buf[0..lookahead];
+                if (!grapheme.boundary(context, n)) n = grapheme.previous(context, n);
+            }
             @memcpy(buf[n..][0..3], "...");
             n += 3;
             break;
@@ -89,6 +108,7 @@ fn inspect(
     parsed: ?*const selector.Query,
     literal: ?*const literal_search.Query,
     budget: *Budget,
+    clip: PreviewClip,
 ) !?session.SessionInfo {
     // No index is cached on disk. Read one bounded ordinary file and then
     // recheck the header ID and project before retaining even a preview.
@@ -159,7 +179,7 @@ fn inspect(
     errdefer a.free(name);
     // Up to here the match references the parsed, temporary session.
     // Copy a retained ID last, so later failures cannot leak it.
-    const snippet = if (opts.preview and first != null) try summarize(a, first.?) else null;
+    const snippet = if (opts.preview and first != null) try summarizePreview(a, first.?, clip) else null;
     errdefer if (snippet) |bytes| a.free(bytes);
     if (match) |*hit| {
         if (hit.entryId) |entry_id| hit.entryId = try a.dupe(u8, entry_id);
@@ -185,6 +205,16 @@ fn moreRelevant(_: void, left: session.SessionInfo, right: session.SessionInfo) 
 /// Caller owns the filtered result. A preview can contain sensitive text.
 /// The read budget applies to the second, full-content pass after listing.
 pub fn search(gpa: Allocator, io: Io, dir: []const u8, cwd: []const u8, options: Options) !Results {
+    return searchInternal(gpa, io, dir, cwd, options, .scalar);
+}
+
+/// Internal standalone text-listing caller. Only an already requested
+/// preview changes, not discovery admission, ranking, or its sources.
+pub fn searchTextListing(gpa: Allocator, io: Io, dir: []const u8, cwd: []const u8, options: Options) !Results {
+    return searchInternal(gpa, io, dir, cwd, options, .cluster);
+}
+
+fn searchInternal(gpa: Allocator, io: Io, dir: []const u8, cwd: []const u8, options: Options, clip: PreviewClip) !Results {
     if (dir.len == 0 or cwd.len == 0) return error.InvalidSessionDirectory;
     var opts = options;
     if (opts.query) |raw| {
@@ -219,7 +249,7 @@ pub fn search(gpa: Allocator, io: Io, dir: []const u8, cwd: []const u8, options:
             budget.truncated = true;
             break;
         }
-        const hit = inspect(gpa, io, header, cwd, opts, if (parsed) |*q| q else null, if (literal) |*q| q else null, &budget) catch |err| switch (err) {
+        const hit = inspect(gpa, io, header, cwd, opts, if (parsed) |*q| q else null, if (literal) |*q| q else null, &budget, clip) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             error.PatternWorkLimit => {
                 budget.truncated = true;
@@ -258,4 +288,32 @@ test "one-line session preview collapses whitespace without splitting UTF-8" {
     defer t.allocator.free(long);
     try t.expect(std.unicode.utf8ValidateSlice(long));
     try t.expect(long.len <= preview_bytes and std.mem.endsWith(u8, long, "..."));
+}
+
+test "explicit text-list session preview clips whole sanitized graphemes" {
+    const t = std.testing;
+    const prefix = "x" ** 156;
+    const split = prefix ++ "e\u{0301}!";
+
+    const legacy = try summarize(t.allocator, split);
+    defer t.allocator.free(legacy);
+    try t.expectEqualStrings(prefix ++ "e...", legacy);
+
+    const Example = struct { raw: []const u8, expected: []const u8 };
+    for ([_]Example{
+        .{ .raw = split, .expected = prefix ++ "..." },
+        .{ .raw = "x" ** 157, .expected = "x" ** 157 },
+        .{ .raw = "x" ** 158, .expected = "x" ** 157 ++ "..." },
+        .{ .raw = "  alpha\t e\u{0301}\r\n beta  ", .expected = "alpha e\u{0301} beta" },
+        .{ .raw = "e" ++ "\u{0301}" ** 80 ++ "!", .expected = "..." },
+    }) |example| {
+        const result = try summarizePreview(t.allocator, example.raw, .cluster);
+        defer t.allocator.free(result);
+        try t.expectEqualStrings(example.expected, result);
+        try t.expect(result.len <= preview_bytes and std.unicode.utf8ValidateSlice(result));
+    }
+
+    const invalid = "x" ** 158 ++ "\xff";
+    try t.expectError(error.InvalidUtf8, summarize(t.allocator, invalid));
+    try t.expectError(error.InvalidUtf8, summarizePreview(t.allocator, invalid, .cluster));
 }

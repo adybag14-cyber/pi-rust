@@ -1417,6 +1417,13 @@ pub const Session = struct {
         return self.original_usage.report(try self.originalCursor(start));
     }
 
+    /// Split the same explicit frontier used by originalBranchUsageEvidence,
+    /// not the potentially newer active-only cursor at the same physical tip.
+    pub fn reconcileOriginalBranchUsage(self: *const Session, anchor: UsageBranchAnchor, kind: OriginalUsageReceiptKind) !OriginalUsageReconciliation {
+        const start = try self.usageBranchStart(anchor);
+        return self.original_usage.reconcile(try self.originalCursor(start), kind);
+    }
+
     /// Group original receipts on an explicitly selected stored ancestry.
     pub fn branchModelStats(self: *const Session, a: std.mem.Allocator, anchor: UsageBranchAnchor) !accounting.Models {
         const AccountedRow = struct {

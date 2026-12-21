@@ -344,13 +344,17 @@ fn start(init: std.process.Init) !void {
     if (cli.list_sessions or cli.resume_session) {
         var parent_hints: agent.session.PickerParentHints = .{};
         const sessions = if (cli.search_sessions != null or cli.session_previews) blk: {
-            var results = try agent.discovery.search(gpa, io, session_dir, cwd, .{
+            const discovery_options: agent.discovery.Options = .{
                 .query = cli.search_sessions,
                 .preview = cli.session_previews,
                 .mode = if (cli.selector_query) .selector else .literal,
                 .order = if (cli.session_relevance) .relevance else .recent,
                 .named_only = cli.named_only,
-            });
+            };
+            var results = if (cli.mode == .text and cli.list_sessions and !cli.resume_session and cli.session_previews)
+                try agent.discovery.searchTextListing(gpa, io, session_dir, cwd, discovery_options)
+            else
+                try agent.discovery.search(gpa, io, session_dir, cwd, discovery_options);
             errdefer results.deinit();
             if (results.skipped != 0 or results.truncated) {
                 std.debug.print("pi: partial session scan: {d} examined, {d} skipped, limit reached: {any}\n", .{
