@@ -1,6 +1,7 @@
 //! Explicit, read-only MCP diagnostics: optional bounded resource counts and
-//! tool exposure, or one bounded local text resource. No subprocesses, model
-//! tools, external hosts, redirects or credential expansion.
+//! tool exposure, an opaque resource inventory, or one bounded local text
+//! resource. No subprocesses, model tools, external hosts, redirects or
+//! credential expansion.
 //! Streamable HTTP subset: https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
 const std = @import("std");
 const Io = std.Io;
@@ -684,7 +685,15 @@ const Client = struct {
     }
 
     fn resources(self: *Client, capability: ?Value) !ResourceSummary {
-        return self.validateResourceInventory(capability, null);
+        return self.validateResourceInventory(capability, null, null);
+    }
+
+    fn listResourceUris(self: *Client) ![]const []const u8 {
+        if (!self.stateless) return error.McpProbeNotPermitted;
+        const capabilities = try initializeProbeClient(self);
+        var uris: std.ArrayList([]const u8) = .empty;
+        _ = try self.validateResourceInventory(capabilities.object.get("resources"), null, &uris);
+        return uris.items;
     }
 
     fn readTextResource(self: *Client, uri: []const u8) ![]const u8 {
@@ -692,14 +701,14 @@ const Client = struct {
         const capabilities = try initializeProbeClient(self);
         // Do not post a read before the whole inventory validates, even if
         // the URI already appeared on an early page.
-        _ = try self.validateResourceInventory(capabilities.object.get("resources"), uri);
+        _ = try self.validateResourceInventory(capabilities.object.get("resources"), uri, null);
         const result = try self.post(resource_read_id, "resources/read", .{ .uri = uri });
         return decodeResourceRead(self.arena, result, uri);
     }
 
-    fn validateResourceInventory(self: *Client, capability: ?Value, requested: ?[]const u8) !ResourceSummary {
-        // Inventory names and URIs remain inert. The only optional lookup
-        // is a byte-exact match in the finished inventory.
+    fn validateResourceInventory(self: *Client, capability: ?Value, requested: ?[]const u8, projection: ?*std.ArrayList([]const u8)) !ResourceSummary {
+        // Inventory names and URIs remain inert. These optional views only
+        // consume exact opaque identifiers, never a destination or body.
         const offered = capability orelse {
             if (requested != null) return error.McpResourceNotListed;
             return .{};
@@ -722,6 +731,11 @@ const Client = struct {
                 for (uri.string) |byte| if (byte <= 0x20 or byte >= 0x7f) return error.InvalidMcpResources;
                 _ = std.Uri.parse(uri.string) catch return error.InvalidMcpResources;
                 if ((try seen.getOrPut(a, uri.string)).found_existing) return error.DuplicateMcpResource;
+                if (projection) |uris| {
+                    // Unsupported entries still count and participate in
+                    // duplicate validation; only their projection is skipped.
+                    if (validResourceReadUri(uri.string)) try uris.append(a, uri.string);
+                }
             }
             if (result.object.get("nextCursor")) |next| {
                 if (next != .string or next.string.len == 0 or next.string.len > 2048 or
@@ -824,6 +838,11 @@ const Task = struct {
         return self.client.list(self.summary);
     }
 
+    fn workResourceUris(self: *Task) anyerror![]const []const u8 {
+        defer self.done.set(self.client.io);
+        return self.client.listResourceUris();
+    }
+
     fn workResourceRead(self: *Task) anyerror![]const u8 {
         defer self.done.set(self.client.io);
         return self.client.readTextResource(self.resource_uri.?);
@@ -870,6 +889,16 @@ fn probe(a: Allocator, io: Io, server: Server, port: u16, summary: bool) !ProbeR
     return .{
         .report = .{ .name = server.name, .port = port, .protocolVersion = task.client.version.?, .tools = items.tools },
         .resourceSummary = items.resourceSummary,
+    };
+}
+
+fn probeResourceUris(a: Allocator, io: Io, server: Server, port: u16) ![]const []const u8 {
+    var task: Task = .{
+        .client = .{ .arena = a, .io = io, .url = try admittedLoopbackUrl(a, server, port), .stateless = true },
+    };
+    return runProbe([]const []const u8, io, &task, Task.workResourceUris) catch |err| {
+        if (err == error.McpTemplateSessionNotPermitted) return error.McpResourceSessionNotPermitted;
+        return err;
     };
 }
 
@@ -947,6 +976,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     var port: ?u16 = null;
     var json = false;
     var resource_summary = false;
+    var resource_uris = false;
     var tool_exposure = false;
     var resource_uri: ?[]const u8 = null;
     var local_only = offline;
@@ -962,13 +992,18 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
             json = true;
             continue;
         }
+        if (eq(flag, "--resource-uris")) {
+            if (resource_uris or resource_summary or tool_exposure or resource_uri != null) return error.InvalidMcpArguments;
+            resource_uris = true;
+            continue;
+        }
         if (eq(flag, "--resource-summary")) {
-            if (resource_summary) return error.InvalidMcpArguments;
+            if (resource_summary or resource_uris) return error.InvalidMcpArguments;
             resource_summary = true;
             continue;
         }
         if (eq(flag, "--tool-exposure")) {
-            if (tool_exposure or resource_uri != null) return error.InvalidMcpArguments;
+            if (tool_exposure or resource_uri != null or resource_uris) return error.InvalidMcpArguments;
             tool_exposure = true;
             continue;
         }
@@ -986,7 +1021,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
             name = args[i];
         } else if (eq(flag, "--port") and port == null) {
             port = try portNumber(args[i]);
-        } else if (eq(flag, "--read-resource") and resource_uri == null and !tool_exposure) {
+        } else if (eq(flag, "--read-resource") and resource_uri == null and !tool_exposure and !resource_uris) {
             if (!validResourceReadUri(args[i])) return error.InvalidMcpResourceUri;
             resource_uri = args[i];
         } else return error.InvalidMcpArguments;
@@ -995,7 +1030,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         return error.InvalidMcpArguments;
     if (project) |project_path| {
         // An overlay never activates a project configuration.
-        if (port != null or name != null or resource_summary or tool_exposure or resource_uri != null) return error.McpProbeDisabled;
+        if (port != null or name != null or resource_summary or tool_exposure or resource_uri != null or resource_uris) return error.McpProbeDisabled;
         const base_path = explicit orelse return error.InvalidMcpArguments;
         const base_start = try checkPreviewPath(base_path);
         const project_start = try checkPreviewPath(project_path);
@@ -1016,6 +1051,7 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
         (resource_summary and name == null) or (tool_exposure and (name == null or resource_summary)))
         return error.InvalidMcpArguments;
     if (resource_uri != null and (!json or name == null or resource_summary)) return error.InvalidMcpArguments;
+    if (resource_uris and (!json or name == null)) return error.InvalidMcpArguments;
     if (port != null and local_only) return error.McpProbeDisabled;
     const path = explicit orelse try std.fs.path.join(a, &.{ agent_dir orelse return error.NoAgentDir, "mcp.json" });
     const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -1037,6 +1073,10 @@ pub fn run(gpa: Allocator, io: Io, agent_dir: ?[]const u8, args: []const []const
     for (servers) |entry| {
         if (name) |which| {
             if (!eq(which, entry.name)) continue;
+            if (resource_uris) {
+                const uris = try probeResourceUris(a, io, entry, port.?);
+                return print(a, io, true, .{ .uris = uris }, "");
+            }
             if (resource_uri) |uri| {
                 const body = try readResource(a, io, entry, port.?, uri);
                 return print(a, io, true, .{ .text = body }, "");
