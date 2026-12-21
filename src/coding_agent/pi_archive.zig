@@ -522,7 +522,10 @@ test "Pi archive reuses only the caller fallback stamp across row resets" {
     const first = try many.append(.{ .id = "", .parent_id = root, .role = "user", .content = "first", .label = "Label one" });
     const next = try many.append(.{ .id = "", .parent_id = first, .role = "user", .content = "second", .label = "Label two" });
     _ = try many.append(.{
-        .id = "", .parent_id = next, .role = "user", .content = "raw stamp",
+        .id = "",
+        .parent_id = next,
+        .role = "user",
+        .content = "raw stamp",
         .timestamp_ms = source_ms,
         .source_stamp = source_stamp[0..24].*,
         .label = "Stored label",
@@ -546,7 +549,10 @@ test "Pi archive reuses only the caller fallback stamp across row resets" {
     var exact = try session.Session.init(a, "no-fallback-stamp-fixture", ".");
     defer exact.deinit();
     _ = try exact.append(.{
-        .id = "", .parent_id = null, .role = "user", .content = "from exact stamp",
+        .id = "",
+        .parent_id = null,
+        .role = "user",
+        .content = "from exact stamp",
         .timestamp_ms = source_ms,
         .source_stamp = source_stamp[0..24].*,
         .label = "Stored label",
