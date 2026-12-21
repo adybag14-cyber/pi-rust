@@ -126,6 +126,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_launch_title_validates_only_after_confirmation", resumeLaunchTitle },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
+    .{ "test_posix_fullscreen_saved_path_toggle_draws_the_selected_path_not_the_title", resumePathDrawsSelectedPath },
     .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
     .{ "test_fullscreen_saved_named_filter_excludes_ecmascript_blank_archive_titles", resumeNamedUnicodeBlank },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
@@ -2125,6 +2126,154 @@ fn resumePaste(ctx: *Case) !void {
     try Case.absent(output, "Resume number");
     try ctx.expectUsers(target, &.{ "start", "actual prompt" });
     try before.verify(ctx, target, true);
+}
+
+fn resumePathDrawsSelectedPath(ctx: *Case) !void {
+    // ConPTY can omit unchanged cells. This oracle requires a complete
+    // raw selected-row repaint, not just the changing mode heading.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const active = "paths-active.jsonl";
+        const first = "sessions/pw-a.jsonl";
+        const chosen = "sessions/pw-b.jsonl";
+        const title = "needle58 focus  key58-focus";
+        const wipe = "\r\x1b[2K";
+        const header = struct {
+            id: []const u8,
+            name: []const u8,
+        };
+
+        fn archive(c: *Case, row: header) ![]const u8 {
+            const line = try std.json.Stringify.valueAlloc(c.a, .{
+                .type = "header",
+                .id = row.id,
+                .cwd = c.root,
+                .name = row.name,
+                .tipId = "u1",
+                .next_seq = @as(usize, 2),
+            }, .{});
+            const seed = "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"role\":\"user\",\"content\":\"owned fixture seed\"}";
+            return std.fmt.allocPrint(c.a, "{s}\n{s}\n", .{ line, seed });
+        }
+
+        fn drive(c: *Case, startup: bool, profile: []const u8, rest: []const Stage) ![]const u8 {
+            try c.setSeconds(first, 1_700_000_020);
+            try c.setSeconds(chosen, 1_700_000_010);
+            var stages: std.ArrayList(Stage) = .empty;
+            if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            try stages.append(c.a, .{
+                .wait_for = if (startup) .initial else .{ .saw = "[1/2] recent Filter:" },
+                .keys = "needle58",
+            });
+            try stages.appendSlice(c.a, rest);
+            return checkTerm(try terminal.run(c, .{
+                .session = active,
+                .resume_mode = startup,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages.items,
+            }));
+        }
+
+        fn selectedRow(remaining: *[]const u8, heading: []const u8, selected: usize, expected: []const u8, rejected: []const u8) !void {
+            var head: [96]u8 = undefined;
+            const marker = try std.fmt.bufPrint(&head, "{s}  {s}", .{ wipe, heading });
+            const at = std.mem.indexOf(u8, remaining.*, marker) orelse return error.MissingSavedPathFrame;
+            var row_tail = remaining.*[at + marker.len ..];
+            for (0..selected + 1) |row| {
+                row_tail = if (std.mem.startsWith(u8, row_tail, "\r\n"))
+                    row_tail[2..]
+                else if (std.mem.startsWith(u8, row_tail, "\n"))
+                    row_tail[1..]
+                else
+                    return error.MissingSavedPathRowBoundary;
+                const end = std.mem.indexOfScalar(u8, row_tail, '\n') orelse return error.MissingSavedPathRowBoundary;
+                const line = std.mem.trimEnd(u8, row_tail[0..end], "\r");
+                if (row == selected) {
+                    const prefix = wipe ++ "> ";
+                    if (!std.mem.startsWith(u8, line, prefix)) return error.MissingSavedPathFocus;
+                    const value = line[prefix.len..];
+                    if (!std.mem.startsWith(u8, value, expected) or std.mem.indexOf(u8, value, rejected) != null)
+                        return error.WrongSavedPathRow;
+                } else if (!std.mem.startsWith(u8, line, wipe ++ "  ")) {
+                    return error.WrongSavedPathRow;
+                }
+                row_tail = row_tail[end..];
+            }
+            remaining.* = row_tail;
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(Fixture.first, try Fixture.archive(ctx, .{ .id = "key58-top", .name = "needle58 top" }));
+    try ctx.write(Fixture.chosen, try Fixture.archive(ctx, .{ .id = "key58-focus", .name = "needle58 focus" }));
+    const active = try Fixture.archive(ctx, .{ .id = "key58-active", .name = "owned active" });
+    try ctx.write(Fixture.active, active);
+    const aliases = "paths-aliases.json";
+    const disabled = "paths-disabled.json";
+    const alias_map = "{\"app.session.togglePath\":[\"f5\",\"f6\"]}";
+    const disabled_map = "{\"app.session.togglePath\":[]}";
+    try ctx.write(aliases, alias_map);
+    try ctx.write(disabled, disabled_map);
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, 2), before.paths.len);
+
+    // The selected title label already contains the basename. Use an exact
+    // directory-bearing prefix of the owned absolute path, from the start of
+    // the selected row. The stock 80-column PTY bounds whole-row visibility;
+    // at most 64 leading ASCII cells remain valid even for a long temp path.
+    const absolute = try ctx.path(Fixture.chosen);
+    var prefix_len: usize = 0;
+    while (prefix_len < @min(absolute.len, 64) and std.ascii.isPrint(absolute[prefix_len])) : (prefix_len += 1) {}
+    if (prefix_len < 8 or absolute[0] != '/') return error.SavedPathPrefixNotObservable;
+    const path_prefix = absolute[0..prefix_len];
+
+    const down = "\x1b[B";
+    const retired = "\x10";
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    for ([_]bool{ true, false }) |startup| {
+        var visible = try Fixture.drive(ctx, startup, aliases, &.{
+            .{ .wait_for = .{ .saw = "[1/2] recent Filter: needle58" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "[2/2] recent paths Filter: needle58" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "[2/2] recent paths Filter: needle58" }, .keys = "\x15sessions" },
+            // The visible directory text is not a search key, and Enter
+            // must leave the chooser alive when that query matches nothing.
+            .{ .wait_for = .{ .saw = "[0/0] recent paths Filter: sessions" }, .keys = "\r\x15needle58 focus" },
+            .{ .wait_for = .{ .saw = "[1/1] recent paths Filter: needle58 focus" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: needle58 focus" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=key58-focus " }, .keys = "/quit\r" },
+        });
+        try Case.absent(visible, "session id=key58-top ");
+        try Fixture.selectedRow(&visible, "[2/2] recent Filter: needle58", 1, Fixture.title, path_prefix);
+        try Fixture.selectedRow(&visible, "[2/2] recent paths Filter: needle58", 1, path_prefix, Fixture.title);
+        try Fixture.selectedRow(&visible, "[2/2] recent Filter: needle58", 1, Fixture.title, path_prefix);
+        try Fixture.selectedRow(&visible, "[2/2] recent paths Filter: needle58", 1, path_prefix, Fixture.title);
+        try Fixture.selectedRow(&visible, "[1/1] recent paths Filter: needle58 focus", 0, path_prefix, Fixture.title);
+        try Fixture.selectedRow(&visible, "[1/1] recent Filter: needle58 focus", 0, Fixture.title, path_prefix);
+
+        var unchanged = try Fixture.drive(ctx, startup, disabled, &.{
+            .{ .wait_for = .{ .saw = "[1/2] recent Filter: needle58" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = f5 ++ "\x15needle58 focus" },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: needle58 focus" }, .keys = f6 ++ "\x15needle58" },
+            .{ .wait_for = .{ .saw = "[1/2] recent Filter: needle58" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=key58-focus " }, .keys = "/quit\r" },
+        });
+        try Case.absent(unchanged, "paths Filter:");
+        try Case.absent(unchanged, "session id=key58-top ");
+        try Fixture.selectedRow(&unchanged, "[2/2] recent Filter: needle58", 1, Fixture.title, path_prefix);
+        try Fixture.selectedRow(&unchanged, "[1/1] recent Filter: needle58 focus", 0, Fixture.title, path_prefix);
+        try Fixture.selectedRow(&unchanged, "[2/2] recent Filter: needle58", 1, Fixture.title, path_prefix);
+    }
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(active, try ctx.read(Fixture.active));
+    try std.testing.expectEqualStrings(alias_map, try ctx.read(aliases));
+    try std.testing.expectEqualStrings(disabled_map, try ctx.read(disabled));
 }
 
 fn resumeOrder(ctx: *Case) !void {
