@@ -223,7 +223,8 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
     var labels: std.StringHashMapUnmanaged(Value) = .empty;
     var last_compaction: ?usize = null;
     // Pi indexes labels and the latest session name across the file. Only
-    // labels on projected messages are exposed; history edits remain local.
+    // retained messages and Pi compaction/branch summaries carry bookmarks;
+    // history edits remain local.
     for (rows.items) |row| {
         if (eq(row.kind, "label")) {
             const target = try string(row.data, "targetId");
@@ -285,8 +286,10 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
     }
     if (last_compaction) |i| {
         const checkpoint = branch.items[i];
-        if (!removed(&edits, checkpoint.id))
+        if (!removed(&edits, checkpoint.id)) {
             try addSummary(&session, arena, checkpoint, "Compaction", try string(checkpoint.data, "summary"));
+            try applyProjectedLabel(&session, checkpoint.id, labels.get(checkpoint.id));
+        }
     }
     for (branch.items[start..], start..) |row, i| {
         // Parents have been seen already. Discarding inert metadata collapses
@@ -298,7 +301,10 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
         if (eq(row.kind, "branch_summary")) {
             if (removed(&edits, row.id)) continue;
             const summary = try string(row.data, "summary");
-            if (summary.len != 0) try addSummary(&session, arena, row, "Branch", summary);
+            if (summary.len != 0) {
+                try addSummary(&session, arena, row, "Branch", summary);
+                try applyProjectedLabel(&session, row.id, labels.get(row.id));
+            }
             continue;
         }
         const custom = eq(row.kind, "custom_message");
@@ -342,13 +348,7 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
         const stale = if (reset_at) |n| i <= n else false;
         try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale);
         if (tree) retained[i] = row.id;
-        if (labels.get(row.id)) |metadata| {
-            const label = metadata.object.get("label") orelse Value.null;
-            const stamp = metadata.object.get("timestamp") orelse Value.null;
-            // Ignore malformed presentation data, not the conversation.
-            if (label == .string and @import("session.zig").validLabel(label.string))
-                try session.setLabel(session.lastEntryId().?, label.string, if (stamp == .string) stamp.string else null);
-        }
+        try applyProjectedLabel(&session, row.id, labels.get(row.id));
     }
     if (tree and session.entries.items.len != 0) {
         const active = retained[retained.len - 1] orelse return error.NoActiveMessage;
@@ -377,6 +377,15 @@ fn captureSelectedUsage(session: *Session, branch: []const Row) !void {
         try session.bindPiOriginal(row.id, cursor);
     }
     session.retainOriginalActiveCursor(cursor);
+}
+
+fn applyProjectedLabel(s: *Session, entry_id: []const u8, change: ?Value) !void {
+    const metadata = change orelse return;
+    const label = metadata.object.get("label") orelse Value.null;
+    const stamp = metadata.object.get("timestamp") orelse Value.null;
+    // Ignore malformed presentation data, not the conversation.
+    if (label == .string and @import("session.zig").validLabel(label.string))
+        try s.setLabel(entry_id, label.string, if (stamp == .string) stamp.string else null);
 }
 
 fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: []const u8) !void {
@@ -452,6 +461,81 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
         .duration_ms = if (assistant) try @import("session.zig").durationMs(msg.object.get("durationMs")) else null,
         .timestamp_ms = if (!time_known.bool) null else if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
     });
+}
+
+test "Pi projection preserves bookmarks on retained compaction and branch summaries" {
+    const t = std.testing;
+    const data =
+        \\{"type":"session","version":3,"id":"summary-bookmarks","cwd":"."}
+        \\{"type":"message","id":"old-root","parentId":null,"message":{"role":"user","content":"pruned question"}}
+        \\{"type":"compaction","id":"old-cp","parentId":"old-root","firstKeptEntryId":"old-root","summary":"older checkpoint"}
+        \\{"type":"message","id":"kept","parentId":"old-cp","message":{"role":"user","content":"kept question"}}
+        \\{"type":"compaction","id":"cp","parentId":"kept","firstKeptEntryId":"kept","summary":"latest checkpoint"}
+        \\{"type":"branch_summary","id":"branch","parentId":"cp","fromId":"old-root","summary":"selected branch summary"}
+        \\{"type":"branch_summary","id":"cleared","parentId":"branch","fromId":"old-root","summary":"retained after clear"}
+        \\{"type":"branch_summary","id":"unsafe","parentId":"cleared","fromId":"old-root","summary":"retained after invalid label"}
+        \\{"type":"branch_summary","id":"stamp","parentId":"unsafe","fromId":"old-root","summary":"retained after invalid stamp"}
+        \\{"type":"branch_summary","id":"empty","parentId":"stamp","fromId":"old-root","summary":""}
+        \\{"type":"branch_summary","id":"removed","parentId":"empty","fromId":"old-root","summary":"edited away"}
+        \\{"type":"context_edit","id":"erase","parentId":"removed","targetId":"removed","replacement":null}
+        \\{"type":"message","id":"shell","parentId":"erase","message":{"role":"bashExecution","command":"fictional record","output":"historical output"}}
+        \\{"type":"message","id":"answer","parentId":"shell","message":{"role":"assistant","content":"old answer"}}
+        \\{"type":"label","id":"label-pruned","parentId":"answer","targetId":"old-cp","label":"pruned bookmark"}
+        \\{"type":"label","id":"label-cp-old","parentId":"label-pruned","targetId":"cp","label":"old bookmark","timestamp":"2026-01-02T03:04:01.001Z"}
+        \\{"type":"label","id":"label-cp","parentId":"label-cp-old","targetId":"cp","label":"checkpoint bookmark","timestamp":"2026-01-02T03:04:02.002Z"}
+        \\{"type":"label","id":"label-kept","parentId":"label-cp","targetId":"kept","label":"ordinary bookmark","timestamp":"2026-01-02T03:04:03.003Z"}
+        \\{"type":"label","id":"label-branch","parentId":"label-kept","targetId":"branch","label":"branch bookmark","timestamp":"2026-01-02T03:04:04.004Z"}
+        \\{"type":"label","id":"label-clear-old","parentId":"label-branch","targetId":"cleared","label":"then cleared","timestamp":"2026-01-02T03:04:05.005Z"}
+        \\{"type":"label","id":"label-safe-old","parentId":"label-clear-old","targetId":"unsafe","label":"do not restore"}
+        \\{"type":"label","id":"label-unsafe","parentId":"label-safe-old","targetId":"unsafe","label":"invalid\nlabel"}
+        \\{"type":"label","id":"label-stamp","parentId":"label-unsafe","targetId":"stamp","label":"label without stamp","timestamp":"2026-02-30T00:00:00.000Z"}
+        \\{"type":"label","id":"label-empty","parentId":"label-stamp","targetId":"empty","label":"empty target"}
+        \\{"type":"label","id":"label-removed","parentId":"label-empty","targetId":"removed","label":"removed target"}
+        \\{"type":"label","id":"label-shell","parentId":"label-removed","targetId":"shell","label":"still ignored"}
+        \\{"type":"branch_summary","id":"inactive","parentId":"kept","fromId":"old-root","summary":"inactive branch"}
+        \\{"type":"label","id":"label-inactive","parentId":"inactive","targetId":"inactive","label":"inactive target"}
+        \\{"type":"label","id":"label-clear","parentId":"label-inactive","targetId":"cleared","timestamp":"2026-01-02T03:04:06.006Z"}
+    ;
+
+    var projected = try projectAt(t.allocator, data, "answer");
+    defer projected.deinit();
+    const expected_ids = [_][]const u8{ "cp", "kept", "branch", "cleared", "unsafe", "stamp", "shell", "answer" };
+    try t.expectEqual(expected_ids.len, projected.entries.items.len);
+    var prev_id: ?[]const u8 = null;
+    for (projected.entries.items, expected_ids) |projected_row, expected_id| {
+        try t.expectEqualStrings(expected_id, projected_row.id);
+        try t.expectEqual(prev_id == null, projected_row.parent_id == null);
+        if (prev_id) |parent_id| try t.expectEqualStrings(parent_id, projected_row.parent_id.?);
+        prev_id = expected_id;
+    }
+    try t.expectEqualStrings("answer", projected.lastEntryId().?);
+    try t.expectEqualStrings("[Compaction summary]\nlatest checkpoint", projected.entry("cp").?.content);
+    try t.expectEqualStrings("[Branch summary]\nselected branch summary", projected.entry("branch").?.content);
+    try t.expectEqualStrings("[Past shell output summary]\nhistorical output", projected.entry("shell").?.content);
+    for ([_][]const u8{ "old-root", "old-cp", "empty", "removed", "inactive" }) |dropped_id| {
+        try t.expect(projected.entry(dropped_id) == null);
+    }
+    for ([_][]const u8{ "cleared", "unsafe", "shell" }) |unlabeled_id| {
+        const unlabeled = projected.entry(unlabeled_id).?;
+        try t.expect(unlabeled.label == null and unlabeled.label_stamp == null);
+    }
+
+    const bookmarks = try projected.labels(t.allocator);
+    defer t.allocator.free(bookmarks);
+    const expected_bookmarks = [_]struct { id: []const u8, text: []const u8, timestamp: ?[]const u8 }{
+        .{ .id = "cp", .text = "checkpoint bookmark", .timestamp = "2026-01-02T03:04:02.002Z" },
+        .{ .id = "kept", .text = "ordinary bookmark", .timestamp = "2026-01-02T03:04:03.003Z" },
+        .{ .id = "branch", .text = "branch bookmark", .timestamp = "2026-01-02T03:04:04.004Z" },
+        .{ .id = "stamp", .text = "label without stamp", .timestamp = null },
+    };
+    try t.expectEqual(expected_bookmarks.len, bookmarks.len);
+    for (bookmarks, expected_bookmarks) |actual, expected| {
+        try t.expectEqualStrings(expected.id, actual.entryId);
+        try t.expectEqualStrings(expected.text, actual.label);
+        try t.expectEqual(expected.timestamp == null, actual.labelTimestamp == null);
+        if (expected.timestamp) |timestamp| try t.expectEqualStrings(timestamp, actual.labelTimestamp.?);
+    }
+    try t.expect(!projected.dirty);
 }
 
 test "project the latest edited v3 branch without extension data or private blocks" {

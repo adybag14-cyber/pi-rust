@@ -8146,6 +8146,102 @@ test "incremental history copies no bytes from earlier large messages" {
     try t.expectEqual(0, mock.index);
 }
 
+test "SDK Pi import keeps selected summary bookmarks in owned label and entry snapshots" {
+    const t = std.testing;
+    const a = t.allocator;
+    const selected_archive =
+        \\{"type":"session","version":3,"id":"bookmark-source","cwd":"source-metadata"}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional question"}}
+        \\{"type":"compaction","id":"checkpoint","parentId":"root","firstKeptEntryId":"root","summary":"retained checkpoint"}
+        \\{"type":"branch_summary","id":"branch-summary","parentId":"checkpoint","fromId":"root","summary":"retained branch note"}
+        \\{"type":"message","id":"historical-shell","parentId":"branch-summary","message":{"role":"bashExecution","output":"inert historical output"}}
+        \\{"type":"message","id":"picked","parentId":"historical-shell","message":{"role":"user","content":"selected leaf"}}
+        \\{"type":"label","id":"checkpoint-label","parentId":"picked","targetId":"checkpoint","label":"checkpoint ★","timestamp":"2026-01-03T01:02:03.004Z"}
+        \\{"type":"label","id":"branch-label","parentId":"checkpoint-label","targetId":"branch-summary","label":"branch λ","timestamp":"2026-01-03T01:02:04.005Z"}
+        \\{"type":"label","id":"shell-label","parentId":"branch-label","targetId":"historical-shell","label":"shell label stays absent"}
+        \\{"type":"branch_summary","id":"inactive-summary","parentId":"root","fromId":"root","summary":"not selected"}
+        \\{"type":"label","id":"inactive-label","parentId":"inactive-summary","targetId":"inactive-summary","label":"inactive label stays absent"}
+    ;
+    const expected_rows = [_]struct { id: []const u8, label: []const u8, stamp: []const u8 }{
+        .{ .id = "checkpoint", .label = "checkpoint ★", .stamp = "2026-01-03T01:02:03.004Z" },
+        .{ .id = "branch-summary", .label = "branch λ", .stamp = "2026-01-03T01:02:04.005Z" },
+    };
+    const BookmarkRequestProbe = struct {
+        fn unexpected(raw: *anyopaque) anyerror!ai.ModelResponse {
+            const total: *usize = @ptrCast(@alignCast(raw));
+            total.* += 1;
+            return error.UnexpectedBookmarkModelCall;
+        }
+
+        fn refuseCompletion(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            return unexpected(raw);
+        }
+
+        fn refuseStream(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8, _: @import("ai/sse.zig").Sink) anyerror!ai.ModelResponse {
+            return unexpected(raw);
+        }
+    };
+    var request_attempts: usize = 0;
+    var retained: struct { labels: [2][]u8, entries: [2]EntrySnapshot } = capture: {
+        var live = try createAgentSession(a, t.io, .{
+            .id = "bookmark-import-owner",
+            .client = .{ .ptr = &request_attempts, .completeFn = BookmarkRequestProbe.refuseCompletion, .streamFn = BookmarkRequestProbe.refuseStream },
+        });
+        defer live.deinit();
+        {
+            const caller_bytes = try a.dupe(u8, selected_archive);
+            defer a.free(caller_bytes);
+            try live.importJsonl(caller_bytes, .{ .leaf = "picked" });
+        }
+        try t.expect(live.state().session_file == null);
+        try t.expectEqualStrings("picked", live.state().active_leaf.?);
+
+        var shell_snapshot = (try live.getEntry(a, "historical-shell")) orelse return error.MissingHistoricalShell;
+        defer shell_snapshot.deinit();
+        try t.expect(shell_snapshot.entry.kind == .summary and shell_snapshot.entry.label == null and shell_snapshot.entry.label_stamp == null);
+        if (try live.getEntry(a, "inactive-summary")) |unexpected_entry| {
+            var owned_unexpected = unexpected_entry;
+            owned_unexpected.deinit();
+            return error.UnexpectedInactiveSummary;
+        }
+        for ([_][]const u8{ "historical-shell", "inactive-summary" }) |absent_id| {
+            if (try live.getLabel(a, absent_id)) |unexpected_label| {
+                a.free(unexpected_label);
+                return error.UnexpectedSummaryBookmark;
+            }
+        }
+
+        const checkpoint_label = (try live.getLabel(a, expected_rows[0].id)) orelse return error.MissingCompactionBookmark;
+        errdefer a.free(checkpoint_label);
+        const branch_label = (try live.getLabel(a, expected_rows[1].id)) orelse return error.MissingBranchBookmark;
+        errdefer a.free(branch_label);
+        var checkpoint_snapshot = (try live.getEntry(a, expected_rows[0].id)) orelse return error.MissingCompactionBookmarkEntry;
+        errdefer checkpoint_snapshot.deinit();
+        const branch_snapshot = (try live.getEntry(a, expected_rows[1].id)) orelse return error.MissingBranchBookmarkEntry;
+        break :capture .{ .labels = .{ checkpoint_label, branch_label }, .entries = .{ checkpoint_snapshot, branch_snapshot } };
+    };
+    defer {
+        for (retained.labels) |label_bytes| a.free(label_bytes);
+    }
+    // The parsed owner and caller buffer are already gone. Check the entry
+    // copies, then release them before reading the separate label buffers.
+    {
+        defer {
+            for (&retained.entries) |*owned_entry| owned_entry.deinit();
+        }
+        for (retained.entries, expected_rows) |owned_entry, expected_row| {
+            try t.expectEqual(.summary, owned_entry.entry.kind);
+            try t.expectEqualStrings(expected_row.id, owned_entry.entry.id);
+            try t.expectEqualStrings(expected_row.label, owned_entry.entry.label.?);
+            try t.expectEqualStrings(expected_row.stamp, &owned_entry.entry.label_stamp.?);
+        }
+    }
+    for (retained.labels, expected_rows) |label_bytes, expected_row| {
+        try t.expectEqualStrings(expected_row.label, label_bytes);
+    }
+    try t.expectEqual(@as(usize, 0), request_attempts);
+}
+
 const projection_fixture =
     \\{"type":"session","id":"t","version":3,"cwd":"/foreign"}
     \\{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"forgotten"}}
