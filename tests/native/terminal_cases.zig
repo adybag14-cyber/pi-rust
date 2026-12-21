@@ -123,6 +123,7 @@ pub const cases = .{
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_resume_uses_context_scoped_picker_keybindings", resumeBindings },
     .{ "test_fullscreen_saved_resume_renames_only_the_confirmed_original", resumeRename },
+    .{ "test_fullscreen_resume_launch_title_validates_only_after_confirmation", resumeLaunchTitle },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
     .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
@@ -2246,6 +2247,104 @@ fn resumeRename(ctx: *Case) !void {
     try Case.absent(renamed, "session id=rename-other");
     try Case.contains(try ctx.read(target), "\"name\":\"kept-safe\"");
     try ctx.expectUsers(target, &.{"owned rename seed"});
+    try before.verify(ctx, target, true);
+}
+
+fn resumeLaunchTitle(ctx: *Case) !void {
+    const target = try std.fs.path.join(ctx.a, &.{ "sessions", "launch-title-picked.jsonl" });
+    const neighbor = try std.fs.path.join(ctx.a, &.{ "sessions", "launch-title-other.jsonl" });
+    for ([_][]const u8{ target, neighbor }, [_][]const u8{ "launch-title-picked", "launch-title-other" }, [_][]const u8{ "picked seed", "other seed" }) |path, archive_id, seed| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "header",
+            .id = archive_id,
+            .cwd = ctx.root,
+            .name = "duplicate title",
+            .tipId = "u1",
+            .next_seq = @as(usize, 2),
+        }, .{});
+        const row = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = "u1",
+            .parentId = @as(?[]const u8, null),
+            .role = "user",
+            .content = seed,
+        }, .{});
+        try ctx.write(path, try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{ header, row }));
+    }
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try Snapshot.save(ctx);
+    const invalid_title = "z" ** 257;
+    const refused_flags = [_][]const u8{ "--name", invalid_title, "--provider", "fixture-unregistered-title-provider", "--no-tools", "--no-mcp" };
+    const filtered = "[1/1] recent Filter: launch-title-picked";
+
+    const listed = try ctx.pi(&([_][]const u8{"--resume"} ++ refused_flags), .{});
+    try Case.contains(listed.stdout, "launch-title-picked");
+    try Case.contains(listed.stdout, "launch-title-other");
+    try Case.absent(listed.stdout, "Resume number or ID");
+    try std.testing.expectEqualStrings("", listed.stderr);
+    try before.verify(ctx, null, true);
+
+    // -i can admit a plain pipe choice, but it is not a TTY confirmation.
+    const redirected = try ctx.pi(&([_][]const u8{ "--resume", "-i" } ++ refused_flags), .{
+        .input = "launch-title-picked\n",
+        .success = false,
+    });
+    try std.testing.expect(redirected.term == .exited and redirected.term.exited == 1);
+    try Case.contains(redirected.stdout, "Resume number or ID");
+    try std.testing.expectEqualStrings("pi: UnknownProvider\n", redirected.stderr);
+    try before.verify(ctx, null, true);
+
+    const cancelled = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .flags = &refused_flags,
+        .stages = &.{
+            .{ .keys = "launch-title-picked" },
+            .{ .wait_for = .{ .saw = filtered }, .keys = "\x03" },
+        },
+    }));
+    try Case.contains(cancelled, "Resume a saved session");
+    try Case.absent(cancelled, "InvalidSessionName");
+    try Case.absent(cancelled, "UnknownProvider");
+    try before.verify(ctx, null, true);
+
+    // The fictional provider cannot resolve. Its diagnostic distinguishes
+    // the old path from the new refusal without letting a request start.
+    for ([_]bool{ true, false }) |persist| {
+        const flags: []const []const u8 = if (persist) &refused_flags else &(refused_flags ++ [_][]const u8{"--no-session"});
+        const confirmed = try terminal.run(ctx, .{
+            .resume_mode = true,
+            .flags = flags,
+            .stages = &.{
+                .{ .keys = "launch-title-picked" },
+                .{ .wait_for = .{ .saw = filtered }, .keys = "\r" },
+            },
+        });
+        try std.testing.expect(confirmed.term == .exited and confirmed.term.exited == 1);
+        try Case.contains(confirmed.output, if (persist) "pi: InvalidSessionName" else "pi: UnknownProvider");
+        try Case.absent(confirmed.output, if (persist) "UnknownProvider" else "InvalidSessionName");
+        try before.verify(ctx, null, true);
+    }
+
+    const exact_name = "  selected launch title  ";
+    const saved = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .flags = &.{ "-n", exact_name, "--no-tools", "--no-mcp" },
+        .stages = &.{
+            .{ .keys = "launch-title-picked" },
+            .{ .wait_for = .{ .saw = filtered }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=launch-title-picked" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(saved, "session id=launch-title-picked");
+    try Case.absent(saved, "session id=launch-title-other");
+    const records = try ctx.jsonLines(try ctx.read(target));
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqualStrings("launch-title-picked", try Case.text(records[0], "id"));
+    try std.testing.expectEqualStrings("u1", try Case.text(records[0], "tipId"));
+    try std.testing.expectEqualStrings(exact_name, try Case.text(records[0], "name"));
+    try ctx.expectUsers(target, &.{"picked seed"});
     try before.verify(ctx, target, true);
 }
 
