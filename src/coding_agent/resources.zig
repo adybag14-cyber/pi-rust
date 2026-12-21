@@ -1562,3 +1562,198 @@ test "snapshot resolves explicit path while automatic discovery is disabled" {
     try std.testing.expectEqualStrings("greeting", snap.commands[0].description);
     try std.testing.expectEqualStrings("temporary", snap.commands[0].sourceInfo.scope);
 }
+
+test "trusted portable-dot project denial skips registered Markdown member probes" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bundle = "owned-alias-probe-bundle";
+    const registry_name = "owned-alias-probe-fixture";
+    const live_skill = "skills/alias-live-skill.md";
+    const denied_skill = "skills/alias-denied-skill.md";
+    const live_prompt = "prompts/alias-live-prompt.md";
+    const denied_prompt = "prompts/alias-denied-prompt.md";
+    const settings_path = "work/.pi/settings.json";
+    const Policy = struct {
+        source: []const u8,
+        skills: []const []const u8,
+        prompts: []const []const u8,
+        autoload: ?bool = null,
+    };
+    const Fixture = struct {
+        fn policy(alloc: Allocator, dir: Io.Dir, path: []const u8, policy_row: Policy) !void {
+            const json = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Policy{policy_row} }, .{ .emit_null_optional_fields = false });
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = json });
+        }
+
+        fn expectCommands(snap: *const Snapshot, all_members: bool) !void {
+            try t.expectEqual(@as(usize, if (all_members) 4 else 2), snap.commands.len);
+            for ([_][]const u8{ "skill:alias-live-skill", "alias-live-prompt", "skill:alias-denied-skill", "alias-denied-prompt" }, 0..) |name, index| {
+                var matches: usize = 0;
+                for (snap.commands) |command| {
+                    if (!eq(command.name, name)) continue;
+                    matches += 1;
+                    try t.expectEqualStrings("user", command.sourceInfo.scope);
+                    try t.expectEqualStrings("package", command.sourceInfo.origin);
+                }
+                try t.expectEqual(@as(usize, if (index < 2 or all_members) 1 else 0), matches);
+            }
+        }
+    };
+
+    const Probe = struct {
+        const Mark = enum { package_root, manifest_file, kept_skill, blocked_skill, kept_prompt, blocked_prompt };
+        const Phase = enum { observe, deny_members, no_package };
+        const Counts = [6]usize;
+        const zero: Counts = .{ 0, 0, 0, 0, 0, 0 };
+        threadlocal var phase: Phase = .observe;
+        threadlocal var owned: [6][]const u8 = .{ "", "", "", "", "", "" };
+        threadlocal var stats: Counts = zero;
+        threadlocal var files: Counts = zero;
+        threadlocal var dirs: Counts = zero;
+        threadlocal var unbound: usize = 0;
+
+        fn begin(next: Phase) void {
+            phase = next;
+            stats = zero;
+            files = zero;
+            dirs = zero;
+            unbound = 0;
+        }
+
+        fn refuse(path: []const u8, counts: *Counts) bool {
+            const leaf = std.fs.path.basename(path);
+            for (owned, 0..) |expected, i| {
+                if (expected.len == 0 or !eq(leaf, std.fs.path.basename(expected))) continue;
+                if (!eq(path, expected)) {
+                    unbound += 1;
+                    return true;
+                }
+                counts[i] += 1;
+                const mark: Mark = @enumFromInt(i);
+                return phase == .no_package or (phase == .deny_members and (mark == .blocked_skill or mark == .blocked_prompt));
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuse(path, &stats)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuse(path, &files)) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuse(path, &dirs)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn expectFile(mark: Mark, present: bool) !void {
+            const i = @intFromEnum(mark);
+            if (present) {
+                try t.expect(stats[i] != 0 and files[i] != 0);
+            } else {
+                try t.expect(stats[i] == 0 and files[i] == 0 and dirs[i] == 0);
+            }
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, bundle ++ "/skills");
+    try tmp.dir.createDirPath(plain, bundle ++ "/prompts");
+    try tmp.dir.writeFile(plain, .{ .sub_path = bundle ++ "/" ++ live_skill, .data = "---\nname: alias-live-skill\n---\nOwned live skill." });
+    try tmp.dir.writeFile(plain, .{ .sub_path = bundle ++ "/" ++ denied_skill, .data = "---\nname: alias-denied-skill\n---\nOwned otherwise admitted skill." });
+    try tmp.dir.writeFile(plain, .{ .sub_path = bundle ++ "/" ++ live_prompt, .data = "Owned live prompt." });
+    try tmp.dir.writeFile(plain, .{ .sub_path = bundle ++ "/" ++ denied_prompt, .data = "Owned otherwise admitted prompt." });
+    const manifest_json = try std.json.Stringify.valueAlloc(a, .{
+        .name = registry_name,
+        .pi = .{ .skills = [_][]const u8{ live_skill, denied_skill }, .prompts = [_][]const u8{ live_prompt, denied_prompt } },
+    }, .{});
+    try tmp.dir.writeFile(plain, .{ .sub_path = bundle ++ "/package.json", .data = manifest_json });
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const root = try tmp.dir.realPathFileAlloc(plain, bundle, a);
+    const identity = try std.fmt.allocPrint(a, "path:{s}", .{root});
+    const row = packages.Package{ .name = registry_name, .path = root };
+    const registry_json = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{ .emit_null_optional_fields = false });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/packages.json", .data = registry_json });
+    try Fixture.policy(a, tmp.dir, "profile/settings.json", .{
+        .source = identity,
+        .skills = &.{ live_skill, denied_skill },
+        .prompts = &.{ live_prompt, denied_prompt },
+    });
+
+    Probe.owned = .{
+        root,
+        try std.fs.path.join(a, &.{ root, "package.json" }),
+        try std.fs.path.join(a, &.{ root, "skills", "alias-live-skill.md" }),
+        try std.fs.path.join(a, &.{ root, "skills", "alias-denied-skill.md" }),
+        try std.fs.path.join(a, &.{ root, "prompts", "alias-live-prompt.md" }),
+        try std.fs.path.join(a, &.{ root, "prompts", "alias-denied-prompt.md" }),
+    };
+    defer {
+        Probe.owned = .{ "", "", "", "", "", "" };
+        Probe.begin(.observe);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
+    const observed: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const observed_options: Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fixed fictional system",
+    };
+    const variants = [_]struct { skills: []const []const u8, prompts: []const []const u8, phase: Probe.Phase }{
+        .{ .skills = &.{}, .prompts = &.{}, .phase = .observe },
+        .{ .skills = &.{"-" ++ denied_skill}, .prompts = &.{"-" ++ denied_prompt}, .phase = .deny_members },
+        .{ .skills = &.{"-./" ++ denied_skill}, .prompts = &.{"-./" ++ denied_prompt}, .phase = .deny_members },
+    };
+    for (variants) |variant| {
+        try Fixture.policy(a, tmp.dir, settings_path, .{
+            .source = identity,
+            .skills = variant.skills,
+            .prompts = variant.prompts,
+            .autoload = false,
+        });
+        Probe.begin(variant.phase);
+        var snapshot = try Snapshot.load(t.allocator, observed, cwd, profile, observed_options);
+        defer snapshot.deinit();
+        const all_members = variant.phase == .observe;
+        try Fixture.expectCommands(&snapshot, all_members);
+        // A live sibling still needs the admitted root and its manifest.
+        try t.expect(Probe.stats[@intFromEnum(Probe.Mark.package_root)] != 0);
+        try Probe.expectFile(.manifest_file, true);
+        try Probe.expectFile(.kept_skill, true);
+        try Probe.expectFile(.kept_prompt, true);
+        try Probe.expectFile(.blocked_skill, all_members);
+        try Probe.expectFile(.blocked_prompt, all_members);
+        try t.expectEqual(@as(usize, 0), Probe.unbound);
+    }
+
+    // The duplicate is refused before the existing package load, not just decode.
+    try Fixture.policy(a, tmp.dir, settings_path, .{
+        .source = identity,
+        .skills = &.{},
+        .prompts = &.{ "-" ++ denied_prompt, "-./" ++ denied_prompt },
+        .autoload = false,
+    });
+    Probe.begin(.no_package);
+    try t.expectError(error.DuplicatePackagePromptPath, Snapshot.load(t.allocator, observed, cwd, profile, observed_options));
+    try t.expectEqual(Probe.zero, Probe.stats);
+    try t.expectEqual(Probe.zero, Probe.files);
+    try t.expectEqual(Probe.zero, Probe.dirs);
+    try t.expectEqual(@as(usize, 0), Probe.unbound);
+}
