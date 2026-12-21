@@ -33,6 +33,7 @@ pub const cases = .{
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
+    .{ "test_posix_confirmed_transcript_detail_does_not_split_the_final_grapheme", confirmedTranscriptDetailBoundary },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
     .{ "test_fullscreen_saved_resume_named_and_path_aliases_preserve_exact_selection", resumeNamedPathAliases },
     .{ "test_posix_explicit_wrapped_transcript_resize_keeps_current_original_and_anchor", wrappedTranscriptLeaseResize },
@@ -658,6 +659,75 @@ fn browseTranscript(ctx: *Case) !void {
     try Case.contains(redirected.stdout, "Transcript browser needs a fullscreen terminal. Use /session history here.");
     try Case.absent(redirected.stdout, "Search active transcript excerpts");
     try std.testing.expectEqualStrings(archive ++ "\n", try ctx.read("browse.jsonl"));
+}
+
+fn confirmedTranscriptDetailBoundary(ctx: *Case) !void {
+    // A raw POSIX capture can positively delimit the complete selected body.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const archive = "browse-detail-cap.jsonl";
+    const profile = "agent/settings.json";
+    const profile_text = "{}";
+    const old_label = "long detail ";
+    const ascii_body = old_label ++ ("z" ** (4095 - old_label.len));
+    const fitting_body = "fitting detail e\u{0301} \u{1f469}\u{200d}\u{1f680}";
+    const cap_marker = "[excerpt truncated]";
+    const fixture =
+        "{\"type\":\"header\",\"id\":\"browse-detail-cap\",\"name\":\"cap proof\",\"cwd\":\".\",\"tipId\":\"cap-fit\",\"next_seq\":3}\n" ++
+        "{\"type\":\"message\",\"id\":\"cap-old\",\"parentId\":null,\"role\":\"user\",\"content\":\"" ++
+        ascii_body ++ "e\u{0301} after-cap-tail\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"cap-fit\",\"parentId\":\"cap-old\",\"role\":\"assistant\",\"content\":\"" ++
+        fitting_body ++ "\"}\n";
+    const wipe = "\r\x1b[2K";
+    const fitting_row = wipe ++ "> assistant: fitting detail ";
+    const clipped_row = wipe ++ "> user: " ++ old_label;
+    const fitting_head = "[cap-fit] assistant excerpt:";
+    const clipped_head = "[cap-old] user excerpt:";
+    const tip_receipt = "session id=browse-detail-cap name=cap proof messages=2 tip=cap-fit";
+    const View = struct {
+        fn nextLine(bytes: *[]const u8) ![]const u8 {
+            const eol = std.mem.indexOfScalar(u8, bytes.*, '\n') orelse return error.MissingFixture;
+            const line = bytes.*[0..eol];
+            bytes.* = bytes.*[eol + 1 ..];
+            return if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(archive, fixture);
+    try ctx.write(profile, profile_text);
+    const capture = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{"--no-tools"},
+        .stages = &.{
+            .{ .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = fitting_row }, .keys = "\r" },
+            .{ .wait_for = .prompt, .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = fitting_row }, .keys = "\x1b[F" },
+            .{ .wait_for = .{ .saw = clipped_row }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = cap_marker }, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = tip_receipt }, .keys = "/quit\r" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture, fitting_head));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture, clipped_head));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture, cap_marker));
+    const fit_at = std.mem.indexOf(u8, capture, fitting_head) orelse return error.MissingFixture;
+    const crop_at = std.mem.indexOf(u8, capture, clipped_head) orelse return error.MissingFixture;
+    const tip_at = std.mem.indexOf(u8, capture, tip_receipt) orelse return error.MissingFixture;
+    try std.testing.expect(fit_at < crop_at and crop_at < tip_at);
+    var fit_capture = capture[fit_at..crop_at];
+    try std.testing.expectEqualStrings(fitting_head, try View.nextLine(&fit_capture));
+    try std.testing.expectEqualStrings(fitting_body, try View.nextLine(&fit_capture));
+    try Case.absent(fit_capture, cap_marker);
+    var clip_capture = capture[crop_at..tip_at];
+    try std.testing.expectEqualStrings(clipped_head, try View.nextLine(&clip_capture));
+    try std.testing.expectEqualStrings(ascii_body, try View.nextLine(&clip_capture));
+    try std.testing.expectEqualStrings(cap_marker, try View.nextLine(&clip_capture));
+    try Case.absent(capture, "after-cap-tail");
+    try Case.absent(capture, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+    try std.testing.expectEqualStrings(profile_text, try ctx.read(profile));
 }
 
 fn wrappedTranscriptLeaseResize(ctx: *Case) !void {

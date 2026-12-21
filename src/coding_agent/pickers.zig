@@ -230,6 +230,25 @@ fn textPrefix(text: []const u8, max: usize) []const u8 {
     return text[0..i];
 }
 
+fn browseDetailPrefix(body: []const u8) []const u8 {
+    const clipped = textPrefix(body, browse_detail_bytes);
+    if (clipped.len == 0 or clipped.len == body.len) return clipped;
+
+    const following = body[clipped.len];
+    // Leave ASCII cuts, including CR/LF, on the exact old display path.
+    if (clipped[clipped.len - 1] < 0x80 and following < 0x80) return clipped;
+
+    // The next full scalar is the only extra witness. On invalid UTF-8
+    // keep the old prefix for the existing display sanitizer.
+    const following_len = std.unicode.utf8ByteSequenceLength(following) catch return clipped;
+    if (following_len > body.len - clipped.len) return clipped;
+    const with_witness = body[0 .. clipped.len + following_len];
+    _ = std.unicode.Utf8View.init(with_witness) catch return clipped;
+    const grapheme = @import("../tui/grapheme.zig");
+    if (grapheme.boundary(with_witness, clipped.len)) return clipped;
+    return clipped[0..grapheme.previous(with_witness, clipped.len)];
+}
+
 fn browsePreview(a: std.mem.Allocator, body: []const u8) ![]const u8 {
     const prefix = textPrefix(body, browse_preview_bytes);
     var flat: [browse_preview_bytes]u8 = undefined;
@@ -274,7 +293,7 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool, w
     }) orelse return .handled;
     const row = view.rows[index];
     const body = row.text.?;
-    const detail = textPrefix(body, browse_detail_bytes);
+    const detail = browseDetailPrefix(body);
     try render.writeAll(ctx.io, "[");
     try render.writeText(ctx.io, if (session.validLabel(row.entryId)) row.entryId else "?");
     try render.writeAll(ctx.io, "] ");
@@ -283,6 +302,32 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool, w
     try render.printLine(ctx.io, detail);
     if (detail.len != body.len) try render.printLine(ctx.io, "[excerpt truncated]");
     return .handled;
+}
+
+test "confirmed transcript detail keeps complete graphemes at its byte cap" {
+    const t = std.testing;
+    const near_detail_cap = "x" ** (browse_detail_bytes - 1);
+    const marked = near_detail_cap ++ "e\u{0301}rest";
+    try t.expectEqualStrings(near_detail_cap ++ "e", textPrefix(marked, browse_detail_bytes));
+    try t.expectEqualStrings(near_detail_cap, browseDetailPrefix(marked));
+
+    const before_joined = "y" ** (browse_detail_bytes - 7);
+    const joined = before_joined ++ "\u{1f469}\u{200d}\u{1f680}rest";
+    try t.expectEqualStrings(before_joined ++ "\u{1f469}\u{200d}", textPrefix(joined, browse_detail_bytes));
+    try t.expectEqualStrings(before_joined, browseDetailPrefix(joined));
+
+    const fitting_detail = ("q" ** (browse_detail_bytes - 3)) ++ "e\u{0301}";
+    try t.expectEqualStrings(fitting_detail, browseDetailPrefix(fitting_detail));
+    const scalar_cut = near_detail_cap ++ "\u{754c}rest";
+    try t.expectEqualStrings(near_detail_cap, browseDetailPrefix(scalar_cut));
+    try t.expectEqualStrings(near_detail_cap ++ "a", browseDetailPrefix(near_detail_cap ++ "az"));
+    try t.expectEqualStrings(near_detail_cap ++ "\r", browseDetailPrefix(near_detail_cap ++ "\r\nrest"));
+    try t.expectEqualStrings(near_detail_cap ++ "e", browseDetailPrefix(near_detail_cap ++ "e\xcc"));
+    try t.expectEqualStrings(near_detail_cap ++ "e", browseDetailPrefix(near_detail_cap ++ "e\xccA"));
+    const invalid_prefix = "\xff" ++ ("q" ** (browse_detail_bytes - 2)) ++ "e\u{0301}";
+    try t.expectEqualStrings(textPrefix(invalid_prefix, browse_detail_bytes), browseDetailPrefix(invalid_prefix));
+    // A farther invalid byte is outside the witnessed scalar.
+    try t.expectEqualStrings(near_detail_cap, browseDetailPrefix(near_detail_cap ++ "e\u{0301}\xff"));
 }
 
 test "terminal browse walks only active visible transcript entries" {
