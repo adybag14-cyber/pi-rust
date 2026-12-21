@@ -2233,8 +2233,7 @@ fn resumePathDrawsSelectedPath(ctx: *Case) !void {
     if (path_end < 8 or absolute[0] != '/' or std.mem.indexOfScalar(u8, absolute[1..path_end], '/') == null)
         return error.SavedPathPrefixNotObservable;
     for (absolute[0..path_end]) |byte| if (!std.ascii.isPrint(byte)) return error.SavedPathPrefixNotObservable;
-    const shown_path = if (path_end == absolute.len) absolute else
-        try std.fmt.allocPrint(ctx.a, "{s}...", .{absolute[0..path_end]});
+    const shown_path = if (path_end == absolute.len) absolute else try std.fmt.allocPrint(ctx.a, "{s}...", .{absolute[0..path_end]});
 
     const down = "\x1b[B";
     const retired = "\x10";
