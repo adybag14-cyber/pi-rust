@@ -2353,7 +2353,7 @@ test "saved picker path mode keeps the title and right path on one owned row" {
     const title = "Example  own-id";
     const path = "/owned/sessions/local.jsonl";
     const prefix = "\r\x1b[2K> ";
-    var saved = [_]Saved{.{ .path = path }};
+    var saved = [_]Saved{.{ .path = path, .named = true }};
     var indices: [1]usize = undefined;
     var menu = Menu{ .labels = &.{title}, .matches = &indices, .saved = &saved, .page = 1 };
     var storage: [512]u8 = undefined;
@@ -2389,7 +2389,7 @@ test "saved title and path clipping keeps clusters, separators and the cell cap"
         .{ .label = "left\u{0600}", .path = "/owned", .width = 80, .expected = "left\u{0600}" },
         .{ .label = "A" ** 280, .path = "/" ++ "p" ** 300, .width = 500, .expected = "A" ** 214 ++ "  /" ++ "p" ** 20 ++ "..." },
     };
-    for (cases) |example| {
+    inline for (cases) |example| {
         var storage: [512]u8 = undefined;
         var writer = Io.Writer.fixed(&storage);
         try Menu.lineWithSavedPath(&writer, example.label, example.path, example.width, true, "");
@@ -2785,9 +2785,9 @@ test "owned saved resume starts threaded and cycles all sorts through an active 
     const root = if (@import("builtin").os.tag == .windows) "C:\\synthetic\\" else "/synthetic/";
     const labels: []const []const u8 = &.{ "late needle child", "needle other", "needle parent" };
     var rows = [_]Saved{
-        .{ .path = root ++ "child", .parent_hint = root ++ "parent" },
-        .{ .path = root ++ "other" },
-        .{ .path = root ++ "parent" },
+        .{ .path = root ++ "child", .named = true, .parent_hint = root ++ "parent" },
+        .{ .path = root ++ "other", .named = true },
+        .{ .path = root ++ "parent", .named = true },
     };
     const sort_a = "\x1b[15~";
     const sort_b = "\x1b[17~";
