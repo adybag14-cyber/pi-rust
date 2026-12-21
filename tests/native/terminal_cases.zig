@@ -120,12 +120,16 @@ pub const cases = .{
     .{ "test_fullscreen_unicode_word_boundaries_keep_draft_bytes", unicodePunctuation },
     .{ "test_fullscreen_undo_observes_unicode_whitespace_and_noop_deletes", unicodeUndo },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
+    .{ "test_posix_saved_named_threaded_resume_keeps_original_depth_and_identity", resumeNamedThreadedProjection },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_resume_uses_context_scoped_picker_keybindings", resumeBindings },
     .{ "test_fullscreen_saved_resume_renames_only_the_confirmed_original", resumeRename },
+    .{ "test_fullscreen_resume_launch_title_validates_only_after_confirmation", resumeLaunchTitle },
     .{ "test_fullscreen_resume_threads_only_visible_same_project_headers", resumeThreads },
     .{ "test_fullscreen_resume_unicode_titles_preserve_filtered_order_and_path_scope", resumeUnicodeTitles },
+    .{ "test_posix_fullscreen_saved_path_toggle_draws_title_and_owned_path_together", resumePathDrawsSelectedPath },
     .{ "test_fullscreen_scoped_model_shortcuts_respect_matching_rows_and_cancel", modelScopeBindings },
+    .{ "test_fullscreen_saved_named_filter_excludes_ecmascript_blank_archive_titles", resumeNamedUnicodeBlank },
     .{ "test_fullscreen_pickers_model_tree_fork_draft_and_saved_session", allPickers },
     .{ "test_fullscreen_prompt_recall_survives_failed_session_navigation", recallSurvivesFailedNavigation },
 };
@@ -2013,6 +2017,102 @@ const Snapshot = struct {
     }
 };
 
+fn resumeNamedUnicodeBlank(ctx: *Case) !void {
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const active = "unicode-named-active.jsonl";
+        const Record = struct { path: []const u8, id: []const u8, title: []const u8, stamp: i64 };
+
+        fn archive(c: *Case, id: []const u8, title: []const u8) ![]const u8 {
+            const header = try std.json.Stringify.valueAlloc(c.a, .{
+                .type = "header",
+                .id = id,
+                .cwd = c.root,
+                .name = title,
+                .tipId = "u1",
+                .next_seq = @as(usize, 2),
+            }, .{});
+            const row = "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"role\":\"user\",\"content\":\"owned fictional seed\"}";
+            return std.fmt.allocPrint(c.a, "{s}\n{s}\n", .{ header, row });
+        }
+
+        fn drive(c: *Case, rows: []const Record, startup: bool, profile: []const u8, rest: []const Stage) ![]const u8 {
+            for (rows) |row| try c.setSeconds(row.path, row.stamp);
+            var stages: std.ArrayList(Stage) = .empty;
+            if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            // Keep these Named and movement checks in real Recent order.
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "threaded Filter:" }, .keys = "\x13" });
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "recent Filter:" }, .keys = "space-scope" });
+            try stages.appendSlice(c.a, rest);
+            return checkTerm(try terminal.run(c, .{
+                .session = active,
+                .resume_mode = startup,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages.items,
+            }));
+        }
+    };
+
+    // Legacy titles are supplied directly to the fictional archives. The
+    // runtime change is only the chooser's named test, not a title rewrite.
+    const rows = [_]Fixture.Record{
+        .{ .path = "sessions/space-scope-one.jsonl", .id = "k60-named-top", .title = "ordinary named", .stamp = 1_700_000_050 },
+        .{ .path = "sessions/space-scope-two.jsonl", .id = "k60-only-nbsp", .title = "\u{a0}", .stamp = 1_700_000_040 },
+        .{ .path = "sessions/space-scope-three.jsonl", .id = "k60-named-unicode", .title = "\u{a0}ชื่อ\u{3000}", .stamp = 1_700_000_030 },
+        .{ .path = "sessions/space-scope-four.jsonl", .id = "k60-only-bom", .title = "\u{feff}", .stamp = 1_700_000_020 },
+        .{ .path = "sessions/space-scope-five.jsonl", .id = "k60-only-ideo", .title = "\u{3000}", .stamp = 1_700_000_010 },
+    };
+    const aliases = "unicode-named-aliases.json";
+    const disabled = "unicode-named-disabled.json";
+    const alias_map = "{\"app.session.toggleNamedFilter\":[\"f5\",\"f6\"]}";
+    const disabled_map = "{\"app.session.toggleNamedFilter\":[]}";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(aliases, alias_map);
+    try ctx.write(disabled, disabled_map);
+    for (rows) |row| try ctx.write(row.path, try Fixture.archive(ctx, row.id, row.title));
+    const active = try Fixture.archive(ctx, "k60-original-active", "owned original");
+    try ctx.write(Fixture.active, active);
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, rows.len), before.paths.len);
+
+    const retired = "\x0e";
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    const down = "\x1b[B";
+    for ([_]bool{ true, false }) |startup| {
+        const selected = try Fixture.drive(ctx, &rows, startup, aliases, &.{
+            .{ .wait_for = .{ .saw = "[1/5] recent Filter: space-scope" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/5] recent Filter: space-scope" }, .keys = f5 },
+            // The NBSP-only selected row disappears. The next surviving
+            // original is the nonblank Unicode title, not the first row.
+            .{ .wait_for = .{ .saw = "[2/2] recent named Filter: space-scope" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "[3/5] recent Filter: space-scope" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "[2/2] recent named Filter: space-scope" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=k60-named-unicode " }, .keys = "/quit\r" },
+        });
+        try Case.absent(selected, "session id=k60-named-top ");
+        try Case.absent(selected, "session id=k60-only-");
+
+        const unchanged = try Fixture.drive(ctx, &rows, startup, disabled, &.{
+            .{ .wait_for = .{ .saw = "[1/5] recent Filter: space-scope" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/5] recent Filter: space-scope" }, .keys = f5 ++ down },
+            .{ .wait_for = .{ .saw = "[3/5] recent Filter: space-scope" }, .keys = f6 ++ down },
+            .{ .wait_for = .{ .saw = "[4/5] recent Filter: space-scope" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[5/5] recent Filter: space-scope" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[1/5] recent Filter: space-scope" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=k60-named-top " }, .keys = "/quit\r" },
+        });
+        try Case.absent(unchanged, "named Filter:");
+        try Case.absent(unchanged, "session id=k60-named-unicode ");
+        try Case.absent(unchanged, "session id=k60-only-");
+    }
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(active, try ctx.read(Fixture.active));
+    try std.testing.expectEqualStrings(alias_map, try ctx.read(aliases));
+    try std.testing.expectEqualStrings(disabled_map, try ctx.read(disabled));
+}
+
 fn resumePaste(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--name", "target-λ", "-p", "start" }, .{});
     const target = try onlySession(ctx);
@@ -2028,16 +2128,394 @@ fn resumePaste(ctx: *Case) !void {
     try before.verify(ctx, target, true);
 }
 
+fn resumePathDrawsSelectedPath(ctx: *Case) !void {
+    // ConPTY can omit unchanged cells. This oracle requires a complete
+    // raw selected-row repaint, not just the changing mode heading.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const active = "paths-active.jsonl";
+        const first = "sessions/pw-a.jsonl";
+        const chosen = "sessions/pw-b.jsonl";
+        const title = "needle58 focus  key58-focus  pw-b.jsonl";
+        const row_cells = 80 - 3;
+        const wipe = "\r\x1b[2K";
+        const header = struct {
+            id: []const u8,
+            name: []const u8,
+        };
+
+        fn archive(c: *Case, row: header) ![]const u8 {
+            const line = try std.json.Stringify.valueAlloc(c.a, .{
+                .type = "header",
+                .id = row.id,
+                .cwd = c.root,
+                .name = row.name,
+                .tipId = "u1",
+                .next_seq = @as(usize, 2),
+            }, .{});
+            const seed = "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"role\":\"user\",\"content\":\"owned fixture seed\"}";
+            return std.fmt.allocPrint(c.a, "{s}\n{s}\n", .{ line, seed });
+        }
+
+        fn drive(c: *Case, startup: bool, profile: []const u8, rest: []const Stage) ![]const u8 {
+            try c.setSeconds(first, 1_700_000_020);
+            try c.setSeconds(chosen, 1_700_000_010);
+            var stages: std.ArrayList(Stage) = .empty;
+            if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            // Exercise the exact path/title witnesses in explicitly selected Recent.
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "[1/2] threaded Filter:" }, .keys = "\x13" });
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "[1/2] recent Filter:" }, .keys = "needle58" });
+            try stages.appendSlice(c.a, rest);
+            return checkTerm(try terminal.run(c, .{
+                .session = active,
+                .resume_mode = startup,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages.items,
+            }));
+        }
+
+        fn selectedRow(remaining: *[]const u8, heading: []const u8, selected: usize, expected_path: ?[]const u8) !void {
+            var head: [96]u8 = undefined;
+            const marker = try std.fmt.bufPrint(&head, "{s}  {s}", .{ wipe, heading });
+            const at = std.mem.indexOf(u8, remaining.*, marker) orelse return error.MissingSavedPathFrame;
+            var row_tail = remaining.*[at + marker.len ..];
+            for (0..selected + 1) |row| {
+                row_tail = if (std.mem.startsWith(u8, row_tail, "\r\n"))
+                    row_tail[2..]
+                else if (std.mem.startsWith(u8, row_tail, "\n"))
+                    row_tail[1..]
+                else
+                    return error.MissingSavedPathRowBoundary;
+                const end = std.mem.indexOfScalar(u8, row_tail, '\n') orelse return error.MissingSavedPathRowBoundary;
+                const line = std.mem.trimEnd(u8, row_tail[0..end], "\r");
+                if (row == selected) {
+                    const prefix = wipe ++ "> ";
+                    if (!std.mem.startsWith(u8, line, prefix)) return error.MissingSavedPathFocus;
+                    const value = line[prefix.len..];
+                    if (expected_path) |owned_path| {
+                        if (value.len != row_cells or !std.mem.startsWith(u8, value, title) or
+                            !std.mem.endsWith(u8, value, owned_path) or title.len + owned_path.len + 2 > value.len)
+                            return error.WrongSavedPathRow;
+                        const gap_bytes = value[title.len .. value.len - owned_path.len];
+                        for (gap_bytes) |byte| if (byte != ' ') return error.WrongSavedPathRow;
+                    } else if (!std.mem.eql(u8, value, title)) return error.WrongSavedPathRow;
+                } else if (!std.mem.startsWith(u8, line, wipe ++ "  ")) {
+                    return error.WrongSavedPathRow;
+                }
+                row_tail = row_tail[end..];
+            }
+            remaining.* = row_tail;
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(Fixture.first, try Fixture.archive(ctx, .{ .id = "key58-top", .name = "needle58 top" }));
+    try ctx.write(Fixture.chosen, try Fixture.archive(ctx, .{ .id = "key58-focus", .name = "needle58 focus" }));
+    const active = try Fixture.archive(ctx, .{ .id = "key58-active", .name = "owned active" });
+    try ctx.write(Fixture.active, active);
+    const aliases = "paths-aliases.json";
+    const disabled = "paths-disabled.json";
+    const alias_map = "{\"app.session.togglePath\":[\"f5\",\"f6\"]}";
+    const disabled_map = "{\"app.session.togglePath\":[]}";
+    try ctx.write(aliases, alias_map);
+    try ctx.write(disabled, disabled_map);
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, 2), before.paths.len);
+
+    // The ordinary title already contains the basename. Require a rooted
+    // prefix with an actual directory separator and the exact right edge.
+    const absolute = try ctx.path(Fixture.chosen);
+    const available = Fixture.row_cells - Fixture.title.len - 2;
+    const path_end = if (absolute.len <= available) absolute.len else available - 3;
+    if (path_end < 8 or absolute[0] != '/' or std.mem.indexOfScalar(u8, absolute[1..path_end], '/') == null)
+        return error.SavedPathPrefixNotObservable;
+    for (absolute[0..path_end]) |byte| if (!std.ascii.isPrint(byte)) return error.SavedPathPrefixNotObservable;
+    const shown_path = if (path_end == absolute.len) absolute else try std.fmt.allocPrint(ctx.a, "{s}...", .{absolute[0..path_end]});
+
+    const down = "\x1b[B";
+    const retired = "\x10";
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    for ([_]bool{ true, false }) |startup| {
+        var visible = try Fixture.drive(ctx, startup, aliases, &.{
+            .{ .wait_for = .{ .saw = "[1/2] recent Filter: needle58" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "[2/2] recent paths Filter: needle58" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "[2/2] recent paths Filter: needle58" }, .keys = "\x15sessions" },
+            // The visible directory text is not a search key, and Enter
+            // must leave the chooser alive when that query matches nothing.
+            .{ .wait_for = .{ .saw = "[0/0] recent paths Filter: sessions" }, .keys = "\r\x15needle58 focus" },
+            .{ .wait_for = .{ .saw = "[1/1] recent paths Filter: needle58 focus" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: needle58 focus" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=key58-focus " }, .keys = "/quit\r" },
+        });
+        try Case.absent(visible, "session id=key58-top ");
+        try Fixture.selectedRow(&visible, "[2/2] recent Filter: needle58", 1, null);
+        try Fixture.selectedRow(&visible, "[2/2] recent paths Filter: needle58", 1, shown_path);
+        try Fixture.selectedRow(&visible, "[2/2] recent Filter: needle58", 1, null);
+        try Fixture.selectedRow(&visible, "[2/2] recent paths Filter: needle58", 1, shown_path);
+        try Fixture.selectedRow(&visible, "[1/1] recent paths Filter: needle58 focus", 0, shown_path);
+        try Fixture.selectedRow(&visible, "[1/1] recent Filter: needle58 focus", 0, null);
+
+        var unchanged = try Fixture.drive(ctx, startup, disabled, &.{
+            .{ .wait_for = .{ .saw = "[1/2] recent Filter: needle58" }, .keys = retired ++ down },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = f5 ++ "\x15needle58 focus" },
+            .{ .wait_for = .{ .saw = "[1/1] recent Filter: needle58 focus" }, .keys = f6 ++ "\x15needle58" },
+            .{ .wait_for = .{ .saw = "[1/2] recent Filter: needle58" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[2/2] recent Filter: needle58" }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=key58-focus " }, .keys = "/quit\r" },
+        });
+        try Case.absent(unchanged, "paths Filter:");
+        try Case.absent(unchanged, "session id=key58-top ");
+        try Fixture.selectedRow(&unchanged, "[2/2] recent Filter: needle58", 1, null);
+        try Fixture.selectedRow(&unchanged, "[1/1] recent Filter: needle58 focus", 0, null);
+        try Fixture.selectedRow(&unchanged, "[2/2] recent Filter: needle58", 1, null);
+    }
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(active, try ctx.read(Fixture.active));
+    try std.testing.expectEqualStrings(alias_map, try ctx.read(aliases));
+    try std.testing.expectEqualStrings(disabled_map, try ctx.read(disabled));
+}
+
 fn resumeOrder(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--name", "match-older", "-p", "target" }, .{});
     const target = try onlySession(ctx);
     _ = try ctx.pi(&.{ "--name", "another-match", "-p", "unrelated" }, .{});
     _ = try ctx.pi(&.{ "-p", "unnamed" }, .{});
     const before = try Snapshot.save(ctx);
-    const output = try run(ctx, "\x0e\x10\x10match\x13\radded\r/quit\r", true);
+    const output = try run(ctx, "\x13\x0e\x10\x10match\x13\radded\r/quit\r", true);
     try Case.contains(output, "Ctrl+N named");
     try ctx.expectUsers(target, &.{ "target", "added" });
     try before.verify(ctx, target, false);
+}
+
+fn resumeNamedThreadedProjection(ctx: *Case) !void {
+    // Complete raw row and gutter evidence is required. A ConPTY delta
+    // can legitimately omit cells that are already visible.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Witness = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const Row = enum { orphan, child, peer, unnamed, parent };
+        const paths = [_][]const u8{
+            "sessions/nt-orphan.jsonl",
+            "sessions/nt-child.jsonl",
+            "sessions/nt-peer.jsonl",
+            "sessions/nt-unnamed.jsonl",
+            "sessions/nt-parent.jsonl",
+        };
+        const ids = [_][]const u8{ "nt-live-orphan", "nt-live-child", "nt-live-peer", "nt-live-unnamed", "nt-live-parent" };
+        const titles = [_][]const u8{ "late needle twin", "late needle twin", "ordinary peer", "", "needle parent" };
+        const stamps = [_]i64{ 1_700_000_050, 1_700_000_040, 1_700_000_030, 1_700_000_020, 1_700_000_010 };
+        const active = "named-thread-active.jsonl";
+        const profile = "named-thread-bindings.json";
+        const bindings = "{\"app.session.toggleNamedFilter\":\"f2\",\"app.session.toggleSort\":[\"f5\",\"f6\"]}";
+        const wipe = "\r\x1b[2K";
+        const gutters = [_][]const u8{ "", "| ", "  | " };
+        const Paint = struct { row: Row, depth: usize = 0 };
+        const View = struct { caption: []const u8, rows: []const Paint, selected: Row };
+        const Step = struct { view: View, keys: []const u8 };
+        const Header = struct {
+            type: []const u8 = "header",
+            id: []const u8,
+            name: []const u8,
+            cwd: []const u8,
+            parentSession: ?[]const u8 = null,
+            next_seq: usize = 1,
+        };
+
+        const recent: []const Paint = &.{
+            .{ .row = .orphan },
+            .{ .row = .child },
+            .{ .row = .peer },
+            .{ .row = .unnamed },
+            .{ .row = .parent },
+        };
+        const named_recent: []const Paint = &.{
+            .{ .row = .orphan },
+            .{ .row = .child },
+            .{ .row = .peer },
+            .{ .row = .parent },
+        };
+        const all_threaded: []const Paint = &.{
+            .{ .row = .parent },
+            .{ .row = .unnamed, .depth = 1 },
+            .{ .row = .orphan, .depth = 2 },
+            .{ .row = .child, .depth = 1 },
+            .{ .row = .peer },
+        };
+        const named_threaded: []const Paint = &.{
+            .{ .row = .orphan },
+            .{ .row = .parent },
+            .{ .row = .child, .depth = 1 },
+            .{ .row = .peer },
+        };
+        const flat_rank: []const Paint = &.{ .{ .row = .parent }, .{ .row = .orphan }, .{ .row = .child } };
+        const initial_thread: View = .{ .caption = "[1/5] threaded Filter: ", .rows = all_threaded, .selected = .parent };
+        const recent_parent: View = .{ .caption = "[5/5] recent Filter: ", .rows = recent, .selected = .parent };
+        const first: View = .{ .caption = "[1/5] recent Filter: ", .rows = recent, .selected = .orphan };
+        const named_first: View = .{ .caption = "[1/4] recent named Filter: ", .rows = named_recent, .selected = .orphan };
+        const match_first: View = .{ .caption = "[1/4] match named Filter: ", .rows = named_recent, .selected = .orphan };
+        const match_child: View = .{ .caption = "[2/4] match named Filter: ", .rows = named_recent, .selected = .child };
+        const all_unnamed: View = .{ .caption = "[2/5] threaded Filter: ", .rows = all_threaded, .selected = .unnamed };
+        const all_orphan: View = .{ .caption = "[3/5] threaded Filter: ", .rows = all_threaded, .selected = .orphan };
+        const all_child: View = .{ .caption = "[4/5] threaded Filter: ", .rows = all_threaded, .selected = .child };
+        const named_child: View = .{ .caption = "[3/4] threaded named Filter: ", .rows = named_threaded, .selected = .child };
+        const recent_search: []const Paint = &.{ .{ .row = .orphan }, .{ .row = .child }, .{ .row = .parent } };
+        const ranked: View = .{ .caption = "[1/3] threaded named Filter: needle", .rows = flat_rank, .selected = .parent };
+        const searched_recent: View = .{ .caption = "[3/3] recent named Filter: needle", .rows = recent_search, .selected = .parent };
+        const searched_match: View = .{ .caption = "[1/3] match named Filter: needle", .rows = flat_rank, .selected = .parent };
+        const searched_match_orphan: View = .{ .caption = "[2/3] match named Filter: needle", .rows = flat_rank, .selected = .orphan };
+        const searched_thread_orphan: View = .{ .caption = "[2/3] threaded named Filter: needle", .rows = flat_rank, .selected = .orphan };
+        const cleared: View = .{ .caption = "[1/4] threaded named Filter: ", .rows = named_threaded, .selected = .orphan };
+
+        fn archive(c: *Case, item: Header) ![]const u8 {
+            const line = try std.json.Stringify.valueAlloc(c.a, item, .{});
+            return std.fmt.allocPrint(c.a, "{s}\n", .{line});
+        }
+
+        fn heading(storage: []u8, view: View) ![]const u8 {
+            return std.fmt.bufPrint(storage, "{s}  {s}", .{ wipe, view.caption });
+        }
+
+        fn checkFrame(remaining: *[]const u8, view: View) !void {
+            var heading_storage: [96]u8 = undefined;
+            const marker = try heading(&heading_storage, view);
+            const at = std.mem.indexOf(u8, remaining.*, marker) orelse return error.MissingNamedThreadHeading;
+            var frame = remaining.*[at + marker.len ..];
+            for (view.rows) |paint| {
+                frame = if (std.mem.startsWith(u8, frame, "\r\n"))
+                    frame[2..]
+                else if (std.mem.startsWith(u8, frame, "\n"))
+                    frame[1..]
+                else
+                    return error.MissingNamedThreadRowBoundary;
+                const end = std.mem.indexOfScalar(u8, frame, '\n') orelse return error.MissingNamedThreadRowBoundary;
+                const eol = if (end != 0 and frame[end - 1] == '\r') end - 1 else end;
+                var row_storage: [128]u8 = undefined;
+                const index = @intFromEnum(paint.row);
+                const expected = try std.fmt.bufPrint(&row_storage, "{s}{s}{s}{s}  {s}  {s}", .{
+                    wipe,
+                    if (paint.row == view.selected) "> " else "  ",
+                    gutters[paint.depth],
+                    titles[index],
+                    ids[index],
+                    std.fs.path.basename(paths[index]),
+                });
+                try std.testing.expectEqualStrings(expected, frame[0..eol]);
+                frame = frame[eol..];
+            }
+            // The stock screen fits this whole list. One blank filler row
+            // proves no extra parent was drawn before the next frame.
+            frame = if (std.mem.startsWith(u8, frame, "\r\n"))
+                frame[2..]
+            else if (std.mem.startsWith(u8, frame, "\n"))
+                frame[1..]
+            else
+                return error.MissingNamedThreadRowBoundary;
+            const blank = wipe ++ "  ";
+            if (!std.mem.startsWith(u8, frame, blank ++ "\r\n") and !std.mem.startsWith(u8, frame, blank ++ "\n"))
+                return error.UnexpectedNamedThreadExtraRow;
+            remaining.* = frame[blank.len..];
+        }
+
+        fn drive(c: *Case, startup: bool, comptime steps: []const Step, selected_status: []const u8) ![]const u8 {
+            for (paths, stamps) |path, stamp| try c.setSeconds(path, stamp);
+            var stages: [steps.len + 2]Stage = undefined;
+            var heading_storage: [steps.len][96]u8 = undefined;
+            var used: usize = 0;
+            if (!startup) {
+                stages[used] = .{ .keys = "/resume\r" };
+                used += 1;
+            }
+            for (steps, 0..) |step, i| {
+                stages[used] = .{
+                    .wait_for = if (startup and i == 0) .initial else .{ .saw = try heading(&heading_storage[i], step.view) },
+                    .keys = step.keys,
+                };
+                used += 1;
+            }
+            stages[used] = .{ .wait_for = .{ .saw = selected_status }, .keys = "/quit\r" };
+            used += 1;
+            const output = try checkTerm(try terminal.run(c, .{
+                .resume_mode = startup,
+                .session = active,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages[0..used],
+            }));
+
+            var remaining = output;
+            for (steps) |step| try checkFrame(&remaining, step.view);
+            try Case.contains(remaining, selected_status);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "session id="));
+            return output;
+        }
+    };
+
+    const parent = try ctx.path(Witness.paths[@intFromEnum(Witness.Row.parent)]);
+    const unnamed = try ctx.path(Witness.paths[@intFromEnum(Witness.Row.unnamed)]);
+    for (Witness.paths, Witness.ids, Witness.titles, 0..) |path, id, title, i| {
+        const row: Witness.Row = @enumFromInt(i);
+        try ctx.write(path, try Witness.archive(ctx, .{
+            .id = id,
+            .name = title,
+            .cwd = ctx.root,
+            .parentSession = switch (row) {
+                .orphan => unnamed,
+                .child, .unnamed => parent,
+                else => null,
+            },
+        }));
+    }
+    const active = try Witness.archive(ctx, .{ .id = "nt-live-active", .name = "owned start", .cwd = ctx.root });
+    try ctx.write(Witness.active, active);
+    try ctx.write(Witness.profile, Witness.bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, 5), before.paths.len);
+    const named = "\x1b[12~";
+    const sort = "\x1b[15~";
+    const sort_alias = "\x1b[17~";
+    const down = "\x1b[B";
+
+    const confirmed = try Witness.drive(ctx, true, &.{
+        .{ .view = Witness.initial_thread, .keys = sort },
+        .{ .view = Witness.recent_parent, .keys = "\x1b[H" },
+        .{ .view = Witness.first, .keys = named },
+        .{ .view = Witness.named_first, .keys = sort },
+        .{ .view = Witness.match_first, .keys = down },
+        .{ .view = Witness.match_child, .keys = sort },
+        .{ .view = Witness.named_child, .keys = "\r/session\r" },
+    }, "session id=nt-live-child name=");
+    try Case.absent(confirmed, "session id=nt-live-orphan name=");
+    try before.verify(ctx, null, true);
+
+    // Default All threading keeps the selected child when Named hides
+    // its sibling's parent. Keep the query live across all three sorts.
+    const cancelled = try Witness.drive(ctx, false, &.{
+        .{ .view = Witness.initial_thread, .keys = down },
+        .{ .view = Witness.all_unnamed, .keys = down },
+        .{ .view = Witness.all_orphan, .keys = down },
+        .{ .view = Witness.all_child, .keys = named },
+        .{ .view = Witness.named_child, .keys = "needle" },
+        .{ .view = Witness.ranked, .keys = sort },
+        .{ .view = Witness.searched_recent, .keys = sort_alias },
+        .{ .view = Witness.searched_match, .keys = "\x13" ++ down },
+        .{ .view = Witness.searched_match_orphan, .keys = sort_alias },
+        .{ .view = Witness.searched_thread_orphan, .keys = "\x15" },
+        .{ .view = Witness.cleared, .keys = "\x03/session\r" },
+    }, "session id=nt-live-active name=");
+    try Case.absent(cancelled, "Session resumed.");
+    try Case.absent(cancelled, "session id=nt-live-child name=");
+    try Case.absent(cancelled, "session id=nt-live-orphan name=");
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(active, try ctx.read(Witness.active));
+    try std.testing.expectEqualStrings(Witness.bindings, try ctx.read(Witness.profile));
 }
 
 fn resumeBindings(ctx: *Case) !void {
@@ -2077,7 +2555,7 @@ fn resumeBindings(ctx: *Case) !void {
     try Case.absent(retired, "match Filter:");
     try Case.contains(retired, "session id=resume-unnamed");
 
-    const select = "\x1b[12~\x1b[13~match\x1b[14~\r/session\r/quit\r";
+    const select = "\x1b[14~\x1b[12~\x1b[13~match\x1b[14~\r/session\r/quit\r";
     const startup = try checkTerm(try terminal.run(ctx, .{ .flags = flags, .resume_mode = true, .keys = select }));
     try Case.contains(startup, "match named paths Filter: match");
     try Case.contains(startup, "session id=resume-exact");
@@ -2137,7 +2615,7 @@ fn resumeRename(ctx: *Case) !void {
         .resume_mode = true,
         .stages = &.{
             .{ .keys = "rename-picked" },
-            .{ .wait_for = .{ .saw = "[1/1] recent Filter: rename-picked" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[1/1] threaded Filter: rename-picked" }, .keys = "\x1b[15~" },
             .{ .wait_for = .{ .saw = "Rename session | Enter save" }, .keys = "\x15  kept-safe  \r" },
             .{ .wait_for = .{ .saw = "kept-safe  rename-picked" }, .keys = "\r/session\r" },
             .{ .wait_for = .{ .saw = "session id=rename-picked" }, .keys = "/quit\r" },
@@ -2148,6 +2626,109 @@ fn resumeRename(ctx: *Case) !void {
     try Case.absent(renamed, "session id=rename-other");
     try Case.contains(try ctx.read(target), "\"name\":\"kept-safe\"");
     try ctx.expectUsers(target, &.{"owned rename seed"});
+    try before.verify(ctx, target, true);
+}
+
+fn resumeLaunchTitle(ctx: *Case) !void {
+    const target = try std.fs.path.join(ctx.a, &.{ "sessions", "launch-title-picked.jsonl" });
+    const neighbor = try std.fs.path.join(ctx.a, &.{ "sessions", "launch-title-other.jsonl" });
+    for ([_][]const u8{ target, neighbor }, [_][]const u8{ "launch-title-picked", "launch-title-other" }, [_][]const u8{ "picked seed", "other seed" }) |path, archive_id, seed| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "header",
+            .id = archive_id,
+            .cwd = ctx.root,
+            .name = "duplicate title",
+            .tipId = "u1",
+            .next_seq = @as(usize, 2),
+        }, .{});
+        const row = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = "u1",
+            .parentId = @as(?[]const u8, null),
+            .role = "user",
+            .content = seed,
+        }, .{});
+        try ctx.write(path, try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{ header, row }));
+    }
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try Snapshot.save(ctx);
+    const invalid_title = "z" ** 257;
+    const refused_flags = [_][]const u8{ "--name", invalid_title, "--provider", "fixture-unregistered-title-provider", "--no-tools", "--no-mcp" };
+    const launch_threaded = "threaded Filter:";
+    const launch_recent = "recent Filter:";
+    const filtered = "[1/1] recent Filter: launch-title-picked";
+
+    const listed = try ctx.pi(&([_][]const u8{"--resume"} ++ refused_flags), .{});
+    try Case.contains(listed.stdout, "launch-title-picked");
+    try Case.contains(listed.stdout, "launch-title-other");
+    try Case.absent(listed.stdout, "Resume number or ID");
+    try std.testing.expectEqualStrings("", listed.stderr);
+    try before.verify(ctx, null, true);
+
+    // -i can admit a plain pipe choice, but it is not a TTY confirmation.
+    const redirected = try ctx.pi(&([_][]const u8{ "--resume", "-i" } ++ refused_flags), .{
+        .input = "launch-title-picked\n",
+        .success = false,
+    });
+    try std.testing.expect(redirected.term == .exited and redirected.term.exited == 1);
+    try Case.contains(redirected.stdout, "Resume number or ID");
+    try std.testing.expectEqualStrings("pi: UnknownProvider\n", redirected.stderr);
+    try before.verify(ctx, null, true);
+
+    const cancelled = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .flags = &refused_flags,
+        .stages = &.{
+            .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
+            .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
+            .{ .wait_for = .{ .saw = filtered }, .keys = "\x03" },
+        },
+    }));
+    try Case.contains(cancelled, "Resume a saved session");
+    try Case.absent(cancelled, "InvalidSessionName");
+    try Case.absent(cancelled, "UnknownProvider");
+    try before.verify(ctx, null, true);
+
+    // The fictional provider cannot resolve. Its diagnostic distinguishes
+    // the old path from the new refusal without letting a request start.
+    for ([_]bool{ true, false }) |persist| {
+        const flags: []const []const u8 = if (persist) &refused_flags else &(refused_flags ++ [_][]const u8{"--no-session"});
+        const confirmed = try terminal.run(ctx, .{
+            .resume_mode = true,
+            .flags = flags,
+            .stages = &.{
+                .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
+                .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
+                .{ .wait_for = .{ .saw = filtered }, .keys = "\r" },
+            },
+        });
+        try std.testing.expect(confirmed.term == .exited and confirmed.term.exited == 1);
+        try Case.contains(confirmed.output, if (persist) "pi: InvalidSessionName" else "pi: UnknownProvider");
+        try Case.absent(confirmed.output, if (persist) "UnknownProvider" else "InvalidSessionName");
+        try before.verify(ctx, null, true);
+    }
+
+    const exact_name = "  selected launch title  ";
+    const saved = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .flags = &.{ "-n", exact_name, "--no-tools", "--no-mcp" },
+        .stages = &.{
+            .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
+            .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
+            .{ .wait_for = .{ .saw = filtered }, .keys = "\r/session\r" },
+            .{ .wait_for = .{ .saw = "session id=launch-title-picked" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(saved, "session id=launch-title-picked");
+    try Case.absent(saved, "session id=launch-title-other");
+    const records = try ctx.jsonLines(try ctx.read(target));
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    try std.testing.expectEqualStrings("launch-title-picked", try Case.text(records[0], "id"));
+    try std.testing.expectEqualStrings("u1", try Case.text(records[0], "tipId"));
+    try std.testing.expectEqualStrings(exact_name, try Case.text(records[0], "name"));
+    try ctx.expectUsers(target, &.{"picked seed"});
     try before.verify(ctx, target, true);
 }
 
@@ -2180,18 +2761,24 @@ fn resumeThreads(ctx: *Case) !void {
     const outside_before = try ctx.read("outside.jsonl");
     const before = try Snapshot.save(ctx);
 
-    const ordinary = try run(ctx, "\r/session\r/quit\r", true);
+    const ordinary = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .stages = &.{
+            .{ .keys = "\x14" },
+            .{ .wait_for = .{ .saw = "recent Filter:" }, .keys = "\x1b[H\r/session\r/quit\r" },
+        },
+    }));
     try Case.contains(ordinary, "session id=resume-child");
-    try Case.absent(ordinary, "threaded Filter:");
-    const grouped = try run(ctx, "\x14\x1b[A\r/session\r/quit\r", true);
+    try Case.contains(ordinary, "recent Filter:");
+    const grouped = try run(ctx, "\r/session\r/quit\r", true);
     try Case.contains(grouped, "threaded Filter:");
     try Case.contains(grouped, "| recent-child");
     try Case.contains(grouped, "session id=resume-parent");
-    const in_process = try run(ctx, "/resume\r\x14\x1b[A\r/session\r/quit\r", false);
+    const in_process = try run(ctx, "/resume\r\r/session\r/quit\r", false);
     try Case.contains(in_process, "threaded Filter:");
     try Case.contains(in_process, "Session resumed.");
     try Case.contains(in_process, "session id=resume-parent");
-    const cancelled = try run(ctx, "\x14\x03", true);
+    const cancelled = try run(ctx, "\x03", true);
     try Case.contains(cancelled, "threaded Filter:");
     try Case.absent(cancelled, "session id=");
     for ([_][]const u8{ ordinary, grouped, in_process, cancelled }) |result| {
@@ -2225,12 +2812,12 @@ fn resumeUnicodeTitles(ctx: *Case) !void {
         try ctx.setSeconds(item.path, 1_700_000_000 + item.stamp);
     }
     const before = try Snapshot.save(ctx);
-    const recent = try run(ctx, "kélvin\r/session\r/quit\r", true);
+    const recent = try run(ctx, "\x13kélvin\r/session\r/quit\r", true);
     try Case.contains(recent, "session id=unicode-newer");
-    const ranked = try run(ctx, "kélvin\x13\r/session\r/quit\r", true);
+    const ranked = try run(ctx, "kélvin\x13\x13\r/session\r/quit\r", true);
     try Case.contains(ranked, "match Filter:");
     try Case.contains(ranked, "session id=unicode-older");
-    const interactive = try run(ctx, "/resume\rkélvin\x13\r/session\r/quit\r", false);
+    const interactive = try run(ctx, "/resume\rkélvin\x13\x13\r/session\r/quit\r", false);
     try Case.contains(interactive, "Session resumed.");
     try Case.contains(interactive, "session id=unicode-older");
     const ignored = try run(ctx, "\x10café-parent-only\r\x03", true);
@@ -3967,10 +4554,13 @@ fn resumeNamedPathAliases(ctx: *Case) !void {
             for (rows) |row| try c.setSeconds(row.path, row.stamp);
             var stages: std.ArrayList(Stage) = .empty;
             if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            // Even all-root listings start Threaded; use the still-default
+            // sort action to establish the explicit Recent path/name control.
             try stages.append(c.a, .{
-                .wait_for = if (startup) .initial else .{ .saw = "[1/3] recent Filter:" },
-                .keys = first,
+                .wait_for = if (startup) .initial else .{ .saw = "[1/3] threaded Filter:" },
+                .keys = "\x13",
             });
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "[1/3] recent Filter:" }, .keys = first });
             try stages.appendSlice(c.a, rest);
             return checkTerm(try terminal.run(c, .{
                 .session = active,
