@@ -435,6 +435,10 @@ pub fn migrateCopy(gpa: Allocator, io: Io, input: []const u8, output: ?[]const u
         std.crypto.secureZero(u8, raw);
         gpa.free(raw);
     }
+    if (output == null) {
+        const checked = try @import("../agent/session_migration.zig").validate(gpa, raw);
+        return .{ .original_version = checked.original_version, .entries = checked.entries };
+    }
     var copy = try @import("../agent/session_migration.zig").migrate(gpa, raw);
     defer copy.deinit();
     if (output) |path| try publish(io, path, copy.bytes);
