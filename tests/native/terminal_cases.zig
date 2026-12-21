@@ -120,6 +120,7 @@ pub const cases = .{
     .{ "test_fullscreen_unicode_word_boundaries_keep_draft_bytes", unicodePunctuation },
     .{ "test_fullscreen_undo_observes_unicode_whitespace_and_noop_deletes", unicodeUndo },
     .{ "test_fullscreen_resume_at_startup_filters_without_submitting_typed_or_pasted_text", resumePaste },
+    .{ "test_posix_saved_named_threaded_resume_keeps_original_depth_and_identity", resumeNamedThreadedProjection },
     .{ "test_fullscreen_resume_toggles_named_path_and_literal_match_order", resumeOrder },
     .{ "test_fullscreen_resume_uses_context_scoped_picker_keybindings", resumeBindings },
     .{ "test_fullscreen_saved_resume_renames_only_the_confirmed_original", resumeRename },
@@ -2286,6 +2287,215 @@ fn resumeOrder(ctx: *Case) !void {
     try Case.contains(output, "Ctrl+N named");
     try ctx.expectUsers(target, &.{ "target", "added" });
     try before.verify(ctx, target, false);
+}
+
+fn resumeNamedThreadedProjection(ctx: *Case) !void {
+    // Complete raw row and gutter evidence is required. A ConPTY delta
+    // can legitimately omit cells that are already visible.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Witness = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const Row = enum { orphan, child, peer, unnamed, parent };
+        const paths = [_][]const u8{
+            "sessions/nt-orphan.jsonl",
+            "sessions/nt-child.jsonl",
+            "sessions/nt-peer.jsonl",
+            "sessions/nt-unnamed.jsonl",
+            "sessions/nt-parent.jsonl",
+        };
+        const ids = [_][]const u8{ "nt-live-orphan", "nt-live-child", "nt-live-peer", "nt-live-unnamed", "nt-live-parent" };
+        const titles = [_][]const u8{ "late needle twin", "late needle twin", "ordinary peer", "", "needle parent" };
+        const stamps = [_]i64{ 1_700_000_050, 1_700_000_040, 1_700_000_030, 1_700_000_020, 1_700_000_010 };
+        const active = "named-thread-active.jsonl";
+        const profile = "named-thread-bindings.json";
+        const bindings = "{\"app.session.toggleNamedFilter\":\"f2\",\"app.session.toggleSort\":\"f5\"}";
+        const wipe = "\r\x1b[2K";
+        const gutters = [_][]const u8{ "", "| ", "  | " };
+        const Paint = struct { row: Row, depth: usize = 0 };
+        const View = struct { caption: []const u8, rows: []const Paint, selected: Row };
+        const Step = struct { view: View, keys: []const u8 };
+        const Header = struct {
+            type: []const u8 = "header",
+            id: []const u8,
+            name: []const u8,
+            cwd: []const u8,
+            parentSession: ?[]const u8 = null,
+            next_seq: usize = 1,
+        };
+
+        const recent: []const Paint = &.{
+            .{ .row = .orphan },
+            .{ .row = .child },
+            .{ .row = .peer },
+            .{ .row = .unnamed },
+            .{ .row = .parent },
+        };
+        const named_recent: []const Paint = &.{
+            .{ .row = .orphan },
+            .{ .row = .child },
+            .{ .row = .peer },
+            .{ .row = .parent },
+        };
+        const all_threaded: []const Paint = &.{
+            .{ .row = .parent },
+            .{ .row = .unnamed, .depth = 1 },
+            .{ .row = .orphan, .depth = 2 },
+            .{ .row = .child, .depth = 1 },
+            .{ .row = .peer },
+        };
+        const named_threaded: []const Paint = &.{
+            .{ .row = .orphan },
+            .{ .row = .parent },
+            .{ .row = .child, .depth = 1 },
+            .{ .row = .peer },
+        };
+        const flat_rank: []const Paint = &.{ .{ .row = .parent }, .{ .row = .orphan }, .{ .row = .child } };
+        const first: View = .{ .caption = "[1/5] recent Filter: ", .rows = recent, .selected = .orphan };
+        const named_first: View = .{ .caption = "[1/4] recent named Filter: ", .rows = named_recent, .selected = .orphan };
+        const match_first: View = .{ .caption = "[1/4] match named Filter: ", .rows = named_recent, .selected = .orphan };
+        const match_child: View = .{ .caption = "[2/4] match named Filter: ", .rows = named_recent, .selected = .child };
+        const all_orphan: View = .{ .caption = "[3/5] threaded Filter: ", .rows = all_threaded, .selected = .orphan };
+        const all_child: View = .{ .caption = "[4/5] threaded Filter: ", .rows = all_threaded, .selected = .child };
+        const named_child: View = .{ .caption = "[3/4] threaded named Filter: ", .rows = named_threaded, .selected = .child };
+        const ranked: View = .{ .caption = "[1/3] match named Filter: needle", .rows = flat_rank, .selected = .parent };
+        const cleared: View = .{ .caption = "[1/4] threaded named Filter: ", .rows = named_threaded, .selected = .orphan };
+
+        fn archive(c: *Case, item: Header) ![]const u8 {
+            const line = try std.json.Stringify.valueAlloc(c.a, item, .{});
+            return std.fmt.allocPrint(c.a, "{s}\n", .{line});
+        }
+
+        fn heading(storage: []u8, view: View) ![]const u8 {
+            return std.fmt.bufPrint(storage, "{s}  {s}", .{ wipe, view.caption });
+        }
+
+        fn checkFrame(remaining: *[]const u8, view: View) !void {
+            var heading_storage: [96]u8 = undefined;
+            const marker = try heading(&heading_storage, view);
+            const at = std.mem.indexOf(u8, remaining.*, marker) orelse return error.MissingNamedThreadHeading;
+            var frame = remaining.*[at + marker.len ..];
+            for (view.rows) |paint| {
+                frame = if (std.mem.startsWith(u8, frame, "\r\n"))
+                    frame[2..]
+                else if (std.mem.startsWith(u8, frame, "\n"))
+                    frame[1..]
+                else
+                    return error.MissingNamedThreadRowBoundary;
+                const end = std.mem.indexOfScalar(u8, frame, '\n') orelse return error.MissingNamedThreadRowBoundary;
+                const eol = if (end != 0 and frame[end - 1] == '\r') end - 1 else end;
+                var row_storage: [128]u8 = undefined;
+                const index = @intFromEnum(paint.row);
+                const expected = try std.fmt.bufPrint(&row_storage, "{s}{s}{s}{s}  {s}  {s}", .{
+                    wipe,
+                    if (paint.row == view.selected) "> " else "  ",
+                    gutters[paint.depth],
+                    titles[index],
+                    ids[index],
+                    std.fs.path.basename(paths[index]),
+                });
+                try std.testing.expectEqualStrings(expected, frame[0..eol]);
+                frame = frame[eol..];
+            }
+            // The stock screen fits this whole list. One blank filler row
+            // proves no extra parent was drawn before the next frame.
+            frame = if (std.mem.startsWith(u8, frame, "\r\n"))
+                frame[2..]
+            else if (std.mem.startsWith(u8, frame, "\n"))
+                frame[1..]
+            else
+                return error.MissingNamedThreadRowBoundary;
+            const blank = wipe ++ "  ";
+            if (!std.mem.startsWith(u8, frame, blank ++ "\r\n") and !std.mem.startsWith(u8, frame, blank ++ "\n"))
+                return error.UnexpectedNamedThreadExtraRow;
+            remaining.* = frame[blank.len..];
+        }
+
+        fn drive(c: *Case, startup: bool, comptime steps: []const Step, selected_status: []const u8) ![]const u8 {
+            for (paths, stamps) |path, stamp| try c.setSeconds(path, stamp);
+            var stages: [steps.len + 2]Stage = undefined;
+            var heading_storage: [steps.len][96]u8 = undefined;
+            var used: usize = 0;
+            if (!startup) {
+                stages[used] = .{ .keys = "/resume\r" };
+                used += 1;
+            }
+            for (steps, 0..) |step, i| {
+                stages[used] = .{
+                    .wait_for = if (startup and i == 0) .initial else .{ .saw = try heading(&heading_storage[i], step.view) },
+                    .keys = step.keys,
+                };
+                used += 1;
+            }
+            stages[used] = .{ .wait_for = .{ .saw = selected_status }, .keys = "/quit\r" };
+            used += 1;
+            const output = try checkTerm(try terminal.run(c, .{
+                .resume_mode = startup,
+                .session = active,
+                .flags = &.{ "--keybindings", profile, "--no-tools" },
+                .stages = stages[0..used],
+            }));
+
+            var remaining = output;
+            for (steps) |step| try checkFrame(&remaining, step.view);
+            try Case.contains(remaining, selected_status);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "session id="));
+            return output;
+        }
+    };
+
+    const parent = try ctx.path(Witness.paths[@intFromEnum(Witness.Row.parent)]);
+    const unnamed = try ctx.path(Witness.paths[@intFromEnum(Witness.Row.unnamed)]);
+    for (Witness.paths, Witness.ids, Witness.titles, 0..) |path, id, title, i| {
+        const row: Witness.Row = @enumFromInt(i);
+        try ctx.write(path, try Witness.archive(ctx, .{
+            .id = id,
+            .name = title,
+            .cwd = ctx.root,
+            .parentSession = switch (row) {
+                .orphan => unnamed,
+                .child, .unnamed => parent,
+                else => null,
+            },
+        }));
+    }
+    const active = try Witness.archive(ctx, .{ .id = "nt-live-active", .name = "owned start", .cwd = ctx.root });
+    try ctx.write(Witness.active, active);
+    try ctx.write(Witness.profile, Witness.bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try Snapshot.save(ctx);
+    try std.testing.expectEqual(@as(usize, 5), before.paths.len);
+    const named = "\x1b[12~";
+    const sort = "\x1b[15~";
+    const down = "\x1b[B";
+
+    const confirmed = try Witness.drive(ctx, true, &.{
+        .{ .view = Witness.first, .keys = named },
+        .{ .view = Witness.named_first, .keys = sort },
+        .{ .view = Witness.match_first, .keys = down },
+        .{ .view = Witness.match_child, .keys = sort },
+        .{ .view = Witness.named_child, .keys = "\r/session\r" },
+    }, "session id=nt-live-child name=");
+    try Case.absent(confirmed, "session id=nt-live-orphan name=");
+    try before.verify(ctx, null, true);
+
+    // Direct All threading starts without the Match bit; switching to
+    // Named retains that same child and changes only visible ancestry.
+    const cancelled = try Witness.drive(ctx, false, &.{
+        .{ .view = Witness.first, .keys = "\x14" },
+        .{ .view = Witness.all_orphan, .keys = down },
+        .{ .view = Witness.all_child, .keys = named },
+        .{ .view = Witness.named_child, .keys = "needle" },
+        .{ .view = Witness.ranked, .keys = "\x15" },
+        .{ .view = Witness.cleared, .keys = "\x03/session\r" },
+    }, "session id=nt-live-active name=");
+    try Case.absent(cancelled, "Session resumed.");
+    try Case.absent(cancelled, "session id=nt-live-child name=");
+    try Case.absent(cancelled, "session id=nt-live-orphan name=");
+    try before.verify(ctx, null, true);
+    try std.testing.expectEqualStrings(active, try ctx.read(Witness.active));
+    try std.testing.expectEqualStrings(Witness.bindings, try ctx.read(Witness.profile));
 }
 
 fn resumeBindings(ctx: *Case) !void {
