@@ -7,6 +7,7 @@ pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
     .{ "test_rpc_queue_inventory_reports_only_lane_counts", queueInventory },
     .{ "test_rpc_pi_command_format_preserves_admitted_resource_provenance_and_order", piCommandFormat },
+    .{ "test_rpc_prompt_catalogue_preserves_literal_hashes_in_body_fallback_descriptions", promptCatalogueLiteralHashes },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
     .{ "test_rpc_tree_topology_keeps_order_ids_and_leaf_without_text", treeTopologyOnly },
@@ -992,6 +993,78 @@ fn piCommandFormat(ctx: *Case) !void {
     );
     for (paths, sources) |path, source| try std.testing.expectEqualStrings(source, try ctx.read(path));
     try std.testing.expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn promptCatalogueLiteralHashes(ctx: *Case) !void {
+    const paths = [_][]const u8{
+        "owned-hash-catalogue/z-hash-suffix.md",
+        "owned-hash-catalogue/b-hash-prefix.md",
+        "owned-hash-catalogue/a-hash-heading.md",
+        "owned-hash-catalogue/m-hash-header.md",
+    };
+    const sources = [_][]const u8{
+        "Notes for C#\nWIRE-ONLY-BODY-TAIL\n",
+        "#literal\nWIRE-ONLY-BODY-TAIL\n",
+        "  ### Actual heading ###\nWIRE-ONLY-BODY-TAIL\n",
+        "---\ndescription: '#Explicit C#'\n---\nWIRE-ONLY-BODY-TAIL\n",
+    };
+    const ambient = "agent/prompts/unadmitted-hash-catalogue.md";
+    const ambient_source = "WIRE-ONLY-AMBIENT\n";
+    for (paths, sources) |file, source| try ctx.write(file, source);
+    try ctx.write(ambient, ambient_source);
+    try ctx.answers(&.{});
+
+    const options = [_][]const u8{
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-tools",
+        "--no-mcp",
+        "--no-approve",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--prompt-template",
+        paths[0],
+        "--prompt-template",
+        paths[1],
+        "--prompt-template",
+        paths[2],
+        "--prompt-template",
+        paths[3],
+    };
+    const input =
+        \\{"type":"get_commands","id":"hash-legacy"}
+        \\{"type":"get_commands","id":"hash-pi","commandFormat":"pi"}
+        \\
+    ;
+    const captured = try ctx.pi(&options, .{ .input = input });
+    try std.testing.expectEqualStrings("", captured.stderr);
+    const frames = try ctx.jsonLines(captured.stdout);
+    try std.testing.expectEqual(@as(usize, 2), frames.len);
+    const names = [_][]const u8{ "z-hash-suffix", "b-hash-prefix", "a-hash-heading", "m-hash-header" };
+    const summaries = [_][]const u8{ "Notes for C#", "#literal", "Actual heading", "#Explicit C#" };
+    for (frames, [_][]const u8{ "hash-legacy", "hash-pi" }) |frame, id| {
+        try std.testing.expectEqualStrings("response", try Case.text(frame, "type"));
+        try std.testing.expectEqualStrings("get_commands", try Case.text(frame, "command"));
+        try std.testing.expectEqualStrings(id, try Case.text(frame, "id"));
+        try std.testing.expect(try Case.truth(frame, "success"));
+        const commands_in_format = try Case.field(try Case.data(frame), "commands");
+        try std.testing.expect(commands_in_format == .array and commands_in_format.array.items.len == paths.len);
+        for (commands_in_format.array.items, names, summaries, paths) |row, expected_name, summary, file| {
+            try std.testing.expectEqualStrings(expected_name, try Case.text(row, "name"));
+            try std.testing.expectEqualStrings(summary, try Case.text(row, "description"));
+            try std.testing.expectEqualStrings("prompt", try Case.text(row, "source"));
+            const provenance = try Case.field(row, "sourceInfo");
+            try std.testing.expectEqualStrings("temporary", try Case.text(provenance, "scope"));
+            try std.testing.expectEqualStrings("cli", try Case.text(provenance, "source"));
+            try std.testing.expectEqualStrings(std.fs.path.basename(file), std.fs.path.basename(try Case.text(provenance, "path")));
+        }
+    }
+    try Case.absent(captured.stdout, "WIRE-ONLY-BODY-TAIL");
+    try Case.absent(captured.stdout, "WIRE-ONLY-AMBIENT");
+    try Case.absent(captured.stdout, "unadmitted-hash-catalogue");
+    for (paths, sources) |file, source| try std.testing.expectEqualStrings(source, try ctx.read(file));
+    try std.testing.expectEqualStrings(ambient_source, try ctx.read(ambient));
 }
 
 fn localReadShape(ctx: *Case) !void {
