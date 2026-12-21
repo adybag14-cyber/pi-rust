@@ -1620,6 +1620,35 @@ fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session
     }
 }
 
+const LineResumeChoice = union(enum) {
+    row: usize,
+    ambiguous,
+    missing,
+};
+
+fn lineResumeChoice(sessions: []const agent.session.SessionInfo, token: []const u8) LineResumeChoice {
+    if (std.fmt.parseInt(usize, token, 10)) |n| {
+        if (n > 0 and n <= sessions.len) return .{ .row = n - 1 };
+    } else |_| {}
+
+    var exact: ?usize = null;
+    var prefix: ?usize = null;
+    var ambiguous_prefix = false;
+    for (sessions, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.id, token)) {
+            if (exact != null) return .ambiguous;
+            exact = index;
+        } else if (std.mem.startsWith(u8, entry.id, token)) {
+            if (prefix != null) ambiguous_prefix = true;
+            prefix = index;
+        }
+    }
+    if (exact) |index| return .{ .row = index };
+    if (ambiguous_prefix) return .ambiguous;
+    if (prefix) |index| return .{ .row = index };
+    return .missing;
+}
+
 /// Keep the same buffered stdin reader for the picker and the REPL. Opening
 /// a second reader would lose already-buffered commands in interactive pipes.
 fn selectSession(
@@ -1653,18 +1682,11 @@ fn selectSession(
         defer gpa.free(raw);
         const token = std.mem.trim(u8, raw, " \r\n\t");
         if (token.len == 0) return null;
-        if (std.fmt.parseInt(usize, token, 10)) |n| {
-            if (n > 0 and n <= sessions.len) return try arena.dupe(u8, sessions[n - 1].path);
-        } else |_| {}
-        var found: ?[]const u8 = null;
-        var ambiguous = false;
-        for (sessions) |entry| {
-            if (!std.mem.startsWith(u8, entry.id, token)) continue;
-            if (found != null) ambiguous = true;
-            found = entry.path;
+        switch (lineResumeChoice(sessions, token)) {
+            .row => |index| return try arena.dupe(u8, sessions[index].path),
+            .ambiguous => try tui.render.printLine(io, "Ambiguous ID. Choose a number."),
+            .missing => try tui.render.printLine(io, "No matching session."),
         }
-        if (!ambiguous) if (found) |path| return try arena.dupe(u8, path);
-        try tui.render.printLine(io, if (ambiguous) "Ambiguous ID. Choose a number." else "No matching session.");
     }
 }
 
@@ -1737,6 +1759,36 @@ test "alias launch admits only an explicit foreground canonical Responses grant"
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, true, null, false));
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, false, null, true));
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.mock, true, false, null, false));
+}
+
+test "plain resume prefers a unique exact ID without changing numeric or ambiguous selection" {
+    const Info = agent.session.SessionInfo;
+    const rows = [_]Info{
+        .{ .path = "longer.jsonl", .id = "ref-next", .name = "Same title" },
+        .{ .path = "exact.jsonl", .id = "ref", .name = "Same title" },
+        .{ .path = "sibling.jsonl", .id = "ref-sibling", .name = "Same title" },
+        .{ .path = "number-named.jsonl", .id = "1", .name = "Number ID" },
+        .{ .path = "out-of-range-number-named.jsonl", .id = "99", .name = "Number ID" },
+        .{ .path = "duplicate.jsonl", .id = "ref", .name = "Same title" },
+    };
+    const base = rows[0..5];
+    const Sample = struct {
+        sessions: []const Info,
+        token: []const u8,
+        expected: LineResumeChoice,
+    };
+    for ([_]Sample{
+        .{ .sessions = base, .token = "ref", .expected = .{ .row = 1 } },
+        .{ .sessions = &rows, .token = "ref", .expected = .ambiguous },
+        .{ .sessions = base, .token = "re", .expected = .ambiguous },
+        .{ .sessions = base, .token = "ref-n", .expected = .{ .row = 0 } },
+        .{ .sessions = base, .token = "1", .expected = .{ .row = 0 } },
+        .{ .sessions = base, .token = "99", .expected = .{ .row = 4 } },
+        .{ .sessions = base, .token = "Ref", .expected = .missing },
+        .{ .sessions = base, .token = "missing", .expected = .missing },
+    }) |sample| {
+        try std.testing.expectEqualDeep(sample.expected, lineResumeChoice(sample.sessions, sample.token));
+    }
 }
 
 test "print mode respects either redirected stream without reading a terminal" {

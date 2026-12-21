@@ -17,6 +17,7 @@ const num = Case.number;
 pub const cases = .{
     .{ "test_session_directory_settings_and_override_priority", directories },
     .{ "test_shared_session_store_never_auto_selects_another_working_directory", shared },
+    .{ "test_cli_plain_resume_selects_exact_id_when_a_longer_id_shares_its_prefix", plainResumeFullId },
     .{ "test_auto_save_continue_and_fork_across_processes", continueFork },
     .{ "test_native_backup_restores_all_branches_and_exact_id_without_clobbering", backup },
     .{ "test_foreign_import_preserves_id_but_never_adopts_execution_directory", foreign },
@@ -138,6 +139,47 @@ fn shared(ctx: *Case) !void {
     try eql(before, try ctx.read(other));
     _ = try ctx.pi(&.{ "--export", try ctx.path(other), "explicit.jsonl" }, .{ .cwd = "project", .mock = false });
     try has(try ctx.read("project/explicit.jsonl"), "unrelated");
+}
+
+fn plainResumeFullId(ctx: *Case) !void {
+    const exact_file = "sessions/plain-resume-ref.jsonl";
+    const longer_file = "sessions/plain-resume-ref-next.jsonl";
+    const cwd = try std.json.Stringify.valueAlloc(ctx.a, ctx.root, .{});
+    const exact_archive = try std.mem.concat(ctx.a, u8, &.{
+        "{\"type\":\"header\",\"id\":\"ref\",\"cwd\":",
+        cwd,
+        ",\"name\":\"Shared resume title\",\"tipId\":\"ref-original\",\"next_seq\":2}\n",
+        "{\"type\":\"message\",\"id\":\"ref-original\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional exact original\"}\n",
+    });
+    const longer_archive = try std.mem.concat(ctx.a, u8, &.{
+        "{\"type\":\"header\",\"id\":\"ref-next\",\"cwd\":",
+        cwd,
+        ",\"name\":\"Shared resume title\",\"tipId\":\"next-original\",\"next_seq\":2}\n",
+        "{\"type\":\"message\",\"id\":\"next-original\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional longer original\"}\n",
+    });
+    try ctx.write(exact_file, exact_archive);
+    try ctx.write(longer_file, longer_archive);
+    try expect((try ctx.sessionFiles()).len == 2);
+    try ctx.answers(&.{});
+
+    const result = try ctx.pi(&.{ "--resume", "-i", "--no-tools", "--no-mcp", "--no-approve" }, .{
+        .input = "ref\n/session\n/quit\n",
+    });
+    const prompt = "Resume number or ID (blank cancels)> ";
+    const prompt_at = std.mem.indexOf(u8, result.stdout, prompt) orelse return error.ExpectedLine;
+    const listing = result.stdout[0..prompt_at];
+    try has(listing, ". ref  Shared resume title  ");
+    try has(listing, ". ref-next  Shared resume title  ");
+    const after_selection = result.stdout[prompt_at + prompt.len ..];
+    try has(after_selection, "session id=ref name=Shared resume title messages=1 tip=ref-original\n");
+    try not(after_selection, "session id=ref-next ");
+    try not(after_selection, "Ambiguous ID. Choose a number.");
+    try not(after_selection, "No matching session.");
+    try not(after_selection, prompt);
+    try eql("", result.stderr);
+    try expect((try ctx.sessionFiles()).len == 2);
+    try eql(exact_archive, try ctx.read(exact_file));
+    try eql(longer_archive, try ctx.read(longer_file));
 }
 
 fn continueFork(ctx: *Case) !void {
