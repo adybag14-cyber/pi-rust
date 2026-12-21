@@ -94,6 +94,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
+    .{ "test_fullscreen_tree_label_edit_rebinds_and_disables_on_filtered_rows", scopedTreeLabelEdit },
     .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
     .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
     .{ "test_fullscreen_literal_draft_reflows_at_real_viewport_changes", draftResizes },
@@ -1391,6 +1392,131 @@ fn editableTreeLabels(ctx: *Case) !void {
     try treeLabelArchive(ctx, archive, null);
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
     try std.testing.expectEqualStrings(bindings, try ctx.read("label-edit-keys.json"));
+}
+
+fn scopedTreeLabelEdit(ctx: *Case) !void {
+    const t = std.testing;
+    const fixture =
+        \\{"type":"header","id":"tree-label-aliases","cwd":".","tipId":"scope-tip","next_seq":8}
+        \\{"type":"message","id":"label-root","parentId":null,"role":"user","content":"Original beginning","piZigLabel":"root kept"}
+        \\{"type":"message","id":"twin-a","parentId":"label-root","role":"assistant","content":"Duplicate body","piZigLabel":"zqv-dupe"}
+        \\{"type":"message","id":"twin-b","parentId":"twin-a","role":"assistant","content":"Duplicate body","piZigLabel":"zqv-dupe"}
+        \\{"type":"message","id":"twin-c","parentId":"twin-b","role":"assistant","content":"Duplicate body","piZigLabel":"zqv-dupe","piZigLabelTimestamp":"2026-01-02T03:04:05.000Z"}
+        \\{"type":"message","id":"scope-tip","parentId":"twin-c","role":"user","content":"Original active ending","piZigLabel":"tip kept"}
+        \\
+    ;
+    const alias_archive = "tree-label-aliases.jsonl";
+    const disabled_archive = "tree-label-disabled.jsonl";
+    const aliases = "{\"app.tree.editLabel\":[\"f5\",\"f6\"]}";
+    const disabled = "{\"app.tree.editLabel\":[]}";
+    const shift_l = "\x1b[108;2u";
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    try ctx.write(alias_archive, fixture);
+    try ctx.write(disabled_archive, fixture);
+    try ctx.write("tree-label-aliases.json", aliases);
+    try ctx.write("tree-label-disabled.json", disabled);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    // Each .saw is in the capture after the last stage's completed write.
+    // The query only hits the three equal labels, not their bodies or IDs.
+    const remapped = try checkTerm(try terminal.run(ctx, .{
+        .session = alias_archive,
+        .flags = &.{ "--keybindings", "tree-label-aliases.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[5/5] all Filter:" }, .keys = shift_l ++ "zqv-dupe" },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter: zqv-dupe" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[2/3] all Filter: zqv-dupe" }, .keys = f5 },
+            .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15/quit\r" },
+            // Saving moves twin-b out of the query. Focus must follow twin-c,
+            // not fall back to the first identical display label, twin-a.
+            .{ .wait_for = .{ .saw = "[2/2] all Filter: zqv-dupe" }, .keys = f6 },
+            .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15abandoned alias draft\x03" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter: zqv-dupe" }, .keys = ("\x7f" ** "zqv-dupe".len) ++ "zqv-absent" },
+            // F5 is bound in this process but must not open an editor at zero
+            // results. The next input must still reach this same tree query.
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: zqv-absent" }, .keys = f5 ++ ("\x7f" ** "zqv-absent".len) ++ "twin-a" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: twin-a" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-label-aliases" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(remapped, "Label saved.");
+    try Case.contains(remapped, "tip=scope-tip");
+    try Case.absent(remapped, "Branch selected.");
+    try Case.absent(remapped, "Label not changed");
+
+    var lines = std.mem.tokenizeScalar(u8, try ctx.read(alias_archive), '\n');
+    const header = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.InvalidFixture, .{});
+    try t.expectEqualStrings("tree-label-aliases", header.value.object.get("id").?.string);
+    try t.expectEqualStrings("scope-tip", header.value.object.get("tipId").?.string);
+    for ([_]struct {
+        id: []const u8,
+        parent: ?[]const u8,
+        role: []const u8,
+        body: []const u8,
+        label: []const u8,
+        old_stamp: ?[]const u8 = null,
+        saved: bool = false,
+    }{
+        .{ .id = "label-root", .parent = null, .role = "user", .body = "Original beginning", .label = "root kept" },
+        .{ .id = "twin-a", .parent = "label-root", .role = "assistant", .body = "Duplicate body", .label = "zqv-dupe" },
+        .{ .id = "twin-b", .parent = "twin-a", .role = "assistant", .body = "Duplicate body", .label = "/quit", .saved = true },
+        .{
+            .id = "twin-c",
+            .parent = "twin-b",
+            .role = "assistant",
+            .body = "Duplicate body",
+            .label = "zqv-dupe",
+            .old_stamp = "2026-01-02T03:04:05.000Z",
+        },
+        .{ .id = "scope-tip", .parent = "twin-c", .role = "user", .body = "Original active ending", .label = "tip kept" },
+    }) |row| {
+        const item = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.InvalidFixture, .{});
+        const fields = item.value.object;
+        try t.expectEqualStrings(row.id, fields.get("id").?.string);
+        const parent = fields.get("parentId") orelse return error.InvalidFixture;
+        if (row.parent) |id| try t.expectEqualStrings(id, parent.string) else try t.expect(parent == .null);
+        try t.expectEqualStrings(row.role, fields.get("role").?.string);
+        try t.expectEqualStrings(row.body, fields.get("content").?.string);
+        try t.expectEqualStrings(row.label, fields.get("piZigLabel").?.string);
+        const stamp = fields.get("piZigLabelTimestamp");
+        if (row.saved) {
+            const time = stamp.?.string;
+            try t.expectEqual(@as(usize, 24), time.len);
+            try t.expect(time[10] == 'T' and time[23] == 'Z');
+        } else if (row.old_stamp) |expected| {
+            try t.expectEqualStrings(expected, stamp.?.string);
+        } else {
+            try t.expect(stamp == null);
+        }
+    }
+    try t.expect(lines.next() == null);
+
+    // All three unbound gestures are exercised while a real row is selected.
+    // Typing after each must still produce its own fresh tree result.
+    const unbound = try checkTerm(try terminal.run(ctx, .{
+        .session = disabled_archive,
+        .flags = &.{ "--keybindings", "tree-label-disabled.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[5/5] all Filter:" }, .keys = shift_l ++ "zqv-dupe" },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter: zqv-dupe" }, .keys = f5 ++ ("\x7f" ** "zqv-dupe".len) ++ "twin-b" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: twin-b" }, .keys = f6 ++ ("\x7f" ** "twin-b".len) ++ "zqv-disabled" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: zqv-disabled" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-label-aliases" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(unbound, "tip=scope-tip");
+    for ([_][]const u8{ "Edit row label", "Label saved.", "Label cleared.", "Branch selected." }) |marker|
+        try Case.absent(unbound, marker);
+    try t.expectEqualStrings(fixture, try ctx.read(disabled_archive));
+    try t.expectEqualStrings(aliases, try ctx.read("tree-label-aliases.json"));
+    try t.expectEqualStrings(disabled, try ctx.read("tree-label-disabled.json"));
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn pickerCommitKeys(ctx: *Case) !void {
