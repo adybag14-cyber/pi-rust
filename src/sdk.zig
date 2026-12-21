@@ -6042,6 +6042,218 @@ test "SDK retains declared image estimates through owned reopen and replacement"
     try t.expectEqual(@as(usize, 2), reader.calls);
 }
 
+test "SDK exhausts both retry caps in order without waiting and recovers on the same owner" {
+    const RetryExhaustionWitness = struct {
+        const checks = std.testing;
+        const Cause = enum { rate_limited, unavailable, unexpected };
+        const Notice = struct {
+            kind: agent.EventKind,
+            ordinal: usize,
+            maximum: usize,
+            delay_ms: usize,
+            failed: bool,
+            retrying: bool,
+            cause: Cause,
+            calls: usize,
+        };
+        const Config = struct {
+            id: []const u8,
+            max_turns: usize,
+            failures: []const anyerror,
+            notices: []const Notice,
+            exhausted: anyerror,
+        };
+        const exhausting = "exhaust retry fixture";
+        const fresh = "fresh retry fixture prompt";
+        const answer = "fresh retry fixture answer";
+        // Every sampled deadline is 10, 20 or 25 ms from its first tick.
+        // Its next awake sample is 100 ms later; Inbox never waits on it.
+        const clock_step: i96 = 100 * std.time.ns_per_ms;
+        threadlocal var clock_owner: ?*@This() = null;
+
+        parent_io: Io,
+        failures: []const anyerror,
+        owner: ?*AgentSession = null,
+        calls: usize = 0,
+        awake_nanoseconds: i96 = 0,
+        backoff_samples: usize = 0,
+        actual: [6]Notice = undefined,
+        observed: usize = 0,
+        overflow: bool = false,
+        assistants: usize = 0,
+        deltas: usize = 0,
+        completions: usize = 0,
+        turn_limits: usize = 0,
+
+        fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+            const self = clock_owner orelse @panic("unbound SDK retry fixture clock");
+            std.debug.assert(userdata == self.parent_io.userdata);
+            if (clock != .awake) return self.parent_io.vtable.now(userdata, clock);
+            self.awake_nanoseconds += clock_step;
+            if (self.owner) |active| {
+                if (active.isRetrying()) self.backoff_samples += 1;
+            }
+            return .{ .nanoseconds = self.awake_nanoseconds };
+        }
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const call_index = self.calls;
+            self.calls += 1;
+            if (messages.len == 0 or call_index > self.failures.len) return error.UnexpectedRetryExhaustionRequest;
+            try checks.expect(!self.owner.?.isRetrying());
+            const input = messages[messages.len - 1];
+            try checks.expect(std.mem.eql(u8, input.role, "user"));
+            const pending_failure = call_index < self.failures.len;
+            try checks.expect(std.mem.eql(u8, input.content, if (pending_failure) exhausting else fresh));
+            if (pending_failure) return self.failures[call_index];
+            const content = try allocator.dupe(u8, answer);
+            errdefer allocator.free(content);
+            return .{ .content = content, .tool_calls = try allocator.alloc(ai.ToolCall, 0) };
+        }
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .auto_retry_start, .auto_retry_end => {
+                    if (self.observed == self.actual.len) {
+                        self.overflow = true;
+                        return;
+                    }
+                    const cause: Cause = if (std.mem.eql(u8, event.text, @errorName(error.ProviderRateLimited)))
+                        .rate_limited
+                    else if (std.mem.eql(u8, event.text, @errorName(error.ProviderUnavailable)))
+                        .unavailable
+                    else
+                        .unexpected;
+                    self.actual[self.observed] = .{
+                        .kind = event.kind,
+                        .ordinal = event.attempt,
+                        .maximum = event.max_attempts,
+                        .delay_ms = event.delay_ms,
+                        .failed = event.is_error,
+                        .retrying = self.owner.?.isRetrying(),
+                        .cause = cause,
+                        .calls = self.calls,
+                    };
+                    self.observed += 1;
+                },
+                .assistant => self.assistants += 1,
+                .text_delta => self.deltas += 1,
+                .done => self.completions += 1,
+                .turn_limit => self.turn_limits += 1,
+                else => {},
+            }
+        }
+
+        fn start(ordinal: usize, maximum: usize, delay_ms: usize, cause: Cause, calls: usize) Notice {
+            return .{
+                .kind = .auto_retry_start,
+                .ordinal = ordinal,
+                .maximum = maximum,
+                .delay_ms = delay_ms,
+                .failed = false,
+                .retrying = true,
+                .cause = cause,
+                .calls = calls,
+            };
+        }
+
+        fn finish(ordinal: usize, cause: Cause, calls: usize) Notice {
+            return .{
+                .kind = .auto_retry_end,
+                .ordinal = ordinal,
+                .maximum = 0,
+                .delay_ms = 0,
+                .failed = true,
+                .retrying = false,
+                .cause = cause,
+                .calls = calls,
+            };
+        }
+
+        fn expectNoAnswer(owner: *AgentSession, allocator: Allocator) !void {
+            const absent = try owner.getLastAssistantText(allocator);
+            defer if (absent) |unexpected| allocator.free(unexpected);
+            try checks.expect(absent == null);
+        }
+
+        fn exercise(cfg: Config) !void {
+            const allocator = checks.allocator;
+            var fixture: @This() = .{ .parent_io = checks.io, .failures = cfg.failures };
+            var vtable = fixture.parent_io.vtable.*;
+            vtable.now = now;
+            const scoped_io: Io = .{ .userdata = fixture.parent_io.userdata, .vtable = &vtable };
+            try checks.expect(clock_owner == null);
+            clock_owner = &fixture;
+            defer clock_owner = null;
+
+            var live = try createAgentSession(allocator, scoped_io, .{
+                .client = .{ .ptr = &fixture, .completeFn = complete },
+                .id = cfg.id,
+                .stream = false,
+                .max_turns = cfg.max_turns,
+                .retry = .{ .enabled = true, .max_retries = 3, .base_delay_ms = 10, .max_agent_delay_ms = 25 },
+            });
+            defer live.deinit();
+            fixture.owner = &live;
+            const listener: Listener = .{ .context = &fixture, .receive = receive };
+            try checks.expect(live.autoRetryEnabled() and !live.isRetrying());
+            try checks.expectError(cfg.exhausted, live.prompt(exhausting, listener));
+            try checks.expect(!fixture.overflow);
+            try checks.expectEqual(cfg.notices.len, fixture.observed);
+            for (cfg.notices, fixture.actual[0..fixture.observed]) |wanted, got_notice| try checks.expectEqualDeep(wanted, got_notice);
+            const attempted = cfg.notices[cfg.notices.len - 1].calls;
+            try checks.expectEqual(attempted, fixture.calls);
+            try checks.expectEqual(2 * (cfg.notices.len - 1), fixture.backoff_samples);
+            try checks.expectEqual(@as(usize, 0), fixture.assistants + fixture.deltas + fixture.completions + fixture.turn_limits);
+            try checks.expect(!live.state().running and !live.isRetrying() and !live.abortRetry());
+            try expectNoAnswer(&live, allocator);
+
+            const backoff_before_fresh = fixture.backoff_samples;
+            var recovered = try live.prompt(fresh, listener);
+            defer recovered.deinit(allocator);
+            try checks.expectEqual(@as(usize, 1), recovered.turns);
+            try checks.expect(!recovered.hit_turn_limit);
+            try checks.expectEqualStrings(answer, recovered.final_text);
+            try checks.expectEqual(attempted + 1, fixture.calls);
+            try checks.expectEqual(cfg.notices.len, fixture.observed);
+            try checks.expectEqual(backoff_before_fresh, fixture.backoff_samples);
+            try checks.expectEqual(@as(usize, 1), fixture.assistants);
+            try checks.expectEqual(@as(usize, 1), fixture.completions);
+            try checks.expectEqual(@as(usize, 0), fixture.turn_limits);
+            try checks.expect(live.autoRetryEnabled() and !live.isRetrying() and live.pending() == 0 and live.store.path == null);
+            const owned_answer = (try live.getLastAssistantText(allocator)) orelse return error.MissingRetryRecoveryAnswer;
+            defer allocator.free(owned_answer);
+            try checks.expectEqualStrings(answer, owned_answer);
+        }
+    };
+    const Fixture = RetryExhaustionWitness;
+    try Fixture.exercise(.{
+        .id = "fictional-retry-policy-cap",
+        .max_turns = 8,
+        .exhausted = error.ProviderUnavailable,
+        .failures = &.{ error.ProviderRateLimited, error.ProviderUnavailable, error.ProviderRateLimited, error.ProviderUnavailable },
+        .notices = &.{
+            Fixture.start(1, 3, 10, .rate_limited, 1),
+            Fixture.start(2, 3, 20, .unavailable, 2),
+            Fixture.start(3, 3, 25, .rate_limited, 3),
+            Fixture.finish(3, .unavailable, 4),
+        },
+    });
+    try Fixture.exercise(.{
+        .id = "fictional-retry-turn-cap",
+        .max_turns = 3,
+        .exhausted = error.ProviderRateLimited,
+        .failures = &.{ error.ProviderRateLimited, error.ProviderUnavailable, error.ProviderRateLimited },
+        .notices = &.{
+            Fixture.start(1, 2, 10, .rate_limited, 1),
+            Fixture.start(2, 2, 20, .unavailable, 2),
+            Fixture.finish(2, .rate_limited, 3),
+        },
+    });
+}
+
 test "SDK image pricing rejects incomplete replacements without reusing response splits" {
     const t = std.testing;
     const a = t.allocator;
