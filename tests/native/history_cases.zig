@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_text_view_is_a_read_only_selected_ancestry_without_private_tool_fields", textView },
     .{ "test_transcript_history_and_search_suppress_local_command_lines_and_shell_records", transcript },
     .{ "test_session_discovery_is_opt_in_searchable_and_never_sends_the_query", discovery },
+    .{ "test_cli_saved_preview_clips_whole_grapheme_only_in_standalone_text", standaloneTextPreviewGrapheme },
     .{ "test_search_coordinates_are_utf8_branch_relative_and_do_not_echo_matching_text", coordinates },
     .{ "test_unicode_literal_session_search_keeps_original_offsets_and_visible_scope", unicodeCoordinates },
     .{ "test_pi_session_search_applies_project_names_and_omits_nonconversation_data", imported },
@@ -179,6 +180,42 @@ fn discovery(ctx: *Case) !void {
         }
     }
     try expect(updated == 1);
+}
+
+fn standaloneTextPreviewGrapheme(ctx: *Case) !void {
+    const p = "sessions/preview-cluster-text.jsonl";
+    const prefix = "x" ** 156;
+    const row = "{\"type\":\"message\",\"id\":\"user-1\",\"parentId\":null,\"role\":\"user\",\"content\":\"" ++
+        prefix ++ "e\u{301}!\"}";
+    const original = try joined(ctx, p, &.{
+        try nativeHeader(ctx, "preview-cluster-text", "Boundary Preview"),
+        row,
+        "",
+    });
+    const files = try ctx.sessionFiles();
+    try expect(files.len == 1);
+
+    const headers = try ctx.pi(&.{ "--list-sessions", "--offline" }, .{ .mock = false });
+    try expect(std.mem.startsWith(u8, headers.stdout, "1. preview-cluster-text  Boundary Preview  "));
+    try expect(std.mem.count(u8, headers.stdout, "\n") == 1);
+    try expect(std.mem.endsWith(u8, headers.stdout, "\n"));
+    try eql("", headers.stderr);
+
+    const plain = try ctx.pi(&.{ "--list-sessions", "--session-previews", "--offline" }, .{ .mock = false });
+    const expected = try std.mem.concat(ctx.a, u8, &.{ headers.stdout, "   1 messages: ", prefix, "...\n" });
+    try eql(expected, plain.stdout);
+    try eql("", plain.stderr);
+
+    const structured = try ctx.pi(&.{ "--list-sessions", "--session-previews", "--mode", "json", "--offline" }, .{ .mock = false });
+    const rows = try ctx.jsonLines(structured.stdout);
+    try expect(rows.len == 1);
+    try eql("preview-cluster-text", try text(rows[0], "id"));
+    try expect(try num(rows[0], "messageCount") == 1);
+    try eql(prefix ++ "e...", try text(rows[0], "firstMessage"));
+    try eql("", structured.stderr);
+
+    try Case.expectStringList(files, try ctx.sessionFiles());
+    try eql(original, try ctx.read(p));
 }
 
 fn coordinates(ctx: *Case) !void {

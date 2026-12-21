@@ -2725,6 +2725,13 @@ pub const AgentSession = struct {
         return self.store.session.originalBranchUsageEvidence(anchor);
     }
 
+    /// Split original receipts at an exact stored entry or explicit empty
+    /// root without selecting it. This is not a context estimate or a bill.
+    pub fn reconcileOriginalBranchUsage(self: *const AgentSession, anchor: UsageBranchAnchor, kind: OriginalUsageReceiptKind) !OriginalUsageReconciliation {
+        if (self.running) return error.AgentBusy;
+        return self.store.session.reconcileOriginalBranchUsage(anchor, kind);
+    }
+
     /// Stats strings borrow the session through its next mutation.
     pub fn stats(self: *AgentSession) !agent.Session.Stats {
         if (self.running) return error.AgentBusy;
@@ -10163,6 +10170,81 @@ test "SDK original active usage reconciles independently observed source kinds a
     try t.expect(physical.matching.input.subtotal.tokens == null and !physical.matching.input.complete);
     try t.expectEqual(@as(?u64, 3), physical.remaining.input.subtotal.tokens);
     try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK reconciles one held branch's original receipt kinds without moving the active frontier" {
+    const t = std.testing;
+    const a = t.allocator;
+    var no_calls = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer no_calls.deinit(a);
+    var ledger_owner = try createAgentSession(a, t.io, .{ .client = no_calls.client(), .id = "explicit-original-split" });
+    defer ledger_owner.deinit();
+    const stored_tree = &ledger_owner.store.session;
+
+    const common_root = try stored_tree.appendMessage(null, "user", "fictional common root", null, null);
+    const shared_receipt = try stored_tree.append(.{ .id = "", .parent_id = common_root, .role = "assistant", .content = "", .usage = .{ .input = 3, .output = 1 } });
+    const current_tip = try stored_tree.append(.{ .id = "", .parent_id = shared_receipt, .role = "assistant", .content = "", .usage = .{ .input = 17, .output = 2 } });
+    const held_tip = try stored_tree.append(.{ .id = "", .parent_id = shared_receipt, .role = "tool", .content = "", .usage = .{ .input = 7, .output = 2, .reasoning = 0 } });
+    try stored_tree.setTip(current_tip);
+
+    // A standalone admitted receipt can follow the live physical row.
+    const tail_input = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"usage\",\"id\":\"active-only-usage\",\"parentId\":\"m3\",\"usage\":{\"input\":11,\"output\":1}}", .{});
+    defer tail_input.deinit();
+    const current_cursor = try stored_tree.originalActiveCursor();
+    const extended_cursor = try stored_tree.capturePiOriginal(current_cursor, tail_input.value, "usage");
+    stored_tree.retainOriginalActiveCursor(extended_cursor);
+    stored_tree.dirty = false;
+
+    const bytes_before = try stored_tree.toJsonl(a);
+    defer a.free(bytes_before);
+    const sequence_before = stored_tree.next_seq;
+    const active_before = try ledger_owner.reconcileOriginalActiveUsage(.usage);
+    try t.expect(active_before.total.lineage_complete);
+    try t.expectEqual(@as(?u64, 31), active_before.total.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 11), active_before.matching.input.subtotal.tokens);
+
+    const held_anchor: UsageBranchAnchor = .{ .entry = held_tip };
+    const old_held = try ledger_owner.originalBranchUsageEvidence(held_anchor);
+    const held_split = try ledger_owner.reconcileOriginalBranchUsage(held_anchor, .toolResult);
+    try t.expectEqual(OriginalUsageReceiptKind.toolResult, held_split.kind);
+    try t.expectEqualDeep(old_held, held_split.total);
+    try t.expect(held_split.total.lineage_complete and held_split.total.by_kind.toolResult == 1);
+    try t.expectEqual(@as(?u64, 10), held_split.total.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 7), held_split.matching.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 3), held_split.remaining.input.subtotal.tokens);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 0 }, held_split.matching.reasoning.subtotal);
+    try t.expect(held_split.matching.reasoning.complete and !held_split.remaining.reasoning.complete);
+    try t.expectEqualDeep(UsageEvidenceReading{ .source = .unavailable, .tokens = null }, held_split.remaining.reasoning.subtotal);
+
+    const physical_anchor: UsageBranchAnchor = .{ .entry = current_tip };
+    const physical_split = try ledger_owner.reconcileOriginalBranchUsage(physical_anchor, .usage);
+    try t.expectEqualDeep(try ledger_owner.originalBranchUsageEvidence(physical_anchor), physical_split.total);
+    try t.expectEqual(@as(?u64, 20), physical_split.total.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 0), physical_split.matching.eligible_entries);
+    try t.expect(physical_split.matching.input.subtotal.tokens == null);
+
+    const empty_split = try ledger_owner.reconcileOriginalBranchUsage(.empty_root, .usage);
+    try t.expectEqualDeep(try ledger_owner.originalBranchUsageEvidence(.empty_root), empty_split.total);
+    try t.expect(empty_split.total.lineage_complete);
+    try t.expect(empty_split.matching.eligible_entries == 0 and empty_split.remaining.eligible_entries == 0);
+    try t.expect(empty_split.matching.input.subtotal.tokens == null and empty_split.remaining.input.subtotal.tokens == null);
+    try t.expectError(error.UnknownEntry, ledger_owner.reconcileOriginalBranchUsage(.{ .entry = "" }, .usage));
+    try t.expectError(error.UnknownEntry, ledger_owner.reconcileOriginalBranchUsage(.{ .entry = "active-only-usage" }, .usage));
+    {
+        ledger_owner.running = true;
+        defer ledger_owner.running = false;
+        try t.expectError(error.AgentBusy, ledger_owner.reconcileOriginalBranchUsage(.{ .entry = "" }, .usage));
+    }
+
+    try t.expectEqualDeep(active_before, try ledger_owner.reconcileOriginalActiveUsage(.usage));
+    try t.expectEqualDeep(active_before.total, try ledger_owner.originalActiveUsageEvidence());
+    try t.expectEqualDeep(old_held, try ledger_owner.originalBranchUsageEvidence(held_anchor));
+    try t.expectEqualStrings(current_tip, ledger_owner.state().active_leaf.?);
+    try t.expectEqual(sequence_before, stored_tree.next_seq);
+    try t.expect(!stored_tree.dirty and ledger_owner.store.path == null and no_calls.index == 0);
+    const bytes_after = try stored_tree.toJsonl(a);
+    defer a.free(bytes_after);
+    try t.expectEqualStrings(bytes_before, bytes_after);
 }
 
 test "SDK original active usage reconciliation stays incomplete on cold history and refuses overflow" {
