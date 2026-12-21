@@ -417,6 +417,37 @@ pub const NativeExtension = struct {
     /// Requires the v2 read-execution interest. This synchronous callback
     /// cannot grant a read; keep context alive and do not reenter the session.
     observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void = null,
+    /// Optional display metadata of this admitted lease, borrowed during
+    /// construction only. It does not make any command executable.
+    commands: []const NativeCommandDescriptor = &.{},
+};
+
+pub const NativeCommandDescriptor = struct {
+    name: []const u8,
+    description: ?[]const u8 = null,
+};
+
+/// Non-file provenance. The path is a synthetic display label, never a lookup.
+pub const NativeCommandSourceInfo = struct {
+    extension_id: []const u8,
+    path: []const u8,
+
+    pub const source: []const u8 = "native";
+    pub const scope: []const u8 = "temporary";
+    pub const origin: []const u8 = "top-level";
+};
+
+/// An owned metadata copy, not evidence of an active lease after capture.
+/// Do not copy this owner; release it with deinit.
+pub const NativeCommandSnapshot = struct {
+    rows: []const NativeCommandDescriptor = &.{},
+    source_info: ?NativeCommandSourceInfo = null,
+    memory: ?std.heap.ArenaAllocator = null,
+
+    pub fn deinit(self: *NativeCommandSnapshot) void {
+        if (self.memory) |*memory| memory.deinit();
+        self.* = .{};
+    }
 };
 
 /// The preflight subset is limited to selected-entry forks and changed
@@ -544,6 +575,54 @@ fn manifestInterests(decoded: std.json.Value, version: i64) !NativeInterests {
     }
 }
 
+const max_native_command_declarations: usize = 32;
+const max_native_command_name_bytes: usize = 64;
+const max_native_command_description_bytes: usize = 256;
+
+// Both callers own an arena with error cleanup for any partial copies.
+fn copyNativeCommandRow(arena: Allocator, row: NativeCommandDescriptor) !NativeCommandDescriptor {
+    return .{
+        .name = try arena.dupe(u8, row.name),
+        .description = if (row.description) |description| try arena.dupe(u8, description) else null,
+    };
+}
+
+fn ownNativeCommandRows(arena: Allocator, declarations: []const NativeCommandDescriptor) ![]const NativeCommandDescriptor {
+    if (declarations.len > max_native_command_declarations) return error.NativeCommandDeclarationLimit;
+    if (declarations.len == 0) return &.{};
+
+    // Validate every raw declaration before copying any rows. A repeated raw
+    // key replaces the descriptor at its first slot, like one extension Map.
+    var indices: [max_native_command_declarations]usize = undefined;
+    var count: usize = 0;
+    for (declarations, 0..) |row, raw_index| {
+        if (row.name.len == 0 or row.name.len > max_native_command_name_bytes)
+            return error.InvalidNativeCommandName;
+        for (row.name) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '.', ':', '-' => {},
+            else => return error.InvalidNativeCommandName,
+        };
+        if (row.description) |description| {
+            if (description.len > max_native_command_description_bytes or
+                (description.len != 0 and !agent.session.validLabel(description)))
+                return error.InvalidNativeCommandDescription;
+        }
+
+        var existing: ?usize = null;
+        for (indices[0..count], 0..) |index, slot| {
+            if (std.mem.eql(u8, declarations[index].name, row.name)) {
+                existing = slot;
+                break;
+            }
+        }
+        indices[existing orelse count] = raw_index;
+        if (existing == null) count += 1;
+    }
+    const rows = try arena.alloc(NativeCommandDescriptor, count);
+    for (rows, indices[0..count]) |*row, index| row.* = try copyNativeCommandRow(arena, declarations[index]);
+    return rows;
+}
+
 const NativeExtensionLease = struct {
     id: []const u8,
     context: ?*anyopaque,
@@ -553,6 +632,7 @@ const NativeExtensionLease = struct {
     observe_session: ?*const fn (?*anyopaque, NativeSessionChange) void,
     observe_read_execution: ?*const fn (?*anyopaque, NativeReadExecution) void,
     before_session_transition: ?*const fn (?*anyopaque, NativeSessionOperation) NativeSessionDecision,
+    commands: []const NativeCommandDescriptor,
 
     fn open(a: Allocator, extension: NativeExtension) !NativeExtensionLease {
         if (extension.id.len == 0 or extension.id.len > 64 or extension.manifest.len == 0 or extension.manifest.len > 4096)
@@ -574,6 +654,7 @@ const NativeExtensionLease = struct {
             flags.contains(.read_execution) != (extension.observe_read_execution != null) or
             flags.contains(.session_preflight) != (extension.before_session_transition != null))
             return error.NativeExtensionNotAuthorized;
+        const commands = try ownNativeCommandRows(a, extension.commands);
         return .{
             .id = try a.dupe(u8, extension.id),
             .context = extension.context,
@@ -583,6 +664,7 @@ const NativeExtensionLease = struct {
             .observe_session = extension.observe_session,
             .observe_read_execution = extension.observe_read_execution,
             .before_session_transition = extension.before_session_transition,
+            .commands = commands,
         };
     }
 
@@ -2169,6 +2251,28 @@ pub const AgentSession = struct {
         self.* = undefined;
     }
 
+    /// Copy inert registrations of this exact live owner; nil or detached
+    /// leases have no rows. A detached copy does not prove a live lease.
+    /// Capture from this owner again when formatting a current listing.
+    pub fn getNativeExtensionCommands(self: *const AgentSession, allocator: Allocator) !NativeCommandSnapshot {
+        if (self.running) return error.AgentBusy;
+        const extension = self.native_extension orelse return .{};
+        if (extension.commands.len == 0) return .{};
+
+        var owned = std.heap.ArenaAllocator.init(allocator);
+        errdefer owned.deinit();
+        const a = owned.allocator();
+        const id = try a.dupe(u8, extension.id);
+        const synthetic_path = try std.mem.concat(a, u8, &.{ "<native:", id, ">" });
+        const rows = try a.alloc(NativeCommandDescriptor, extension.commands.len);
+        for (rows, extension.commands) |*out, row| out.* = try copyNativeCommandRow(a, row);
+        return .{
+            .rows = rows,
+            .source_info = .{ .extension_id = id, .path = synthetic_path },
+            .memory = owned,
+        };
+    }
+
     /// Detach only between prompts; emits shutdown exactly once if active.
     /// After success, the host can release the extension context.
     pub fn detachNativeExtension(self: *AgentSession) !bool {
@@ -2176,6 +2280,38 @@ pub const AgentSession = struct {
         const extension = self.native_extension orelse return false;
         self.native_extension = null;
         extension.notify(.shutdown);
+        return true;
+    }
+
+    /// Transfer the borrowed context of the same installed lifecycle-only
+    /// native lease. Keep the old context valid until this returns and the
+    /// replacement valid until a later successful handoff or detach. No new
+    /// manifest, callback or grant is admitted. Do not reenter the session
+    /// from a lifecycle callback. Expected context is only a pointer check,
+    /// not authentication or protection against address reuse.
+    /// Returns false for the same context on this admitted lifecycle-only lease.
+    pub fn handoffNativeExtensionContext(self: *AgentSession, expected: ?*anyopaque, replacement: ?*anyopaque) !bool {
+        if (self.running) return error.AgentBusy;
+        try self.queue.requireIdleModes();
+        const old = self.native_extension orelse return error.NoNativeExtension;
+        // Lease admission already pairs every non-lifecycle interest with
+        // its exact callback. Do not transfer a shared context for any of them.
+        if (old.observe_prompt != null or old.observe_activity != null or
+            old.observe_session != null or old.observe_read_execution != null or
+            old.before_session_transition != null)
+            return error.NativeExtensionHandoffRequiresLifecycleOnly;
+        if (old.context != expected) return error.StaleNativeExtensionContext;
+        if (expected == replacement) return false;
+
+        var next = old;
+        next.context = replacement;
+        // Fence SDK reentry for both lifecycle notifications. Do not begin a
+        // turn: queueInput still requires the existing Inbox to be active.
+        self.running = true;
+        defer self.running = false;
+        old.notify(.shutdown);
+        self.native_extension = next;
+        next.notify(.session_start);
         return true;
     }
 
@@ -2477,6 +2613,15 @@ pub const AgentSession = struct {
     pub fn takeFrontPendingTextDraft(self: *AgentSession, allocator: Allocator, kind: QueueKind) !?[]u8 {
         if (self.running) return error.AgentBusy;
         return self.queue.takeFrontTextDraft(allocator, kind);
+    }
+
+    /// Use the preview revision for this lane of this same live session.
+    /// Pending changes in either lane can make it stale; a saturated
+    /// revision is unusable. This is not an owner or lifetime token.
+    /// A fresh empty lane returns null. Free any returned text with allocator.
+    pub fn takeFrontPendingTextDraftAtRevision(self: *AgentSession, allocator: Allocator, kind: QueueKind, reviewed_revision: u64) !?[]u8 {
+        if (self.running) return error.AgentBusy;
+        return self.queue.takeFrontTextDraftAtRevision(allocator, kind, reviewed_revision);
     }
 
     pub fn abort(self: *AgentSession) bool {
@@ -5758,6 +5903,101 @@ test "SDK takes only the idle plaintext head and refuses to bypass an attachment
     try t.expect(live.store.path == null);
 }
 
+test "SDK checked head take notifies once on commit and not on refusal or empty" {
+    const t = std.testing;
+    const a = t.allocator;
+    const CheckedHeadNoticeTrace = struct {
+        owner: *AgentSession,
+        expected_revision: u64,
+        notices: usize = 0,
+        failure: ?anyerror = null,
+
+        fn receive(raw: ?*anyopaque, snapshot: PendingQueueText) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw.?));
+            trace.notices += 1;
+            trace.verify(snapshot) catch |err| {
+                if (trace.failure == null) trace.failure = err;
+            };
+        }
+
+        fn verify(trace: *@This(), snapshot: PendingQueueText) !void {
+            try t.expectEqual(@as(usize, 1), trace.notices);
+            try t.expectEqual(@as(usize, 0), snapshot.steering.len);
+            try t.expectEqual(@as(usize, 2), snapshot.follow_up.len);
+            try t.expectEqualStrings("kept follow-up one", snapshot.follow_up[0]);
+            try t.expectEqualStrings("kept follow-up two", snapshot.follow_up[1]);
+
+            // This read locks the same Inbox and sees the committed removal.
+            const inventory = trace.owner.inspectPendingQueue(null).?;
+            try t.expectEqual(trace.expected_revision, inventory.revision);
+            try t.expectEqual(@as(usize, 0), inventory.steering.text_only);
+            try t.expectEqual(@as(usize, 2), inventory.follow_up.text_only);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var checked_head_copy: ?[]u8 = null;
+    defer if (checked_head_copy) |text_copy| a.free(text_copy);
+    {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "checked-head-notice-fixture" });
+        defer live.deinit();
+        try live.queue.push(.steer, "owned checked head", false);
+        try live.queue.push(.followUp, "kept follow-up one", false);
+        const earlier = try live.previewPendingLane(.steer, 1);
+        // A real mutation of the other lane invalidates the Inbox-wide review.
+        try live.queue.push(.followUp, "kept follow-up two", false);
+        const reviewed = try live.previewPendingLane(.steer, 1);
+        try t.expectEqual(@as(usize, 1), reviewed.count);
+        try t.expect(earlier.revision != reviewed.revision);
+        const queue_before = live.inspectPendingQueue(null).?;
+        const steering_mode = live.queueMode(.steer);
+        const follow_mode = live.queueMode(.followUp);
+        try t.expectEqual(reviewed.revision, queue_before.revision);
+        var trace: CheckedHeadNoticeTrace = .{ .owner = &live, .expected_revision = reviewed.revision + 1 };
+        try live.subscribePendingQueue(.{ .context = &trace, .receive = CheckedHeadNoticeTrace.receive });
+
+        var forbidden_copy = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const no_copy_allocator = forbidden_copy.allocator();
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, earlier.revision));
+        }
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, earlier.revision));
+        }
+        try t.expectError(error.StaleQueueRevision, live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, earlier.revision));
+        var copy_fault = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.OutOfMemory, live.takeFrontPendingTextDraftAtRevision(copy_fault.allocator(), .steer, reviewed.revision));
+        try t.expect(copy_fault.has_induced_failure);
+        try t.expectEqual(@as(usize, 0), trace.notices);
+        try t.expectEqualDeep(queue_before, live.inspectPendingQueue(null).?);
+
+        checked_head_copy = (try live.takeFrontPendingTextDraftAtRevision(a, .steer, reviewed.revision)) orelse return error.MissingCheckedHeadNoticeDraft;
+        if (trace.failure) |err| return err;
+        try t.expectEqual(@as(usize, 1), trace.notices);
+        const queue_after = live.inspectPendingQueue(null).?;
+        try t.expectEqual(reviewed.revision + 1, queue_after.revision);
+        try t.expectEqualDeep(queue_before.follow_up, queue_after.follow_up);
+        try t.expectEqual(steering_mode, live.queueMode(.steer));
+        try t.expectEqual(follow_mode, live.queueMode(.followUp));
+
+        const empty = try live.previewPendingLane(.steer, 1);
+        try t.expectEqual(@as(usize, 0), empty.count);
+        try t.expectEqual(queue_after.revision, empty.revision);
+        try t.expect(try live.takeFrontPendingTextDraftAtRevision(no_copy_allocator, .steer, empty.revision) == null);
+        try t.expect(!forbidden_copy.has_induced_failure);
+        try t.expectEqual(@as(usize, 1), trace.notices);
+        try t.expectEqualDeep(queue_after, live.inspectPendingQueue(null).?);
+        try t.expect(try live.unsubscribePendingQueue());
+        try t.expect(live.store.path == null and mock.index == 0);
+    }
+    try t.expectEqualStrings("owned checked head", checked_head_copy.?);
+}
+
 test "SDK queue inventory reports lane and attachment counts without taking drafts" {
     const t = std.testing;
     const Fixture = struct {
@@ -5891,6 +6131,90 @@ test "SDK pending lane kinds explain the idle attachment-head refusal without ta
     try t.expectEqual(@as(?QueueDraftKind, .text_with_attachments), other.kinds[0]);
     try t.expectEqual(@as(?QueueDraftKind, .text_only), while_running.kinds[0]);
     try t.expect(live.store.path == null and mock.index == 0);
+}
+
+test "SDK reviewed pending text take rejects stale and busy heads and returns independently owned text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const copy = blk: {
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "reviewed-head-fixture",
+            .allow_images = true,
+        });
+        defer live.deinit();
+        var forbidden = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const no_copy = forbidden.allocator();
+        const empty = try live.previewPendingLane(.steer, 1);
+        try t.expect(try live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, empty.revision) == null);
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try live.steer("first reviewed head");
+            try live.followUp("unchanged other lane");
+        }
+        const reviewed = try live.previewPendingLane(.steer, 1);
+        const old_head = (try live.takeFrontPendingTextDraft(a, .steer)) orelse return error.MissingOldReviewedHead;
+        defer a.free(old_head);
+        try t.expectEqualStrings("first reviewed head", old_head);
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try live.steer("owned replacement head");
+            try t.expect(!live.running and live.queue.busy());
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, reviewed.revision));
+        }
+        const replacement = try live.previewPendingLane(.steer, 1);
+        try t.expectEqualDeep(reviewed.kinds, replacement.kinds);
+        try t.expectEqual(reviewed.count, replacement.count);
+        try t.expectEqual(reviewed.revision + 2, replacement.revision);
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expect(!live.queue.busy());
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, reviewed.revision));
+            try t.expectError(error.AgentBusy, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, replacement.revision));
+        }
+        try t.expectError(error.StaleQueueRevision, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, reviewed.revision));
+        try t.expect(!forbidden.has_induced_failure);
+
+        const before = live.inspectPendingQueue(null).?;
+        var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.OutOfMemory, live.takeFrontPendingTextDraftAtRevision(failing.allocator(), .steer, replacement.revision));
+        try t.expect(failing.has_induced_failure);
+        try t.expectEqualDeep(before, live.inspectPendingQueue(null).?);
+        const owned = (try live.takeFrontPendingTextDraftAtRevision(a, .steer, replacement.revision)) orelse return error.MissingReplacementHead;
+        errdefer a.free(owned);
+        try t.expectEqualStrings("owned replacement head", owned);
+        const drained = try live.previewPendingLane(.steer, 1);
+        try t.expectEqual(replacement.revision + 1, drained.revision);
+        try t.expectEqual(@as(usize, 0), drained.count);
+        try t.expect(try live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, drained.revision) == null);
+
+        {
+            live.queue.begin(0);
+            defer live.queue.finish();
+            try live.queueInput(.steer, .{ .images = &.{"GIF89a0000"} });
+            try live.steer("not skipped");
+        }
+        const attached = try live.previewPendingLane(.steer, 2);
+        try t.expectEqual(@as(?QueueDraftKind, .attachment_only), attached.kinds[0]);
+        try t.expectEqual(@as(?QueueDraftKind, .text_only), attached.kinds[1]);
+        try t.expectError(error.PendingDraftHasAttachments, live.takeFrontPendingTextDraftAtRevision(no_copy, .steer, attached.revision));
+        try t.expectEqualDeep(attached, try live.previewPendingLane(.steer, 2));
+        try t.expect(!forbidden.has_induced_failure);
+        var remaining = try live.getQueue(a);
+        defer remaining.deinit();
+        try t.expectEqual(@as(usize, 1), remaining.follow_up.len);
+        try t.expectEqualStrings("unchanged other lane", remaining.follow_up[0]);
+        try t.expect(live.store.path == null and mock.index == 0);
+        break :blk owned;
+    };
+    defer a.free(copy);
+    try t.expectEqualStrings("owned replacement head", copy);
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK uses copied tier rates and reports opt-in retry facts" {
@@ -11029,6 +11353,278 @@ test "explicit native SDK lifecycle fires once per phase and owns its identity" 
     try t.expectEqual(@as(usize, 2), fixture.count);
 }
 
+test "SDK native command metadata owns raw registrations and disappears on detach" {
+    const t = std.testing;
+    const a = t.allocator;
+    const NativeCommandFixtureLifecycle = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+        id_intact: bool = true,
+
+        fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const fixture: *@This() = @ptrCast(@alignCast(raw.?));
+            fixture.id_intact = fixture.id_intact and std.mem.eql(u8, "native-commands-fixture", event.extension_id);
+            switch (event.kind) {
+                .session_start => fixture.starts += 1,
+                .shutdown => fixture.stops += 1,
+            }
+        }
+    };
+    const NativeCommandCaptureFaults = struct {
+        fn capture(allocator: Allocator, owner: *const AgentSession) !void {
+            var snapshot = try owner.getNativeExtensionCommands(allocator);
+            defer snapshot.deinit();
+            try t.expectEqual(@as(usize, 3), snapshot.rows.len);
+            try t.expect(snapshot.source_info != null);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var lifecycle: NativeCommandFixtureLifecycle = .{};
+    var caller_id = "native-commands-fixture".*;
+    var caller_name = "alpha".*;
+    var repeated_name = "alpha".*;
+    var caller_description = "last declaration".*;
+    var declarations = [_]NativeCommandDescriptor{
+        .{ .name = &caller_name, .description = "first declaration" },
+        .{ .name = "Raw:2" },
+        .{ .name = &repeated_name, .description = &caller_description },
+        .{ .name = "Alpha", .description = "" },
+    };
+    try t.expect(declarations[0].name.ptr != declarations[2].name.ptr);
+    const extension: NativeExtension = .{
+        .id = &caller_id,
+        .context = &lifecycle,
+        .manifest = "{\"version\":1,\"id\":\"native-commands-fixture\",\"capability\":\"lifecycle\"}",
+        .receive = NativeCommandFixtureLifecycle.receive,
+        .commands = &declarations,
+    };
+    var wrong = extension;
+    wrong.id = "wrong-lease";
+    try t.expectError(error.NativeExtensionNotAuthorized, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    wrong = extension;
+    wrong.manifest = "{\"version\":1,\"id\":\"native-commands-fixture\",\"capability\":\"lifecycle\",\"commands\":[]}";
+    try t.expectError(error.InvalidNativeExtensionManifest, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+
+    const long_name = [_]u8{'x'} ** 65;
+    for ([_][]const u8{ "", "/wrong", "with space", "bad\tname", &long_name }) |bad_name| {
+        const invalid = [_]NativeCommandDescriptor{.{ .name = bad_name }};
+        wrong = extension;
+        wrong.commands = &invalid;
+        try t.expectError(error.InvalidNativeCommandName, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    }
+    const too_many = [_]NativeCommandDescriptor{.{ .name = "same" }} ** 33;
+    wrong = extension;
+    wrong.commands = &too_many;
+    try t.expectError(error.NativeCommandDeclarationLimit, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    const long_description = [_]u8{'x'} ** 257;
+    for ([_][]const u8{ &long_description, "bad\x1bdescription" }) |bad_description| {
+        const malformed = [_]NativeCommandDescriptor{.{ .name = "valid", .description = bad_description }};
+        wrong.commands = &malformed;
+        try t.expectError(error.InvalidNativeCommandDescription, createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = wrong }));
+    }
+    try t.expectEqual(@as(usize, 0), lifecycle.starts);
+    try t.expectEqual(@as(usize, 0), lifecycle.stops);
+
+    var no_storage = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    {
+        var blank_lifecycle: NativeCommandFixtureLifecycle = .{};
+        var blank_extension = extension;
+        blank_extension.context = &blank_lifecycle;
+        blank_extension.commands = &.{};
+        var blank_owner = try createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = blank_extension });
+        defer blank_owner.deinit();
+        var blank_view = try blank_owner.getNativeExtensionCommands(no_storage.allocator());
+        defer blank_view.deinit();
+        try t.expect(blank_view.rows.len == 0 and blank_view.source_info == null);
+        try t.expectEqual(@as(usize, 1), blank_lifecycle.starts);
+    }
+    var retained_commands: NativeCommandSnapshot = .{};
+    defer retained_commands.deinit();
+    {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .native_extension = extension });
+        defer live.deinit();
+        try t.expectEqual(@as(usize, 1), lifecycle.starts);
+
+        @memset(caller_id[0..], 'x');
+        @memset(caller_name[0..], 'x');
+        @memset(repeated_name[0..], 'x');
+        @memset(caller_description[0..], 'x');
+        declarations[1] = .{ .name = "not the originally registered row" };
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expectError(error.AgentBusy, live.getNativeExtensionCommands(no_storage.allocator()));
+        }
+        const live_owner: *const AgentSession = &live;
+        try t.checkAllAllocationFailures(a, NativeCommandCaptureFaults.capture, .{live_owner});
+        retained_commands = try live.getNativeExtensionCommands(a);
+        try t.expect(try live.detachNativeExtension());
+        try t.expect(!try live.detachNativeExtension());
+        var detached_view = try live.getNativeExtensionCommands(no_storage.allocator());
+        defer detached_view.deinit();
+        try t.expect(detached_view.rows.len == 0 and detached_view.source_info == null);
+        try t.expect(live.store.path == null);
+    }
+    try t.expect(!no_storage.has_induced_failure);
+    try t.expect(lifecycle.id_intact);
+    try t.expectEqual(@as(usize, 1), lifecycle.starts);
+    try t.expectEqual(@as(usize, 1), lifecycle.stops);
+    try t.expectEqual(@as(usize, 0), mock.index);
+
+    try t.expectEqual(@as(usize, 3), retained_commands.rows.len);
+    try t.expectEqualStrings("alpha", retained_commands.rows[0].name);
+    try t.expectEqualStrings("last declaration", retained_commands.rows[0].description.?);
+    try t.expectEqualStrings("Raw:2", retained_commands.rows[1].name);
+    try t.expect(retained_commands.rows[1].description == null);
+    try t.expectEqualStrings("Alpha", retained_commands.rows[2].name);
+    try t.expectEqualStrings("", retained_commands.rows[2].description.?);
+    const provenance = retained_commands.source_info orelse return error.MissingNativeCommandSource;
+    try t.expectEqualStrings("native-commands-fixture", provenance.extension_id);
+    try t.expectEqualStrings("<native:native-commands-fixture>", provenance.path);
+    try t.expectEqualStrings("native", NativeCommandSourceInfo.source);
+    try t.expectEqualStrings("temporary", NativeCommandSourceInfo.scope);
+    try t.expectEqualStrings("top-level", NativeCommandSourceInfo.origin);
+}
+
+test "SDK lifecycle handoff retains inert command metadata and refuses callback reads" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Tape = struct {
+        const Self = @This();
+        const Owner = enum { previous, replacement };
+        const Mark = struct {
+            owner: Owner,
+            phase: @FieldType(NativeLifecycleEvent, "kind"),
+        };
+        marks: [4]Mark = undefined,
+        count: usize = 0,
+        exact: bool = true,
+
+        const Receiver = struct {
+            side: Owner,
+            tape: *Self,
+            refused_allocator: Allocator,
+            during_handoff: ?*const AgentSession = null,
+            attempted: usize = 0,
+            busy_reads: usize = 0,
+
+            fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (self.tape.count == self.tape.marks.len or !std.mem.eql(u8, event.extension_id, "metadata-handoff.fixture")) {
+                    self.tape.exact = false;
+                    return;
+                }
+                self.tape.marks[self.tape.count] = .{ .owner = self.side, .phase = event.kind };
+                self.tape.count += 1;
+                // Only the two real handoff callbacks may probe the same
+                // live owner. The constructor and detach only record phases.
+                const live = self.during_handoff orelse return;
+                self.attempted += 1;
+                if (live.getNativeExtensionCommands(self.refused_allocator)) |unexpected| {
+                    var snapshot = unexpected;
+                    snapshot.deinit();
+                } else |err| {
+                    if (err == error.AgentBusy) self.busy_reads += 1;
+                }
+            }
+        };
+
+        fn expectMetadata(snapshot: *const NativeCommandSnapshot) !void {
+            try t.expectEqual(@as(usize, 2), snapshot.rows.len);
+            try t.expectEqualStrings("alpha.fixture", snapshot.rows[0].name);
+            try t.expectEqualStrings("First owned description", snapshot.rows[0].description orelse return error.MissingFixtureDescription);
+            try t.expectEqualStrings("beta.fixture", snapshot.rows[1].name);
+            try t.expect(snapshot.rows[1].description == null);
+            const provenance = snapshot.source_info orelse return error.MissingFixtureProvenance;
+            try t.expectEqualStrings("metadata-handoff.fixture", provenance.extension_id);
+            try t.expectEqualStrings("<native:metadata-handoff.fixture>", provenance.path);
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var refuse_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var tape: Tape = .{};
+    var previous: Tape.Receiver = .{ .side = .previous, .tape = &tape, .refused_allocator = refuse_allocation.allocator() };
+    var replacement: Tape.Receiver = .{ .side = .replacement, .tape = &tape, .refused_allocator = refuse_allocation.allocator() };
+    var old_snapshot: NativeCommandSnapshot = .{};
+    defer old_snapshot.deinit();
+    var new_snapshot: NativeCommandSnapshot = .{};
+    defer new_snapshot.deinit();
+
+    {
+        var original_name = "alpha.fixture".*;
+        var original_description = "First owned description".*;
+        const declarations = [_]NativeCommandDescriptor{
+            .{ .name = &original_name, .description = &original_description },
+            .{ .name = "beta.fixture" },
+        };
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "owned-metadata-handoff",
+            .native_extension = .{
+                .id = "metadata-handoff.fixture",
+                .manifest = "{\"id\":\"metadata-handoff.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
+                .context = &previous,
+                .receive = Tape.Receiver.receive,
+                .commands = &declarations,
+            },
+        });
+        defer live.deinit();
+
+        try t.expectEqual(@as(usize, 1), tape.count);
+        @memset(original_name[0..], 'x');
+        @memset(original_description[0..], 'x');
+        old_snapshot = try live.getNativeExtensionCommands(a);
+        try Tape.expectMetadata(&old_snapshot);
+
+        const registered_rows = (live.native_extension orelse return error.MissingFixtureLease).commands;
+        previous.during_handoff = &live;
+        replacement.during_handoff = &live;
+        {
+            defer {
+                previous.during_handoff = null;
+                replacement.during_handoff = null;
+            }
+            try t.expect(try live.handoffNativeExtensionContext(&previous, &replacement));
+        }
+        try t.expectEqual(@as(usize, 3), tape.count);
+        try t.expectEqual(@as(usize, 1), previous.attempted);
+        try t.expectEqual(@as(usize, 1), previous.busy_reads);
+        try t.expectEqual(@as(usize, 1), replacement.attempted);
+        try t.expectEqual(@as(usize, 1), replacement.busy_reads);
+        try t.expect(!refuse_allocation.has_induced_failure);
+
+        const live_lease = live.native_extension orelse return error.MissingFixtureLease;
+        try t.expect(live_lease.context == @as(?*anyopaque, &replacement));
+        try t.expect(live_lease.commands.ptr == registered_rows.ptr);
+        new_snapshot = try live.getNativeExtensionCommands(a);
+        try Tape.expectMetadata(&new_snapshot);
+        try t.expect(old_snapshot.rows.ptr != new_snapshot.rows.ptr);
+
+        try t.expect(try live.detachNativeExtension());
+        try t.expect(!try live.detachNativeExtension());
+        var detached = try live.getNativeExtensionCommands(refuse_allocation.allocator());
+        defer detached.deinit();
+        try t.expect(detached.rows.len == 0 and detached.source_info == null and detached.memory == null);
+        try t.expect(!refuse_allocation.has_induced_failure);
+        try t.expect(live.store.path == null and live.pending() == 0 and mock.index == 0);
+    }
+
+    try t.expect(tape.exact);
+    try t.expectEqual(@as(usize, 4), tape.count);
+    try t.expectEqualDeep([_]Tape.Mark{
+        .{ .owner = .previous, .phase = .session_start },
+        .{ .owner = .previous, .phase = .shutdown },
+        .{ .owner = .replacement, .phase = .session_start },
+        .{ .owner = .replacement, .phase = .shutdown },
+    }, tape.marks);
+    try Tape.expectMetadata(&old_snapshot);
+    try Tape.expectMetadata(&new_snapshot);
+}
+
 test "native SDK manifests are inert bounded data and rejected before lifecycle" {
     const t = std.testing;
     var fixture: NativeLifecycleFixture = .{};
@@ -11046,6 +11642,228 @@ test "native SDK manifests are inert bounded data and rejected before lifecycle"
     var muted = try createAgentSession(t.allocator, t.io, defaults);
     muted.deinit();
     try t.expectEqual(@as(usize, 0), fixture.count);
+}
+
+test "SDK native lifecycle hands off one admitted context with guarded shutdown and start" {
+    const t = std.testing;
+    const a = t.allocator;
+    const HandoffTape = struct {
+        const Tape = @This();
+        const Owner = enum { previous, replacement };
+        const Mark = struct {
+            owner: Owner,
+            phase: @FieldType(NativeLifecycleEvent, "kind"),
+        };
+        marks: [4]Mark = undefined,
+        count: usize = 0,
+        exact: bool = true,
+
+        const Receiver = struct {
+            owner: Owner,
+            tape: *Tape,
+            during_handoff: ?*AgentSession = null,
+            checked: usize = 0,
+            refused: bool = false,
+
+            fn busy(result: anyerror!bool) bool {
+                return if (result) |_| false else |err| err == error.AgentBusy;
+            }
+
+            fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (self.tape.count == self.tape.marks.len or
+                    !std.mem.eql(u8, event.extension_id, "lease.fixture"))
+                {
+                    self.tape.exact = false;
+                    return;
+                }
+                self.tape.marks[self.tape.count] = .{ .owner = self.owner, .phase = event.kind };
+                self.tape.count += 1;
+                const live = self.during_handoff orelse return;
+                self.checked += 1;
+                const detach_blocked = busy(live.detachNativeExtension());
+                const handoff_blocked = busy(live.handoffNativeExtensionContext(self, null));
+                const enqueue_blocked = if (live.steer("unadmitted fixture draft")) |_|
+                    false
+                else |err|
+                    err == error.TurnAlreadyFinished;
+                var prompt = live.promptInputWithOutcome(.{ .text = "must not enter" }, null);
+                defer prompt.deinit(live.gpa);
+                const turn_blocked = switch (prompt) {
+                    .not_started => |err| err == error.AgentBusy,
+                    else => false,
+                };
+                self.refused = detach_blocked and handoff_blocked and enqueue_blocked and turn_blocked;
+            }
+        };
+    };
+
+    var tape: HandoffTape = .{};
+    var previous: HandoffTape.Receiver = .{ .owner = .previous, .tape = &tape };
+    var replacement: HandoffTape.Receiver = .{ .owner = .replacement, .tape = &tape };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var failures = t.FailingAllocator.init(a, .{});
+    var live = try createAgentSession(failures.allocator(), t.io, .{
+        .client = mock.client(),
+        .id = "same-lifecycle-owner",
+        .native_extension = .{
+            .id = "lease.fixture",
+            .manifest = "{\"id\":\"lease.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
+            .context = &previous,
+            .receive = HandoffTape.Receiver.receive,
+        },
+    });
+    defer live.deinit();
+
+    const existing_id = live.native_extension.?.id.ptr;
+    try t.expectEqual(@as(usize, 1), tape.count);
+    try t.expectError(error.StaleNativeExtensionContext, live.handoffNativeExtensionContext(&replacement, null));
+    try t.expect(!(try live.handoffNativeExtensionContext(&previous, &previous)));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.handoffNativeExtensionContext(&previous, &replacement));
+    }
+    {
+        live.queue.begin(0);
+        defer live.queue.finish();
+        try t.expectError(error.AgentBusy, live.handoffNativeExtensionContext(&previous, &replacement));
+    }
+    try live.queue.push(.followUp, "fictional retained draft", false);
+    const pending = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.handoffNativeExtensionContext(&previous, &replacement));
+    try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+    try t.expectEqual(@as(usize, 1), tape.count);
+    try live.clearQueue();
+    const empty = live.inspectPendingQueue(null).?;
+
+    previous.during_handoff = &live;
+    replacement.during_handoff = &live;
+    {
+        const reset_fail_index = failures.fail_index;
+        failures.fail_index = failures.alloc_index;
+        defer failures.fail_index = reset_fail_index;
+        try t.expect(try live.handoffNativeExtensionContext(&previous, &replacement));
+    }
+    previous.during_handoff = null;
+    replacement.during_handoff = null;
+
+    try t.expectEqual(@as(usize, 1), previous.checked);
+    try t.expectEqual(@as(usize, 1), replacement.checked);
+    try t.expect(previous.refused and replacement.refused);
+    try t.expect(live.native_extension.?.id.ptr == existing_id);
+    try t.expect(live.native_extension.?.context == @as(?*anyopaque, &replacement));
+    try t.expectEqualDeep(empty, live.inspectPendingQueue(null).?);
+    try t.expect(!live.running and !live.queue.busy());
+
+    try t.expect(try live.detachNativeExtension());
+    try t.expect(!(try live.detachNativeExtension()));
+    try t.expectError(error.NoNativeExtension, live.handoffNativeExtensionContext(&replacement, &previous));
+    try t.expect(tape.exact);
+    try t.expectEqual(@as(usize, 4), tape.count);
+    try t.expectEqualDeep([_]HandoffTape.Mark{
+        .{ .owner = .previous, .phase = .session_start },
+        .{ .owner = .previous, .phase = .shutdown },
+        .{ .owner = .replacement, .phase = .session_start },
+        .{ .owner = .replacement, .phase = .shutdown },
+    }, tape.marks);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK native context handoff refuses every admitted non-lifecycle interest without changing its owner" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ExtraInterest = enum { prompt_outcome, prompt_activity, session_transition, read_execution, session_preflight };
+    const HandoffInterestWitness = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+        other_calls: usize = 0,
+
+        fn lifecycle(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const witness: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .session_start => witness.starts += 1,
+                .shutdown => witness.stops += 1,
+            }
+        }
+
+        fn promptOutcome(raw: ?*anyopaque, _: NativePromptOutcome) void {
+            countOther(raw);
+        }
+
+        fn promptActivity(raw: ?*anyopaque, _: NativePromptActivity) void {
+            countOther(raw);
+        }
+
+        fn sessionTransition(raw: ?*anyopaque, _: NativeSessionChange) void {
+            countOther(raw);
+        }
+
+        fn readExecution(raw: ?*anyopaque, _: NativeReadExecution) void {
+            countOther(raw);
+        }
+
+        fn preflight(raw: ?*anyopaque, _: NativeSessionOperation) NativeSessionDecision {
+            countOther(raw);
+            return .permit;
+        }
+
+        fn countOther(raw: ?*anyopaque) void {
+            const witness: *@This() = @ptrCast(@alignCast(raw.?));
+            witness.other_calls += 1;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    for ([_]ExtraInterest{ .prompt_outcome, .prompt_activity, .session_transition, .read_execution, .session_preflight }) |interest| {
+        const manifest: []const u8 = switch (interest) {
+            .prompt_outcome => "{\"id\":\"handoff-extra.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}",
+            .prompt_activity => "{\"id\":\"handoff-extra.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-activity\"}",
+            .session_transition => "{\"id\":\"handoff-extra.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .read_execution => "{\"id\":\"handoff-extra.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+            .session_preflight => "{\"id\":\"handoff-extra.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\"]}",
+        };
+        var previous: HandoffInterestWitness = .{};
+        var replacement: HandoffInterestWitness = .{};
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "same-extra-interest-owner",
+            .native_extension = .{
+                .id = "handoff-extra.fixture",
+                .manifest = manifest,
+                .context = &previous,
+                .receive = HandoffInterestWitness.lifecycle,
+                .observe_prompt = if (interest == .prompt_outcome or interest == .prompt_activity) HandoffInterestWitness.promptOutcome else null,
+                .observe_activity = if (interest == .prompt_activity) HandoffInterestWitness.promptActivity else null,
+                .observe_session = if (interest == .session_transition) HandoffInterestWitness.sessionTransition else null,
+                .observe_read_execution = if (interest == .read_execution) HandoffInterestWitness.readExecution else null,
+                .before_session_transition = if (interest == .session_preflight) HandoffInterestWitness.preflight else null,
+            },
+        });
+        defer live.deinit();
+
+        const initial = live.native_extension.?;
+        const pending = live.inspectPendingQueue(null).?;
+        try t.expectEqualDeep(HandoffInterestWitness{ .starts = 1 }, previous);
+        try t.expectError(error.NativeExtensionHandoffRequiresLifecycleOnly, live.handoffNativeExtensionContext(&previous, &replacement));
+        try t.expectError(error.NativeExtensionHandoffRequiresLifecycleOnly, live.handoffNativeExtensionContext(&previous, &previous));
+        const unchanged = live.native_extension.?;
+        try t.expect(unchanged.context == @as(?*anyopaque, &previous) and unchanged.id.ptr == initial.id.ptr);
+        try t.expect(unchanged.receive == initial.receive and unchanged.observe_prompt == initial.observe_prompt and
+            unchanged.observe_activity == initial.observe_activity and unchanged.observe_session == initial.observe_session and
+            unchanged.observe_read_execution == initial.observe_read_execution and unchanged.before_session_transition == initial.before_session_transition);
+        try t.expectEqualDeep(HandoffInterestWitness{ .starts = 1 }, previous);
+        try t.expectEqualDeep(HandoffInterestWitness{}, replacement);
+        try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+        try t.expect(!live.running and !live.queue.busy() and live.store.path == null);
+
+        try t.expect(try live.detachNativeExtension());
+        try t.expectEqualDeep(HandoffInterestWitness{ .starts = 1, .stops = 1 }, previous);
+        try t.expectEqualDeep(HandoffInterestWitness{}, replacement);
+    }
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK distinguishes prompt completion, cap, cancellation and refusal without widening the run" {
