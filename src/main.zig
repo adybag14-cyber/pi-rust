@@ -1294,7 +1294,10 @@ fn start(init: std.process.Init) !void {
                 .transcript_scrollbar = settings.transcript_scrollbar,
                 .transcript_wheel = settings.transcript_wheel,
                 .transcript_wheel_accelerate = !local_mac_terminal,
-                .collapse_changelog = settings.collapse_changelog,
+                .collapse_changelog = presentation.collapseChangelog(
+                    settings.collapse_changelog,
+                    local_fullscreen_terminal and screen_open and paste_enabled and !trust_project,
+                ),
                 .terminal_clipboard = terminal_clipboard,
                 .local_fullscreen = local_fullscreen_terminal,
                 .local_transcript_viewport = local_fullscreen_terminal and screen_open and paste_enabled,

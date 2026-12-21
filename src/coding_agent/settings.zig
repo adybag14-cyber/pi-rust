@@ -160,6 +160,7 @@ pub const FullscreenExitOutput = enum { unchanged, transcript, @"resume-hint" };
 
 const default_autocomplete_limit: usize = 4;
 const default_terminal_progress = false;
+const default_collapse_changelog = false;
 
 fn parseAutocompleteLimit(value: Value) error{InvalidAutocompleteSize}!usize {
     const bounded: usize = switch (value) {
@@ -184,6 +185,10 @@ fn parseTerminalProgress(value: Value) ?bool {
     return if (value == .bool) value.bool else null;
 }
 
+fn parseCollapseChangelog(value: Value) ?bool {
+    return if (value == .bool) value.bool else null;
+}
+
 /// Reloadable local presentation only. Never carries a provider, a path,
 /// terminal clipboard/image permission, tools or an endpoint.
 pub const LocalPresentation = struct {
@@ -201,6 +206,7 @@ pub const LocalPresentation = struct {
     // A present malformed exit preference holds the last good owner choice.
     fullscreen_exit_output: ?FullscreenExitOutput = .unchanged,
     terminal_progress: ?bool = default_terminal_progress,
+    collapse_changelog: ?bool = default_collapse_changelog,
 
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
@@ -212,6 +218,7 @@ pub const LocalPresentation = struct {
             .code_block_indent = s.markdown_code_indent,
             .fullscreen_exit_output = s.fullscreen_exit_output,
             .terminal_progress = s.terminal_progress,
+            .collapse_changelog = s.collapse_changelog,
         };
     }
 
@@ -240,8 +247,16 @@ pub const LocalPresentation = struct {
         return self.terminal_progress orelse startup_enabled;
     }
 
+    /// Only the owner preference for the next admitted local /changelog.
+    /// Everywhere else retains the startup renderer choice.
+    pub fn collapseChangelog(self: LocalPresentation, startup: bool, owner_reload_allowed: bool) bool {
+        if (!owner_reload_allowed) return startup;
+        return self.collapse_changelog orelse startup;
+    }
+
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
         var out = self;
+        if (obj.get("collapseChangelog")) |value| out.collapse_changelog = parseCollapseChangelog(value);
         if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
         if (obj.get("fullscreenExitOutput")) |value| {
             out.fullscreen_exit_output = if (value == .string)
@@ -287,11 +302,13 @@ pub const LocalPresentation = struct {
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
         const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
         const last_good_progress = self.terminal_progress orelse default_terminal_progress;
+        const last_good_changelog = self.collapse_changelog orelse default_collapse_changelog;
         self.* = staged;
         if (self.output_pad == null) self.output_pad = last_good_pad;
         if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
         if (self.terminal_progress == null) self.terminal_progress = last_good_progress;
+        if (self.collapse_changelog == null) self.collapse_changelog = last_good_changelog;
     }
 
     /// Stage the exact owner-selected user profile only. A malformed or
@@ -475,7 +492,7 @@ pub const Settings = struct {
     transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
     draft_copy_on_select: bool = false,
     terminal_clear_on_shrink: ?bool = null,
-    collapse_changelog: bool = false,
+    collapse_changelog: bool = default_collapse_changelog,
     autocomplete_max_visible: usize = default_autocomplete_limit,
     project_autocomplete_max_visible: ?usize = null,
     editor_padding_x: usize = 0,
@@ -652,8 +669,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
             s.draft_copy_on_select = value.bool;
         }
         if (obj.get("collapseChangelog")) |value| {
-            if (value != .bool) return error.InvalidCollapseChangelog;
-            s.collapse_changelog = value.bool;
+            s.collapse_changelog = parseCollapseChangelog(value) orelse return error.InvalidCollapseChangelog;
         }
     }
     if (profile_deadline) if (obj.get("notices")) |value| {
@@ -1103,6 +1119,59 @@ test "later terminal progress changes only a startup enabled owned fullscreen tu
     try t.expect(!on.laterTurnProgress(false, false));
     try t.expect(off.laterTurnProgress(true, false));
     try t.expect(!off.laterTurnProgress(false, false));
+}
+
+test "local changelog reload stages owner booleans and retains the last good value" {
+    const t = std.testing;
+    var committed = LocalPresentation.fromStartup(.{});
+    try t.expect(!committed.collapseChangelog(false, true));
+
+    const scenarios = [_]struct {
+        document: []const u8,
+        staged: ?bool,
+        after: bool,
+    }{
+        .{ .document = "{\"collapseChangelog\":true}", .staged = true, .after = true },
+        .{ .document = "{\"collapseChangelog\":\"false\"}", .staged = null, .after = true },
+        .{ .document = "{\"collapseChangelog\":0}", .staged = null, .after = true },
+        .{ .document = "{\"collapseChangelog\":null}", .staged = null, .after = true },
+        .{ .document = "{\"collapseChangelog\":false}", .staged = false, .after = false },
+        .{ .document = "{\"collapseChangelog\":[]}", .staged = null, .after = false },
+        .{ .document = "{\"collapseChangelog\":true}", .staged = true, .after = true },
+        .{ .document = "{}", .staged = false, .after = false },
+    };
+    for (scenarios) |scenario| {
+        const before = committed.collapseChangelog(false, true);
+        const parsed = try std.json.parseFromSlice(Value, t.allocator, scenario.document, .{});
+        defer parsed.deinit();
+        const staged = try (LocalPresentation{}).merged(parsed.value.object);
+        try t.expectEqual(scenario.staged, staged.collapse_changelog);
+        try t.expectEqual(before, committed.collapseChangelog(false, true));
+        committed.commit(staged);
+        try t.expectEqual(scenario.after, committed.collapseChangelog(false, true));
+        try t.expect(!committed.collapseChangelog(false, false));
+    }
+}
+
+test "changelog reload cannot change unowned or trusted startup choices" {
+    const t = std.testing;
+    var startup: Settings = .{};
+    defer startup.deinit(t.allocator);
+    try t.expect(!startup.collapse_changelog);
+    try t.expectError(error.InvalidCollapseChangelog, layer(t.allocator, &startup, "{\"collapseChangelog\":1}"));
+    try layer(t.allocator, &startup, "{\"collapseChangelog\":true}");
+    try layerScoped(t.allocator, &startup, "{\"collapseChangelog\":false}", false);
+    try t.expect(startup.collapse_changelog);
+
+    var owner = LocalPresentation.fromStartup(startup);
+    try t.expect(owner.collapseChangelog(startup.collapse_changelog, true));
+    owner.commit(.{ .collapse_changelog = false });
+    try t.expect(!owner.collapseChangelog(startup.collapse_changelog, true));
+    try t.expect(owner.collapseChangelog(startup.collapse_changelog, false));
+    const collapsed: LocalPresentation = .{ .collapse_changelog = true };
+    try t.expect(!collapsed.collapseChangelog(false, false));
+    const malformed: LocalPresentation = .{ .collapse_changelog = null };
+    try t.expect(malformed.collapseChangelog(startup.collapse_changelog, true));
 }
 
 test "local presentation reload stages only approved scalar settings" {

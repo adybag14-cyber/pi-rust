@@ -47,6 +47,7 @@ pub const cases = .{
     .{ "test_transcript_prompt_and_search_aliases_keep_the_active_selection", transcriptPromptSearch },
     .{ "test_fullscreen_exit_output_is_explicit_bounded_and_active_only", exitOutput },
     .{ "test_local_fullscreen_exit_reload_uses_last_good_owner_choice_and_keeps_trusted_startup", reloadFullscreenExitOutput },
+    .{ "test_posix_fullscreen_changelog_reload_keeps_owner_commit_and_trusted_startup", reloadCollapseChangelog },
     .{ "test_fullscreen_ctrl_c_discards_stalled_stream_and_restores_input", cancelStream },
     .{ "test_fullscreen_rebound_interrupt_cancels_only_the_current_model_wait", interruptAlias },
     .{ "test_fullscreen_explicit_escape_interrupt_requires_a_complete_key_report", interruptEscape },
@@ -3135,6 +3136,202 @@ fn reloadTerminalProgress(ctx: *Case) !void {
         .{ .keys = "observe the startup veto\r", .marker = veto_later, .padded = true },
     });
     try std.testing.expectEqualStrings(veto_on, try ctx.read(profile));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn reloadCollapseChangelog(ctx: *Case) !void {
+    // Use an actual raw prompt boundary and wire lines. ConPTY's display
+    // deltas need not reproduce repeated literal frames or screen controls.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const profile = "agent/settings.json";
+    const off = "{\"collapseChangelog\":false,\"outputPad\":0}";
+    const on = "{\"collapseChangelog\":true,\"outputPad\":0}";
+    const malformed = "{\"collapseChangelog\":\"false\",\"outputPad\":1}";
+    const trusted_on = "{\"collapseChangelog\":true,\"outputPad\":1}";
+    const owner_archive = "owner-changelog-reload.jsonl";
+    const trusted_archive = "trusted-changelog-reload.jsonl";
+    const wrote_on = "C73-OWNER-WROTE-ON";
+    const wrote_bad = "C73-OWNER-WROTE-MALFORMED";
+    const committed_bad = "C73-OWNER-COMMITTED-MALFORMED";
+    const wrote_off = "C73-OWNER-WROTE-OFF";
+    const wrote_trusted = "C73-TRUSTED-WROTE-ON";
+    const committed_trusted = "C73-TRUSTED-COMMITTED-ON";
+
+    const Witness = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const status = " session entries";
+        const prompt = "> ";
+        const expanded_heading = "pi-zig changelog (summary):";
+        const compact_heading = "pi-zig releases:";
+        const compact_line = compact_heading ++ " Unreleased (parity work), 0.2.0 (native client), 0.1.0 (initial agent).";
+        const Expected = union(enum) {
+            expanded,
+            compact,
+            receipt: []const u8,
+            reply: struct { marker: []const u8, padded: bool },
+        };
+        const Step = struct { keys: []const u8, expected: Expected };
+
+        fn reply(c: *Case, marker: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .content = marker }, .{}));
+        }
+
+        fn writeProfile(c: *Case, id: []const u8, document: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = document } },
+            } }, .{}));
+        }
+
+        fn beforeStatus(remaining: *[]const u8) ![]const u8 {
+            const at = std.mem.indexOf(u8, remaining.*, status) orelse return error.MissingFixture;
+            const prior = remaining.*[0..at];
+            remaining.* = remaining.*[at + status.len ..];
+            return prior;
+        }
+
+        fn afterPrompt(frame: []const u8) ![]const u8 {
+            const at = std.mem.indexOf(u8, frame, prompt) orelse return error.MissingFixture;
+            try noChangelog(frame[0..at]);
+            return frame[at + prompt.len ..];
+        }
+
+        fn noChangelog(frame: []const u8) !void {
+            try Case.absent(frame, expanded_heading);
+            try Case.absent(frame, compact_heading);
+        }
+
+        fn expandedWire(comptime eol: []const u8) []const u8 {
+            return expanded_heading ++ eol ++
+                "  Unreleased - branch labels, Pi exchange, context estimates, streaming, RPC, native SDK" ++ eol ++
+                "  0.2.0 - multiple providers, 7 tools, sessions, skills and modes" ++ eol ++
+                "  0.1.0 — minimal agent loop" ++ eol;
+        }
+
+        fn completeWire(frame: []const u8, lf: []const u8, crlf: []const u8) !void {
+            if (std.mem.indexOf(u8, frame, lf) == null and std.mem.indexOf(u8, frame, crlf) == null)
+                return error.MissingCompleteChangelogFrame;
+        }
+
+        fn checkFrame(frame: []const u8, expected: Expected) !void {
+            switch (expected) {
+                .expanded => {
+                    try completeWire(frame, expandedWire("\n"), expandedWire("\r\n"));
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame, expanded_heading));
+                    try Case.absent(frame, compact_heading);
+                },
+                .compact => {
+                    try completeWire(frame, compact_line ++ "\n", compact_line ++ "\r\n");
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame, compact_heading));
+                    try Case.absent(frame, expanded_heading);
+                },
+                .receipt => |marker| {
+                    try noChangelog(frame);
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame, marker));
+                },
+                .reply => |item| {
+                    try noChangelog(frame);
+                    const at = std.mem.indexOf(u8, frame, item.marker) orelse return error.MissingFixture;
+                    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame, item.marker));
+                    try std.testing.expectEqual(item.padded, at > 0 and frame[at - 1] == ' ');
+                    const rest = frame[at + item.marker.len ..];
+                    try std.testing.expect(if (item.padded)
+                        std.mem.startsWith(u8, rest, " \n") or std.mem.startsWith(u8, rest, " \r\n")
+                    else
+                        std.mem.startsWith(u8, rest, "\n") or std.mem.startsWith(u8, rest, "\r\n"));
+                },
+            }
+        }
+
+        fn drive(c: *Case, archive: []const u8, trusted: bool, comptime steps: []const Step) !void {
+            var stages: [steps.len + 1]Stage = undefined;
+            for (steps, 0..) |step, i| stages[i] = .{
+                .wait_for = if (i == 0) .initial else .prompt,
+                .keys = step.keys,
+            };
+            stages[steps.len] = .{ .wait_for = .prompt, .keys = "/quit\r" };
+            const output = try checkTerm(try terminal.run(c, .{
+                .session = archive,
+                .flags = if (trusted) &.{ "--approve", "--tools", "write" } else &.{ "--tools", "write" },
+                .timeout_ms = 19000,
+                .stages = &stages,
+            }));
+
+            // Stock gates require a fresh status, actual raw mode and a full
+            // prompt before writing each key sequence. The next status bounds
+            // the completed command so an earlier identical title cannot pass.
+            var remaining = output;
+            const opening = try beforeStatus(&remaining);
+            try noChangelog(opening);
+            try Case.contains(opening, "\x1b[?1049h");
+            try Case.contains(opening, "\x1b[?2004h");
+            for (steps) |step| try checkFrame(try afterPrompt(try beforeStatus(&remaining)), step.expected);
+            try Case.absent(remaining, status);
+            const closing = try afterPrompt(remaining);
+            try noChangelog(closing);
+            const screen_off = "\x1b[?1049l";
+            const paste_off = "\x1b[?2004l";
+            const left_screen = std.mem.indexOf(u8, closing, screen_off) orelse return error.ScreenNotRestored;
+            const left_paste = std.mem.indexOf(u8, closing, paste_off) orelse return error.PasteNotRestored;
+            try std.testing.expect(left_screen < left_paste);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, screen_off));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, paste_off));
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, off);
+    try ctx.answersValue([_]Case.Json{
+        try Witness.writeProfile(ctx, "changelog-owner-on", on),
+        try Witness.reply(ctx, wrote_on),
+        try Witness.writeProfile(ctx, "changelog-owner-malformed", malformed),
+        try Witness.reply(ctx, wrote_bad),
+        try Witness.reply(ctx, committed_bad),
+        try Witness.writeProfile(ctx, "changelog-owner-off", off),
+        try Witness.reply(ctx, wrote_off),
+    });
+    try Witness.drive(ctx, owner_archive, false, &.{
+        .{ .keys = "/trust\r", .expected = .{ .receipt = "Project resources: ignored." } },
+        .{ .keys = "/changelog\r", .expected = .expanded },
+        .{ .keys = "write valid owner changelog true\r", .expected = .{ .reply = .{ .marker = wrote_on, .padded = false } } },
+        .{ .keys = "/changelog\r", .expected = .expanded },
+        .{ .keys = "/reload\r", .expected = .{ .receipt = "Reloaded:" } },
+        .{ .keys = "/changelog\r", .expected = .compact },
+        .{ .keys = "write malformed owner changelog field\r", .expected = .{ .reply = .{ .marker = wrote_bad, .padded = false } } },
+        .{ .keys = "/reload\r", .expected = .{ .receipt = "Reloaded:" } },
+        .{ .keys = "/changelog\r", .expected = .compact },
+        // Padding changed only in the malformed document. This later raw
+        // reply proves that document committed, not just that a tool replied.
+        .{ .keys = "observe malformed document commit\r", .expected = .{ .reply = .{ .marker = committed_bad, .padded = true } } },
+        .{ .keys = "write valid owner changelog false\r", .expected = .{ .reply = .{ .marker = wrote_off, .padded = true } } },
+        .{ .keys = "/reload\r", .expected = .{ .receipt = "Reloaded:" } },
+        .{ .keys = "/changelog\r", .expected = .expanded },
+    });
+    try ctx.expectUsers(owner_archive, &.{
+        "write valid owner changelog true",
+        "write malformed owner changelog field",
+        "observe malformed document commit",
+        "write valid owner changelog false",
+    });
+    try std.testing.expectEqualStrings(off, try ctx.read(profile));
+    const owner_after = try ctx.read(owner_archive);
+
+    try ctx.answersValue([_]Case.Json{
+        try Witness.writeProfile(ctx, "changelog-trusted-on", trusted_on),
+        try Witness.reply(ctx, wrote_trusted),
+        try Witness.reply(ctx, committed_trusted),
+    });
+    try Witness.drive(ctx, trusted_archive, true, &.{
+        .{ .keys = "/trust\r", .expected = .{ .receipt = "Project resources: approved for this run." } },
+        .{ .keys = "/changelog\r", .expected = .expanded },
+        .{ .keys = "write valid trusted-arm owner change\r", .expected = .{ .reply = .{ .marker = wrote_trusted, .padded = false } } },
+        .{ .keys = "/reload\r", .expected = .{ .receipt = "Reloaded:" } },
+        .{ .keys = "observe trusted document commit\r", .expected = .{ .reply = .{ .marker = committed_trusted, .padded = true } } },
+        .{ .keys = "/changelog\r", .expected = .expanded },
+    });
+    try ctx.expectUsers(trusted_archive, &.{ "write valid trusted-arm owner change", "observe trusted document commit" });
+    try std.testing.expectEqualStrings(trusted_on, try ctx.read(profile));
+    try std.testing.expectEqualStrings(owner_after, try ctx.read(owner_archive));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
