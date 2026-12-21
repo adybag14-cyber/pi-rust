@@ -12,7 +12,7 @@ pub const Preferences = struct {
 pub const compaction_note = "Compaction ran locally; no model request was made for it.";
 
 pub const CacheDrop = struct { previous: u64, current: u64 };
-const Sample = struct { reads: u64, total_prompt: u64 };
+const Sample = struct { reads: u64, total_prompt: u128 };
 
 fn sample(entry: *const Entry) ?Sample {
     if (entry.is_error or entry.kind != .message or entry.context_reset or
@@ -21,7 +21,11 @@ fn sample(entry: *const Entry) ?Sample {
     // Zero is also our decoder's fallback for omitted counters. A strictly
     // positive count is evidence of a metric, not a guess about missing use.
     if (usage.cacheRead == 0) return null;
-    return .{ .reads = usage.cacheRead, .total_prompt = usage.input +| usage.cacheRead +| usage.cacheWrite };
+    // The three independently admitted counters can exceed u64 in aggregate.
+    return .{
+        .reads = usage.cacheRead,
+        .total_prompt = @as(u128, usage.input) + usage.cacheRead + usage.cacheWrite,
+    };
 }
 
 fn same(a: ?[]const u8, b: ?[]const u8) bool {
@@ -67,7 +71,33 @@ test "cache receipts require meaningful comparable reported use and do not estim
     entry.usage = .{ .input = 900, .cacheRead = 0 };
     try t.expect(sample(&entry) == null);
     entry.usage = .{ .input = 900, .cacheRead = 1280 };
-    try t.expectEqual(@as(u64, 2180), sample(&entry).?.total_prompt);
+    try t.expectEqual(@as(u128, 2180), sample(&entry).?.total_prompt);
     entry.context_reset = true;
     try t.expect(sample(&entry) == null);
+}
+
+test "cache receipts compare exact prompt totals above the u64 range" {
+    const t = std.testing;
+    // All components fit individually in the admitted nonnegative JSON integer range.
+    const field_max: u64 = 9_223_372_036_854_775_807;
+    const earlier: Entry = .{
+        .id = "earlier",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "",
+        .usage = .{ .input = field_max - 2048, .cacheRead = 8192, .cacheWrite = field_max },
+    };
+    var later: Entry = .{
+        .id = "later",
+        .parent_id = "earlier",
+        .role = "assistant",
+        .content = "",
+        .usage = .{ .input = field_max - 2048, .cacheRead = 6144, .cacheWrite = field_max },
+    };
+    const warm = sample(&earlier).?;
+    // Cache reads decreased enough, but so did the exact comparable prompt total.
+    try t.expect(compare(warm, sample(&later).?) == null);
+    later.usage = .{ .input = field_max, .cacheRead = 6144, .cacheWrite = field_max };
+    // Restoring the exact total makes that same read decrease comparable again.
+    try t.expectEqual(CacheDrop{ .previous = 8192, .current = 6144 }, compare(warm, sample(&later).?).?);
 }

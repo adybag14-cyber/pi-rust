@@ -309,7 +309,11 @@ fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_p
         for (selected.items) |path| a.free(path);
         selected.deinit(a);
     }
-    selection: for (declared) |source| {
+    selection: for (declared, 0..) |source, i| {
+        // Only exact repeats of the validated literal can avoid the join.
+        for (declared[0..i]) |prior| {
+            if (std.mem.eql(u8, prior.string, source.string)) continue :selection;
+        }
         const relative = source.string[2..];
         const path = try std.fs.path.join(a, &.{ canonical_profile_path, relative });
         var transferred = false;
@@ -749,6 +753,47 @@ test "captured exact personal Markdown needs no relative profile base" {
     defer absent.deinit(a);
     try t.expect(absent == .unchanged);
     try t.expectEqual(@as(usize, 7), calls);
+}
+
+test "legacy package selection skips exact repeated literals before allocating paths" {
+    const t = std.testing;
+    const first: std.json.Value = .{ .string = "./zeta" };
+    const second: std.json.Value = .{ .string = "./alpha" };
+    const unique = [_]std.json.Value{ first, second };
+    const repeated = [_]std.json.Value{ first, first, second, first, second };
+
+    var unique_buffer: [1024]u8 align(@alignOf([]const u8)) = undefined;
+    var repeated_buffer: [1024]u8 align(@alignOf([]const u8)) = undefined;
+    var unique_fixed = std.heap.FixedBufferAllocator.init(&unique_buffer);
+    var repeated_fixed = std.heap.FixedBufferAllocator.init(&repeated_buffer);
+    var unique_tracker = t.FailingAllocator.init(unique_fixed.allocator(), .{});
+    var repeated_tracker = t.FailingAllocator.init(repeated_fixed.allocator(), .{});
+    {
+        const a = unique_tracker.allocator();
+        const b = repeated_tracker.allocator();
+        const one = try parseList(a, &unique, fixture_base);
+        defer one.deinit(a);
+        const repeated_policy = try parseList(b, &repeated, fixture_base);
+        defer repeated_policy.deinit(b);
+        try t.expectEqual(@as(usize, 2), one.only.len);
+        try t.expectEqual(one.only.len, repeated_policy.only.len);
+        try t.expectEqualStrings(fixture_base ++ std.fs.path.sep_str ++ "zeta", one.only[0]);
+        try t.expectEqualStrings(fixture_base ++ std.fs.path.sep_str ++ "alpha", one.only[1]);
+        for (one.only, repeated_policy.only) |expected, observed| try t.expectEqualStrings(expected, observed);
+        try t.expect(unique_tracker.alloc_index != 0);
+        try t.expectEqual(unique_tracker.alloc_index, repeated_tracker.alloc_index);
+        try t.expectEqual(unique_tracker.allocated_bytes, repeated_tracker.allocated_bytes);
+    }
+    try t.expectEqual(unique_tracker.allocated_bytes, unique_tracker.freed_bytes);
+    try t.expectEqual(repeated_tracker.allocated_bytes, repeated_tracker.freed_bytes);
+
+    var refuse = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const a = refuse.allocator();
+    try t.expectError(error.UnsupportedPackageSelectionSource, parseList(a, &.{ first, first, second, .{ .bool = false } }, fixture_base));
+    try t.expect(!refuse.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), refuse.alloc_index);
+    try t.expectError(error.OutOfMemory, parseList(a, &unique, fixture_base));
+    try t.expect(refuse.has_induced_failure);
 }
 
 test "package settings admissions are exact intersections with registered local identities" {

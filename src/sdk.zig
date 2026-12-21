@@ -1331,7 +1331,7 @@ pub const BranchLinkPage = struct {
             const row_bytes = row.id.len + parent_bytes;
             if (row_bytes + parent_bytes > limits.max_identifier_bytes - used) {
                 if (count == 0) return error.BranchLinkIdentifierBudgetTooSmall;
-                next_entry_id = try a.dupe(u8, row.id);
+                next_entry_id = links[count - 1].parent_id.?;
                 completion = .identifier_byte_limit;
                 break;
             }
@@ -1343,7 +1343,7 @@ pub const BranchLinkPage = struct {
             count += 1;
             const parent = parent_position orelse break;
             if (count == links.len) {
-                next_entry_id = try a.dupe(u8, session.entries.items[parent].id);
+                next_entry_id = links[count - 1].parent_id.?;
                 completion = .row_limit;
                 break;
             }
@@ -13288,4 +13288,53 @@ test "SDK native session preflight vetoes only validated fork and changed tree c
     try t.expect(witness.clean and !owner.running and !owner.queue.busy() and owner.store.path == null);
     try t.expectEqualDeep(idle_queue, owner.inspectPendingQueue(null).?);
     try t.expectEqual(@as(usize, 0), mock.index);
+}
+
+test "SDK clipped branch pages share their last owned parent as the continuation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var by_rows: BranchLinkPage = undefined;
+    var by_identifier_bytes: BranchLinkPage = undefined;
+    var retained_id: []u8 = undefined;
+    var logical_limit: usize = undefined;
+    {
+        var stored = try agent.session.Session.init(a, "branch-page-owned-links", ".");
+        defer stored.deinit();
+        const root_id = try stored.appendMessage(null, "user", "first", null, null);
+        const parent_id = try stored.appendMessage(root_id, "assistant", "second", null, null);
+        const middle_id = try stored.appendMessage(parent_id, "user", "third", null, null);
+        const leaf_id = try stored.appendMessage(middle_id, "assistant", "fourth", null, null);
+        retained_id = try a.dupe(u8, parent_id);
+        errdefer a.free(retained_id);
+
+        by_rows = try BranchLinkPage.snapshot(a, &stored, .{ .entry = leaf_id }, .{
+            .max_rows = 2,
+            .max_identifier_bytes = BranchLinkPage.maximum_identifier_bytes,
+        });
+        errdefer by_rows.deinit();
+        logical_limit = leaf_id.len + 2 * middle_id.len + 2 * parent_id.len;
+        by_identifier_bytes = try BranchLinkPage.snapshot(a, &stored, .{ .entry = leaf_id }, .{
+            .max_rows = 4,
+            .max_identifier_bytes = logical_limit,
+        });
+    }
+    defer a.free(retained_id);
+    defer by_rows.deinit();
+    defer by_identifier_bytes.deinit();
+
+    try t.expectEqual(.row_limit, by_rows.completion);
+    try t.expectEqual(.identifier_byte_limit, by_identifier_bytes.completion);
+    for ([_]*const BranchLinkPage{ &by_rows, &by_identifier_bytes }) |page| {
+        try t.expectEqual(@as(usize, 2), page.links.len);
+        try t.expectEqualStrings(page.links[1].id, page.links[0].parent_id.?);
+        try t.expectEqualStrings(retained_id, page.next_entry_id.?);
+        try t.expectEqualStrings(retained_id, page.links[1].parent_id.?);
+        try t.expect(page.next_entry_id.?.ptr == page.links[1].parent_id.?.ptr);
+    }
+
+    var logical_bytes = by_identifier_bytes.next_entry_id.?.len;
+    for (by_identifier_bytes.links) |link| {
+        logical_bytes += link.id.len + link.parent_id.?.len;
+    }
+    try t.expectEqual(logical_limit, logical_bytes);
 }
