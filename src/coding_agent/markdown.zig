@@ -89,6 +89,26 @@ fn scalar(s: []const u8) []const u8 {
     return clean;
 }
 
+fn fallbackBodyDescription(line: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, line, " \r\t");
+    // Keep skipping blank and hash-only lines, including mixed hash and space.
+    if (std.mem.trim(u8, trimmed, " \r\t#").len == 0) return "";
+
+    const candidate = std.mem.trimStart(u8, line, " ");
+    if (line.len - candidate.len > 3) return trimmed;
+    const after_open = std.mem.trimStart(u8, candidate, "#");
+    const opening = candidate.len - after_open.len;
+    if (opening == 0 or opening > 6 or after_open.len == 0) return trimmed;
+    if (after_open[0] != ' ' and after_open[0] != '\t') return trimmed;
+
+    const heading = std.mem.trim(u8, after_open, " \r\t");
+    const before_close = std.mem.trimEnd(u8, heading, "#");
+    if (before_close.len == heading.len or before_close.len == 0) return heading;
+    const separator = before_close[before_close.len - 1];
+    if (separator != ' ' and separator != '\t') return heading;
+    return std.mem.trimEnd(u8, before_close, " \r\t");
+}
+
 pub fn parse(raw: []const u8) Document {
     const source = if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
     var doc = Document{ .body = source };
@@ -139,7 +159,7 @@ pub fn parse(raw: []const u8) Document {
         doc.style = .plain;
         var body = std.mem.splitScalar(u8, doc.body, '\n');
         while (body.next()) |line| {
-            const summary = std.mem.trim(u8, line, " \r\t#");
+            const summary = fallbackBodyDescription(line);
             if (summary.len == 0) continue;
             doc.description = summary;
             break;
@@ -176,4 +196,34 @@ test "folded and literal descriptions stay in the header and manual restrictions
     try std.testing.expect(parse("---\ndisable-model-invocation: &alias\n---\ntext").manual_only);
     try std.testing.expect(!parse("---\ndescription: useful\ndisable-model-invocation: false # public\n---\ntext").manual_only);
     try std.testing.expect(!parse("body without fields").has_description);
+}
+
+test "Markdown body descriptions preserve literal hashes and only strip ATX heading markers" {
+    const t = std.testing;
+    const cases = [_]struct { source: []const u8, summary: []const u8 }{
+        .{ .source = "Notes for C#\nIgnored second line", .summary = "Notes for C#" },
+        .{ .source = "#literal\nOther", .summary = "#literal" },
+        .{ .source = "Ordinary tail ###", .summary = "Ordinary tail ###" },
+        .{ .source = "   ##\tNotes for C# ### \r\nOther", .summary = "Notes for C#" },
+        .{ .source = "# Heading C#\n", .summary = "Heading C#" },
+        .{ .source = "# #literal\n", .summary = "#literal" },
+        .{ .source = "####### not a heading #", .summary = "####### not a heading #" },
+        .{ .source = "    # indented #", .summary = "# indented #" },
+        .{ .source = "## escaped closing \\###", .summary = "escaped closing \\###" },
+        .{ .source = "\n \t # # \r\n#######\n\nNotes for C#\n", .summary = "Notes for C#" },
+        .{ .source = "\n#\n ## \n", .summary = "" },
+    };
+    for (cases) |example| {
+        const doc = parse(example.source);
+        try t.expect(!doc.has_description);
+        try t.expectEqualStrings(example.summary, doc.description);
+        try t.expectEqualStrings(example.source, doc.body);
+    }
+
+    const body = "## Body #\n";
+    const explicit = parse("---\ndescription: '#literal C#'\ndisable-model-invocation: true\n---\n" ++ body);
+    try t.expect(explicit.has_description);
+    try t.expect(explicit.manual_only);
+    try t.expectEqualStrings("#literal C#", explicit.description);
+    try t.expectEqualStrings(body, explicit.body);
 }
