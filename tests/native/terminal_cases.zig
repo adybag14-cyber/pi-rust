@@ -94,6 +94,7 @@ pub const cases = .{
     .{ "test_posix_tree_default_and_user_toggles_preserve_query_and_focus", treeDefaultAndUserToggles },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
+    .{ "test_posix_owned_tree_branch_keys_fold_and_unfold_live_filtered_rows", treeScopedProjectionFolds },
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_tree_label_edit_rebinds_and_disables_on_filtered_rows", scopedTreeLabelEdit },
@@ -1262,6 +1263,108 @@ fn treeBranchChords(ctx: *Case) !void {
     try Case.contains(rebound, "session id=tree-branch-keys");
     try Case.absent(rebound, "Branch selected.");
     try std.testing.expectEqualStrings(fixture, try ctx.read(name));
+}
+
+fn treeScopedProjectionFolds(ctx: *Case) !void {
+    // This proves complete current raw rows, not a changing ConPTY caption.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Witness = struct {
+        const archive = "tree-scoped-fold-owned.jsonl";
+        const profile = "tree-scoped-fold-keys.json";
+        const bindings = "{\"app.tree.foldOrUp\":\"f7\",\"app.tree.unfoldOrDown\":\"f8\"}";
+        const history =
+            \\{"type":"header","id":"scoped-fold-owner","name":"fold proof","cwd":".","tipId":"pf-peer","next_seq":6}
+            \\{"type":"message","id":"pf-base","parentId":null,"role":"user","content":"unmatched root"}
+            \\{"type":"message","id":"pf-branch","parentId":"pf-base","role":"user","content":"foldproof branch"}
+            \\{"type":"message","id":"pf-bridge","parentId":"pf-branch","role":"assistant","content":"unmatched bridge"}
+            \\{"type":"message","id":"pf-child","parentId":"pf-bridge","role":"user","content":"foldproof child"}
+            \\{"type":"message","id":"pf-peer","parentId":"pf-base","role":"user","content":"foldproof peer"}
+            \\
+        ;
+        const wipe = "\r\x1b[2K";
+        const initial = wipe ++ "  [2/5] all Filter: ";
+        const users = wipe ++ "  [2/4] users Filter: ";
+        const first_hit = wipe ++ "  [1/3] users Filter: foldproof";
+        const focus = wipe ++ "  [2/3] users Filter: foldproof";
+        const folded = wipe ++ "  [2/2] users Filter: foldproof";
+        const child_focus = wipe ++ "  [3/3] users Filter: foldproof";
+        const edited = wipe ++ "  [2/3] users Filter: foldproof ";
+        const final = "session id=scoped-fold-owner name=fold proof messages=5 tip=pf-peer";
+        const rows = [_][]const u8{
+            "* | pf-peer user   foldproof peer",
+            "  | pf-branch user   foldproof branch",
+            "  | pf-child user   foldproof child",
+        };
+        const selected_branch = wipe ++ "> " ++ "  " ++ rows[1];
+        const selected_fold = wipe ++ "> " ++ "+ " ++ rows[1];
+        const selected_child = wipe ++ "> " ++ "  " ++ rows[2];
+
+        fn takeRow(rest: *[]const u8) ![]const u8 {
+            const newline = std.mem.indexOfScalar(u8, rest.*, '\n') orelse return error.MissingProjectionRow;
+            const bytes = rest.*[0..newline];
+            rest.* = rest.*[newline + 1 ..];
+            return if (std.mem.endsWith(u8, bytes, "\r")) bytes[0 .. bytes.len - 1] else bytes;
+        }
+
+        fn frame(rest: *[]const u8, heading: []const u8, selected: usize, branch_folded: bool) !void {
+            const start = std.mem.indexOf(u8, rest.*, heading) orelse return error.MissingProjectionFrame;
+            rest.* = rest.*[start..];
+            try std.testing.expectEqualStrings(heading, try takeRow(rest));
+            const count: usize = if (branch_folded) 2 else rows.len;
+            for (rows[0..count], 0..) |row, i| {
+                var storage: [96]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&storage, "{s}{s}{s}{s}", .{
+                    wipe,
+                    if (i == selected) "> " else "  ",
+                    if (branch_folded and i == 1) "+ " else "  ",
+                    row,
+                });
+                try std.testing.expectEqualStrings(expected, try takeRow(rest));
+            }
+            try std.testing.expectEqualStrings(wipe ++ "  ", try takeRow(rest));
+        }
+    };
+
+    try ctx.write(Witness.archive, Witness.history);
+    try ctx.write(Witness.profile, Witness.bindings);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const fold_key = "\x1b[18~";
+    const expand_key = "\x1b[19~";
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = Witness.archive,
+        .flags = &.{ "--keybindings", Witness.profile, "--no-tools" },
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = Witness.initial }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = Witness.users }, .keys = "foldproof" },
+            .{ .wait_for = .{ .saw = Witness.first_hit }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = fold_key },
+            .{ .wait_for = .{ .saw = Witness.selected_fold }, .keys = expand_key },
+            .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = Witness.selected_child }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = fold_key },
+            .{ .wait_for = .{ .saw = Witness.selected_fold }, .keys = " " },
+            .{ .wait_for = .{ .saw = Witness.edited }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = Witness.final }, .keys = "/quit\r" },
+        },
+    }));
+    var capture = output;
+    try Witness.frame(&capture, Witness.first_hit, 0, false);
+    try Witness.frame(&capture, Witness.focus, 1, false);
+    try Witness.frame(&capture, Witness.folded, 1, true);
+    try Witness.frame(&capture, Witness.focus, 1, false);
+    try Witness.frame(&capture, Witness.child_focus, 2, false);
+    try Witness.frame(&capture, Witness.focus, 1, false);
+    try Witness.frame(&capture, Witness.folded, 1, true);
+    // The single trailing space changes query bytes without changing its
+    // words. The same selected original stays and its matching child returns.
+    try Witness.frame(&capture, Witness.edited, 1, false);
+    try Case.contains(capture, Witness.final);
+    try Case.absent(output, "Branch selected.");
+    try std.testing.expectEqualStrings(Witness.history, try ctx.read(Witness.archive));
+    try std.testing.expectEqualStrings(Witness.bindings, try ctx.read(Witness.profile));
 }
 
 fn pickerMotionBindings(ctx: *Case) !void {
