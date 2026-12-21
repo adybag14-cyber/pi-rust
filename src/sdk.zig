@@ -2179,6 +2179,38 @@ pub const AgentSession = struct {
         return true;
     }
 
+    /// Transfer the borrowed context of the same installed lifecycle-only
+    /// native lease. Keep the old context valid until this returns and the
+    /// replacement valid until a later successful handoff or detach. No new
+    /// manifest, callback or grant is admitted. Do not reenter the session
+    /// from a lifecycle callback. Expected context is only a pointer check,
+    /// not authentication or protection against address reuse.
+    /// Returns false for the same context on this admitted lifecycle-only lease.
+    pub fn handoffNativeExtensionContext(self: *AgentSession, expected: ?*anyopaque, replacement: ?*anyopaque) !bool {
+        if (self.running) return error.AgentBusy;
+        try self.queue.requireIdleModes();
+        const old = self.native_extension orelse return error.NoNativeExtension;
+        // Lease admission already pairs every non-lifecycle interest with
+        // its exact callback. Do not transfer a shared context for any of them.
+        if (old.observe_prompt != null or old.observe_activity != null or
+            old.observe_session != null or old.observe_read_execution != null or
+            old.before_session_transition != null)
+            return error.NativeExtensionHandoffRequiresLifecycleOnly;
+        if (old.context != expected) return error.StaleNativeExtensionContext;
+        if (expected == replacement) return false;
+
+        var next = old;
+        next.context = replacement;
+        // Fence SDK reentry for both lifecycle notifications. Do not begin a
+        // turn: queueInput still requires the existing Inbox to be active.
+        self.running = true;
+        defer self.running = false;
+        old.notify(.shutdown);
+        self.native_extension = next;
+        next.notify(.session_start);
+        return true;
+    }
+
     /// Register between prompts. Keep listener.context alive through
     /// unsubscribe or deinit. Subscriptions span changes of session/model.
     pub fn subscribe(self: *AgentSession, listener: Listener) !Subscription {
@@ -11046,6 +11078,228 @@ test "native SDK manifests are inert bounded data and rejected before lifecycle"
     var muted = try createAgentSession(t.allocator, t.io, defaults);
     muted.deinit();
     try t.expectEqual(@as(usize, 0), fixture.count);
+}
+
+test "SDK native lifecycle hands off one admitted context with guarded shutdown and start" {
+    const t = std.testing;
+    const a = t.allocator;
+    const HandoffTape = struct {
+        const Tape = @This();
+        const Owner = enum { previous, replacement };
+        const Mark = struct {
+            owner: Owner,
+            phase: @FieldType(NativeLifecycleEvent, "kind"),
+        };
+        marks: [4]Mark = undefined,
+        count: usize = 0,
+        exact: bool = true,
+
+        const Receiver = struct {
+            owner: Owner,
+            tape: *Tape,
+            during_handoff: ?*AgentSession = null,
+            checked: usize = 0,
+            refused: bool = false,
+
+            fn busy(result: anyerror!bool) bool {
+                return if (result) |_| false else |err| err == error.AgentBusy;
+            }
+
+            fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (self.tape.count == self.tape.marks.len or
+                    !std.mem.eql(u8, event.extension_id, "lease.fixture"))
+                {
+                    self.tape.exact = false;
+                    return;
+                }
+                self.tape.marks[self.tape.count] = .{ .owner = self.owner, .phase = event.kind };
+                self.tape.count += 1;
+                const live = self.during_handoff orelse return;
+                self.checked += 1;
+                const detach_blocked = busy(live.detachNativeExtension());
+                const handoff_blocked = busy(live.handoffNativeExtensionContext(self, null));
+                const enqueue_blocked = if (live.steer("unadmitted fixture draft")) |_|
+                    false
+                else |err|
+                    err == error.TurnAlreadyFinished;
+                var prompt = live.promptInputWithOutcome(.{ .text = "must not enter" }, null);
+                defer prompt.deinit(live.gpa);
+                const turn_blocked = switch (prompt) {
+                    .not_started => |err| err == error.AgentBusy,
+                    else => false,
+                };
+                self.refused = detach_blocked and handoff_blocked and enqueue_blocked and turn_blocked;
+            }
+        };
+    };
+
+    var tape: HandoffTape = .{};
+    var previous: HandoffTape.Receiver = .{ .owner = .previous, .tape = &tape };
+    var replacement: HandoffTape.Receiver = .{ .owner = .replacement, .tape = &tape };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var failures = t.FailingAllocator.init(a, .{});
+    var live = try createAgentSession(failures.allocator(), t.io, .{
+        .client = mock.client(),
+        .id = "same-lifecycle-owner",
+        .native_extension = .{
+            .id = "lease.fixture",
+            .manifest = "{\"id\":\"lease.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
+            .context = &previous,
+            .receive = HandoffTape.Receiver.receive,
+        },
+    });
+    defer live.deinit();
+
+    const existing_id = live.native_extension.?.id.ptr;
+    try t.expectEqual(@as(usize, 1), tape.count);
+    try t.expectError(error.StaleNativeExtensionContext, live.handoffNativeExtensionContext(&replacement, null));
+    try t.expect(!(try live.handoffNativeExtensionContext(&previous, &previous)));
+    {
+        live.running = true;
+        defer live.running = false;
+        try t.expectError(error.AgentBusy, live.handoffNativeExtensionContext(&previous, &replacement));
+    }
+    {
+        live.queue.begin(0);
+        defer live.queue.finish();
+        try t.expectError(error.AgentBusy, live.handoffNativeExtensionContext(&previous, &replacement));
+    }
+    try live.queue.push(.followUp, "fictional retained draft", false);
+    const pending = live.inspectPendingQueue(null).?;
+    try t.expectError(error.PendingMessages, live.handoffNativeExtensionContext(&previous, &replacement));
+    try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+    try t.expectEqual(@as(usize, 1), tape.count);
+    try live.clearQueue();
+    const empty = live.inspectPendingQueue(null).?;
+
+    previous.during_handoff = &live;
+    replacement.during_handoff = &live;
+    {
+        const reset_fail_index = failures.fail_index;
+        failures.fail_index = failures.alloc_index;
+        defer failures.fail_index = reset_fail_index;
+        try t.expect(try live.handoffNativeExtensionContext(&previous, &replacement));
+    }
+    previous.during_handoff = null;
+    replacement.during_handoff = null;
+
+    try t.expectEqual(@as(usize, 1), previous.checked);
+    try t.expectEqual(@as(usize, 1), replacement.checked);
+    try t.expect(previous.refused and replacement.refused);
+    try t.expect(live.native_extension.?.id.ptr == existing_id);
+    try t.expect(live.native_extension.?.context == @as(?*anyopaque, &replacement));
+    try t.expectEqualDeep(empty, live.inspectPendingQueue(null).?);
+    try t.expect(!live.running and !live.queue.busy());
+
+    try t.expect(try live.detachNativeExtension());
+    try t.expect(!(try live.detachNativeExtension()));
+    try t.expectError(error.NoNativeExtension, live.handoffNativeExtensionContext(&replacement, &previous));
+    try t.expect(tape.exact);
+    try t.expectEqual(@as(usize, 4), tape.count);
+    try t.expectEqualDeep([_]HandoffTape.Mark{
+        .{ .owner = .previous, .phase = .session_start },
+        .{ .owner = .previous, .phase = .shutdown },
+        .{ .owner = .replacement, .phase = .session_start },
+        .{ .owner = .replacement, .phase = .shutdown },
+    }, tape.marks);
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK native context handoff refuses every admitted non-lifecycle interest without changing its owner" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ExtraInterest = enum { prompt_outcome, prompt_activity, session_transition, read_execution, session_preflight };
+    const HandoffInterestWitness = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+        other_calls: usize = 0,
+
+        fn lifecycle(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const witness: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .session_start => witness.starts += 1,
+                .shutdown => witness.stops += 1,
+            }
+        }
+
+        fn promptOutcome(raw: ?*anyopaque, _: NativePromptOutcome) void {
+            countOther(raw);
+        }
+
+        fn promptActivity(raw: ?*anyopaque, _: NativePromptActivity) void {
+            countOther(raw);
+        }
+
+        fn sessionTransition(raw: ?*anyopaque, _: NativeSessionChange) void {
+            countOther(raw);
+        }
+
+        fn readExecution(raw: ?*anyopaque, _: NativeReadExecution) void {
+            countOther(raw);
+        }
+
+        fn preflight(raw: ?*anyopaque, _: NativeSessionOperation) NativeSessionDecision {
+            countOther(raw);
+            return .permit;
+        }
+
+        fn countOther(raw: ?*anyopaque) void {
+            const witness: *@This() = @ptrCast(@alignCast(raw.?));
+            witness.other_calls += 1;
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    for ([_]ExtraInterest{ .prompt_outcome, .prompt_activity, .session_transition, .read_execution, .session_preflight }) |interest| {
+        const manifest: []const u8 = switch (interest) {
+            .prompt_outcome => "{\"id\":\"handoff-extra.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}",
+            .prompt_activity => "{\"id\":\"handoff-extra.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-activity\"}",
+            .session_transition => "{\"id\":\"handoff-extra.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .read_execution => "{\"id\":\"handoff-extra.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"read-execution\"]}",
+            .session_preflight => "{\"id\":\"handoff-extra.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\"]}",
+        };
+        var previous: HandoffInterestWitness = .{};
+        var replacement: HandoffInterestWitness = .{};
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .id = "same-extra-interest-owner",
+            .native_extension = .{
+                .id = "handoff-extra.fixture",
+                .manifest = manifest,
+                .context = &previous,
+                .receive = HandoffInterestWitness.lifecycle,
+                .observe_prompt = if (interest == .prompt_outcome or interest == .prompt_activity) HandoffInterestWitness.promptOutcome else null,
+                .observe_activity = if (interest == .prompt_activity) HandoffInterestWitness.promptActivity else null,
+                .observe_session = if (interest == .session_transition) HandoffInterestWitness.sessionTransition else null,
+                .observe_read_execution = if (interest == .read_execution) HandoffInterestWitness.readExecution else null,
+                .before_session_transition = if (interest == .session_preflight) HandoffInterestWitness.preflight else null,
+            },
+        });
+        defer live.deinit();
+
+        const initial = live.native_extension.?;
+        const pending = live.inspectPendingQueue(null).?;
+        try t.expectEqualDeep(HandoffInterestWitness{ .starts = 1 }, previous);
+        try t.expectError(error.NativeExtensionHandoffRequiresLifecycleOnly, live.handoffNativeExtensionContext(&previous, &replacement));
+        try t.expectError(error.NativeExtensionHandoffRequiresLifecycleOnly, live.handoffNativeExtensionContext(&previous, &previous));
+        const unchanged = live.native_extension.?;
+        try t.expect(unchanged.context == @as(?*anyopaque, &previous) and unchanged.id.ptr == initial.id.ptr);
+        try t.expect(unchanged.receive == initial.receive and unchanged.observe_prompt == initial.observe_prompt and
+            unchanged.observe_activity == initial.observe_activity and unchanged.observe_session == initial.observe_session and
+            unchanged.observe_read_execution == initial.observe_read_execution and unchanged.before_session_transition == initial.before_session_transition);
+        try t.expectEqualDeep(HandoffInterestWitness{ .starts = 1 }, previous);
+        try t.expectEqualDeep(HandoffInterestWitness{}, replacement);
+        try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+        try t.expect(!live.running and !live.queue.busy() and live.store.path == null);
+
+        try t.expect(try live.detachNativeExtension());
+        try t.expectEqualDeep(HandoffInterestWitness{ .starts = 1, .stops = 1 }, previous);
+        try t.expectEqualDeep(HandoffInterestWitness{}, replacement);
+    }
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK distinguishes prompt completion, cap, cancellation and refusal without widening the run" {
