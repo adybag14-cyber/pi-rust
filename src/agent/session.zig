@@ -1826,6 +1826,9 @@ pub const PickerParentHints = struct {
     hints: std.StringHashMapUnmanaged([]const u8) = .empty,
     bytes: usize = 0,
     complete: bool = true,
+    // Identity only: the rows and hint keys remain owned by the caller.
+    // Never turn this address back into a pointer.
+    collected: ?struct { address: usize, len: usize } = null,
 
     pub fn deinit(self: *PickerParentHints, gpa: std.mem.Allocator) void {
         var values = self.hints.valueIterator();
@@ -1836,6 +1839,12 @@ pub const PickerParentHints = struct {
 
     pub fn available(self: *const PickerParentHints) bool {
         return self.complete and self.hints.count() != 0;
+    }
+
+    pub fn admitsThreadedRows(self: *const PickerParentHints, rows: []const SessionInfo) bool {
+        const collected_identity = self.collected orelse return false;
+        return self.complete and rows.len != 0 and collected_identity.len == rows.len and
+            collected_identity.address == @intFromPtr(rows.ptr);
     }
 
     pub fn get(self: *const PickerParentHints, path: []const u8) ?[]const u8 {
@@ -1860,8 +1869,14 @@ pub const PickerParentHints = struct {
 };
 
 pub fn listPickerSessions(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: []const u8, hints: *PickerParentHints) ![]SessionInfo {
+    const fresh_hints = hints.collected == null and hints.complete and
+        hints.bytes == 0 and hints.hints.count() == 0;
+    hints.collected = null;
     errdefer hints.deinit(gpa);
-    return listSessionHeaders(gpa, io, dir_path, cwd, hints);
+    const rows = try listSessionHeaders(gpa, io, dir_path, cwd, hints);
+    if (fresh_hints and hints.complete and rows.len != 0)
+        hints.collected = .{ .address = @intFromPtr(rows.ptr), .len = rows.len };
+    return rows;
 }
 
 fn listSessionHeaders(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd: ?[]const u8, hints: ?*PickerParentHints) ![]SessionInfo {
@@ -2492,6 +2507,28 @@ pub const Store = struct {
         self.* = undefined;
     }
 };
+
+test "saved threading admission stays with its exact complete listing" {
+    const t = std.testing;
+    const entries = [_]SessionInfo{
+        .{ .path = "a", .id = "a", .name = "a" },
+        .{ .path = "b", .id = "b", .name = "b" },
+        .{ .path = "c", .id = "c", .name = "c" },
+    };
+    const listed: []const SessionInfo = entries[0..2];
+    var hints: PickerParentHints = .{};
+    defer hints.deinit(t.allocator);
+
+    try t.expect(!hints.admitsThreadedRows(listed));
+    hints.collected = .{ .address = @intFromPtr(listed.ptr), .len = listed.len };
+    try t.expect(hints.admitsThreadedRows(listed));
+    try t.expect(!hints.available()); // A complete list need not have parent edges.
+    try t.expect(!hints.admitsThreadedRows(entries[1..3]));
+    try t.expect(!hints.admitsThreadedRows(entries[0..1]));
+    try t.expect(!hints.admitsThreadedRows(entries[0..0]));
+    hints.complete = false;
+    try t.expect(!hints.admitsThreadedRows(listed));
+}
 
 test "saved picker title rename refuses stale generations and keeps sibling bytes" {
     const t = std.testing;

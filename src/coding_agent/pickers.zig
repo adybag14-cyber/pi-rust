@@ -161,7 +161,7 @@ pub fn savedSessionWithTitles(gpa: std.mem.Allocator, io: Io, reader: *Io.Reader
     defer if (titles) |*state| state.deinit();
     return picker.selectMenuWithKeys(gpa, io, reader, "Resume a saved session", labels, 0, .{ .saved = .{
         .rows = saved,
-        .can_thread = parent_hints.available(),
+        .can_thread = parent_hints.admitsThreadedRows(rows),
         .keys = keys,
     } }, .{
         .moves = moves,

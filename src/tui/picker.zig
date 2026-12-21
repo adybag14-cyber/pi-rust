@@ -217,6 +217,7 @@ const Menu = struct {
     wheel_state: @import("wheel.zig").Scroller = .{},
     terminal_rows: ?usize = null,
     can_thread: bool = false,
+    initial_threaded: bool = false,
     threaded: bool = false,
     threads: ?[]session_threads.Row = null,
     threads_named: bool = false,
@@ -638,7 +639,7 @@ const Menu = struct {
             try std.fmt.bufPrint(&display, "{s}{s}", .{ @tagName(self.mode), if (self.show_label_times) " +label time" else "" })
         else if (self.saved != null)
             try std.fmt.bufPrint(&display, "{s}{s}{s}", .{
-                if (self.threadView() != null) "threaded" else if (self.usesSavedMatchStyle()) "match" else "recent",
+                if (self.threaded) "threaded" else if (self.by_match) "match" else "recent",
                 if (self.named_only) " named" else "",
                 if (self.show_paths) " paths" else "",
             })
@@ -841,18 +842,21 @@ const Menu = struct {
     }
 
     fn cycleResumeSort(self: *Menu, a: Allocator) !void {
-        if (self.can_thread and self.count != 0 and self.len == 0) {
-            const leaving_thread = self.threaded;
-            if (leaving_thread or self.by_match) {
-                // Use the existing projection and keep the selected original
-                // when crossing either edge that reorders a threaded list.
-                try self.toggleThreads(a);
-                if (leaving_thread) self.by_match = false;
-                return;
-            }
+        if (self.can_thread and (self.threaded or self.by_match)) {
+            const rows = self.saved orelse return;
+            const entering_thread = !self.threaded;
+            if (entering_thread) try self.prepareThreadProjection(a, rows, self.named_only);
+            // Search flattens the rows, but does not change their logical
+            // sort. Keep the visible original across either threaded edge.
+            const choice = if (self.count != 0) self.matches[self.pos] else null;
+            self.threaded = entering_thread;
+            if (!entering_thread) self.by_match = false;
+            self.filter();
+            if (choice) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse 0;
+            return;
         }
-        // Preserve the existing recent/match reset for searches and for
-        // lists where no threaded view is admitted.
+        // Keep the existing first-ranked focus on Recent -> Match, and
+        // the two-mode behavior of lists without a complete projection.
         self.threaded = false;
         self.by_match = !self.by_match;
         self.filter();
@@ -1308,6 +1312,10 @@ const Menu = struct {
     }
 
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
+        if (self.initial_threaded) {
+            if (!self.can_thread) return error.InvalidPickerSelection;
+            try self.prepareThreadProjection(a, self.saved orelse return error.InvalidPickerSelection, false);
+        }
         self.len = 0;
         self.resetProjectedFolds();
         self.mode = self.initial_mode;
@@ -1316,7 +1324,7 @@ const Menu = struct {
         self.show_paths = false;
         self.show_label_times = false;
         self.by_match = false;
-        self.threaded = false;
+        self.threaded = self.initial_threaded;
         self.filter();
         if (self.configured_tree) {
             // Initial is an original preorder row, not a filtered position.
@@ -1720,6 +1728,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .startup_save = bindings.startup_save,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
+        .initial_threaded = layout == .saved and layout.saved.can_thread,
         .order = order,
         .model_items = model_items,
         .model_scratch = scratch,
@@ -2584,7 +2593,7 @@ test "threaded saved search uses flat literal rank and restores the owned tree o
             .keys = thread ++ "needle\x1b[B\r",
             .selected = 2,
             .visible = &.{ 1, 2, 0 },
-            .heading = head ++ "[2/3] match Filter: needle",
+            .heading = head ++ "[2/3] threaded Filter: needle",
             .threaded = true,
         },
         .{
@@ -2599,7 +2608,7 @@ test "threaded saved search uses flat literal rank and restores the owned tree o
             .keys = thread ++ "\x0eneedle\r",
             .selected = 2,
             .visible = &.{ 2, 0 },
-            .heading = head ++ "[1/2] match named Filter: needle",
+            .heading = head ++ "[1/2] threaded named Filter: needle",
             .threaded = true,
             .named_projection = true,
         },
@@ -2736,11 +2745,11 @@ test "saved session sort cycles admitted views and keeps filtered fallback" {
         .{ .keys = sort ++ down ++ "\x14\x14\r", .mode = .match, .selected = 1, .cached = true },
         .{ .keys = sort ++ sort ++ "\r", .can_thread = false },
         .{ .keys = "needle" ++ sort ++ "\r", .mode = .match, .selected = 1, .visible = &.{ 1, 2, 0 }, .query = "needle" },
-        .{ .keys = "needle" ++ sort ++ sort ++ "\r", .query = "needle" },
-        .{ .keys = sort ++ sort ++ "needle\r", .mode = .match, .selected = 1, .cached = true, .visible = &.{ 1, 2, 0 }, .query = "needle" },
+        .{ .keys = "needle" ++ sort ++ sort ++ "\r", .mode = .threaded, .selected = 1, .cached = true, .visible = &.{ 1, 2, 0 }, .query = "needle" },
+        .{ .keys = sort ++ sort ++ "needle\r", .mode = .threaded, .selected = 1, .cached = true, .visible = &.{ 1, 2, 0 }, .query = "needle" },
         .{ .keys = "\x0e" ++ sort ++ sort ++ "\r", .mode = .threaded, .cached = true, .visible = &.{ 2, 0 }, .named_only = true },
         .{ .keys = sort ++ down ++ sort ++ "\x0e\r", .mode = .threaded, .cached = true, .visible = &.{ 2, 0 }, .named_only = true },
-        .{ .keys = "no-hit" ++ sort ++ sort ++ "\r\x03", .selected = null, .visible = &.{}, .query = "no-hit" },
+        .{ .keys = "no-hit" ++ sort ++ sort ++ "\r\x03", .mode = .threaded, .selected = null, .cached = true, .visible = &.{}, .query = "no-hit" },
     }) |case| {
         var indices: [rows.len]usize = undefined;
         var menu = Menu{
@@ -2753,13 +2762,113 @@ test "saved session sort cycles admitted views and keeps filtered fallback" {
         defer if (menu.threads) |view| t.allocator.free(view);
         var input = Io.Reader.fixed(case.keys);
         try t.expectEqual(case.selected, try menu.choose(t.allocator, &input, null, 80, 1));
-        const actual: Mode = if (menu.threadView() != null) .threaded else if (menu.by_match) .match else .recent;
+        const actual: Mode = if (menu.threaded) .threaded else if (menu.by_match) .match else .recent;
         try t.expectEqual(case.mode, actual);
         try t.expectEqual(case.cached, menu.threads != null);
         try t.expectEqual(case.named_only, menu.named_only);
         try t.expectEqualSlices(usize, case.visible, indices[0..menu.count]);
         try t.expectEqualStrings(case.query, menu.query[0..menu.len]);
     }
+}
+
+test "owned saved resume starts threaded and cycles all sorts through an active query" {
+    const t = std.testing;
+    const a = t.allocator;
+    var sort_binding_memory = std.heap.ArenaAllocator.init(a);
+    defer sort_binding_memory.deinit();
+    const profile = try keymap.Bindings.parse(sort_binding_memory.allocator(),
+        \\{"app.session.toggleSort":["f5","f6"]}
+    );
+    const disabled = try keymap.Bindings.parse(sort_binding_memory.allocator(),
+        \\{"app.session.toggleSort":[]}
+    );
+    const root = if (@import("builtin").os.tag == .windows) "C:\\synthetic\\" else "/synthetic/";
+    const labels: []const []const u8 = &.{ "late needle child", "needle other", "needle parent" };
+    var rows = [_]Saved{
+        .{ .path = root ++ "child", .parent_hint = root ++ "parent" },
+        .{ .path = root ++ "other" },
+        .{ .path = root ++ "parent" },
+    };
+    const sort_a = "\x1b[15~";
+    const sort_b = "\x1b[17~";
+    const down = "\x1b[B";
+    const tree_order: []const usize = &.{ 2, 0, 1 };
+    const ranked: []const usize = &.{ 1, 2, 0 };
+    const recent: []const usize = &.{ 0, 1, 2 };
+    for ([_]struct {
+        keys: []const u8,
+        heading: []const u8,
+        visible: []const usize,
+        selected: ?usize,
+        projection: bool = false,
+        unbound: bool = false,
+    }{
+        .{ .keys = "\r", .heading = "[1/3] threaded Filter: ", .visible = tree_order, .selected = 2, .projection = true },
+        .{ .keys = "needle" ++ sort_a ++ "\r", .heading = "[2/3] recent Filter: needle", .visible = recent, .selected = 1 },
+        .{ .keys = "needle" ++ sort_a ++ sort_b ++ "\r", .heading = "[1/3] match Filter: needle", .visible = ranked, .selected = 1 },
+        .{
+            .keys = "needle" ++ sort_a ++ sort_b ++ down ++ sort_a ++ "\r",
+            .heading = "[2/3] threaded Filter: needle",
+            .visible = ranked,
+            .selected = 2,
+        },
+        .{
+            .keys = "needle" ++ sort_a ++ sort_b ++ down ++ sort_a ++ "\x15\r",
+            .heading = "[1/3] threaded Filter: ",
+            .visible = tree_order,
+            .selected = 2,
+            .projection = true,
+        },
+        .{
+            .keys = "no-hit" ++ sort_a ++ sort_b ++ sort_a ++ "\r\x03",
+            .heading = "[0/0] threaded Filter: no-hit",
+            .visible = &.{},
+            .selected = null,
+        },
+        .{
+            .keys = "\x13" ++ sort_a ++ sort_b ++ "needle\r",
+            .heading = "[1/3] threaded Filter: needle",
+            .visible = ranked,
+            .selected = 1,
+            .unbound = true,
+        },
+    }) |example| {
+        var indices: [rows.len]usize = undefined;
+        var menu = Menu{
+            .labels = labels,
+            .matches = &indices,
+            .saved = &rows,
+            .can_thread = true,
+            .initial_threaded = true,
+            .resume_keys = if (example.unbound) disabled.resume_keys else profile.resume_keys,
+        };
+        defer if (menu.threads) |view| a.free(view);
+        var typed = Io.Reader.fixed(example.keys);
+        try t.expectEqual(example.selected, try menu.choose(a, &typed, null, 80, 0));
+        try t.expectEqualSlices(usize, example.visible, menu.matches[0..menu.count]);
+        try t.expectEqual(example.projection, menu.threadView() != null);
+        var storage: [1024]u8 = undefined;
+        var writer = Io.Writer.fixed(&storage);
+        try menu.draw(&writer, 80);
+        try t.expect(std.mem.indexOf(u8, writer.buffered(), example.heading) != null);
+        const child_prefix = "| late needle child";
+        try t.expectEqual(example.projection, std.mem.indexOf(u8, writer.buffered(), child_prefix) != null);
+    }
+
+    rows[0].parent_hint = null;
+    var roots: [rows.len]usize = undefined;
+    var all_roots = Menu{
+        .labels = labels,
+        .matches = &roots,
+        .saved = &rows,
+        .can_thread = true,
+        .initial_threaded = true,
+    };
+    defer if (all_roots.threads) |view| a.free(view);
+    var confirm_root = Io.Reader.fixed("\r");
+    try t.expectEqual(@as(?usize, 0), try all_roots.choose(a, &confirm_root, null, 80, 0));
+    try t.expectEqualSlices(usize, recent, all_roots.matches[0..all_roots.count]);
+    for (all_roots.threadView().?) |row| try t.expectEqual(@as(usize, 0), row.depth);
 }
 
 test "named threaded resume projects admitted originals and keeps exact duplicate identity" {
