@@ -86,6 +86,7 @@ pub const cases = .{
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
+    .{ "test_fullscreen_tree_branch_actions_follow_filtered_segments_and_disable_cleanly", filteredTreeBranchBindings },
     .{ "test_fullscreen_tree_filters_select_original_turns_across_branches", branches },
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_direct_tree_filters_toggle_back_to_default_without_selecting", directTreeFilterToggles },
@@ -1729,6 +1730,87 @@ fn idleComposerWindowsWithProof(ctx: *Case, pilot: bool) !void {
     try std.testing.expectEqualStrings(fixture_settings, try ctx.read("agent/settings.json"));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
     try std.testing.expectEqual(@as(usize, 0), (try endpoint.finish()).len);
+}
+
+fn filteredTreeBranchBindings(ctx: *Case) !void {
+    // The active arm comes first in the native preorder. The search skips
+    // both quiet links, leaving root, start, middle, tip and older sibling.
+    const fixture =
+        \\{"type":"header","id":"tree-projection-keys","cwd":".","tipId":"proj-tip","next_seq":9}
+        \\{"type":"message","id":"proj-root","parentId":null,"role":"user","content":"twig-marker root"}
+        \\{"type":"message","id":"proj-sibling","parentId":"proj-root","role":"assistant","content":"twig-marker older sibling"}
+        \\{"type":"message","id":"proj-start","parentId":"proj-root","role":"user","content":"twig-marker segment start"}
+        \\{"type":"message","id":"quiet-a","parentId":"proj-start","role":"assistant","content":"first intermediate link"}
+        \\{"type":"message","id":"proj-middle","parentId":"quiet-a","role":"user","content":"twig-marker interior"}
+        \\{"type":"message","id":"quiet-b","parentId":"proj-middle","role":"assistant","content":"second intermediate link"}
+        \\{"type":"message","id":"proj-tip","parentId":"quiet-b","role":"user","content":"twig-marker active end"}
+        \\
+    ;
+    const archive = "tree-projection-keys.jsonl";
+    const rebound = "{\"app.tree.foldOrUp\":\"f5\",\"app.tree.unfoldOrDown\":\"f6\"}";
+    const disabled = "{\"app.tree.foldOrUp\":[],\"app.tree.unfoldOrDown\":[]}";
+    const up = "\x1b[A";
+    const down = "\x1b[B";
+    const ctrl_left = "\x1b[1;5D";
+    const alt_left = "\x1b[1;3D";
+    const ctrl_right = "\x1b[1;5C";
+    const alt_right = "\x1b[1;3C";
+    try ctx.write(archive, fixture);
+    try ctx.write("tree-projection-rebound.json", rebound);
+    try ctx.write("tree-projection-disabled.json", disabled);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const projected = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "tree-projection-rebound.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "twig-marker" },
+            .{ .wait_for = .{ .saw = "[1/5] all Filter: twig-marker" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = "\x1b[17~" },
+            // Slot 3 is another visible member of the same projected arm:
+            // one adjacent move cannot satisfy either branch transition.
+            .{ .wait_for = .{ .saw = "[4/5] all Filter: twig-marker" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = ("\x7f" ** "twig-marker".len) ++ "proj-sibling" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: proj-sibling" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-projection-keys" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(projected, "tip=proj-tip");
+    try Case.absent(projected, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+
+    const inert = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--keybindings", "tree-projection-disabled.json" },
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "twig-marker" },
+            .{ .wait_for = .{ .saw = "[1/5] all Filter: twig-marker" }, .keys = down ++ down },
+            // Every retired chord starts at the middle. The final ordinary
+            // arrow must reach a different slot, rather than rely on an
+            // identical redraw after an ignored key.
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = ctrl_left ++ down },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter: twig-marker" }, .keys = up },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = alt_left ++ down },
+            .{ .wait_for = .{ .saw = "[4/5] all Filter: twig-marker" }, .keys = up },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = ctrl_right ++ up },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: twig-marker" }, .keys = alt_right ++ up },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = ("\x7f" ** "twig-marker".len) ++ "proj-sibling" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: proj-sibling" }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = "session id=tree-projection-keys" }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(inert, "tip=proj-tip");
+    try Case.absent(inert, "Branch selected.");
+    try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+    try std.testing.expectEqualStrings(rebound, try ctx.read("tree-projection-rebound.json"));
+    try std.testing.expectEqualStrings(disabled, try ctx.read("tree-projection-disabled.json"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn treeUnicodeSearch(ctx: *Case) !void {
