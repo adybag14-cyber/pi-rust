@@ -2290,7 +2290,7 @@ fn resumeOrder(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--name", "another-match", "-p", "unrelated" }, .{});
     _ = try ctx.pi(&.{ "-p", "unnamed" }, .{});
     const before = try Snapshot.save(ctx);
-    const output = try run(ctx, "\x0e\x10\x10match\x13\radded\r/quit\r", true);
+    const output = try run(ctx, "\x13\x0e\x10\x10match\x13\radded\r/quit\r", true);
     try Case.contains(output, "Ctrl+N named");
     try ctx.expectUsers(target, &.{ "target", "added" });
     try before.verify(ctx, target, false);
@@ -2316,7 +2316,7 @@ fn resumeNamedThreadedProjection(ctx: *Case) !void {
         const stamps = [_]i64{ 1_700_000_050, 1_700_000_040, 1_700_000_030, 1_700_000_020, 1_700_000_010 };
         const active = "named-thread-active.jsonl";
         const profile = "named-thread-bindings.json";
-        const bindings = "{\"app.session.toggleNamedFilter\":\"f2\",\"app.session.toggleSort\":\"f5\"}";
+        const bindings = "{\"app.session.toggleNamedFilter\":\"f2\",\"app.session.toggleSort\":[\"f5\",\"f6\"]}";
         const wipe = "\r\x1b[2K";
         const gutters = [_][]const u8{ "", "| ", "  | " };
         const Paint = struct { row: Row, depth: usize = 0 };
@@ -2358,14 +2358,22 @@ fn resumeNamedThreadedProjection(ctx: *Case) !void {
             .{ .row = .peer },
         };
         const flat_rank: []const Paint = &.{ .{ .row = .parent }, .{ .row = .orphan }, .{ .row = .child } };
+        const initial_thread: View = .{ .caption = "[1/5] threaded Filter: ", .rows = all_threaded, .selected = .parent };
+        const recent_parent: View = .{ .caption = "[5/5] recent Filter: ", .rows = recent, .selected = .parent };
         const first: View = .{ .caption = "[1/5] recent Filter: ", .rows = recent, .selected = .orphan };
         const named_first: View = .{ .caption = "[1/4] recent named Filter: ", .rows = named_recent, .selected = .orphan };
         const match_first: View = .{ .caption = "[1/4] match named Filter: ", .rows = named_recent, .selected = .orphan };
         const match_child: View = .{ .caption = "[2/4] match named Filter: ", .rows = named_recent, .selected = .child };
+        const all_unnamed: View = .{ .caption = "[2/5] threaded Filter: ", .rows = all_threaded, .selected = .unnamed };
         const all_orphan: View = .{ .caption = "[3/5] threaded Filter: ", .rows = all_threaded, .selected = .orphan };
         const all_child: View = .{ .caption = "[4/5] threaded Filter: ", .rows = all_threaded, .selected = .child };
         const named_child: View = .{ .caption = "[3/4] threaded named Filter: ", .rows = named_threaded, .selected = .child };
-        const ranked: View = .{ .caption = "[1/3] match named Filter: needle", .rows = flat_rank, .selected = .parent };
+        const recent_search: []const Paint = &.{ .{ .row = .orphan }, .{ .row = .child }, .{ .row = .parent } };
+        const ranked: View = .{ .caption = "[1/3] threaded named Filter: needle", .rows = flat_rank, .selected = .parent };
+        const searched_recent: View = .{ .caption = "[3/3] recent named Filter: needle", .rows = recent_search, .selected = .parent };
+        const searched_match: View = .{ .caption = "[1/3] match named Filter: needle", .rows = flat_rank, .selected = .parent };
+        const searched_match_orphan: View = .{ .caption = "[2/3] match named Filter: needle", .rows = flat_rank, .selected = .orphan };
+        const searched_thread_orphan: View = .{ .caption = "[2/3] threaded named Filter: needle", .rows = flat_rank, .selected = .orphan };
         const cleared: View = .{ .caption = "[1/4] threaded named Filter: ", .rows = named_threaded, .selected = .orphan };
 
         fn archive(c: *Case, item: Header) ![]const u8 {
@@ -2475,9 +2483,12 @@ fn resumeNamedThreadedProjection(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 5), before.paths.len);
     const named = "\x1b[12~";
     const sort = "\x1b[15~";
+    const sort_alias = "\x1b[17~";
     const down = "\x1b[B";
 
     const confirmed = try Witness.drive(ctx, true, &.{
+        .{ .view = Witness.initial_thread, .keys = sort },
+        .{ .view = Witness.recent_parent, .keys = "\x1b[H" },
         .{ .view = Witness.first, .keys = named },
         .{ .view = Witness.named_first, .keys = sort },
         .{ .view = Witness.match_first, .keys = down },
@@ -2487,14 +2498,19 @@ fn resumeNamedThreadedProjection(ctx: *Case) !void {
     try Case.absent(confirmed, "session id=nt-live-orphan name=");
     try before.verify(ctx, null, true);
 
-    // Direct All threading starts without the Match bit; switching to
-    // Named retains that same child and changes only visible ancestry.
+    // Default All threading keeps the selected child when Named hides
+    // its sibling's parent. Keep the query live across all three sorts.
     const cancelled = try Witness.drive(ctx, false, &.{
-        .{ .view = Witness.first, .keys = "\x14" },
+        .{ .view = Witness.initial_thread, .keys = down },
+        .{ .view = Witness.all_unnamed, .keys = down },
         .{ .view = Witness.all_orphan, .keys = down },
         .{ .view = Witness.all_child, .keys = named },
         .{ .view = Witness.named_child, .keys = "needle" },
-        .{ .view = Witness.ranked, .keys = "\x15" },
+        .{ .view = Witness.ranked, .keys = sort },
+        .{ .view = Witness.searched_recent, .keys = sort_alias },
+        .{ .view = Witness.searched_match, .keys = "\x13" ++ down },
+        .{ .view = Witness.searched_match_orphan, .keys = sort_alias },
+        .{ .view = Witness.searched_thread_orphan, .keys = "\x15" },
         .{ .view = Witness.cleared, .keys = "\x03/session\r" },
     }, "session id=nt-live-active name=");
     try Case.absent(cancelled, "Session resumed.");
@@ -2542,7 +2558,7 @@ fn resumeBindings(ctx: *Case) !void {
     try Case.absent(retired, "match Filter:");
     try Case.contains(retired, "session id=resume-unnamed");
 
-    const select = "\x1b[12~\x1b[13~match\x1b[14~\r/session\r/quit\r";
+    const select = "\x1b[14~\x1b[12~\x1b[13~match\x1b[14~\r/session\r/quit\r";
     const startup = try checkTerm(try terminal.run(ctx, .{ .flags = flags, .resume_mode = true, .keys = select }));
     try Case.contains(startup, "match named paths Filter: match");
     try Case.contains(startup, "session id=resume-exact");
@@ -2602,7 +2618,7 @@ fn resumeRename(ctx: *Case) !void {
         .resume_mode = true,
         .stages = &.{
             .{ .keys = "rename-picked" },
-            .{ .wait_for = .{ .saw = "[1/1] recent Filter: rename-picked" }, .keys = "\x1b[15~" },
+            .{ .wait_for = .{ .saw = "[1/1] threaded Filter: rename-picked" }, .keys = "\x1b[15~" },
             .{ .wait_for = .{ .saw = "Rename session | Enter save" }, .keys = "\x15  kept-safe  \r" },
             .{ .wait_for = .{ .saw = "kept-safe  rename-picked" }, .keys = "\r/session\r" },
             .{ .wait_for = .{ .saw = "session id=rename-picked" }, .keys = "/quit\r" },
@@ -2743,18 +2759,24 @@ fn resumeThreads(ctx: *Case) !void {
     const outside_before = try ctx.read("outside.jsonl");
     const before = try Snapshot.save(ctx);
 
-    const ordinary = try run(ctx, "\r/session\r/quit\r", true);
+    const ordinary = try checkTerm(try terminal.run(ctx, .{
+        .resume_mode = true,
+        .stages = &.{
+            .{ .keys = "\x14" },
+            .{ .wait_for = .{ .saw = "recent Filter:" }, .keys = "\x1b[H\r/session\r/quit\r" },
+        },
+    }));
     try Case.contains(ordinary, "session id=resume-child");
-    try Case.absent(ordinary, "threaded Filter:");
-    const grouped = try run(ctx, "\x14\x1b[A\r/session\r/quit\r", true);
+    try Case.contains(ordinary, "recent Filter:");
+    const grouped = try run(ctx, "\r/session\r/quit\r", true);
     try Case.contains(grouped, "threaded Filter:");
     try Case.contains(grouped, "| recent-child");
     try Case.contains(grouped, "session id=resume-parent");
-    const in_process = try run(ctx, "/resume\r\x14\x1b[A\r/session\r/quit\r", false);
+    const in_process = try run(ctx, "/resume\r\r/session\r/quit\r", false);
     try Case.contains(in_process, "threaded Filter:");
     try Case.contains(in_process, "Session resumed.");
     try Case.contains(in_process, "session id=resume-parent");
-    const cancelled = try run(ctx, "\x14\x03", true);
+    const cancelled = try run(ctx, "\x03", true);
     try Case.contains(cancelled, "threaded Filter:");
     try Case.absent(cancelled, "session id=");
     for ([_][]const u8{ ordinary, grouped, in_process, cancelled }) |result| {
@@ -2788,12 +2810,12 @@ fn resumeUnicodeTitles(ctx: *Case) !void {
         try ctx.setSeconds(item.path, 1_700_000_000 + item.stamp);
     }
     const before = try Snapshot.save(ctx);
-    const recent = try run(ctx, "kélvin\r/session\r/quit\r", true);
+    const recent = try run(ctx, "\x13kélvin\r/session\r/quit\r", true);
     try Case.contains(recent, "session id=unicode-newer");
-    const ranked = try run(ctx, "kélvin\x13\r/session\r/quit\r", true);
+    const ranked = try run(ctx, "kélvin\x13\x13\r/session\r/quit\r", true);
     try Case.contains(ranked, "match Filter:");
     try Case.contains(ranked, "session id=unicode-older");
-    const interactive = try run(ctx, "/resume\rkélvin\x13\r/session\r/quit\r", false);
+    const interactive = try run(ctx, "/resume\rkélvin\x13\x13\r/session\r/quit\r", false);
     try Case.contains(interactive, "Session resumed.");
     try Case.contains(interactive, "session id=unicode-older");
     const ignored = try run(ctx, "\x10café-parent-only\r\x03", true);
@@ -4530,10 +4552,13 @@ fn resumeNamedPathAliases(ctx: *Case) !void {
             for (rows) |row| try c.setSeconds(row.path, row.stamp);
             var stages: std.ArrayList(Stage) = .empty;
             if (!startup) try stages.append(c.a, .{ .keys = "/resume\r" });
+            // Even all-root listings start Threaded; use the still-default
+            // sort action to establish the explicit Recent path/name control.
             try stages.append(c.a, .{
-                .wait_for = if (startup) .initial else .{ .saw = "[1/3] recent Filter:" },
-                .keys = first,
+                .wait_for = if (startup) .initial else .{ .saw = "[1/3] threaded Filter:" },
+                .keys = "\x13",
             });
+            try stages.append(c.a, .{ .wait_for = .{ .saw = "[1/3] recent Filter:" }, .keys = first });
             try stages.appendSlice(c.a, rest);
             return checkTerm(try terminal.run(c, .{
                 .session = active,
