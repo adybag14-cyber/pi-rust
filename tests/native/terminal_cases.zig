@@ -1290,6 +1290,8 @@ fn treeScopedProjectionFolds(ctx: *Case) !void {
         const folded = wipe ++ "  [2/2] users Filter: foldproof";
         const child_focus = wipe ++ "  [3/3] users Filter: foldproof";
         const edited = wipe ++ "  [2/3] users Filter: foldproof ";
+        const default_focus = wipe ++ "  [2/3] default Filter: foldproof ";
+        const default_folded = wipe ++ "  [2/2] default Filter: foldproof ";
         const final = "session id=scoped-fold-owner name=fold proof messages=5 tip=pf-peer";
         const rows = [_][]const u8{
             "* | pf-peer user   foldproof peer",
@@ -1346,7 +1348,10 @@ fn treeScopedProjectionFolds(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = Witness.selected_child }, .keys = "\x1b[A" },
             .{ .wait_for = .{ .saw = Witness.selected_branch }, .keys = fold_key },
             .{ .wait_for = .{ .saw = Witness.selected_fold }, .keys = " " },
-            .{ .wait_for = .{ .saw = Witness.edited }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = Witness.edited }, .keys = "\x04" },
+            .{ .wait_for = .{ .saw = Witness.default_focus }, .keys = fold_key },
+            .{ .wait_for = .{ .saw = Witness.default_folded }, .keys = "\x04" },
+            .{ .wait_for = .{ .saw = Witness.default_focus }, .keys = "\x03/session\r" },
             .{ .wait_for = .{ .saw = Witness.final }, .keys = "/quit\r" },
         },
     }));
@@ -1361,6 +1366,11 @@ fn treeScopedProjectionFolds(ctx: *Case) !void {
     // The single trailing space changes query bytes without changing its
     // words. The same selected original stays and its matching child returns.
     try Witness.frame(&capture, Witness.edited, 1, false);
+    // Both Default actions keep the query and selected original; the second
+    // restores the matching child from a folded Default frame.
+    try Witness.frame(&capture, Witness.default_focus, 1, false);
+    try Witness.frame(&capture, Witness.default_folded, 1, true);
+    try Witness.frame(&capture, Witness.default_focus, 1, false);
     try Case.contains(capture, Witness.final);
     try Case.absent(output, "Branch selected.");
     try std.testing.expectEqualStrings(Witness.history, try ctx.read(Witness.archive));

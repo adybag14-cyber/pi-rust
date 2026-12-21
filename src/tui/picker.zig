@@ -471,7 +471,7 @@ const Menu = struct {
         const nodes = self.tree orelse return;
         const row = if (self.count > 0) self.matches[self.pos] else 0;
         const strict_before = self.configured_tree or self.direct_tree_filter_active;
-        if (self.mode != mode or strict_before != (self.configured_tree or direct)) self.resetProjectedFolds();
+        if (direct or self.mode != mode or strict_before != (self.configured_tree or direct)) self.resetProjectedFolds();
         if (direct) {
             // These two explicit tree toggles expand only the current view.
             for (nodes) |*node| node.folded = false;
@@ -2083,6 +2083,8 @@ test "owned tree branch keys fold only admitted search rows and preserve the sel
         .{ .input = fold_key ++ "\x7f", .visible = &.{ 0, 1, 2 }, .selected = 0, .query = "", .mode = .users, .initial_mode = .users, .initial = 2, .projected = true },
         .{ .input = focus ++ fold_key ++ "\x1b[1;5D" ++ expand_key ++ "\x1b[B", .selected = 4, .unbound = true },
         .{ .input = focus ++ fold_key, .owned = false },
+        .{ .input = "\x04" ++ focus ++ fold_key, .visible = folded_hits, .mode = .default, .projected = true },
+        .{ .input = "\x04" ++ focus ++ fold_key ++ "\x04", .mode = .default },
     };
     for (arms) |arm| {
         var nodes = original;
@@ -2107,6 +2109,7 @@ test "owned tree branch keys fold only admitted search rows and preserve the sel
         try t.expectEqual(@as(?usize, arm.selected), try menu.choose(t.allocator, &reader, null, 80, arm.initial));
         try t.expectEqualSlices(usize, arm.visible, menu.matches[0..menu.count]);
         try t.expectEqual(arm.mode, menu.mode);
+        if (arm.mode == .default) try t.expect(menu.direct_tree_filter_active);
         try t.expectEqualStrings(arm.query, menu.query[0..menu.len]);
         for (flags, nodes, 0..) |flag, node, i| {
             try t.expectEqual(arm.projected and i == 2, flag);
