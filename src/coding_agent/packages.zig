@@ -21,6 +21,11 @@ pub fn commandHelp(name: []const u8, args: []const []const u8) ?CommandHelp {
         }
     }
     if (!requested) return null;
+    return commandUsage(name);
+}
+
+/// This is also the syntax-error usage; it must stay independent of I/O.
+pub fn commandUsage(name: []const u8) ?CommandHelp {
     if (eq(name, "install")) return .{
         .usage = "pi install <local-directory> [-l | --local]",
         .detail = "Register an existing local directory with native Markdown skills or prompts. Nothing is downloaded or run.",

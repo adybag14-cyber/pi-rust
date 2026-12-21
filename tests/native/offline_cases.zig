@@ -5,6 +5,7 @@ const proc = @import("process.zig");
 
 pub const cases = .{
     .{ "test_package_help_is_scoped_and_never_opens_a_registry", packageHelp },
+    .{ "test_package_argument_refusals_show_scoped_usage_without_opening_registries", packageUsageRefusals },
     .{ "test_exact_session_id_rejects_unsafe_names_and_conflicting_selection", unsafeIds },
     .{ "test_offline_env_requires_script_even_when_provider_configured", offlineEnv },
     .{ "test_multiline_input_is_one_literal_prompt_not_local_commands", literalMultiline },
@@ -52,6 +53,42 @@ fn packageHelp(ctx: *Case) !void {
     try std.testing.expectEqualStrings(corrupt, try ctx.read("agent/packages.json"));
     try std.testing.expectEqualStrings(corrupt, try ctx.read(".pi/packages.json"));
     try std.testing.expect(!(try ctx.exists("missing-directory")));
+}
+
+fn packageUsageRefusals(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const corrupt = "{untouched fixture";
+    try ctx.write("agent/packages.json", corrupt);
+    try ctx.write(".pi/packages.json", corrupt);
+    const trials = [_]struct {
+        cli: []const []const u8,
+        usage: []const u8,
+        err: []const u8,
+    }{
+        .{ .cli = &.{ "install", "--local" }, .usage = "pi install <local-directory>", .err = "MissingPackagePath" },
+        .{ .cli = &.{ "list", "fictional-arg" }, .usage = "pi list [-l | --local]", .err = "InvalidPackageArguments" },
+        .{ .cli = &.{ "remove", "-l" }, .usage = "pi remove <name-or-path>", .err = "MissingPackageName" },
+        .{ .cli = &.{"uninstall"}, .usage = "pi uninstall <name-or-path>", .err = "MissingPackageName" },
+        .{ .cli = &.{ "update", "--local", "--fictional-flag" }, .usage = "pi update [name-or-path]", .err = "InvalidPackageArguments" },
+        .{ .cli = &.{ "config", "--local", "--resources" }, .usage = "pi config [-l | --local]", .err = "MissingPackageName" },
+        .{ .cli = &.{ "config", "fictional-arg", "--resources", "--enable", "skills" }, .usage = "pi config [-l | --local]", .err = "InvalidPackageArguments" },
+        .{ .cli = &.{ "config", "fictional-arg", "--resources", "--category", "fictional-flag" }, .usage = "pi config [-l | --local]", .err = "InvalidPackageCategory" },
+    };
+    for (trials) |trial| {
+        const result = try ctx.pi(trial.cli, .{ .success = false, .mock = false });
+        try std.testing.expectEqualStrings("", result.stdout);
+        try Case.contains(result.stderr, try std.fmt.allocPrint(ctx.a, "Usage: {s}", .{trial.usage}));
+        try Case.contains(result.stderr, try std.fmt.allocPrint(ctx.a, "pi: {s}", .{trial.err}));
+        try Case.absent(result.stderr, "fictional-arg");
+        try Case.absent(result.stderr, "fictional-flag");
+    }
+
+    // Valid command syntax with malformed registry data is not a usage error.
+    const local = try ctx.pi(&.{ "list", "--local" }, .{ .success = false, .mock = false });
+    try Case.absent(local.stderr, "Usage:");
+    try Case.contains(local.stderr, "pi: ");
+    try std.testing.expectEqualStrings(corrupt, try ctx.read("agent/packages.json"));
+    try std.testing.expectEqualStrings(corrupt, try ctx.read(".pi/packages.json"));
 }
 
 fn append(ctx: *Case, a: []const []const u8, b: []const []const u8) ![]const []const u8 {
@@ -414,7 +451,7 @@ fn configuredResourcePrecedence(ctx: *Case) !void {
         try ctx.write(item.prompt, try std.fmt.allocPrint(ctx.a, "---\ndescription: {s} prompt\n---\nFictional template.", .{item.label}));
     }
     const common = [_][]const u8{
-        "-i", "--no-session", "--no-tools", "--no-context-files", "--no-themes", "--no-mcp",
+        "-i",                                "--no-session",    "--no-tools",       "--no-context-files", "--no-themes", "--no-mcp",
         "--no-default-append-system-prompt", "--system-prompt", "Fictional system",
     };
     const variants = [_]struct { options: []const []const u8, scope: []const u8, label: []const u8 }{
