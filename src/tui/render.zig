@@ -28,8 +28,49 @@ pub fn status(io: Io, provider: []const u8, model: []const u8, count: usize) !vo
     var buf: [64]u8 = undefined;
     try styled(io, palette.muted, preview(provider, 48));
     try writeAll(io, " / ");
-    try styled(io, palette.accent, preview(model, 80));
+    try styled(io, palette.accent, statusModelPreview(model));
     try styled(io, palette.muted, try std.fmt.bufPrint(&buf, "  |  {d} session entries\n", .{count}));
+}
+
+// Only the model label in the fullscreen status line needs this cutoff.
+fn statusModelPreview(label: []const u8) []const u8 {
+    const prefix = preview(label, 80);
+    const end = prefix.len;
+    if (end == 0 or end == label.len) return prefix;
+    if (label[end - 1] < 0x80 and label[end] < 0x80) return prefix;
+
+    // Keep the existing scalar prefix on malformed metadata. The only
+    // extra source bytes considered are the scalar at the proposed cut.
+    const following = std.unicode.utf8ByteSequenceLength(label[end]) catch return prefix;
+    if (following > label.len - end) return prefix;
+    const context = label[0 .. end + following];
+    if (!std.unicode.utf8ValidateSlice(context)) return prefix;
+
+    const grapheme = @import("grapheme.zig");
+    if (grapheme.boundary(context, end)) return prefix;
+    return prefix[0..grapheme.previous(context, end)];
+}
+
+test "fullscreen status model clipping keeps complete graphemes at the existing byte cap" {
+    const t = std.testing;
+    const before_accent = "m" ** 79;
+    const split_accent = before_accent ++ "e\u{301}-suffix";
+    try t.expectEqualStrings(before_accent ++ "e", preview(split_accent, 80));
+    try t.expectEqualStrings(before_accent, statusModelPreview(split_accent));
+    const exact_fit = "m" ** 77 ++ "e\u{301}";
+    try t.expectEqualStrings(exact_fit, statusModelPreview(exact_fit ++ "-suffix"));
+    try t.expectEqualStrings(exact_fit, statusModelPreview(exact_fit));
+
+    const before_emoji = "m" ** 73;
+    const split_emoji = before_emoji ++ "\u{1f469}\u{200d}\u{1f4bb}-suffix";
+    try t.expectEqualStrings(before_emoji ++ "\u{1f469}\u{200d}", preview(split_emoji, 80));
+    try t.expectEqualStrings(before_emoji, statusModelPreview(split_emoji));
+
+    const ascii = "m" ** 80;
+    try t.expectEqualStrings(ascii, statusModelPreview(ascii ++ "-suffix"));
+    for ([_][]const u8{ before_accent ++ "e\xc2!", before_accent ++ "e\xc2", before_accent ++ "\r\n" }) |old_fallback| {
+        try t.expectEqualStrings(preview(old_fallback, 80), statusModelPreview(old_fallback));
+    }
 }
 
 const Context = @import("../agent/budget.zig").Usage;
