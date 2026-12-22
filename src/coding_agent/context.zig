@@ -114,25 +114,27 @@ pub fn discoverSnapshotInputs(
         if (global_dir == null or
             (!isConsumedProfileDirectory(cwd, global_dir.?) and !isConsumedProfileDirectory(global_dir.?, cwd)))
             try appendSystemFile(gpa, io, cwd, discovered_appends);
-        const local = try std.fs.path.join(gpa, &.{ cwd, ".pi" });
-        defer gpa.free(local);
-        if (include_system) {
-            // The first admitted conventional SYSTEM.md wins. Only optional
-            // absence permits fallback; a selected file's error propagates.
-            system_override = try loadOptional(gpa, io, local, "SYSTEM.md");
-            if (system_override == null) system_override = try loadOptional(gpa, io, cwd, "SYSTEM.md");
-            if (system_override == null) {
-                if (global_dir) |gdir| {
-                    // Both trusted candidates were already tried. An
-                    // equivalent profile spelling cannot add a fallback.
-                    if (!isConsumedProfileDirectory(local, gdir) and !isConsumedProfileDirectory(cwd, gdir) and
-                        !isConsumedProfileDirectory(gdir, cwd))
-                        system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
+        if (include_system or include_append_system) {
+            const local = try std.fs.path.join(gpa, &.{ cwd, ".pi" });
+            defer gpa.free(local);
+            if (include_system) {
+                // The first admitted conventional SYSTEM.md wins. Only optional
+                // absence permits fallback; a selected file's error propagates.
+                system_override = try loadOptional(gpa, io, local, "SYSTEM.md");
+                if (system_override == null) system_override = try loadOptional(gpa, io, cwd, "SYSTEM.md");
+                if (system_override == null) {
+                    if (global_dir) |gdir| {
+                        // Both trusted candidates were already tried. An
+                        // equivalent profile spelling cannot add a fallback.
+                        if (!isConsumedProfileDirectory(local, gdir) and !isConsumedProfileDirectory(cwd, gdir) and
+                            !isConsumedProfileDirectory(gdir, cwd))
+                            system_override = try loadOptional(gpa, io, gdir, "SYSTEM.md");
+                    }
                 }
             }
+            if (global_dir == null or !isConsumedProfileDirectory(local, global_dir.?))
+                try appendSystemFile(gpa, io, local, discovered_appends);
         }
-        if (global_dir == null or !isConsumedProfileDirectory(local, global_dir.?))
-            try appendSystemFile(gpa, io, local, discovered_appends);
     }
     const joined = try std.mem.join(gpa, "\n\n", append_parts.items);
     errdefer gpa.free(joined);
@@ -189,13 +191,14 @@ fn tryLoad(
     out: *std.ArrayList(ContextFile),
 ) !bool {
     const path = try std.fs.path.join(gpa, &.{ dir, name });
-    defer gpa.free(path);
-    const data = try readContext(gpa, io, path, false) orelse return false;
+    errdefer gpa.free(path);
+    const data = try readContext(gpa, io, path, false) orelse {
+        gpa.free(path);
+        return false;
+    };
     errdefer gpa.free(data);
-    const owned = try gpa.dupe(u8, path);
-    errdefer gpa.free(owned);
     try out.append(gpa, .{
-        .path = owned,
+        .path = path,
         .content = data,
         .kind = kind,
     });
@@ -283,6 +286,90 @@ test "discover AGENTS and SYSTEM" {
     try std.testing.expect(bundle.system_override != null);
     try std.testing.expectEqualStrings("custom system", bundle.system_override.?);
     try std.testing.expect(std.mem.indexOf(u8, bundle.append_system, "append me") != null);
+}
+
+test "disabled conventional context inputs do not allocate an unused project path" {
+    const t = std.testing;
+    const plain = t.io;
+    const fixture_base = if (@import("builtin").os.tag == .windows) "C:\\owned-context-fixture" else "/owned-context-fixture";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try std.fs.path.join(a, &.{ fixture_base, "work" });
+    const profile = try std.fs.path.join(a, &.{ fixture_base, "profile" });
+
+    const Probe = struct {
+        threadlocal var expected: []const []const u8 = &.{};
+        threadlocal var named_stats: usize = 0;
+        threadlocal var denied: usize = 0;
+
+        fn begin(next: []const []const u8) void {
+            expected = next;
+            named_stats = 0;
+            denied = 0;
+        }
+
+        fn stat(_: ?*anyopaque, _: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (opts.follow_symlinks or named_stats == expected.len or !std.mem.eql(u8, path, expected[named_stats])) {
+                denied += 1;
+                return error.AccessDenied;
+            }
+            named_stats += 1;
+            return error.FileNotFound;
+        }
+
+        fn open(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            denied += 1;
+            return error.AccessDenied;
+        }
+
+        fn check() !void {
+            try std.testing.expectEqual(expected.len, named_stats);
+            try std.testing.expectEqual(@as(usize, 0), denied);
+        }
+    };
+    defer Probe.begin(&.{});
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    Probe.begin(&.{});
+    var fail_first = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const no_alloc = fail_first.allocator();
+    var disabled = try discoverSnapshotInputs(no_alloc, io, cwd, profile, true, false, false, false);
+    defer disabled.deinit(no_alloc);
+    try Probe.check();
+    try t.expect(!fail_first.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), fail_first.alloc_index);
+    try t.expectEqual(@as(usize, 0), disabled.files.len);
+    try t.expect(disabled.system_override == null);
+    try t.expectEqualStrings("", disabled.append_system);
+
+    // Record the existing optional misses without delegating to the host.
+    const local = try std.fs.path.join(a, &.{ cwd, ".pi" });
+    const local_system = try std.fs.path.join(a, &.{ local, "SYSTEM.md" });
+    const cwd_system = try std.fs.path.join(a, &.{ cwd, "SYSTEM.md" });
+    const profile_system = try std.fs.path.join(a, &.{ profile, "SYSTEM.md" });
+    const profile_append = try std.fs.path.join(a, &.{ profile, "APPEND_SYSTEM.md" });
+    const cwd_append = try std.fs.path.join(a, &.{ cwd, "APPEND_SYSTEM.md" });
+    const local_append = try std.fs.path.join(a, &.{ local, "APPEND_SYSTEM.md" });
+    const systems = [_][]const u8{ local_system, cwd_system, profile_system };
+    const appends = [_][]const u8{ profile_append, cwd_append, local_append };
+    const both = [_][]const u8{ profile_append, cwd_append, local_system, cwd_system, profile_system, local_append };
+    for ([_]struct { system: bool, append: bool, order: []const []const u8 }{
+        .{ .system = true, .append = false, .order = &systems },
+        .{ .system = false, .append = true, .order = &appends },
+        .{ .system = true, .append = true, .order = &both },
+    }) |trial| {
+        Probe.begin(trial.order);
+        var result = try discoverSnapshotInputs(t.allocator, io, cwd, profile, true, false, trial.system, trial.append);
+        defer result.deinit(t.allocator);
+        try Probe.check();
+        try t.expectEqual(@as(usize, 0), result.files.len);
+        try t.expect(result.system_override == null);
+        try t.expectEqualStrings("", result.append_system);
+    }
 }
 
 test "trusted context consumes the same profile when only the working directory has a trailing separator" {
@@ -638,4 +725,117 @@ test "conventional SYSTEM and APPEND inputs do not repeat a profile when only CW
         .stats = &.{ .cwd_append, .local_system, .local_append },
         .opens = &.{ .cwd_append, .local_system, .local_append },
     });
+}
+
+test "ordinary context override retains its joined path and frees it on failure" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(plain, &root_buf)];
+    const selected = try std.fs.path.join(t.allocator, &.{ root, "AGENTS.override.md" });
+    defer t.allocator.free(selected);
+    const body = "owned override body";
+    try tmp.dir.writeFile(plain, .{ .sub_path = "AGENTS.override.md", .data = body });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "AGENTS.md", .data = "unused owned fallback" });
+
+    const Probe = struct {
+        threadlocal var allowed: []const u8 = "";
+        threadlocal var absent: bool = false;
+        threadlocal var pointer: usize = 0;
+        threadlocal var stats: usize = 0;
+        threadlocal var opens: usize = 0;
+        threadlocal var denied: usize = 0;
+
+        fn reset(path: []const u8, missing: bool) void {
+            allowed = path;
+            absent = missing;
+            pointer = 0;
+            stats = 0;
+            opens = 0;
+            denied = 0;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (opts.follow_symlinks or !std.mem.eql(u8, path, allowed)) {
+                denied += 1;
+                return error.AccessDenied;
+            }
+            pointer = @intFromPtr(path.ptr);
+            stats += 1;
+            if (absent) return error.FileNotFound;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (absent or !std.mem.eql(u8, path, allowed) or opts.mode != .read_only) {
+                denied += 1;
+                return error.AccessDenied;
+            }
+            opens += 1;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn check(want_opens: usize) !void {
+            try std.testing.expectEqual(@as(usize, 1), stats);
+            try std.testing.expectEqual(want_opens, opens);
+            try std.testing.expectEqual(@as(usize, 0), denied);
+        }
+    };
+    defer Probe.reset("", false);
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    Probe.reset(selected, false);
+    var measured = t.FailingAllocator.init(t.allocator, .{});
+    {
+        const measured_alloc = measured.allocator();
+        var files: std.ArrayList(ContextFile) = .empty;
+        defer {
+            for (files.items) |*file| file.deinit(measured_alloc);
+            files.deinit(measured_alloc);
+        }
+        try tryContext(measured_alloc, io, root, &files);
+        try Probe.check(1);
+        try t.expectEqual(@as(usize, 1), files.items.len);
+        try t.expectEqualStrings(selected, files.items[0].path);
+        try t.expectEqualStrings(body, files.items[0].content);
+        try t.expectEqual(ContextKind.agents, files.items[0].kind);
+        try t.expectEqual(Probe.pointer, @intFromPtr(files.items[0].path.ptr));
+    }
+    try t.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    try t.expect(measured.alloc_index > 0);
+
+    // An empty output list needs its first allocation after the read.
+    Probe.reset(selected, false);
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = measured.alloc_index - 1 });
+    const failure_alloc = failing.allocator();
+    var rejected: std.ArrayList(ContextFile) = .empty;
+    defer {
+        for (rejected.items) |*file| file.deinit(failure_alloc);
+        rejected.deinit(failure_alloc);
+    }
+    try t.expectError(error.OutOfMemory, tryContext(failure_alloc, io, root, &rejected));
+    try Probe.check(1);
+    try t.expect(failing.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), rejected.items.len);
+    try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+
+    // Supply optional absence through the existing stat hook, not by
+    // deleting or replacing a fixture file.
+    Probe.reset(selected, true);
+    var absence_allocator = t.FailingAllocator.init(t.allocator, .{});
+    const missing_alloc = absence_allocator.allocator();
+    var absent: std.ArrayList(ContextFile) = .empty;
+    defer {
+        for (absent.items) |*file| file.deinit(missing_alloc);
+        absent.deinit(missing_alloc);
+    }
+    try t.expect(!try tryLoad(missing_alloc, io, root, "AGENTS.override.md", .agents, &absent));
+    try Probe.check(0);
+    try t.expectEqual(@as(usize, 0), absent.items.len);
+    try t.expectEqual(absence_allocator.allocated_bytes, absence_allocator.freed_bytes);
 }

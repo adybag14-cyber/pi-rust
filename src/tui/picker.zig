@@ -207,6 +207,7 @@ const Menu = struct {
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
+    transcript_paint_ends: ?[]const u16 = null,
     transcript_originals: ?[]const []const u8 = null,
     owned_wrapped_idle: bool = false,
     transcript_scroll: transcript_view.Scroll = .{},
@@ -679,7 +680,10 @@ const Menu = struct {
             if (index) |row| if (self.checked) |checked| {
                 gutter = if (checked[row]) "[x] " else "[ ] ";
             };
-            const text = if (index) |row| self.labels[row] else "";
+            const text = if (index) |row| paint: {
+                const row_label = self.labels[row];
+                break :paint if (self.transcript_paint_ends) |ends| row_label[0..ends[row]] else row_label;
+            } else "";
             const active = i == self.pos and self.count > 0;
             if (self.show_paths) if (self.saved) |rows| if (index) |row| {
                 try lineWithSavedPath(writer, text, rows[row].path, width, active, gutter);
@@ -1603,6 +1607,9 @@ pub const PickerKeys = struct {
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
+    // Optional byte ends within the existing immutable transcript labels.
+    // Indexed by original row and used only by the list painter.
+    transcript_paint_ends: ?[]const u16 = null,
     transcript_originals: ?[]const []const u8 = null,
     // Only a direct caller holding the fullscreen screen/paste and the
     // original stdin reader may opt in. Merely supplying text is not enough.
@@ -1629,6 +1636,14 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         return error.InvalidPickerSelection;
     if (bindings.transcript_prompts.len != 0 and (bindings.transcript == null or bindings.transcript_prompts.len != labels.len))
         return error.InvalidPickerSelection;
+    if (bindings.transcript_paint_ends) |ends| {
+        if (bindings.transcript == null or ends.len != labels.len or ends.len > 512)
+            return error.InvalidPickerSelection;
+        for (labels, ends) |label, end| {
+            if (end > label.len or (end < label.len and label[end] & 0xc0 == 0x80))
+                return error.InvalidPickerSelection;
+        }
+    }
     if (bindings.transcript_originals) |bodies| {
         if (bindings.transcript == null or bodies.len != labels.len or bodies.len > 512)
             return error.InvalidPickerSelection;
@@ -1719,6 +1734,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .picker_moves = bindings.moves,
         .transcript_moves = bindings.transcript,
         .transcript_prompts = bindings.transcript_prompts,
+        .transcript_paint_ends = bindings.transcript_paint_ends,
         .transcript_originals = bindings.transcript_originals,
         .transcript_scrollbar = bindings.transcript_scrollbar,
         .transcript_search = bindings.transcript_search,

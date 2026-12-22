@@ -28,6 +28,7 @@ pub const cases = .{
     .{ "test_bare_name_reads_only_a_valid_current_title", bareCurrentName },
     .{ "test_cli_same_literal_title_keeps_clean_native_archive_bytes", repeatLiteralLaunchTitle },
     .{ "test_cli_text_session_name_validates_literal_before_provider", validateLaunchTitle },
+    .{ "test_cli_plain_saved_listing_refuses_name_and_keeps_archive_unchanged", plainListingRejectsName },
     .{ "test_cli_generated_title_persists_only_with_conversation", deferGeneratedTitle },
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_last_assistant_text_distinguishes_blank_stop_from_blank_length", blankAssistantFinishWire },
@@ -599,6 +600,53 @@ fn validateLaunchTitle(ctx: *Case) !void {
         try not(real_route.stderr, "InvalidSessionName");
     }
     try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn plainListingRejectsName(ctx: *Case) !void {
+    const archive = "sessions/owned-list-title.jsonl";
+    const profile = "agent/settings.json";
+    const profile_bytes = "{ }\r\n";
+    const title = "  fictional requested title  ";
+    const cwd = try std.json.Stringify.valueAlloc(ctx.a, ctx.root, .{});
+    const original = try std.mem.concat(ctx.a, u8, &.{
+        "{\"type\":\"header\",\"id\":\"list-title-read\",\"cwd\":",
+        cwd,
+        ",\"name\":\"Recorded fictional title\",\"tipId\":\"read-root\",\"next_seq\":2}\n",
+        "{\"type\":\"message\",\"id\":\"read-root\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional unlisted body\"}\n",
+    });
+    try ctx.write(archive, original);
+    try ctx.write(profile, profile_bytes);
+    const files = try ctx.sessionFiles();
+    try expect(files.len == 1);
+
+    const plain = try ctx.pi(&.{ "--list-sessions", "--offline", "--no-tools", "--no-mcp", "--no-approve" }, .{ .mock = false });
+    try has(plain.stdout, "1. list-title-read  Recorded fictional title  ");
+    try not(plain.stdout, "fictional unlisted body");
+    try eql("", plain.stderr);
+
+    const json = try ctx.pi(&.{ "--list-sessions", "--mode", "json", "--offline", "--no-tools", "--no-mcp", "--no-approve" }, .{ .mock = false });
+    try eql("", json.stderr);
+    const rows = try ctx.jsonLines(json.stdout);
+    try expect(rows.len == 1);
+    try eql("session", try text(rows[0], "type"));
+    try eql("list-title-read", try text(rows[0], "id"));
+    try eql("Recorded fictional title", try text(rows[0], "name"));
+    try eql(try ctx.path(files[0]), try text(rows[0], "path"));
+    try expect(!rows[0].object.contains("firstMessage"));
+    try not(json.stdout, "fictional unlisted body");
+
+    for ([_][]const []const u8{
+        &.{ "--list-sessions", "--name", title, "--offline", "--no-tools", "--no-mcp", "--no-approve" },
+        &.{ "-n", title, "--list-sessions", "--mode", "json", "--offline", "--no-tools", "--no-mcp", "--no-approve" },
+    }) |args| {
+        const denied = try ctx.pi(args, .{ .mock = false, .success = false });
+        try expect(denied.term == .exited and denied.term.exited == 1);
+        try eql("", denied.stdout);
+        try eql("pi: ConflictingSessions\n", denied.stderr);
+    }
+    try Case.expectStringList(files, try ctx.sessionFiles());
+    try eql(original, try ctx.read(archive));
+    try eql(profile_bytes, try ctx.read(profile));
 }
 
 fn deferGeneratedTitle(ctx: *Case) !void {

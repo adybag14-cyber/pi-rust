@@ -6,7 +6,7 @@ const Writer = std.Io.Writer;
 const max_source = 8192;
 const max_nodes = 32;
 const max_edges = 64;
-const Direction = enum { horizontal, vertical };
+const Direction = enum { horizontal, vertical, right_to_left };
 const Node = struct { id: []const u8, label: ?[]const u8 = null };
 const Edge = struct { from: usize, to: usize };
 const Fence = struct { mark: u8, width: usize };
@@ -75,6 +75,8 @@ pub const Diagram = struct {
             const right = self.label(edge.to);
             if (self.direction == .horizontal) {
                 try out.print("{s}[{s}] --> [{s}]{s}\n", .{ pad, left, right, pad });
+            } else if (self.direction == .right_to_left) {
+                try out.print("{s}[{s}] <-- [{s}]{s}\n", .{ pad, right, left, pad });
             } else {
                 if (i != 0) try out.print("{s}{s}\n", .{ pad, pad });
                 try out.print("{s}[{s}]{s}\n{s}  |{s}\n{s}  v{s}\n{s}[{s}]{s}\n", .{
@@ -99,6 +101,8 @@ fn parse(body: []const u8) ?Diagram {
         if (words.next() != null) return null;
         direction = if (eq(value, "LR"))
             .horizontal
+        else if (eq(value, "RL"))
+            .right_to_left
         else if (eq(value, "TD") or eq(value, "TB"))
             .vertical
         else
@@ -109,6 +113,21 @@ fn parse(body: []const u8) ?Diagram {
     while (lines.next()) |raw| {
         var line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "%%")) {
+            // Ordinary comments need a visible separator, never a directive
+            // or another marker. Only the physical CR of CRLF may be ignored.
+            const physical = if (lines.index != null and std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+            const comment = std.mem.trimStart(u8, physical, " ");
+            if (!std.mem.startsWith(u8, comment, "%% ")) return null;
+            const note = std.mem.trim(u8, comment[3..], " ");
+            if (note.len == 0 or note[0] == '{' or note[0] == '}' or note[0] == '%') return null;
+            var previous_percent = false;
+            for (note) |byte| {
+                if (!std.ascii.isPrint(byte) or (previous_percent and byte == '%')) return null;
+                previous_percent = byte == '%';
+            }
+            continue;
+        }
         if (line[line.len - 1] == ';') line = std.mem.trimEnd(u8, line[0 .. line.len - 1], " \t");
         if (std.mem.indexOf(u8, line, "-->")) |at| {
             if (diagram.edge_count == diagram.edges.len) return null;
@@ -401,6 +420,72 @@ test "streaming Mermaid keeps unsupported nested unfinished and over-limit sourc
     try t.expectEqualStrings(supported ++ "\n [A] --> [B] \n", out.written());
 }
 
+test "bounded Mermaid skips only distinct ordinary full-line comments and preserves fallback bytes" {
+    const t = std.testing;
+    const comment_wire = "~~~mermaid\r\nflowchart LR\r\n  %% ordinary note 100%\r\nA[Start] --> B[Done]\r\n%% additional note\r\n~~~\r\nafter";
+    var comment_lines = std.mem.splitScalar(u8, comment_wire, '\n');
+    const commented = readBlock(comment_lines.next().?, comment_wire, &comment_lines) orelse return error.NoDiagram;
+    try t.expectEqual(@as(usize, 2), commented.node_count);
+    try t.expectEqual(@as(usize, 1), commented.edge_count);
+    var comment_storage: [128]u8 = undefined;
+    var comment_writer = Writer.fixed(&comment_storage);
+    try commented.draw(&comment_writer, false);
+    try t.expectEqualStrings("[Start] --> [Done]\n", comment_writer.buffered());
+    try t.expectEqualStrings("after", comment_lines.next().?);
+
+    const comment_prefix = "flowchart LR\nA --> B\n";
+    for ([_][]const u8{
+        "%% before header\n" ++ comment_prefix,
+        "flowchart LR\n%% comment without an edge",
+        comment_prefix ++ "%%unseparated",
+        comment_prefix ++ "%%   ",
+        comment_prefix ++ "%%% ambiguous",
+        comment_prefix ++ "%% % ambiguous",
+        comment_prefix ++ "%% {init: {}}",
+        comment_prefix ++ "%% }",
+        comment_prefix ++ "%% ordinary %% another marker",
+        comment_prefix ++ "%%\tseparated by control",
+        comment_prefix ++ "\t%% prefixed by control",
+        comment_prefix ++ "%% embedded\x1bcontrol",
+        comment_prefix ++ "%% non-ASCII \u{e9}",
+        comment_prefix ++ "%% lone carriage return\r",
+        comment_prefix ++ "%% double carriage return\r\r\n",
+    }) |comment_refused| try t.expect(parse(comment_refused) == null);
+
+    // Pre-admitted literal percent characters in a node label are not comments.
+    const percent_label = parse("flowchart LR\nA[Keep %% literal] --> B") orelse return error.NoDiagram;
+    try t.expectEqualStrings("Keep %% literal", percent_label.label(percent_label.edges[0].from));
+    const comment_cap_prefix = comment_prefix ++ "%% ";
+    const comment_at_cap = comment_cap_prefix ++ ("x" ** (max_source - comment_cap_prefix.len));
+    try t.expect(parse(comment_at_cap) != null);
+    try t.expect(parse(comment_at_cap ++ "x") == null);
+
+    const comment_directive = "~~~mermaid\nflowchart LR\nA --> B\n%%{init: {}}%%\n~~~\nafter";
+    const comment_inline = "~~~mermaid\nflowchart LR\nA --> B %% inline note\n~~~\nafter";
+    for ([_][]const u8{ comment_directive, comment_inline }) |comment_raw| {
+        var comment_fallback = std.mem.splitScalar(u8, comment_raw, '\n');
+        try t.expect(readBlock(comment_fallback.next().?, comment_raw, &comment_fallback) == null);
+        try t.expectEqualStrings("flowchart LR", comment_fallback.next().?);
+    }
+
+    const comment_cases = [_]struct { raw: []const u8, expected: []const u8 }{
+        .{ .raw = comment_wire, .expected = "[Start] --> [Done]\nafter" },
+        .{ .raw = comment_directive, .expected = comment_directive },
+        .{ .raw = comment_inline, .expected = comment_inline },
+    };
+    for (comment_cases) |comment_case| {
+        for (0..comment_case.raw.len + 1) |comment_split| {
+            var comment_stream: Stream = .{};
+            var comment_output: Writer.Allocating = .init(t.allocator);
+            defer comment_output.deinit();
+            try comment_stream.push(&comment_output.writer, comment_case.raw[0..comment_split], false);
+            try comment_stream.push(&comment_output.writer, comment_case.raw[comment_split..], false);
+            try comment_stream.finish(&comment_output.writer, false, true);
+            try t.expectEqualStrings(comment_case.expected, comment_output.written());
+        }
+    }
+}
+
 test "bounded Mermaid text layout supports labelled native flowchart edges only" {
     const t = std.testing;
     const left = parse("flowchart LR\nnew[Start] --> check[Review π];\ncheck --> finish\nfinish[Done]") orelse return error.NoDiagram;
@@ -413,7 +498,7 @@ test "bounded Mermaid text layout supports labelled native flowchart edges only"
     try down.draw(&out, true);
     try t.expectEqualStrings(" [A] \n   | \n   v \n [B] \n", out.buffered());
     for ([_][]const u8{
-        "sequenceDiagram\nA --> B",                       "flowchart RL\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
+        "sequenceDiagram\nA --> B",                       "flowchart BT\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
         "flowchart LR\nA[X] --> B\nA[Y] --> C",           "flowchart LR\nA --> B\nclick A \"example\"", "flowchart LR\nA --> B[<b>unsafe</b>]", "flowchart LR\nA[\x1b] --> B", "flowchart LR\nA[\u{202e}x] --> B",
         "flowchart LR\nA --> B\n" ++ (" " ** max_source),
     }) |unsupported| try t.expect(parse(unsupported) == null);
@@ -433,4 +518,63 @@ test "diagram lookahead leaves unsupported and incomplete fences untouched" {
     var not_closed = std.mem.splitScalar(u8, unfinished, '\n');
     try t.expect(readBlock(not_closed.next().?, unfinished, &not_closed) == null);
     try t.expectEqualStrings("flowchart LR", not_closed.next().?);
+}
+
+test "bounded Mermaid RL reverses the display without changing edge identity" {
+    const t = std.testing;
+    const rtl = parse("flowchart RL\nA[Start] --> B[Finish]") orelse return error.NoDiagram;
+    try t.expectEqual(@as(usize, 1), rtl.edge_count);
+    const rtl_edge = rtl.edges[0];
+    try t.expectEqualStrings("A", rtl.nodes[rtl_edge.from].id);
+    try t.expectEqualStrings("B", rtl.nodes[rtl_edge.to].id);
+
+    var rtl_storage: [128]u8 = undefined;
+    var rtl_writer = Writer.fixed(&rtl_storage);
+    try rtl.draw(&rtl_writer, false);
+    try t.expectEqualStrings("[Finish] <-- [Start]\n", rtl_writer.buffered());
+    rtl_writer = Writer.fixed(&rtl_storage);
+    try rtl.draw(&rtl_writer, true);
+    try t.expectEqualStrings(" [Finish] <-- [Start] \n", rtl_writer.buffered());
+
+    try t.expect(parse("flowchart rl\nA --> B") == null);
+    try t.expect(parse("flowchart RLL\nA --> B") == null);
+}
+
+test "collected Mermaid RL advances only past a complete supported fence" {
+    const t = std.testing;
+    const rtl_complete = "~~~mermaid\r\ngraph RL\r\nA[Plan] --> B[Done]\r\n~~~~\r\nafter";
+    var rtl_lines = std.mem.splitScalar(u8, rtl_complete, '\n');
+    const rtl_block = readBlock(rtl_lines.next().?, rtl_complete, &rtl_lines) orelse return error.NoDiagram;
+    var rtl_storage: [128]u8 = undefined;
+    var rtl_writer = Writer.fixed(&rtl_storage);
+    try rtl_block.draw(&rtl_writer, false);
+    try t.expectEqualStrings("[Done] <-- [Plan]\n", rtl_writer.buffered());
+    try t.expectEqualStrings("after", rtl_lines.next().?);
+
+    const rtl_incomplete = "~~~mermaid\nflowchart RL\nA --> B\n~~\nafter";
+    var rtl_fallback = std.mem.splitScalar(u8, rtl_incomplete, '\n');
+    try t.expect(readBlock(rtl_fallback.next().?, rtl_incomplete, &rtl_fallback) == null);
+    try t.expectEqualStrings("flowchart RL", rtl_fallback.next().?);
+}
+
+test "streaming Mermaid RL is invariant across every chunk split" {
+    const t = std.testing;
+    const rtl_wire = "before\n~~~mermaid\r\nflowchart RL\r\nA[Start] --> B[R\u{e9}sum\u{e9}]\r\n~~~~\r\nafter";
+    const rtl_presented = "before\n [R\u{e9}sum\u{e9}] <-- [Start] \nafter";
+    const rtl_refused = "before\n~~~mermaid\nflowchart BT\nA --> B\n~~~\nafter";
+    const rtl_cases = [_]struct { raw: []const u8, expected: []const u8 }{
+        .{ .raw = rtl_wire, .expected = rtl_presented },
+        .{ .raw = rtl_refused, .expected = rtl_refused },
+    };
+    for (rtl_cases) |rtl_case| {
+        for (0..rtl_case.raw.len + 1) |rtl_split| {
+            var rtl_stream: Stream = .{};
+            var rtl_output: Writer.Allocating = .init(t.allocator);
+            defer rtl_output.deinit();
+            try rtl_stream.push(&rtl_output.writer, rtl_case.raw[0..rtl_split], true);
+            try rtl_stream.push(&rtl_output.writer, rtl_case.raw[rtl_split..], true);
+            try rtl_stream.finish(&rtl_output.writer, true, true);
+            try t.expectEqualStrings(rtl_case.expected, rtl_output.written());
+        }
+    }
 }

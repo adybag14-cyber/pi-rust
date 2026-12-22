@@ -170,6 +170,8 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        // Once full, the next nonblank row is outside the archive limit.
+        if (header != null and rows.items.len >= 131072) return error.SessionTooLarge;
         try @import("../ai/wire.zig").checkJson(arena, line);
         const data = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
         const kind = try string(data, "type");
@@ -184,7 +186,6 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
             continue;
         }
         if (eq(kind, "session")) return error.InvalidSession;
-        if (rows.items.len >= 131072) return error.SessionTooLarge;
         // An edited or compacted tree may require multiple different
         // projections of the same ancestor. Never export a superseded prompt
         // or silently splice such branches into a single unedited tree.
@@ -637,4 +638,46 @@ test "Pi provenance shares canonical message kinds and owns other retained kinds
     try std.testing.expectEqualStrings("revised", sess.entries.items[0].content);
     try std.testing.expectEqualStrings("second", sess.entries.items[1].id);
     try std.testing.expectEqualStrings("kept", sess.entries.items[1].content);
+}
+
+test "Pi projection checks the physical row bound before decoding an excess row" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const header = "{\"type\":\"session\",\"id\":\"cap-fixture\",\"cwd\":\".\"}\n";
+    const first_row = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"selected\"}}\n";
+    const inert_row = "{\"type\":\"custom\"}\n";
+    const blank_tail = " \t\r\n\n";
+    const invalid_type = "{\"type\":9}\n";
+    const inert_count: usize = 131_071;
+    const head = header ++ first_row;
+    const admitted_bytes = head.len + inert_count * inert_row.len + blank_tail.len;
+    try t.expectEqual(@as(usize, 2_359_397), admitted_bytes);
+    try t.expectEqual(@as(usize, 2_359_408), admitted_bytes + invalid_type.len);
+    try t.expect(admitted_bytes + invalid_type.len < Session.max_session_bytes);
+
+    // The same malformed row is still an error in the admitted prefix.
+    try t.expectError(error.InvalidSession, Session.parseArchive(gpa, header ++ invalid_type, .active));
+
+    const raw = try gpa.alloc(u8, admitted_bytes + invalid_type.len);
+    defer gpa.free(raw);
+    @memcpy(raw[0..head.len], head);
+    var offset: usize = head.len;
+    for (0..inert_count) |_| {
+        @memcpy(raw[offset..][0..inert_row.len], inert_row);
+        offset += inert_row.len;
+    }
+    @memcpy(raw[offset..admitted_bytes], blank_tail);
+    @memcpy(raw[admitted_bytes..], invalid_type);
+
+    // Exactly 131,072 nonblank rows follow the header, but only the first
+    // row belongs to this explicitly selected legacy branch.
+    const view: Session.ArchiveView = .{ .leaf = "legacy-1" };
+    {
+        var selected = try Session.parseArchive(gpa, raw[0..admitted_bytes], view);
+        defer selected.deinit();
+        try t.expectEqual(@as(usize, 1), selected.entries.items.len);
+        try t.expectEqualStrings("legacy-1", selected.lastEntryId().?);
+        try t.expectEqualStrings("selected", selected.entries.items[0].content);
+    }
+    try t.expectError(error.SessionTooLarge, Session.parseArchive(gpa, raw, view));
 }

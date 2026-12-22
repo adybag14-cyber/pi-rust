@@ -157,26 +157,42 @@ fn tightSnippet(content: []const u8, hit: Focus.Hit, width: usize) Excerpt {
     return snippet(content, start, width);
 }
 
+// Refine only the already chosen excerpt. Keep its old rendering when the
+// first anchor fits, or the fallback already shows a complete focus term.
+fn fittingTightExcerpt(content: []const u8, focus: Focus, hit: Focus.Hit, width: usize, fallback: Excerpt) Excerpt {
+    if (hit.anchor_bytes <= width or focus.match(fallback.content, hit.index).score != 0) return fallback;
+    // Use the same terms, order and prefix as the already admitted Focus.match.
+    const admitted = content[0..@min(content.len, 32768)];
+    for (focus.terms[0..focus.count]) |term| {
+        if (term.len > width) continue;
+        const offset = std.ascii.findIgnoreCase(admitted, term) orelse continue;
+        const part = tightSnippet(content, .{ .offset = offset, .anchor_bytes = term.len }, width);
+        if (std.ascii.findIgnoreCase(part.content, term) != null and std.unicode.utf8ValidateSlice(part.content)) return part;
+    }
+    return fallback;
+}
+
 /// Retain one useful readable excerpt when the normal historical layout
 /// cannot fit. Follow the same focus ranking, preferring newer ties.
 fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit: usize, focus: Focus) error{WriteFailed}!bool {
     const room = limit -| (summary_header.len + tight_summary_notice.len);
-    var best: ?struct { excerpt: Excerpt, role: []const u8, score: usize } = null;
+    var best: ?struct { excerpt: Excerpt, hit: Focus.Hit, width: usize } = null;
     for (older, 0..) |entry, i| {
         if (entry.hiddenCustom() or entry.terminalDiagnostic()) continue;
         const overhead = entry.role.len +| 11; // Both optional ellipses, role and line delimiters.
         if (room <= overhead) continue;
         const hit = focus.match(entry.content, i);
-        if (best) |old| if (hit.score < old.score) continue;
+        if (best) |old| if (hit.score < old.hit.score) continue;
         const width = @min(200, room - overhead);
         const part = tightSnippet(entry.content, hit, width);
         if (part.content.len == 0 or !std.unicode.utf8ValidateSlice(part.content)) continue;
-        best = .{ .excerpt = part, .role = entry.role, .score = hit.score };
+        best = .{ .excerpt = part, .hit = hit, .width = width };
     }
     const chosen = best orelse return false;
+    const selected = older[chosen.hit.index];
     var bounded: SummaryWriter = .{ .sink = writer, .remaining = limit };
     try bounded.write(&.{ summary_header, tight_summary_notice });
-    try writeExcerpt(&bounded, chosen.role, chosen.excerpt);
+    try writeExcerpt(&bounded, selected.role, fittingTightExcerpt(selected.content, focus, chosen.hit, chosen.width, chosen.excerpt));
     return !bounded.clipped;
 }
 
@@ -756,6 +772,32 @@ test "tight local compaction preserves a complete fitting UTF-8 focus keyword" {
     writer = std.Io.Writer.fixed(&storage);
     try t.expect(try writeTightSummary(&writer, &.{&visible}, overhead + 10, focus));
     try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ...éé東京...\n", writer.buffered());
+}
+
+test "tight local compaction uses a later complete focus keyword when the first is too wide" {
+    const t = std.testing;
+    const wide_keyword = "oversized-anchor";
+    const fitting_keyword = "東京";
+    const visible: Entry = .{ .id = "visible", .parent_id = null, .role = "user", .content = "é" ** 20 ++ wide_keyword ++ " 界 " ++ fitting_keyword ++ " 界" };
+    const lower_ranked: Entry = .{ .id = "lower", .parent_id = null, .role = "user", .content = fitting_keyword };
+    const hidden: Entry = .{ .id = "hidden", .parent_id = null, .role = "custom", .display = false, .content = wide_keyword ++ " " ++ fitting_keyword ++ " hidden fixture" };
+    const failure: Entry = .{ .id = "failure", .parent_id = null, .role = "assistant", .is_error = true, .stop_reason = .@"error", .content = wide_keyword ++ " " ++ fitting_keyword ++ " terminal fixture" };
+    const focus = try Focus.parse(wide_keyword ++ "\u{3000}" ++ fitting_keyword);
+    const limit = summary_header.len + tight_summary_notice.len + "user".len + 11 + fitting_keyword.len;
+    var storage: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try t.expect(try writeTightSummary(&writer, &.{ &visible, &lower_ranked, &hidden, &failure }, limit, focus));
+    try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ..." ++ fitting_keyword ++ "...\n", writer.buffered());
+    try t.expectEqual(@as(usize, limit), writer.buffered().len);
+    try t.expect(std.unicode.utf8ValidateSlice(writer.buffered()));
+
+    writer = std.Io.Writer.fixed(&storage);
+    try t.expect(try writeTightSummary(&writer, &.{&visible}, limit, try Focus.parse(wide_keyword)));
+    try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ...éover...\n", writer.buffered());
+
+    writer = std.Io.Writer.fixed(&storage);
+    try t.expect(try writeTightSummary(&writer, &.{&visible}, limit, try Focus.parse("")));
+    try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ééé...\n", writer.buffered());
 }
 
 test "local compaction keeps a readable focused excerpt under a tight byte cap" {
