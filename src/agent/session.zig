@@ -3089,6 +3089,35 @@ test "fork and active clone refuse a stale file without changing the visible ses
     try std.testing.expectEqualStrings(external, source_after);
 }
 
+test "caller-byte Pi archive admits the exact byte limit and refuses one byte over" {
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix = "{\"type\":\"session\",\"version\":3,\"id\":\"byte-boundary\",\"cwd\":\".\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"chosen\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"one row\"}}\n";
+    const limit: usize = Session.max_session_bytes;
+    try t.expectEqual(@as(usize, 33_554_432), limit);
+    try t.expectEqual(@as(usize, 157), prefix.len);
+
+    const supplied = try a.alloc(u8, limit + 1);
+    defer a.free(supplied);
+    @memset(supplied, ' ');
+    @memcpy(supplied[0..prefix.len], prefix);
+
+    const view: Session.ArchiveView = .{ .leaf = "chosen" };
+    var refuse_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.SessionTooLarge, Session.parseArchive(refuse_allocation.allocator(), supplied, view));
+    try t.expect(!refuse_allocation.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), refuse_allocation.alloc_index);
+
+    // The same fully initialized bytes with one padding byte removed fit.
+    var selected = try Session.parseArchive(a, supplied[0..limit], view);
+    defer selected.deinit();
+    try t.expect(selected.foreign_source and !selected.dirty);
+    try t.expectEqual(@as(usize, 1), selected.entries.items.len);
+    try t.expectEqualStrings("chosen", selected.lastEntryId().?);
+    try t.expectEqualStrings("one row", selected.entries.items[0].content);
+}
+
 test "parser rejects corrupt trees and recovers legacy missing sequence" {
     const gpa = std.testing.allocator;
     const header = "{\"type\":\"header\",\"id\":\"test\",\"cwd\":\".\"}\n";
