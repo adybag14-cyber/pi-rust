@@ -189,6 +189,32 @@ fn parseCollapseChangelog(value: Value) ?bool {
     return if (value == .bool) value.bool else null;
 }
 
+const PaletteDepthPreference = enum {
+    automatic,
+    indexed,
+    rgb,
+
+    fn parse(value: Value) ?PaletteDepthPreference {
+        return switch (value) {
+            .bool => if (value.bool) .rgb else .indexed,
+            .string => if (std.mem.eql(u8, value.string, "auto")) .automatic else null,
+            else => null,
+        };
+    }
+
+    fn fromSetting(value: ?bool) PaletteDepthPreference {
+        return if (value) |enabled| (if (enabled) .rgb else .indexed) else .automatic;
+    }
+
+    fn setting(self: PaletteDepthPreference) ?bool {
+        return switch (self) {
+            .automatic => null,
+            .indexed => false,
+            .rgb => true,
+        };
+    }
+};
+
 /// Reloadable local presentation only. Never carries a provider, a path,
 /// terminal clipboard/image permission, tools or an endpoint.
 pub const LocalPresentation = struct {
@@ -207,6 +233,12 @@ pub const LocalPresentation = struct {
     fullscreen_exit_output: ?FullscreenExitOutput = .unchanged,
     terminal_progress: ?bool = default_terminal_progress,
     collapse_changelog: ?bool = default_collapse_changelog,
+    // A malformed present setting holds the last good owner depth.
+    palette_depth: ?PaletteDepthPreference = .automatic,
+
+    pub fn ownerPaletteReloadAllowed(s: *const Settings, color_output: bool, local_fullscreen: bool, has_owner: bool) bool {
+        return color_output and local_fullscreen and has_owner and s.project_palette_depth == null;
+    }
 
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
@@ -219,7 +251,14 @@ pub const LocalPresentation = struct {
             .fullscreen_exit_output = s.fullscreen_exit_output,
             .terminal_progress = s.terminal_progress,
             .collapse_changelog = s.collapse_changelog,
+            .palette_depth = PaletteDepthPreference.fromSetting(s.true_color),
         };
+    }
+
+    /// The automatic depth is captured once from the launcher's existing hints.
+    pub fn stagedPaletteRgb(self: LocalPresentation, staged: LocalPresentation, automatic_rgb: bool) bool {
+        const choice = staged.palette_depth orelse (self.palette_depth orelse .automatic);
+        return choice.setting() orelse automatic_rgb;
     }
 
     /// Only a later local fullscreen chooser observes a committed owner
@@ -275,8 +314,10 @@ pub const LocalPresentation = struct {
             };
             if (terminal == .object) {
                 if (terminal.object.get("showTerminalProgress")) |value| out.terminal_progress = parseTerminalProgress(value);
+                if (terminal.object.get("trueColor")) |value| out.palette_depth = PaletteDepthPreference.parse(value);
             } else {
                 out.terminal_progress = null;
+                out.palette_depth = null;
             }
         }
         if (obj.get("markdown")) |markdown| {
@@ -303,7 +344,9 @@ pub const LocalPresentation = struct {
         const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
         const last_good_progress = self.terminal_progress orelse default_terminal_progress;
         const last_good_changelog = self.collapse_changelog orelse default_collapse_changelog;
+        const last_good_depth = self.palette_depth orelse .automatic;
         self.* = staged;
+        if (self.palette_depth == null) self.palette_depth = last_good_depth;
         if (self.output_pad == null) self.output_pad = last_good_pad;
         if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
@@ -471,6 +514,8 @@ pub const Settings = struct {
     theme: ?[]const u8 = null,
     external_editor: ?[]const u8 = null,
     true_color: ?bool = null,
+    // An admitted project choice remains fixed at startup, including explicit auto.
+    project_palette_depth: ?PaletteDepthPreference = null,
     terminal_progress: bool = default_terminal_progress,
     terminal_images: TerminalImageSettings = .{},
     notices: NoticeSettings = .{},
@@ -702,10 +747,9 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
             if (terminal.object.get("trueColor")) |value| {
                 // "auto" removes a lower-layer preference; an invalid
                 // optional hint is inert, not permission for RGB escapes.
-                if (value == .bool) {
-                    s.true_color = value.bool;
-                } else if (value == .string and std.mem.eql(u8, value.string, "auto")) {
-                    s.true_color = null;
+                if (PaletteDepthPreference.parse(value)) |choice| {
+                    s.true_color = choice.setting();
+                    if (!profile_deadline) s.project_palette_depth = choice;
                 }
             }
         }
@@ -1700,6 +1744,64 @@ test "nested terminal color preferences honor explicit booleans and auto" {
     try std.testing.expectEqual(@as(?bool, true), s.true_color);
     try layer(a, &s, "{\"terminal\":{\"trueColor\":\"auto\"}}");
     try std.testing.expect(s.true_color == null);
+}
+
+test "owner palette depth reload honors last good values and pins explicit project choices" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fixture = struct {
+        fn stage(raw: []const u8) !LocalPresentation {
+            const parsed = try std.json.parseFromSlice(Value, std.testing.allocator, raw, .{});
+            defer parsed.deinit();
+            return (LocalPresentation{}).merged(parsed.value.object);
+        }
+    };
+    var startup = try parse(a, "{\"terminal\":{\"trueColor\":false}}");
+    defer startup.deinit(a);
+    try t.expect(LocalPresentation.ownerPaletteReloadAllowed(&startup, true, true, true));
+    try t.expect(!LocalPresentation.ownerPaletteReloadAllowed(&startup, false, true, true));
+    try t.expect(!LocalPresentation.ownerPaletteReloadAllowed(&startup, true, false, true));
+    try t.expect(!LocalPresentation.ownerPaletteReloadAllowed(&startup, true, true, false));
+
+    var live = LocalPresentation.fromStartup(startup);
+    try t.expect(!live.stagedPaletteRgb(live, true));
+    const yes = try Fixture.stage("{\"terminal\":{\"trueColor\":true}}");
+    try t.expect(live.stagedPaletteRgb(yes, false));
+    live.commit(yes);
+    for ([_][]const u8{
+        "{\"terminal\":{\"trueColor\":\"True\"}}",
+        "{\"terminal\":{\"trueColor\":null}}",
+        "{\"terminal\":42}",
+    }) |raw| {
+        const invalid = try Fixture.stage(raw);
+        try t.expect(live.stagedPaletteRgb(invalid, false));
+        live.commit(invalid);
+        try t.expect(live.stagedPaletteRgb(live, false));
+    }
+    const automatic = try Fixture.stage("{\"terminal\":{\"trueColor\":\"auto\"}}");
+    try t.expect(!live.stagedPaletteRgb(automatic, false));
+    try t.expect(live.stagedPaletteRgb(automatic, true));
+    const absent = try Fixture.stage("{\"terminal\":{\"unrelated\":true}}");
+    try t.expect(!live.stagedPaletteRgb(absent, false));
+    try t.expect(live.stagedPaletteRgb(absent, true));
+    live.commit(automatic);
+    try t.expect(!live.stagedPaletteRgb(live, false));
+    const no = try Fixture.stage("{\"terminal\":{\"trueColor\":false}}");
+    try t.expect(!live.stagedPaletteRgb(no, true));
+
+    const Project = struct { document: []const u8, effective: ?bool, pins_depth: bool };
+    for ([_]Project{
+        .{ .document = "{\"terminal\":{\"trueColor\":false}}", .effective = false, .pins_depth = true },
+        .{ .document = "{\"terminal\":{\"trueColor\":true}}", .effective = true, .pins_depth = true },
+        .{ .document = "{\"terminal\":{\"trueColor\":\"auto\"}}", .effective = null, .pins_depth = true },
+        .{ .document = "{\"terminal\":{\"trueColor\":260}}", .effective = false, .pins_depth = false },
+    }) |project| {
+        var trial = try parse(a, "{\"terminal\":{\"trueColor\":false}}");
+        defer trial.deinit(a);
+        try layerScoped(a, &trial, project.document, false);
+        try t.expectEqual(project.effective, trial.true_color);
+        try t.expectEqual(!project.pins_depth, LocalPresentation.ownerPaletteReloadAllowed(&trial, true, true, true));
+    }
 }
 
 test "loadMergeTrusted skips project when untrusted" {

@@ -160,6 +160,17 @@ fn pageJsonSize(scratch: []u8, value: anytype) ?usize {
     return writer.buffered().len;
 }
 
+const entry_page_empty_stack_size = @min(256, entry_page_data_max);
+
+fn ensureEmptyEntryPageSize(arena: Allocator, data: EntryPageData) !void {
+    var small: [entry_page_empty_stack_size]u8 = undefined;
+    if (pageJsonSize(&small, data) != null) return;
+
+    const scratch = try arena.alloc(u8, entry_page_data_max);
+    defer arena.free(scratch);
+    if (pageJsonSize(scratch, data) == null) return error.EntryPageTooLarge;
+}
+
 // This is a native opt-in picker view, not the default all-branch list.
 const visible_fork_max_ancestors: usize = 4096;
 const visible_fork_max_rows: usize = 256;
@@ -1634,14 +1645,15 @@ pub const Server = struct {
         // Validate the exact selection and issued position before projecting
         // any entries or allocating the page serializer's scratch space.
         const suffix = try sess.entriesAfter(try self.entryPageSince(obj, format, stable_selection, leaf_index));
-        const scratch = try arena.alloc(u8, entry_page_data_max);
         const empty: EntryPageData = .{ .entries = &.{}, .leafId = nullable(leaf) };
-        const empty_bytes = pageJsonSize(scratch, empty) orelse return error.EntryPageTooLarge;
         if (suffix.len == 0) {
+            try ensureEmptyEntryPageSize(arena, empty);
             try req.ok(empty);
             if (stable_selection) self.stable_entry_resume = null;
             return;
         }
+        const scratch = try arena.alloc(u8, entry_page_data_max);
+        const empty_bytes = pageJsonSize(scratch, empty) orelse return error.EntryPageTooLarge;
         const next_ticket: ?u32 = if (stable_selection) self.stable_entry_ticket + 1 else null;
 
         // With the same compact options as Request.ok, replacing [] with
@@ -2318,6 +2330,86 @@ const Events = struct {
         }
     }
 };
+
+test "RPC empty bounded entry pages use small scratch without changing their data cap" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const Fixture = struct {
+        const end_id = "fictional-physical-end";
+
+        fn load(allocator: Allocator, leaf: ?[]const u8) !session.Session {
+            const header = "{\"type\":\"header\",\"id\":\"fictional-entry-page\",\"cwd\":\".\"}\n";
+            const id = leaf orelse return session.Session.parseJsonlAt(allocator, header, null);
+            const quoted = try std.json.Stringify.valueAlloc(allocator, id, options);
+            defer allocator.free(quoted);
+            const bytes = try std.mem.concat(allocator, u8, &.{
+                header,
+                "{\"type\":\"message\",\"id\":",
+                quoted,
+                ",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional selected row\"}\n",
+                "{\"type\":\"message\",\"id\":\"" ++ end_id ++ "\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional last row\"}\n",
+            });
+            defer allocator.free(bytes);
+            var stored = try session.Session.parseJsonlAt(allocator, bytes, null);
+            errdefer stored.deinit();
+            try stored.setTip(id);
+            return stored;
+        }
+
+        fn page(stored: *const session.Session, since: ?[]const u8) !EntryPageData {
+            const suffix = try stored.entriesAfter(since);
+            try std.testing.expectEqual(@as(usize, 0), suffix.len);
+            return .{ .entries = &.{}, .leafId = nullable(stored.lastEntryId()) };
+        }
+    };
+
+    var no_alloc = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const small = [_]struct { leaf: ?[]const u8, json: []const u8 }{
+        .{ .leaf = null, .json = "{\"entries\":[],\"leafId\":null}" },
+        .{ .leaf = "stored-row", .json = "{\"entries\":[],\"leafId\":\"stored-row\"}" },
+        .{ .leaf = "stored\"leaf\\end", .json = "{\"entries\":[],\"leafId\":\"stored\\\"leaf\\\\end\"}" },
+    };
+    for (small) |item| {
+        var stored = try Fixture.load(gpa, item.leaf);
+        defer stored.deinit();
+        const empty = try Fixture.page(&stored, if (item.leaf != null) Fixture.end_id else null);
+        try ensureEmptyEntryPageSize(no_alloc.allocator(), empty);
+        var scratch: [entry_page_empty_stack_size]u8 = undefined;
+        const len = pageJsonSize(&scratch, empty) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(item.json, scratch[0..len]);
+    }
+
+    const ascii_overhead = "{\"entries\":[],\"leafId\":\"\"}".len;
+    const small_leaf_bytes = entry_page_empty_stack_size - ascii_overhead;
+    const long_leaf = "x" ** 1024;
+    const escaped_leaf = "\"" ** 128;
+    const leaves = [_][]const u8{ long_leaf[0..small_leaf_bytes], long_leaf[0 .. small_leaf_bytes + 1], long_leaf, escaped_leaf };
+    for (leaves) |leaf| {
+        var stored = try Fixture.load(gpa, leaf);
+        defer stored.deinit();
+        const empty = try Fixture.page(&stored, Fixture.end_id);
+        try testing.expect(empty.leafId == .string);
+        try testing.expectEqualStrings(leaf, empty.leafId.string);
+        if (leaf.len == small_leaf_bytes) {
+            try ensureEmptyEntryPageSize(no_alloc.allocator(), empty);
+            try testing.expect(!no_alloc.has_induced_failure);
+        } else {
+            var fail_fallback = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+            try testing.expectError(error.OutOfMemory, ensureEmptyEntryPageSize(fail_fallback.allocator(), empty));
+            try testing.expect(fail_fallback.has_induced_failure);
+            try ensureEmptyEntryPageSize(gpa, empty);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), no_alloc.alloc_index);
+
+    // Measure the full response data limit independently of archive admission.
+    const exact_leaf_bytes = entry_page_data_max - ascii_overhead;
+    const edge_leaf = try gpa.alloc(u8, exact_leaf_bytes + 1);
+    defer gpa.free(edge_leaf);
+    @memset(edge_leaf, 'x');
+    try ensureEmptyEntryPageSize(gpa, .{ .entries = &.{}, .leafId = nullable(edge_leaf[0..exact_leaf_bytes]) });
+    try testing.expectError(error.EntryPageTooLarge, ensureEmptyEntryPageSize(gpa, .{ .entries = &.{}, .leafId = nullable(edge_leaf) }));
+}
 
 test "RPC tree neighborhood omits structural kinds before charging presentation bytes" {
     const testing = std.testing;

@@ -226,7 +226,12 @@ fn readContext(gpa: std.mem.Allocator, io: Io, path: []const u8, required: bool)
         if (required) return error.ExpectedPromptFile;
         return null;
     }
-    const data = try dir.readFileAlloc(io, path, gpa, .limited(1024 * 1024));
+    const max_bytes = 1024 * 1024;
+    if (required and stat.size > max_bytes) return error.StreamTooLong;
+    // The reader's limit is exclusive. For explicit @files, reserve one
+    // bounded lookahead byte so an exact 1 MiB file can end at EOF.
+    const read_limit: usize = if (required) max_bytes + 1 else max_bytes;
+    const data = try dir.readFileAlloc(io, path, gpa, .limited(read_limit));
     errdefer gpa.free(data);
     if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidContextEncoding;
     if (std.mem.startsWith(u8, data, "\xef\xbb\xbf")) {
@@ -590,6 +595,94 @@ test "context override wins, BOM is stripped and prompt files require explicit s
     try std.testing.expectError(error.InvalidContextEncoding, promptInput(a, io, dir, "@bad.md"));
     try std.testing.expectError(error.ExpectedPromptFile, promptInput(a, io, dir, "@."));
     try std.testing.expectError(error.FileNotFound, promptInput(a, io, dir, "@absent.md"));
+}
+
+test "explicit prompt files accept exactly one MiB and still refuse oversized inputs" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const max_bytes = 1024 * 1024;
+    const fixture = try a.alloc(u8, max_bytes + 1);
+    @memset(fixture, 'x');
+    fixture[max_bytes - 1] = 'y';
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try std.fs.path.resolve(a, &.{buf[0..try tmp.dir.realPath(plain, &buf)]});
+    const leaf = "SYSTEM.md";
+    const explicit = "@" ++ leaf;
+    const Probe = struct {
+        threadlocal var owned_path: []const u8 = "";
+        threadlocal var reported_size: ?u64 = null;
+        threadlocal var stats: usize = 0;
+        threadlocal var opens: usize = 0;
+
+        fn reset(size: ?u64) void {
+            reported_size = size;
+            stats = 0;
+            opens = 0;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (dir.handle != Io.Dir.cwd().handle or opts.follow_symlinks or !std.mem.eql(u8, path, owned_path)) return error.AccessDenied;
+            stats += 1;
+            var result = try t.io.vtable.dirStatFile(userdata, dir, path, opts);
+            if (reported_size) |size| result.size = size;
+            return result;
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (dir.handle != Io.Dir.cwd().handle or opts.mode != .read_only or !std.mem.eql(u8, path, owned_path)) return error.AccessDenied;
+            opens += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn expectCalls(expected_opens: usize) !void {
+            try t.expectEqual(@as(usize, 1), stats);
+            try t.expectEqual(expected_opens, opens);
+        }
+    };
+    Probe.owned_path = try std.fs.path.resolve(a, &.{ root, leaf });
+    defer {
+        Probe.owned_path = "";
+        Probe.reset(null);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = leaf, .data = fixture[0..max_bytes] });
+    Probe.reset(null);
+    try t.expectEqualStrings(fixture[0..max_bytes], try promptInput(a, io, root, explicit));
+    try Probe.expectCalls(1);
+    Probe.reset(null);
+    try t.expectError(error.StreamTooLong, loadOptional(a, io, root, leaf));
+    try Probe.expectCalls(1);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = leaf, .data = fixture });
+    Probe.reset(null);
+    try t.expectError(error.StreamTooLong, promptInput(a, io, root, explicit));
+    try Probe.expectCalls(0);
+    // Model a stale size without changing the admitted path or performing a
+    // race in the fixture: the stream limit must still reject the extra byte.
+    Probe.reset(max_bytes);
+    try t.expectError(error.StreamTooLong, promptInput(a, io, root, explicit));
+    try Probe.expectCalls(1);
+
+    @memcpy(fixture[0..3], "\xef\xbb\xbf");
+    try tmp.dir.writeFile(plain, .{ .sub_path = leaf, .data = fixture[0..max_bytes] });
+    Probe.reset(null);
+    try t.expectEqualStrings(fixture[3..max_bytes], try promptInput(a, io, root, explicit));
+    try Probe.expectCalls(1);
+    fixture[max_bytes - 1] = 0xff;
+    try tmp.dir.writeFile(plain, .{ .sub_path = leaf, .data = fixture[0..max_bytes] });
+    Probe.reset(null);
+    try t.expectError(error.InvalidContextEncoding, promptInput(a, io, root, explicit));
+    try Probe.expectCalls(1);
 }
 
 test "empty conventional APPEND bodies do not add separators" {

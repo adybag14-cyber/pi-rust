@@ -155,17 +155,25 @@ pub const Snapshot = struct {
     /// Only the active ancestry; no authorization, labels or bodies of
     /// suppressed records are copied into this result.
     pub fn init(gpa: Allocator, s: *const session.Session) !Snapshot {
+        const count = try s.branchEntryCountAt(null);
         var memory = std.heap.ArenaAllocator.init(gpa);
         errdefer memory.deinit();
         const a = memory.allocator();
-        const entries = try s.branchEntries(gpa);
-        defer gpa.free(entries);
-        const rows = try a.alloc(Row, entries.len);
-        for (rows, entries) |*row, e| {
+        const rows = try a.alloc(Row, count);
+        var current = s.lastEntryId();
+        var pos = rows.len;
+        // Walk the validated ancestry into its final oldest-to-newest slots.
+        while (current) |id| {
+            if (pos == 0) return error.InvalidSession;
+            const e = s.entry(id) orelse return error.InvalidSession;
+            pos -= 1;
+            const row = &rows[pos];
             row.* = Row.from(e);
             row.entryId = try a.dupe(u8, e.id);
             if (row.text) |t| row.text = try a.dupe(u8, t);
+            current = e.parent_id;
         }
+        if (pos != 0) return error.InvalidSession;
         return .{ .memory = memory, .rows = rows };
     }
 
@@ -174,6 +182,75 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 };
+
+test "text snapshots fit final owned storage without a temporary ancestry vector" {
+    const t = std.testing;
+    const Reference = struct {
+        fn measure(backing: *std.heap.FixedBufferAllocator) !usize {
+            var memory = std.heap.ArenaAllocator.init(backing.allocator());
+            defer memory.deinit();
+            const a = memory.allocator();
+            _ = try a.alloc(Row, 3);
+            const first_extent = backing.end_index;
+            // Same sizes in either direction: visible, omitted, visible.
+            for ([_]bool{ true, false, true }) |visible| {
+                _ = try a.dupe(u8, "m0");
+                if (visible) _ = try a.dupe(u8, "x");
+            }
+            try t.expectEqual(first_extent, backing.end_index);
+            return backing.end_index;
+        }
+    };
+
+    var storage: [2048]u8 align(64) = undefined;
+    var result_backing: std.heap.FixedBufferAllocator = undefined;
+    var snapshot = blk: {
+        var source = try session.Session.init(t.allocator, "bounded-snapshot", ".");
+        defer source.deinit();
+        const root = try source.appendMessage(null, "user", "a", null, null);
+        _ = try source.appendMessage(root, "assistant", "off branch", null, null);
+        const middle = try source.append(.{
+            .id = "",
+            .parent_id = root,
+            .role = "custom",
+            .custom_type = "fixture",
+            .display = false,
+            .content = "omitted",
+        });
+        const tip = try source.appendMessage(middle, "assistant", "b", null, null);
+
+        var calibration = std.heap.FixedBufferAllocator.init(&storage);
+        const limit = try Reference.measure(&calibration);
+        {
+            var crowded = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+            const caller = crowded.allocator();
+            const old_ancestry = try source.branchEntries(caller);
+            defer caller.free(old_ancestry);
+            try t.expectEqual(@as(usize, 3), old_ancestry.len);
+            try t.expect(crowded.end_index > 0);
+            try t.expectError(error.OutOfMemory, Reference.measure(&crowded));
+        }
+
+        result_backing = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+        var result = try Snapshot.init(result_backing.allocator(), &source);
+        errdefer result.deinit();
+        try t.expectEqual(limit, result_backing.end_index);
+        for (result.rows, [_][]const u8{ root, middle, tip }) |row, id| {
+            const original = source.entry(id).?;
+            try t.expect(row.entryId.ptr != original.id.ptr);
+            if (row.text) |copied| try t.expect(copied.ptr != original.content.ptr);
+        }
+        break :blk result;
+    };
+    defer snapshot.deinit();
+    try t.expectEqual(@as(usize, 3), snapshot.rows.len);
+    try t.expectEqualStrings("m1", snapshot.rows[0].entryId);
+    try t.expectEqualStrings("a", snapshot.rows[0].text.?);
+    try t.expectEqualStrings("m3", snapshot.rows[1].entryId);
+    try t.expect(snapshot.rows[1].role == .custom and snapshot.rows[1].omitted == .custom and snapshot.rows[1].text == null);
+    try t.expectEqualStrings("m4", snapshot.rows[2].entryId);
+    try t.expectEqualStrings("b", snapshot.rows[2].text.?);
+}
 
 test "text snapshots outlive their source without retaining ignored payloads" {
     const t = std.testing;

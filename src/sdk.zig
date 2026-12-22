@@ -1466,16 +1466,22 @@ pub const History = struct {
             },
             .children => |parent| result: {
                 if (parent) |key| if (session.entry(key) == null) return error.UnknownEntry;
-                var children: std.ArrayList(*const agent.SessionEntry) = .empty;
-                defer children.deinit(gpa);
+                const matches_parent = struct {
+                    fn matches(actual: ?[]const u8, expected: ?[]const u8) bool {
+                        return if (expected) |key| std.mem.eql(u8, actual orelse return false, key) else actual == null;
+                    }
+                }.matches;
+                var count: usize = 0;
                 for (session.entries.items) |*e| {
-                    if (parent) |key| {
-                        if (!std.mem.eql(u8, e.parent_id orelse continue, key)) continue;
-                    } else if (e.parent_id != null) continue;
-                    try children.append(gpa, e);
+                    if (matches_parent(e.parent_id, parent)) count += 1;
                 }
-                const rows = try a.alloc(Entry, children.items.len);
-                for (rows, children.items) |*row, e| row.* = try Entry.from(a, e);
+                const rows = try a.alloc(Entry, count);
+                var next: usize = 0;
+                for (session.entries.items) |*e| {
+                    if (!matches_parent(e.parent_id, parent)) continue;
+                    rows[next] = try Entry.from(a, e);
+                    next += 1;
+                }
                 break :result rows;
             },
         };
@@ -1616,6 +1622,17 @@ pub const EntrySnapshot = struct {
 /// Native and Pi JSONL views. The tree variant includes private siblings
 /// and refuses Pi archives that require context edits or compaction.
 pub const ArchiveView = agent.Session.ArchiveView;
+
+/// One borrowed synchronous source of archive bytes. A read must initialize
+/// the returned number of bytes in the nonempty destination, at most its
+/// length. Zero means EOF; a positive short read is progress. Do not retain
+/// the destination. The caller owns and closes the source.
+pub const ArchiveReader = struct {
+    pub const Error = error{ Canceled, ReadFailed };
+
+    context: ?*anyopaque = null,
+    readFn: *const fn (?*anyopaque, []u8) Error!usize,
+};
 
 /// Owned, unfiltered Pi v3 bytes. Contains all branches and opaque payloads.
 pub const MigratedArchive = @import("agent/session_migration.zig").Archive;
@@ -2232,6 +2249,7 @@ pub const AgentSession = struct {
     pending_queue_listener: ?PendingQueueListener = null,
     queue: agent.inbox.Inbox,
     running: bool = false,
+    reading_archive: bool = false,
     observers: std.ArrayList(ObserverSlot) = .empty,
     native_extension: ?NativeExtensionLease = null,
     history_selection_stamp: ?HistorySelectionStamp = null,
@@ -2327,6 +2345,7 @@ pub const AgentSession = struct {
     }
 
     pub fn unsubscribe(self: *AgentSession, token: Subscription) bool {
+        if (self.reading_archive) return false;
         for (self.observers.items, 0..) |*item, i| {
             if (item.key != token or item.listener == null) continue;
             if (self.running) {
@@ -2533,6 +2552,7 @@ pub const AgentSession = struct {
     }
 
     pub fn queueInput(self: *AgentSession, kind: QueueKind, input: Input) !void {
+        if (self.reading_archive) return error.TurnAlreadyFinished;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const images = try self.prepare(scratch.allocator(), input);
@@ -2540,6 +2560,7 @@ pub const AgentSession = struct {
     }
 
     pub fn setQueueMode(self: *AgentSession, kind: QueueKind, mode: QueueMode) void {
+        if (self.reading_archive) return;
         self.queue.setMode(kind, mode);
     }
 
@@ -2579,6 +2600,13 @@ pub const AgentSession = struct {
     /// queues unchanged. This does not interrupt the active turn, and can be
     /// called from a listener. Attachments are never returned. Call deinit.
     pub fn takePendingQueue(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
+        // Reader admission holds the Inbox idle and empty. Do not turn an
+        // empty take into a queue notification on the reader's stack.
+        if (self.reading_archive) return .{
+            .memory = std.heap.ArenaAllocator.init(allocator),
+            .steering = &.{},
+            .follow_up = &.{},
+        };
         return self.copyQueue(allocator, true);
     }
 
@@ -3533,6 +3561,64 @@ pub const AgentSession = struct {
         loaded.cwd = local;
         try self.store.switchTo(self.io, .{ .archive = &loaded });
         self.observeCommitted(.imported);
+    }
+
+    /// Read exactly expected_len caller-supplied bytes and verify EOF before
+    /// using importJsonl with its existing view, persistence and notifications.
+    /// A short archive or trailing byte below the cap is ArchiveLengthMismatch;
+    /// a declared or observed byte beyond the 32 MiB cap is SessionTooLarge.
+    /// InvalidArchiveReadCount means the reader reported more than its buffer.
+    /// The reader may cancel or fail; it is not retained and no path is opened
+    /// to acquire the source. Failure does not rewind the caller's reader.
+    /// Do not move, destroy or mutate this owner during the synchronous read.
+    pub fn importJsonlFromReader(self: *AgentSession, reader: ArchiveReader, expected_len: usize, view: ArchiveView) !void {
+        if (self.running) return error.AgentBusy;
+        try self.queue.requireIdleModes();
+        if (expected_len > agent.Session.max_session_bytes) return error.SessionTooLarge;
+        // An encoded entry ID cannot decode to more bytes than the archive.
+        if (view == .leaf and view.leaf.len > expected_len) return error.UnknownEntry;
+
+        const a = self.gpa;
+        const staged = collect: {
+            // This is not a prompt or an Inbox activation. Call the source
+            // outside queue locks, with same-owner admission fenced.
+            self.running = true;
+            self.reading_archive = true;
+            defer {
+                self.reading_archive = false;
+                self.running = false;
+            }
+            const selected: ArchiveView = switch (view) {
+                .active => .active,
+                .leaf => |id| .{ .leaf = try a.dupe(u8, id) },
+                .tree => .tree,
+            };
+            errdefer if (selected == .leaf) a.free(selected.leaf);
+            const bytes = try a.alloc(u8, expected_len);
+            errdefer a.free(bytes);
+            var scratch: [8 * 1024]u8 = undefined;
+            var used: usize = 0;
+            while (used < bytes.len) {
+                const dest = scratch[0..@min(scratch.len, bytes.len - used)];
+                @memset(dest, 0);
+                const count = try reader.readFn(reader.context, dest);
+                if (count > dest.len) return error.InvalidArchiveReadCount;
+                if (count == 0) return error.ArchiveLengthMismatch;
+                @memcpy(bytes[used..][0..count], dest[0..count]);
+                used += count;
+            }
+            var end: [1]u8 = .{0};
+            const extra = try reader.readFn(reader.context, &end);
+            if (extra > end.len) return error.InvalidArchiveReadCount;
+            if (extra != 0) {
+                if (expected_len == agent.Session.max_session_bytes) return error.SessionTooLarge;
+                return error.ArchiveLengthMismatch;
+            }
+            break :collect .{ .view = selected, .bytes = bytes };
+        };
+        defer a.free(staged.bytes);
+        defer if (staged.view == .leaf) a.free(staged.view.leaf);
+        try self.importJsonl(staged.bytes, staged.view);
     }
 
     /// A local projection. Null means no safe compaction was possible. Like
@@ -6996,6 +7082,172 @@ test "SDK archive views isolate siblings, copy drafts, reset authority and never
     try std.testing.expectEqualStrings("/quit", forks.messages[1].text);
 }
 
+test "SDK Pi import preserves the old branch on a late Store allocation failure" {
+    const t = std.testing;
+    const a = t.allocator;
+    const archive =
+        \\{"type":"session","id":"fixture-source","version":3,"cwd":"source-fixture-metadata"}
+        \\{"type":"message","id":"import-root","parentId":null,"message":{"role":"user","content":"fictional archive question"}}
+        \\{"type":"message","id":"import-selected","parentId":"import-root","message":{"role":"assistant","content":"selected archive answer"}}
+        \\{"type":"message","id":"import-sibling","parentId":"import-root","message":{"role":"assistant","content":"inactive archive answer"}}
+    ;
+    const view: ArchiveView = .{ .leaf = "import-selected" };
+    const Witness = struct {
+        attempts: usize = 0,
+        changes: usize = 0,
+        last_change: ?NativeSessionChange = null,
+
+        fn unexpectedRequest(raw: *anyopaque) anyerror!ai.ModelResponse {
+            const witness: *@This() = @ptrCast(@alignCast(raw));
+            witness.attempts += 1;
+            return error.UnexpectedImportModelCall;
+        }
+
+        fn refuseCompletion(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            return unexpectedRequest(raw);
+        }
+
+        fn refuseStream(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8, _: @import("ai/sse.zig").Sink) anyerror!ai.ModelResponse {
+            return unexpectedRequest(raw);
+        }
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn committed(raw: ?*anyopaque, change: NativeSessionChange) void {
+            const witness: *@This() = @ptrCast(@alignCast(raw.?));
+            witness.changes += 1;
+            witness.last_change = change;
+        }
+
+        fn options(witness: *@This()) Options {
+            return .{
+                .id = "old-import-owner",
+                .cwd = "local-owner-fixture",
+                .client = .{ .ptr = witness, .completeFn = refuseCompletion, .streamFn = refuseStream },
+                .native_extension = .{
+                    .id = "fixture.import",
+                    .manifest = "{\"id\":\"fixture.import\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+                    .context = witness,
+                    .receive = lifecycle,
+                    .observe_session = committed,
+                },
+            };
+        }
+
+        fn seed(owner: *AgentSession) !void {
+            const old = &owner.store.session;
+            const origin = try old.appendMessage(null, "user", "original root", null, null);
+            const chosen = try old.appendMessage(origin, "assistant", "selected original", null, null);
+            _ = try old.appendMessage(origin, "assistant", "inactive original", null, null);
+            try old.setTip(chosen);
+        }
+    };
+
+    // Count backing allocations with both resizing paths disabled. The
+    // separate parse count is a lower frontier, not the injected operation.
+    var parse_probe = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const parse_allocs = parsed: {
+        var selected = try agent.Session.parseArchive(parse_probe.allocator(), archive, view);
+        defer selected.deinit();
+        try t.expectEqualStrings("import-selected", selected.lastEntryId().?);
+        break :parsed parse_probe.alloc_index;
+    };
+    try t.expect(parse_allocs != 0 and !parse_probe.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), parse_probe.resize_index);
+    try t.expectEqual(parse_probe.allocated_bytes, parse_probe.freed_bytes);
+
+    var measured = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const import_allocs = counted: {
+        var measured_changes: Witness = .{};
+        var control_owner = try createAgentSession(measured.allocator(), t.io, measured_changes.options());
+        defer control_owner.deinit();
+        try Witness.seed(&control_owner);
+        const start = measured.alloc_index;
+        try control_owner.importJsonl(archive, view);
+        try t.expectEqualStrings("import-selected", control_owner.store.session.lastEntryId().?);
+        try t.expectEqual(@as(usize, 1), measured_changes.changes);
+        try t.expectEqual(@as(?NativeSessionChange, .imported), measured_changes.last_change);
+        try t.expectEqual(@as(usize, 0), measured_changes.attempts);
+        break :counted measured.alloc_index - start;
+    };
+    try t.expect(!measured.has_induced_failure and import_allocs > parse_allocs + 2);
+    try t.expectEqual(@as(usize, 0), measured.resize_index);
+    try t.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+
+    var injected = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    {
+        var seen: Witness = .{};
+        var live = try createAgentSession(injected.allocator(), t.io, seen.options());
+        defer live.deinit();
+        try Witness.seed(&live);
+        const checkpoint = try live.checkpointActiveHistory();
+        var old_history = try live.getEntries(a);
+        defer old_history.deinit();
+        try t.expectEqual(@as(usize, 3), old_history.entries.len);
+        try t.expectEqualStrings(old_history.entries[1].id, old_history.leaf.?);
+        try t.expectEqualStrings("inactive original", old_history.entries[2].content);
+        const old_dirty = live.store.session.dirty;
+        const old_outstanding = injected.allocated_bytes - injected.freed_bytes;
+
+        // A pathless Store's last backing allocation is in its owned fork
+        // candidate, after parsing and before the nonallocating swap/notice.
+        const late_ordinal = injected.alloc_index + import_allocs - 1;
+        {
+            const prior_fail = injected.fail_index;
+            injected.fail_index = late_ordinal;
+            defer injected.fail_index = prior_fail;
+            try t.expectError(error.OutOfMemory, live.importJsonl(archive, view));
+        }
+        try t.expect(injected.has_induced_failure);
+        try t.expectEqual(late_ordinal, injected.alloc_index);
+        try t.expectEqual(old_outstanding, injected.allocated_bytes - injected.freed_bytes);
+        try t.expectEqual(@as(usize, 0), seen.changes);
+        try t.expect(seen.last_change == null);
+        try t.expectEqual(@as(usize, 0), seen.attempts);
+        try t.expect(live.store.path == null and !live.state().running);
+        try t.expectEqual(old_dirty, live.store.session.dirty);
+        try t.expectEqualStrings("local-owner-fixture", live.store.session.cwd);
+
+        var unchanged = try live.getEntries(a);
+        defer unchanged.deinit();
+        try t.expectEqualStrings("old-import-owner", unchanged.session_id);
+        try t.expectEqualStrings(old_history.leaf.?, unchanged.leaf.?);
+        try t.expectEqualDeep(old_history.entries, unchanged.entries);
+        var suffix = try live.getActiveEntriesSinceCheckpoint(a, checkpoint);
+        defer suffix.deinit();
+        try t.expectEqual(@as(usize, 0), suffix.entries.len);
+        try t.expectEqualStrings(old_history.leaf.?, suffix.leaf.?);
+
+        const retry_start = injected.alloc_index;
+        try live.importJsonl(archive, view);
+        try t.expectEqual(import_allocs, injected.alloc_index - retry_start);
+        try t.expectEqual(@as(usize, 1), seen.changes);
+        try t.expectEqual(@as(?NativeSessionChange, .imported), seen.last_change);
+        try t.expectEqual(@as(usize, 0), seen.attempts);
+        try t.expect(live.store.path == null and live.store.session.parent_session == null);
+        try t.expectEqualStrings("local-owner-fixture", live.store.session.cwd);
+
+        var installed = try live.getEntries(a);
+        defer installed.deinit();
+        try t.expect(!std.mem.eql(u8, "old-import-owner", installed.session_id));
+        try t.expect(!std.mem.eql(u8, "fixture-source", installed.session_id));
+        try t.expectEqualStrings("import-selected", installed.leaf.?);
+        try t.expectEqual(@as(usize, 2), installed.entries.len);
+        try t.expectEqualStrings("import-root", installed.entries[0].id);
+        try t.expectEqualStrings("import-selected", installed.entries[1].id);
+        try t.expectEqualStrings("selected archive answer", installed.entries[1].content);
+        if (live.getActiveEntriesSinceCheckpoint(a, checkpoint)) |unexpected| {
+            var owned = unexpected;
+            owned.deinit();
+            return error.ExpectedStaleImportCheckpoint;
+        } else |err| {
+            try t.expect(err == error.StaleActiveHistoryCheckpoint);
+        }
+    }
+    try t.expectEqual(@as(usize, 0), injected.resize_index);
+    try t.expectEqual(injected.allocated_bytes, injected.freed_bytes);
+}
+
 test "SDK lists only its saved project headers and returns an independent snapshot" {
     const t = std.testing;
     const a = t.allocator;
@@ -8066,6 +8318,100 @@ test "read tool and in-memory page agree; callbacks receive counts without stori
     try t.expect(std.mem.indexOf(u8, page.content, "not-in-context") == null);
 }
 
+test "direct children fit final owned history without a temporary pointer vector" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Reference = struct {
+        fn measure(backing: *std.heap.FixedBufferAllocator, tree: *const agent.Session, selected: []const *const agent.SessionEntry) !usize {
+            var memory = std.heap.ArenaAllocator.init(backing.allocator());
+            defer memory.deinit();
+            const owned = memory.allocator();
+            const rows = try owned.alloc(History.Entry, selected.len);
+            const first_extent = backing.end_index;
+            for (rows, selected) |*row, entry| row.* = try History.Entry.from(owned, entry);
+            _ = try owned.dupe(u8, tree.id);
+            _ = try owned.dupe(u8, tree.name);
+            _ = try copied(owned, tree.lastEntryId());
+            try t.expectEqual(first_extent, backing.end_index);
+            return backing.end_index;
+        }
+    };
+
+    var storage: [4096]u8 align(64) = undefined;
+    var result_backing: std.heap.FixedBufferAllocator = undefined;
+    var result = blk: {
+        var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "kids" });
+        defer live.deinit();
+        const tree = &live.store.session;
+        const root = try tree.appendMessage(null, "user", "root", null, null);
+        const first = try tree.append(.{
+            .id = "",
+            .parent_id = root,
+            .role = "assistant",
+            .content = "x",
+            .continuation = "fictional private continuation",
+        });
+        _ = try tree.appendMessage(null, "user", "other root", null, null);
+        const active = try tree.appendMessage(first, "user", "grandchild", null, null);
+        const second = try tree.appendMessage(root, "assistant", "y", null, null);
+        try tree.setTip(active);
+        try tree.setName("fixed");
+        try tree.setLabel(first, "one", null);
+        try t.expect(tree.entry(first).?.continuation != null and !@hasField(History.Entry, "continuation"));
+
+        var roots = try live.getChildren(a, null);
+        defer roots.deinit();
+        try t.expectEqual(@as(usize, 2), roots.entries.len);
+        try t.expectEqualStrings("m1", roots.entries[0].id);
+        try t.expectEqualStrings("m3", roots.entries[1].id);
+        var empty = try live.getChildren(a, active);
+        defer empty.deinit();
+        try t.expectEqual(@as(usize, 0), empty.entries.len);
+        var no_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.UnknownEntry, live.getChildren(no_allocation.allocator(), "missing"));
+        try t.expect(!no_allocation.has_induced_failure);
+
+        // Calibrate only the final owned rows and footer, in physical order.
+        const selected = [_]*const agent.SessionEntry{ tree.entry(first).?, tree.entry(second).? };
+        var calibration = std.heap.FixedBufferAllocator.init(&storage);
+        const limit = try Reference.measure(&calibration, tree, &selected);
+        {
+            var crowded = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+            const caller = crowded.allocator();
+            var old_children: std.ArrayList(*const agent.SessionEntry) = .empty;
+            defer old_children.deinit(caller);
+            for (selected) |entry| try old_children.append(caller, entry);
+            try t.expect(crowded.end_index > 0);
+            try t.expectError(error.OutOfMemory, Reference.measure(&crowded, tree, old_children.items));
+        }
+
+        result_backing = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+        var owned = try live.getChildren(result_backing.allocator(), root);
+        errdefer owned.deinit();
+        try t.expectEqual(limit, result_backing.end_index);
+        try t.expectEqualStrings(active, live.state().active_leaf.?);
+        try t.expect(live.store.path == null and mock.index == 0);
+        for (owned.entries, selected) |row, origin| {
+            try t.expect(row.id.ptr != origin.id.ptr and row.content.ptr != origin.content.ptr);
+        }
+        break :blk owned;
+    };
+    defer result.deinit();
+    try t.expectEqualStrings("kids", result.session_id);
+    try t.expectEqualStrings("fixed", result.name);
+    try t.expectEqualStrings("m4", result.leaf.?);
+    try t.expectEqual(@as(usize, 2), result.entries.len);
+    try t.expectEqualStrings("m2", result.entries[0].id);
+    try t.expectEqualStrings("m1", result.entries[0].parent_id.?);
+    try t.expectEqualStrings("x", result.entries[0].content);
+    try t.expectEqualStrings("one", result.entries[0].label.?);
+    try t.expectEqualStrings("m5", result.entries[1].id);
+    try t.expectEqualStrings("m1", result.entries[1].parent_id.?);
+    try t.expectEqualStrings("y", result.entries[1].content);
+}
+
 test "embedded entry inspection follows side branches without changing the active leaf" {
     const t = std.testing;
     const a = t.allocator;
@@ -8390,6 +8736,285 @@ fn allocationProjection(a: Allocator) !void {
 
 test "Pi projection cleans up fully after interrupted allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProjection, .{});
+}
+
+test "SDK caller archive reader bounds bytes and preserves the owner on refusal" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Watch = struct {
+        imports: usize = 0,
+        other_changes: usize = 0,
+        queue_notices: usize = 0,
+        requests: usize = 0,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+        fn promptEvent(_: ?*anyopaque, _: Event) void {}
+
+        fn sessionChange(raw: ?*anyopaque, change: NativeSessionChange) void {
+            const watch: *@This() = @ptrCast(@alignCast(raw.?));
+            if (change == .imported) watch.imports += 1 else watch.other_changes += 1;
+        }
+
+        fn queueChange(raw: ?*anyopaque, _: PendingQueueText) void {
+            const watch: *@This() = @ptrCast(@alignCast(raw.?));
+            watch.queue_notices += 1;
+        }
+
+        fn noCompletion(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const watch: *@This() = @ptrCast(@alignCast(raw));
+            watch.requests += 1;
+            return error.UnexpectedArchiveReaderModelCall;
+        }
+
+        fn noStream(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, schemas: []const u8, _: @import("ai/sse.zig").Sink) anyerror!ai.ModelResponse {
+            return noCompletion(raw, allocator, messages, schemas);
+        }
+
+        fn expectHeld(watch: *const @This(), live: *AgentSession, history: *const History, checkpoint: ActiveHistoryCheckpoint, pending: QueueInventory) !void {
+            try t.expectEqualDeep(@This(){}, watch.*);
+            try t.expect(!live.running and !live.reading_archive and !live.queue.busy());
+            try t.expect(live.store.session.dirty and live.store.path == null);
+            try t.expectEqualStrings(".", live.store.session.cwd);
+            try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+            try t.expectEqualDeep(pending, live.inspectPendingQueue(null).?);
+            try t.expectEqual(QueueMode.@"one-at-a-time", live.queueMode(.steer));
+            try t.expectEqual(@as(usize, 1), live.observers.items.len);
+            var remaining = try live.getEntries(a);
+            defer remaining.deinit();
+            try t.expectEqualStrings(history.session_id, remaining.session_id);
+            try t.expectEqualStrings(history.leaf.?, remaining.leaf.?);
+            try t.expectEqual(history.entries.len, remaining.entries.len);
+            for (history.entries, remaining.entries) |prior, current| {
+                try t.expectEqualStrings(prior.id, current.id);
+                try t.expectEqualStrings(prior.content, current.content);
+                try t.expectEqualDeep(prior.parent_id, current.parent_id);
+            }
+        }
+    };
+    const Reentry = struct {
+        owner: *AgentSession,
+        token: Subscription,
+        checked: bool = false,
+
+        fn unusedRead(_: ?*anyopaque, _: []u8) ArchiveReader.Error!usize {
+            return error.ReadFailed;
+        }
+
+        fn verify(check: *@This()) !void {
+            const live = check.owner;
+            try t.expect(live.state().running and !live.queue.busy());
+            try t.expectError(error.AgentBusy, live.importJsonl("", .active));
+            try t.expectError(error.AgentBusy, live.importJsonlFromReader(.{ .readFn = unusedRead }, 0, .active));
+            try t.expectError(error.AgentBusy, live.setSessionName("reentrant rename"));
+            try t.expectError(error.TurnAlreadyFinished, live.followUp("cannot enqueue from a reader"));
+            try t.expect(!live.unsubscribe(check.token));
+            live.setQueueMode(.steer, .all);
+            try t.expectEqual(QueueMode.@"one-at-a-time", live.queueMode(.steer));
+            var snapshot = try live.takePendingQueue(a);
+            defer snapshot.deinit();
+            try t.expect(snapshot.steering.len == 0 and snapshot.follow_up.len == 0);
+            try t.expect(!live.abort());
+            check.checked = true;
+        }
+    };
+    const Source = struct {
+        prefix: []const u8,
+        length: usize,
+        chunk_size: usize = 8 * 1024,
+        used: usize = 0,
+        calls: usize = 0,
+        last_offer: usize = 0,
+        fail_at: ?usize = null,
+        failure: ArchiveReader.Error = error.Canceled,
+        misreport: bool = false,
+        reentry: ?*Reentry = null,
+        change_leaf: ?[]u8 = null,
+
+        fn reader(source: *@This()) ArchiveReader {
+            return .{ .context = source, .readFn = supply };
+        }
+
+        fn supply(raw: ?*anyopaque, out: []u8) ArchiveReader.Error!usize {
+            const source: *@This() = @ptrCast(@alignCast(raw.?));
+            if (out.len == 0) return error.ReadFailed;
+            source.calls += 1;
+            source.last_offer = out.len;
+            if (source.calls == 1) {
+                if (source.reentry) |check| check.verify() catch return error.ReadFailed;
+                if (source.change_leaf) |id| @memset(id, 'x');
+            }
+            if (source.fail_at) |pos| {
+                if (source.used >= pos) return source.failure;
+            }
+            if (source.misreport) return out.len + 1;
+            const count = @min(@min(out.len, source.chunk_size), source.length - source.used);
+            const dest = out[0..count];
+            @memset(dest, '\n');
+            if (source.used < source.prefix.len) {
+                const take = @min(count, source.prefix.len - source.used);
+                @memcpy(dest[0..take], source.prefix[source.used..][0..take]);
+            }
+            source.used += count;
+            return count;
+        }
+    };
+    const native_data =
+        \\{"type":"header","id":"reader-native","cwd":"foreign-metadata","tipId":"m2"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"new question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"native answer"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"native inactive"}
+    ;
+    const unedited_pi =
+        \\{"type":"session","version":3,"id":"reader-pi","cwd":"foreign-metadata"}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"Pi root"}}
+        \\{"type":"message","id":"left","parentId":"root","message":{"role":"assistant","content":"Pi older answer"}}
+        \\{"type":"message","id":"right","parentId":"root","message":{"role":"assistant","content":"Pi active answer"}}
+    ;
+    var watch: Watch = .{};
+    var live = try createAgentSession(a, t.io, .{
+        .client = .{ .ptr = &watch, .completeFn = Watch.noCompletion, .streamFn = Watch.noStream },
+        .id = "reader-existing-owner",
+        .native_extension = .{
+            .id = "archive-reader.fixture",
+            .manifest = "{\"id\":\"archive-reader.fixture\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+            .context = &watch,
+            .receive = Watch.lifecycle,
+            .observe_session = Watch.sessionChange,
+        },
+    });
+    defer live.deinit();
+    const root_id = try live.store.session.appendMessage(null, "user", "held root", null, null);
+    const held_leaf = try live.store.session.appendMessage(root_id, "assistant", "held selected", null, null);
+    _ = try live.store.session.appendMessage(root_id, "assistant", "held sibling", null, null);
+    try live.store.session.setTip(held_leaf);
+    var old_history = try live.getEntries(a);
+    defer old_history.deinit();
+    const old_checkpoint = try live.checkpointActiveHistory();
+
+    try live.queue.push(.followUp, "held fictional draft", false);
+    const queued_before = live.inspectPendingQueue(null).?;
+    var untouched: Source = .{ .prefix = native_data, .length = native_data.len };
+    try t.expectError(error.PendingMessages, live.importJsonlFromReader(untouched.reader(), native_data.len, .active));
+    try t.expectEqual(@as(usize, 0), untouched.calls);
+    try t.expectEqualDeep(queued_before, live.inspectPendingQueue(null).?);
+    try live.clearQueue();
+
+    try live.subscribePendingQueue(.{ .context = &watch, .receive = Watch.queueChange });
+    const token = try live.subscribe(.{ .receive = Watch.promptEvent });
+    const inventory = live.inspectPendingQueue(null).?;
+    const max_bytes = agent.Session.max_session_bytes;
+    try t.expectEqual(@as(usize, 33_554_432), max_bytes);
+    var cap_allocator = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    {
+        live.gpa = cap_allocator.allocator();
+        defer live.gpa = a;
+        try t.expectError(error.SessionTooLarge, live.importJsonlFromReader(untouched.reader(), max_bytes + 1, .active));
+    }
+    try t.expect(!cap_allocator.has_induced_failure and untouched.calls == 0);
+    try watch.expectHeld(&live, &old_history, old_checkpoint, inventory);
+
+    var stage_allocator = t.FailingAllocator.init(a, .{ .fail_index = 1 });
+    {
+        live.gpa = stage_allocator.allocator();
+        defer live.gpa = a;
+        try t.expectError(error.OutOfMemory, live.importJsonlFromReader(untouched.reader(), native_data.len, .{ .leaf = "m2" }));
+    }
+    try t.expect(stage_allocator.has_induced_failure and untouched.calls == 0);
+    try t.expectEqual(@as(usize, 2), stage_allocator.allocated_bytes);
+    try t.expectEqual(stage_allocator.allocated_bytes, stage_allocator.freed_bytes);
+    try watch.expectHeld(&live, &old_history, old_checkpoint, inventory);
+
+    var interrupted: Reentry = .{ .owner = &live, .token = token };
+    var canceled_source: Source = .{ .prefix = native_data, .length = native_data.len, .chunk_size = 8, .fail_at = 8, .reentry = &interrupted };
+    var canceled_allocator = t.FailingAllocator.init(a, .{});
+    {
+        live.gpa = canceled_allocator.allocator();
+        defer live.gpa = a;
+        try t.expectError(error.Canceled, live.importJsonlFromReader(canceled_source.reader(), native_data.len, .{ .leaf = "m2" }));
+    }
+    try t.expect(interrupted.checked);
+    try t.expectEqual(@as(usize, 8), canceled_source.used);
+    try t.expectEqual(@as(usize, 2), canceled_source.calls);
+    try t.expectEqual(native_data.len + 2, canceled_allocator.allocated_bytes);
+    try t.expectEqual(canceled_allocator.allocated_bytes, canceled_allocator.freed_bytes);
+    try watch.expectHeld(&live, &old_history, old_checkpoint, inventory);
+
+    // A syntactically complete prefix still fails if the declared bytes did
+    // not arrive. An exact-size read still needs a successful EOF probe.
+    const Refusal = struct {
+        supplied: usize,
+        declared: usize,
+        fault: ?ArchiveReader.Error = null,
+        bad_count: bool = false,
+        expected: anyerror,
+    };
+    for ([_]Refusal{
+        .{ .supplied = native_data.len, .declared = native_data.len + 1, .expected = error.ArchiveLengthMismatch },
+        .{ .supplied = native_data.len + 1, .declared = native_data.len, .expected = error.ArchiveLengthMismatch },
+        .{ .supplied = native_data.len, .declared = native_data.len, .fault = error.ReadFailed, .expected = error.ReadFailed },
+        .{ .supplied = native_data.len, .declared = native_data.len, .bad_count = true, .expected = error.InvalidArchiveReadCount },
+        .{ .supplied = max_bytes + 1, .declared = max_bytes, .expected = error.SessionTooLarge },
+    }) |row| {
+        var source: Source = .{
+            .prefix = native_data,
+            .length = row.supplied,
+            .fail_at = if (row.fault != null) row.declared else null,
+            .failure = row.fault orelse error.Canceled,
+            .misreport = row.bad_count,
+        };
+        try t.expectError(row.expected, live.importJsonlFromReader(source.reader(), row.declared, .active));
+        if (row.fault != null or row.supplied > row.declared) try t.expectEqual(@as(usize, 1), source.last_offer);
+        if (row.supplied > row.declared) try t.expectEqual(row.declared + 1, source.used);
+        if (row.supplied < row.declared) try t.expectEqual(row.supplied, source.used);
+        if (row.declared == max_bytes) try t.expectEqual(max_bytes / source.chunk_size + 1, source.calls);
+        try watch.expectHeld(&live, &old_history, old_checkpoint, inventory);
+    }
+
+    var edited_tree: Source = .{ .prefix = projection_fixture, .length = projection_fixture.len };
+    try t.expectError(error.TreeRequiresProjection, live.importJsonlFromReader(edited_tree.reader(), projection_fixture.len, .tree));
+    try watch.expectHeld(&live, &old_history, old_checkpoint, inventory);
+
+    var unknown: Source = .{ .prefix = native_data, .length = native_data.len };
+    try t.expectError(error.UnknownEntry, live.importJsonlFromReader(unknown.reader(), native_data.len, .{ .leaf = "not-stored" }));
+    try watch.expectHeld(&live, &old_history, old_checkpoint, inventory);
+
+    var exact: Source = .{ .prefix = native_data, .length = max_bytes };
+    try live.importJsonlFromReader(exact.reader(), max_bytes, .active);
+    try t.expectEqual(max_bytes, exact.used);
+    try t.expectEqual(max_bytes / exact.chunk_size + 1, exact.calls);
+    try t.expectEqual(@as(usize, 1), exact.last_offer);
+    try t.expectEqualStrings("native answer", live.store.session.entry("m2").?.content);
+    try t.expect(live.store.session.entry("m3") == null);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, live.getActiveEntriesSinceCheckpoint(a, old_checkpoint));
+
+    var whole: Source = .{ .prefix = unedited_pi, .length = unedited_pi.len, .chunk_size = 11 };
+    try live.importJsonlFromReader(whole.reader(), unedited_pi.len, .tree);
+    try t.expectEqualStrings("Pi older answer", live.store.session.entry("left").?.content);
+    try t.expectEqualStrings("Pi active answer", live.store.session.entry("right").?.content);
+    try t.expectEqual(@as(usize, 3), try live.getEntryCount());
+    try t.expect(whole.calls > 2 and whole.last_offer == 1);
+
+    const caller_bytes = try a.dupe(u8, projection_fixture);
+    defer a.free(caller_bytes);
+    var requested_leaf = [_]u8{'j'};
+    var selected: Source = .{ .prefix = caller_bytes, .length = caller_bytes.len, .chunk_size = 13, .change_leaf = &requested_leaf };
+    try live.importJsonlFromReader(selected.reader(), caller_bytes.len, .{ .leaf = &requested_leaf });
+    @memset(caller_bytes, 'x');
+    try t.expectEqualStrings("x", &requested_leaf);
+    try t.expectEqualStrings("j", live.state().active_leaf.?);
+    try t.expectEqualStrings("edited", live.store.session.entry("b").?.content);
+    try t.expect(live.store.session.entry("sibling") == null and live.store.session.entry("k") == null);
+    try t.expectEqualStrings(".", live.store.session.cwd);
+    try t.expect(live.store.path == null and live.store.session.parent_session == null);
+    try t.expectEqualDeep(Watch{ .imports = 3 }, watch);
+    try t.expect(!live.running and !live.reading_archive and !live.queue.busy());
+    try t.expect(live.unsubscribe(token));
+    live.setQueueMode(.steer, .all);
+    try t.expectEqual(QueueMode.all, live.queueMode(.steer));
+    var empty = try live.takePendingQueue(a);
+    defer empty.deinit();
+    try t.expect(empty.steering.len == 0 and empty.follow_up.len == 0);
+    try t.expectEqual(@as(usize, 1), watch.queue_notices);
 }
 
 test "limited search callbacks report an actual extra hit without leaking it into history" {
