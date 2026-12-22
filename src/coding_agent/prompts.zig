@@ -77,7 +77,14 @@ fn scanOpenedFiltered(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8,
         }) orelse continue;
         errdefer gpa.free(content);
         try out.ensureUnusedCapacity(gpa, 1);
-        out.appendAssumeCapacity(try templateFromBytes(gpa, full, content));
+        var item = try templateFromBytes(gpa, full, content);
+        // A bare .md leaf has no command stem. Keep the same validation
+        // above without publishing its joined path as a prompt name.
+        if (std.mem.eql(u8, entry.name, ".md")) {
+            item.deinit(gpa);
+            continue;
+        }
+        out.appendAssumeCapacity(item);
     }
 }
 
@@ -359,6 +366,35 @@ test "discover prompt templates" {
     }
     try std.testing.expectEqual(@as(usize, 1), templates.len);
     try std.testing.expectEqualStrings("greet", templates[0].name);
+}
+
+test "ordinary prompt directories do not publish paths as stemless Markdown names" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try tmp.dir.createDirPath(io, ".pi/prompts");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/prompts/.md", .data = "stemless body stays unnamed" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/prompts/.hidden.md", .data = "named hidden body" });
+
+    const templates = try discover(gpa, io, root, null);
+    defer {
+        for (templates) |*item| item.deinit(gpa);
+        gpa.free(templates);
+    }
+    try t.expectEqual(@as(usize, 1), templates.len);
+    try t.expectEqualStrings(".hidden", templates[0].name);
+    try t.expectEqualStrings("named hidden body", templates[0].content);
+    const hidden = try std.fs.path.join(gpa, &.{ root, ".pi", "prompts", ".hidden.md" });
+    defer gpa.free(hidden);
+    try t.expectEqualStrings(hidden, templates[0].path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/prompts/.md", .data = "\xff" });
+    try t.expectError(error.InvalidMarkdown, discover(gpa, io, root, null));
 }
 
 test "Pi template quoting, escaped quotes, literal apostrophes and nonrecursive defaults" {
