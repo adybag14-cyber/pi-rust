@@ -637,15 +637,30 @@ pub const Snapshot = struct {
         remaining -= bundle.append_system.len;
 
         const extra = try a.alloc([]const u8, opts.append_system.len);
-        for (opts.append_system, extra) |text, *append| {
-            append.* = try context.promptInput(a, io, cwd, text);
-            if (append.*.len > remaining) return error.SystemPromptTooLarge;
-            remaining -= append.*.len;
+        var extra_count: usize = 0;
+        var has_empty_file = false;
+        for (opts.append_system) |text| {
+            const held = try context.promptInput(a, io, cwd, text);
+            if (held.len > remaining) return error.SystemPromptTooLarge;
+            remaining -= held.len;
+            if (held.len == 0) {
+                if (text.len == 0) continue;
+                // A successful nonempty input with an empty body is an @file.
+                has_empty_file = true;
+            }
+            extra[extra_count] = held;
+            extra_count += 1;
+        }
+        // The assembler skips empty entries. Join only when a file has a
+        // position to preserve alongside other retained explicit inputs.
+        if (has_empty_file and extra_count > 1) {
+            extra[0] = try std.mem.join(a, "\n\n", extra[0..extra_count]);
+            extra_count = 1;
         }
         const base = try system.assemble(a, .{
             .system_override = override,
             .append_system = bundle.append_system,
-            .extra_appends = extra,
+            .extra_appends = extra[0..extra_count],
             .skills_summary = if (opts.skill_reader) |reader| try skills.summarizeFor(a, selected.found, reader) else "",
         });
         if (owner_modes) |out| out.* = inv.owner_modes;
@@ -1353,6 +1368,73 @@ test "registered package winner suppresses denied member opens and empty fallbac
         try t.expectEqualStrings("user", entry.sourceInfo.scope);
         try t.expect(!eq("skill:hidden-example", entry.name));
     }
+}
+
+test "explicit APPEND files retain empty positions without materializing empty literals" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "profile");
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/APPEND_SYSTEM.md", .data = "Profile append" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.md", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bom.md", .data = "\xef\xbb\xbf" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.md", .data = "\xff" });
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const profile = try std.fs.path.join(gpa, &.{ cwd, "profile" });
+    defer gpa.free(profile);
+    const preamble = "Fictional baseline";
+    const with_profile = preamble ++ "\n\nProfile append";
+    const opts: Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .system_prompt = preamble,
+    };
+
+    for ([_]struct {
+        args: []const []const u8,
+        expected: []const u8,
+        disable_conventional: bool = false,
+    }{
+        .{ .args = &.{ "First", "@empty.md", "Last" }, .expected = with_profile ++ "\n\nFirst\n\n\n\nLast" },
+        .{ .args = &.{ "First", "@bom.md", "Last" }, .expected = with_profile ++ "\n\nFirst\n\n\n\nLast" },
+        .{ .args = &.{ "First", "", "@@empty.md", "Last" }, .expected = with_profile ++ "\n\nFirst\n\n@empty.md\n\nLast" },
+        .{ .args = &.{ "", "@empty.md", "" }, .expected = with_profile },
+        .{ .args = &.{ "@empty.md", "Middle", "@bom.md" }, .expected = with_profile ++ "\n\n\n\nMiddle\n\n" },
+        .{ .args = &.{ "@empty.md", "@bom.md" }, .expected = with_profile ++ "\n\n\n\n" },
+        .{ .args = &.{ "First", "@empty.md", "Last" }, .expected = preamble ++ "\n\nFirst\n\n\n\nLast", .disable_conventional = true },
+    }) |example| {
+        var current = opts;
+        current.append_system = example.args;
+        current.no_default_append_system_prompt = example.disable_conventional;
+        var snapshot = try Snapshot.load(gpa, io, cwd, profile, current);
+        defer snapshot.deinit();
+        try t.expectEqualStrings(example.expected, snapshot.base);
+    }
+
+    var invalid = opts;
+    for ([_]struct { input: []const u8, expected: anyerror }{
+        .{ .input = "@", .expected = error.ExpectedPromptFile },
+        .{ .input = "@missing.md", .expected = error.FileNotFound },
+        .{ .input = "@bad.md", .expected = error.InvalidContextEncoding },
+    }) |example| {
+        const args = [_][]const u8{example.input};
+        invalid.append_system = &args;
+        try t.expectError(example.expected, Snapshot.load(gpa, io, cwd, profile, invalid));
+    }
+    const too_many = [_][]const u8{""} ** 129;
+    invalid.append_system = &too_many;
+    try t.expectError(error.TooManyPromptInputs, Snapshot.load(gpa, io, cwd, profile, invalid));
+    const over_budget = try gpa.alloc(u8, 4 * 1024 * 1024);
+    defer gpa.free(over_budget);
+    @memset(over_budget, 'x');
+    const args = [_][]const u8{ "@empty.md", over_budget };
+    invalid.append_system = &args;
+    try t.expectError(error.SystemPromptTooLarge, Snapshot.load(gpa, io, cwd, profile, invalid));
 }
 
 test "typed registered Markdown probes and opens each exact declared member once" {
