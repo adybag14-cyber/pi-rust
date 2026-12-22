@@ -15,6 +15,7 @@ pub const cases = .{
     .{ "test_prompt_sequence_preflights_all_inputs_offline_without_tool_grants", preflight },
     .{ "test_prompt_sequence_aborts_after_failure_and_retains_completed_turns", interrupted },
     .{ "test_prompt_sequence_retries_share_a_single_turn_budget", retryBudget },
+    .{ "test_prompt_sequence_collected_turn_limit_keeps_history_without_partial_stdout", sequenceCollectedTurnLimit },
     .{ "test_read_demo_runs_real_tool_and_verifies_history_with_offline_chunks", readDemo },
     .{ "test_offline_expectations_cover_the_transport_and_private_envelope", expectationGuards },
     .{ "test_rpc_rejected_input_rolls_back_active_leaf_without_resending", rollback },
@@ -232,6 +233,38 @@ fn retryBudget(ctx: *Case) !void {
         try Case.absent(out.stdout, "must not run");
         if (mode.len > 0) try Case.contains(out.stdout, "success on retry");
     }
+}
+
+fn sequenceCollectedTurnLimit(ctx: *Case) !void {
+    try ctx.write("answers.json",
+        \\[{"failure":"rate_limit"},
+        \\{"content":"fictional earlier reply","expect":{"last_contains":"first owned prompt","tools":[]}},
+        \\{"content":"fictional unexpected reply","expect":{"last_contains":"later owned prompt","tools":[]}}]
+    );
+    const out = try ctx.pi(&.{
+        "--prompt-sequence",
+        "--max-turns",
+        "2",
+        "--retries",
+        "1",
+        "--retry-delay-ms",
+        "10",
+        "first owned prompt",
+        "later owned prompt",
+    }, .{ .success = false });
+    try Case.contains(out.stderr, "TurnLimit");
+    try std.testing.expectEqualStrings("", out.stdout);
+
+    const records = try rows(ctx, try singleSession(ctx));
+    try std.testing.expectEqual(@as(usize, 3), records.len);
+    try std.testing.expectEqualStrings("header", try Case.text(records[0], "type"));
+    try std.testing.expectEqualStrings("user", try Case.text(records[1], "role"));
+    try std.testing.expectEqualStrings("first owned prompt", try Case.text(records[1], "content"));
+    try std.testing.expect((try Case.field(records[1], "parentId")) == .null);
+    try std.testing.expectEqualStrings("assistant", try Case.text(records[2], "role"));
+    try std.testing.expectEqualStrings("fictional earlier reply", try Case.text(records[2], "content"));
+    try std.testing.expectEqualStrings(try Case.text(records[1], "id"), try Case.text(records[2], "parentId"));
+    try std.testing.expectEqualStrings(try Case.text(records[2], "id"), try Case.text(records[0], "tipId"));
 }
 
 fn readDemo(ctx: *Case) !void {

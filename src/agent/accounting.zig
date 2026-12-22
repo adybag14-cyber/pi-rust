@@ -202,9 +202,26 @@ fn storedChargeKind(raw_usage: Value, charge: Cost) StoredChargeKind {
 }
 
 const ArchiveCharges = struct {
+    // Measure admitted nonnegative binary64 prices in units of 2^-1074.
+    // The maximum finite value has a 53-bit significand shifted by 2045.
+    const Units = u2098;
+    const ceiling_units = chargeUnits(std.math.floatMax(f64));
+
     result: ArchiveChargeEvidence = .{},
     sum: f64 = 0,
+    exact_sum: Units = 0,
     overflowed: bool = false,
+
+    fn chargeUnits(amount: f64) Units {
+        std.debug.assert(std.math.isFinite(amount) and amount >= 0);
+        const bits: u64 = @bitCast(amount);
+        const fraction: u52 = @truncate(bits);
+        const exponent: u11 = @truncate(bits >> 52);
+        if (exponent == 0) return fraction; // Includes either signed zero.
+        const significand = (@as(u53, 1) << 52) | @as(u53, fraction);
+        const shift: u12 = @intCast(exponent - 1);
+        return @as(Units, significand) << shift;
+    }
 
     fn add(self: *ArchiveCharges, usage: ?Usage, raw: Value) void {
         const charge = (if (usage) |valid| valid.cost else null) orelse {
@@ -225,14 +242,14 @@ const ArchiveCharges = struct {
         }
         if (self.overflowed) return;
         const after = self.sum + charge.total;
-        // Subtract the larger operand so a tiny receipt cannot round away
-        // in the headroom check when the other operand is near the ceiling.
-        const larger = @max(self.sum, charge.total);
-        const smaller = @min(self.sum, charge.total);
-        if (!std.math.isFinite(after) or smaller > std.math.floatMax(f64) - larger) {
+        const increment = chargeUnits(charge.total);
+        // Keep the reported number rounded as before, but never let that
+        // rounding hide an exact aggregate above the finite range.
+        if (!std.math.isFinite(after) or increment > ceiling_units - self.exact_sum) {
             self.overflowed = true;
             return;
         }
+        self.exact_sum += increment;
         self.sum = after;
     }
 
@@ -447,6 +464,60 @@ test "archive charge evidence withholds rounded finite overflow in either order"
         try t.expectEqual(@as(usize, 2), accounting.totals.costRecords);
         try t.expect(accounting.totals.cost == .float);
         try t.expectEqual(ceiling, accounting.totals.cost.float);
+    }
+}
+
+test "archive charge evidence checks the exact aggregate before rounded reporting" {
+    const t = std.testing;
+    const ceiling = std.math.floatMax(f64);
+    const least: f64 = @bitCast(@as(u64, 1));
+    const Fixture = struct {
+        fn row(comptime amount: []const u8) []const u8 {
+            return "{\"type\":\"message\",\"role\":\"assistant\",\"usage\":{\"input\":1,\"output\":1,\"cost\":{\"input\":" ++ amount ++
+                ",\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":" ++ amount ++ ",\"totalFromProvider\":true}}}";
+        }
+    };
+    const one = Fixture.row("1");
+    const zero = Fixture.row("0");
+    const half = Fixture.row("8.988465674311579e307");
+    const smallest = Fixture.row("5e-324");
+    const middle = Fixture.row("0.5");
+    const cases = [_]struct { rows: [3][]const u8, evidence_total: ?f64, legacy_total: f64 }{
+        // An exact half plus 1 rounds back to that half before the next row.
+        .{ .rows = .{ half, one, half }, .evidence_total = null, .legacy_total = ceiling },
+        .{ .rows = .{ half, half, one }, .evidence_total = null, .legacy_total = ceiling },
+        .{ .rows = .{ one, half, half }, .evidence_total = null, .legacy_total = ceiling },
+        .{ .rows = .{ half, smallest, half }, .evidence_total = null, .legacy_total = ceiling },
+        .{ .rows = .{ half, zero, half }, .evidence_total = ceiling, .legacy_total = ceiling },
+        // In-range totals still use the prior rounded numeric output.
+        .{ .rows = .{ one, smallest, zero }, .evidence_total = 1, .legacy_total = 1 },
+        .{ .rows = .{ zero, zero, smallest }, .evidence_total = least, .legacy_total = least },
+        .{ .rows = .{ middle, one, middle }, .evidence_total = 2, .legacy_total = 2 },
+        .{ .rows = .{ zero, zero, zero }, .evidence_total = 0, .legacy_total = 0 },
+    };
+    for (cases) |scenario| {
+        var accounting: File = .{};
+        var evidence: ArchiveEvidenceBuilder = .{ .options = .{ .scope = .whole_file } };
+        for (scenario.rows) |raw| {
+            const parsed = try std.json.parseFromSlice(Value, t.allocator, raw, .{});
+            defer parsed.deinit();
+            try accounting.recordWithEvidence(parsed.value, "message", null, &evidence);
+        }
+
+        const observed = evidence.finish();
+        try t.expectEqual(@as(usize, 3), observed.by_kind.assistant);
+        try t.expectEqual(@as(usize, 3), observed.charges.reported_receipts);
+        try t.expectEqual(@as(usize, 0), observed.charges.estimated_receipts);
+        try t.expectEqual(@as(usize, 0), observed.charges.unknown_receipts);
+        try t.expectEqual(@as(usize, 0), observed.charges.legacy_unclassified_receipts);
+        try t.expectEqual(scenario.evidence_total != null, observed.charges.complete);
+        try t.expectEqual(scenario.evidence_total, observed.charges.total);
+
+        accounting.totals.finish();
+        try t.expectEqual(Basis.reported, accounting.totals.costBasis);
+        try t.expectEqual(@as(usize, 3), accounting.totals.costRecords);
+        try t.expect(accounting.totals.cost == .float);
+        try t.expectEqual(scenario.legacy_total, accounting.totals.cost.float);
     }
 }
 

@@ -457,7 +457,7 @@ const Inventory = struct {
                     const item = if (skill)
                         try skills.loadOrdinaryChild(self.a, self.io, directory, entry_path)
                     else
-                        try prompts.loadOrdinaryChild(self.a, self.io, directory, entry_path);
+                        try configured_files.PromptLeaf.fromExplicitChild(prompts.PromptTemplate, self.a, self.io, directory, entry_path);
                     if (!skill and eq(part, ".md")) return error.NoResourcesAtPath;
                     try self.add(item, .temporary);
                     return true;
@@ -552,7 +552,10 @@ const Inventory = struct {
             // the new CWD cohort. Do not stat or reclassify those spellings.
             const path = try std.fs.path.resolve(self.a, &.{ cwd, arg });
             if (std.mem.endsWith(u8, path, ".md")) {
-                const item = if (skill) try skills.loadFile(self.a, self.io, path) else try prompts.loadFile(self.a, self.io, path);
+                const item = if (skill)
+                    try skills.loadFile(self.a, self.io, path)
+                else
+                    try configured_files.PromptLeaf.fromExplicitPath(prompts.PromptTemplate, self.a, self.io, path);
                 if (!skill and !validPromptCommandName(item.name)) return error.NoResourcesAtPath;
                 try self.add(item, .temporary);
             } else {
@@ -1120,6 +1123,84 @@ test "profile skill members intersect literal declarations before member I/O" {
 
     try t.expectError(error.InvalidPackageSkillPath, package_selection.parse(t.allocator, "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"kit/*.md\"]}]}", profile));
     try t.expectError(error.DuplicatePackageSkillPath, package_selection.parse(t.allocator, "{\"packages\":[{\"source\":\"./pkg\",\"skills\":[\"kit/flat.md\",\"./kit/flat.md\"]}]}", profile));
+}
+
+test "marked explicit prompt path includes the exact cap without widening registered files" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = std.heap.ArenaAllocator.init(t.allocator);
+    defer fixture.deinit();
+    const a = fixture.allocator();
+
+    const leaf = "registered/prompts/route-boundary.md";
+    for ([_][]const u8{ "work", "profile", "registered/prompts" }) |dir|
+        try tmp.dir.createDirPath(io, dir);
+    const cwd = try tmp.dir.realPathFileAlloc(io, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(io, "profile", a);
+    const root = try tmp.dir.realPathFileAlloc(io, "registered", a);
+    const path = try std.fs.path.resolve(a, &.{ root, "prompts", "route-boundary.md" });
+    try t.expect(pathArg(path));
+    try t.expect(ownedExplicitParts(cwd, path) == null);
+
+    const row = packages.Package{ .name = "route-boundary-fixture", .path = root };
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "registered/package.json",
+        .data = "{\"name\":\"route-boundary-fixture\",\"pi\":{\"prompts\":[\"prompts/route-boundary.md\"]}}",
+    });
+
+    const cap = 512 * 1024;
+    const body = try a.alloc(u8, cap + 1);
+    @memset(body, 'p');
+    const registered: Options = .{
+        .no_skills = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional system",
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = body[0 .. cap - 1] });
+    {
+        var old = try Snapshot.load(t.allocator, io, cwd, profile, registered);
+        defer old.deinit();
+        try t.expectEqual(@as(usize, 1), old.commands.len);
+        try t.expectEqual(@as(usize, 1), old.templates.len);
+        try t.expectEqualStrings("route-boundary", old.commands[0].name);
+        try t.expectEqualStrings(row.name, old.commands[0].sourceInfo.source);
+        try t.expectEqualStrings("user", old.commands[0].sourceInfo.scope);
+        try t.expect(std.mem.eql(u8, body[0 .. cap - 1], old.templates[0].content));
+    }
+
+    const marked: Options = .{
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional system",
+        .template_args = &.{path},
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = body[0..cap] });
+    var selected = try Snapshot.load(t.allocator, io, cwd, null, marked);
+    defer selected.deinit();
+    try t.expectEqual(@as(usize, 1), selected.commands.len);
+    try t.expectEqual(@as(usize, 1), selected.templates.len);
+    try t.expectEqualStrings("route-boundary", selected.commands[0].name);
+    try t.expectEqualStrings("temporary", selected.commands[0].sourceInfo.scope);
+    try t.expectEqualStrings(path, selected.commands[0].sourceInfo.path);
+    try t.expect(std.mem.eql(u8, body[0..cap], selected.templates[0].content));
+    try t.expectError(error.StreamTooLong, prompts.loadFile(t.allocator, io, path));
+    try t.expectError(error.StreamTooLong, Snapshot.load(t.allocator, io, cwd, profile, registered));
+
+    body[cap - 1] = 0xff;
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = body });
+    try t.expectError(error.StreamTooLong, Snapshot.load(t.allocator, io, cwd, null, marked));
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = body[0..cap] });
+    try t.expectError(error.InvalidMarkdown, Snapshot.load(t.allocator, io, cwd, null, marked));
+    try t.expectEqual(@as(u8, 'p'), selected.templates[0].content[cap - 1]);
 }
 
 test "profile literal registry identity narrows an already registered sibling package" {
@@ -1953,6 +2034,53 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     try t.expectError(error.UnsupportedProjectPackageMemberField, Snapshot.load(t.allocator, io, cwd, profile, opts));
     try Probe.expectNone();
     try Fixture.check(a, &current, true);
+}
+
+test "held explicit prompt leaf uses its exact byte cap without widening the shared ordinary reader" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const path = try std.fs.path.join(a, &.{ cwd, "selected.md" });
+    defer a.free(path);
+
+    const limit = 512 * 1024;
+    const body = try a.alloc(u8, limit + 1);
+    defer a.free(body);
+    @memset(body, 'p');
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected.md", .data = body[0..limit] });
+    const opts: Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional system.",
+        .template_args = &.{"./selected.md"},
+    };
+
+    var accepted = try Snapshot.load(a, io, cwd, null, opts);
+    defer accepted.deinit();
+    try t.expectEqual(@as(usize, 1), accepted.templates.len);
+    try t.expectEqual(@as(usize, 1), accepted.commands.len);
+    const chosen = accepted.templates[0];
+    try t.expectEqualStrings("selected", chosen.name);
+    try t.expectEqualStrings(path, chosen.path);
+    try t.expectEqualStrings(path, accepted.commands[0].sourceInfo.path);
+    try t.expectEqualStrings("temporary", accepted.commands[0].sourceInfo.scope);
+    try t.expectEqual(@as(usize, limit), chosen.content.len);
+    try t.expect(std.mem.eql(u8, body[0..limit], chosen.content));
+    // The general held reader used by registered resources stays exclusive.
+    try t.expectError(error.StreamTooLong, prompts.loadOrdinaryChild(a, io, tmp.dir, path));
+
+    body[limit - 1] = 0xff;
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected.md", .data = body });
+    try t.expectError(error.ConfiguredResourceTooLarge, Snapshot.load(a, io, cwd, null, opts));
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected.md", .data = body[0..limit] });
+    try t.expectError(error.InvalidMarkdown, Snapshot.load(a, io, cwd, null, opts));
+    try t.expectEqual(@as(u8, 'p'), chosen.content[limit - 1]);
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {

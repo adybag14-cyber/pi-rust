@@ -7,7 +7,29 @@ const max_source = 8192;
 const max_nodes = 32;
 const max_edges = 64;
 const Direction = enum { horizontal, vertical, right_to_left, bottom_to_top };
-const Node = struct { id: []const u8, label: ?[]const u8 = null };
+const Shape = enum {
+    square,
+    rounded,
+    decision,
+
+    fn fromOpening(mark: u8) ?Shape {
+        return switch (mark) {
+            '[' => .square,
+            '(' => .rounded,
+            '{' => .decision,
+            else => null,
+        };
+    }
+
+    fn delimiters(self: Shape) [2]u8 {
+        return switch (self) {
+            .square => .{ '[', ']' },
+            .rounded => .{ '(', ')' },
+            .decision => .{ '{', '}' },
+        };
+    }
+};
+const Node = struct { id: []const u8, label: ?[]const u8 = null, shape: Shape = .square };
 const Edge = struct { from: usize, to: usize };
 const Fence = struct { mark: u8, width: usize };
 
@@ -34,10 +56,12 @@ fn node(input: []const u8) ?Node {
     if (i > 24) return null;
     const tail = std.mem.trim(u8, text[i..], " \t");
     if (tail.len == 0) return .{ .id = text[0..i] };
-    if (tail.len < 3 or tail[0] != '[' or tail[tail.len - 1] != ']') return null;
+    if (tail.len < 3) return null;
+    const shape = Shape.fromOpening(tail[0]) orelse return null;
+    if (tail[tail.len - 1] != shape.delimiters()[1]) return null;
     const label = std.mem.trim(u8, tail[1 .. tail.len - 1], " \t");
-    if (!safeLabel(label)) return null;
-    return .{ .id = text[0..i], .label = label };
+    if (!safeLabel(label) or (shape != .square and std.mem.indexOfAny(u8, label, "(){}") != null)) return null;
+    return .{ .id = text[0..i], .label = label, .shape = shape };
 }
 
 pub const Diagram = struct {
@@ -52,8 +76,11 @@ pub const Diagram = struct {
             if (!eq(item.id, current.id)) continue;
             if (item.label) |proposed| {
                 if (current.label) |previous| {
-                    if (!eq(previous, proposed)) return null;
-                } else current.label = proposed;
+                    if (!eq(previous, proposed) or current.shape != item.shape) return null;
+                } else {
+                    current.label = proposed;
+                    current.shape = item.shape;
+                }
             }
             return n;
         }
@@ -73,19 +100,23 @@ pub const Diagram = struct {
         for (self.edges[0..self.edge_count], 0..) |edge, i| {
             const left = self.label(edge.from);
             const right = self.label(edge.to);
+            const from_marks = self.nodes[edge.from].shape.delimiters();
+            const to_marks = self.nodes[edge.to].shape.delimiters();
             if (self.direction == .horizontal) {
-                try out.print("{s}[{s}] --> [{s}]{s}\n", .{ pad, left, right, pad });
+                try out.print("{s}{c}{s}{c} --> {c}{s}{c}{s}\n", .{ pad, from_marks[0], left, from_marks[1], to_marks[0], right, to_marks[1], pad });
             } else if (self.direction == .right_to_left) {
-                try out.print("{s}[{s}] <-- [{s}]{s}\n", .{ pad, right, left, pad });
+                try out.print("{s}{c}{s}{c} <-- {c}{s}{c}{s}\n", .{ pad, to_marks[0], right, to_marks[1], from_marks[0], left, from_marks[1], pad });
             } else if (self.direction == .bottom_to_top) {
                 if (i != 0) try out.print("{s}{s}\n", .{ pad, pad });
                 // The destination is above the source; the edge itself stays directed from source to destination.
-                try out.print("{s}[{s}]{s}\n{s}  ^{s}\n", .{ pad, right, pad, pad, pad });
-                try out.print("{s}  |{s}\n{s}[{s}]{s}\n", .{ pad, pad, pad, left, pad });
+                try out.print("{s}{c}{s}{c}{s}\n{s}  ^{s}\n", .{ pad, to_marks[0], right, to_marks[1], pad, pad, pad });
+                try out.print("{s}  |{s}\n{s}{c}{s}{c}{s}\n", .{ pad, pad, pad, from_marks[0], left, from_marks[1], pad });
             } else {
                 if (i != 0) try out.print("{s}{s}\n", .{ pad, pad });
-                try out.print("{s}[{s}]{s}\n{s}  |{s}\n{s}  v{s}\n{s}[{s}]{s}\n", .{
-                    pad, left, pad, pad, pad, pad, pad, pad, right, pad,
+                try out.print("{s}{c}{s}{c}{s}\n{s}  |{s}\n{s}  v{s}\n{s}{c}{s}{c}{s}\n", .{
+                    pad,         from_marks[0], left,        from_marks[1], pad,
+                    pad,         pad,           pad,         pad,           pad,
+                    to_marks[0], right,         to_marks[1], pad,
                 });
             }
         }
@@ -150,20 +181,27 @@ fn parse(body: []const u8) ?Diagram {
 
 fn putBodyLine(diagram: *Diagram, line: []const u8) bool {
     var start: usize = 0;
-    var inside_label = false;
+    var closing: u8 = 0;
     const has_interior_cr = std.mem.indexOfScalar(u8, line, '\r') != null;
     for (line, 0..) |byte, at| {
+        if (closing != 0) {
+            if (byte == closing) {
+                closing = 0;
+            } else if (byte == '[' or byte == ']' or
+                (closing != ']' and std.mem.indexOfScalar(u8, "(){}", byte) != null))
+            {
+                return false;
+            }
+            continue;
+        }
+        if (Shape.fromOpening(byte)) |shape| {
+            if (shape != .square and has_interior_cr) return false;
+            closing = shape.delimiters()[1];
+            continue;
+        }
         switch (byte) {
-            '[' => {
-                if (inside_label) return false;
-                inside_label = true;
-            },
-            ']' => {
-                if (!inside_label) return false;
-                inside_label = false;
-            },
+            ']', ')', '}' => return false,
             ';' => {
-                if (inside_label) continue;
                 // New separators may not reinterpret a carriage return.
                 if (has_interior_cr or !putStatement(diagram, line[start..at], false)) return false;
                 start = at + 1;
@@ -171,7 +209,7 @@ fn putBodyLine(diagram: *Diagram, line: []const u8) bool {
             else => {},
         }
     }
-    return !inside_label and putStatement(diagram, line[start..], has_interior_cr);
+    return closing == 0 and putStatement(diagram, line[start..], has_interior_cr);
 }
 
 fn putStatement(diagram: *Diagram, line: []const u8, has_interior_cr: bool) bool {
@@ -771,6 +809,86 @@ test "bounded Mermaid separates top-level same-line statements without splitting
     try t.expectEqual(@as(usize, max_nodes), at_node_limit.node_count);
     try out.print("N{d} --> Overflow;", .{max_nodes - 1});
     try t.expect(parse(out.buffered()) == null);
+}
+
+test "bounded Mermaid draws rounded and decision nodes with literal fence fallback" {
+    const t = std.testing;
+    const header = "~~~mermaid\r\nflowchart LR\r\n";
+    const body = "A --> B; A(Start; here); B{Review; now} --> C[Keep ({raw}); literal];\r\n";
+    const close = "~~~\r\nafter";
+    const complete = header ++ body ++ close;
+    const expected = "(Start; here) --> {Review; now}\n{Review; now} --> [Keep ({raw}); literal]\n";
+    var lines = std.mem.splitScalar(u8, complete, '\n');
+    const diagram = readBlock(lines.next().?, complete, &lines) orelse return error.NoDiagram;
+    try t.expectEqualStrings("after", lines.next().?);
+    try t.expectEqual(@as(usize, 3), diagram.node_count);
+    try t.expectEqual(@as(usize, 2), diagram.edge_count);
+    for ([_]Edge{ .{ .from = 0, .to = 1 }, .{ .from = 1, .to = 2 } }, 0..) |edge, i|
+        try t.expectEqualDeep(edge, diagram.edges[i]);
+    try t.expectEqual(Shape.rounded, diagram.nodes[0].shape);
+    try t.expectEqual(Shape.decision, diagram.nodes[1].shape);
+    try t.expectEqual(Shape.square, diagram.nodes[2].shape);
+    var storage: [512]u8 = undefined;
+    var out = Writer.fixed(&storage);
+    try diagram.draw(&out, false);
+    try t.expectEqualStrings(expected, out.buffered());
+
+    for ([_]struct { header_line: []const u8, padded: bool, output: []const u8 }{
+        .{ .header_line = "flowchart RL\n", .padded = false, .output = "{Done} <-- (Send)\n" },
+        .{ .header_line = "flowchart TD\n", .padded = false, .output = "(Send)\n  |\n  v\n{Done}\n" },
+        .{ .header_line = "flowchart BT\n", .padded = true, .output = " {Done} \n   ^ \n   | \n (Send) \n" },
+    }) |layout| {
+        var wire: [64]u8 = undefined;
+        const graph = try std.fmt.bufPrint(&wire, "{s}A(Send) --> B{{Done}}", .{layout.header_line});
+        const projected = parse(graph) orelse return error.NoDiagram;
+        out = Writer.fixed(&storage);
+        try projected.draw(&out, layout.padded);
+        try t.expectEqualStrings(layout.output, out.buffered());
+    }
+
+    const malformed = header ++ "A(Start) --> B{{Review}}\r\n" ++ close;
+    const conflicting = header ++ "A(Start) --> B{Review}; A[Start]\r\n" ++ close;
+    const unfinished = header ++ body ++ "~~\r\nafter";
+    for ([_]struct { input_wire: []const u8, output: []const u8, supported: bool }{
+        .{ .input_wire = complete, .output = expected ++ "after", .supported = true },
+        .{ .input_wire = malformed, .output = malformed, .supported = false },
+        .{ .input_wire = conflicting, .output = conflicting, .supported = false },
+        .{ .input_wire = unfinished, .output = unfinished, .supported = false },
+    }) |fixture| {
+        if (!fixture.supported) {
+            var fallback = std.mem.splitScalar(u8, fixture.input_wire, '\n');
+            try t.expect(readBlock(fallback.next().?, fixture.input_wire, &fallback) == null);
+            try t.expectEqualStrings("flowchart LR\r", fallback.next().?);
+        }
+        for (0..fixture.input_wire.len + 1) |cut| {
+            var stream: Stream = .{};
+            out = Writer.fixed(&storage);
+            try stream.push(&out, fixture.input_wire[0..cut], false);
+            try stream.push(&out, fixture.input_wire[cut..], false);
+            try stream.finish(&out, false, true);
+            try t.expectEqualStrings(fixture.output, out.buffered());
+        }
+    }
+    for ([_][]const u8{
+        "A((Start)) --> B{Review}",
+        "A(Start} --> B{Review}",
+        "A(Start) --> B{ }",
+        "A(Start\x1b) --> B{Review}",
+        "A(Start) -->|annotation| B{Review}",
+        "A(Start)\r --> B{Review}",
+        "A(Start) --> B{Review}; %% inline",
+    }) |invalid| {
+        var wire: [100]u8 = undefined;
+        const graph = try std.fmt.bufPrint(&wire, "flowchart LR\n{s}", .{invalid});
+        try t.expect(parse(graph) == null);
+    }
+    const label_at_cap = ("x" ** 56);
+    try t.expect(parse("flowchart LR\nA(" ++ label_at_cap ++ ") --> B{Go}") != null);
+    try t.expect(parse("flowchart LR\nA(" ++ label_at_cap ++ "x) --> B{Go}") == null);
+    const source_prefix = "flowchart LR\nA(Start) --> B{Go}\n%% ";
+    const source_at_cap = source_prefix ++ ("x" ** (max_source - source_prefix.len));
+    try t.expect(parse(source_at_cap) != null);
+    try t.expect(parse(source_at_cap ++ "x") == null);
 }
 
 test "streaming Mermaid RL is invariant across every chunk split" {

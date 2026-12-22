@@ -62,29 +62,55 @@ pub fn scanOpenedDir(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, 
     try scanOpenedFiltered(gpa, io, dir, dir_path, out, null);
 }
 
+const max_scanned_templates = 512;
+
+fn readScannedPrompt(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?[]u8 {
+    return configured.readOrdinaryChild(gpa, io, dir, name, 512 * 1024, true) catch |err| switch (err) {
+        error.ExpectedOrdinaryResourceLeaf => null,
+        else => return err,
+    };
+}
+
 fn scanOpenedFiltered(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(PromptTemplate), gate: ?MemberGate) !void {
     var it = dir.iterate();
+    try scanOpenedEntries(gpa, io, dir, dir_path, out, gate, &it, readScannedPrompt);
+}
+
+fn scanOpenedEntries(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    dir_path: []const u8,
+    out: *std.ArrayList(PromptTemplate),
+    gate: ?MemberGate,
+    it: anytype,
+    comptime readChild: anytype,
+) !void {
+    var saw_stemless = false;
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
         const full = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
         defer gpa.free(full);
         if (gate) |filter| if (!filter.allows(full)) continue;
-        if (out.items.len >= 512) return error.TooManyTemplates;
-        const content = (@import("configured_files.zig").readOrdinaryChild(gpa, io, dir, entry.name, 512 * 1024, true) catch |err| switch (err) {
-            error.ExpectedOrdinaryResourceLeaf => continue,
-            else => return err,
-        }) orelse continue;
-        errdefer gpa.free(content);
-        try out.ensureUnusedCapacity(gpa, 1);
-        var item = try templateFromBytes(gpa, full, content);
-        // A bare .md leaf has no command stem. Keep the same validation
-        // above without publishing its joined path as a prompt name.
         if (std.mem.eql(u8, entry.name, ".md")) {
-            item.deinit(gpa);
+            saw_stemless = true;
             continue;
         }
+        if (out.items.len >= max_scanned_templates) return error.TooManyTemplates;
+        const content = (try readChild(gpa, io, dir, entry.name)) orelse continue;
+        errdefer gpa.free(content);
+        try out.ensureUnusedCapacity(gpa, 1);
+        const item = try templateFromBytes(gpa, full, content);
         out.appendAssumeCapacity(item);
+    }
+
+    // A bare .md can validate below capacity, but cannot take a name slot.
+    // Decide after named entries so a full scan never probes this leaf.
+    if (saw_stemless and out.items.len < max_scanned_templates) {
+        const content = (try readChild(gpa, io, dir, ".md")) orelse return;
+        defer gpa.free(content);
+        if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidMarkdown;
     }
 }
 
@@ -103,11 +129,7 @@ pub fn loadOrdinaryChild(gpa: Allocator, io: Io, directory: Io.Dir, path: []cons
 }
 
 fn templateFromBytes(gpa: Allocator, path: []const u8, content: []const u8) !PromptTemplate {
-    if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidMarkdown;
-    const name = try gpa.dupe(u8, std.fs.path.stem(path));
-    errdefer gpa.free(name);
-    const full = try gpa.dupe(u8, path);
-    return .{ .name = name, .path = full, .content = content };
+    return configured.PromptLeaf.fromOwnedBytes(PromptTemplate, gpa, path, content);
 }
 
 pub fn loadConfigured(gpa: Allocator, io: Io, base: []const u8) ![]PromptTemplate {
@@ -445,6 +467,109 @@ test "ordinary prompt directories do not publish paths as stemless Markdown name
 
     try tmp.dir.writeFile(io, .{ .sub_path = ".pi/prompts/.md", .data = "\xff" });
     try t.expectError(error.InvalidMarkdown, discover(gpa, io, root, null));
+}
+
+test "bare prompt validation is deferred behind named capacity in either directory order" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Cursor = struct {
+        const Entry = struct { name: []const u8, kind: Io.File.Kind = .file };
+        names: []const []const u8,
+        position: usize = 0,
+
+        fn next(self: *@This(), _: Io) !?Entry {
+            if (self.position == self.names.len) return null;
+            const entry: Entry = .{ .name = self.names[self.position] };
+            self.position += 1;
+            return entry;
+        }
+    };
+    const Probe = struct {
+        threadlocal var calls: [3][]const u8 = .{ "", "", "" };
+        threadlocal var count: usize = 0;
+        threadlocal var bad_stemless: bool = false;
+
+        fn begin(bad: bool) void {
+            calls = .{ "", "", "" };
+            count = 0;
+            bad_stemless = bad;
+        }
+
+        fn allowNamed(_: *const anyopaque, full: []const u8) bool {
+            return !std.mem.eql(u8, std.fs.path.basename(full), ".md");
+        }
+
+        fn read(gpa: Allocator, _: Io, _: Io.Dir, name: []const u8) !?[]u8 {
+            if (count == calls.len) return error.UnexpectedFixtureRead;
+            calls[count] = name;
+            count += 1;
+            const body = if (std.mem.eql(u8, name, "keep.md"))
+                "kept named prompt"
+            else if (std.mem.eql(u8, name, ".hidden.md"))
+                "kept hidden prompt"
+            else if (std.mem.eql(u8, name, ".md"))
+                (if (bad_stemless) "\xff" else "validated but unnamed")
+            else
+                return error.UnexpectedFixtureRead;
+            return try gpa.dupe(u8, body);
+        }
+    };
+    defer Probe.begin(false);
+    const Scenario = enum { full_after_named, valid_below, malformed_below, denied_below, named_overflow };
+    const orders = [_][3][]const u8{
+        .{ ".md", "keep.md", ".hidden.md" },
+        .{ "keep.md", ".hidden.md", ".md" },
+    };
+    for (orders) |order| {
+        for ([_]Scenario{ .full_after_named, .valid_below, .malformed_below, .denied_below, .named_overflow }) |scenario| {
+            const filled: usize = switch (scenario) {
+                .full_after_named => 510,
+                .valid_below, .malformed_below, .denied_below => 509,
+                .named_overflow => 511,
+            };
+            var out: std.ArrayList(PromptTemplate) = .empty;
+            defer out.deinit(a);
+            // Stand in for already admitted entries; only this scan's new
+            // items own allocations that must be released here.
+            for (0..filled) |_| try out.append(a, .{ .name = "earlier", .path = "", .content = "" });
+            defer {
+                for (out.items[filled..]) |*item| item.deinit(a);
+            }
+            var cursor: Cursor = .{ .names = &order };
+            Probe.begin(scenario != .valid_below);
+            const gate: ?MemberGate = if (scenario == .denied_below)
+                .{ .context = &order, .allowsFn = Probe.allowNamed }
+            else
+                null;
+
+            // No platform directory order or real file is involved. The
+            // private scan loop sees the same fictional records both ways.
+            const result = scanOpenedEntries(a, t.io, Io.Dir.cwd(), "fictional", &out, gate, &cursor, Probe.read);
+            switch (scenario) {
+                .malformed_below => try t.expectError(error.InvalidMarkdown, result),
+                .named_overflow => try t.expectError(error.TooManyTemplates, result),
+                else => try result,
+            }
+            const emitted: usize = if (scenario == .named_overflow) 1 else 2;
+            try t.expectEqual(filled + emitted, out.items.len);
+            try t.expectEqualStrings("keep.md", Probe.calls[0]);
+            try t.expectEqualStrings("kept named prompt", out.items[filled].content);
+            if (scenario == .named_overflow) {
+                try t.expectEqual(@as(usize, 1), Probe.count);
+                try t.expectEqual(@as(usize, max_scanned_templates), out.items.len);
+                continue;
+            }
+            try t.expectEqualStrings(".hidden.md", Probe.calls[1]);
+            try t.expectEqualStrings(".hidden", out.items[filled + 1].name);
+            try t.expectEqualStrings("kept hidden prompt", out.items[filled + 1].content);
+            if (scenario == .full_after_named or scenario == .denied_below) {
+                try t.expectEqual(@as(usize, 2), Probe.count);
+            } else {
+                try t.expectEqual(@as(usize, 3), Probe.count);
+                try t.expectEqualStrings(".md", Probe.calls[2]);
+            }
+        }
+    }
 }
 
 test "Pi template quoting, escaped quotes, literal apostrophes and nonrecursive defaults" {
