@@ -185,6 +185,7 @@ const TranscriptRow = @import("../agent/transcript.zig").Row;
 const Browse = struct {
     rows: []const TranscriptRow,
     labels: []const []const u8,
+    paint_ends: []const u16,
     partial: bool,
 };
 
@@ -193,6 +194,7 @@ const Browse = struct {
 fn browseSnapshot(a: std.mem.Allocator, sess: *const session.Session) !Browse {
     var rows: std.ArrayList(TranscriptRow) = .empty;
     var labels: std.ArrayList([]const u8) = .empty;
+    var paint_ends: std.ArrayList(u16) = .empty;
     var current = sess.lastEntryId();
     var visited: usize = 0;
     var scanned: usize = 0;
@@ -217,10 +219,14 @@ fn browseSnapshot(a: std.mem.Allocator, sess: *const session.Session) !Browse {
         const body = row.text orelse continue;
         if (body.len == 0) continue;
         const clean = try browsePreview(a, body);
-        try labels.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ @tagName(row.role), clean }));
+        const label = try std.fmt.allocPrint(a, "{s}: {s}", .{ @tagName(row.role), clean });
+        try labels.append(a, label);
+        // The 256-byte preview can expand to at most three bytes per
+        // byte in safeText, plus the short ASCII role.
+        try paint_ends.append(a, @intCast(browsePreviewPaintEnd(body, label)));
         try rows.append(a, row);
     }
-    return .{ .rows = rows.items, .labels = labels.items, .partial = partial };
+    return .{ .rows = rows.items, .labels = labels.items, .paint_ends = paint_ends.items, .partial = partial };
 }
 
 fn textPrefix(text: []const u8, max: usize) []const u8 {
@@ -258,6 +264,30 @@ fn browsePreview(a: std.mem.Allocator, body: []const u8) ![]const u8 {
     return out.written();
 }
 
+fn browsePreviewPaintEnd(body: []const u8, label: []const u8) usize {
+    const prefix = textPrefix(body, browse_preview_bytes);
+    if (prefix.len == 0 or prefix.len == body.len) return label.len;
+
+    const following = body[prefix.len];
+    // Keep old ASCII cuts and flattened CR/LF pairs exact.
+    if (prefix[prefix.len - 1] < 0x80 and following < 0x80) return label.len;
+    const witness_len = std.unicode.utf8ByteSequenceLength(following) catch return label.len;
+    if (witness_len > body.len - prefix.len) return label.len;
+    const witnessed = body[0 .. prefix.len + witness_len];
+    _ = std.unicode.Utf8View.init(witnessed) catch return label.len;
+    const grapheme = @import("../tui/grapheme.zig");
+    if (grapheme.boundary(witnessed, prefix.len)) return label.len;
+
+    // Translate through the exact old search label, not a raw byte offset:
+    // the role and earlier sanitization can have changed its byte count.
+    const discarded = prefix[grapheme.previous(witnessed, prefix.len)..];
+    if (!std.mem.endsWith(u8, label, discarded)) return label.len;
+    const end = label.len - discarded.len;
+    // Flattening/sanitizing the neighbor can join a previously separate
+    // cluster. If this paint boundary is not safe either, keep the old row.
+    return if (grapheme.boundary(label, end)) end else label.len;
+}
+
 fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool, wrap_requested: bool) !Result {
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
@@ -284,6 +314,7 @@ fn browseTranscript(ctx: slash.SlashContext, reader: *Io.Reader, search: bool, w
         .moves = profileMoves(ctx),
         .transcript = transcript_moves,
         .transcript_prompts = user_rows,
+        .transcript_paint_ends = view.paint_ends,
         .transcript_originals = originals,
         .owned_wrapped_idle = originals != null and ctx.local_transcript_viewport,
         .transcript_scrollbar = ctx.transcript_scrollbar,
@@ -379,6 +410,52 @@ test "terminal browse cannot reach beyond its active record budget" {
     defer arena.deinit();
     const view = try browseSnapshot(arena.allocator(), &sess);
     try t.expect(view.partial and view.rows.len == 0 and view.labels.len == 0);
+}
+
+test "transcript browse paint caps graphemes without losing old search labels or row identities" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const marks = "a\u{20d0}" ** 61;
+    const before_cut = "\x1bview: " ++ marks ++ "xend";
+    const fitting = before_cut ++ "e";
+    const crossing = fitting ++ "\u{0301} tail";
+    const painted = "user: \u{fffd}view: " ++ marks ++ "xend";
+    try t.expectEqual(@as(usize, browse_preview_bytes), fitting.len);
+
+    var sess = try session.Session.init(gpa, "fixture", ".");
+    defer sess.deinit();
+    const first = try sess.appendMessage(null, "user", fitting, null, null);
+    const tip = try sess.appendMessage(first, "user", crossing, null, null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const view = try browseSnapshot(a, &sess);
+    try t.expect(!view.partial);
+    try t.expectEqual(@as(usize, 2), view.rows.len);
+    try t.expectEqual(view.rows.len, view.labels.len);
+    try t.expectEqual(view.rows.len, view.paint_ends.len);
+    for (view.labels) |label| {
+        try t.expectEqualStrings(painted ++ "e", label);
+        try t.expect(std.ascii.indexOfIgnoreCase(label, "ende") != null);
+    }
+    try t.expectEqualStrings(painted, view.labels[0][0..view.paint_ends[0]]);
+    try t.expectEqualStrings(painted ++ "e", view.labels[1][0..view.paint_ends[1]]);
+    try t.expectEqualStrings(tip, view.rows[0].entryId);
+    try t.expectEqualStrings(first, view.rows[1].entryId);
+    try t.expectEqualStrings(crossing, view.rows[0].text.?);
+    try t.expectEqualStrings(fitting, view.rows[1].text.?);
+
+    const invalid = fitting ++ "\xccA";
+    const invalid_label = try browsePreview(a, invalid);
+    try t.expectEqual(invalid_label.len, browsePreviewPaintEnd(invalid, invalid_label));
+    const ascii = "z" ** (browse_preview_bytes - 1);
+    const crlf = ascii ++ "\r\nrest";
+    const crlf_label = try browsePreview(a, crlf);
+    try t.expectEqualStrings(ascii ++ " ", crlf_label);
+    try t.expectEqual(crlf_label.len, browsePreviewPaintEnd(crlf, crlf_label));
+    const flattened_join = ("z" ** (browse_preview_bytes - 3)) ++ "\r\u{0301}\u{0301}";
+    const flattened_label = try browsePreview(a, flattened_join);
+    try t.expectEqual(flattened_label.len, browsePreviewPaintEnd(flattened_join, flattened_label));
 }
 
 fn treeRowText(a: std.mem.Allocator, row: tree_project.Row, e: session.SessionEntry, row_index: usize, selected: usize, label: ?[]const u8) ![]u8 {

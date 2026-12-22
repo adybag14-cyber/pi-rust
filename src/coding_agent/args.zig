@@ -680,9 +680,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     if (result.session_id != null and (result.session != null or result.continue_session or result.resume_session or result.list_sessions or result.archive_path != null or result.export_path != null)) return error.ConflictingSessions;
     if (result.session != null and result.fork != null) return error.ConflictingSessions;
     if (result.continue_session and (result.session != null or result.fork != null)) return error.ConflictingSessions;
+    const plain_list_sessions = result.list_sessions and result.search_sessions == null and !result.session_previews and
+        !result.list_models and result.register_model_alias == null and !result.report_output_cutoff;
     // An explicit rename must not silently disappear into an offline read.
     if (!result.help and !result.version and result.name != null and
-        (result.view_session != null or result.list_branches != null or result.session_stats != null))
+        (result.view_session != null or result.list_branches != null or result.session_stats != null or plain_list_sessions))
         return error.ConflictingSessions;
     return result;
 }
@@ -879,6 +881,56 @@ test "standalone migration JSON validation rejects mixed or write forms" {
     try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "rpc" }));
     try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "json", "--write", "copy.jsonl" }));
     try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode" }));
+}
+
+test "plain saved session listing refuses an explicit session name without affecting title routes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const title = "  fictional saved title  ";
+
+    for ([_][]const u8{ "text", "json" }) |mode| {
+        const listing = try parseArgs(a, &.{ "pi", "--list-sessions", "--mode", mode });
+        try t.expect(listing.list_sessions and listing.name == null);
+        for ([_][]const u8{ "--name", "-n" }) |flag| {
+            try t.expectError(error.ConflictingSessions, parseArgs(a, &.{ "pi", "--list-sessions", "--mode", mode, flag, title }));
+            try t.expectError(error.ConflictingSessions, parseArgs(a, &.{ "pi", flag, title, "--mode", mode, "--list-sessions" }));
+        }
+    }
+
+    const launch = try parseArgs(a, &.{ "pi", "-i", "--name", title });
+    try t.expect(launch.interactive and launch.mode == .text and !launch.list_sessions and !launch.resume_session);
+    try t.expectEqualStrings(title, launch.name.?);
+    const resume_args = try parseArgs(a, &.{ "pi", "--resume", "-n", title, "-i" });
+    try t.expect(resume_args.interactive and resume_args.resume_session and !resume_args.list_sessions);
+    try t.expectEqualStrings(title, resume_args.name.?);
+    const resume_json = try parseArgs(a, &.{ "pi", "-r", "--name", title, "--mode", "json" });
+    try t.expect(resume_json.mode == .json and resume_json.resume_session and !resume_json.list_sessions);
+    try t.expectEqualStrings(title, resume_json.name.?);
+
+    for ([_][]const []const u8{
+        &.{ "pi", "--search-sessions", "fictional", "--name", title },
+        &.{ "pi", "--session-previews", "-n", title },
+        &.{ "pi", "--list-sessions", "--session-previews", "-n", title },
+    }) |args| {
+        const discovery = try parseArgs(a, args);
+        try t.expect(discovery.list_sessions and !discovery.resume_session);
+        try t.expectEqualStrings(title, discovery.name.?);
+    }
+
+    const models = try parseArgs(a, &.{ "pi", "--list-models", "--name", title });
+    try t.expect(models.list_models and !models.list_sessions);
+    const alias = try parseArgs(a, &.{ "pi", "--register-model-alias", "fixture", "--list-sessions", "-n", title });
+    try t.expect(alias.register_model_alias != null and alias.list_sessions);
+    const cutoff = try parseArgs(a, &.{ "pi", "--report-output-cutoff", "--list-sessions", "-n", title });
+    try t.expect(cutoff.report_output_cutoff and cutoff.list_sessions);
+    try t.expectError(error.MissingSessionSource, parseArgs(a, &.{ "pi", "--tree", "--list-sessions", "--name", title }));
+
+    const help = try parseArgs(a, &.{ "pi", "-h", "--list-sessions", "--name", title });
+    try t.expect(help.help and help.list_sessions);
+    const version = try parseArgs(a, &.{ "pi", "--list-sessions", "-n", title, "--version" });
+    try t.expect(version.version and version.list_sessions);
 }
 
 test "parse print and tools" {
