@@ -1634,6 +1634,54 @@ pub const ArchiveReader = struct {
     readFn: *const fn (?*anyopaque, []u8) Error!usize,
 };
 
+const StagedArchiveRead = struct {
+    view: ArchiveView,
+    bytes: []u8,
+
+    fn deinit(self: StagedArchiveRead, allocator: Allocator) void {
+        if (self.view == .leaf) allocator.free(self.view.leaf);
+        allocator.free(self.bytes);
+    }
+};
+
+fn checkArchiveReaderBounds(expected_len: usize, view: ArchiveView) error{ SessionTooLarge, UnknownEntry }!void {
+    if (expected_len > agent.Session.max_session_bytes) return error.SessionTooLarge;
+    // An encoded entry ID cannot decode to more bytes than the archive.
+    if (view == .leaf and view.leaf.len > expected_len) return error.UnknownEntry;
+}
+
+// The caller checks the declaration before staging. An explicit leaf and
+// the archive bytes must both remain independent of reader-owned storage.
+fn stageArchiveRead(a: Allocator, reader: ArchiveReader, expected_len: usize, view: ArchiveView) !StagedArchiveRead {
+    const selected: ArchiveView = switch (view) {
+        .active => .active,
+        .leaf => |id| .{ .leaf = try a.dupe(u8, id) },
+        .tree => .tree,
+    };
+    errdefer if (selected == .leaf) a.free(selected.leaf);
+    const bytes = try a.alloc(u8, expected_len);
+    errdefer a.free(bytes);
+    var scratch: [8 * 1024]u8 = undefined;
+    var used: usize = 0;
+    while (used < bytes.len) {
+        const dest = scratch[0..@min(scratch.len, bytes.len - used)];
+        @memset(dest, 0);
+        const count = try reader.readFn(reader.context, dest);
+        if (count > dest.len) return error.InvalidArchiveReadCount;
+        if (count == 0) return error.ArchiveLengthMismatch;
+        @memcpy(bytes[used..][0..count], dest[0..count]);
+        used += count;
+    }
+    var end: [1]u8 = .{0};
+    const extra = try reader.readFn(reader.context, &end);
+    if (extra > end.len) return error.InvalidArchiveReadCount;
+    if (extra != 0) {
+        if (expected_len == agent.Session.max_session_bytes) return error.SessionTooLarge;
+        return error.ArchiveLengthMismatch;
+    }
+    return .{ .view = selected, .bytes = bytes };
+}
+
 /// Owned, unfiltered Pi v3 bytes. Contains all branches and opaque payloads.
 pub const MigratedArchive = @import("agent/session_migration.zig").Archive;
 
@@ -1648,6 +1696,17 @@ pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !Histo
     var loaded = try agent.Session.parseArchive(gpa, bytes, view);
     defer loaded.deinit();
     return History.snapshot(gpa, &loaded, .{ .after = null });
+}
+
+/// Read exactly expected_len caller bytes, then verify EOF before using
+/// inspectJsonl with the same view and owned History. No path or live session
+/// is opened. Call History.deinit. Failures do not rewind the caller's reader.
+/// The inclusive 32 MiB limit and read errors match importJsonlFromReader.
+pub fn inspectJsonlFromReader(gpa: Allocator, reader: ArchiveReader, expected_len: usize, view: ArchiveView) !History {
+    try checkArchiveReaderBounds(expected_len, view);
+    const staged = try stageArchiveRead(gpa, reader, expected_len, view);
+    defer staged.deinit(gpa);
+    return inspectJsonl(gpa, staged.bytes, staged.view);
 }
 
 /// Export one exact, unprojected branch of caller-supplied native JSONL as
@@ -3574,9 +3633,7 @@ pub const AgentSession = struct {
     pub fn importJsonlFromReader(self: *AgentSession, reader: ArchiveReader, expected_len: usize, view: ArchiveView) !void {
         if (self.running) return error.AgentBusy;
         try self.queue.requireIdleModes();
-        if (expected_len > agent.Session.max_session_bytes) return error.SessionTooLarge;
-        // An encoded entry ID cannot decode to more bytes than the archive.
-        if (view == .leaf and view.leaf.len > expected_len) return error.UnknownEntry;
+        try checkArchiveReaderBounds(expected_len, view);
 
         const a = self.gpa;
         const staged = collect: {
@@ -3588,36 +3645,9 @@ pub const AgentSession = struct {
                 self.reading_archive = false;
                 self.running = false;
             }
-            const selected: ArchiveView = switch (view) {
-                .active => .active,
-                .leaf => |id| .{ .leaf = try a.dupe(u8, id) },
-                .tree => .tree,
-            };
-            errdefer if (selected == .leaf) a.free(selected.leaf);
-            const bytes = try a.alloc(u8, expected_len);
-            errdefer a.free(bytes);
-            var scratch: [8 * 1024]u8 = undefined;
-            var used: usize = 0;
-            while (used < bytes.len) {
-                const dest = scratch[0..@min(scratch.len, bytes.len - used)];
-                @memset(dest, 0);
-                const count = try reader.readFn(reader.context, dest);
-                if (count > dest.len) return error.InvalidArchiveReadCount;
-                if (count == 0) return error.ArchiveLengthMismatch;
-                @memcpy(bytes[used..][0..count], dest[0..count]);
-                used += count;
-            }
-            var end: [1]u8 = .{0};
-            const extra = try reader.readFn(reader.context, &end);
-            if (extra > end.len) return error.InvalidArchiveReadCount;
-            if (extra != 0) {
-                if (expected_len == agent.Session.max_session_bytes) return error.SessionTooLarge;
-                return error.ArchiveLengthMismatch;
-            }
-            break :collect .{ .view = selected, .bytes = bytes };
+            break :collect try stageArchiveRead(a, reader, expected_len, view);
         };
-        defer a.free(staged.bytes);
-        defer if (staged.view == .leaf) a.free(staged.view.leaf);
+        defer staged.deinit(a);
         try self.importJsonl(staged.bytes, staged.view);
     }
 
@@ -9015,6 +9045,139 @@ test "SDK caller archive reader bounds bytes and preserves the owner on refusal"
     defer empty.deinit();
     try t.expect(empty.steering.len == 0 and empty.follow_up.len == 0);
     try t.expectEqual(@as(usize, 1), watch.queue_notices);
+}
+
+test "SDK archive reader inspection owns selected history and unwinds failures" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Source = struct {
+        bytes: []const u8,
+        offset: usize = 0,
+        calls: usize = 0,
+        eof_checks: usize = 0,
+        last_request: usize = 0,
+        cancel_after: ?usize = null,
+        fail_eof: bool = false,
+        overwrite_leaf: ?[]u8 = null,
+
+        fn borrowed(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = provide };
+        }
+
+        fn provide(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (dest.len == 0) return error.ReadFailed;
+            self.calls += 1;
+            self.last_request = dest.len;
+            if (self.calls == 1) {
+                if (self.overwrite_leaf) |id| @memset(id, 'x');
+            }
+            if (self.cancel_after) |stop| {
+                if (self.offset >= stop) return error.Canceled;
+            }
+            if (self.offset == self.bytes.len) {
+                self.eof_checks += 1;
+                if (self.fail_eof) return error.ReadFailed;
+                return 0;
+            }
+            const count = @min(@min(dest.len, 7), self.bytes.len - self.offset);
+            @memcpy(dest[0..count], self.bytes[self.offset..][0..count]);
+            self.offset += count;
+            return count;
+        }
+
+        fn inspectUnderAllocationFaults(allocator: Allocator) !void {
+            var source: @This() = .{ .bytes = projection_fixture };
+            var result = try inspectJsonlFromReader(allocator, source.borrowed(), projection_fixture.len, .{ .leaf = "h" });
+            defer result.deinit();
+        }
+    };
+
+    var held = capture: {
+        const caller_bytes = try a.dupe(u8, projection_fixture);
+        defer a.free(caller_bytes);
+        var leaf = [_]u8{'h'};
+        var source: Source = .{ .bytes = caller_bytes, .overwrite_leaf = &leaf };
+        var owned = try inspectJsonlFromReader(a, source.borrowed(), caller_bytes.len, .{ .leaf = &leaf });
+        errdefer owned.deinit();
+        try t.expect(source.calls > 2);
+        try t.expectEqual(caller_bytes.len, source.offset);
+        try t.expectEqual(@as(usize, 1), source.eof_checks);
+        try t.expectEqual(@as(usize, 1), source.last_request);
+        try t.expectEqualStrings("x", &leaf);
+        @memset(caller_bytes, 'x');
+        break :capture owned;
+    };
+    defer held.deinit();
+
+    // h is the earlier raw edit; f is the last materialized history row.
+    // This is ordinary History, not the separately exposed PiProjection map.
+    try t.expectEqualStrings("f", held.leaf.?);
+    const expected_ids = [_][]const u8{ "g", "b", "f" };
+    try t.expectEqual(expected_ids.len, held.entries.len);
+    for (held.entries, expected_ids) |row, expected_id| try t.expectEqualStrings(expected_id, row.id);
+    try t.expectEqualStrings("intermediate", held.entries[1].content);
+    var byte_view = try inspectJsonl(a, projection_fixture, .{ .leaf = "h" });
+    defer byte_view.deinit();
+    try t.expectEqualStrings(byte_view.session_id, held.session_id);
+    try t.expectEqualStrings(byte_view.name, held.name);
+    try t.expectEqualDeep(byte_view.entries, held.entries);
+
+    const native_archive =
+        \\{"type":"header","id":"detached-reader-native","cwd":"foreign-metadata","tipId":"m2"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"active"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"sibling"}
+    ;
+    var source_active: Source = .{ .bytes = native_archive };
+    var active_view = try inspectJsonlFromReader(a, source_active.borrowed(), native_archive.len, .active);
+    defer active_view.deinit();
+    try t.expectEqual(@as(usize, 2), active_view.entries.len);
+    try t.expectEqualStrings("m2", active_view.leaf.?);
+    var source_tree: Source = .{ .bytes = native_archive };
+    var whole_view = try inspectJsonlFromReader(a, source_tree.borrowed(), native_archive.len, .tree);
+    defer whole_view.deinit();
+    try t.expectEqual(@as(usize, 3), whole_view.entries.len);
+    try t.expectEqualStrings("m2", whole_view.leaf.?);
+    try t.expectEqualStrings("sibling", whole_view.entries[2].content);
+    var edited_tree: Source = .{ .bytes = projection_fixture };
+    try t.expectError(error.TreeRequiresProjection, inspectJsonlFromReader(a, edited_tree.borrowed(), projection_fixture.len, .tree));
+
+    // A syntactically valid prefix is not an archive of the declared length.
+    var short: Source = .{ .bytes = projection_fixture };
+    try t.expectError(error.ArchiveLengthMismatch, inspectJsonlFromReader(a, short.borrowed(), projection_fixture.len + 1, .active));
+    try t.expectEqual(@as(usize, 1), short.eof_checks);
+    var interrupted_source: Source = .{ .bytes = projection_fixture, .cancel_after = 7 };
+    var canceled_alloc = t.FailingAllocator.init(a, .{});
+    try t.expectError(error.Canceled, inspectJsonlFromReader(canceled_alloc.allocator(), interrupted_source.borrowed(), projection_fixture.len, .{ .leaf = "h" }));
+    try t.expectEqual(@as(usize, 7), interrupted_source.offset);
+    try t.expectEqual(@as(usize, 2), interrupted_source.calls);
+    try t.expectEqual(@as(usize, 0), interrupted_source.eof_checks);
+    try t.expectEqual(projection_fixture.len + 1, canceled_alloc.allocated_bytes);
+    try t.expectEqual(canceled_alloc.allocated_bytes, canceled_alloc.freed_bytes);
+    var failed_probe: Source = .{ .bytes = projection_fixture, .fail_eof = true };
+    try t.expectError(error.ReadFailed, inspectJsonlFromReader(a, failed_probe.borrowed(), projection_fixture.len, .active));
+    try t.expectEqual(projection_fixture.len, failed_probe.offset);
+    try t.expectEqual(@as(usize, 1), failed_probe.eof_checks);
+    try t.expectEqual(@as(usize, 1), failed_probe.last_request);
+
+    const limit = agent.Session.max_session_bytes;
+    var forbidden_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var untouched: Source = .{ .bytes = projection_fixture };
+    try t.expectError(error.SessionTooLarge, inspectJsonlFromReader(forbidden_allocation.allocator(), untouched.borrowed(), limit + 1, .active));
+    try t.expect(!forbidden_allocation.has_induced_failure and untouched.calls == 0);
+
+    // The first two backing allocations pin a nonempty leaf and the bytes.
+    // This allocation failure occurs in the old parser after the EOF probe.
+    var after_eof_source: Source = .{ .bytes = projection_fixture };
+    var after_eof_allocator = t.FailingAllocator.init(a, .{ .fail_index = 2, .resize_fail_index = 0 });
+    try t.expectError(error.OutOfMemory, inspectJsonlFromReader(after_eof_allocator.allocator(), after_eof_source.borrowed(), projection_fixture.len, .{ .leaf = "h" }));
+    try t.expect(after_eof_allocator.has_induced_failure);
+    try t.expectEqual(projection_fixture.len, after_eof_source.offset);
+    try t.expectEqual(@as(usize, 1), after_eof_source.eof_checks);
+    try t.expectEqual(projection_fixture.len + 1, after_eof_allocator.allocated_bytes);
+    try t.expectEqual(after_eof_allocator.allocated_bytes, after_eof_allocator.freed_bytes);
+    try t.checkAllAllocationFailures(a, Source.inspectUnderAllocationFaults, .{});
 }
 
 test "limited search callbacks report an actual extra hit without leaking it into history" {

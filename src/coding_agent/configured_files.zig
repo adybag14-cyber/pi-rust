@@ -222,10 +222,46 @@ pub const MemberGate = struct {
 /// For a basename from an admitted discovery directory. No re-resolution
 /// of the display path and no links, roots, alternate streams or traversal.
 pub fn readOrdinaryChild(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {
-    if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\:\x00") != null or
-        std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.ExpectedOrdinaryResourceLeaf;
+    try validateOrdinaryResourceLeaf(name);
     return readConfigured(gpa, io, dir, name, limit, optional);
 }
+
+fn validateOrdinaryResourceLeaf(name: []const u8) !void {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\:\x00") != null or
+        std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.ExpectedOrdinaryResourceLeaf;
+}
+
+/// Internal bridge for the existing prompt template type. No resource
+/// selection or path authority is inferred from its arguments.
+pub const PromptLeaf = struct {
+    pub fn fromOwnedBytes(comptime Template: type, gpa: Allocator, path: []const u8, content: []const u8) !Template {
+        if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidMarkdown;
+        const name = try gpa.dupe(u8, std.fs.path.stem(path));
+        errdefer gpa.free(name);
+        const full = try gpa.dupe(u8, path);
+        return .{ .name = name, .path = full, .content = content };
+    }
+
+    // Keep the legacy marked-path reader, but allow it to see EOF at the
+    // exact prompt cap. The shared registered-file reader stays exclusive.
+    pub fn fromExplicitPath(comptime Template: type, gpa: Allocator, io: Io, path: []const u8) !Template {
+        if (!std.mem.endsWith(u8, path, ".md")) return error.ExpectedMarkdown;
+        const limit = Kind.prompt.fileLimit();
+        const content = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit + 1));
+        errdefer gpa.free(content);
+        if (content.len > limit) return error.StreamTooLong;
+        return fromOwnedBytes(Template, gpa, path, content);
+    }
+
+    // Only the explicit ordinary CLI route uses this fixed prompt boundary.
+    pub fn fromExplicitChild(comptime Template: type, gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !Template {
+        const leaf = std.fs.path.basename(path);
+        try validateOrdinaryResourceLeaf(leaf);
+        const content = (try readConfiguredWithPromptBoundary(gpa, io, dir, leaf, Kind.prompt.fileLimit(), false, true)).?;
+        errdefer gpa.free(content);
+        return fromOwnedBytes(Template, gpa, path, content);
+    }
+};
 
 fn sameOrdinaryFile(expected: Io.File.Stat, observed: Io.File.Stat) bool {
     return observed.kind == .file and expected.inode == observed.inode and expected.nlink == observed.nlink and
