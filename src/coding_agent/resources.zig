@@ -7,6 +7,7 @@ const context = @import("context.zig");
 const configured_files = @import("configured_files.zig");
 const queue_profile = @import("queue_profile.zig");
 const markdown = @import("markdown.zig");
+const grapheme = @import("../tui/grapheme.zig");
 const prompts = @import("prompts.zig");
 const skills = @import("skills.zig");
 const packages = @import("packages.zig");
@@ -142,6 +143,27 @@ const ResourceSource = union(enum) {
     }
 };
 
+const command_description_limit = 4096;
+
+fn describeCommand(a: Allocator, doc: markdown.Document) ![]const u8 {
+    // The snapshot arena owns the whole original allocation, even if the
+    // command catalog uses a shorter slice.
+    const clipped = try doc.describe(a, command_description_limit);
+    const raw = doc.description;
+    const cut = clipped.len;
+    if (doc.style != .plain or cut == 0 or raw.len <= command_description_limit) return clipped;
+    if (raw[cut - 1] < 0x80 and raw[cut] < 0x80) return clipped;
+
+    // Decide this boundary using exactly one complete following scalar, not
+    // the remainder of the description. Fall back to the original bytes on
+    // any invalid witness.
+    const next_len = std.unicode.utf8ByteSequenceLength(raw[cut]) catch return clipped;
+    if (next_len > raw.len - cut) return clipped;
+    const witness = raw[0 .. cut + next_len];
+    if (!std.unicode.utf8ValidateSlice(witness) or grapheme.boundary(witness, cut)) return clipped;
+    return clipped[0..grapheme.previous(witness, cut)];
+}
+
 const Candidate = struct {
     const Payload = union(enum) { skill: skills.Skill, prompt: prompts.PromptTemplate };
 
@@ -171,7 +193,7 @@ const Candidate = struct {
         const package = self.source.packageName();
         return .{
             .name = label,
-            .description = if (is_skill and !doc.has_description) "" else try doc.describe(a, 4096),
+            .description = if (is_skill and !doc.has_description) "" else try describeCommand(a, doc),
             .argumentHint = if (doc.argument_hint) |hint| if (hint.len <= 512) hint else null else null,
             .source = if (is_skill) "skill" else "prompt",
             .sourceInfo = .{
@@ -667,6 +689,51 @@ pub const Snapshot = struct {
         return try prompts.invoke(gpa, template, input[end..], self.cwd, model, provider);
     }
 };
+
+test "plain command descriptions keep whole graphemes at the byte cap" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pad = try a.alloc(u8, command_description_limit);
+    @memset(pad, 'x');
+
+    const accent_start = pad[0 .. pad.len - 1];
+    const accent = try std.mem.concat(a, u8, &.{ accent_start, "e\u{0301} and more" });
+    const prior = try markdown.parse(accent).describe(a, command_description_limit);
+    try t.expectEqualStrings(accent[0..command_description_limit], prior);
+    const candidate: Candidate = .{
+        .source = .temporary,
+        .payload = .{ .prompt = .{ .name = "fixture", .path = "fixture.md", .content = accent } },
+    };
+    const command = try candidate.command(a);
+    try t.expectEqualStrings(accent_start, command.description);
+    try t.expectEqualStrings("fixture", command.name);
+    try t.expectEqualStrings("fixture.md", command.sourceInfo.path);
+
+    const joined_prefix = "\u{1f469}\u{200d}";
+    const joined_start = pad[0 .. pad.len - joined_prefix.len];
+    const joined = try std.mem.concat(a, u8, &.{ joined_start, joined_prefix, "\u{1f4bb} and more" });
+    const joined_header = try std.mem.concat(a, u8, &.{ "---\ndescription: ", joined, "\n---\nHeld body" });
+    const joined_doc = markdown.parse(joined_header);
+    try t.expect(joined_doc.has_description);
+    try t.expectEqualStrings("Held body", joined_doc.body);
+    try t.expectEqualStrings(joined[0..command_description_limit], try joined_doc.describe(a, command_description_limit));
+    try t.expectEqualStrings(joined_start, try describeCommand(a, joined_doc));
+
+    const fitting = try std.mem.concat(a, u8, &.{ pad[0 .. pad.len - "e\u{0301}".len], "e\u{0301}" });
+    const scalar_cut = try std.mem.concat(a, u8, &.{ accent_start, "\u{00e9} and more" });
+    const ascii = try std.mem.concat(a, u8, &.{ pad, "y" });
+    const crlf = try std.mem.concat(a, u8, &.{ accent_start, "\r\n" });
+    const invalid = try std.mem.concat(a, u8, &.{ pad, "\xccx" });
+    for ([_][]const u8{ fitting, scalar_cut, ascii, crlf, invalid }) |raw| {
+        const doc: markdown.Document = .{ .body = "", .description = raw };
+        try t.expectEqualStrings(try doc.describe(a, command_description_limit), try describeCommand(a, doc));
+    }
+
+    const literal: markdown.Document = .{ .body = "", .description = accent, .style = .literal };
+    try t.expectEqualStrings(try literal.describe(a, command_description_limit), try describeCommand(a, literal));
+}
 
 test "explicit kind eligibility never probes outside its literal CWD cohort" {
     const t = std.testing;

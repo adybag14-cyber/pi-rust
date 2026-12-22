@@ -47,26 +47,45 @@ const Field = struct {
         self.at = from;
     }
 
+    const PaintWindow = struct { first: usize, caret: usize, end: usize };
+
+    fn paintWindow(text: []const u8, logical_caret: usize, width: usize) PaintWindow {
+        const room = @min(width -| 5, 200);
+        var first = logical_caret -| (room / 4);
+        while (first < logical_caret and text[first] & 0xc0 == 0x80) first += 1;
+        var end = @min(text.len, first + room / 2);
+        while (end > first and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+
+        // Shrink the old byte window to complete clusters, keeping full
+        // context for the boundary check and never borrowing more room.
+        const whole_first = grapheme.ceil(text, first);
+        const whole_end = if (grapheme.boundary(text, end)) end else grapheme.previous(text, end);
+        if (whole_first >= whole_end) return .{ .first = whole_first, .caret = whole_first, .end = whole_first };
+        const clipped = @min(logical_caret, whole_end);
+        // Inserting a scalar can join the neighbours around the real caret.
+        // Snap only the painted position, not the editor's byte offset.
+        const caret = if (clipped <= whole_first)
+            whole_first
+        else if (grapheme.boundary(text, clipped))
+            clipped
+        else
+            grapheme.previous(text, clipped);
+        return .{ .first = whole_first, .caret = caret, .end = whole_end };
+    }
+
     fn paint(self: Field, io: ?Io, width: usize) !void {
         const t = io orelse return;
-        // Render only safe scalars. Keep enough room for the suffix where
-        // typing happens; clipping never splits a scalar.
         var storage: [928]u8 = undefined;
         var w = Io.Writer.fixed(&storage);
-        const room = @min(width -| 5, 200);
         const text = self.buf[0..self.len];
         try w.writeAll("\r\x1b[2K> ");
         if (self.masked) {
             try w.writeAll("[label not displayed]");
         } else {
-            var first = self.at -| (room / 4);
-            while (first < self.at and self.buf[first] & 0xc0 == 0x80) first += 1;
-            var end = @min(self.len, first + room / 2);
-            while (end > first and end < self.len and self.buf[end] & 0xc0 == 0x80) end -= 1;
-            const caret = @min(self.at, end);
-            try render.safeText(&w, text[first..caret]);
+            const visible = paintWindow(text, self.at, width);
+            try render.safeText(&w, text[visible.first..visible.caret]);
             try w.writeAll("\x1b[s");
-            try render.safeText(&w, text[caret..end]);
+            try render.safeText(&w, text[visible.caret..visible.end]);
             try w.writeAll("\x1b[u");
         }
         try render.writeAll(t, w.buffered());
@@ -237,4 +256,47 @@ test "label field refuses over-budget and protected metadata without silent trun
     defer if (protected == .value) t.allocator.free(protected.value);
     try t.expect(protected == .rejected);
     try t.expectEqual(@as(u8, 'Z'), try refused.takeByte());
+}
+
+test "label paint clips complete graphemes without changing the logical caret" {
+    const t = std.testing;
+    const combined = "e\u{301}xy";
+    try t.expect(validLabel(combined));
+    const too_short = Field.paintWindow(combined, 0, 7);
+    try t.expectEqualStrings("", combined[too_short.first..too_short.end]);
+    const whole = Field.paintWindow(combined, 0, 11);
+    try t.expectEqualStrings("e\u{301}", combined[whole.first..whole.end]);
+    const no_leading_mark = Field.paintWindow(combined, 3, 13);
+    try t.expectEqualStrings("xy", combined[no_leading_mark.first..no_leading_mark.end]);
+    try t.expectEqual(@as(usize, 3), no_leading_mark.caret);
+
+    const separate = "x\u{1f469}\u{1f680}y";
+    const joiner = "\u{200d}";
+    try t.expect(validLabel(separate) and scalarAllowed(joiner));
+    var joined_field: Field = .{};
+    joined_field.insert(separate);
+    joined_field.at = grapheme.next(joined_field.buf[0..joined_field.len], 1);
+    joined_field.insert(joiner);
+    const joined = joined_field.buf[0..joined_field.len];
+    try t.expectEqualStrings("x\u{1f469}\u{200d}\u{1f680}y", joined);
+    const logical = joined_field.at;
+    try t.expectEqual(@as(usize, 8), logical);
+    try t.expect(!grapheme.boundary(joined, logical));
+    const layout = Field.paintWindow(joined, logical, 80);
+    try t.expectEqualStrings("x", joined[layout.first..layout.caret]);
+    try t.expectEqualStrings("\u{1f469}\u{200d}\u{1f680}y", joined[layout.caret..layout.end]);
+    try t.expectEqual(logical, joined_field.at);
+    const narrow = Field.paintWindow(joined, 1, 15);
+    try t.expectEqualStrings("x", joined[narrow.first..narrow.end]);
+
+    const long_cluster = "xe" ++ ("\u{301}" ** 126) ++ "yz";
+    try t.expectEqual(@as(usize, limit), long_cluster.len);
+    try t.expect(validLabel(long_cluster));
+    const no_fit = Field.paintWindow(long_cluster, 100, 1000);
+    try t.expect(no_fit.first == no_fit.caret and no_fit.caret == no_fit.end);
+    try t.expect(grapheme.boundary(long_cluster, no_fit.first));
+    const ascii = Field.paintWindow("0123456789", 5, 13);
+    try t.expectEqual(Field.PaintWindow{ .first = 3, .caret = 5, .end = 7 }, ascii);
+    const capped = Field.paintWindow("a" ** limit, 100, 1000);
+    try t.expectEqual(Field.PaintWindow{ .first = 50, .caret = 100, .end = 150 }, capped);
 }

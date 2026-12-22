@@ -21,6 +21,7 @@ pub const cases = .{
     .{ "test_local_fullscreen_markdown_code_indent_reloads_for_later_collected_replies", reloadMarkdownCodeIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
+    .{ "test_posix_native_mermaid_projects_right_to_left_with_ordinary_comments", mermaidDirectionalComments },
     .{ "test_profile_mermaid_and_explicit_png_defaults_require_confirmation", profileMermaidAndImages },
     .{ "test_interactive_png_requires_staging_then_an_explicit_single_send", explicitTerminalAttachment },
     .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
@@ -5482,6 +5483,98 @@ fn mermaidStreaming(ctx: *Case) !void {
     try Case.contains(literal, "sequenceDiagram");
     try Case.contains(literal, "E --> F");
     try Case.absent(literal, "[C] --> [D]");
+}
+
+fn mermaidDirectionalComments(ctx: *Case) !void {
+    // Fresh complete raw prompt and literal line receipts, not ConPTY deltas.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const profile_file = "agent/settings.json";
+    const profile_final = "{\"markdown\":{\"mermaid\":\"final\"}}";
+    const profile_stream = "{\"markdown\":{\"mermaid\":\"streaming\"}}";
+    const profile_off = "{\"markdown\":{\"mermaid\":\"off\"}}";
+    const prompt_text = "draw the fictional route";
+    const opening_text = "cfg51 before supported";
+    const following_text = "cfg51 after supported";
+    const ordinary_comment = "%% cfg51 ordinary note";
+    const edge_source = "A[Dock] --> B[Ferry]";
+    const edge_projection = "[Ferry] <-- [Dock]";
+    const unfinished_comment = "%% cfg51 unfinished note";
+    const unfinished_edge = "C[Pier] --> D[Harbor]";
+    const unfinished_projection = "[Harbor] <-- [Pier]";
+    // Split opener, ordinary comment and closer as distinct mock deltas.
+    // The second diagram has otherwise eligible content, but no closer.
+    const delta_one = opening_text ++ "\n~~~mer";
+    const delta_two = "maid\nflowchart RL\n%% cfg51";
+    const delta_three = " ordinary note\n" ++ edge_source ++ "\n~~";
+    const delta_four = "~\n" ++ following_text ++ "\n~~~mermaid\nflowchart RL\n" ++ unfinished_comment ++ "\n" ++ unfinished_edge;
+    const assistant_text = delta_one ++ delta_two ++ delta_three ++ delta_four;
+    const shots = [_]struct {
+        profile: []const u8,
+        journal_file: []const u8,
+        streaming: bool,
+    }{
+        .{ .profile = profile_final, .journal_file = "mermaid-rl-final.jsonl", .streaming = false },
+        .{ .profile = profile_stream, .journal_file = "mermaid-rl-stream.jsonl", .streaming = true },
+    };
+    for (shots) |shot| {
+        try ctx.write(profile_file, shot.profile);
+        if (shot.streaming) {
+            try ctx.answersValue(.{.{
+                .chunks = &.{ delta_one, delta_two, delta_three, delta_four },
+                .expect = .{ .streaming = true },
+            }});
+        } else {
+            try ctx.answersValue(.{.{ .content = assistant_text, .expect = .{ .streaming = false } }});
+        }
+        const wire = try checkTerm(try terminal.run(ctx, .{
+            .session = shot.journal_file,
+            .flags = if (shot.streaming) &.{ "--stream", "--no-tools" } else &.{"--no-tools"},
+            .stages = &.{
+                .{ .keys = prompt_text ++ "\r" },
+                .{ .wait_for = .prompt, .keys = "/quit\r" },
+            },
+        }));
+        const seen_open = std.mem.indexOf(u8, wire, opening_text) orelse return error.MissingFixture;
+        const seen_edge = std.mem.indexOf(u8, wire, edge_projection) orelse return error.MissingFixture;
+        const seen_following = std.mem.indexOf(u8, wire, following_text) orelse return error.MissingFixture;
+        try std.testing.expect(seen_open < seen_edge and seen_edge < seen_following);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, edge_projection));
+        try Case.absent(wire, ordinary_comment);
+        try Case.absent(wire, edge_source);
+        try Case.contains(wire[seen_following..], unfinished_comment);
+        try Case.contains(wire[seen_following..], unfinished_edge);
+        try Case.absent(wire, unfinished_projection);
+
+        try ctx.expectUsers(shot.journal_file, &.{prompt_text});
+        const journal = try ctx.jsonLines(try ctx.read(shot.journal_file));
+        const saved_answers = try ctx.pick(journal, "role", "assistant");
+        try std.testing.expectEqual(@as(usize, 1), saved_answers.len);
+        try std.testing.expectEqualStrings(assistant_text, try Case.text(saved_answers[0], "content"));
+    }
+
+    // The last isolated profile and answer script still opt in to streaming.
+    // A pipe must show source; off must do the same even on an actual PTY.
+    const piped = try ctx.pi(&.{ "-i", "--stream", "--no-session", "--no-tools" }, .{ .input = prompt_text ++ "\n/quit\n" });
+    try ctx.write(profile_file, profile_off);
+    try ctx.answersValue(.{.{ .content = assistant_text, .expect = .{ .streaming = false } }});
+    const disabled = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{"--no-tools"},
+        .stages = &.{
+            .{ .keys = prompt_text ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+    for ([_][]const u8{ piped.stdout, disabled }) |wire| {
+        try Case.contains(wire, ordinary_comment);
+        try Case.contains(wire, edge_source);
+        try Case.contains(wire, unfinished_comment);
+        try Case.contains(wire, unfinished_edge);
+        try Case.absent(wire, edge_projection);
+        try Case.absent(wire, unfinished_projection);
+    }
 }
 
 fn profileMermaidAndImages(ctx: *Case) !void {

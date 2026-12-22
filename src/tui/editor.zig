@@ -1153,12 +1153,13 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                     if (gesture == .@"app.clear" and jump == null and buf.bytes.items.len != 0) break :logical 0x03;
                     if (gesture == .@"app.exit" and jump == null and buf.bytes.items.len == 0) break :logical 0x04;
                     if (opts.intent) |received| {
-                        if ((gesture == .@"app.message.followUp" or gesture == .@"app.message.dequeue") and
-                            buf.suggestions.items.len != 0 and opts.suggestionCapacity() != 0)
-                        {
-                            // A configured but unavailable queue gesture is
-                            // not a completion dismissal. Keep the next Enter
-                            // owned by the currently drawable choice.
+                        const preserves_completion = (gesture == .@"app.message.followUp" or gesture == .@"app.message.dequeue") and
+                            buf.suggestions.items.len != 0 and opts.suggestionCapacity() != 0;
+                        const blocked_dequeue = gesture == .@"app.message.dequeue" and jump == null and
+                            buf.bytes.items.len != 0 and buf.suggestions.items.len == 0;
+                        if (preserves_completion or blocked_dequeue) {
+                            // An unavailable queue gesture must not dismiss a
+                            // completion or split the current edit's undo/yank state.
                             pending_jump = jump;
                             edits.typed = prior_typed;
                             edits.killing = prior_kill;
@@ -1693,6 +1694,91 @@ test "configured follow-up keys preserve a drawable completion and its next Ente
     defer a.free(literal);
     try t.expectEqual(input.Intent.submit, intent);
     try t.expectEqualStrings(input.start ++ "one\ntwo" ++ input.end, literal);
+}
+
+test "delayed follow-up input preserves a refused dequeue, paste, cancellation and typeahead" {
+    const t = std.testing;
+    const a = t.allocator;
+    const DelayedInput = struct {
+        reader: Io.Reader,
+        parts: []const []const u8,
+        part: usize = 0,
+        offset: usize = 0,
+        delay_next: bool = false,
+        delays: usize = 0,
+
+        fn stream(r: *Io.Reader, out: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.part == self.parts.len) return error.EndOfStream;
+            if (self.delay_next) {
+                // A legal no-progress read. The next fragment is not yet
+                // available, without relying on a clock or a real terminal.
+                self.delay_next = false;
+                self.delays += 1;
+                return 0;
+            }
+            const fragment = self.parts[self.part];
+            const count = try out.write(limit.sliceConst(fragment[self.offset..]));
+            self.offset += count;
+            if (self.offset == fragment.len) {
+                self.part += 1;
+                self.offset = 0;
+                self.delay_next = true;
+            }
+            return count;
+        }
+    };
+    var buffer: [16]u8 = undefined;
+    var delayed: DelayedInput = .{
+        .reader = .{ .vtable = &.{ .stream = DelayedInput.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+        .parts = &.{
+            "ab\x1b[1;",
+            "3Acd\x1fkept\r",
+            "hold this draft\x11",
+            "\x1b[20",
+            "0~pasted\r\nrow",
+            "\x1b[2",
+            "01~\x03\x1b[1;3",
+            "AZ",
+        },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bindings = try keys.Bindings.parse(arena.allocator(),
+        \\{"app.message.followUp":"ctrl+q","app.message.dequeue":"alt+up"}
+    );
+    var intent: input.Intent = .submit;
+    var opts: Options = .{ .history = &.{}, .commands = &.{}, .bindings = bindings, .intent = &intent };
+
+    // A delayed no-op inside typing must not split the word's undo checkpoint.
+    const edited = try edit(&delayed.reader, a, null, opts, 512, false);
+    defer a.free(edited);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings("kept", edited);
+
+    intent = .submit;
+    const held = try edit(&delayed.reader, a, null, opts, 512, false);
+    defer a.free(held);
+    try t.expectEqual(input.Intent.hold_follow_up, intent);
+    try t.expectEqualStrings("hold this draft", held);
+
+    // The split paste is a single literal payload. Only the real Ctrl+C
+    // after its end cancels review; the following key is still typeahead.
+    intent = .submit;
+    opts.initial_literal = held;
+    const canceled = try edit(&delayed.reader, a, null, opts, 512, false);
+    defer a.free(canceled);
+    try t.expectEqual(input.Intent.submit, intent);
+    try t.expectEqualStrings("", canceled);
+
+    intent = .submit;
+    opts.initial_literal = null;
+    const restored = try edit(&delayed.reader, a, null, opts, 512, false);
+    defer a.free(restored);
+    try t.expectEqual(input.Intent.restore_follow_up, intent);
+    try t.expectEqualStrings("", restored);
+    try t.expectEqual(@as(u8, 'Z'), try delayed.reader.takeByte());
+    try t.expectEqual(delayed.parts.len - 1, delayed.delays);
 }
 
 test "editing aliases do not implicitly submit, edit masked input or reinterpret pasted text" {
