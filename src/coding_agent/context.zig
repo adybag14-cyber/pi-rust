@@ -176,6 +176,11 @@ fn tryContext(gpa: std.mem.Allocator, io: Io, dir: []const u8, out: *std.ArrayLi
 fn appendSystemFile(gpa: std.mem.Allocator, io: Io, dir: []const u8, parts: ?*std.ArrayList([]const u8)) !void {
     if (parts) |appends| {
         if (try loadOptional(gpa, io, dir, "APPEND_SYSTEM.md")) |value| {
+            // Empty validated bodies contribute no text or separator.
+            if (value.len == 0) {
+                gpa.free(value);
+                return;
+            }
             errdefer gpa.free(value);
             try appends.append(gpa, value);
         }
@@ -585,6 +590,48 @@ test "context override wins, BOM is stripped and prompt files require explicit s
     try std.testing.expectError(error.InvalidContextEncoding, promptInput(a, io, dir, "@bad.md"));
     try std.testing.expectError(error.ExpectedPromptFile, promptInput(a, io, dir, "@."));
     try std.testing.expectError(error.FileNotFound, promptInput(a, io, dir, "@absent.md"));
+}
+
+test "empty conventional APPEND bodies do not add separators" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "profile");
+    try tmp.dir.createDirPath(io, "work/.pi");
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const cwd = try std.fs.path.join(gpa, &.{ root, "work" });
+    defer gpa.free(cwd);
+    const profile = try std.fs.path.join(gpa, &.{ root, "profile" });
+    defer gpa.free(profile);
+
+    for ([_]struct {
+        profile_body: []const u8,
+        project_body: []const u8,
+        cwd_body: ?[]const u8 = null,
+        expected: []const u8,
+    }{
+        .{ .profile_body = "", .project_body = "\xef\xbb\xbf", .expected = "" },
+        .{ .profile_body = "", .project_body = "Project append", .expected = "Project append" },
+        .{ .profile_body = "Profile append", .project_body = "Project append", .expected = "Profile append\n\nProject append" },
+        .{ .profile_body = " \n", .project_body = "\xef\xbb\xbf", .expected = " \n" },
+        .{ .profile_body = "Profile append", .project_body = "Project append", .cwd_body = "CWD append", .expected = "Profile append\n\nCWD append\n\nProject append" },
+    }) |example| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "profile/APPEND_SYSTEM.md", .data = example.profile_body });
+        try tmp.dir.writeFile(io, .{ .sub_path = "work/.pi/APPEND_SYSTEM.md", .data = example.project_body });
+        if (example.cwd_body) |body| try tmp.dir.writeFile(io, .{ .sub_path = "work/APPEND_SYSTEM.md", .data = body });
+
+        // No ordinary context ancestors or SYSTEM candidates are admitted here.
+        var bundle = try discoverSnapshotInputs(gpa, io, cwd, profile, true, false, false, true);
+        defer bundle.deinit(gpa);
+        try t.expectEqualStrings(example.expected, bundle.append_system);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/.pi/APPEND_SYSTEM.md", .data = "\xff" });
+    try t.expectError(error.InvalidContextEncoding, discoverSnapshotInputs(gpa, io, cwd, profile, true, false, false, true));
 }
 
 test "conventional SYSTEM and APPEND inputs do not repeat a profile when only CWD has a trailing separator" {
