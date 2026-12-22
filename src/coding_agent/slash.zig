@@ -719,7 +719,7 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "hotkeys")) {
         try tui_render.printLine(ctx.io,
-            \\Fullscreen on a supported terminal:
+            \\Fullscreen on a supported terminal: default shortcuts (see active bindings below)
             \\  Left/right, Home/end, Ctrl+A/E, Ctrl+left/right. Ctrl+Home/End jump across a draft.
             \\  Ctrl+] then a character jumps forward; Ctrl+Alt+] jumps backward.
             \\  Up/down move between visible literal rows or recall typed prompts.

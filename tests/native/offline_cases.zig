@@ -692,6 +692,7 @@ fn effectiveMenuHotkeys(ctx: *Case) !void {
         .input = "/hotkeys\n/quit\n",
     });
     for ([_][]const u8{
+        "Fullscreen on a supported terminal: default shortcuts (see active bindings below)",
         "List picker movement and extra confirm/cancel keys:",
         "f2 -> tui.select.confirm",
         "f3 -> tui.select.cancel",
