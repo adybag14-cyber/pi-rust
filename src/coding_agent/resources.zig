@@ -595,8 +595,13 @@ pub const Snapshot = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+
+        // The returned snapshot owns the assembled text, not the raw inputs.
+        var instruction_inputs = std.heap.ArenaAllocator.init(gpa);
+        defer instruction_inputs.deinit();
+        const input_a = instruction_inputs.allocator();
         const bundle = try context.discoverSnapshotInputs(
-            a,
+            input_a,
             io,
             cwd,
             agent_dir,
@@ -617,12 +622,10 @@ pub const Snapshot = struct {
             } else return error.UnknownSkill;
         }
         const ctx = try context.assembleContextPrompt(a, bundle.files);
-        // Keep file inputs in the resource snapshot so a failed reload leaves
-        // the previously verified prompt intact.
         // Use the default for an empty conventional body after selection.
         // An explicitly supplied empty body still replaces the default.
         const override: ?[]const u8 = if (opts.system_prompt) |text|
-            try context.promptInput(a, io, cwd, text)
+            try context.promptInput(input_a, io, cwd, text)
         else if (bundle.system_override) |conventional|
             if (conventional.len == 0) null else conventional
         else
@@ -636,11 +639,11 @@ pub const Snapshot = struct {
         if (bundle.append_system.len > remaining) return error.SystemPromptTooLarge;
         remaining -= bundle.append_system.len;
 
-        const extra = try a.alloc([]const u8, opts.append_system.len);
+        const extra = try input_a.alloc([]const u8, opts.append_system.len);
         var extra_count: usize = 0;
         var has_empty_file = false;
         for (opts.append_system) |text| {
-            const held = try context.promptInput(a, io, cwd, text);
+            const held = try context.promptInput(input_a, io, cwd, text);
             if (held.len > remaining) return error.SystemPromptTooLarge;
             remaining -= held.len;
             if (held.len == 0) {
@@ -654,7 +657,7 @@ pub const Snapshot = struct {
         // The assembler skips empty entries. Join only when a file has a
         // position to preserve alongside other retained explicit inputs.
         if (has_empty_file and extra_count > 1) {
-            extra[0] = try std.mem.join(a, "\n\n", extra[0..extra_count]);
+            extra[0] = try std.mem.join(input_a, "\n\n", extra[0..extra_count]);
             extra_count = 1;
         }
         const base = try system.assemble(a, .{
@@ -711,6 +714,126 @@ pub const Snapshot = struct {
         return try prompts.invoke(gpa, template, input[end..], self.cwd, model, provider);
     }
 };
+
+test "a smaller instruction snapshot fits beside the last good file-backed prompt" {
+    const t = std.testing;
+    const plain = t.io;
+    const Budget = struct {
+        live: usize = 0,
+        peak: usize = 0,
+        ceiling: usize = std.math.maxInt(usize),
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = Allocator.noResize,
+                    .remap = Allocator.noRemap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (len > self.ceiling -| self.live) return null;
+            const bytes = t.allocator.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live += len;
+            self.peak = @max(self.peak, self.live);
+            return bytes;
+        }
+
+        fn free(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.live -= bytes.len;
+            t.allocator.rawFree(bytes, alignment, ret_addr);
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(plain, &path)];
+    const old_len = 256 * 1024;
+    const old_text = try t.allocator.alloc(u8, old_len);
+    defer t.allocator.free(old_text);
+    @memset(old_text, 'L');
+    const addendum = "Fictional retained append";
+    const suffix = "\n\n" ++ addendum;
+    const next_text = "Fictional next system prompt";
+    const next_prompt = next_text ++ suffix;
+    const file_opts: Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .system_prompt = "@selected.md",
+        .append_system = &.{"@append.md"},
+        .no_default_append_system_prompt = true,
+    };
+    try tmp.dir.writeFile(plain, .{ .sub_path = "selected.md", .data = old_text });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "append.md", .data = addendum });
+
+    var literal_budget: Budget = .{};
+    const assembled_only = measure: {
+        var literal_opts = file_opts;
+        literal_opts.system_prompt = old_text;
+        literal_opts.append_system = &.{addendum};
+        var literal = try Snapshot.load(literal_budget.allocator(), plain, root, null, literal_opts);
+        defer literal.deinit();
+        try t.expectEqual(@as(usize, old_len + suffix.len), literal.base.len);
+        try t.expect(eq(old_text, literal.base[0..old_len]));
+        try t.expectEqualStrings(suffix, literal.base[old_len..]);
+        break :measure literal_budget.live;
+    };
+    try t.expectEqual(@as(usize, 0), literal_budget.live);
+
+    var shared: Budget = .{};
+    var last_good = try Snapshot.load(shared.allocator(), plain, root, null, file_opts);
+    defer last_good.deinit();
+    const held = shared.live;
+    const old_prompt = last_good.base.ptr;
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "selected.md", .data = next_text });
+    var small_budget: Budget = .{};
+    {
+        var small = try Snapshot.load(small_budget.allocator(), plain, root, null, file_opts);
+        defer small.deinit();
+        try t.expectEqualStrings(next_prompt, small.base);
+    }
+    try t.expectEqual(@as(usize, 0), small_budget.live);
+
+    // The previous assembled prompt and the complete smaller stage fit.
+    // The old arena also kept the large raw file beside the 1.5x output
+    // reservation, which already exceeds this ceiling before staging starts.
+    shared.ceiling = assembled_only + small_budget.peak + 1024;
+    try t.expect(shared.ceiling < old_len * 5 / 2);
+    {
+        var fresh = try Snapshot.load(shared.allocator(), plain, root, null, file_opts);
+        defer fresh.deinit();
+        try t.expectEqualStrings(next_prompt, fresh.base);
+    }
+    try t.expectEqual(assembled_only, held);
+    try t.expectEqual(held, shared.live);
+
+    // Assemble a changed context before a malformed explicit append fails.
+    // The discarded stage must release both arenas without touching last_good.
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/AGENTS.md", .data = "Fictional uncommitted instructions" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "append.md", .data = "invalid\x00append" });
+    const profile = try std.fs.path.join(t.allocator, &.{ root, "profile" });
+    defer t.allocator.free(profile);
+    var bad_opts = file_opts;
+    bad_opts.no_context_files = false;
+    shared.ceiling = std.math.maxInt(usize);
+    try t.expectError(error.InvalidContextEncoding, Snapshot.load(shared.allocator(), plain, root, profile, bad_opts));
+    try t.expectEqual(held, shared.live);
+    try t.expect(old_prompt == last_good.base.ptr);
+    try t.expectEqual(@as(usize, old_len + suffix.len), last_good.base.len);
+    try t.expect(eq(old_text, last_good.base[0..old_len]));
+    try t.expectEqualStrings(suffix, last_good.base[old_len..]);
+    try t.expectEqualStrings("", last_good.context_prompt);
+}
 
 test "plain command descriptions keep whole graphemes at the byte cap" {
     const t = std.testing;

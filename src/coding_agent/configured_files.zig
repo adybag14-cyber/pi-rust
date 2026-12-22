@@ -236,6 +236,10 @@ fn sameOrdinaryFile(expected: Io.File.Stat, observed: Io.File.Stat) bool {
 /// Open the same ordinary file that is read. Neither directory hops nor
 /// the leaf are followed, and a descriptor is checked before reading.
 fn readConfigured(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool) !?[]u8 {
+    return readConfiguredWithPromptBoundary(gpa, io, dir, name, limit, optional, false);
+}
+
+fn readConfiguredWithPromptBoundary(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: usize, optional: bool, prompt_boundary: bool) !?[]u8 {
     const entry = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => if (optional) return null else return error.ConfiguredResourceMissing,
         else => return err,
@@ -255,8 +259,15 @@ fn readConfigured(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, limit: 
     if (opened.size > limit) return error.ConfiguredResourceTooLarge;
     var buffer: [8192]u8 = undefined;
     var reader: Io.File.Reader = .init(file, io, &buffer);
-    const bytes = try reader.interface.allocRemaining(gpa, .limited(limit));
+    // The Zig reader's cutoff is exclusive. Only a held configured prompt
+    // already measured at its positive cap needs room to observe EOF.
+    const read_limit = if (prompt_boundary and limit != 0 and limit <= Kind.prompt.fileLimit() and opened.size == limit)
+        limit + 1
+    else
+        limit;
+    const bytes = try reader.interface.allocRemaining(gpa, .limited(read_limit));
     errdefer gpa.free(bytes);
+    if (bytes.len > limit) return error.ConfiguredResourceTooLarge;
     if (bytes.len != opened.size or !sameOrdinaryFile(opened, try file.stat(io))) return error.ConfiguredResourceChanged;
     return bytes;
 }
@@ -292,7 +303,15 @@ const Collector = struct {
                 return;
             }
         }
-        const data = try readConfigured(self.gpa, self.io, dir, leaf, @min(self.kind.fileLimit(), self.remaining), optional);
+        const data = try readConfiguredWithPromptBoundary(
+            self.gpa,
+            self.io,
+            dir,
+            leaf,
+            @min(self.kind.fileLimit(), self.remaining),
+            optional,
+            self.kind == .prompt,
+        );
         const bytes = data orelse {
             if (!optional) return error.ConfiguredResourceMissing;
             self.gpa.free(full);
@@ -594,6 +613,104 @@ test "settings resource filters run before reads and do not grant new discovery"
     try t.expectEqualStrings("notes/nested/extra.md", admitted_exact[0].bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"prompts\":[\"notes\",\"!notes/*/*\"]}" });
     try t.expectError(error.InvalidConfiguredPromptPath, load(t.allocator, io, root, .prompt, 4));
+}
+
+test "configured prompts retain exact byte budgets without opening denied members" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(plain, &path_buf)];
+    try tmp.dir.createDirPath(plain, "notes");
+
+    const Probe = struct {
+        var stats: [2]usize = .{ 0, 0 };
+        var opens: [2]usize = .{ 0, 0 };
+
+        fn clear() void {
+            stats = .{ 0, 0 };
+            opens = .{ 0, 0 };
+        }
+
+        fn index(path: []const u8) ?usize {
+            if (std.mem.eql(u8, path, "a-exact.md")) return 0;
+            if (std.mem.eql(u8, path, "h-denied.md")) return 1;
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (index(path)) |i| stats[i] += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (index(path)) |i| opens[i] += 1;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+    Probe.clear();
+    defer Probe.clear();
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const cap = Kind.prompt.fileLimit();
+    try t.expectEqual(@as(usize, 524288), cap);
+    const body = try t.allocator.alloc(u8, cap + 1);
+    defer t.allocator.free(body);
+    @memset(body, 'p');
+    const files = [_]struct { leaf: []const u8, bytes: []const u8 }{
+        .{ .leaf = "a-exact.md", .bytes = body[0..cap] },
+        .{ .leaf = "b-exact.md", .bytes = body[0..cap] },
+        .{ .leaf = "c-exact.md", .bytes = body[0..cap] },
+        .{ .leaf = "d-under.md", .bytes = body[0 .. cap - 1] },
+        .{ .leaf = "e-tail.md", .bytes = "z" },
+    };
+    for (files) |file| {
+        const path = try std.fs.path.join(t.allocator, &.{ "notes", file.leaf });
+        defer t.allocator.free(path);
+        try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = file.bytes });
+    }
+    try tmp.dir.writeFile(plain, .{ .sub_path = "notes/h-denied.md", .data = body });
+
+    const palette_body = try t.allocator.alloc(u8, Kind.theme.fileLimit());
+    defer t.allocator.free(palette_body);
+    @memset(palette_body, ' ');
+    @memcpy(palette_body[0..2], "{}");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "palette.json", .data = palette_body });
+    const settings =
+        \\{"prompts":["notes","-notes/h-denied.md"],"skills":["notes/a-exact.md"],"themes":["palette.json"]}
+    ;
+    try tmp.dir.writeFile(plain, .{ .sub_path = "settings.json", .data = settings });
+    {
+        const got = try load(t.allocator, io, root, .prompt, files.len);
+        defer deinit(t.allocator, got);
+        try t.expectEqual(files.len, got.len);
+        var total_bytes: usize = 0;
+        for (got, files) |actual, expected| {
+            try t.expectEqualStrings(expected.leaf, std.fs.path.basename(actual.path));
+            try t.expect(std.mem.eql(u8, expected.bytes, actual.bytes));
+            total_bytes += actual.bytes.len;
+        }
+        // The last one-byte file exactly consumes the narrower remaining budget.
+        try t.expectEqual(@as(usize, 2 * 1024 * 1024), total_bytes);
+        try t.expect(Probe.stats[0] > 0 and Probe.opens[0] > 0);
+        try t.expectEqual(@as(usize, 0), Probe.stats[1]);
+        try t.expectEqual(@as(usize, 0), Probe.opens[1]);
+    }
+    try t.expectError(error.StreamTooLong, load(t.allocator, io, root, .skill, 1));
+    try t.expectError(error.StreamTooLong, load(t.allocator, io, root, .theme, 1));
+    try t.expectError(error.StreamTooLong, readOrdinaryChild(t.allocator, io, tmp.dir, "palette.json", palette_body.len, false));
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "notes/e-tail.md", .data = "zz" });
+    try t.expectError(error.ConfiguredResourceTooLarge, load(t.allocator, io, root, .prompt, files.len));
+
+    Probe.clear();
+    try tmp.dir.writeFile(plain, .{ .sub_path = "settings.json", .data = "{\"prompts\":[\"notes/h-denied.md\"]}" });
+    try t.expectError(error.ConfiguredResourceTooLarge, load(t.allocator, io, root, .prompt, 1));
+    try t.expect(Probe.stats[1] > 0 and Probe.opens[1] > 0);
 }
 
 test "ordinary discovery reads only one named child through an admitted handle" {

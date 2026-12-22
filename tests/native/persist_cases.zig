@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_shared_session_store_never_auto_selects_another_working_directory", shared },
     .{ "test_cli_plain_resume_selects_exact_id_when_a_longer_id_shares_its_prefix", plainResumeFullId },
     .{ "test_auto_save_continue_and_fork_across_processes", continueFork },
+    .{ "test_cli_continue_without_saved_session_defers_title_until_conversation", deferGeneratedContinueTitle },
     .{ "test_native_backup_restores_all_branches_and_exact_id_without_clobbering", backup },
     .{ "test_foreign_import_preserves_id_but_never_adopts_execution_directory", foreign },
     .{ "test_tree_new_resume_and_clone", cloneTree },
@@ -30,6 +31,7 @@ pub const cases = .{
     .{ "test_cli_text_session_name_validates_literal_before_provider", validateLaunchTitle },
     .{ "test_cli_plain_saved_listing_refuses_name_and_keeps_archive_unchanged", plainListingRejectsName },
     .{ "test_cli_generated_title_persists_only_with_conversation", deferGeneratedTitle },
+    .{ "test_cli_confirmed_plain_resume_refuses_blank_launch_title_without_writes", confirmedPlainResumeLaunchTitle },
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_last_assistant_text_distinguishes_blank_stop_from_blank_length", blankAssistantFinishWire },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
@@ -206,6 +208,51 @@ fn continueFork(ctx: *Case) !void {
     try expect(start.len > 0 and result.len > 1);
     try expect(!Case.eql(try text(start[0], "id"), try text(result[0], "id")));
     try eql("child", try text(result[result.len - 2], "content"));
+}
+
+fn deferGeneratedContinueTitle(ctx: *Case) !void {
+    const title = "  fictional continue title \u{03a9}  ";
+    const question = "fictional first question after continue";
+    const reply = "fictional first reply after continue";
+    try expect((try ctx.sessionFiles()).len == 0);
+    try ctx.answers(&.{});
+
+    const empty = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "-n", title }, .{
+        .input = "/name\n/quit\n",
+    });
+    try has(empty.stdout, "Session name: " ++ title);
+    try eql("", empty.stderr);
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    try ctx.answers(&.{reply});
+    const first = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "--name", title }, .{
+        .input = question ++ "\n/quit\n",
+    });
+    try has(first.stdout, reply);
+    try eql("", first.stderr);
+    const path = try sole(ctx, "sessions");
+    const saved = try ctx.read(path);
+    const rows = try ctx.jsonLines(saved);
+    try expect(rows.len == 3);
+    const id = try text(rows[0], "id");
+    const tip = try text(rows[2], "id");
+    try eql(std.fs.path.stem(path), id);
+    try eql(title, try text(rows[0], "name"));
+    try eql(tip, try text(rows[0], "tipId"));
+    try eql("user", try text(rows[1], "role"));
+    try eql(question, try text(rows[1], "content"));
+    try eql("assistant", try text(rows[2], "role"));
+    try eql(reply, try text(rows[2], "content"));
+
+    try ctx.answers(&.{});
+    const selected = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "-n", title }, .{
+        .input = "/session\n/quit\n",
+    });
+    const status = try std.fmt.allocPrint(ctx.a, "session id={s} name={s} messages=2 tip={s}\n", .{ id, title, tip });
+    try has(selected.stdout, status);
+    try eql("", selected.stderr);
+    try eql(path, try sole(ctx, "sessions"));
+    try eql(saved, try ctx.read(path));
 }
 
 fn forkProject(ctx: *Case) !void {
@@ -702,6 +749,80 @@ fn deferGeneratedTitle(ctx: *Case) !void {
     try expect(id_rows.len == 1);
     try eql(explicit_id, try text(id_rows[0], "id"));
     try eql(title, try text(id_rows[0], "name"));
+}
+
+fn confirmedPlainResumeLaunchTitle(ctx: *Case) !void {
+    const invalid_title = " \u{3000} ";
+    const requested_title = "  Fictional selected title \u{03a9}  ";
+    const target = "confirmed-title-target";
+    const neighbor = "confirmed-title-neighbor";
+    const files = [_][]const u8{
+        "sessions/" ++ target ++ ".jsonl",
+        "sessions/" ++ neighbor ++ ".jsonl",
+    };
+    const messages = [_][]const u8{ "selected fictional entry", "neighbor fictional entry" };
+    var original: [files.len][]const u8 = undefined;
+    for (files, [_][]const u8{ target, neighbor }, messages, &original) |file, id, message, *bytes| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "header",
+            .id = id,
+            .cwd = ctx.root,
+            .name = "Shared old title",
+            .tipId = "owned-line",
+            .next_seq = 2,
+        }, .{});
+        const row = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = "owned-line",
+            .parentId = @as(?[]const u8, null),
+            .role = "user",
+            .content = message,
+        }, .{});
+        bytes.* = try std.fmt.allocPrint(ctx.a, "{s}\r\n{s}\r\n", .{ header, row });
+        try ctx.write(file, bytes.*);
+    }
+    const initial_files = try ctx.sessionFiles();
+
+    const canceled = try ctx.pi(&.{
+        "-i",         "--resume", "--tui-mode",   "regular", "--offline",
+        "--no-tools", "--no-mcp", "--no-approve", "--name",  invalid_title,
+    }, .{ .input = "\n", .mock = false });
+    try has(canceled.stdout, "Resume number or ID (blank cancels)> ");
+    try eql("", canceled.stderr);
+    for (files, original) |file, bytes| try eql(bytes, try ctx.read(file));
+
+    // A valid offline launch can reach the normal save path; a blank title
+    // on a confirmed row must fail without taking that path.
+    try ctx.answers(&.{});
+    for ([_][]const u8{ "--name", "-n" }) |flag| {
+        const refused = try ctx.pi(&.{
+            "-i",          "--resume", "--tui-mode",   "regular",
+            "--no-tools",  "--no-mcp", "--no-approve", flag,
+            invalid_title,
+        }, .{ .input = target ++ "\n/quit\n", .success = false });
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        try has(refused.stdout, "Resume number or ID (blank cancels)> ");
+        try eql("pi: InvalidSessionName\n", refused.stderr);
+        for (files, original) |file, bytes| try eql(bytes, try ctx.read(file));
+        try Case.expectStringList(initial_files, try ctx.sessionFiles());
+    }
+
+    const accepted = try ctx.pi(&.{
+        "-i",            "--resume", "--tui-mode",   "regular",
+        "--no-tools",    "--no-mcp", "--no-approve", "-n",
+        requested_title,
+    }, .{ .input = target ++ "\n/name\n/quit\n" });
+    try has(accepted.stdout, "Session name: " ++ requested_title);
+    try eql("", accepted.stderr);
+    const rows = try ctx.jsonLines(try ctx.read(files[0]));
+    try expect(rows.len == 2);
+    try eql(target, try text(rows[0], "id"));
+    try eql(requested_title, try text(rows[0], "name"));
+    try eql("owned-line", try text(rows[0], "tipId"));
+    try eql("owned-line", try text(rows[1], "id"));
+    try eql(messages[0], try text(rows[1], "content"));
+    try eql(original[1], try ctx.read(files[1]));
+    try Case.expectStringList(initial_files, try ctx.sessionFiles());
 }
 
 fn plainNameSubmissionFraming(ctx: *Case) !void {

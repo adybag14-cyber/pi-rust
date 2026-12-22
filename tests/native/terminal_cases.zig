@@ -9,6 +9,7 @@ const Endpoint = @import("loopback.zig");
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
+    .{ "test_posix_fullscreen_truecolor_reload_uses_committed_owner_depth", reloadOwnerTrueColor },
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
@@ -20,12 +21,14 @@ pub const cases = .{
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_posix_inline_collected_markdown_indent_uses_startup_profile", inlineCollectedMarkdownIndent },
     .{ "test_local_fullscreen_markdown_code_indent_reloads_for_later_collected_replies", reloadMarkdownCodeIndent },
+    .{ "test_posix_streamed_markdown_indent_follows_mermaid_and_keeps_redirected_bytes", streamedMarkdownIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
     .{ "test_posix_native_mermaid_projects_right_to_left_with_ordinary_comments", mermaidDirectionalComments },
     .{ "test_profile_mermaid_and_explicit_png_defaults_require_confirmation", profileMermaidAndImages },
     .{ "test_interactive_png_requires_staging_then_an_explicit_single_send", explicitTerminalAttachment },
     .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
+    .{ "test_posix_streamed_markdown_indent_reload_commits_owner_value_and_keeps_last_good", reloadStreamedMarkdownIndent },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_local_fullscreen_output_padding_reload_preserves_last_good_and_project_override", reloadCollectedOutputPad },
     .{ "test_local_fullscreen_output_padding_decorates_only_eligible_collected_reports", collectedReportPadding },
@@ -4241,6 +4244,76 @@ fn reloadMarkdownCodeIndent(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
+fn streamedMarkdownIndent(ctx: *Case) !void {
+    // Complete raw rows are part of this assertion; ConPTY deltas are not.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const profile = "agent/settings.json";
+    const indent = "|stream| ";
+    const configured = "{\"markdown\":{\"codeBlockIndent\":\"" ++ indent ++ "\",\"mermaid\":\"streaming\"}}";
+    const archive = "streamed-code-indent.jsonl";
+    const prompt_text = "show the local split stream fixture";
+    const prose_before = "cfg50 stream before";
+    const first = "cfg50 code alpha";
+    const second = "cfg50 code beta";
+    const middle = "cfg50 plain between";
+    const prose_after = "cfg50 stream finished";
+    const edge = "A[Source] --> B[Result]";
+    const draw = "[Source] --> [Result]";
+
+    // Split the ordinary opener, its first body line, its real closer, and the
+    // Mermaid opener and closer. The short fence is still an ordinary body row.
+    const first_delta = prose_before ++ "\n~~";
+    const second_delta = "~~zig\ncfg50 code ";
+    const third_delta = "alpha\n~~~\n" ++ second ++ "\n~~";
+    const fourth_delta = "~~\n" ++ middle ++ "\n~~~mer";
+    const fifth_delta = "maid\nflowchart LR\n" ++ edge ++ "\n~~";
+    const sixth_delta = "~\n" ++ prose_after;
+    const answer = first_delta ++ second_delta ++ third_delta ++ fourth_delta ++ fifth_delta ++ sixth_delta;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, configured);
+    try ctx.answersValue(.{.{
+        .chunks = &.{ first_delta, second_delta, third_delta, fourth_delta, fifth_delta, sixth_delta },
+        .expect = .{ .streaming = true },
+    }});
+    const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--stream", "--no-tools" },
+        .stages = &.{
+            .{ .keys = prompt_text ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    })));
+    for ([_][]const u8{ "~~~~zig", indent ++ first, indent ++ "~~~", indent ++ second, "~~~~", middle }) |row|
+        try Case.expectLine(output, row);
+
+    // Applying the non-whitespace indent before Mermaid would corrupt its
+    // source header. The displayed edge must instead follow the ordinary code.
+    var cursor: usize = 0;
+    for ([_][]const u8{ prose_before, "~~~~zig", indent ++ first, indent ++ "~~~", indent ++ second, "~~~~", middle, draw, prose_after }) |part| {
+        try Case.contains(output[cursor..], part);
+        cursor += std.mem.indexOf(u8, output[cursor..], part).? + part.len;
+    }
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, indent));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, draw));
+    try Case.absent(output, "flowchart LR");
+    try Case.absent(output, edge);
+    try ctx.expectUsers(archive, &.{prompt_text});
+    const saved_archive = try ctx.read(archive);
+    const journal = try ctx.jsonLines(saved_archive);
+    const replies = try ctx.pick(journal, "role", "assistant");
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    try std.testing.expectEqualStrings(answer, try Case.text(replies[0], "content"));
+
+    const piped = try ctx.pi(&.{ "-i", "--stream", "--no-session", "--no-tools" }, .{ .input = prompt_text ++ "\n/quit\n" });
+    try Case.contains(piped.stdout, answer);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, piped.stdout, answer));
+    try Case.absent(piped.stdout, indent);
+    try Case.absent(piped.stdout, draw);
+    try std.testing.expectEqualStrings(configured, try ctx.read(profile));
+    try std.testing.expectEqualStrings(saved_archive, try ctx.read(archive));
+}
+
 fn themeDepth(ctx: *Case) !void {
     try ctx.write("depth.json", "{\"name\":\"demo\",\"colors\":{\"accent\":\"#123456\",\"mdHeading\":\"#abc\",\"mdCode\":233}}");
     const flags = &[_][]const u8{ "--theme", "depth.json", "--use-theme", "demo" };
@@ -4271,6 +4344,135 @@ fn themeDepth(ctx: *Case) !void {
             try std.testing.expectEqualStrings(json, try ctx.read("agent/settings.json"));
         }
     }
+}
+
+fn reloadOwnerTrueColor(ctx: *Case) !void {
+    // Exact phase-local raw SGR is not a ConPTY rendered-cell assertion.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const profile = "agent/settings.json";
+    const initial = "{\"terminal\":{\"trueColor\":false}}";
+    const enabled = "{\"terminal\":{\"trueColor\":true}}";
+    const malformed = "{\"terminal\":{\"trueColor\":\"True\"}}";
+    const automatic = "{\"terminal\":{\"trueColor\":\"auto\"}}";
+    const theme_file = "owner-depth.json";
+    const theme_bytes = "{\"name\":\"owner-depth\",\"colors\":{\"mdLink\":\"#abc\",\"mdCode\":34,\"syntaxKeyword\":233}}";
+    const valid_id = "cfg28-depth-enable";
+    const bad_id = "cfg28-depth-bad";
+    const auto_id = "cfg28-depth-auto";
+    const wrote_valid = "cfg28 owner depth enabled on disk";
+    const wrote_bad = "cfg28 invalid depth written on disk";
+    const wrote_auto = "cfg28 owner depth auto on disk";
+
+    const Fixture = struct {
+        fn paint(c: *Case, tag: []const u8) !Case.Json {
+            const content = try std.fmt.allocPrint(c.a, "cfg28 begin {s}\n[{s}](file:never)\n\x60\x60\x60zig\nconst {s} = 1;\n\x60\x60\x60\ncfg28 end {s}", .{ tag, tag, tag, tag });
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = content,
+                .expect = .{ .streaming = false },
+            }, .{}));
+        }
+
+        fn writeProfile(c: *Case, value: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } }},
+                .expect = .{ .streaming = false },
+            }, .{}));
+        }
+
+        fn wroteProfile(c: *Case, value: []const u8, id: []const u8, content: []const u8) !Case.Json {
+            const receipt = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{value.len});
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = content,
+                .expect = .{
+                    .streaming = false,
+                    .last_contains = receipt,
+                    .last_tool_call_id = id,
+                    .last_is_error = false,
+                },
+            }, .{}));
+        }
+
+        fn advance(output: []const u8, from: usize, marker: []const u8) !usize {
+            try Case.contains(output[from..], marker);
+            return from + std.mem.indexOf(u8, output[from..], marker).? + marker.len;
+        }
+    };
+
+    const Probe = struct {
+        tag: []const u8,
+        rgb: bool,
+        receipt: ?[]const u8 = null,
+        reloaded: bool = false,
+    };
+    const phases = [_]Probe{
+        .{ .tag = "depthinitial", .rgb = false },
+        .{ .tag = "depthpending", .rgb = false, .receipt = wrote_valid },
+        .{ .tag = "depthcommitted", .rgb = true, .reloaded = true },
+        .{ .tag = "depthretained", .rgb = true, .receipt = wrote_bad, .reloaded = true },
+        .{ .tag = "depthauto", .rgb = false, .receipt = wrote_auto, .reloaded = true },
+    };
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("PI_TRUE_COLOR", "0");
+    _ = ctx.env.orderedRemove("NO_COLOR");
+    try ctx.write(profile, initial);
+    try ctx.write(theme_file, theme_bytes);
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.paint(ctx, phases[0].tag),
+        try Fixture.writeProfile(ctx, enabled, valid_id),
+        try Fixture.wroteProfile(ctx, enabled, valid_id, wrote_valid),
+        try Fixture.paint(ctx, phases[1].tag),
+        try Fixture.paint(ctx, phases[2].tag),
+        try Fixture.writeProfile(ctx, malformed, bad_id),
+        try Fixture.wroteProfile(ctx, malformed, bad_id, wrote_bad),
+        try Fixture.paint(ctx, phases[3].tag),
+        try Fixture.writeProfile(ctx, automatic, auto_id),
+        try Fixture.wroteProfile(ctx, automatic, auto_id, wrote_auto),
+        try Fixture.paint(ctx, phases[4].tag),
+    });
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--theme", theme_file, "--use-theme", "owner-depth", "--approve", "--tools", "write" },
+        .timeout_ms = 24000,
+        .stages = &.{
+            .{ .keys = "show initial depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "write enabled depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "show uncommitted depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show committed depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "write malformed depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show retained depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "write auto depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show auto depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+
+    const indexed = "\x1b[38;5;146m";
+    const rgb = "\x1b[38;2;170;187;204m";
+    var cursor: usize = 0;
+    for (phases) |phase| {
+        if (phase.receipt) |receipt| cursor = try Fixture.advance(output, cursor, receipt);
+        if (phase.reloaded) cursor = try Fixture.advance(output, cursor, "Reloaded:");
+        const open = try std.fmt.allocPrint(ctx.a, "cfg28 begin {s}", .{phase.tag});
+        const close = try std.fmt.allocPrint(ctx.a, "cfg28 end {s}", .{phase.tag});
+        const first = try Fixture.advance(output, cursor, open);
+        cursor = try Fixture.advance(output, first, close);
+        const paint = output[first .. cursor - close.len];
+        const expected = try std.fmt.allocPrint(ctx.a, "{s}[{s}]", .{ if (phase.rgb) rgb else indexed, phase.tag });
+        const opposite = try std.fmt.allocPrint(ctx.a, "{s}[{s}]", .{ if (phase.rgb) indexed else rgb, phase.tag });
+        try Case.contains(paint, expected);
+        try Case.absent(paint, opposite);
+        try Case.contains(paint, "\x1b[38;5;233mconst");
+        const code = try std.fmt.allocPrint(ctx.a, "const {s} = 1;", .{phase.tag});
+        try Case.contains(try stripSgr(ctx, paint), code);
+    }
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, output, "Reloaded:"));
+    try t.expectEqualStrings(automatic, try ctx.read(profile));
+    try t.expectEqualStrings(theme_bytes, try ctx.read(theme_file));
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn terminalAppearanceThemes(ctx: *Case) !void {
@@ -4468,6 +4670,106 @@ fn reloadAtomic(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "f9 -> /help"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.stdout, "original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stdout, "reloaded-custom"));
+}
+
+fn reloadStreamedMarkdownIndent(ctx: *Case) !void {
+    // Exact decorated output rows come from the owned POSIX test terminal.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const initial = "{\"markdown\":{\"codeBlockIndent\":\"old| \"}}";
+    const changed = "{\"markdown\":{\"codeBlockIndent\":\"next| \"}}";
+    const malformed = "{\"markdown\":{\"codeBlockIndent\":false}}";
+    const before = "cfg50 stream initial body";
+    const pending = "cfg50 stream pending body";
+    const committed = "cfg50 stream committed body";
+    const retained = "cfg50 stream retained body";
+    const wrote_valid = "cfg50 stream owner value written";
+    const wrote_bad = "cfg50 stream malformed value written";
+    const valid_id = "cfg50-stream-owner-next";
+    const bad_id = "cfg50-stream-owner-malformed";
+
+    const Fixture = struct {
+        fn fenced(c: *Case, line: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .chunks = [_][]const u8{ "cfg50 reload prose\n~~", "~~\n", line, "\n~~", "~~\ncfg50 reload fence done" },
+                .expect = .{ .streaming = true },
+            }, .{}));
+        }
+
+        fn writeProfile(c: *Case, value: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } }},
+                .expect = .{ .streaming = true },
+            }, .{}));
+        }
+
+        fn wroteProfile(c: *Case, content: []const u8, value: []const u8, id: []const u8) !Case.Json {
+            const completion = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{value.len});
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .chunks = [_][]const u8{content},
+                .expect = .{
+                    .streaming = true,
+                    .last_contains = completion,
+                    .last_tool_call_id = id,
+                    .last_is_error = false,
+                },
+            }, .{}));
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, initial);
+    try ctx.write(project, "{}");
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.fenced(ctx, before),
+        try Fixture.writeProfile(ctx, changed, valid_id),
+        try Fixture.wroteProfile(ctx, wrote_valid, changed, valid_id),
+        try Fixture.fenced(ctx, pending),
+        try Fixture.fenced(ctx, committed),
+        try Fixture.writeProfile(ctx, malformed, bad_id),
+        try Fixture.wroteProfile(ctx, wrote_bad, malformed, bad_id),
+        try Fixture.fenced(ctx, retained),
+    });
+    const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--stream", "--approve", "--tools", "write" },
+        .timeout_ms = 19000,
+        .stages = &.{
+            .{ .keys = "show initial streamed indentation\r" },
+            .{ .wait_for = .prompt, .keys = "write owned streamed indentation\r" },
+            .{ .wait_for = .prompt, .keys = "show pending streamed indentation\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show committed streamed indentation\r" },
+            .{ .wait_for = .prompt, .keys = "write malformed streamed indentation\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show retained streamed indentation\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    })));
+
+    for ([_][]const u8{ "old| " ++ before, "old| " ++ pending, "next| " ++ committed, "next| " ++ retained }) |row| {
+        try Case.expectLine(output, row);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, output, row));
+    }
+    for ([_][]const u8{
+        "next| " ++ before,        "next| " ++ pending,        "old| " ++ committed, "old| " ++ retained,
+        "old| cfg50 reload prose", "next| cfg50 reload prose", "old| ~~~~",          "next| ~~~~",
+    }) |unexpected| try Case.absent(output, unexpected);
+    var ordered_cursor: usize = 0;
+    for ([_][]const u8{
+        "old| " ++ before,     wrote_valid, "old| " ++ pending, "Reloaded:",
+        "next| " ++ committed, wrote_bad,   "Reloaded:",        "next| " ++ retained,
+    }) |part| {
+        try Case.contains(output[ordered_cursor..], part);
+        ordered_cursor += std.mem.indexOf(u8, output[ordered_cursor..], part).? + part.len;
+    }
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, output, "Reloaded:"));
+    try t.expectEqualStrings(malformed, try ctx.read(profile));
+    try t.expectEqualStrings("{}", try ctx.read(project));
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn reloadLocalPresentation(ctx: *Case) !void {
@@ -5043,6 +5345,7 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
         .no_session = true,
         .flags = &.{ "--approve", "--tools", "write" },
         .timeout_ms = 19000,
+        .report_timeout_state = true,
         .stages = &.{
             .{ .keys = old_probe ++ move_inside },
             .{ .wait_for = .{ .saw = old_probe ++ hardware }, .keys = "\x03" },
@@ -5050,14 +5353,14 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
             .{ .wait_for = .prompt, .keys = pending_probe ++ move_inside },
             .{ .wait_for = .{ .saw = pending_probe ++ hardware }, .keys = "\x03" },
             .{ .wait_for = .prompt, .keys = "/reload\r" },
-            .{ .wait_for = .prompt, .keys = soft_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = soft_probe ++ move_inside },
             .{ .wait_for = .{ .saw = soft_probe ++ software }, .keys = "\x03" },
-            .{ .wait_for = .prompt, .keys = bad_request ++ "\r" },
-            .{ .wait_for = .prompt, .keys = "/reload\r" },
-            .{ .wait_for = .prompt, .keys = retained_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = bad_request ++ "\r" },
+            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = retained_probe ++ move_inside },
             .{ .wait_for = .{ .saw = retained_probe ++ software }, .keys = "\x03" },
-            .{ .wait_for = .prompt, .keys = omit_request ++ "\r" },
-            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = omit_request ++ "\r" },
+            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = "/reload\r" },
             .{ .wait_for = .prompt, .keys = reset_probe ++ move_inside },
             .{ .wait_for = .{ .saw = reset_probe ++ hardware }, .keys = "\x03" },
             .{ .wait_for = .prompt, .keys = "/quit\r" },

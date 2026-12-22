@@ -146,9 +146,16 @@ pub fn nameLength(raw: []const u8) usize {
     return raw.len;
 }
 
+const PlainArgStorage = enum { owned, borrowed };
+
 /// Quotes start only at token boundaries; inside them only the matching quote
 /// may be escaped. An unclosed quote is a literal, not an instruction to a shell.
+/// The returned argument bytes do not borrow from the caller.
 pub fn parseCommandArgs(arena: Allocator, raw: []const u8) ![]const []const u8 {
+    return parseCommandArgsWithStorage(arena, raw, .owned);
+}
+
+fn parseCommandArgsWithStorage(arena: Allocator, raw: []const u8, storage: PlainArgStorage) ![]const []const u8 {
     var tokens: std.ArrayList([]const u8) = .empty;
     var pos: usize = 0;
     while (pos < raw.len) {
@@ -157,9 +164,16 @@ pub fn parseCommandArgs(arena: Allocator, raw: []const u8) ![]const []const u8 {
             pos += skipped;
             continue;
         }
-        var token: std.ArrayList(u8) = .empty;
         const quote = raw[pos];
-        if (quote == '\'' or quote == '"') {
+        const quoted = quote == '\'' or quote == '"';
+        if (storage == .borrowed and !quoted) {
+            const start = pos;
+            while (pos < raw.len and spaceWidth(raw[pos..]) == 0) : (pos += 1) {}
+            try tokens.append(arena, raw[start..pos]);
+            continue;
+        }
+        var token: std.ArrayList(u8) = .empty;
+        if (quoted) {
             const start = pos;
             pos += 1;
             while (pos < raw.len and raw[pos] != quote) : (pos += 1) {
@@ -314,7 +328,10 @@ pub fn invoke(gpa: Allocator, template: PromptTemplate, raw: []const u8, cwd: []
     const a = tmp.allocator();
     const body = markdown.parse(template.content).body;
     const legacy = try expand(a, body, &.{ "cwd", "model", "provider" }, &.{ cwd, model, provider });
-    return substituteArgs(gpa, legacy, try parseCommandArgs(a, raw));
+    // Legacy values can introduce dollar references, so check only after
+    // expansion. Borrowed arguments last through the owning substitution.
+    if (std.mem.indexOfScalar(u8, legacy, '$') == null) return substituteArgs(gpa, legacy, &.{});
+    return substituteArgs(gpa, legacy, try parseCommandArgsWithStorage(a, raw, .borrowed));
 }
 
 /// Expand {{key}} placeholders using vars map (linear search).
@@ -519,6 +536,76 @@ test "joined prompt arguments respect the remaining budget before allocation" {
         defer t.allocator.free(result);
         try t.expectEqualStrings(example.expected, result);
     }
+}
+
+test "prompt invocation borrows unused plain arguments and still owns its result" {
+    const t = std.testing;
+    const raw = try t.allocator.alloc(u8, 32 * 1024);
+    defer t.allocator.free(raw);
+    @memset(raw, 'x');
+    @memcpy(raw[0..5], "tiny ");
+    const leading: PromptTemplate = .{ .name = "fixture", .path = "fixture.md", .content = "$1" };
+
+    // Reproduce the old invocation up to the owned-token allocation: even
+    // after its small legacy expansion this cap cannot hold the plain tail.
+    {
+        var backing: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&backing);
+        var scratch = std.heap.ArenaAllocator.init(fixed.allocator());
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const old = try expand(a, markdown.parse(leading.content).body, &.{ "cwd", "model", "provider" }, &.{ "", "", "" });
+        try t.expectEqualStrings("$1", old);
+        try t.expectError(error.OutOfMemory, parseCommandArgs(a, raw));
+    }
+    {
+        var backing: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&backing);
+        const a = fixed.allocator();
+        const result = try invoke(a, leading, raw, "", "", "");
+        defer a.free(result);
+        @memcpy(raw[0..4], "evil");
+        try t.expectEqualStrings("tiny", result);
+    }
+
+    // A long quoted value cannot use the plain borrowing path. A static
+    // body can still build its owning output without looking at that value.
+    raw[0] = '"';
+    raw[raw.len - 1] = '"';
+    {
+        var backing: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&backing);
+        const a = fixed.allocator();
+        var static_template = leading;
+        static_template.content = "Static {{provider}}";
+        const result = try invoke(a, static_template, raw, "", "", "fictional");
+        defer a.free(result);
+        try t.expectEqualStrings("Static fictional", result);
+    }
+
+    var template = leading;
+    template.content = "{{cwd}}|{{model}}|{{provider}}|$2|${3:-none}|$4|${@:5}";
+    const mixed = try invoke(
+        t.allocator,
+        template,
+        "α\u{00a0}\"say \\\"hi\\\"\"tail\u{2003}''\u{2028}doesn't\u{3000}'unclosed word",
+        "$1",
+        "fixture-model",
+        "fixture-provider",
+    );
+    defer t.allocator.free(mixed);
+    try t.expectEqualStrings("α|fixture-model|fixture-provider|say \"hi\"tail|none|doesn't|'unclosed word", mixed);
+    template.content = "{{cwd}}";
+    const legacy_only = try invoke(t.allocator, template, "used", "$1", "", "");
+    defer t.allocator.free(legacy_only);
+    try t.expectEqualStrings("used", legacy_only);
+
+    var public_input = [_]u8{ 'c', 'o', 'p', 'y' };
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const owned = try parseCommandArgs(scratch.allocator(), &public_input);
+    public_input[0] = 's';
+    try t.expectEqualStrings("copy", owned[0]);
 }
 
 test "pinned Pi prompt argument and substitution assertions" {
