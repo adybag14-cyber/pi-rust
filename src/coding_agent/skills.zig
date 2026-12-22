@@ -380,6 +380,8 @@ pub fn summarizeFor(a: Allocator, skills: []const Skill, reader: Reader) ![]u8 {
         if (skill.explicit_only) continue;
         const doc = markdown.parse(skill.content);
         if (doc.manual_only) continue;
+        // Do not emit a banner or location for an explicitly blank description.
+        if (doc.has_description and @import("../agent/command_space.zig").trim(doc.description).len == 0) continue;
         if (out.items.len == 0) {
             try out.print(a, "When a task matches a skill, use {s} to read its file. Resolve relative references from its directory.\n<available_skills>\n", .{@tagName(reader)});
         }
@@ -395,6 +397,65 @@ pub fn summarizeFor(a: Allocator, skills: []const Skill, reader: Reader) ![]u8 {
     }
     if (out.items.len > 0) try out.appendSlice(a, "</available_skills>");
     return out.toOwnedSlice(a);
+}
+
+test "model skill summaries omit explicitly described whitespace-only rows" {
+    const t = std.testing;
+    const blank = [_]Skill{
+        .{
+            .name = "quoted-blank",
+            .path = "fictional/quoted.md",
+            .content = "---\ndescription: '\u{00a0} \u{2003} \u{3000}'\n---\nnot advertised",
+        },
+        .{
+            .name = "folded-blank",
+            .path = "fictional/folded.md",
+            .content = "---\ndescription: >-\n  \u{00a0}\n  \u{2003} \u{3000}\n---\nnot advertised",
+        },
+        .{
+            .name = "literal-blank",
+            .path = "fictional/literal.md",
+            .content = "---\ndescription: |\n  \u{3000}\n  \u{2003} \u{00a0}\n---\nnot advertised",
+        },
+    };
+    for (blank) |skill| try t.expect(markdown.parse(skill.content).has_description);
+    var refused = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const limited = refused.allocator();
+    const empty = try summarizeFor(limited, &blank, .read);
+    defer limited.free(empty);
+    try t.expectEqualStrings("", empty);
+    try t.expect(!refused.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), refused.alloc_index);
+
+    const mixed = blank ++ [_]Skill{
+        .{ .name = "healthy", .path = "fictional/healthy.md", .content = "---\ndescription: Ready & safe\n---\nbody" },
+        .{
+            .name = "margin",
+            .path = "fictional/margin.md",
+            .content = "---\ndescription: ' \u{00a0}Keep <margin>\u{3000} '\n---\nbody",
+        },
+        .{ .name = "legacy", .path = "fictional/legacy.md", .content = "This body does not become a description." },
+        .{
+            .name = "manual",
+            .path = "fictional/manual.md",
+            .content = "---\ndescription: Manual use\ndisable-model-invocation: true\n---\nbody",
+        },
+        .{
+            .name = "explicit",
+            .path = "fictional/explicit.md",
+            .content = "---\ndescription: Explicit use\n---\nbody",
+            .explicit_only = true,
+        },
+    };
+    const summary = try summarizeFor(t.allocator, &mixed, .read);
+    defer t.allocator.free(summary);
+    const expected = "When a task matches a skill, use read to read its file. Resolve relative references from its directory.\n" ++
+        "<available_skills>\n" ++
+        "  <skill>\n    <name>healthy</name>\n    <description>Ready &amp; safe</description>\n    <location>fictional/healthy.md</location>\n  </skill>\n" ++
+        "  <skill>\n    <name>margin</name>\n    <description> \u{00a0}Keep &lt;margin&gt;\u{3000} </description>\n    <location>fictional/margin.md</location>\n  </skill>\n" ++
+        "  <skill>\n    <name>legacy</name>\n    <description></description>\n    <location>fictional/legacy.md</location>\n  </skill>\n" ++
+        "</available_skills>";
+    try t.expectEqualStrings(expected, summary);
 }
 
 test "skill summaries escape borrowed plain descriptions without allocating a copy" {

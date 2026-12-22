@@ -43,6 +43,7 @@ pub const Line = struct {
     spans: [128]Span = undefined,
     used: usize = 0,
     code_body: bool = false,
+    quote_border: ?Span = null,
 
     fn add(self: *Line, start: usize, end: usize, style: []const u8) void {
         if (end <= start or self.used >= self.spans.len) return;
@@ -65,6 +66,13 @@ pub const Line = struct {
     pub fn drawWithColor(self: *const Line, w: *std.Io.Writer, text: []const u8, color: bool) !void {
         var start: usize = 0;
         const base = if (color) self.base else "";
+        if (color) {
+            if (self.quote_border) |border| {
+                try write(w, text[0..border.start], base);
+                try write(w, text[border.start..border.end], border.style);
+                start = border.end;
+            }
+        }
         for (self.spans[0..self.used]) |span| {
             try write(w, text[start..span.start], base);
             const style = if (color) span.style else "";
@@ -352,6 +360,7 @@ pub const Formatter = struct {
         line.used = 0;
         line.base = "";
         line.code_body = false;
+        line.quote_border = null;
         const body = std.mem.trimStart(u8, text, " \t");
         const standard_indent = standardFenceIndent(text[0 .. text.len - body.len]);
         const marker: u8 = if (body.len == 0) 0 else body[0];
@@ -389,9 +398,96 @@ pub const Formatter = struct {
                 const decorate = standard_indent and plainAngleLine(body);
                 if (!addAngleLinks(line, p.mdLinkUrl, text, decorate)) self.angle_links_withheld = true;
             }
+            if (p.mdQuoteBorder) |style| {
+                if (standard_indent and text.len <= max_line and std.mem.startsWith(u8, body, "> ")) {
+                    const start = text.len - body.len;
+                    if (line.used == 0) {
+                        // Enter the existing span draw path for a bare quote.
+                        line.add(start, start + 1, style);
+                    } else if (line.spans[0].start > start) {
+                        // Do not displace any of the already classified inline spans.
+                        line.quote_border = .{ .start = start, .end = start + 1, .style = style };
+                    }
+                }
+            }
         }
     }
 };
+
+test "explicit Markdown quote border colors only the marker and keeps every inline span" {
+    const t = std.testing;
+    const normal: Palette = .{ .mdQuote = ansi.dim };
+    var themed = normal;
+    themed.mdQuoteBorder = ansi.yellow;
+    var formatter: Formatter = .{};
+    var line: Line = .{};
+    var storage: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&storage);
+
+    const bare = "  > words";
+    formatter.classify(&line, normal, bare);
+    try t.expectEqual(@as(usize, 0), line.used);
+    try line.draw(&out, bare);
+    try t.expectEqualStrings(ansi.dim ++ bare ++ ansi.reset, out.buffered());
+    formatter.classify(&line, themed, bare);
+    try t.expectEqual(@as(usize, 1), line.used);
+    out = std.Io.Writer.fixed(&storage);
+    try line.draw(&out, bare);
+    const indent = ansi.dim ++ "  " ++ ansi.reset;
+    const quoted = ansi.dim ++ " words" ++ ansi.reset;
+    try t.expectEqualStrings(indent ++ ansi.yellow ++ ">" ++ ansi.reset ++ quoted, out.buffered());
+    out = std.Io.Writer.fixed(&storage);
+    try line.drawWithColor(&out, bare, false);
+    try t.expectEqualStrings(bare, out.buffered());
+
+    var blank = normal;
+    blank.mdQuoteBorder = "";
+    formatter.classify(&line, blank, bare);
+    out = std.Io.Writer.fixed(&storage);
+    try line.draw(&out, bare);
+    try t.expectEqualStrings(indent ++ ">" ++ quoted, out.buffered());
+
+    const url = "https://docs.example.invalid/quote";
+    const runs = "\x60x\x60 " ** 126;
+    const dense = "> " ++ runs ++ "[note](" ++ url ++ ") and <" ++ url ++ ">";
+    var old_formatter: Formatter = .{ .links = true };
+    var new_formatter: Formatter = .{ .links = true };
+    var old_line: Line = .{};
+    old_formatter.classify(&old_line, normal, dense);
+    new_formatter.classify(&line, themed, dense);
+    try t.expectEqual(@as(usize, 128), old_line.used);
+    try t.expectEqual(old_line.used, line.used);
+    try t.expectEqualDeep(old_line.spans[0..old_line.used], line.spans[0..line.used]);
+    try t.expectEqual(old_formatter.angle_links_withheld, new_formatter.angle_links_withheld);
+
+    var old_storage: [4096]u8 = undefined;
+    var old_out = std.Io.Writer.fixed(&old_storage);
+    out = std.Io.Writer.fixed(&storage);
+    try old_line.draw(&old_out, dense);
+    try line.draw(&out, dense);
+    const old_lead = ansi.dim ++ "> " ++ ansi.reset;
+    const new_lead = ansi.yellow ++ ">" ++ ansi.reset ++ ansi.dim ++ " " ++ ansi.reset;
+    try t.expect(std.mem.startsWith(u8, old_out.buffered(), old_lead));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), new_lead));
+    try t.expectEqualStrings(old_out.buffered()[old_lead.len..], out.buffered()[new_lead.len..]);
+    out = std.Io.Writer.fixed(&storage);
+    try line.drawWithColor(&out, dense, false);
+    const bracket_wire = link_open ++ url ++ link_separate ++ url ++ link_close;
+    try t.expectEqualStrings("> " ++ runs ++ "[note](" ++ bracket_wire ++ ") and <" ++ url ++ ">", out.buffered());
+
+    for ([_][]const u8{ ">bare", ">\ttab", "    > code-like indent", "\\> escaped", "> " ++ ("x" ** max_line) }) |literal| {
+        formatter.classify(&line, themed, literal);
+        try t.expectEqual(@as(usize, 0), line.used);
+        try t.expect(line.quote_border == null);
+    }
+    formatter.classify(&line, themed, "~~~text");
+    formatter.classify(&line, themed, "> inside a fence");
+    try t.expect(line.code_body and line.quote_border == null);
+    try t.expectEqual(@as(usize, 0), line.used);
+    out = std.Io.Writer.fixed(&storage);
+    try line.draw(&out, "> inside a fence");
+    try t.expectEqualStrings("> inside a fence", out.buffered());
+}
 
 test "color-only Markdown keeps complete inline code across differing backtick runs" {
     const Probe = struct {

@@ -292,7 +292,15 @@ fn eq(a: []const u8, b: []const u8) bool {
 
 fn block(w: *ExportWriter, text: []const u8, code: bool) !void {
     if (text.len == 0) return;
-    try w.writeAll(if (code) "<pre class=\"code\"><code>" else "<pre>");
+    // HTML normalizes CR and CRLF, then skips a direct LF after <pre>.
+    // An empty comment keeps the first text byte from being that next token.
+    const opening: []const u8 = if (code)
+        "<pre class=\"code\"><code>"
+    else if (text[0] == '\n' or text[0] == '\r')
+        "<pre><!---->"
+    else
+        "<pre>";
+    try w.writeAll(opening);
     try escaped(w, text);
     try w.writeAll(if (code) "</code></pre>" else "</pre>");
 }
@@ -678,6 +686,51 @@ test "export HTML leaves backtick info containing a backtick as plain text" {
     }
 }
 
+test "export HTML keeps original leading line breaks in plain pre blocks" {
+    const t = std.testing;
+    const Fixture = struct {
+        source: []const u8,
+        expected: []const u8,
+        code: bool = false,
+    };
+    for ([_]Fixture{
+        .{
+            .source = "\n\n<!-- literal -->&",
+            .expected = "<pre><!---->\n\n&lt;!-- literal --&gt;&amp;</pre>",
+        },
+        .{
+            .source = "\r\nline\r\n",
+            .expected = "<pre><!---->\r\nline\r\n</pre>",
+        },
+        .{
+            .source = "\rline",
+            .expected = "<pre><!---->\rline</pre>",
+        },
+        .{
+            .source = "ordinary\n<&>",
+            .expected = "<pre>ordinary\n&lt;&amp;&gt;</pre>",
+        },
+        .{
+            .source = "\t\nindented",
+            .expected = "<pre>\t\nindented</pre>",
+        },
+        .{
+            .source = "\n<&>",
+            .expected = "<pre class=\"code\"><code>\n&lt;&amp;&gt;</code></pre>",
+            .code = true,
+        },
+    }) |sample| {
+        var exact: ExportWriter = .{ .output = .init(t.allocator), .limit = sample.expected.len };
+        defer exact.output.deinit();
+        try block(&exact, sample.source, sample.code);
+        try t.expectEqualStrings(sample.expected, exact.output.written());
+
+        var short: ExportWriter = .{ .output = .init(t.allocator), .limit = sample.expected.len - 1 };
+        defer short.output.deinit();
+        try t.expectError(error.ExportTooLarge, block(&short, sample.source, sample.code));
+    }
+}
+
 test "export HTML charges escaped bytes before growing the buffer" {
     const gpa = std.testing.allocator;
     var w: ExportWriter = .{ .output = .init(gpa), .limit = 7 };
@@ -770,7 +823,7 @@ test "export HTML quotes only standalone assistant prose without changing copied
             .source = "> before fence\n\n~~~\n> inside fence\n~~~\n\n> after fence",
             .expected = "<blockquote><pre>&gt; before fence\n\n</pre></blockquote>" ++
                 "<pre class=\"code\"><code>~~~\n&gt; inside fence\n~~~\n</code></pre>" ++
-                "<pre>\n</pre><blockquote><pre>&gt; after fence</pre></blockquote>",
+                "<pre><!---->\n</pre><blockquote><pre>&gt; after fence</pre></blockquote>",
         },
         .{
             .source = "  \x60\x60\x60unclosed\n\n> still in the legacy tail\n\n",
