@@ -2098,6 +2098,8 @@ pub const Store = struct {
         require_existing: bool = false,
         /// Recheck the project after loading a file chosen from a listing.
         project_only: bool = false,
+        /// Identity of an already confirmed source row, checked before deriving a new ID.
+        expected_source_id: ?[]const u8 = null,
         fork_source: ?[]const u8 = null,
         persist: bool = true,
         /// The ordinary text launcher can defer a title-only first save of
@@ -2153,7 +2155,8 @@ pub const Store = struct {
             if (path) |p| {
                 defer gpa.free(p);
                 const expected = if (opts.latest or opts.project_only) cwd else null;
-                if (try state.loadIfPresent(io, p, opts.persist, opts.leaf_id, false, expected)) {
+                const expected_id = if (opts.source != null) opts.expected_source_id else null;
+                if (try state.loadIfPresentWithSourceId(io, p, opts.persist, opts.leaf_id, false, expected, expected_id)) {
                     if (opts.selected_input) |out| out.* = try gpa.dupe(u8, p);
                     return state;
                 }
@@ -2166,12 +2169,25 @@ pub const Store = struct {
             state.path = if (opts.session_id != null) try idPath(gpa, dir, id) else try newSessionPath(gpa, dir, id);
             state.defer_generated_title_only = opts.defer_generated_title_only and opts.session_id == null and
                 opts.source == null and opts.fork_source == null and opts.leaf_id == null and
-                !opts.latest and !opts.require_existing and !opts.project_only;
+                !opts.require_existing and !opts.project_only;
         }
         return state;
     }
 
     fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool, expected_cwd: ?[]const u8) !bool {
+        return self.loadIfPresentWithSourceId(io, path, persist, leaf, save_derived, expected_cwd, null);
+    }
+
+    fn loadIfPresentWithSourceId(
+        self: *Store,
+        io: Io,
+        path: []const u8,
+        persist: bool,
+        leaf: ?[]const u8,
+        save_derived: bool,
+        expected_cwd: ?[]const u8,
+        expected_id: ?[]const u8,
+    ) !bool {
         const gpa = self.session.gpa;
         var loaded = Session.loadAt(gpa, io, path, leaf) catch |err| switch (err) {
             error.FileNotFound => return false,
@@ -2179,6 +2195,7 @@ pub const Store = struct {
         };
         errdefer loaded.deinit();
         if (expected_cwd) |base| if (!sameProject(loaded.cwd, base)) return error.SessionChanged;
+        if (expected_id) |id| if (!std.mem.eql(u8, loaded.id, id)) return error.SessionChanged;
         if (loaded.foreign_source and persist) {
             // Never rewrite an upstream extension-rich session as a flat native file.
             const id = try generateSessionId(gpa, io);
@@ -2976,6 +2993,96 @@ test "shared directories: project discovery is checked again when loading a sele
     try t.expectEqual(0, current.session.entries.items.len);
     try t.expect(!sameProject(".", "project"));
     if (@import("builtin").os.tag == .windows) try t.expect(sameProject("d:/repo", "D:\\repo"));
+}
+
+test "confirmed startup title checks the original source ID before adopting a Store" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const selected_path = try newSessionPath(gpa, dir, "selected-path");
+    defer gpa.free(selected_path);
+    const other_path = try newSessionPath(gpa, dir, "another-path");
+    defer gpa.free(other_path);
+    const shared_title = "Shared fictional title";
+    for ([_][]const u8{ selected_path, other_path }, [_][]const u8{ "loaded-native", "confirmed-native" }) |path, id| {
+        var stored = try Session.init(gpa, id, dir);
+        defer stored.deinit();
+        try stored.setName(shared_title);
+        _ = try stored.appendMessage(null, "user", "fictional saved text", null, null);
+        try stored.save(io, path);
+    }
+    const selected_before = try Session.readBytes(gpa, io, selected_path);
+    defer gpa.free(selected_before);
+    const other_before = try Session.readBytes(gpa, io, other_path);
+    defer gpa.free(other_before);
+
+    var opts: Store.Selection = .{
+        .source = selected_path,
+        .require_existing = true,
+        .project_only = true,
+        .expected_source_id = "confirmed-native",
+    };
+    // The claimed original ID exists at another path with the same title.
+    // Do not substitute that path or mutate the now-different archive.
+    try t.expectError(error.SessionChanged, Store.open(gpa, io, dir, dir, opts));
+
+    opts.expected_source_id = "loaded-native";
+    var matched = try Store.open(gpa, io, dir, dir, opts);
+    defer matched.deinit();
+    try t.expect(matched.exists);
+    try t.expectEqualStrings(selected_path, matched.path.?);
+    try t.expectEqualStrings("loaded-native", matched.session.id);
+    try t.expectEqualStrings(shared_title, matched.session.name);
+    try t.expectEqualStrings("m1", matched.session.lastEntryId().?);
+    try t.expect(!matched.session.dirty);
+
+    const pi_filename = "selected-pi-source.jsonl";
+    const pi_path = try std.fs.path.join(gpa, &.{ dir, pi_filename });
+    defer gpa.free(pi_path);
+    const quoted_dir = try std.json.Stringify.valueAlloc(gpa, dir, .{});
+    defer gpa.free(quoted_dir);
+    const pi_source = try std.mem.concat(gpa, u8, &.{
+        "{\"type\":\"session\",\"version\":3,\"id\":\"confirmed-pi\",\"cwd\":",
+        quoted_dir,
+        "}\n",
+        "{\"type\":\"message\",\"id\":\"user-turn\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"fictional Pi text\"}}\n",
+    });
+    defer gpa.free(pi_source);
+    {
+        const file = try tmp.dir.createFile(io, pi_filename, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, pi_source);
+    }
+
+    opts.source = pi_path;
+    try t.expectError(error.SessionChanged, Store.open(gpa, io, dir, dir, opts));
+    opts.expected_source_id = "confirmed-pi";
+    var derived = try Store.open(gpa, io, dir, dir, opts);
+    defer derived.deinit();
+    try t.expect(!derived.exists);
+    try t.expect(!std.mem.eql(u8, "confirmed-pi", derived.session.id));
+    try t.expect(!std.mem.eql(u8, pi_path, derived.path.?));
+    try t.expectEqualStrings(pi_path, derived.session.parent_session.?);
+
+    for ([_][]const u8{ selected_path, other_path, pi_path }, [_][]const u8{ selected_before, other_before, pi_source }) |path, expected| {
+        const actual = try Session.readBytes(gpa, io, path);
+        defer gpa.free(actual);
+        try t.expectEqualStrings(expected, actual);
+    }
+    const listing = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer listing.close(io);
+    var it = listing.iterate();
+    var file_count: usize = 0;
+    while (try it.next(io)) |entry| {
+        try t.expect(entry.kind == .file);
+        file_count += 1;
+    }
+    try t.expectEqual(@as(usize, 3), file_count);
 }
 
 test "sessions move their save destination without mutating history" {

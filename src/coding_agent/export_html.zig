@@ -411,7 +411,7 @@ fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
 const Counts = struct {
     assistants: usize = 0,
     reported: usize = 0,
-    tokens: u64 = 0,
+    tokens: ?u64 = 0,
     tools: usize = 0,
     failed: usize = 0,
 
@@ -423,7 +423,10 @@ const Counts = struct {
                 stats.assistants += 1;
                 if (entry.usage) |u| {
                     stats.reported += 1;
-                    stats.tokens +|= u.totalTokens;
+                    if (stats.tokens) |known| {
+                        const sum = @addWithOverflow(known, u.totalTokens);
+                        stats.tokens = if (sum[1] == 0) sum[0] else null;
+                    }
                 }
             } else if (eq(entry.role, "tool")) {
                 stats.tools += 1;
@@ -441,10 +444,10 @@ const Counts = struct {
             \\<div><dt>Tool errors</dt><dd>{d}</dd></div>
             \\<div><dt>Reported tokens</dt><dd>
         , .{ total, self.assistants, self.tools, self.failed });
-        if (self.reported == 0) {
+        if (self.reported == 0 or self.tokens == null) {
             try w.writeAll("Unknown");
         } else {
-            try w.print("{d}", .{self.tokens});
+            try w.print("{d}", .{self.tokens.?});
             if (self.reported < self.assistants) try w.writeAll(" <small>partial</small>");
         }
         try w.writeAll("</dd></div></dl>");
@@ -762,6 +765,55 @@ test "export HTML applies the same byte quota to the whole document" {
     try std.testing.expectEqualStrings(normal, exact);
     try std.testing.expectError(error.ExportTooLarge, exportHtmlWithLimit(gpa, &s, null, normal.len - 1));
     try std.testing.expectError(error.ExportTooLarge, exportHtmlWithLimit(gpa, &s, null, 0));
+}
+
+test "export HTML withholds only an overflowing reported token aggregate" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var stored = try session_mod.Session.parseJsonl(gpa,
+        \\{"type":"header","id":"fictional-token-totals","cwd":".","tipId":"overflow"}
+        \\{"type":"message","id":"first","parentId":null,"role":"assistant","content":"fictional first","usage":{"input":0,"output":0,"totalTokens":9223372036854775807}}
+        \\{"type":"message","id":"second","parentId":"first","role":"assistant","content":"fictional second","usage":{"input":0,"output":0,"totalTokens":9223372036854775807}}
+        \\{"type":"message","id":"ceiling","parentId":"second","role":"assistant","content":"fictional exact bound","usage":{"input":0,"output":0,"totalTokens":1}}
+        \\{"type":"message","id":"overflow","parentId":"second","role":"assistant","content":"fictional third","usage":{"input":0,"output":0,"totalTokens":9223372036854775807}}
+        \\{"type":"message","id":"after-overflow","parentId":"overflow","role":"assistant","content":"fictional additional receipt","usage":{"input":0,"output":0,"totalTokens":0}}
+        \\{"type":"message","id":"zero","parentId":null,"role":"assistant","content":"fictional recorded zero","usage":{"input":0,"output":0,"totalTokens":0}}
+        \\{"type":"message","id":"partial","parentId":"zero","role":"assistant","content":"fictional missing receipt"}
+        \\{"type":"message","id":"unreported","parentId":null,"role":"assistant","content":"fictional unknown total"}
+    );
+    defer stored.deinit();
+
+    const cases = [_]struct {
+        leaf: ?[]const u8,
+        reported: []const u8,
+        coverage: []const u8,
+        usage_cards: usize,
+        large_receipts: usize,
+    }{
+        .{ .leaf = "second", .reported = "18446744073709551614", .coverage = "2 of 2 assistant replies.", .usage_cards = 2, .large_receipts = 2 },
+        .{ .leaf = "ceiling", .reported = "18446744073709551615", .coverage = "3 of 3 assistant replies.", .usage_cards = 3, .large_receipts = 2 },
+        .{ .leaf = null, .reported = "Unknown", .coverage = "3 of 3 assistant replies.", .usage_cards = 3, .large_receipts = 3 },
+        .{ .leaf = "after-overflow", .reported = "Unknown", .coverage = "4 of 4 assistant replies.", .usage_cards = 4, .large_receipts = 3 },
+        .{ .leaf = "zero", .reported = "0", .coverage = "1 of 1 assistant replies.", .usage_cards = 1, .large_receipts = 0 },
+        .{ .leaf = "partial", .reported = "0 <small>partial</small>", .coverage = "1 of 2 assistant replies.", .usage_cards = 1, .large_receipts = 0 },
+        .{ .leaf = "unreported", .reported = "Unknown", .coverage = "0 of 1 assistant replies.", .usage_cards = 0, .large_receipts = 0 },
+    };
+    for (cases) |item| {
+        const html = try exportHtmlWithLimit(gpa, &stored, item.leaf, max_bytes);
+        defer gpa.free(html);
+        const marker = "<dt>Reported tokens</dt><dd>";
+        const at = std.mem.indexOf(u8, html, marker) orelse return error.TestUnexpectedResult;
+        const after = html[at + marker.len ..];
+        const stop = std.mem.indexOf(u8, after, "</dd>") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(item.reported, after[0..stop]);
+
+        const prefix = "Usage available for ";
+        const coverage_at = std.mem.indexOf(u8, html, prefix) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.startsWith(u8, html[coverage_at + prefix.len ..], item.coverage));
+        try testing.expectEqual(item.usage_cards, std.mem.count(u8, html, "<div class=\"usage\">"));
+        try testing.expectEqual(item.large_receipts, std.mem.count(u8, html, "9223372036854775807 total tokens"));
+    }
+    try testing.expectEqualStrings("overflow", stored.lastEntryId().?);
 }
 
 test "export html contains messages" {

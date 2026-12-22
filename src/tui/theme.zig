@@ -65,7 +65,43 @@ fn validName(s: []const u8) bool {
     return true;
 }
 
-fn code(a: Allocator, value: Value, vars: ?Value, rgb_enabled: bool) ![]const u8 {
+const palette_fields = std.meta.fields(Palette);
+
+// Only colors actually resolved from RGB need to be materialized again.
+// Keep aliases explicit; the other generated codes are depth-independent.
+const PaletteDepth = struct {
+    rgb: [palette_fields.len]?colors.RGB = [_]?colors.RGB{null} ** palette_fields.len,
+    use_accent_for_title: bool = false,
+    use_md_code_for_block: bool = false,
+    use_md_code_for_border: bool = false,
+
+    fn capture(staged: ?*PaletteDepth, comptime field_name: []const u8) ?*?colors.RGB {
+        if (staged) |entry| {
+            inline for (palette_fields, 0..) |field, index| {
+                if (comptime std.mem.eql(u8, field.name, field_name)) return &entry.rgb[index];
+            }
+        }
+        return null;
+    }
+
+    fn materialize(self: *const PaletteDepth, a: Allocator, palette: *Palette, rgb_enabled: bool) !void {
+        inline for (palette_fields, 0..) |field, index| {
+            if (comptime ((field.type == []const u8 and !std.mem.eql(u8, field.name, "name")) or field.type == ?[]const u8)) {
+                if (self.rgb[index]) |components| @field(palette.*, field.name) = try rgbCode(a, components, rgb_enabled);
+            }
+        }
+        if (self.use_accent_for_title) palette.toolTitle = palette.accent;
+        if (self.use_md_code_for_block) palette.mdCodeBlock = palette.mdCode;
+        if (self.use_md_code_for_border) palette.mdCodeBlockBorder = palette.mdCode;
+    }
+};
+
+fn rgbCode(a: Allocator, rgb: colors.RGB, rgb_enabled: bool) ![]const u8 {
+    if (!rgb_enabled) return std.fmt.allocPrint(a, "\x1b[38;5;{d}m", .{depth.paletteIndex(rgb)});
+    return std.fmt.allocPrint(a, "\x1b[38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+}
+
+fn code(a: Allocator, value: Value, vars: ?Value, rgb_enabled: bool, capture: ?*?colors.RGB) ![]const u8 {
     var current = value;
     for (0..24) |_| {
         switch (current) {
@@ -82,8 +118,8 @@ fn code(a: Allocator, value: Value, vars: ?Value, rgb_enabled: bool) ![]const u8
                     }
                 }
                 const rgb = try colors.parse(s);
-                if (!rgb_enabled) return std.fmt.allocPrint(a, "\x1b[38;5;{d}m", .{depth.paletteIndex(rgb)});
-                return std.fmt.allocPrint(a, "\x1b[38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+                if (capture) |destination| destination.* = rgb;
+                return rgbCode(a, rgb, rgb_enabled);
             },
             else => return error.InvalidColor,
         }
@@ -96,6 +132,10 @@ fn parse(a: Allocator, json: []const u8) !Palette {
 }
 
 fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
+    return parseDepthCapturing(a, json, rgb_enabled, null);
+}
+
+fn parseDepthCapturing(a: Allocator, json: []const u8, rgb_enabled: bool, capture: ?*PaletteDepth) !Palette {
     const obj = try std.json.parseFromSliceLeaky(Value, a, json, .{});
     if (obj != .object) return error.InvalidTheme;
     const name = obj.object.get("name") orelse return error.MissingThemeName;
@@ -105,20 +145,31 @@ fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
     const palette = obj.object.get("colors") orelse return error.InvalidThemeColors;
     if (palette != .object or palette.object.count() == 0) return error.InvalidThemeColors;
     var out: Palette = .{ .name = name.string };
-    inline for (std.meta.fields(Palette)) |f| {
+    inline for (palette_fields) |f| {
         if (comptime f.type == []const u8 and !std.mem.eql(u8, f.name, "name")) {
-            if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars, rgb_enabled);
+            if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars, rgb_enabled, PaletteDepth.capture(capture, f.name));
         }
     }
-    if (palette.object.get("mdQuoteBorder")) |v| out.mdQuoteBorder = try code(a, v, vars, rgb_enabled);
-    if (!palette.object.contains("toolTitle")) out.toolTitle = out.accent;
-    if (!palette.object.contains("mdCodeBlock")) out.mdCodeBlock = out.mdCode;
-    if (!palette.object.contains("mdCodeBlockBorder")) out.mdCodeBlockBorder = out.mdCode;
+    if (palette.object.get("mdQuoteBorder")) |v| out.mdQuoteBorder = try code(a, v, vars, rgb_enabled, PaletteDepth.capture(capture, "mdQuoteBorder"));
+    if (!palette.object.contains("toolTitle")) {
+        out.toolTitle = out.accent;
+        if (capture) |staged| staged.use_accent_for_title = true;
+    }
+    if (!palette.object.contains("mdCodeBlock")) {
+        out.mdCodeBlock = out.mdCode;
+        if (capture) |staged| staged.use_md_code_for_block = true;
+    }
+    if (!palette.object.contains("mdCodeBlockBorder")) {
+        out.mdCodeBlockBorder = out.mdCode;
+        if (capture) |staged| staged.use_md_code_for_border = true;
+    }
     return out;
 }
 
 const max_files = 64;
 const max_file_size = 64 * 1024;
+// Each loaded file can introduce at most one name alongside the three built-ins.
+const PaletteDepthSlots = [max_files + 3]PaletteDepth;
 const light_palette: Palette = .{ .name = "light", .accent = ansi.blue, .muted = "\x1b[90m", .toolTitle = ansi.blue };
 
 pub const Registry = struct {
@@ -128,6 +179,7 @@ pub const Registry = struct {
     attempts: usize = 0,
     rgb_enabled: bool = true,
     appearance: Appearance = .dark,
+    depth_slots: ?*PaletteDepthSlots = null,
 
     pub fn get(self: Registry) Palette {
         return self.items.items[self.active];
@@ -194,7 +246,10 @@ pub const Registry = struct {
     }
 
     fn applyFile(self: *Registry, json: []const u8, origin: Origin) !void {
-        var parsed = try parseDepth(self.arena, json, self.rgb_enabled);
+        var captured: PaletteDepth = undefined;
+        const capture = if (self.depth_slots != null) &captured else null;
+        if (capture) |entry| entry.* = .{};
+        var parsed = try parseDepthCapturing(self.arena, json, self.rgb_enabled, capture);
         // "system" is the built-in appearance-derived choice, not an
         // inventory name a custom palette can claim.
         if (std.mem.eql(u8, parsed.name, "system")) return;
@@ -208,7 +263,21 @@ pub const Registry = struct {
         if (self.index(parsed.name)) |i| {
             if (origin == .package) return;
             self.items.items[i] = parsed;
-        } else try self.items.append(self.arena, parsed);
+            if (self.depth_slots) |slots| slots[i] = captured;
+        } else {
+            const i = self.items.items.len;
+            try self.items.append(self.arena, parsed);
+            if (self.depth_slots) |slots| slots[i] = captured;
+        }
+    }
+
+    fn materializeDepth(self: *Registry, rgb_enabled: bool) !void {
+        const slots = self.depth_slots orelse unreachable;
+        if (self.rgb_enabled == rgb_enabled) return;
+        for (self.items.items, slots[0..self.items.items.len]) |*palette, *captured| {
+            try captured.materialize(self.arena, palette, rgb_enabled);
+        }
+        self.rgb_enabled = rgb_enabled;
     }
 
     fn loadDir(self: *Registry, io: Io, path: []const u8, origin: Origin) !void {
@@ -284,11 +353,11 @@ pub const Registry = struct {
     /// All storage belongs to the interactive session's arena. No theme
     /// resources are consulted for providers, print mode or RPC commands.
     pub fn init(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool) !Registry {
-        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true, .dark, null);
+        return initDepth(a, io, agent_dir, project_dir, paths, disabled, true, .dark, null, null);
     }
 
-    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool, appearance: Appearance, package_gpa: ?Allocator) !Registry {
-        var self = Registry{ .arena = a, .rgb_enabled = rgb_enabled, .appearance = appearance };
+    fn initDepth(a: Allocator, io: Io, agent_dir: ?[]const u8, project_dir: ?[]const u8, paths: []const []const u8, disabled: bool, rgb_enabled: bool, appearance: Appearance, package_gpa: ?Allocator, depth_slots: ?*PaletteDepthSlots) !Registry {
+        var self = Registry{ .arena = a, .rgb_enabled = rgb_enabled, .appearance = appearance, .depth_slots = depth_slots };
         try self.items.append(a, .{});
         try self.items.append(a, light_palette);
         var system: Palette = if (appearance == .light) light_palette else .{};
@@ -335,6 +404,13 @@ pub const Snapshot = struct {
     };
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) !Snapshot {
+        return initCapturingDepth(gpa, io, opts, false);
+    }
+
+    fn initCapturingDepth(gpa: Allocator, io: Io, opts: Options, capture: bool) !Snapshot {
+        const slots = if (capture) try gpa.create(PaletteDepthSlots) else null;
+        errdefer if (slots) |owned| gpa.destroy(owned);
+        if (slots) |owned| @memset(owned[0..], PaletteDepth{});
         const storage = try gpa.create(std.heap.ArenaAllocator);
         errdefer gpa.destroy(storage);
         storage.* = std.heap.ArenaAllocator.init(gpa);
@@ -349,6 +425,7 @@ pub const Snapshot = struct {
             opts.rgb_enabled,
             opts.appearance,
             if (opts.package_themes) gpa else null,
+            slots,
         );
         return .{ .gpa = gpa, .arena = storage, .options = opts, .registry = entries };
     }
@@ -359,7 +436,29 @@ pub const Snapshot = struct {
         return fresh;
     }
 
+    /// For the existing owner reload, carry parsed RGB until its staged
+    /// settings decide the depth. Neither step opens another palette.
+    pub fn reloadForOwnerDepth(self: *const Snapshot, io: Io) !Snapshot {
+        var fresh = try initCapturingDepth(self.gpa, io, self.options, true);
+        fresh.registry.select(self.registry.get().name) catch {};
+        return fresh;
+    }
+
+    pub fn finishOwnerDepth(self: *Snapshot, rgb_enabled: bool) !void {
+        try self.registry.materializeDepth(rgb_enabled);
+        self.options.rgb_enabled = rgb_enabled;
+        self.releaseDepthCapture();
+    }
+
+    fn releaseDepthCapture(self: *Snapshot) void {
+        if (self.registry.depth_slots) |owned| {
+            self.gpa.destroy(owned);
+            self.registry.depth_slots = null;
+        }
+    }
+
     pub fn deinit(self: *Snapshot) void {
+        self.releaseDepthCapture();
         self.arena.deinit();
         self.gpa.destroy(self.arena);
         self.* = undefined;
@@ -861,6 +960,55 @@ test "theme quote border is optional and uses existing color validation and dept
     try t.expectError(error.CyclicThemeColor, parse(a,
         \\{"name":"bad border","vars":{"a":"b","b":"a"},"colors":{"mdQuoteBorder":"a"}}
     ));
+}
+
+test "owner palette reload materializes only the winning typed colors at either depth" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var slots: PaletteDepthSlots = undefined;
+    @memset(slots[0..], PaletteDepth{});
+    var registry = try Registry.initDepth(a, t.io, null, null, &.{}, true, false, .light, null, &slots);
+    try registry.select("system");
+    const builtin = registry.get();
+    const winner =
+        \\{"name":"example","vars":{"ink":"#123456"},"colors":{"accent":"ink","mdCode":9,"mdQuoteBorder":"#0f8"}}
+    ;
+    const empty =
+        \\{"name":"empty-border","colors":{"accent":"#246","mdQuoteBorder":""}}
+    ;
+    const absent =
+        \\{"name":"absent-border","colors":{"muted":""}}
+    ;
+    try registry.applyFile("{\"name\":\"example\",\"colors\":{\"mdHeading\":\"#913\"}}", .user);
+    try registry.applyFile(winner, .explicit);
+    try registry.applyFile("{\"name\":\"example\",\"colors\":{\"accent\":\"#f20\"}}", .package);
+    try registry.applyFile("{\"name\":\"system\",\"colors\":{\"accent\":\"#735\"}}", .explicit);
+    try registry.applyFile(empty, .user);
+    try registry.applyFile(absent, .project);
+    try t.expectEqual(@as(usize, 6), registry.items.items.len);
+    try t.expectEqualDeep(builtin, registry.get());
+    try registry.select("example");
+
+    for ([_]bool{ false, true, false }) |rgb_enabled| {
+        try registry.materializeDepth(rgb_enabled);
+        var selected = try parseDepth(a, winner, rgb_enabled);
+        selected.origin = .explicit;
+        try t.expectEqualDeep(selected, registry.get());
+        try t.expectEqualStrings(if (rgb_enabled) "\x1b[38;2;18;52;86m" else "\x1b[38;5;23m", registry.get().accent);
+        try t.expectEqualStrings("\x1b[38;5;9m", registry.get().mdCode);
+        try t.expect(registry.get().toolTitle.ptr == registry.get().accent.ptr);
+        try t.expectEqualDeep(builtin, registry.items.items[registry.index("system").?]);
+        var with_empty = try parseDepth(a, empty, rgb_enabled);
+        with_empty.origin = .user;
+        try t.expectEqualDeep(with_empty, registry.items.items[registry.index("empty-border").?]);
+        try t.expectEqualStrings("", registry.items.items[registry.index("empty-border").?].mdQuoteBorder.?);
+        var with_absent = try parseDepth(a, absent, rgb_enabled);
+        with_absent.origin = .project;
+        try t.expectEqualDeep(with_absent, registry.items.items[registry.index("absent-border").?]);
+        try t.expect(registry.items.items[registry.index("absent-border").?].mdQuoteBorder == null);
+    }
 }
 
 test "theme values cannot supply ANSI, escape the palette range or loop" {

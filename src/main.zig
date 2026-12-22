@@ -93,8 +93,9 @@ fn start(init: std.process.Init) !void {
     const io = init.io;
     const environ: *const std.process.Environ.Map = init.environ_map;
 
-    tui.render.setColor(environ.get("NO_COLOR") == null and
-        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb") and (Io.File.stdout().isTty(io) catch false));
+    const color_output_enabled = environ.get("NO_COLOR") == null and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb") and (Io.File.stdout().isTty(io) catch false);
+    tui.render.setColor(color_output_enabled);
 
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
@@ -341,6 +342,7 @@ fn start(init: std.process.Init) !void {
     var console_buffer: [4096]u8 = undefined;
     var wide_console = tui.input.consoleReader(&console_buffer);
     const prompt_reader = if (wide_console) |*reader| reader else &stdin_reader.interface;
+    var confirmed_title_id: ?[]const u8 = null;
     if (cli.list_sessions or cli.resume_session) {
         var parent_hints: agent.session.PickerParentHints = .{};
         const sessions = if (cli.search_sessions != null or cli.session_previews) blk: {
@@ -380,13 +382,20 @@ fn start(init: std.process.Init) !void {
             .{ .dir = session_dir, .cwd = cwd }
         else
             null;
-        cli.session = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, arena, fullscreen, keybindings_source, title_scope) orelse return;
+        const choice = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, fullscreen, keybindings_source, title_scope) orelse return;
+        const selected_row = sessions[choice];
+        cli.session = try arena.dupe(u8, selected_row.path);
         // A forced plain reader can select from a pipe. Validate only after
         // a real TTY confirmation, before model, credentials or Store work.
         if (cli.resume_session and cli.mode == .text and !cli.no_session and input_terminal and output_terminal and
             cli.export_path == null and cli.fork == null and cli.session_leaf == null)
         {
             if (cli.name) |name| try agent.session.validateLiteralName(name);
+        }
+        if (cli.resume_session and cli.name != null and cli.mode == .text and !cli.no_session and
+            cli.export_path == null and cli.fork == null and cli.session_leaf == null)
+        {
+            confirmed_title_id = try arena.dupe(u8, selected_row.id);
         }
     } else if (redirected == .output_only) {
         // A pipeline such as pi "question" > answer.txt is one-shot. Never
@@ -595,6 +604,16 @@ fn start(init: std.process.Init) !void {
     var opened_export_input: ?[]u8 = null;
     defer if (opened_export_input) |path| gpa.free(path);
 
+    // A forced interactive reader can confirm a saved row from redirected
+    // input. Keep prior startup refusals, then validate before admitting the
+    // selected archive to the Store. Real TTY choices were checked earlier.
+    if (cli.resume_session and cli.interactive and cli.mode == .text and cli.session != null and
+        (!input_terminal or !output_terminal) and !cli.no_session and
+        cli.export_path == null and cli.fork == null and cli.session_leaf == null)
+    {
+        if (cli.name) |name| try agent.session.validateLiteralName(name);
+    }
+
     // Session directory
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
@@ -604,6 +623,7 @@ fn start(init: std.process.Init) !void {
         .latest = cli.continue_session,
         .require_existing = cli.resume_session,
         .project_only = cli.resume_session,
+        .expected_source_id = confirmed_title_id,
         .persist = !cli.no_session,
         .defer_generated_title_only = ordinary_title_launch,
         .selected_input = if (cli.export_path != null) &opened_export_input else null,
@@ -682,13 +702,15 @@ fn start(init: std.process.Init) !void {
         try cli.messages.append(arena, labeled);
     }
 
-    // Legacy bare names append a template; paths register commands only.
-    for (cli.prompt_templates.items) |arg| {
-        if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| {
-            try text_budget.add(text.len);
-            try cli.messages.append(arena, text);
-        }
-    }
+    const initial_template_at_front = try appendInitialTemplates(
+        arena,
+        &snapshot,
+        cli.prompt_templates.items,
+        model orelse "",
+        vendor,
+        &cli.messages,
+        &text_budget,
+    );
     if (cli.prompt_sequence) try cli.messages.append(arena, sequence[0]);
     try text_budget.add(cli.messages.items.len -| 1); // Join separators.
 
@@ -931,7 +953,7 @@ fn start(init: std.process.Init) !void {
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
             // run first then export
-            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+            const prompt = try expandInitialPrompt(&live, arena, try joinMessages(arena, cli.messages.items), vendor, initial_template_at_front);
             var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
             if (result.hit_turn_limit) {
@@ -947,7 +969,7 @@ fn start(init: std.process.Init) !void {
 
     // Validate the entire sequence before issuing even one model call.
     const prompts: []const []const u8 = if (cli.print or cli.mode == .json)
-        try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns)
+        try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns, initial_template_at_front)
     else
         &.{};
 
@@ -1091,9 +1113,18 @@ fn start(init: std.process.Init) !void {
     const local_fullscreen_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
         environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
         environ.get("TMUX") == null and environ.get("STY") == null;
+    const owner_palette_auto_rgb: ?bool = if (coding.settings.LocalPresentation.ownerPaletteReloadAllowed(
+        &settings,
+        color_output_enabled,
+        local_fullscreen_terminal,
+        agent_dir != null,
+    ))
+        (if (settings.true_color == null) themes.options.rgb_enabled else tui.theme.trueColor(environ, null))
+    else
+        null;
     const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
-        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+        const prompt = try expandInitialPrompt(&live, arena, try joinMessages(arena, cli.messages.items), vendor, initial_template_at_front);
         try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
@@ -1216,8 +1247,8 @@ fn start(init: std.process.Init) !void {
             settings.project_output_pad orelse (presentation.output_pad orelse false)
         else
             output_pad;
-        // Keep streamed and verbose events at their startup formatting.
-        const turn_code_indent = if (local_fullscreen_terminal and !agent_cfg.stream and !agent_cfg.verbose)
+        // Local non-verbose turns share the committed owner indent.
+        const turn_code_indent = if (local_fullscreen_terminal and !agent_cfg.verbose)
             presentation.codeBlockIndent(settings.project_markdown_code_indent)
         else
             code_indent;
@@ -1306,6 +1337,7 @@ fn start(init: std.process.Init) !void {
                 .live = &live,
                 .themes = &themes,
                 .local_presentation = if (local_fullscreen_terminal) &presentation else null,
+                .owner_palette_auto_rgb = owner_palette_auto_rgb,
                 .pad_collected_reports = local_collected_output and turn_output_pad,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
@@ -1418,6 +1450,7 @@ fn runOne(
         return;
     }
     var diagram_stream: tui.markdown.mermaid.Stream = .{};
+    var code_stream: coding.modes.PrintEmitter.CodeStream = .{};
     var emitter = coding.modes.PrintEmitter{
         .io = io,
         .verbose = verbose,
@@ -1425,6 +1458,7 @@ fn runOne(
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
         .diagrams = if (stream_diagrams and agent_cfg.stream) &diagram_stream else null,
+        .code_stream = if (agent_cfg.stream and !verbose and code_indent.text().len != 0) &code_stream else null,
         .notice_settings = usage_notices,
         .notice_session = &store.session,
     };
@@ -1435,7 +1469,7 @@ fn runOne(
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
-    if (outcome) |_| {} else |_| try emitter.finishDiagrams(false);
+    if (outcome) |_| {} else |_| try emitter.finishPresentation(false);
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             final_state = .idle;
@@ -1454,7 +1488,7 @@ fn runOne(
         else => return err,
     };
     defer result.deinit(gpa);
-    try emitter.finishDiagrams(true);
+    try emitter.finishPresentation(true);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
@@ -1657,11 +1691,10 @@ fn selectSession(
     reader: *Io.Reader,
     sessions: []const agent.session.SessionInfo,
     parent_hints: *const agent.session.PickerParentHints,
-    arena: std.mem.Allocator,
     fullscreen: bool,
     keybindings_source: tui.keys.Source,
     title_scope: ?coding.pickers.SavedTitleScope,
-) !?[]const u8 {
+) !?usize {
     if (fullscreen and sessions.len <= 20000) select: {
         const keys = try keybindings_source.load(gpa, io);
         try tui.render.writeAll(io, "\x1b[?1049h\x1b[H" ++ tui.input.enable_paste);
@@ -1670,7 +1703,7 @@ fn selectSession(
             error.PickerUnavailable => break :select,
             else => return err,
         };
-        return try arena.dupe(u8, sessions[choice orelse return null].path);
+        return choice;
     }
     try printSessions(gpa, io, sessions, false);
     while (true) {
@@ -1683,7 +1716,7 @@ fn selectSession(
         const token = std.mem.trim(u8, raw, " \r\n\t");
         if (token.len == 0) return null;
         switch (lineResumeChoice(sessions, token)) {
-            .row => |index| return try arena.dupe(u8, sessions[index].path),
+            .row => |index| return index,
             .ambiguous => try tui.render.printLine(io, "Ambiguous ID. Choose a number."),
             .missing => try tui.render.printLine(io, "No matching session."),
         }
@@ -1812,6 +1845,40 @@ const PromptBudget = struct {
     }
 };
 
+// Legacy bare names append a rendered template; paths register commands only.
+fn appendInitialTemplates(
+    arena: std.mem.Allocator,
+    snapshot: *const coding.resources.Snapshot,
+    names: []const []const u8,
+    model: []const u8,
+    vendor: []const u8,
+    parts: *std.ArrayList([]const u8),
+    budget: *PromptBudget,
+) !bool {
+    var template_at_front = false;
+    for (names) |arg| {
+        if (try snapshot.initialTemplate(arena, arg, model, vendor)) |text| {
+            try budget.add(text.len);
+            if (parts.items.len == 0) template_at_front = true;
+            try parts.append(arena, text);
+        }
+    }
+    return template_at_front;
+}
+
+fn expandInitialPrompt(
+    live: *const coding.live_state.LiveState,
+    arena: std.mem.Allocator,
+    raw: []const u8,
+    vendor: []const u8,
+    initial_template_at_front: bool,
+) ![]const u8 {
+    if (!initial_template_at_front) return coding.live_state.expand(live, arena, raw, vendor);
+    // A leading slash in an already rendered template is data, not another lookup.
+    if (tui.input.containsLogin(raw)) return error.LoginCommandInPrompt;
+    return raw;
+}
+
 fn preparePrompts(
     arena: std.mem.Allocator,
     live: *const coding.live_state.LiveState,
@@ -1819,6 +1886,7 @@ fn preparePrompts(
     initial_parts: []const []const u8,
     sequence: []const []const u8,
     max_turns: usize,
+    initial_template_at_front: bool,
 ) ![]const []const u8 {
     const count = @max(1, sequence.len);
     if (count > max_turns) return error.TurnLimit;
@@ -1831,7 +1899,7 @@ fn preparePrompts(
             try std.mem.join(arena, "\n", initial_parts)
         else
             try joinMessages(arena, initial_parts);
-        slot.* = try coding.live_state.expand(live, arena, raw, vendor);
+        slot.* = try expandInitialPrompt(live, arena, raw, vendor, i == 0 and initial_template_at_front);
         if (std.mem.trim(u8, slot.*, " \r\n\t").len == 0) return error.ExpectedPrompt;
         try budget.add(slot.len);
     }
@@ -1851,6 +1919,78 @@ fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 
 
 fn readLine(reader: *Io.File.Reader, arena: std.mem.Allocator) ![]u8 {
     return tui.input.line(&reader.interface, arena);
+}
+
+test "startup named prompt templates keep their rendered text without a second lookup" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const generated = "/second kept";
+    var snapshot: coding.resources.Snapshot = .{
+        .arena = .init(t.allocator),
+        .opts = .{},
+        .cwd = "fictional workspace",
+        .agent_dir = null,
+        .commands = &.{},
+        .templates = &.{
+            .{ .name = "first", .path = "first.md", .content = generated },
+            .{ .name = "second", .path = "second.md", .content = "second body: $1" },
+            .{ .name = "blocked", .path = "blocked.md", .content = "/login\u{00a0}fictional-marker" },
+        },
+        .found = &.{},
+        .context_count = 0,
+        .context_prompt = "",
+        .base = "",
+        .bare_template_paths = &.{"registered-directory"},
+    };
+    defer snapshot.deinit();
+    var cfg: agent.AgentConfig = .{};
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    const live: coding.live_state.LiveState = .{
+        .gpa = t.allocator,
+        .io = t.io,
+        .cwd = snapshot.cwd,
+        .agent_dir = null,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    var parts: std.ArrayList([]const u8) = .empty;
+    var budget: PromptBudget = .{};
+    const paths_only = [_][]const u8{ "./registered.md", "registered-directory" };
+    try t.expect(!(try appendInitialTemplates(arena, &snapshot, &paths_only, "", "fictional", &parts, &budget)));
+    try t.expectEqual(@as(usize, 0), parts.items.len);
+    try t.expect(try appendInitialTemplates(arena, &snapshot, &.{"first"}, "", "fictional", &parts, &budget));
+    try t.expectEqual(@as(usize, 1), parts.items.len);
+    try t.expectEqualStrings(generated, try expandInitialPrompt(&live, arena, try joinMessages(arena, parts.items), "fictional", true));
+
+    const sequence = [_][]const u8{ "first sequence piece", "/second next" };
+    try parts.append(arena, sequence[0]);
+    const turns = try preparePrompts(arena, &live, "fictional", parts.items, &sequence, 2, true);
+    try t.expectEqual(@as(usize, 2), turns.len);
+    try t.expectEqualStrings(generated ++ "\nfirst sequence piece", turns[0]);
+    try t.expectEqualStrings("second body: next", turns[1]);
+
+    // The same bytes supplied at the front by the user still select the
+    // second template, even when later pieces came from a rendered template.
+    parts.clearRetainingCapacity();
+    try parts.append(arena, generated);
+    try t.expect(!(try appendInitialTemplates(arena, &snapshot, &.{"first"}, "", "fictional", &parts, &budget)));
+    const raw_turn = try preparePrompts(arena, &live, "fictional", parts.items, &.{}, 1, false);
+    try t.expectEqualStrings("second body: kept", raw_turn[0]);
+
+    parts.clearRetainingCapacity();
+    try t.expect(try appendInitialTemplates(arena, &snapshot, &.{"blocked"}, "", "fictional", &parts, &budget));
+    try t.expectError(error.LoginCommandInPrompt, preparePrompts(arena, &live, "fictional", parts.items, &.{}, 1, true));
+    try t.expectError(error.LoginCommandInPrompt, expandInitialPrompt(&live, arena, "/blocked", "fictional", false));
 }
 
 test "identity stable" {
