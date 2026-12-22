@@ -33,6 +33,7 @@ pub const cases = .{
     .{ "test_local_fullscreen_output_padding_reload_preserves_last_good_and_project_override", reloadCollectedOutputPad },
     .{ "test_local_fullscreen_output_padding_decorates_only_eligible_collected_reports", collectedReportPadding },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
+    .{ "test_posix_fullscreen_editor_padding_reload_changes_only_the_next_owned_composer", reloadOwnedEditorPadding },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
     .{ "test_native_composer_drawn_caret_remains_presentation_only", drawnCaret },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
@@ -459,6 +460,125 @@ fn bomProfileSettings(ctx: *Case) !void {
     try Case.contains(try ctx.read("bom-trusted.jsonl"), content);
     try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
     try std.testing.expectEqualStrings(project, try ctx.read(".pi/settings.json"));
+}
+
+fn reloadOwnedEditorPadding(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const startup = "{\"editorPaddingX\":1}";
+    const capped = "{\"editorPaddingX\":99}";
+    const malformed = "{\"editorPaddingX\":false}";
+    const fractional = "{\"editorPaddingX\":2.9}";
+    const omitted = "{}";
+    const cap_request = "write fictional editor pad cap";
+    const bad_request = "write fictional malformed editor pad";
+    const fraction_request = "write fictional fractional editor pad";
+    const omit_request = "write fictional absent editor pad";
+    const cap_done = "qpad cap write completed";
+    const bad_done = "qpad malformed write completed";
+    const fraction_done = "qpad fraction write completed";
+    const omit_done = "qpad omission write completed";
+    const initial_probe = "qpad-initial-Q";
+    const pending_probe = "qpad-pending-Q";
+    const capped_probe = "qpad-capped-Q";
+    const retained_probe = "qpad-retained-Q";
+    const fraction_probe = "qpad-fraction-Q";
+    const reset_probe = "qpad-reset-Q";
+
+    const Fixture = struct {
+        // Include the actual erase-row boundary; a smaller indentation cannot
+        // be matched as the suffix of a larger one. Probe text is never sent.
+        fn row(comptime cells: usize, comptime probe: []const u8) []const u8 {
+            return "\r\x1b[2K" ++ (" " ** cells) ++ "> " ++ probe;
+        }
+
+        fn writeProfile(c: *Case, request: []const u8, value: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } }},
+                .expect = .{ .streaming = false, .last_contains = request },
+            }, .{}));
+        }
+
+        fn wroteProfile(c: *Case, response: []const u8, value: []const u8, id: []const u8) !Case.Json {
+            const receipt = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{value.len});
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = response,
+                .expect = .{ .streaming = false, .last_contains = receipt, .last_tool_call_id = id, .last_is_error = false },
+            }, .{}));
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    // Keep the existing plain hardware prompt suffix in every readiness
+    // stage. The probe is about indentation, not cursor configuration.
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.write(profile, startup);
+    try ctx.write(project, "{}");
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.writeProfile(ctx, cap_request, capped, "qpad-cap"),
+        try Fixture.wroteProfile(ctx, cap_done, capped, "qpad-cap"),
+        try Fixture.writeProfile(ctx, bad_request, malformed, "qpad-malformed"),
+        try Fixture.wroteProfile(ctx, bad_done, malformed, "qpad-malformed"),
+        try Fixture.writeProfile(ctx, fraction_request, fractional, "qpad-fraction"),
+        try Fixture.wroteProfile(ctx, fraction_done, fractional, "qpad-fraction"),
+        try Fixture.writeProfile(ctx, omit_request, omitted, "qpad-omission"),
+        try Fixture.wroteProfile(ctx, omit_done, omitted, "qpad-omission"),
+    });
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--approve", "--tools", "write" },
+        .timeout_ms = 19000,
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = initial_probe },
+            .{ .wait_for = .{ .saw = Fixture.row(1, initial_probe) }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = cap_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = pending_probe },
+            .{ .wait_for = .{ .saw = Fixture.row(1, pending_probe) }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = capped_probe },
+            .{ .wait_for = .{ .saw = Fixture.row(3, capped_probe) }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = bad_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = retained_probe },
+            .{ .wait_for = .{ .saw = Fixture.row(3, retained_probe) }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = fraction_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = fraction_probe },
+            .{ .wait_for = .{ .saw = Fixture.row(2, fraction_probe) }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = omit_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = reset_probe },
+            .{ .wait_for = .{ .saw = Fixture.row(0, reset_probe) }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+
+    var cursor: usize = 0;
+    for ([_][]const u8{
+        Fixture.row(1, initial_probe), cap_done,                    Fixture.row(1, pending_probe),  "Reloaded:",
+        Fixture.row(3, capped_probe),  bad_done,                    "Reloaded:",                    Fixture.row(3, retained_probe),
+        fraction_done,                 "Reloaded:",                 Fixture.row(2, fraction_probe), omit_done,
+        "Reloaded:",                   Fixture.row(0, reset_probe),
+    }) |expected| {
+        const fresh = output[cursor..];
+        try Case.contains(fresh, expected);
+        cursor += std.mem.indexOf(u8, fresh, expected).? + expected.len;
+    }
+    inline for (.{ .{ 1, initial_probe }, .{ 1, pending_probe }, .{ 3, capped_probe }, .{ 3, retained_probe }, .{ 2, fraction_probe }, .{ 0, reset_probe } }) |phase| {
+        inline for (0..4) |other| {
+            if (other != phase[0]) try Case.absent(output, Fixture.row(other, phase[1]));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, output, "Reloaded:"));
+    try Case.absent(output, "Turn failed:");
+    try Case.absent(output, "Model request cancelled.");
+    try std.testing.expectEqualStrings(omitted, try ctx.read(profile));
+    try std.testing.expectEqualStrings("{}", try ctx.read(project));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn editorPadding(ctx: *Case) !void {

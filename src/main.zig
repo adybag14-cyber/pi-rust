@@ -1170,7 +1170,7 @@ fn start(init: std.process.Init) !void {
         follow_up_review_pending = false;
         var queued_review_entered = false;
         const initial_literal: ?[]const u8 = if (queued_review) |text| text else draft;
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = settings.editor_padding_x, .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = presentation.composerPadding(&settings, local_fullscreen_terminal and screen_open and paste_enabled), .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -1178,7 +1178,8 @@ fn start(init: std.process.Init) !void {
             },
             else => return err,
         };
-        defer gpa.free(input.text);
+        var owned_input_text: ?[]u8 = input.text;
+        defer if (owned_input_text) |text| gpa.free(text);
         switch (input.intent) {
             .submit => {
                 if (queued_review_entered) {
@@ -1190,7 +1191,7 @@ fn start(init: std.process.Init) !void {
             .hold_follow_up => {
                 follow_up_drafts.stage(gpa, input.text, sess.id, sess.tip_id) catch |err| switch (err) {
                     error.FollowUpDraftQueueFull, error.InvalidFollowUpDraft, error.FollowUpDraftContextChanged => {
-                        next_draft = try gpa.dupe(u8, input.text);
+                        retainRefusedFollowUpDraft(&next_draft, &owned_input_text);
                         try tui.render.printLine(io, "Follow-up draft was not queued; it is back in the editor for review.");
                         continue;
                     },
@@ -1991,6 +1992,50 @@ test "startup named prompt templates keep their rendered text without a second l
     try t.expect(try appendInitialTemplates(arena, &snapshot, &.{"blocked"}, "", "fictional", &parts, &budget));
     try t.expectError(error.LoginCommandInPrompt, preparePrompts(arena, &live, "fictional", parts.items, &.{}, 1, true));
     try t.expectError(error.LoginCommandInPrompt, expandInitialPrompt(&live, arena, "/blocked", "fictional", false));
+}
+
+fn retainRefusedFollowUpDraft(next_draft: *?[]u8, input_text: *?[]u8) void {
+    std.debug.assert(next_draft.* == null);
+    next_draft.* = input_text.* orelse unreachable;
+    input_text.* = null;
+}
+
+test "refused foreground follow-up reuses the owned draft without allocating" {
+    const t = std.testing;
+    const sample = "  fictional follow-up\nkeep these bytes  ";
+    var storage: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const a = fixed.allocator();
+    var held: coding.followup_drafts.Queue = .{};
+    defer held.deinit(a);
+    for (0..16) |_| try held.stage(a, "already held", "fictional-owner", "fictional-tip");
+    const latest = held.latestForReview("fictional-owner", "fictional-tip").?;
+
+    const reserve = try a.alloc(u8, storage.len - fixed.end_index - sample.len);
+    defer a.free(reserve);
+    const original = try a.dupe(u8, sample);
+    var input_text: ?[]u8 = original;
+    defer if (input_text) |text| a.free(text);
+    var next_draft: ?[]u8 = null;
+    defer if (next_draft) |draft| a.free(draft);
+
+    try t.expectError(error.FollowUpDraftQueueFull, held.stage(a, original, "fictional-owner", "fictional-tip"));
+    try t.expectError(error.OutOfMemory, a.dupe(u8, original));
+    {
+        retainRefusedFollowUpDraft(&next_draft, &input_text);
+        try t.expect(input_text == null);
+        try t.expectEqual(@as(usize, 16), held.len());
+        try t.expect(held.latestForReview("fictional-owner", "fictional-tip").?.ptr == latest.ptr);
+        const recovered = next_draft.?;
+        next_draft = null;
+        defer a.free(recovered);
+        try t.expect(recovered.ptr == original.ptr);
+        try t.expectEqualStrings(sample, recovered);
+    }
+
+    const reclaimed = try a.alloc(u8, sample.len);
+    defer a.free(reclaimed);
+    try t.expect(reclaimed.ptr == storage[storage.len - sample.len ..].ptr);
 }
 
 test "identity stable" {

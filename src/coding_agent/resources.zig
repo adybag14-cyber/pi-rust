@@ -164,6 +164,26 @@ fn describeCommand(a: Allocator, doc: markdown.Document) ![]const u8 {
     return clipped[0..grapheme.previous(witness, cut)];
 }
 
+// Recognize only unambiguous plain booleans, nulls and canonical decimal
+// integers; the limited Markdown parser does not interpret YAML in general.
+fn unambiguousPlainNonString(scalar: []const u8) bool {
+    if (scalar.len == 0) return false;
+    for ([_][]const u8{ "true", "True", "TRUE", "false", "False", "FALSE", "null", "Null", "NULL", "~" }) |value| {
+        if (eq(scalar, value)) return true;
+    }
+    const digits = if (scalar[0] == '+' or scalar[0] == '-') scalar[1..] else scalar;
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return false;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+fn catalogArgumentHint(doc: markdown.Document, is_skill: bool) ?[]const u8 {
+    const hint = doc.argument_hint orelse return null;
+    if (hint.len > 512) return null;
+    if (!is_skill and !doc.argument_hint_quoted and unambiguousPlainNonString(hint)) return null;
+    return hint;
+}
+
 const Candidate = struct {
     const Payload = union(enum) { skill: skills.Skill, prompt: prompts.PromptTemplate };
 
@@ -188,13 +208,19 @@ const Candidate = struct {
         const content = switch (self.payload) {
             inline else => |item| item.content,
         };
-        const doc = markdown.parse(content);
+        var doc = markdown.parse(content);
+        if (!is_skill and doc.has_description and doc.style == .plain and
+            !doc.description_quoted and unambiguousPlainNonString(doc.description))
+        {
+            doc.description = markdown.firstBodyDescription(doc.body) orelse "";
+            doc.has_description = false;
+        }
         const file = self.path();
         const package = self.source.packageName();
         return .{
             .name = label,
             .description = if (is_skill and !doc.has_description) "" else try describeCommand(a, doc),
-            .argumentHint = if (doc.argument_hint) |hint| if (hint.len <= 512) hint else null else null,
+            .argumentHint = catalogArgumentHint(doc, is_skill),
             .source = if (is_skill) "skill" else "prompt",
             .sourceInfo = .{
                 .path = file,
@@ -881,6 +907,141 @@ test "plain command descriptions keep whole graphemes at the byte cap" {
 
     const literal: markdown.Document = .{ .body = "", .description = accent, .style = .literal };
     try t.expectEqualStrings(try literal.describe(a, command_description_limit), try describeCommand(a, literal));
+}
+
+test "selected prompt descriptions fall back for plain typed values without changing the winner" {
+    const t = std.testing;
+    const body = " \t#\r\n## Owned body title ###\r\nKeep $1.\r\n";
+    const blank_body = " \t#\r\n \r\n";
+    for ([_]struct { field: []const u8, summary: []const u8, blank: bool = false }{
+        .{ .field = "true # typed", .summary = "Owned body title" },
+        .{ .field = "42", .summary = "Owned body title" },
+        .{ .field = "null", .summary = "Owned body title" },
+        .{ .field = "'true' # string", .summary = "true" },
+        .{ .field = "\"42\"", .summary = "42" },
+        .{ .field = ">-\r\n  true", .summary = "true" },
+        .{ .field = "|\r\n  null\r\n  42", .summary = "null\n42" },
+        .{ .field = "true", .summary = "", .blank = true },
+    }) |example| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const chosen_body = if (example.blank) blank_body else body;
+        const content = try std.mem.concat(a, u8, &.{
+            "---\r\ndescription: ", example.field, "\r\nargument-hint: 'true'\r\n---\r\n", chosen_body,
+        });
+        var plan: SelectionPlan = .{};
+        try plan.accept(a, .{
+            .source = .conventional_profile,
+            .payload = .{ .prompt = .{
+                .name = "chosen",
+                .path = "fictional/conventional/chosen.md",
+                .content = "---\ndescription: Lower-ranked description\n---\nWrong body.",
+            } },
+        }, true);
+        try plan.accept(a, .{
+            .source = .configured_profile,
+            .payload = .{ .prompt = .{
+                .name = "chosen",
+                .path = "fictional/configured/chosen.md",
+                .content = content,
+            } },
+        }, true);
+        try plan.accept(a, .{
+            .source = .temporary,
+            .payload = .{ .skill = .{
+                .name = "control",
+                .path = "fictional/control.md",
+                .content = "---\ndescription: true\n---\nSkill body.",
+            } },
+        }, true);
+
+        const selected = try plan.project(a);
+        try t.expectEqual(@as(usize, 2), selected.commands.len);
+        try t.expectEqual(@as(usize, 1), selected.templates.len);
+        try t.expectEqual(@as(usize, 1), selected.found.len);
+        try t.expectEqualStrings("chosen", selected.commands[0].name);
+        try t.expectEqualStrings("fictional/configured/chosen.md", selected.commands[0].sourceInfo.path);
+        try t.expectEqualStrings(example.summary, selected.commands[0].description);
+        try t.expectEqualStrings("true", selected.commands[0].argumentHint.?);
+        try t.expectEqualStrings("skill:control", selected.commands[1].name);
+        try t.expectEqualStrings("true", selected.commands[1].description);
+        try t.expectEqualStrings(content, selected.templates[0].content);
+        try t.expectEqualStrings(chosen_body, markdown.parse(selected.templates[0].content).body);
+        const expanded = try prompts.invoke(a, selected.templates[0], "fictional", "", "", "");
+        try t.expectEqualStrings(if (example.blank) blank_body else " \t#\r\n## Owned body title ###\r\nKeep fictional.\r\n", expanded);
+    }
+}
+
+test "selected prompt hints omit plain typed scalars without changing skill or expansion" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "profile");
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/settings.json", .data = "{\"prompts\":[\"selected.md\"]}" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "work/control.md",
+        .data = "---\nname: control-skill\ndescription: Fixture skill\nargument-hint: true\n---\nSkill body.",
+    });
+    const cwd = try tmp.dir.realPathFileAlloc(io, "work", a);
+    defer a.free(cwd);
+    const profile = try tmp.dir.realPathFileAlloc(io, "profile", a);
+    defer a.free(profile);
+    const path = try std.fs.path.join(a, &.{ profile, "selected.md" });
+    defer a.free(path);
+    const opts: Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional system.",
+        .skill_args = &.{"./control.md"},
+    };
+
+    const body = "Keep $1.\n\n";
+    var long_hint: [513]u8 = undefined;
+    @memset(long_hint[0..], 'x');
+    for ([_]struct { value: []const u8, hint: ?[]const u8 }{
+        .{ .value = "true # plain", .hint = null },
+        .{ .value = "'true' # quoted", .hint = "true" },
+        .{ .value = "false", .hint = null },
+        .{ .value = "-42", .hint = null },
+        .{ .value = "42", .hint = null },
+        .{ .value = "\"42\"", .hint = "42" },
+        .{ .value = "null", .hint = null },
+        .{ .value = "'null'", .hint = "null" },
+        .{ .value = "42 items", .hint = "42 items" },
+        .{ .value = long_hint[0..512], .hint = long_hint[0..512] },
+        .{ .value = &long_hint, .hint = null },
+    }) |example| {
+        const source = try std.fmt.allocPrint(a, "---\ndescription: Selected prompt\nargument-hint: {s}\n---\n" ++ body, .{example.value});
+        defer a.free(source);
+        try tmp.dir.writeFile(io, .{ .sub_path = "profile/selected.md", .data = source });
+        var snapshot = try Snapshot.load(a, io, cwd, profile, opts);
+        defer snapshot.deinit();
+        try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+        try t.expectEqual(@as(usize, 1), snapshot.templates.len);
+        try t.expectEqualStrings("skill:control-skill", snapshot.commands[0].name);
+        try t.expectEqualStrings("true", snapshot.commands[0].argumentHint.?);
+
+        const command = snapshot.commands[1];
+        try t.expectEqualStrings("selected", command.name);
+        try t.expectEqualStrings("Selected prompt", command.description);
+        try t.expectEqualStrings("prompt", command.source);
+        try t.expectEqualStrings("user", command.sourceInfo.scope);
+        try t.expectEqualStrings(path, command.sourceInfo.path);
+        if (example.hint) |expected|
+            try t.expectEqualStrings(expected, command.argumentHint.?)
+        else
+            try t.expect(command.argumentHint == null);
+
+        try t.expectEqualStrings(source, snapshot.templates[0].content);
+        const expanded = (try snapshot.expand(a, "/selected fictional", "model", "mock")).?;
+        defer a.free(expanded);
+        try t.expectEqualStrings("Keep fictional.\n\n", expanded);
+    }
 }
 
 test "explicit kind eligibility never probes outside its literal CWD cohort" {

@@ -176,6 +176,14 @@ fn parseOutputPad(value: Value) ?bool {
     return value.integer == 1;
 }
 
+fn parseEditorPadding(value: Value) ?usize {
+    return switch (value) {
+        .integer => @as(usize, @intCast(std.math.clamp(value.integer, 0, 3))),
+        .float => if (std.math.isFinite(value.float)) @as(usize, @intFromFloat(std.math.clamp(value.float, 0, 3))) else null,
+        else => null,
+    };
+}
+
 fn parseCodeBlockIndent(value: Value) ?CodeIndent {
     if (value != .string) return null;
     return CodeIndent.parse(value.string);
@@ -227,6 +235,8 @@ pub const LocalPresentation = struct {
     // A staged malformed hint holds the previous committed padding.
     output_pad: ?bool = false,
     autocomplete_max_visible: usize = default_autocomplete_limit,
+    // Malformed present padding retains the last committed editor inset.
+    editor_padding_x: ?usize = 0,
     // A present malformed indent leaves the last good decoration in place.
     code_block_indent: ?CodeIndent = CodeIndent.standard,
     // A present malformed exit preference holds the last good owner choice.
@@ -248,6 +258,7 @@ pub const LocalPresentation = struct {
             .output_pad = s.output_pad,
             .autocomplete_max_visible = s.autocomplete_max_visible,
             .code_block_indent = s.markdown_code_indent,
+            .editor_padding_x = s.editor_padding_x,
             .fullscreen_exit_output = s.fullscreen_exit_output,
             .terminal_progress = s.terminal_progress,
             .collapse_changelog = s.collapse_changelog,
@@ -266,6 +277,11 @@ pub const LocalPresentation = struct {
     pub fn autocompleteLimit(self: *const LocalPresentation, startup: *const Settings, local_fullscreen: bool) usize {
         if (!local_fullscreen) return startup.autocomplete_max_visible;
         return startup.project_autocomplete_max_visible orelse self.autocomplete_max_visible;
+    }
+
+    pub fn composerPadding(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) usize {
+        if (!owned_local_fullscreen) return startup.editor_padding_x;
+        return startup.project_editor_padding_x orelse (self.editor_padding_x orelse startup.editor_padding_x);
     }
 
     pub fn codeBlockIndent(self: LocalPresentation, startup_project: ?CodeIndent) CodeIndent {
@@ -297,6 +313,7 @@ pub const LocalPresentation = struct {
         var out = self;
         if (obj.get("collapseChangelog")) |value| out.collapse_changelog = parseCollapseChangelog(value);
         if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
+        if (obj.get("editorPaddingX")) |value| out.editor_padding_x = parseEditorPadding(value);
         if (obj.get("fullscreenExitOutput")) |value| {
             out.fullscreen_exit_output = if (value == .string)
                 std.meta.stringToEnum(FullscreenExitOutput, value.string)
@@ -341,6 +358,7 @@ pub const LocalPresentation = struct {
     pub fn commit(self: *LocalPresentation, staged: LocalPresentation) void {
         const last_good_pad = self.output_pad orelse false;
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
+        const last_good_editor_padding = self.editor_padding_x orelse 0;
         const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
         const last_good_progress = self.terminal_progress orelse default_terminal_progress;
         const last_good_changelog = self.collapse_changelog orelse default_collapse_changelog;
@@ -349,6 +367,7 @@ pub const LocalPresentation = struct {
         if (self.palette_depth == null) self.palette_depth = last_good_depth;
         if (self.output_pad == null) self.output_pad = last_good_pad;
         if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
+        if (self.editor_padding_x == null) self.editor_padding_x = last_good_editor_padding;
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
         if (self.terminal_progress == null) self.terminal_progress = last_good_progress;
         if (self.collapse_changelog == null) self.collapse_changelog = last_good_changelog;
@@ -541,6 +560,7 @@ pub const Settings = struct {
     autocomplete_max_visible: usize = default_autocomplete_limit,
     project_autocomplete_max_visible: ?usize = null,
     editor_padding_x: usize = 0,
+    project_editor_padding_x: ?usize = null,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
     show_hardware_cursor: bool = true,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
@@ -810,11 +830,11 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         s.autocomplete_max_visible = limit;
         if (!profile_deadline) s.project_autocomplete_max_visible = limit;
     }
-    if (obj.get("editorPaddingX")) |value| s.editor_padding_x = switch (value) {
-        .integer => @intCast(std.math.clamp(value.integer, 0, 3)),
-        .float => if (std.math.isFinite(value.float)) @intFromFloat(std.math.clamp(value.float, 0, 3)) else 0,
-        else => 0,
-    };
+    if (obj.get("editorPaddingX")) |value| {
+        const padding = parseEditorPadding(value);
+        s.editor_padding_x = padding orelse 0;
+        if (!profile_deadline) s.project_editor_padding_x = padding;
+    }
     if (obj.get("treeFilterMode")) |v| s.tree_filter = try @import("../tui/picker.zig").Filter.fromConfig(try string(v));
     if (obj.get("enableSkillCommands") orelse blk: {
         const legacy = obj.get("skills") orelse break :blk null;
@@ -1448,6 +1468,61 @@ test "terminal progress is an explicit boolean display preference" {
     try t.expect(!s.terminal_progress);
     try t.expectError(error.InvalidTerminalProgress, layer(t.allocator, &s, "{\"terminal\":{\"showTerminalProgress\":\"true\"}}"));
     try t.expect(!s.terminal_progress);
+}
+
+test "owned composer padding reload keeps a last good inset and the startup project mask" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn staged(raw: []const u8) !LocalPresentation {
+            const doc = try std.json.parseFromSlice(Value, std.testing.allocator, raw, .{});
+            defer doc.deinit();
+            return (LocalPresentation{}).merged(doc.value.object);
+        }
+    };
+
+    var startup = try parse(t.allocator, "{\"editorPaddingX\":1}");
+    defer startup.deinit(t.allocator);
+    try t.expect(startup.project_editor_padding_x == null);
+    var current = LocalPresentation.fromStartup(startup);
+    const next = try Fixture.staged("{\"editorPaddingX\":2.9}");
+    try t.expectEqual(@as(?usize, 2), next.editor_padding_x);
+    try t.expectEqual(@as(usize, 1), current.composerPadding(&startup, true));
+    current.commit(next);
+    try t.expectEqual(@as(usize, 2), current.composerPadding(&startup, true));
+    try t.expectEqual(@as(usize, 1), current.composerPadding(&startup, false));
+    for ([_][]const u8{
+        "{\"editorPaddingX\":\"2\"}",
+        "{\"editorPaddingX\":false}",
+        "{\"editorPaddingX\":null}",
+    }) |malformed| {
+        const refused = try Fixture.staged(malformed);
+        try t.expect(refused.editor_padding_x == null);
+        current.commit(refused);
+        try t.expectEqual(@as(usize, 2), current.composerPadding(&startup, true));
+    }
+    current.commit(try Fixture.staged("{\"editorPaddingX\":99}"));
+    try t.expectEqual(@as(usize, 3), current.composerPadding(&startup, true));
+    current.commit(try Fixture.staged("{\"editorPaddingX\":-2}"));
+    try t.expectEqual(@as(usize, 0), current.composerPadding(&startup, true));
+    current.commit(next);
+    current.commit(try Fixture.staged("{}"));
+    try t.expectEqual(@as(usize, 0), current.composerPadding(&startup, true));
+
+    try layerScoped(t.allocator, &startup, "{\"editorPaddingX\":0}", false);
+    try t.expectEqual(@as(?usize, 0), startup.project_editor_padding_x);
+    current.commit(next);
+    try t.expectEqual(@as(usize, 0), current.composerPadding(&startup, true));
+    try t.expectEqual(@as(usize, 0), current.composerPadding(&startup, false));
+    try layerScoped(t.allocator, &startup, "{\"editorPaddingX\":3}", false);
+    try t.expectEqual(@as(?usize, 3), startup.project_editor_padding_x);
+    current.commit(try Fixture.staged("{}"));
+    try t.expectEqual(@as(usize, 3), current.composerPadding(&startup, true));
+    try layerScoped(t.allocator, &startup, "{\"editorPaddingX\":\"bad\"}", false);
+    try t.expectEqual(@as(usize, 0), startup.editor_padding_x);
+    try t.expect(startup.project_editor_padding_x == null);
+    current.commit(next);
+    try t.expectEqual(@as(usize, 2), current.composerPadding(&startup, true));
+    try t.expectEqual(@as(usize, 0), current.composerPadding(&startup, false));
 }
 
 test "editor padding is normalized to the native zero through three cells" {
