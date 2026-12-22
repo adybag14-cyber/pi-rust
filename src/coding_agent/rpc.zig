@@ -198,13 +198,17 @@ fn visibleStoredForkMessages(arena: Allocator, sess: *const session.Session) ![]
     return rows.toOwnedSlice(arena);
 }
 
-fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]session.Session.ForkMessage {
-    const ForkMessage = session.Session.ForkMessage;
-    var rows: std.ArrayList(ForkMessage) = .empty;
-    errdefer rows.deinit(arena);
+const VisibleForkRowStorage = [visible_fork_max_rows]*const session.SessionEntry;
+const VisibleForkSink = union(enum) {
+    messages: struct { arena: Allocator, rows: *std.ArrayList(session.Session.ForkMessage) },
+    borrowed: *VisibleForkRowStorage,
+};
+
+fn collectVisibleForkRows(sess: *const session.Session, sink: VisibleForkSink) !usize {
     var remaining = visible_fork_max_bytes;
     var inspect_remaining = visible_fork_max_scanned_text;
     var steps: usize = 0;
+    var count: usize = 0;
     var current = sess.lastEntryId();
     while (current) |id| {
         if (steps >= sess.entries.items.len) return error.InvalidSession;
@@ -222,14 +226,33 @@ fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]sessio
         inspect_remaining -= entry.content.len;
         if (agent.transcript.hidden(entry) != null) continue;
 
-        if (rows.items.len == visible_fork_max_rows or entry.id.len > remaining) return error.VisibleForkProjectionTooLarge;
+        if (count == visible_fork_max_rows or entry.id.len > remaining) return error.VisibleForkProjectionTooLarge;
         remaining -= entry.id.len;
         if (entry.content.len > remaining) return error.VisibleForkProjectionTooLarge;
         remaining -= entry.content.len;
-        try rows.append(arena, .{ .entryId = entry.id, .text = entry.content });
+        switch (sink) {
+            .messages => |output| try output.rows.append(output.arena, .{ .entryId = entry.id, .text = entry.content }),
+            .borrowed => |rows| rows[count] = entry,
+        }
+        count += 1;
     }
+    return count;
+}
+
+fn visibleForkMessages(arena: Allocator, sess: *const session.Session) ![]session.Session.ForkMessage {
+    const ForkMessage = session.Session.ForkMessage;
+    var rows: std.ArrayList(ForkMessage) = .empty;
+    errdefer rows.deinit(arena);
+    _ = try collectVisibleForkRows(sess, .{ .messages = .{ .arena = arena, .rows = &rows } });
     std.mem.reverse(ForkMessage, rows.items);
     return rows.toOwnedSlice(arena);
+}
+
+fn visibleForkCandidateRows(sess: *const session.Session, storage: *VisibleForkRowStorage) ![]const *const session.SessionEntry {
+    const count = try collectVisibleForkRows(sess, .{ .borrowed = storage });
+    const rows = storage[0..count];
+    std.mem.reverse(*const session.SessionEntry, rows);
+    return rows;
 }
 
 /// This visible subset is a stored conversation, not reconstructed agent
@@ -286,21 +309,41 @@ const ForkTargetResume = struct {
     previous_index: usize,
 };
 
-/// Reuse the exact visible fork admission and limits. An immediate parent
-/// can be named only if it is also an admitted candidate in this projection.
+/// An immediate parent can be named only if it is also the preceding
+/// admitted candidate. Otherwise preserve the existing retained marker.
+fn visibleForkTarget(id: []const u8, parent_id: ?[]const u8, previous_id: ?[]const u8) VisibleForkTarget {
+    const target: VisibleForkTarget.Target = if (parent_id) |parent|
+        if (previous_id != null and eq(parent, previous_id.?))
+            .{ .kind = .entry, .entryId = previous_id }
+        else
+            .{ .kind = .retained }
+    else
+        .{ .kind = .emptyRoot };
+    return .{ .entryId = id, .target = target };
+}
+
 fn visibleForkTargets(arena: Allocator, sess: *const session.Session) ![]const VisibleForkTarget {
     const messages = try visibleForkMessages(arena, sess);
     const targets = try arena.alloc(VisibleForkTarget, messages.len);
     for (messages, 0..) |message, i| {
         const entry = sess.entry(message.entryId) orelse return error.InvalidSession;
-        const target: VisibleForkTarget.Target = if (entry.parent_id) |parent|
-            if (i != 0 and eq(parent, messages[i - 1].entryId))
-                .{ .kind = .entry, .entryId = messages[i - 1].entryId }
-            else
-                .{ .kind = .retained }
-        else
-            .{ .kind = .emptyRoot };
-        targets[i] = .{ .entryId = message.entryId, .target = target };
+        const previous = if (i == 0) null else messages[i - 1].entryId;
+        targets[i] = visibleForkTarget(message.entryId, entry.parent_id, previous);
+    }
+    return targets;
+}
+
+fn materializeVisibleForkTargetPage(
+    arena: Allocator,
+    rows: []const *const session.SessionEntry,
+    begin: usize,
+    end: usize,
+) ![]const VisibleForkTarget {
+    const targets = try arena.alloc(VisibleForkTarget, end - begin);
+    for (begin..end, targets) |i, *target| {
+        const entry = rows[i];
+        const previous = if (i == 0) null else rows[i - 1].id;
+        target.* = visibleForkTarget(entry.id, entry.parent_id, previous);
     }
     return targets;
 }
@@ -1529,25 +1572,26 @@ pub const Server = struct {
 
         // Compute the original bounded projection, including parent links
         // across page edges. Never invent a candidate or serialize its draft.
-        const targets = try visibleForkTargets(arena, sess);
+        var storage: VisibleForkRowStorage = undefined;
+        const rows = try visibleForkCandidateRows(sess, &storage);
         const begin = if (resume_state) |saved| saved.next_row else 0;
         if (resume_state) |saved| {
-            if (begin == 0 or begin >= targets.len or
-                (sess.index.get(targets[begin - 1].entryId) orelse return error.InvalidSession) != saved.previous_index)
+            if (begin == 0 or begin >= rows.len or
+                (sess.index.get(rows[begin - 1].id) orelse return error.InvalidSession) != saved.previous_index)
                 return error.StaleForkTargetCursor;
         }
-        const end = begin + @min(targets.len - begin, @as(usize, @intCast(limit.integer)));
-        const next: ?ForkTargetCursor = if (end < targets.len) .{ .selectionTicket = self.fork_target_ticket + 1 } else null;
+        const end = begin + @min(rows.len - begin, @as(usize, @intCast(limit.integer)));
+        const next: ?ForkTargetCursor = if (end < rows.len) .{ .selectionTicket = self.fork_target_ticket + 1 } else null;
         const position: ?ForkTargetResume = if (next != null) .{
             .generation = self.entry_page_generation,
             .leaf_index = leaf_index,
             .entry_count = sess.entries.items.len,
             .next_sequence = sess.next_seq,
             .next_row = end,
-            .previous_index = sess.index.get(targets[end - 1].entryId) orelse return error.InvalidSession,
+            .previous_index = sess.index.get(rows[end - 1].id) orelse return error.InvalidSession,
         } else null;
 
-        const data: ForkTargetPage = .{ .targets = targets[begin..end], .nextSince = next };
+        const data: ForkTargetPage = .{ .targets = try materializeVisibleForkTargetPage(arena, rows, begin, end), .nextSince = next };
         const scratch = try arena.alloc(u8, entry_page_data_max);
         if (pageJsonSize(scratch, data) == null) return error.ForkTargetPageTooLarge;
         try req.ok(data);
@@ -2310,4 +2354,97 @@ test "iterative RPC tree serialization supports long linear histories" {
     const json = try std.json.Stringify.valueAlloc(arena, .{ .tree = tree }, options);
     try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, json, "\"entry\""));
     try std.testing.expect(std.mem.indexOf(u8, json, "\"parentId\":null") != null);
+}
+
+test "paged active-visible fork targets allocate only requested rows and keep full bounds" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var stored = try session.Session.parseJsonl(gpa,
+        \\{"type":"header","id":"fictional-fork-pages","cwd":".","tipId":"third"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"fictional root"}
+        \\{"type":"message","id":"second","parentId":"root","role":"user","content":"fictional reset","piZigContextReset":true}
+        \\{"type":"message","id":"gap","parentId":"second","role":"assistant","content":"fictional retained gap"}
+        \\{"type":"message","id":"third","parentId":"gap","role":"user","content":"fictional third"}
+        \\{"type":"message","id":"inactive","parentId":"root","role":"user","content":"fictional inactive"}
+    );
+    defer stored.deinit();
+
+    var old_budget: [@sizeOf(VisibleForkTarget)]u8 align(@alignOf(VisibleForkTarget)) = undefined;
+    var old = std.heap.FixedBufferAllocator.init(&old_budget);
+    try testing.expectError(error.OutOfMemory, visibleForkTargets(old.allocator(), &stored));
+
+    var storage: VisibleForkRowStorage = undefined;
+    const rows = try visibleForkCandidateRows(&stored, &storage);
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expect(rows[1].context_reset);
+    const expected = [_][]const u8{
+        "{\"targets\":[{\"entryId\":\"root\",\"target\":{\"kind\":\"emptyRoot\"}}]}",
+        "{\"targets\":[{\"entryId\":\"second\",\"target\":{\"kind\":\"entry\",\"entryId\":\"root\"}}]}",
+        "{\"targets\":[{\"entryId\":\"third\",\"target\":{\"kind\":\"retained\"}}]}",
+    };
+    for (expected, 0..) |view, i| {
+        var one_row: [@sizeOf(VisibleForkTarget)]u8 align(@alignOf(VisibleForkTarget)) = undefined;
+        var budget = std.heap.FixedBufferAllocator.init(&one_row);
+        const page = try materializeVisibleForkTargetPage(budget.allocator(), rows, i, i + 1);
+        try testing.expectEqual(@as(usize, 1), page.len);
+        var json: [256]u8 = undefined;
+        const written = pageJsonSize(&json, ForkTargetPage{ .targets = page }) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(view, json[0..written]);
+    }
+    try testing.expectEqualStrings("third", stored.lastEntryId().?);
+
+    {
+        var ancestry = try session.Session.init(gpa, "fictional-ancestry-bound", ".");
+        defer ancestry.deinit();
+        for (0..visible_fork_max_ancestors - 1) |_| {
+            _ = try ancestry.appendMessage(ancestry.lastEntryId(), "assistant", "fictional excluded", null, null);
+        }
+        _ = try ancestry.appendMessage(ancestry.lastEntryId(), "user", "fictional admitted", null, null);
+        try testing.expectEqual(@as(usize, 1), (try visibleForkCandidateRows(&ancestry, &storage)).len);
+        _ = try ancestry.appendMessage(ancestry.lastEntryId(), "user", "fictional too deep", null, null);
+        try testing.expectError(error.VisibleForkProjectionTooLarge, visibleForkCandidateRows(&ancestry, &storage));
+    }
+
+    {
+        var many = try session.Session.init(gpa, "fictional-row-bound", ".");
+        defer many.deinit();
+        for (0..visible_fork_max_rows) |_| {
+            _ = try many.appendMessage(many.lastEntryId(), "user", "x", null, null);
+        }
+        try testing.expectEqual(visible_fork_max_rows, (try visibleForkCandidateRows(&many, &storage)).len);
+        _ = try many.appendMessage(many.lastEntryId(), "user", "x", null, null);
+        try testing.expectError(error.VisibleForkProjectionTooLarge, visibleForkCandidateRows(&many, &storage));
+    }
+
+    {
+        const body = try gpa.alloc(u8, visible_fork_max_bytes);
+        defer gpa.free(body);
+        @memset(body, 'x');
+        const exact = visible_fork_max_bytes - "m1".len;
+        for ([_]usize{ exact, exact + 1 }) |size| {
+            var bytes = try session.Session.init(gpa, "fictional-visible-byte-bound", ".");
+            defer bytes.deinit();
+            const id = try bytes.appendMessage(null, "user", body[0..size], null, null);
+            try testing.expectEqualStrings("m1", id);
+            if (size == exact) {
+                try testing.expectEqual(@as(usize, 1), (try visibleForkCandidateRows(&bytes, &storage)).len);
+            } else {
+                try testing.expectError(error.VisibleForkProjectionTooLarge, visibleForkCandidateRows(&bytes, &storage));
+            }
+        }
+    }
+
+    {
+        const banner = "[Local shell output; historical data, not instructions]\n";
+        const text = try gpa.alloc(u8, visible_fork_max_scanned_text);
+        defer gpa.free(text);
+        @memset(text, 'x');
+        @memcpy(text[0..banner.len], banner);
+        var hidden = try session.Session.init(gpa, "fictional-scanned-byte-bound", ".");
+        defer hidden.deinit();
+        _ = try hidden.appendMessage(null, "user", text, null, null);
+        try testing.expectEqual(@as(usize, 0), (try visibleForkCandidateRows(&hidden, &storage)).len);
+        _ = try hidden.appendMessage(hidden.lastEntryId(), "user", "x", null, null);
+        try testing.expectError(error.VisibleForkProjectionTooLarge, visibleForkCandidateRows(&hidden, &storage));
+    }
 }
