@@ -136,28 +136,7 @@ fn parse(body: []const u8) ?Diagram {
             continue;
         }
         if (line[line.len - 1] == ';') line = std.mem.trimEnd(u8, line[0 .. line.len - 1], " \t");
-        if (std.mem.indexOf(u8, line, "-->")) |at| {
-            if (diagram.edge_count == diagram.edges.len) return null;
-            var from = diagram.put(node(line[0..at]) orelse return null) orelse return null;
-            var remaining = line[at + 3 ..];
-            const has_interior_cr = std.mem.indexOfScalar(u8, line, '\r') != null;
-            while (true) {
-                // Admitted labels cannot contain '>', so a new arrow can
-                // only end an operand. Keep legacy CR trimming single-edge only.
-                const next = std.mem.indexOf(u8, remaining, "-->");
-                if (next != null and has_interior_cr) return null;
-                const end = next orelse remaining.len;
-                const to = diagram.put(node(remaining[0..end]) orelse return null) orelse return null;
-                diagram.edges[diagram.edge_count] = .{ .from = from, .to = to };
-                diagram.edge_count += 1;
-                const split = next orelse break;
-                if (diagram.edge_count == diagram.edges.len) return null;
-                from = to;
-                remaining = remaining[split + 3 ..];
-            }
-        } else {
-            _ = diagram.put(node(line) orelse return null) orelse return null;
-        }
+        if (!putBodyLine(&diagram, line)) return null;
     }
     if (diagram.edge_count == 0) return null;
     var connected: [max_nodes]bool = @splat(false);
@@ -167,6 +146,57 @@ fn parse(body: []const u8) ?Diagram {
     }
     for (connected[0..diagram.node_count]) |used| if (!used) return null;
     return diagram;
+}
+
+fn putBodyLine(diagram: *Diagram, line: []const u8) bool {
+    var start: usize = 0;
+    var inside_label = false;
+    const has_interior_cr = std.mem.indexOfScalar(u8, line, '\r') != null;
+    for (line, 0..) |byte, at| {
+        switch (byte) {
+            '[' => {
+                if (inside_label) return false;
+                inside_label = true;
+            },
+            ']' => {
+                if (!inside_label) return false;
+                inside_label = false;
+            },
+            ';' => {
+                if (inside_label) continue;
+                // New separators may not reinterpret a carriage return.
+                if (has_interior_cr or !putStatement(diagram, line[start..at], false)) return false;
+                start = at + 1;
+            },
+            else => {},
+        }
+    }
+    return !inside_label and putStatement(diagram, line[start..], has_interior_cr);
+}
+
+fn putStatement(diagram: *Diagram, line: []const u8, has_interior_cr: bool) bool {
+    if (std.mem.indexOf(u8, line, "-->")) |at| {
+        if (diagram.edge_count == diagram.edges.len) return false;
+        var from = diagram.put(node(line[0..at]) orelse return false) orelse return false;
+        var remaining = line[at + 3 ..];
+        while (true) {
+            // Admitted labels cannot contain '>', so a new arrow can
+            // only end an operand. Keep legacy CR trimming single-edge only.
+            const next = std.mem.indexOf(u8, remaining, "-->");
+            if (next != null and has_interior_cr) return false;
+            const end = next orelse remaining.len;
+            const to = diagram.put(node(remaining[0..end]) orelse return false) orelse return false;
+            diagram.edges[diagram.edge_count] = .{ .from = from, .to = to };
+            diagram.edge_count += 1;
+            const split = next orelse break;
+            if (diagram.edge_count == diagram.edges.len) return false;
+            from = to;
+            remaining = remaining[split + 3 ..];
+        }
+    } else {
+        _ = diagram.put(node(line) orelse return false) orelse return false;
+    }
+    return true;
 }
 
 fn marker(text: []const u8) ?Fence {
@@ -679,6 +709,68 @@ test "collected Mermaid RL advances only past a complete supported fence" {
     var rtl_fallback = std.mem.splitScalar(u8, rtl_incomplete, '\n');
     try t.expect(readBlock(rtl_fallback.next().?, rtl_incomplete, &rtl_fallback) == null);
     try t.expectEqualStrings("flowchart RL", rtl_fallback.next().?);
+}
+
+test "bounded Mermaid separates top-level same-line statements without splitting labels" {
+    const t = std.testing;
+    const header = "~~~mermaid\r\nflowchart LR\r\n%% fixture note; not a clause\r\n";
+    const clauses = "A[Start; here] --> B[Relay]; B --> C[Finish] --> D[Done];\r\n";
+    const close = "~~~\r\nafter";
+    const complete = header ++ clauses ++ close;
+    const projected = "[Start; here] --> [Relay]\n[Relay] --> [Finish]\n[Finish] --> [Done]\n";
+    var lines = std.mem.splitScalar(u8, complete, '\n');
+    const diagram = readBlock(lines.next().?, complete, &lines) orelse return error.NoDiagram;
+    try t.expectEqualStrings("after", lines.next().?);
+    try t.expectEqual(@as(usize, 4), diagram.node_count);
+    try t.expectEqual(@as(usize, 3), diagram.edge_count);
+    for ([_]Edge{ .{ .from = 0, .to = 1 }, .{ .from = 1, .to = 2 }, .{ .from = 2, .to = 3 } }, 0..) |edge, i|
+        try t.expectEqualDeep(edge, diagram.edges[i]);
+    try t.expectEqualStrings("Start; here", diagram.label(diagram.edges[0].from));
+    var storage: [1024]u8 = undefined;
+    var out = Writer.fixed(&storage);
+    try diagram.draw(&out, false);
+    try t.expectEqualStrings(projected, out.buffered());
+
+    const empty_clause = header ++ "A --> B;; B --> C\r\n" ++ close;
+    const annotated = header ++ "A --> B; B -->|annotation| C\r\n" ++ close;
+    const inline_comment = header ++ "A --> B; %% not a full-line comment\r\n" ++ close;
+    const interior_cr = header ++ "A --> B\r; B --> C\r\n" ++ close;
+    const unfinished = header ++ clauses ++ "~~\r\nafter";
+    for ([_][]const u8{ empty_clause, annotated, inline_comment, interior_cr, unfinished }) |literal| {
+        var fallback = std.mem.splitScalar(u8, literal, '\n');
+        try t.expect(readBlock(fallback.next().?, literal, &fallback) == null);
+        try t.expectEqualStrings("flowchart LR\r", fallback.next().?);
+    }
+    for ([_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = complete, .expected = projected ++ "after" },
+        .{ .input = empty_clause, .expected = empty_clause },
+        .{ .input = annotated, .expected = annotated },
+        .{ .input = inline_comment, .expected = inline_comment },
+        .{ .input = interior_cr, .expected = interior_cr },
+        .{ .input = unfinished, .expected = unfinished },
+    }) |fixture| {
+        for (0..fixture.input.len + 1) |cut| {
+            var stream: Stream = .{};
+            out = Writer.fixed(&storage);
+            try stream.push(&out, fixture.input[0..cut], false);
+            try stream.push(&out, fixture.input[cut..], false);
+            try stream.finish(&out, false, true);
+            try t.expectEqualStrings(fixture.expected, out.buffered());
+        }
+    }
+
+    const edge_limit = "flowchart LR\n" ++ ("A --> B;" ** max_edges);
+    const at_edge_limit = parse(edge_limit) orelse return error.NoDiagram;
+    try t.expectEqual(@as(usize, max_edges), at_edge_limit.edge_count);
+    try t.expect(parse(edge_limit ++ "A --> B;") == null);
+
+    out = Writer.fixed(&storage);
+    try out.writeAll("flowchart LR\n");
+    for (1..max_nodes) |i| try out.print("N{d} --> N{d};", .{ i - 1, i });
+    const at_node_limit = parse(out.buffered()) orelse return error.NoDiagram;
+    try t.expectEqual(@as(usize, max_nodes), at_node_limit.node_count);
+    try out.print("N{d} --> Overflow;", .{max_nodes - 1});
+    try t.expect(parse(out.buffered()) == null);
 }
 
 test "streaming Mermaid RL is invariant across every chunk split" {

@@ -2166,7 +2166,7 @@ pub const Store = struct {
             state.path = if (opts.session_id != null) try idPath(gpa, dir, id) else try newSessionPath(gpa, dir, id);
             state.defer_generated_title_only = opts.defer_generated_title_only and opts.session_id == null and
                 opts.source == null and opts.fork_source == null and opts.leaf_id == null and
-                !opts.latest and !opts.require_existing and !opts.project_only;
+                !opts.require_existing and !opts.project_only;
         }
         return state;
     }

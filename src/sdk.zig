@@ -6996,6 +6996,172 @@ test "SDK archive views isolate siblings, copy drafts, reset authority and never
     try std.testing.expectEqualStrings("/quit", forks.messages[1].text);
 }
 
+test "SDK Pi import preserves the old branch on a late Store allocation failure" {
+    const t = std.testing;
+    const a = t.allocator;
+    const archive =
+        \\{"type":"session","id":"fixture-source","version":3,"cwd":"source-fixture-metadata"}
+        \\{"type":"message","id":"import-root","parentId":null,"message":{"role":"user","content":"fictional archive question"}}
+        \\{"type":"message","id":"import-selected","parentId":"import-root","message":{"role":"assistant","content":"selected archive answer"}}
+        \\{"type":"message","id":"import-sibling","parentId":"import-root","message":{"role":"assistant","content":"inactive archive answer"}}
+    ;
+    const view: ArchiveView = .{ .leaf = "import-selected" };
+    const Witness = struct {
+        attempts: usize = 0,
+        changes: usize = 0,
+        last_change: ?NativeSessionChange = null,
+
+        fn unexpectedRequest(raw: *anyopaque) anyerror!ai.ModelResponse {
+            const witness: *@This() = @ptrCast(@alignCast(raw));
+            witness.attempts += 1;
+            return error.UnexpectedImportModelCall;
+        }
+
+        fn refuseCompletion(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            return unexpectedRequest(raw);
+        }
+
+        fn refuseStream(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8, _: @import("ai/sse.zig").Sink) anyerror!ai.ModelResponse {
+            return unexpectedRequest(raw);
+        }
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn committed(raw: ?*anyopaque, change: NativeSessionChange) void {
+            const witness: *@This() = @ptrCast(@alignCast(raw.?));
+            witness.changes += 1;
+            witness.last_change = change;
+        }
+
+        fn options(witness: *@This()) Options {
+            return .{
+                .id = "old-import-owner",
+                .cwd = "local-owner-fixture",
+                .client = .{ .ptr = witness, .completeFn = refuseCompletion, .streamFn = refuseStream },
+                .native_extension = .{
+                    .id = "fixture.import",
+                    .manifest = "{\"id\":\"fixture.import\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-transitions\"]}",
+                    .context = witness,
+                    .receive = lifecycle,
+                    .observe_session = committed,
+                },
+            };
+        }
+
+        fn seed(owner: *AgentSession) !void {
+            const old = &owner.store.session;
+            const origin = try old.appendMessage(null, "user", "original root", null, null);
+            const chosen = try old.appendMessage(origin, "assistant", "selected original", null, null);
+            _ = try old.appendMessage(origin, "assistant", "inactive original", null, null);
+            try old.setTip(chosen);
+        }
+    };
+
+    // Count backing allocations with both resizing paths disabled. The
+    // separate parse count is a lower frontier, not the injected operation.
+    var parse_probe = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const parse_allocs = parsed: {
+        var selected = try agent.Session.parseArchive(parse_probe.allocator(), archive, view);
+        defer selected.deinit();
+        try t.expectEqualStrings("import-selected", selected.lastEntryId().?);
+        break :parsed parse_probe.alloc_index;
+    };
+    try t.expect(parse_allocs != 0 and !parse_probe.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), parse_probe.resize_index);
+    try t.expectEqual(parse_probe.allocated_bytes, parse_probe.freed_bytes);
+
+    var measured = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const import_allocs = counted: {
+        var measured_changes: Witness = .{};
+        var control_owner = try createAgentSession(measured.allocator(), t.io, measured_changes.options());
+        defer control_owner.deinit();
+        try Witness.seed(&control_owner);
+        const start = measured.alloc_index;
+        try control_owner.importJsonl(archive, view);
+        try t.expectEqualStrings("import-selected", control_owner.store.session.lastEntryId().?);
+        try t.expectEqual(@as(usize, 1), measured_changes.changes);
+        try t.expectEqual(@as(?NativeSessionChange, .imported), measured_changes.last_change);
+        try t.expectEqual(@as(usize, 0), measured_changes.attempts);
+        break :counted measured.alloc_index - start;
+    };
+    try t.expect(!measured.has_induced_failure and import_allocs > parse_allocs + 2);
+    try t.expectEqual(@as(usize, 0), measured.resize_index);
+    try t.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+
+    var injected = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    {
+        var seen: Witness = .{};
+        var live = try createAgentSession(injected.allocator(), t.io, seen.options());
+        defer live.deinit();
+        try Witness.seed(&live);
+        const checkpoint = try live.checkpointActiveHistory();
+        var old_history = try live.getEntries(a);
+        defer old_history.deinit();
+        try t.expectEqual(@as(usize, 3), old_history.entries.len);
+        try t.expectEqualStrings(old_history.entries[1].id, old_history.leaf.?);
+        try t.expectEqualStrings("inactive original", old_history.entries[2].content);
+        const old_dirty = live.store.session.dirty;
+        const old_outstanding = injected.allocated_bytes - injected.freed_bytes;
+
+        // A pathless Store's last backing allocation is in its owned fork
+        // candidate, after parsing and before the nonallocating swap/notice.
+        const late_ordinal = injected.alloc_index + import_allocs - 1;
+        {
+            const prior_fail = injected.fail_index;
+            injected.fail_index = late_ordinal;
+            defer injected.fail_index = prior_fail;
+            try t.expectError(error.OutOfMemory, live.importJsonl(archive, view));
+        }
+        try t.expect(injected.has_induced_failure);
+        try t.expectEqual(late_ordinal, injected.alloc_index);
+        try t.expectEqual(old_outstanding, injected.allocated_bytes - injected.freed_bytes);
+        try t.expectEqual(@as(usize, 0), seen.changes);
+        try t.expect(seen.last_change == null);
+        try t.expectEqual(@as(usize, 0), seen.attempts);
+        try t.expect(live.store.path == null and !live.state().running);
+        try t.expectEqual(old_dirty, live.store.session.dirty);
+        try t.expectEqualStrings("local-owner-fixture", live.store.session.cwd);
+
+        var unchanged = try live.getEntries(a);
+        defer unchanged.deinit();
+        try t.expectEqualStrings("old-import-owner", unchanged.session_id);
+        try t.expectEqualStrings(old_history.leaf.?, unchanged.leaf.?);
+        try t.expectEqualDeep(old_history.entries, unchanged.entries);
+        var suffix = try live.getActiveEntriesSinceCheckpoint(a, checkpoint);
+        defer suffix.deinit();
+        try t.expectEqual(@as(usize, 0), suffix.entries.len);
+        try t.expectEqualStrings(old_history.leaf.?, suffix.leaf.?);
+
+        const retry_start = injected.alloc_index;
+        try live.importJsonl(archive, view);
+        try t.expectEqual(import_allocs, injected.alloc_index - retry_start);
+        try t.expectEqual(@as(usize, 1), seen.changes);
+        try t.expectEqual(@as(?NativeSessionChange, .imported), seen.last_change);
+        try t.expectEqual(@as(usize, 0), seen.attempts);
+        try t.expect(live.store.path == null and live.store.session.parent_session == null);
+        try t.expectEqualStrings("local-owner-fixture", live.store.session.cwd);
+
+        var installed = try live.getEntries(a);
+        defer installed.deinit();
+        try t.expect(!std.mem.eql(u8, "old-import-owner", installed.session_id));
+        try t.expect(!std.mem.eql(u8, "fixture-source", installed.session_id));
+        try t.expectEqualStrings("import-selected", installed.leaf.?);
+        try t.expectEqual(@as(usize, 2), installed.entries.len);
+        try t.expectEqualStrings("import-root", installed.entries[0].id);
+        try t.expectEqualStrings("import-selected", installed.entries[1].id);
+        try t.expectEqualStrings("selected archive answer", installed.entries[1].content);
+        if (live.getActiveEntriesSinceCheckpoint(a, checkpoint)) |unexpected| {
+            var owned = unexpected;
+            owned.deinit();
+            return error.ExpectedStaleImportCheckpoint;
+        } else |err| {
+            try t.expect(err == error.StaleActiveHistoryCheckpoint);
+        }
+    }
+    try t.expectEqual(@as(usize, 0), injected.resize_index);
+    try t.expectEqual(injected.allocated_bytes, injected.freed_bytes);
+}
+
 test "SDK lists only its saved project headers and returns an independent snapshot" {
     const t = std.testing;
     const a = t.allocator;

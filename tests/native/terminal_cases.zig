@@ -20,6 +20,7 @@ pub const cases = .{
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_posix_inline_collected_markdown_indent_uses_startup_profile", inlineCollectedMarkdownIndent },
     .{ "test_local_fullscreen_markdown_code_indent_reloads_for_later_collected_replies", reloadMarkdownCodeIndent },
+    .{ "test_posix_streamed_markdown_indent_follows_mermaid_and_keeps_redirected_bytes", streamedMarkdownIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
     .{ "test_posix_native_mermaid_projects_right_to_left_with_ordinary_comments", mermaidDirectionalComments },
@@ -4238,6 +4239,76 @@ fn reloadMarkdownCodeIndent(ctx: *Case) !void {
     try std.testing.expectEqualStrings(changed, try ctx.read(profile));
     try std.testing.expectEqualStrings("{}", try ctx.read(project));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn streamedMarkdownIndent(ctx: *Case) !void {
+    // Complete raw rows are part of this assertion; ConPTY deltas are not.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const profile = "agent/settings.json";
+    const indent = "|stream| ";
+    const configured = "{\"markdown\":{\"codeBlockIndent\":\"" ++ indent ++ "\",\"mermaid\":\"streaming\"}}";
+    const archive = "streamed-code-indent.jsonl";
+    const prompt_text = "show the local split stream fixture";
+    const prose_before = "cfg50 stream before";
+    const first = "cfg50 code alpha";
+    const second = "cfg50 code beta";
+    const middle = "cfg50 plain between";
+    const prose_after = "cfg50 stream finished";
+    const edge = "A[Source] --> B[Result]";
+    const draw = "[Source] --> [Result]";
+
+    // Split the ordinary opener, its first body line, its real closer, and the
+    // Mermaid opener and closer. The short fence is still an ordinary body row.
+    const first_delta = prose_before ++ "\n~~";
+    const second_delta = "~~zig\ncfg50 code ";
+    const third_delta = "alpha\n~~~\n" ++ second ++ "\n~~";
+    const fourth_delta = "~~\n" ++ middle ++ "\n~~~mer";
+    const fifth_delta = "maid\nflowchart LR\n" ++ edge ++ "\n~~";
+    const sixth_delta = "~\n" ++ prose_after;
+    const answer = first_delta ++ second_delta ++ third_delta ++ fourth_delta ++ fifth_delta ++ sixth_delta;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, configured);
+    try ctx.answersValue(.{.{
+        .chunks = &.{ first_delta, second_delta, third_delta, fourth_delta, fifth_delta, sixth_delta },
+        .expect = .{ .streaming = true },
+    }});
+    const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--stream", "--no-tools" },
+        .stages = &.{
+            .{ .keys = prompt_text ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    })));
+    for ([_][]const u8{ "~~~~zig", indent ++ first, indent ++ "~~~", indent ++ second, "~~~~", middle }) |row|
+        try Case.expectLine(output, row);
+
+    // Applying the non-whitespace indent before Mermaid would corrupt its
+    // source header. The displayed edge must instead follow the ordinary code.
+    var cursor: usize = 0;
+    for ([_][]const u8{ prose_before, "~~~~zig", indent ++ first, indent ++ "~~~", indent ++ second, "~~~~", middle, draw, prose_after }) |part| {
+        try Case.contains(output[cursor..], part);
+        cursor += std.mem.indexOf(u8, output[cursor..], part).? + part.len;
+    }
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, indent));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, draw));
+    try Case.absent(output, "flowchart LR");
+    try Case.absent(output, edge);
+    try ctx.expectUsers(archive, &.{prompt_text});
+    const saved_archive = try ctx.read(archive);
+    const journal = try ctx.jsonLines(saved_archive);
+    const replies = try ctx.pick(journal, "role", "assistant");
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    try std.testing.expectEqualStrings(answer, try Case.text(replies[0], "content"));
+
+    const piped = try ctx.pi(&.{ "-i", "--stream", "--no-session", "--no-tools" }, .{ .input = prompt_text ++ "\n/quit\n" });
+    try Case.contains(piped.stdout, answer);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, piped.stdout, answer));
+    try Case.absent(piped.stdout, indent);
+    try Case.absent(piped.stdout, draw);
+    try std.testing.expectEqualStrings(configured, try ctx.read(profile));
+    try std.testing.expectEqualStrings(saved_archive, try ctx.read(archive));
 }
 
 fn themeDepth(ctx: *Case) !void {
