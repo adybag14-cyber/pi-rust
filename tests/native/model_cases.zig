@@ -13,6 +13,7 @@ const not = Case.absent;
 
 pub const cases = .{
     .{ "test_model_explanation_is_order_independent_local_and_not_a_selection", explanation },
+    .{ "test_model_explanation_labels_requested_thinking_separately_from_capability", explainRequestedThinking },
     .{ "test_foreground_model_alias_launch_rejects_unproved_authority_before_credentials", aliasLaunchDenied },
     .{ "test_scoped_model_listing_shows_local_text_limits_without_rewriting_custom_aliases", scopedCapabilityListing },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
@@ -115,6 +116,53 @@ fn explanation(ctx: *Case) !void {
     try expect((try fixture.finish()).len == 0);
     try expect(!(try ctx.exists("sessions")));
     try expect(!(try ctx.exists("agent")));
+}
+
+fn explainRequestedThinking(ctx: *Case) !void {
+    const file = "thinking-reference-fixture.json";
+    const catalogue =
+        \\{"providers":{"display-fixture":{"api":"openai-completions","baseUrl":"https://metadata-source.invalid/v1","models":[{"id":"no-reasoning","reasoning":false}]}}}
+        \\
+    ;
+    try ctx.write(file, catalogue);
+    const base = [_][]const u8{ "--models-file", file, "--offline", "--no-tools", "--no-mcp", "--no-approve" };
+
+    const listing_args = base ++ [_][]const u8{ "--list-models", "--model-search", "list", "--provider", "display-fixture" };
+    const listing = try ctx.pi(&listing_args, .{ .mock = false });
+    try eql("", listing.stderr);
+    var lines = std.mem.tokenizeAny(u8, listing.stdout, "\r\n");
+    var heading = std.mem.tokenizeAny(u8, lines.next() orelse return error.MissingModelHeader, " ");
+    for ([_][]const u8{ "provider", "model", "context", "max-out", "thinking", "images" }) |cell|
+        try eql(cell, heading.next() orelse return error.MissingModelColumn);
+    try expect(heading.next() == null);
+    var row = std.mem.tokenizeAny(u8, lines.next() orelse return error.MissingModelRow, " ");
+    try eql("display-fixture", row.next() orelse return error.MissingModelColumn);
+    try eql("no-reasoning", row.next() orelse return error.MissingModelColumn);
+    _ = row.next() orelse return error.MissingModelColumn;
+    _ = row.next() orelse return error.MissingModelColumn;
+    try eql("no", row.next() orelse return error.MissingModelColumn);
+    _ = row.next() orelse return error.MissingModelColumn;
+    try expect(row.next() == null and lines.next() == null);
+
+    const requested_args = base ++ [_][]const u8{ "--explain-model", "display-fixture/no-reasoning:high" };
+    const requested = try ctx.pi(&requested_args, .{ .mock = false });
+    try eql("", requested.stderr);
+    try eql("Model: display-fixture/no-reasoning\nRequested thinking: high\n", requested.stdout);
+
+    const plain_args = base ++ [_][]const u8{ "--explain-model", "display-fixture/no-reasoning" };
+    const plain = try ctx.pi(&plain_args, .{ .mock = false });
+    try eql("", plain.stderr);
+    try eql("Model: display-fixture/no-reasoning\n", plain.stdout);
+
+    const json_args = requested_args ++ [_][]const u8{ "--mode", "json" };
+    const json = try ctx.pi(&json_args, .{ .mock = false });
+    try eql("", json.stderr);
+    try eql(
+        "{\"status\":\"resolved\",\"model\":{\"provider\":\"display-fixture\",\"id\":\"no-reasoning\"},\"thinkingLevel\":\"high\"}\n",
+        json.stdout,
+    );
+    try eql(catalogue, try ctx.read(file));
+    try expect(!(try ctx.exists("agent")) and !(try ctx.exists("sessions")));
 }
 
 fn scopedCapabilityListing(ctx: *Case) !void {

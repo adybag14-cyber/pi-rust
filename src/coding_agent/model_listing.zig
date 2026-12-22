@@ -156,7 +156,7 @@ pub fn explain(arena: Allocator, io: std.Io, models_in: []const models.Model, te
     }
     if (model) |selected| {
         try render.printLine(io, try std.fmt.allocPrint(arena, "Model: {s}/{s}", .{ selected.provider, selected.id }));
-        if (result.thinking_level) |level| try render.printLine(io, try std.fmt.allocPrint(arena, "Thinking: {s}", .{level}));
+        if (result.thinking_level) |level| try render.printLine(io, try std.fmt.allocPrint(arena, "Requested thinking: {s}", .{level}));
     } else if (candidates.len != 0) {
         try render.printLine(io, "Ambiguous model. Choose a provider:");
         for (candidates) |c| try render.printLine(io, try std.fmt.allocPrint(arena, "  {s}/{s}", .{ c.provider, c.id }));
