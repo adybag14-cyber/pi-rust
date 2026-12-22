@@ -60,11 +60,11 @@ pub const OpenAIClient = struct {
 
     fn completeImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
         const self: *OpenAIClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json, null);
+        return self.request(gpa, messages, tools_json, null, null);
     }
     fn streamImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ai.sse.Sink) anyerror!ai.ModelResponse {
         const self: *OpenAIClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json, sink);
+        return self.request(gpa, messages, tools_json, sink, null);
     }
 
     fn checkedAntLing(self: *const OpenAIClient) !void {
@@ -129,7 +129,14 @@ pub const OpenAIClient = struct {
         };
     }
 
-    fn request(self: *OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ?ai.sse.Sink) !ai.ModelResponse {
+    fn request(
+        self: *OpenAIClient,
+        gpa: std.mem.Allocator,
+        messages: []const ai.ChatMessage,
+        tools_json: []const u8,
+        sink: ?ai.sse.Sink,
+        cli_receipt: ?*CliSettledReceipt,
+    ) !ai.ModelResponse {
         if (self.output_cutoff) |receipt| receipt.reset();
         const wire_sse = try self.wireUsesSse(messages, tools_json, sink != null);
         const options = self.takeRequestOptions(messages, tools_json, wire_sse);
@@ -174,7 +181,7 @@ pub const OpenAIClient = struct {
             const result = try ai.transport.postWithOptions(gpa, self.io, url, payload, &headers, options);
             defer gpa.free(result);
             break :parsed try switch (self.api) {
-                .chat => parseChatResponse(gpa, result, cutoff),
+                .chat => parseChatResponse(gpa, result, cutoff, if (flavor == .standard and cutoff == null) cli_receipt else null),
                 .responses => responses.parseResponse(gpa, result),
             };
         };
@@ -186,6 +193,136 @@ pub const OpenAIClient = struct {
                 return error.ProviderUnexpectedToolCall;
         }
         return output;
+    }
+};
+
+// The application-owned receipt is not part of the published AI namespace.
+// Only the ordinary collected Chat printer can consume it.
+pub const CliSettledReceipt = struct {
+    pub const Layout = struct {
+        const Gap = struct { after: usize, lines: usize };
+        leading: usize = 0,
+        trailing: usize = 0,
+        gaps: [32]Gap = undefined,
+        count: usize = 0,
+    };
+
+    const Identity = struct {
+        address: usize,
+        len: usize,
+
+        fn from(text: []const u8) Identity {
+            return .{ .address = @intFromPtr(text.ptr), .len = text.len };
+        }
+
+        fn matches(self: Identity, text: []const u8) bool {
+            return text.len != 0 and self.len == text.len and self.address == @intFromPtr(text.ptr);
+        }
+    };
+    const Candidate = struct { live: Identity, layout: Layout };
+
+    candidate: ?Candidate = null,
+    seen_assistant: bool = false,
+    terminal: ?Identity = null,
+
+    pub fn clear(self: *CliSettledReceipt) void {
+        self.* = .{};
+    }
+
+    fn decoded(self: *CliSettledReceipt, result: ai.ModelResponse, layout: Layout) void {
+        if (result.content.len == 0 or result.tool_calls.len != 0) return;
+        self.candidate = .{ .live = Identity.from(result.content), .layout = layout };
+    }
+
+    pub fn assistant(self: *CliSettledReceipt, text: []const u8) void {
+        const candidate = self.candidate orelse return;
+        if (self.seen_assistant or !candidate.live.matches(text)) return self.clear();
+        self.seen_assistant = true;
+    }
+
+    pub fn done(self: *CliSettledReceipt, final_text: []const u8) void {
+        const candidate = self.candidate orelse return;
+        if (!self.seen_assistant or self.terminal != null or candidate.live.len != final_text.len) return self.clear();
+        self.terminal = Identity.from(final_text);
+    }
+
+    pub fn take(self: *CliSettledReceipt, final_text: []const u8) ?Layout {
+        defer self.clear();
+        const terminal = self.terminal orelse return null;
+        if (!terminal.matches(final_text)) return null;
+        return self.candidate.?.layout;
+    }
+};
+
+const CliLayoutBuilder = struct {
+    layout: CliSettledReceipt.Layout = .{},
+    pending: usize = 0,
+    extra: usize = 0,
+    valid: bool = true,
+
+    fn add(self: *CliLayoutBuilder, existing_bytes: usize, part: []const u8) void {
+        if (!self.valid) return;
+        if (part.len == 0) {
+            if (self.extra == 128) {
+                self.valid = false;
+                return;
+            }
+            self.extra += 1;
+            self.pending += 1;
+        } else if (self.pending != 0) {
+            if (existing_bytes == 0) {
+                self.layout.leading = self.pending;
+            } else {
+                if (self.layout.count == self.layout.gaps.len) {
+                    self.valid = false;
+                    return;
+                }
+                // Completion already inserts one LF here for the next piece.
+                self.layout.gaps[self.layout.count] = .{ .after = existing_bytes + 1, .lines = self.pending };
+                self.layout.count += 1;
+            }
+            self.pending = 0;
+        }
+    }
+
+    fn finish(self: CliLayoutBuilder) ?CliSettledReceipt.Layout {
+        if (!self.valid or self.extra == 0) return null;
+        var layout = self.layout;
+        layout.trailing = self.pending;
+        return layout;
+    }
+};
+
+pub const CliCollectedClient = struct {
+    source: *OpenAIClient,
+    receipt: *CliSettledReceipt,
+
+    pub fn client(self: *CliCollectedClient, base: ai.ModelClient) ?ai.ModelClient {
+        const stream_fn = base.streamFn orelse return null;
+        if (base.ptr != @as(*anyopaque, @ptrCast(self.source)) or
+            base.completeFn != &OpenAIClient.completeImpl or stream_fn != &OpenAIClient.streamImpl or
+            self.source.api != .chat or self.source.output_cutoff != null or
+            !std.mem.eql(u8, self.source.base_url, ai.providers.defaultBaseUrl(.openai))) return null;
+        return .{ .ptr = self, .completeFn = complete, .streamFn = stream };
+    }
+
+    fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+        const self: *CliCollectedClient = @ptrCast(@alignCast(ptr));
+        self.receipt.clear();
+        errdefer self.receipt.clear();
+        return self.source.request(gpa, messages, tools_json, null, self.receipt);
+    }
+
+    fn stream(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        messages: []const ai.ChatMessage,
+        tools_json: []const u8,
+        sink: ai.sse.Sink,
+    ) anyerror!ai.ModelResponse {
+        const self: *CliCollectedClient = @ptrCast(@alignCast(ptr));
+        self.receipt.clear();
+        return self.source.request(gpa, messages, tools_json, sink, null);
     }
 };
 
@@ -303,10 +440,20 @@ test "native text-only Responses chooses wire SSE independently of collected out
 }
 
 pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !ai.ModelResponse {
-    return parseChatResponse(gpa, response_json, null);
+    return parseChatResponse(gpa, response_json, null, null);
 }
 
-fn parseChatResponse(gpa: std.mem.Allocator, response_json: []const u8, cutoff: ?*ai.wire.ChatOutputCutoff) !ai.ModelResponse {
+pub fn parseCliCollectedResponse(gpa: std.mem.Allocator, response_json: []const u8, receipt: *CliSettledReceipt) !ai.ModelResponse {
+    return parseChatResponse(gpa, response_json, null, receipt);
+}
+
+fn parseChatResponse(
+    gpa: std.mem.Allocator,
+    response_json: []const u8,
+    cutoff: ?*ai.wire.ChatOutputCutoff,
+    cli_receipt: ?*CliSettledReceipt,
+) !ai.ModelResponse {
+    if (cli_receipt) |receipt| receipt.clear();
     try ai.wire.checkJson(gpa, response_json);
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
@@ -322,22 +469,33 @@ fn parseChatResponse(gpa: std.mem.Allocator, response_json: []const u8, cutoff: 
     try ai.wire.checkRole(msg, "assistant");
     var out = ai.wire.Completion{ .gpa = gpa };
     defer out.deinit();
+    var cli_layout: ?CliLayoutBuilder = null;
     if (msg.object.get("content")) |text| switch (text) {
         .null => {},
         .string => try out.addText(text.string),
-        .array => |arr| for (arr.items) |part| {
-            if (part != .object) return error.InvalidResponse;
-            if (part.object.get("type")) |kind| {
-                if (kind != .string) return error.InvalidResponse;
-                if (!std.mem.eql(u8, kind.string, "text") and !std.mem.eql(u8, kind.string, "output_text")) continue;
+        .array => |arr| {
+            if (cli_receipt != null) cli_layout = .{};
+            for (arr.items) |part| {
+                if (part != .object) return error.InvalidResponse;
+                const kind = part.object.get("type");
+                if (kind) |value| {
+                    if (value != .string) return error.InvalidResponse;
+                    if (!std.mem.eql(u8, value.string, "text") and !std.mem.eql(u8, value.string, "output_text")) continue;
+                }
+                const t = part.object.get("text") orelse continue;
+                if (t != .string) return error.InvalidResponse;
+                if (kind == null) {
+                    cli_layout = null;
+                } else if (cli_layout) |*builder| builder.add(out.text.items.len, t.string);
+                try out.addText(t.string);
             }
-            const t = part.object.get("text") orelse continue;
-            if (t != .string) return error.InvalidResponse;
-            try out.addText(t.string);
         },
         else => return error.InvalidResponse,
     };
-    if (msg.object.get("refusal")) |refusal| if (refusal == .string) try out.addText(refusal.string);
+    if (msg.object.get("refusal")) |refusal| {
+        if (refusal != .null) cli_layout = null;
+        if (refusal == .string) try out.addText(refusal.string);
+    }
     if (msg.object.get("tool_calls")) |calls| {
         if (calls != .array and calls != .null) return error.InvalidToolCalls;
         if (calls == .array and calls.array.items.len > 0) {
@@ -356,7 +514,11 @@ fn parseChatResponse(gpa: std.mem.Allocator, response_json: []const u8, cutoff: 
         return err;
     };
     if (msg.object.get("refusal")) |refusal| if (refusal != .null and out.calls.items.len > 0) return error.ProviderStopped;
-    return out.finish(ai.Usage.parse(raw.object.get("usage"), .openai));
+    const result = try out.finish(ai.Usage.parse(raw.object.get("usage"), .openai));
+    if (cli_receipt) |receipt| if (cli_layout) |builder| if (builder.finish()) |layout| {
+        receipt.decoded(result, layout);
+    };
+    return result;
 }
 
 /// Build OpenAI chat/completions JSON body (caller frees).

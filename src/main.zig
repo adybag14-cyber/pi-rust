@@ -984,6 +984,14 @@ fn start(init: std.process.Init) !void {
         for (prompts, 0..) |prompt, i| {
             if (agent_cfg.max_turns == 0) return error.TurnLimit;
             if (i != 0) agent_cfg.input_images = &.{};
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose and
+                !cli.report_output_cutoff and provider == .openai and !responses_api and !has_custom and
+                custom_base == null and cli.models_file == null)
+            {
+                if (openai_storage) |*source| {
+                    return coding.modes.printFinalCollectedChat(gpa, io, cwd, client, source, &store, prompt, &agent_cfg);
+                }
+            }
             var json = coding.modes.JsonEmitter{ .io = io };
             var plain = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
             var result = if (cli.mode == .json)
@@ -1079,7 +1087,7 @@ fn start(init: std.process.Init) !void {
         if (settings.terminal_links_explicit) settings.terminal_links else null,
         environ.get("PI_HYPERLINKS"),
     );
-    const hardware_cursor = tui.capabilities.hardwareCursor(settings.show_hardware_cursor, environ.get("PI_HARDWARE_CURSOR"));
+    const hardware_cursor_override = environ.get("PI_HARDWARE_CURSOR");
     const terminal_clipboard = tui.clipboard.allowed(
         fullscreen,
         environ.get("PI_CLIPBOARD_OSC52"),
@@ -1132,6 +1140,10 @@ fn start(init: std.process.Init) !void {
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
         const autocomplete_limit = presentation.autocompleteLimit(&settings, local_fullscreen_terminal);
+        const hardware_cursor = tui.capabilities.hardwareCursor(
+            presentation.composerHardwareCursor(&settings, local_fullscreen_terminal and screen_open and paste_enabled),
+            hardware_cursor_override,
+        );
         const queued_review = if (follow_up_review_pending and draft == null)
             follow_up_drafts.latestForReview(sess.id, sess.tip_id)
         else

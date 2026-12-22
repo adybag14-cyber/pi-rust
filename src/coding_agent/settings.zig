@@ -196,6 +196,8 @@ pub const LocalPresentation = struct {
     pub const Mermaid = enum { off, final, streaming };
 
     double_escape: Escape = .none,
+    // A malformed owner preference does not replace the last committed choice.
+    show_hardware_cursor: ?bool = true,
     clear_on_shrink: ?bool = null,
     mermaid: Mermaid = .off,
     // A staged malformed hint holds the previous committed padding.
@@ -211,6 +213,7 @@ pub const LocalPresentation = struct {
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
             .double_escape = s.double_escape,
+            .show_hardware_cursor = s.show_hardware_cursor,
             .clear_on_shrink = s.terminal_clear_on_shrink,
             .mermaid = if (s.markdown_mermaid_final) .final else if (s.markdown_mermaid_streaming) .streaming else .off,
             .output_pad = s.output_pad,
@@ -254,9 +257,15 @@ pub const LocalPresentation = struct {
         return self.collapse_changelog orelse startup;
     }
 
+    pub fn composerHardwareCursor(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) bool {
+        if (!owned_local_fullscreen) return startup.show_hardware_cursor;
+        return startup.project_show_hardware_cursor orelse (self.show_hardware_cursor orelse startup.show_hardware_cursor);
+    }
+
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
         var out = self;
         if (obj.get("collapseChangelog")) |value| out.collapse_changelog = parseCollapseChangelog(value);
+        if (obj.get("showHardwareCursor")) |value| out.show_hardware_cursor = if (value == .bool) value.bool else null;
         if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
         if (obj.get("fullscreenExitOutput")) |value| {
             out.fullscreen_exit_output = if (value == .string)
@@ -299,6 +308,7 @@ pub const LocalPresentation = struct {
 
     pub fn commit(self: *LocalPresentation, staged: LocalPresentation) void {
         const last_good_pad = self.output_pad orelse false;
+        const last_good_cursor = self.show_hardware_cursor orelse true;
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
         const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
         const last_good_progress = self.terminal_progress orelse default_terminal_progress;
@@ -309,6 +319,7 @@ pub const LocalPresentation = struct {
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
         if (self.terminal_progress == null) self.terminal_progress = last_good_progress;
         if (self.collapse_changelog == null) self.collapse_changelog = last_good_changelog;
+        if (self.show_hardware_cursor == null) self.show_hardware_cursor = last_good_cursor;
     }
 
     /// Stage the exact owner-selected user profile only. A malformed or
@@ -498,6 +509,7 @@ pub const Settings = struct {
     editor_padding_x: usize = 0,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
     show_hardware_cursor: bool = true,
+    project_show_hardware_cursor: ?bool = null,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
     steering_mode: QueueMode = .@"one-at-a-time",
@@ -686,6 +698,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     if (obj.get("showHardwareCursor")) |value| {
         if (value != .bool) return error.InvalidHardwareCursorSetting;
         s.show_hardware_cursor = value.bool;
+        if (!profile_deadline) s.project_show_hardware_cursor = value.bool;
     }
     if (obj.get("terminal")) |terminal| {
         if (terminal == .object) {
@@ -2051,4 +2064,59 @@ test "profile WebSocket connect budget cannot remove an independent request dead
         try t.expectError(error.ProviderConnectionDeadlineElapsed, profile.websocket_connect.remaining(0));
         try t.expectEqual(@as(?usize, 7900), profile.http_idle_timeout_ms);
     }
+}
+
+test "owned composer hardware cursor reload keeps the last good value and startup overrides" {
+    const t = std.testing;
+    const cursor_capabilities = @import("../tui/capabilities.zig");
+    const Fixture = struct {
+        fn staged(raw: []const u8) !LocalPresentation {
+            const doc = try std.json.parseFromSlice(Value, std.testing.allocator, raw, .{});
+            defer doc.deinit();
+            return (LocalPresentation{}).merged(doc.value.object);
+        }
+    };
+
+    var startup = try parse(t.allocator, "{}");
+    defer startup.deinit(t.allocator);
+    var committed = LocalPresentation.fromStartup(startup);
+    try t.expect(committed.composerHardwareCursor(&startup, true));
+    try t.expect(startup.project_show_hardware_cursor == null);
+    try t.expectError(error.InvalidHardwareCursorSetting, layer(t.allocator, &startup, "{\"showHardwareCursor\":\"false\"}"));
+
+    const off = try Fixture.staged("{\"showHardwareCursor\":false}");
+    try t.expectEqual(@as(?bool, false), off.show_hardware_cursor);
+    try t.expect(committed.composerHardwareCursor(&startup, true));
+    committed.commit(off);
+    try t.expect(!committed.composerHardwareCursor(&startup, true));
+    try t.expect(committed.composerHardwareCursor(&startup, false));
+    for ([_][]const u8{ "null", "0", "\"false\"" }) |invalid| {
+        const raw = try std.fmt.allocPrint(t.allocator, "{{\"showHardwareCursor\":{s}}}", .{invalid});
+        defer t.allocator.free(raw);
+        const refused = try Fixture.staged(raw);
+        try t.expect(refused.show_hardware_cursor == null);
+        committed.commit(refused);
+        try t.expect(!committed.composerHardwareCursor(&startup, true));
+    }
+
+    const on = try Fixture.staged("{\"showHardwareCursor\":true}");
+    for ([_]LocalPresentation{ on, off }) |staged| {
+        committed.commit(staged);
+        const effective = committed.composerHardwareCursor(&startup, true);
+        try t.expectEqual(staged.show_hardware_cursor.?, effective);
+        try t.expect(cursor_capabilities.hardwareCursor(effective, "1"));
+        try t.expect(!cursor_capabilities.hardwareCursor(effective, "0"));
+        try t.expectEqual(effective, cursor_capabilities.hardwareCursor(effective, "auto"));
+    }
+    committed.commit(try Fixture.staged("{}"));
+    try t.expect(committed.composerHardwareCursor(&startup, true));
+
+    try layerScoped(t.allocator, &startup, "{\"showHardwareCursor\":false}", false);
+    try t.expectEqual(@as(?bool, false), startup.project_show_hardware_cursor);
+    try t.expect(!committed.composerHardwareCursor(&startup, true));
+    try t.expect(!committed.composerHardwareCursor(&startup, false));
+    try layerScoped(t.allocator, &startup, "{\"showHardwareCursor\":true}", false);
+    try t.expectEqual(@as(?bool, true), startup.project_show_hardware_cursor);
+    committed.commit(off);
+    try t.expect(committed.composerHardwareCursor(&startup, true));
 }

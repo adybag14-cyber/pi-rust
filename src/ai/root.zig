@@ -10,7 +10,12 @@ pub const wire = @import("wire.zig");
 pub const providers = @import("providers.zig");
 pub const ant_ling = @import("ant_ling.zig");
 pub const responses = @import("responses.zig");
-pub const openai = @import("openai.zig");
+const openai_impl = @import("openai.zig");
+pub const openai = struct {
+    pub const OpenAIClient = openai_impl.OpenAIClient;
+    pub const parseOpenAIResponse = openai_impl.parseOpenAIResponse;
+    pub const buildRequestBody = openai_impl.buildRequestBody;
+};
 pub const anthropic = @import("anthropic.zig");
 pub const google = @import("google.zig");
 pub const mock = @import("mock.zig");

@@ -5,6 +5,7 @@ const agent_loop = @import("../agent/loop.zig");
 const tui_render = @import("../tui/render.zig");
 const notices = @import("notices.zig");
 const Session = @import("../agent/session.zig").Session;
+const openai_impl = @import("../ai/openai.zig");
 
 const Inbox = @import("../agent/inbox.zig").Inbox;
 
@@ -35,6 +36,109 @@ pub fn runVisible(
     errdefer result.deinit(gpa);
     if (emitter.delivery.err) |err| return err;
     return result;
+}
+
+// This private emitter delegates the old delivery path, including its abort.
+// The assistant and done events only match allocations from this invocation.
+const CollectedEmitter = struct {
+    delivery: Delivery = .{},
+    printer: PrintEmitter,
+    receipt: *openai_impl.CliSettledReceipt,
+
+    pub fn onEvent(ctx: ?*anyopaque, event: agent_loop.AgentEvent) void {
+        const self: *CollectedEmitter = @ptrCast(@alignCast(ctx.?));
+        if (self.delivery.err == null) self.printer.render(event) catch |err| self.delivery.failed(err);
+        if (self.delivery.err != null) return self.receipt.clear();
+        switch (event.kind) {
+            .assistant => self.receipt.assistant(event.text),
+            .done => self.receipt.done(event.text),
+            .text_delta, .tool_call, .turn_limit => self.receipt.clear(),
+            else => {},
+        }
+    }
+};
+
+const collected_line_feeds = "\n" ** 128;
+
+fn writeCollectedText(output: anytype, text: []const u8, layout: ?openai_impl.CliSettledReceipt.Layout) !void {
+    const authored = layout orelse return output.line(text);
+    if (authored.count > authored.gaps.len or
+        authored.leading > collected_line_feeds.len or authored.trailing > collected_line_feeds.len) return output.line(text);
+    const gaps = authored.gaps[0..authored.count];
+    var previous: usize = 0;
+    for (gaps) |gap| {
+        if (gap.after <= previous or gap.after >= text.len or text[gap.after - 1] != '\n' or
+            gap.lines == 0 or gap.lines > collected_line_feeds.len) return output.line(text);
+        previous = gap.after;
+    }
+
+    if (authored.leading != 0) try output.blanks(authored.leading);
+    var begin: usize = 0;
+    for (gaps) |gap| {
+        // Keep the original separator in the safe-text call before adding
+        // blank lines. In particular, never split a CR/LF pair.
+        try output.text(text[begin..gap.after]);
+        try output.blanks(gap.lines);
+        begin = gap.after;
+    }
+    try output.line(text[begin..]);
+    if (authored.trailing != 0) try output.blanks(authored.trailing);
+}
+
+const CollectedConsole = struct {
+    io: Io,
+
+    fn text(self: CollectedConsole, bytes: []const u8) !void {
+        try tui_render.writeText(self.io, bytes);
+    }
+
+    fn line(self: CollectedConsole, bytes: []const u8) !void {
+        try tui_render.printLine(self.io, bytes);
+    }
+
+    fn blanks(self: CollectedConsole, count: usize) !void {
+        try tui_render.writeAll(self.io, collected_line_feeds[0..count]);
+    }
+};
+
+fn renderFinalCollected(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: *agent_loop.AgentConfig,
+    receipt: *openai_impl.CliSettledReceipt,
+    output: anytype,
+) !void {
+    defer receipt.clear();
+    std.debug.assert(!config.stream and !config.verbose);
+    var emitter = CollectedEmitter{ .printer = .{ .io = io }, .receipt = receipt };
+    var result = try runVisible(gpa, io, cwd, client, store, prompt, config.*, &emitter);
+    defer result.deinit(gpa);
+    config.max_turns -|= result.turns;
+    if (result.hit_turn_limit) return error.TurnLimit;
+    // runVisible has already checked delivery and runStored saved. Match the
+    // owned final allocation again; a producer-only receipt is insufficient.
+    try writeCollectedText(output, result.final_text, receipt.take(result.final_text));
+}
+
+/// Print only the final collected ordinary text using the already selected
+/// client. The bounded receipt remains private to that same invocation.
+pub fn printFinalCollectedChat(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    source: *openai_impl.OpenAIClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: *agent_loop.AgentConfig,
+) !void {
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var captured = openai_impl.CliCollectedClient{ .source = source, .receipt = &receipt };
+    return renderFinalCollected(gpa, io, cwd, captured.client(client) orelse client, store, prompt, config, &receipt, CollectedConsole{ .io = io });
 }
 
 const Delivery = struct {
@@ -277,4 +381,171 @@ test "parse rpc prompt" {
     try std.testing.expectEqualStrings("1", req.id);
     try std.testing.expectEqualStrings("prompt", req.method);
     try std.testing.expectEqualStrings("hi", req.params_prompt.?);
+}
+
+test "ordinary collected Chat preserves authored empty blocks only after the final saved result" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+    try t.expectEqual(@as(usize, 3), @typeInfo(ai.openai).@"struct".decls.len);
+    try t.expect(ai.openai.OpenAIClient == openai_impl.OpenAIClient);
+    try t.expect(&ai.openai.parseOpenAIResponse == &openai_impl.parseOpenAIResponse);
+    try t.expect(&ai.openai.buildRequestBody == &openai_impl.buildRequestBody);
+    try t.expect(!@hasDecl(ai.openai, "CliSettledReceipt"));
+
+    const Script = struct {
+        frames: []const []const u8,
+        receipt: ?*openai_impl.CliSettledReceipt = null,
+        index: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete, .streamFn = stream };
+        }
+
+        fn complete(ptr: *anyopaque, a: std.mem.Allocator, _: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("[]", tools_json);
+            if (self.index == self.frames.len) return error.TestUnexpectedResult;
+            const frame = self.frames[self.index];
+            self.index += 1;
+            if (self.receipt) |receipt| return openai_impl.parseCliCollectedResponse(a, frame, receipt);
+            return ai.openai.parseOpenAIResponse(a, frame);
+        }
+
+        fn stream(_: *anyopaque, _: std.mem.Allocator, _: []const ai.ChatMessage, _: []const u8, _: ai.sse.Sink) anyerror!ai.ModelResponse {
+            return error.TestUnexpectedResult;
+        }
+
+        fn abortBefore(_: ?*anyopaque) anyerror!void {
+            return error.Aborted;
+        }
+    };
+
+    const CaptureWriter = struct {
+        writer: *Io.Writer,
+
+        fn text(self: @This(), bytes: []const u8) !void {
+            try tui_render.safeText(self.writer, bytes);
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            try self.text(bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(self: @This(), count: usize) !void {
+            try self.writer.writeAll(collected_line_feeds[0..count]);
+        }
+    };
+
+    const earlier =
+        \\{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":"earlier prompt"},{"type":"text","text":""}]}}]}
+    ;
+    const tool =
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":[{"type":"text","text":""},{"type":"text","text":"earlier tool response"}],"tool_calls":[{"id":"fixture-denied","type":"function","function":{"name":"fictional-disabled","arguments":"{}"}}]}}]}
+    ;
+    const settled =
+        \\{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":""},{"type":"text","text":"alpha\u000d"},{"type":"text"},{"type":"reasoning","text":"fictional nonvisible"},{"type":"output_text","text":""},{"type":"output_text","text":"β"},{"type":"text","text":""}]}}]}
+    ;
+    const all_empty =
+        \\{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":""}]}}]}
+    ;
+    const cutoff =
+        \\{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":[{"type":"text","text":""},{"type":"text","text":"incomplete fixture"}]}}]}
+    ;
+    const malformed =
+        \\{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":""},0]}}]}
+    ;
+    const implicit =
+        \\{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":""},{"text":"legacy fixture"}]}}]}
+    ;
+    const refusal =
+        \\{"choices":[{"finish_reason":"stop","message":{"role":"assistant","refusal":"fictional refusal","content":[{"type":"text","text":""},{"type":"text","text":"answer"}]}}]}
+    ;
+    const too_many = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[" ++
+        ("{\"type\":\"text\",\"text\":\"\"}," ** 129) ++
+        "{\"type\":\"text\",\"text\":\"bounded fixture\"}]}}]}";
+
+    var store: Store = .{ .session = try Session.init(gpa, "fictional-print-layout", "."), .dir = "." };
+    defer store.deinit();
+    var cfg: agent_loop.AgentConfig = .{ .tool_filter = .{ .no_tools = true } };
+    var first = Script{ .frames = &.{earlier} };
+    var plain = PrintEmitter{ .io = t.io };
+    var discarded = try runVisible(gpa, t.io, ".", first.client(), &store, "fictional earlier prompt", cfg, &plain);
+    defer discarded.deinit(gpa);
+    cfg.max_turns -|= discarded.turns;
+    try t.expectEqualStrings("earlier prompt", discarded.final_text);
+    try t.expectEqual(@as(usize, 1), first.index);
+
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var final = Script{ .frames = &.{ tool, settled }, .receipt = &receipt };
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const writer = CaptureWriter{ .writer = &out.writer };
+    try renderFinalCollected(gpa, t.io, ".", final.client(), &store, "fictional final prompt", &cfg, &receipt, writer);
+    try t.expectEqualStrings("\nalpha\n\nβ\n\n", out.written());
+    try t.expectEqual(@as(usize, 2), final.index);
+    const history = store.session.entries.items;
+    try t.expectEqual(@as(usize, 6), history.len);
+    try t.expectEqualStrings("earlier tool response", history[3].content);
+    try t.expectEqualStrings("tool disabled: fictional-disabled", history[4].content);
+    try t.expect(history[4].is_error);
+    try t.expectEqualStrings("alpha\r\nβ", history[5].content);
+    try t.expect(receipt.take(history[5].content) == null);
+
+    // A second allocation with the same settled bytes is not this result.
+    var identified = try openai_impl.parseCliCollectedResponse(gpa, settled, &receipt);
+    defer identified.deinit(gpa);
+    receipt.assistant(identified.content);
+    const selected = try gpa.dupe(u8, identified.content);
+    defer gpa.free(selected);
+    receipt.done(selected);
+    try t.expect(receipt.take(identified.content) == null);
+    try t.expect(receipt.take(selected) == null);
+
+    for ([_]struct { frame: []const u8, expected: []const u8 }{
+        .{ .frame = implicit, .expected = "legacy fixture\n" },
+        .{ .frame = refusal, .expected = "answer\nfictional refusal\n" },
+        .{ .frame = too_many, .expected = "bounded fixture\n" },
+    }) |case| {
+        const start = out.written().len;
+        var one = Script{ .frames = &.{case.frame}, .receipt = &receipt };
+        cfg.max_turns = 2;
+        try renderFinalCollected(gpa, t.io, ".", one.client(), &store, "fictional flat fallback", &cfg, &receipt, writer);
+        try t.expectEqualStrings(case.expected, out.written()[start..]);
+    }
+
+    for ([_]struct { frame: []const u8, failure: anyerror }{
+        .{ .frame = all_empty, .failure = error.EmptyResponse },
+        .{ .frame = cutoff, .failure = error.OutputTruncated },
+        .{ .frame = malformed, .failure = error.InvalidResponse },
+    }) |case| {
+        const start = out.written().len;
+        var one = Script{ .frames = &.{case.frame}, .receipt = &receipt };
+        cfg.max_turns = 2;
+        try t.expectError(case.failure, renderFinalCollected(gpa, t.io, ".", one.client(), &store, "fictional refused response", &cfg, &receipt, writer));
+        try t.expectEqual(start, out.written().len);
+    }
+
+    const before_abort = out.written().len;
+    var should_not_enter = Script{ .frames = &.{settled}, .receipt = &receipt };
+    cfg.before_request = Script.abortBefore;
+    try t.expectError(error.Aborted, renderFinalCollected(gpa, t.io, ".", should_not_enter.client(), &store, "fictional aborted request", &cfg, &receipt, writer));
+    try t.expectEqual(@as(usize, 0), should_not_enter.index);
+    try t.expectEqual(before_abort, out.written().len);
+    cfg.before_request = null;
+
+    const before_limit = out.written().len;
+    var only_tool = Script{ .frames = &.{tool}, .receipt = &receipt };
+    cfg.max_turns = 1;
+    try t.expectError(error.TurnLimit, renderFinalCollected(gpa, t.io, ".", only_tool.client(), &store, "fictional limit", &cfg, &receipt, writer));
+    try t.expectEqual(before_limit, out.written().len);
+
+    const before_chunks = out.written().len;
+    var mock = try ai.mock.MockModel.loadFromJson(gpa, "[{\"chunks\":[\"ab\",\"cd\"]}]");
+    defer mock.deinit(gpa);
+    cfg.max_turns = 2;
+    try renderFinalCollected(gpa, t.io, ".", mock.client(), &store, "fictional old mock", &cfg, &receipt, writer);
+    try t.expectEqualStrings("abcd\n", out.written()[before_chunks..]);
 }

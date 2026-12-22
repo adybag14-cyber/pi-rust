@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_local_fullscreen_output_padding_decorates_only_eligible_collected_reports", collectedReportPadding },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
+    .{ "test_posix_fullscreen_hardware_cursor_reload_keeps_the_last_good_owner_value", reloadComposerHardwareCursor },
     .{ "test_native_composer_drawn_caret_remains_presentation_only", drawnCaret },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
@@ -4977,6 +4978,120 @@ fn transcriptScrollbar(ctx: *Case) !void {
         try Case.absent(output, "| assistant: assistant rail fixture");
         try std.testing.expectEqualStrings(source, try ctx.read(archive));
     }
+}
+
+fn reloadComposerHardwareCursor(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const initial = "{\"showHardwareCursor\":true,\"editorPaddingX\":0}";
+    const soft = "{\"showHardwareCursor\":false}";
+    const malformed = "{\"showHardwareCursor\":\"false\"}";
+    const omitted = "{}";
+    const off_request = "write fictional cursor off";
+    const bad_request = "write fictional malformed cursor";
+    const omit_request = "write fictional absent cursor";
+    const off_done = "q40 off profile write finished";
+    const bad_done = "q40 malformed profile write finished";
+    const omit_done = "q40 omission profile write finished";
+    const off_id = "q40-owner-cursor-off";
+    const bad_id = "q40-owner-cursor-malformed";
+    const omit_id = "q40-owner-cursor-omitted";
+    const old_probe = "q40-start-";
+    const pending_probe = "q40-pending-";
+    const soft_probe = "q40-soft-";
+    const retained_probe = "q40-retained-";
+    const reset_probe = "q40-default-";
+    const move_inside = "Z\x1b[D";
+    // One ASCII grapheme under an interior cursor. The same prefix is
+    // present in both modes; only software paints the reverse-video cell.
+    const hardware = "\x1b7Z\x1b8";
+    const software = "\x1b7\x1b[7mZ\x1b[27m\x1b8";
+
+    const Fixture = struct {
+        fn writeProfile(c: *Case, request: []const u8, value: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } }},
+                .expect = .{ .streaming = false, .last_contains = request },
+            }, .{}));
+        }
+
+        fn wroteProfile(c: *Case, response: []const u8, value: []const u8, id: []const u8) !Case.Json {
+            const completion = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{value.len});
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = response,
+                .expect = .{ .streaming = false, .last_contains = completion, .last_tool_call_id = id, .last_is_error = false },
+            }, .{}));
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "auto");
+    try ctx.write(profile, initial);
+    try ctx.write(project, "{}");
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.writeProfile(ctx, off_request, soft, off_id),
+        try Fixture.wroteProfile(ctx, off_done, soft, off_id),
+        try Fixture.writeProfile(ctx, bad_request, malformed, bad_id),
+        try Fixture.wroteProfile(ctx, bad_done, malformed, bad_id),
+        try Fixture.writeProfile(ctx, omit_request, omitted, omit_id),
+        try Fixture.wroteProfile(ctx, omit_done, omitted, omit_id),
+    });
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--approve", "--tools", "write" },
+        .timeout_ms = 19000,
+        .stages = &.{
+            .{ .keys = old_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = old_probe ++ hardware }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = off_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = pending_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = pending_probe ++ hardware }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = soft_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = soft_probe ++ software }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = bad_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = retained_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = retained_probe ++ software }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = omit_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = reset_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = reset_probe ++ hardware }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+
+    // The software mode can paint an ordinary cell while finishing. Check
+    // the opposite tuple only before that stage's verified pre-cancel paint.
+    var ordered_cursor: usize = 0;
+    for ([_]struct { expected: []const u8, opposite: ?[]const u8 = null }{
+        .{ .expected = old_probe ++ hardware, .opposite = old_probe ++ software },
+        .{ .expected = off_done },
+        .{ .expected = pending_probe ++ hardware, .opposite = pending_probe ++ software },
+        .{ .expected = "Reloaded:" },
+        .{ .expected = soft_probe ++ software, .opposite = soft_probe ++ hardware },
+        .{ .expected = bad_done },
+        .{ .expected = "Reloaded:" },
+        .{ .expected = retained_probe ++ software, .opposite = retained_probe ++ hardware },
+        .{ .expected = omit_done },
+        .{ .expected = "Reloaded:" },
+        .{ .expected = reset_probe ++ hardware, .opposite = reset_probe ++ software },
+    }) |phase| {
+        const fresh = output[ordered_cursor..];
+        try Case.contains(fresh, phase.expected);
+        const at = std.mem.indexOf(u8, fresh, phase.expected).?;
+        if (phase.opposite) |opposite| try Case.absent(fresh[0..at], opposite);
+        ordered_cursor += at + phase.expected.len;
+    }
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, "Reloaded:"));
+    try Case.absent(output, "Turn failed:");
+    try Case.absent(output, "Model request cancelled.");
+    try std.testing.expectEqualStrings(omitted, try ctx.read(profile));
+    try std.testing.expectEqualStrings("{}", try ctx.read(project));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn drawnCaret(ctx: *Case) !void {
