@@ -66,7 +66,8 @@ pub const Queue = struct {
     }
 
     pub fn stage(self: *Queue, a: Allocator, text: []const u8, session: []const u8, leaf: ?[]const u8) !void {
-        if (text.len > max_entry_bytes or std.mem.trim(u8, text, " \t\r\n").len == 0 or !draft.validDraft(text))
+        // Match Pi's blank-draft check without normalizing the held text.
+        if (text.len > max_entry_bytes or @import("../agent/command_space.zig").trim(text).len == 0 or !draft.validDraft(text))
             return error.InvalidFollowUpDraft;
         if (self.len() >= max_entries or text.len > max_bytes - self.bytes) return error.FollowUpDraftQueueFull;
         if (self.owner) |owner| if (!owner.matches(session, leaf)) return error.FollowUpDraftContextChanged;
@@ -166,6 +167,121 @@ test "held review only takes the same newest allocation under the same owner" {
     try t.expectEqual(@as(usize, 5), q.bytes);
     try t.expect(q.latestForReview("owned", "tip").?.ptr == older.ptr);
     try t.expectEqualStrings("older", older);
+}
+
+test "delayed idle follow-up refuses Unicode blank without disturbing queued drafts" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Io = std.Io;
+    const Intent = @import("../tui/input.zig").Intent;
+    const Delayed = struct {
+        reader: Io.Reader,
+        chunks: []const []const u8,
+        part: usize = 0,
+        offset: usize = 0,
+        pause_next: bool = false,
+        pauses: usize = 0,
+
+        fn stream(r: *Io.Reader, out: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.part == self.chunks.len) return error.EndOfStream;
+            if (self.pause_next) {
+                self.pause_next = false;
+                self.pauses += 1;
+                return 0;
+            }
+            const chunk = self.chunks[self.part];
+            const count = try out.write(limit.sliceConst(chunk[self.offset..]));
+            self.offset += count;
+            if (self.offset == chunk.len) {
+                self.part += 1;
+                self.offset = 0;
+                self.pause_next = true;
+            }
+            return count;
+        }
+    };
+
+    const blank = "\u{a0}\u{feff}\u{3000}";
+    const older = "older held text";
+    const newest = "\u{a0}newer held text\u{feff}";
+    const session = "fictional-session";
+    const leaf = "fictional-tip";
+    var queue: Queue = .{};
+    defer queue.deinit(a);
+    try queue.stage(a, older, session, leaf);
+    try queue.stage(a, newest, session, leaf);
+    const original_latest = queue.latestForReview(session, leaf).?;
+
+    var storage: [16]u8 = undefined;
+    var delayed: Delayed = .{
+        .reader = .{ .vtable = &.{ .stream = Delayed.stream }, .buffer = &storage, .seek = 0, .end = 0 },
+        .chunks = &.{
+            "\xc2",
+            "\xa0\xef\xbb",
+            "\xbf\xe3\x80",
+            "\x80\x11\x03\x1b[1;",
+            "3A\x1b[20",
+            "0~discarded\r",
+            "\nreview\x1b[2",
+            "01~\x03after\x11",
+        },
+    };
+    var bindings_arena = std.heap.ArenaAllocator.init(a);
+    defer bindings_arena.deinit();
+    const bindings = try @import("../tui/keys.zig").Bindings.parse(
+        bindings_arena.allocator(),
+        "{\"app.message.followUp\":\"ctrl+q\",\"app.message.dequeue\":\"alt+up\"}",
+    );
+    var intent: Intent = .submit;
+    var opts: draft.Options = .{ .history = &.{}, .commands = &.{}, .bindings = bindings, .intent = &intent };
+
+    const rejected = try draft.edit(&delayed.reader, a, null, opts, 256, false);
+    defer a.free(rejected);
+    try t.expectEqual(Intent.hold_follow_up, intent);
+    try t.expectEqualStrings(blank, rejected);
+    try t.expectError(error.InvalidFollowUpDraft, queue.stage(a, rejected, session, leaf));
+    try t.expectEqual(@as(usize, 2), queue.len());
+    try t.expectEqual(older.len + newest.len, queue.bytes);
+    try t.expect(queue.latestForReview(session, leaf).?.ptr == original_latest.ptr);
+
+    // The foreground caller may re-open the declined text exactly as typed.
+    // Discard that review, then use the usual empty-editor recovery gesture.
+    intent = .submit;
+    opts.initial_literal = rejected;
+    const discarded_blank = try draft.edit(&delayed.reader, a, null, opts, 256, false);
+    defer a.free(discarded_blank);
+    try t.expectEqual(Intent.submit, intent);
+    try t.expectEqualStrings("", discarded_blank);
+    opts.initial_literal = null;
+    const recovery = try draft.edit(&delayed.reader, a, null, opts, 256, false);
+    defer a.free(recovery);
+    try t.expectEqual(Intent.restore_follow_up, intent);
+    try t.expectEqualStrings("", recovery);
+
+    intent = .submit;
+    opts.initial_literal = queue.latestForReview(session, leaf).?;
+    const canceled = try draft.edit(&delayed.reader, a, null, opts, 256, false);
+    defer a.free(canceled);
+    try t.expectEqual(Intent.submit, intent);
+    try t.expectEqualStrings("", canceled);
+    try t.expectEqual(@as(usize, 2), queue.len());
+    try t.expect(queue.latestForReview(session, leaf).?.ptr == original_latest.ptr);
+    try t.expectEqualStrings(newest, original_latest);
+
+    opts.initial_literal = null;
+    const next_draft = try draft.edit(&delayed.reader, a, null, opts, 256, false);
+    defer a.free(next_draft);
+    try t.expectEqual(Intent.hold_follow_up, intent);
+    try t.expectEqualStrings("after", next_draft);
+    try queue.stage(a, next_draft, session, leaf);
+    for ([_][]const u8{ older, newest, "after" }) |expected| {
+        const actual = queue.take(a, false).?;
+        defer a.free(actual);
+        try t.expectEqualStrings(expected, actual);
+    }
+    try t.expectEqual(@as(usize, 0), queue.len());
+    try t.expectEqual(@as(usize, 7), delayed.pauses);
 }
 
 test "follow-up draft queue caps count and retained UTF-8 bytes" {
