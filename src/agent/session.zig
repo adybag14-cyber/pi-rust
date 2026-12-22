@@ -113,6 +113,9 @@ pub const SessionEntry = struct {
     parent_id: ?[]const u8,
     role: []const u8,
     content: []const u8,
+    /// In-memory authored text for imported assistant rows whose display also
+    /// contains a synthetic image placeholder. Null uses content; empty is real.
+    projected_assistant_rpc_text: ?[]const u8 = null,
     tool_call_id: ?[]const u8 = null,
     tool_calls_json: ?[]const u8 = null,
     tool_name: ?[]const u8 = null,
@@ -185,6 +188,8 @@ pub const SessionEntry = struct {
         errdefer gpa.free(role);
         const content = try gpa.dupe(u8, self.content);
         errdefer gpa.free(content);
+        const assistant_rpc_text = if (self.projected_assistant_rpc_text) |v| try gpa.dupe(u8, v) else null;
+        errdefer if (assistant_rpc_text) |v| gpa.free(v);
         const tool_call_id = if (self.tool_call_id) |v| try gpa.dupe(u8, v) else null;
         errdefer if (tool_call_id) |v| gpa.free(v);
         const tool_name = if (self.tool_name) |v| try gpa.dupe(u8, v) else null;
@@ -223,6 +228,7 @@ pub const SessionEntry = struct {
             .parent_id = parent_id,
             .role = role,
             .content = content,
+            .projected_assistant_rpc_text = assistant_rpc_text,
             .tool_call_id = tool_call_id,
             .tool_calls_json = if (self.tool_calls_json) |v| try gpa.dupe(u8, v) else null,
         };
@@ -234,6 +240,7 @@ pub const SessionEntry = struct {
         gpa.free(self.role);
         if (self.custom_type) |v| gpa.free(v);
         gpa.free(self.content);
+        if (self.projected_assistant_rpc_text) |v| gpa.free(v);
         if (self.api) |v| gpa.free(v);
         if (self.provider) |v| gpa.free(v);
         if (self.model) |v| gpa.free(v);
@@ -1477,11 +1484,21 @@ pub const Session = struct {
     }
 
     pub fn lastAssistantText(self: *const Session) ?[]const u8 {
+        return self.lastAssistantTextImpl(false);
+    }
+
+    /// The typed RPC contract is authored text, not display placeholders.
+    pub fn lastAssistantRpcText(self: *const Session) ?[]const u8 {
+        return self.lastAssistantTextImpl(true);
+    }
+
+    fn lastAssistantTextImpl(self: *const Session, comptime rpc: bool) ?[]const u8 {
         var current = self.lastEntryId();
         while (current) |id| {
             const e = self.entry(id) orelse return null;
             if (e.stopReason()) |reason| {
-                const text = @import("command_space.zig").trim(e.content);
+                const raw = if (rpc) e.projected_assistant_rpc_text orelse e.content else e.content;
+                const text = @import("command_space.zig").trim(raw);
                 if (text.len > 0) return text;
                 // Do not present an older answer as the answer to a newer
                 // successful turn that contained no visible text.

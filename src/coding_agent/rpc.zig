@@ -246,7 +246,7 @@ const CurrentAssistantText = struct {
 };
 
 fn currentTurnAssistantText(sess: *const session.Session) !CurrentAssistantText {
-    return switch (try agent.transcript.currentTurnAssistantText(sess)) {
+    return switch (try agent.transcript.currentTurnAssistantRpcText(sess)) {
         .complete => |text| .{ .status = .complete, .text = nullable(text) },
         .incomplete => .{},
         .terminalDiagnostic => .{ .status = .terminalDiagnostic },
@@ -1186,7 +1186,7 @@ pub const Server = struct {
                 if (scope != .string or !eq(scope.string, "current-turn")) return error.InvalidAssistantTextScope;
                 return req.ok(try currentTurnAssistantText(sess));
             }
-            return req.ok(.{ .text = nullable(sess.lastAssistantText()) });
+            return req.ok(.{ .text = nullable(sess.lastAssistantRpcText()) });
         }
         if (eq(cmd, "search_sessions")) {
             if (self.store.path == null) return error.PersistenceDisabled;
