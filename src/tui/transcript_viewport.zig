@@ -256,8 +256,21 @@ pub fn writeRow(w: *Io.Writer, original: Original, span: visual.Row, width: usiz
     var storage: [3 * max_columns]u8 = undefined;
     var sanitized = Io.Writer.fixed(&storage);
     writeSanitizedRow(&sanitized, text) catch return w.writeAll(overflow);
-    if (clusters.remainingCells(sanitized.buffered(), width) == null) return w.writeAll(overflow);
-    try w.writeAll(sanitized.buffered());
+    const safe_bytes = sanitized.buffered();
+    if (clusters.remainingCells(safe_bytes, width) != null) return w.writeAll(safe_bytes);
+
+    // Only repairs widened this row. Reserve the existing overflow marker
+    // and retain consecutive complete clusters from the staged safe bytes.
+    var available = width - overflow.len;
+    var end: usize = 0;
+    while (end < safe_bytes.len) {
+        const next = clusters.next(safe_bytes, end);
+        available = clusters.remainingCells(safe_bytes[end..next], available) orelse break;
+        end = next;
+    }
+    if (end == 0 or overflow.len > storage.len - end) return w.writeAll(overflow);
+    @memcpy(storage[end..][0..overflow.len], overflow);
+    try w.writeAll(storage[0 .. end + overflow.len]);
 }
 
 fn writeSanitizedRow(w: *Io.Writer, text: []const u8) !void {
@@ -306,7 +319,7 @@ test "wrapped transcript measures sanitized body rows before admitting a frame" 
     try new_frame.writeAll(prefix);
     try writeRow(&new_frame, excerpt.original, span, width);
     try new_frame.writeAll(final_slot);
-    try t.expectEqualStrings(prefix ++ "..." ++ final_slot, new_frame.buffered());
+    try t.expectEqualStrings(prefix ++ "abcdefghijklm..." ++ final_slot, new_frame.buffered());
     try t.expect(lease.verify(new_frame.buffered(), size) != null);
 
     const fits = Original.bounded("abcdefghijklmn\x7f").?;
@@ -316,6 +329,35 @@ test "wrapped transcript measures sanitized body rows before admitting a frame" 
     try writeRow(&fitting, fits, fitting_span, width);
     try t.expectEqualStrings("abcdefghijklmn\u{fffd}", fitting.buffered());
     try t.expectEqual(@as(?usize, 0), clusters.remainingCells(fitting.buffered(), width));
+
+    const cases = [_]struct { text: []const u8, expected: []const u8, raw_fits: bool = true }{
+        // A scalar-only clip could retain the accent base or part of the joined emoji.
+        .{ .text = "abcdefghijkE\u{301}\x01\x7f", .expected = "abcdefghijk..." },
+        .{ .text = "abcdefgh\u{1f469}\u{200d}\u{1f4bb}\x01\x7f", .expected = "abcdefgh..." },
+        // No prefix can be kept if the first cluster alone consumes the budget.
+        .{ .text = "E" ++ ("\u{301}" ** 7) ++ "\x7f", .expected = "..." },
+        .{ .text = "E" ++ ("\u{301}" ** 8), .expected = "...", .raw_fits = false },
+    };
+    for (cases) |example| {
+        const original = Original.bounded(example.text).?;
+        const row = scroll.page(original, width, 1).?.rows[0];
+        try t.expectEqualStrings(example.text, original.text[row.begin..row.end]);
+        try t.expectEqual(example.raw_fits, clusters.remainingCells(example.text, width) != null);
+        if (example.raw_fits) {
+            fitting = Io.Writer.fixed(&fitting_storage);
+            try writeSanitizedRow(&fitting, example.text);
+            try t.expect(clusters.remainingCells(fitting.buffered(), width) == null);
+        }
+        fitting = Io.Writer.fixed(&fitting_storage);
+        try writeRow(&fitting, original, row, width);
+        try t.expectEqualStrings(example.expected, fitting.buffered());
+    }
+
+    const dots_only = Original.bounded("\x01\x7f").?;
+    const dots_span = scroll.page(dots_only, 2, 1).?.rows[0];
+    fitting = Io.Writer.fixed(&fitting_storage);
+    try writeRow(&fitting, dots_only, dots_span, 2);
+    try t.expectEqualStrings("..", fitting.buffered());
 }
 
 test "active transcript scroll follows original bytes through a resize, not visible row numbers" {
