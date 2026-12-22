@@ -225,7 +225,11 @@ const ArchiveCharges = struct {
         }
         if (self.overflowed) return;
         const after = self.sum + charge.total;
-        if (!std.math.isFinite(after) or charge.total > std.math.floatMax(f64) - self.sum) {
+        // Subtract the larger operand so a tiny receipt cannot round away
+        // in the headroom check when the other operand is near the ceiling.
+        const larger = @max(self.sum, charge.total);
+        const smaller = @min(self.sum, charge.total);
+        if (!std.math.isFinite(after) or smaller > std.math.floatMax(f64) - larger) {
             self.overflowed = true;
             return;
         }
@@ -397,6 +401,54 @@ pub const File = struct {
         }
     }
 };
+
+test "archive charge evidence withholds rounded finite overflow in either order" {
+    const t = std.testing;
+    const ceiling = std.math.floatMax(f64);
+    const Fixture = struct {
+        fn row(comptime amount: []const u8) []const u8 {
+            return "{\"type\":\"message\",\"role\":\"assistant\",\"usage\":{\"input\":1,\"output\":1,\"cost\":{\"input\":" ++ amount ++
+                ",\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":" ++ amount ++ ",\"totalFromProvider\":true}}}";
+        }
+    };
+    const small = Fixture.row("1");
+    const zero = Fixture.row("0");
+    const largest = Fixture.row("1.7976931348623157e308");
+    const half = Fixture.row("8.988465674311579e307");
+    const cases = [_]struct { rows: [2][]const u8, total: ?f64 }{
+        .{ .rows = .{ small, largest }, .total = null },
+        .{ .rows = .{ largest, small }, .total = null },
+        .{ .rows = .{ largest, zero }, .total = ceiling },
+        .{ .rows = .{ zero, largest }, .total = ceiling },
+        .{ .rows = .{ half, half }, .total = ceiling },
+    };
+
+    for (cases) |scenario| {
+        var accounting: File = .{};
+        var evidence: ArchiveEvidenceBuilder = .{ .options = .{ .scope = .whole_file } };
+        for (scenario.rows) |raw| {
+            const parsed = try std.json.parseFromSlice(Value, t.allocator, raw, .{});
+            defer parsed.deinit();
+            try accounting.recordWithEvidence(parsed.value, "message", null, &evidence);
+        }
+
+        const observed = evidence.finish();
+        try t.expectEqual(@as(usize, 2), observed.by_kind.assistant);
+        try t.expectEqual(@as(usize, 2), observed.charges.reported_receipts);
+        try t.expectEqual(@as(usize, 0), observed.charges.estimated_receipts);
+        try t.expectEqual(@as(usize, 0), observed.charges.unknown_receipts);
+        try t.expectEqual(@as(usize, 0), observed.charges.legacy_unclassified_receipts);
+        try t.expectEqual(scenario.total != null, observed.charges.complete);
+        try t.expectEqual(scenario.total, observed.charges.total);
+
+        // The legacy report still rounds these inputs to the finite ceiling.
+        accounting.totals.finish();
+        try t.expectEqual(Basis.reported, accounting.totals.costBasis);
+        try t.expectEqual(@as(usize, 2), accounting.totals.costRecords);
+        try t.expect(accounting.totals.cost == .float);
+        try t.expectEqual(ceiling, accounting.totals.cost.float);
+    }
+}
 
 test "component totals remain conservative on missing values and overflow" {
     var t: Totals = .{};
