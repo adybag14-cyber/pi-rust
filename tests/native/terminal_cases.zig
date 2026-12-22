@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
+    .{ "test_posix_inline_collected_markdown_indent_uses_startup_profile", inlineCollectedMarkdownIndent },
     .{ "test_local_fullscreen_markdown_code_indent_reloads_for_later_collected_replies", reloadMarkdownCodeIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
     .{ "test_explicit_native_mermaid_streaming_projects_only_complete_terminal_fences", mermaidStreaming },
@@ -4097,6 +4098,41 @@ fn markdownIndent(ctx: *Case) !void {
     try Case.contains(plain.stdout, response);
     try Case.absent(plain.stdout, "|>");
     try std.testing.expectEqualStrings(configured, try ctx.read(path));
+}
+
+fn inlineCollectedMarkdownIndent(ctx: *Case) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const profile = "agent/settings.json";
+    const indent = "|inline| ";
+    const configured = "{\"markdown\":{\"codeBlockIndent\":\"" ++ indent ++ "\"}}";
+    const before = "inline fixture prose before";
+    const first = "inline fixture code first";
+    const second = "inline fixture code second";
+    const after = "inline fixture prose complete";
+    const response = before ++ "\n~~~~\n" ++ first ++ "\n" ++ second ++ "\n~~~~\n" ++ after;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, configured);
+    try ctx.answers(&.{response});
+
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        // The POSIX driver supplies fullscreen first; regular is the inline mode.
+        .flags = &.{ "--no-tools", "--tui-mode", "regular" },
+        .stages = &.{
+            .{ .wait_for = .{ .saw = "> " }, .keys = "show the inline fixture\n" },
+            .{ .wait_for = .{ .saw = after }, .keys = "/quit\n" },
+        },
+    }));
+
+    const lf = before ++ "\n~~~~\n" ++ indent ++ first ++ "\n" ++ indent ++ second ++ "\n~~~~\n" ++ after ++ "\n";
+    const crlf = before ++ "\r\n~~~~\r\n" ++ indent ++ first ++ "\r\n" ++ indent ++ second ++ "\r\n~~~~\r\n" ++ after ++ "\r\n";
+    if (std.mem.indexOf(u8, output, crlf) == null) try Case.contains(output, lf);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, indent));
+    try Case.absent(output, "session entries");
+    try Case.absent(output, "\x1b[?1049h");
+    try std.testing.expectEqualStrings(configured, try ctx.read(profile));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn reloadMarkdownCodeIndent(ctx: *Case) !void {

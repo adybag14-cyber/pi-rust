@@ -8296,6 +8296,71 @@ test "Pi projection owns source IDs, last edit IDs and visible message positions
     try t.expectError(error.UnknownEntry, inspectPiProjection(t.allocator, projection_fixture, "no"));
 }
 
+test "SDK selected Pi import owns the edited branch after caller bytes are overwritten" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ImportRequestProbe = struct {
+        fn unexpected(raw: *anyopaque) anyerror!ai.ModelResponse {
+            const attempted: *usize = @ptrCast(@alignCast(raw));
+            attempted.* += 1;
+            return error.UnexpectedArchiveImportRequest;
+        }
+
+        fn rejectCompletion(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            return unexpected(raw);
+        }
+
+        fn rejectStreaming(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8, _: @import("ai/sse.zig").Sink) anyerror!ai.ModelResponse {
+            return unexpected(raw);
+        }
+    };
+    // An empty, in-process mock counts attempted requests even if the caller
+    // would have swallowed its error. It has no model responses or transport.
+    var import_requests: usize = 0;
+    var live = try createAgentSession(a, t.io, .{
+        .client = .{ .ptr = &import_requests, .completeFn = ImportRequestProbe.rejectCompletion, .streamFn = ImportRequestProbe.rejectStreaming },
+        .id = "owned-pi-import",
+    });
+    defer live.deinit();
+    const caller_archive = try a.dupe(u8, projection_fixture);
+    defer a.free(caller_archive);
+
+    // The final raw edit removes j. This copy must use the earlier exact leaf.
+    try live.importJsonl(caller_archive, .{ .leaf = "j" });
+    @memset(caller_archive, 'x');
+
+    var imported_history = try live.getEntries(a);
+    defer imported_history.deinit();
+    try t.expectEqualStrings("j", imported_history.leaf.?);
+    const expected_rows = [_]struct {
+        id: []const u8,
+        parent: ?[]const u8,
+        content: []const u8,
+    }{
+        .{ .id = "g", .parent = null, .content = "[Compaction summary]\nfinal" },
+        .{ .id = "b", .parent = "g", .content = "edited" },
+        .{ .id = "f", .parent = "b", .content = "" },
+        .{ .id = "j", .parent = "f", .content = "" },
+    };
+    // getEntries includes inactive branches, not just the active ancestry.
+    try t.expectEqual(expected_rows.len, imported_history.entries.len);
+    for (imported_history.entries, expected_rows) |owned_entry, expected_row| {
+        try t.expectEqualStrings(expected_row.id, owned_entry.id);
+        try t.expectEqual(expected_row.parent == null, owned_entry.parent_id == null);
+        if (expected_row.parent) |parent_id| try t.expectEqualStrings(parent_id, owned_entry.parent_id.?);
+        try t.expectEqualStrings(expected_row.content, owned_entry.content);
+    }
+    for ([_][]const u8{ "a", "sibling", "c", "d", "e", "h", "i", "k" }) |omitted_id| {
+        try t.expect(live.store.session.entry(omitted_id) == null);
+    }
+    try t.expect(!std.mem.eql(u8, "t", imported_history.session_id));
+    try t.expect(!std.mem.eql(u8, "owned-pi-import", imported_history.session_id));
+    try t.expectEqualStrings(".", live.store.session.cwd);
+    try t.expect(live.store.session.parent_session == null and !live.store.session.foreign_source);
+    try t.expect(live.store.path == null);
+    try t.expectEqual(@as(usize, 0), import_requests);
+}
+
 test "Pi projection reads model changes along the whole branch, even before the kept range" {
     const t = std.testing;
     const data =
