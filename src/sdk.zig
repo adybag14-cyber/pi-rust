@@ -1466,16 +1466,22 @@ pub const History = struct {
             },
             .children => |parent| result: {
                 if (parent) |key| if (session.entry(key) == null) return error.UnknownEntry;
-                var children: std.ArrayList(*const agent.SessionEntry) = .empty;
-                defer children.deinit(gpa);
+                const matches_parent = struct {
+                    fn matches(actual: ?[]const u8, expected: ?[]const u8) bool {
+                        return if (expected) |key| std.mem.eql(u8, actual orelse return false, key) else actual == null;
+                    }
+                }.matches;
+                var count: usize = 0;
                 for (session.entries.items) |*e| {
-                    if (parent) |key| {
-                        if (!std.mem.eql(u8, e.parent_id orelse continue, key)) continue;
-                    } else if (e.parent_id != null) continue;
-                    try children.append(gpa, e);
+                    if (matches_parent(e.parent_id, parent)) count += 1;
                 }
-                const rows = try a.alloc(Entry, children.items.len);
-                for (rows, children.items) |*row, e| row.* = try Entry.from(a, e);
+                const rows = try a.alloc(Entry, count);
+                var next: usize = 0;
+                for (session.entries.items) |*e| {
+                    if (!matches_parent(e.parent_id, parent)) continue;
+                    rows[next] = try Entry.from(a, e);
+                    next += 1;
+                }
                 break :result rows;
             },
         };
@@ -8064,6 +8070,100 @@ test "read tool and in-memory page agree; callbacks receive counts without stori
     try t.expectEqual(4, history.entries.len);
     try t.expectEqualStrings(page.content, history.entries[2].content);
     try t.expect(std.mem.indexOf(u8, page.content, "not-in-context") == null);
+}
+
+test "direct children fit final owned history without a temporary pointer vector" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Reference = struct {
+        fn measure(backing: *std.heap.FixedBufferAllocator, tree: *const agent.Session, selected: []const *const agent.SessionEntry) !usize {
+            var memory = std.heap.ArenaAllocator.init(backing.allocator());
+            defer memory.deinit();
+            const owned = memory.allocator();
+            const rows = try owned.alloc(History.Entry, selected.len);
+            const first_extent = backing.end_index;
+            for (rows, selected) |*row, entry| row.* = try History.Entry.from(owned, entry);
+            _ = try owned.dupe(u8, tree.id);
+            _ = try owned.dupe(u8, tree.name);
+            _ = try copied(owned, tree.lastEntryId());
+            try t.expectEqual(first_extent, backing.end_index);
+            return backing.end_index;
+        }
+    };
+
+    var storage: [4096]u8 align(64) = undefined;
+    var result_backing: std.heap.FixedBufferAllocator = undefined;
+    var result = blk: {
+        var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "kids" });
+        defer live.deinit();
+        const tree = &live.store.session;
+        const root = try tree.appendMessage(null, "user", "root", null, null);
+        const first = try tree.append(.{
+            .id = "",
+            .parent_id = root,
+            .role = "assistant",
+            .content = "x",
+            .continuation = "fictional private continuation",
+        });
+        _ = try tree.appendMessage(null, "user", "other root", null, null);
+        const active = try tree.appendMessage(first, "user", "grandchild", null, null);
+        const second = try tree.appendMessage(root, "assistant", "y", null, null);
+        try tree.setTip(active);
+        try tree.setName("fixed");
+        try tree.setLabel(first, "one", null);
+        try t.expect(tree.entry(first).?.continuation != null and !@hasField(History.Entry, "continuation"));
+
+        var roots = try live.getChildren(a, null);
+        defer roots.deinit();
+        try t.expectEqual(@as(usize, 2), roots.entries.len);
+        try t.expectEqualStrings("m1", roots.entries[0].id);
+        try t.expectEqualStrings("m3", roots.entries[1].id);
+        var empty = try live.getChildren(a, active);
+        defer empty.deinit();
+        try t.expectEqual(@as(usize, 0), empty.entries.len);
+        var no_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.UnknownEntry, live.getChildren(no_allocation.allocator(), "missing"));
+        try t.expect(!no_allocation.has_induced_failure);
+
+        // Calibrate only the final owned rows and footer, in physical order.
+        const selected = [_]*const agent.SessionEntry{ tree.entry(first).?, tree.entry(second).? };
+        var calibration = std.heap.FixedBufferAllocator.init(&storage);
+        const limit = try Reference.measure(&calibration, tree, &selected);
+        {
+            var crowded = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+            const caller = crowded.allocator();
+            var old_children: std.ArrayList(*const agent.SessionEntry) = .empty;
+            defer old_children.deinit(caller);
+            for (selected) |entry| try old_children.append(caller, entry);
+            try t.expect(crowded.end_index > 0);
+            try t.expectError(error.OutOfMemory, Reference.measure(&crowded, tree, old_children.items));
+        }
+
+        result_backing = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+        var owned = try live.getChildren(result_backing.allocator(), root);
+        errdefer owned.deinit();
+        try t.expectEqual(limit, result_backing.end_index);
+        try t.expectEqualStrings(active, live.state().active_leaf.?);
+        try t.expect(live.store.path == null and mock.index == 0);
+        for (owned.entries, selected) |row, origin| {
+            try t.expect(row.id.ptr != origin.id.ptr and row.content.ptr != origin.content.ptr);
+        }
+        break :blk owned;
+    };
+    defer result.deinit();
+    try t.expectEqualStrings("kids", result.session_id);
+    try t.expectEqualStrings("fixed", result.name);
+    try t.expectEqualStrings("m4", result.leaf.?);
+    try t.expectEqual(@as(usize, 2), result.entries.len);
+    try t.expectEqualStrings("m2", result.entries[0].id);
+    try t.expectEqualStrings("m1", result.entries[0].parent_id.?);
+    try t.expectEqualStrings("x", result.entries[0].content);
+    try t.expectEqualStrings("one", result.entries[0].label.?);
+    try t.expectEqualStrings("m5", result.entries[1].id);
+    try t.expectEqualStrings("m1", result.entries[1].parent_id.?);
+    try t.expectEqualStrings("y", result.entries[1].content);
 }
 
 test "embedded entry inspection follows side branches without changing the active leaf" {
