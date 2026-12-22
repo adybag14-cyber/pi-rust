@@ -1904,10 +1904,19 @@ fn listSessionHeaders(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cwd:
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl") or !std.unicode.utf8ValidateSlice(entry.name)) continue;
-        const file = dir.openFile(io, entry.name, .{}) catch continue;
+        const file = dir.openFile(io, entry.name, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
         defer file.close(io);
-        const stat = file.stat(io) catch continue;
-        const n = file.readPositionalAll(io, buf, 0) catch continue;
+        const stat = file.stat(io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        const n = file.readPositionalAll(io, buf, 0) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
         const first = firstArchiveHeader(buf[0..n]) catch continue;
         @import("../ai/wire.zig").checkJson(gpa, first) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -2716,6 +2725,181 @@ test "session fork copies branch" {
     try std.testing.expectEqualStrings("forked", f.id);
     try std.testing.expectEqual(@as(usize, 2), f.entries.items.len);
     try std.testing.expectEqualStrings("hi", f.entries.items[0].content);
+}
+
+test "saved session header scans propagate canceled open stat and read" {
+    const t = std.testing;
+    const Fixture = struct {
+        const Self = @This();
+        const Fault = enum { open, stat, read };
+        const directory = "in-memory-saved-headers";
+        const project = "in-memory-project";
+        const seeds = [_]struct { file_name: []const u8, header: []const u8 }{
+            .{ .file_name = "before.jsonl", .header = "{\"type\":\"header\",\"id\":\"kept-before\",\"cwd\":\"in-memory-project\",\"name\":\"Earlier\"}\n" },
+            .{ .file_name = "fault.jsonl", .header = "{\"type\":\"header\",\"id\":\"fault-row\",\"cwd\":\"in-memory-project\"}\n" },
+            .{ .file_name = "after.jsonl", .header = "{\"type\":\"header\",\"id\":\"kept-after\",\"cwd\":\"in-memory-project\",\"name\":\"Later\"}\n" },
+        };
+
+        fault: Fault,
+        canceled: bool,
+        dir_token: u8 = 0,
+        file_token: u8 = 0,
+        dir_open: bool = false,
+        dir_finished: bool = false,
+        next_seed: usize = 0,
+        opened: ?usize = null,
+        opens: usize = 0,
+        stats: usize = 0,
+        reads: usize = 0,
+        file_closes: usize = 0,
+        dir_closes: usize = 0,
+        invalid_close: bool = false,
+
+        fn owner(userdata: ?*anyopaque) *Self {
+            return @ptrCast(@alignCast(userdata.?));
+        }
+
+        // These tokens are recognized only by the fixture vtable.
+        fn token(marker: *u8, comptime ordinal: comptime_int) Io.Dir.Handle {
+            return switch (@typeInfo(Io.Dir.Handle)) {
+                .pointer => @ptrCast(marker),
+                .int => std.math.maxInt(Io.Dir.Handle) - ordinal,
+                else => @compileError("unsupported directory handle for this fixture"),
+            };
+        }
+
+        fn openDirectory(userdata: ?*anyopaque, _: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const self = owner(userdata);
+            if (self.dir_open or self.dir_closes != 0 or !options.iterate or
+                !std.mem.eql(u8, path, directory)) return error.Unexpected;
+            self.dir_open = true;
+            return .{ .handle = token(&self.dir_token, 1) };
+        }
+
+        fn readDirectory(userdata: ?*anyopaque, reader: *Io.Dir.Reader, out: []Io.Dir.Entry) Io.Dir.Reader.Error!usize {
+            const self = owner(userdata);
+            if (!self.dir_open or self.opened != null or out.len != 1 or
+                reader.dir.handle != token(&self.dir_token, 1)) return error.Unexpected;
+            if (self.next_seed == seeds.len) {
+                self.dir_finished = true;
+                reader.state = .finished;
+                return 0;
+            }
+            const slot = self.next_seed;
+            self.next_seed += 1;
+            reader.state = .reading;
+            out[0] = .{ .name = seeds[slot].file_name, .kind = .file, .inode = @intCast(slot + 1) };
+            return 1;
+        }
+
+        fn closeDirectory(userdata: ?*anyopaque, dirs: []const Io.Dir) void {
+            const self = owner(userdata);
+            if (!self.dir_open or self.opened != null or dirs.len != 1 or
+                dirs[0].handle != token(&self.dir_token, 1)) self.invalid_close = true;
+            self.dir_open = false;
+            self.dir_closes += 1;
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const self = owner(userdata);
+            if (!self.dir_open or self.opened != null or self.next_seed == 0 or options.mode != .read_only or
+                dir.handle != token(&self.dir_token, 1)) return error.Unexpected;
+            const slot = self.next_seed - 1;
+            if (!std.mem.eql(u8, path, seeds[slot].file_name)) return error.Unexpected;
+            self.opens += 1;
+            if (slot == 1 and self.fault == .open) {
+                return if (self.canceled) error.Canceled else error.AccessDenied;
+            }
+            self.opened = slot;
+            return .{ .handle = token(&self.file_token, 2), .flags = .{ .nonblocking = false } };
+        }
+
+        fn statFile(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
+            const self = owner(userdata);
+            const slot = self.opened orelse return error.Unexpected;
+            if (file.handle != token(&self.file_token, 2)) return error.Unexpected;
+            self.stats += 1;
+            if (slot == 1 and self.fault == .stat) {
+                return if (self.canceled) error.Canceled else error.AccessDenied;
+            }
+            return .{
+                .inode = @intCast(slot + 1),
+                .nlink = 1,
+                .size = @intCast(seeds[slot].header.len),
+                .permissions = Io.File.Permissions.default_file,
+                .kind = .file,
+                .atime = null,
+                .mtime = .{ .nanoseconds = @intCast(slot + 1) },
+                .ctime = Io.Timestamp.zero,
+                .block_size = 1,
+            };
+        }
+
+        fn readFile(userdata: ?*anyopaque, file: Io.File, buffers: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+            const self = owner(userdata);
+            const slot = self.opened orelse return error.Unexpected;
+            if (file.handle != token(&self.file_token, 2) or buffers.len != 1) return error.Unexpected;
+            const header = seeds[slot].header;
+            self.reads += 1;
+            if (offset == header.len) return 0;
+            if (offset != 0 or buffers[0].len < header.len) return error.Unexpected;
+            if (slot == 1 and self.fault == .read) {
+                return if (self.canceled) error.Canceled else error.AccessDenied;
+            }
+            @memcpy(buffers[0][0..header.len], header);
+            return header.len;
+        }
+
+        fn closeFile(userdata: ?*anyopaque, files: []const Io.File) void {
+            const self = owner(userdata);
+            if (self.opened == null or files.len != 1 or
+                files[0].handle != token(&self.file_token, 2)) self.invalid_close = true;
+            self.opened = null;
+            self.file_closes += 1;
+        }
+    };
+
+    var table = Io.failing.vtable.*;
+    table.dirOpenDir = Fixture.openDirectory;
+    table.dirRead = Fixture.readDirectory;
+    table.dirClose = Fixture.closeDirectory;
+    table.dirOpenFile = Fixture.openFile;
+    table.fileStat = Fixture.statFile;
+    table.fileReadPositional = Fixture.readFile;
+    table.fileClose = Fixture.closeFile;
+
+    for ([_]Fixture.Fault{ .open, .stat, .read }) |fault| {
+        for ([_]bool{ true, false }) |canceled| {
+            var fixture: Fixture = .{ .fault = fault, .canceled = canceled };
+            const io: Io = .{ .userdata = &fixture, .vtable = &table };
+            const result = listSessionsForCwd(t.allocator, io, Fixture.directory, Fixture.project);
+            if (result) |rows| {
+                defer freeSessions(t.allocator, rows);
+                try t.expect(!canceled);
+                try t.expectEqual(@as(usize, 2), rows.len);
+                try t.expectEqualStrings("kept-after", rows[0].id);
+                try t.expectEqualStrings("Later", rows[0].name);
+                try t.expectEqualStrings("kept-before", rows[1].id);
+                try t.expectEqualStrings("Earlier", rows[1].name);
+            } else |err| {
+                if (!canceled) return err;
+                try t.expect(err == error.Canceled);
+            }
+
+            // Cancellation stops after a real eligible row, with no partial result.
+            // Ordinary file errors still skip only the failed row and finish the scan.
+            const good: usize = if (canceled) 1 else 2;
+            const opened = good + @as(usize, if (fault == .open) 0 else 1);
+            try t.expectEqual(!canceled, fixture.dir_finished);
+            try t.expectEqual(good + 1, fixture.next_seed);
+            try t.expectEqual(good + 1, fixture.opens);
+            try t.expectEqual(opened, fixture.stats);
+            try t.expectEqual(good * 2 + @as(usize, if (fault == .read) 1 else 0), fixture.reads);
+            try t.expectEqual(opened, fixture.file_closes);
+            try t.expectEqual(@as(usize, 1), fixture.dir_closes);
+            try t.expect(!fixture.dir_open and fixture.opened == null and !fixture.invalid_close);
+        }
+    }
 }
 
 test "listSessions and mostRecentSessionPath" {
