@@ -58,6 +58,37 @@ fn measure(text: []const u8) !usize {
     return n;
 }
 
+fn exactProviderBefore(choices: []const models.Choice, left: search.Hit, right: search.Hit) bool {
+    const x = choices[left.index].model.provider;
+    const y = choices[right.index].model.provider;
+    // Within one ASCII-folded block, give lowercase spellings the local tie.
+    const spelling = std.mem.order(u8, x, y);
+    if (spelling != .eq) return spelling == .gt;
+    return left.order < right.order;
+}
+
+fn groupTableProviders(choices: []const models.Choice, hits: []search.Hit) void {
+    // Search has already sorted folded providers, then rank and ID. Keep the
+    // exact provider labels contiguous without changing their internal order.
+    var start: usize = 0;
+    while (start < hits.len) {
+        const provider = choices[hits[start].index].model.provider;
+        var end = start + 1;
+        var mixed = false;
+        while (end < hits.len) : (end += 1) {
+            const next_provider = choices[hits[end].index].model.provider;
+            if (!std.ascii.eqlIgnoreCase(provider, next_provider)) break;
+            mixed = mixed or !std.mem.eql(u8, provider, next_provider);
+        }
+        if (mixed) {
+            const block = hits[start..end];
+            for (block, 0..) |*hit, order| hit.order = order;
+            std.mem.sortUnstable(search.Hit, block, choices, exactProviderBefore);
+        }
+        start = end;
+    }
+}
+
 fn table(arena: Allocator, io: std.Io, choices: []const models.Choice, hits: []const search.Hit) !void {
     const rows = try arena.alloc(Row, hits.len + 1);
     rows[0] = header;
@@ -96,6 +127,7 @@ pub fn show(arena: Allocator, io: std.Io, choices: []const models.Choice, style:
     } else if (hits.len == 0) {
         try render.printLine(io, "No matching models.");
     } else if (style == .list) {
+        groupTableProviders(choices, hits);
         try table(arena, io, choices, hits);
     } else {
         for (hits) |hit| try render.printLine(io, try selectorLabel(arena, items[hit.index], false));

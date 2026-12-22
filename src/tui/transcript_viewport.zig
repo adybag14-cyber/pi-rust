@@ -247,7 +247,20 @@ pub const Scroll = struct {
 /// that does not fit the already reserved terminal cells.
 pub fn writeRow(w: *Io.Writer, original: Original, span: visual.Row, width: usize) !void {
     const text = original.text[span.begin..span.end];
-    if (clusters.remainingCells(text, width) == null) return w.writeAll("..."[0..@min(width, 3)]);
+    const overflow = "..."[0..@min(width, 3)];
+    if (clusters.remainingCells(text, width) == null) return w.writeAll(overflow);
+
+    // A repaired ASCII byte can cost two cells instead of one. Stage the
+    // exact safe row (at most three bytes per admitted source cell) so an
+    // over-wide replacement cannot make the entire frame fail verification.
+    var storage: [3 * max_columns]u8 = undefined;
+    var sanitized = Io.Writer.fixed(&storage);
+    writeSanitizedRow(&sanitized, text) catch return w.writeAll(overflow);
+    if (clusters.remainingCells(sanitized.buffered(), width) == null) return w.writeAll(overflow);
+    try w.writeAll(sanitized.buffered());
+}
+
+fn writeSanitizedRow(w: *Io.Writer, text: []const u8) !void {
     var start: usize = 0;
     for (text, 0..) |byte, i| {
         if (byte != '\t') continue;
@@ -256,6 +269,53 @@ pub fn writeRow(w: *Io.Writer, original: Original, span: visual.Row, width: usiz
         start = i + 1;
     }
     try render.safeText(w, text[start..]);
+}
+
+test "wrapped transcript measures sanitized body rows before admitting a frame" {
+    const t = std.testing;
+    const size: Geometry = .{ .columns = 20, .rows = 9 };
+    const layout = Layout.fit(size, 9);
+    const width = Layout.textWidth(size);
+    try t.expectEqual(@as(usize, 3), layout.list);
+    try t.expectEqual(@as(usize, 2), layout.body);
+    try t.expectEqual(@as(usize, 16), width);
+
+    const raw = "abcdefghijklmn\x01\x7f";
+    const originals = [_][]const u8{raw};
+    const scroll: Scroll = .{ .selected = 0 };
+    const footprint: Footprint = .{};
+    const lease = footprint.plan(size, layout, &originals, 0, scroll, 1, 0, false, "").frame;
+    const excerpt = lease.excerpt.?;
+    const span = excerpt.page.rows[0];
+    try t.expectEqualStrings(raw, excerpt.original.text[span.begin..span.end]);
+    try t.expectEqual(@as(?usize, 0), clusters.remainingCells(raw, width));
+
+    const prefix = clear_row ++ "title\n" ++ clear_row ++ "> user: sample\n" ++ clear_row ++ "\n" ++
+        clear_row ++ "\n" ++ clear_row ++ "Excerpt\n" ++ clear_row ++ "  ";
+    const final_slot = "\n" ++ clear_row ++ "  ";
+    var old_storage: [256]u8 = undefined;
+    var old_frame = Io.Writer.fixed(&old_storage);
+    try old_frame.writeAll(prefix);
+    try writeSanitizedRow(&old_frame, raw);
+    try old_frame.writeAll(final_slot);
+    try t.expectEqualStrings(prefix ++ "abcdefghijklmn\u{fffd}\u{fffd}" ++ final_slot, old_frame.buffered());
+    try t.expect(lease.verify(old_frame.buffered(), size) == null);
+
+    var new_storage: [256]u8 = undefined;
+    var new_frame = Io.Writer.fixed(&new_storage);
+    try new_frame.writeAll(prefix);
+    try writeRow(&new_frame, excerpt.original, span, width);
+    try new_frame.writeAll(final_slot);
+    try t.expectEqualStrings(prefix ++ "..." ++ final_slot, new_frame.buffered());
+    try t.expect(lease.verify(new_frame.buffered(), size) != null);
+
+    const fits = Original.bounded("abcdefghijklmn\x7f").?;
+    const fitting_span = scroll.page(fits, width, 1).?.rows[0];
+    var fitting_storage: [32]u8 = undefined;
+    var fitting = Io.Writer.fixed(&fitting_storage);
+    try writeRow(&fitting, fits, fitting_span, width);
+    try t.expectEqualStrings("abcdefghijklmn\u{fffd}", fitting.buffered());
+    try t.expectEqual(@as(?usize, 0), clusters.remainingCells(fitting.buffered(), width));
 }
 
 test "active transcript scroll follows original bytes through a resize, not visible row numbers" {

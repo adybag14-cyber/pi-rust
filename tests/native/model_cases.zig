@@ -16,6 +16,7 @@ pub const cases = .{
     .{ "test_model_explanation_labels_requested_thinking_separately_from_capability", explainRequestedThinking },
     .{ "test_foreground_model_alias_launch_rejects_unproved_authority_before_credentials", aliasLaunchDenied },
     .{ "test_scoped_model_listing_shows_local_text_limits_without_rewriting_custom_aliases", scopedCapabilityListing },
+    .{ "test_cli_model_table_groups_case_distinct_providers_before_rank", modelTableExactProviderGrouping },
     .{ "test_model_patterns_case_order_and_scoped_rpc", patterns },
     .{ "test_model_scope_preserves_literal_router_tags_and_qualification", scopeLiteralTags },
     .{ "test_per_model_local_defaults_are_bounded_and_trust_gated", perModelDefaults },
@@ -199,6 +200,69 @@ fn scopedCapabilityListing(ctx: *Case) !void {
     try not(output.stdout, address);
     try not(output.stderr, address);
     try expect((try fixture.finish()).len == 0);
+}
+
+fn modelTableExactProviderGrouping(ctx: *Case) !void {
+    const file = "model-table-case-groups.json";
+    const catalogue =
+        \\{"providers":{
+        \\  "Case-Group":{"baseUrl":"https://table-metadata.invalid/v1","api":"openai-completions",
+        \\    "models":[{"id":"upper-three","rank":3},{"id":"upper-one","rank":1}]},
+        \\  "case-group":{"baseUrl":"https://table-metadata.invalid/v1","api":"openai-completions",
+        \\    "models":[{"id":"lower-four","rank":4},{"id":"lower-two","rank":2}]}
+        \\}}
+        \\
+    ;
+    try ctx.write(file, catalogue);
+    const args_for_table = [_][]const u8{
+        "--models-file",
+        file,
+        "--models",
+        "case-group/lower-four,Case-Group/upper-three,case-group/lower-two,Case-Group/upper-one",
+        "--list-models",
+        "--model-search",
+        "list",
+        "--offline",
+        "--no-tools",
+        "--no-mcp",
+        "--no-approve",
+    };
+    const table = try ctx.pi(&args_for_table, .{ .mock = false });
+    try eql("", table.stderr);
+    var lines = std.mem.tokenizeAny(u8, table.stdout, "\r\n");
+    var header = std.mem.tokenizeScalar(u8, lines.next() orelse return error.MissingModelHeader, ' ');
+    try eql("provider", header.next() orelse return error.MissingModelColumn);
+    try eql("model", header.next() orelse return error.MissingModelColumn);
+    const grouped = [_][2][]const u8{
+        .{ "case-group", "lower-two" },
+        .{ "case-group", "lower-four" },
+        .{ "Case-Group", "upper-one" },
+        .{ "Case-Group", "upper-three" },
+    };
+    for (grouped) |want| {
+        var row = std.mem.tokenizeScalar(u8, lines.next() orelse return error.MissingModelRow, ' ');
+        try eql(want[0], row.next() orelse return error.MissingModelColumn);
+        try eql(want[1], row.next() orelse return error.MissingModelColumn);
+    }
+    try expect(lines.next() == null);
+
+    const args_for_json = args_for_table ++ [_][]const u8{ "--mode", "json" };
+    const json = try ctx.pi(&args_for_json, .{ .mock = false });
+    try eql("", json.stderr);
+    const rows = try ctx.jsonLines(json.stdout);
+    const previous_order = [_][2][]const u8{
+        .{ "Case-Group", "upper-one" },
+        .{ "case-group", "lower-two" },
+        .{ "Case-Group", "upper-three" },
+        .{ "case-group", "lower-four" },
+    };
+    try expect(rows.len == previous_order.len);
+    for (rows, previous_order) |row, want| {
+        try eql(want[0], try text(row, "provider"));
+        try eql(want[1], try text(row, "id"));
+    }
+    try eql(catalogue, try ctx.read(file));
+    try expect(!(try ctx.exists("agent")) and !(try ctx.exists("sessions")));
 }
 
 fn scopeLiteralTags(ctx: *Case) !void {
