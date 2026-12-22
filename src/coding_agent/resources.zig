@@ -619,7 +619,14 @@ pub const Snapshot = struct {
         const ctx = try context.assembleContextPrompt(a, bundle.files);
         // Keep file inputs in the resource snapshot so a failed reload leaves
         // the previously verified prompt intact.
-        const override = if (opts.system_prompt) |text| try context.promptInput(a, io, cwd, text) else bundle.system_override;
+        // Use the default for an empty conventional body after selection.
+        // An explicitly supplied empty body still replaces the default.
+        const override: ?[]const u8 = if (opts.system_prompt) |text|
+            try context.promptInput(a, io, cwd, text)
+        else if (bundle.system_override) |conventional|
+            if (conventional.len == 0) null else conventional
+        else
+            null;
         if (opts.append_system.len > 128) return error.TooManyPromptInputs;
         // Bound only selected, configured SYSTEM and APPEND input bytes.
         var remaining: usize = 4 * 1024 * 1024;
@@ -1111,6 +1118,139 @@ test "profile literal registry identity narrows an already registered sibling pa
     const entries = [_]Fixture.Entry{ .{ .source = "./local-fixture" }, .{ .source = nested_label } };
     const conflict = try std.json.Stringify.valueAlloc(a, .{ .packages = entries }, .{});
     try t.expectError(error.DuplicateFilteredPackageSelection, package_selection.parse(a, conflict, profile));
+}
+
+test "empty conventional SYSTEM keeps the default without retrying a lower override" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{ "work", "fallback" }) |dir| {
+        try tmp.dir.createDirPath(plain, try std.fmt.allocPrint(a, "{s}/.pi", .{dir}));
+        for ([_]struct { leaf: []const u8, data: []const u8 }{
+            .{ .leaf = "AGENTS.md", .data = "Owned project context" },
+            .{ .leaf = "APPEND_SYSTEM.md", .data = "CWD addendum" },
+            .{ .leaf = ".pi/APPEND_SYSTEM.md", .data = "Project addendum" },
+        }) |file| try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, file.leaf }),
+            .data = file.data,
+        });
+    }
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/APPEND_SYSTEM.md", .data = "Profile addendum" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/SYSTEM.md", .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/SYSTEM.md", .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/explicit-empty.md", .data = "" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "fallback/SYSTEM.md", .data = "Lower preamble" });
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try std.fs.path.resolve(a, &.{buf[0..try tmp.dir.realPath(plain, &buf)]});
+    const work = try std.fs.path.join(a, &.{ root, "work" });
+    const fallback = try std.fs.path.join(a, &.{ root, "fallback" });
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    const work_agents = try std.fs.path.join(a, &.{ work, "AGENTS.md" });
+    const fallback_agents = try std.fs.path.join(a, &.{ fallback, "AGENTS.md" });
+    const project_system = try std.fs.path.join(a, &.{ work, ".pi", "SYSTEM.md" });
+    const allowed = [_][]const u8{
+        work_agents,
+        fallback_agents,
+        project_system,
+        try std.fs.path.resolve(a, &.{ work, "explicit-empty.md" }),
+        try std.fs.path.join(a, &.{ fallback, ".pi", "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ fallback, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ profile, "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ work, "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ work, ".pi", "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ fallback, "APPEND_SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ fallback, ".pi", "APPEND_SYSTEM.md" }),
+    };
+    const lower = [_][]const u8{
+        try std.fs.path.join(a, &.{ work, "SYSTEM.md" }),
+        try std.fs.path.join(a, &.{ profile, "SYSTEM.md" }),
+    };
+    const explicit_forbidden = [_][]const u8{ lower[0], lower[1], project_system };
+    const Probe = struct {
+        threadlocal var paths: []const []const u8 = &.{};
+        threadlocal var forbidden: []const []const u8 = &.{};
+        threadlocal var attempts: usize = 0;
+
+        fn begin(available: []const []const u8, banned: []const []const u8) void {
+            paths = available;
+            forbidden = banned;
+            attempts = 0;
+        }
+
+        fn denied(path: []const u8) bool {
+            for (forbidden) |file| {
+                if (!eq(path, file)) continue;
+                attempts += 1;
+                return true;
+            }
+            return false;
+        }
+
+        fn known(path: []const u8) bool {
+            for (paths) |file| {
+                if (eq(path, file)) return true;
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (denied(path) or opts.follow_symlinks) return error.AccessDenied;
+            // Report other ancestor files absent without delegating to the host.
+            if (!known(path)) return error.FileNotFound;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (denied(path) or !known(path) or opts.mode != .read_only) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+    defer Probe.begin(&.{}, &.{});
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const default_preamble = (system.AssembleOptions{}).base_prompt;
+    try t.expect(default_preamble.len != 0);
+    const addendum = "\n\nProfile addendum\n\nCWD addendum\n\nProject addendum";
+    for ([_]struct {
+        cwd: []const u8,
+        project_body: ?[]const u8,
+        explicit: ?[]const u8 = null,
+        preamble: []const u8,
+    }{
+        .{ .cwd = work, .project_body = "", .preamble = default_preamble },
+        .{ .cwd = work, .project_body = "\xef\xbb\xbf", .preamble = default_preamble },
+        .{ .cwd = work, .project_body = "Project preamble", .preamble = "Project preamble" },
+        .{ .cwd = work, .project_body = " \n", .preamble = " \n" },
+        .{ .cwd = work, .project_body = "\xff", .explicit = "@explicit-empty.md", .preamble = "" },
+        .{ .cwd = fallback, .project_body = null, .preamble = "Lower preamble" },
+    }) |trial| {
+        if (trial.project_body) |body| try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/SYSTEM.md", .data = body });
+        const banned: []const []const u8 = if (trial.explicit != null) &explicit_forbidden else &lower;
+        Probe.begin(&allowed, banned);
+        var snapshot = try Snapshot.load(t.allocator, io, trial.cwd, profile, .{
+            .trusted = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .system_prompt = trial.explicit,
+        });
+        defer snapshot.deinit();
+        try t.expectEqual(@as(usize, 0), Probe.attempts);
+        try t.expectEqualStrings(try std.mem.concat(a, u8, &.{ trial.preamble, addendum }), snapshot.base);
+        const agents = if (eq(trial.cwd, work)) work_agents else fallback_agents;
+        const expected_context = try std.fmt.allocPrint(a, "# Project context files\n\n## {s}\n\nOwned project context\n\n", .{agents});
+        try t.expectEqual(@as(usize, 1), snapshot.context_count);
+        try t.expectEqualStrings(expected_context, snapshot.context_prompt);
+    }
 }
 
 test "registered package winner suppresses denied member opens and empty fallback before manifest" {
