@@ -128,6 +128,8 @@ pub const JsonEmitter = struct {
 };
 
 pub const PrintEmitter = struct {
+    pub const CodeStream = @import("../tui/stream_code_indent.zig").Stream;
+
     delivery: Delivery = .{},
     io: Io,
     verbose: bool = false,
@@ -136,6 +138,8 @@ pub const PrintEmitter = struct {
     markdown_code_indent: @import("../tui/markdown.zig").CodeIndent = .{},
     output_pad: bool = false,
     diagrams: ?*@import("../tui/mermaid.zig").Stream = null,
+    code_stream: ?*CodeStream = null,
+    stream_trailing_cr: bool = false,
     notice_settings: notices.Preferences = .{},
     notice_session: ?*const Session = null,
 
@@ -144,13 +148,77 @@ pub const PrintEmitter = struct {
         if (self.delivery.err == null) self.render(event) catch |err| self.delivery.failed(err);
     }
 
+    // Batch the already-owned presentation before the existing sanitizer.
+    // Keep a CR at a write boundary until we know whether it belongs to LF.
+    const TextBatch = struct {
+        io: Io,
+        trailing_cr: *bool,
+        storage: [4096]u8 = undefined,
+        len: usize = 0,
+
+        fn send(self: *TextBatch, bytes: []const u8) !void {
+            var text = bytes;
+            if (text.len == 0) return;
+            if (self.trailing_cr.*) {
+                self.trailing_cr.* = false;
+                if (text[0] == '\n') {
+                    try tui_render.writeText(self.io, "\r\n");
+                    text = text[1..];
+                } else try tui_render.writeText(self.io, "\r");
+            }
+            if (text.len == 0) return;
+            if (text[text.len - 1] == '\r') {
+                self.trailing_cr.* = true;
+                text = text[0 .. text.len - 1];
+            }
+            if (text.len != 0) try tui_render.writeText(self.io, text);
+        }
+
+        pub fn writeAll(self: *TextBatch, text: []const u8) !void {
+            if (text.len > self.storage.len - self.len) {
+                try self.flush();
+                if (text.len > self.storage.len) return self.send(text);
+            }
+            @memcpy(self.storage[self.len..][0..text.len], text);
+            self.len += text.len;
+        }
+
+        fn flush(self: *TextBatch) !void {
+            try self.send(self.storage[0..self.len]);
+            self.len = 0;
+        }
+
+        fn finish(self: *TextBatch) !void {
+            try self.flush();
+            if (self.trailing_cr.*) try tui_render.writeText(self.io, "\r");
+            self.trailing_cr.* = false;
+        }
+    };
+
+    fn writeStreamText(self: *PrintEmitter, text: []const u8) !void {
+        const code = self.code_stream orelse return tui_render.writeText(self.io, text);
+        var batch: TextBatch = .{ .io = self.io, .trailing_cr = &self.stream_trailing_cr };
+        try code.push(&batch, text, self.markdown_code_indent);
+        try batch.flush();
+    }
+
     pub fn finishDiagrams(self: *PrintEmitter, completed: bool) !void {
         if (self.delivery.err != null) return;
         const projection = self.diagrams orelse return;
         var presented: Io.Writer.Allocating = .init(std.heap.page_allocator);
         defer presented.deinit();
         try projection.finish(&presented.writer, self.output_pad, completed);
-        if (presented.written().len != 0) try tui_render.writeText(self.io, presented.written());
+        if (presented.written().len != 0) try self.writeStreamText(presented.written());
+    }
+
+    pub fn finishPresentation(self: *PrintEmitter, completed: bool) !void {
+        if (self.delivery.err != null) return;
+        try self.finishDiagrams(completed);
+        if (self.code_stream) |code| {
+            var batch: TextBatch = .{ .io = self.io, .trailing_cr = &self.stream_trailing_cr };
+            try code.finish(&batch, self.markdown_code_indent, completed);
+            try batch.finish();
+        }
     }
 
     fn render(self: *PrintEmitter, event: agent_loop.AgentEvent) !void {
@@ -164,12 +232,12 @@ pub const PrintEmitter = struct {
                     var presented: Io.Writer.Allocating = .init(std.heap.page_allocator);
                     defer presented.deinit();
                     try projection.push(&presented.writer, event.text, self.output_pad);
-                    if (presented.written().len != 0) try tui_render.writeText(self.io, presented.written());
-                } else try tui_render.writeText(self.io, event.text);
+                    if (presented.written().len != 0) try self.writeStreamText(presented.written());
+                } else try self.writeStreamText(event.text);
             },
             .assistant => {
                 if (self.stream) {
-                    try self.finishDiagrams(true);
+                    try self.finishPresentation(true);
                     if (self.has_text) try tui_render.writeAll(self.io, "\n");
                     self.has_text = false;
                 } else if (self.verbose) try tui_render.renderAssistantPresented(self.io, event.text, self.markdown_code_indent, self.output_pad);

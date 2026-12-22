@@ -261,11 +261,17 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?edi
             else => return err,
         };
         const raw = physical_line.text;
-        defer a.free(raw);
+        var release_raw = true;
+        defer if (release_raw) a.free(raw);
         unconfirmed_plain_submission = unconfirmed_plain_submission or physical_line.unconfirmed_plain_submission;
         if (opts) |configuration| if (configuration.intent) |received| {
             if (received.* != .submit) {
                 if (block or open or !first or !editor.validDraft(raw)) return error.InvalidInput;
+                if (received.* == .hold_follow_up) {
+                    // The editor already returned this allocation to our allocator.
+                    release_raw = false;
+                    return .{ .text = raw, .literal = true, .intent = received.* };
+                }
                 return .{ .text = try a.dupe(u8, raw), .literal = true, .intent = received.* };
             }
         };
@@ -392,6 +398,47 @@ test "only a seeded raw Enter can acknowledge a follow-up review" {
     try t.expectEqual(cleared.intent, plain.intent);
     try t.expectEqual(cleared.unconfirmed_plain_submission, plain.unconfirmed_plain_submission);
     try t.expect(!didEnterLiteralSeed(null, plain));
+}
+
+test "typed held follow-up transfers editor allocation without losing typeahead" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bindings = try @import("keys.zig").Bindings.parse(arena.allocator(),
+        \\{"app.message.followUp":"ctrl+q"}
+    );
+    var intent: Intent = .submit;
+    const opts: editor.Options = .{ .history = &.{}, .commands = &.{}, .bindings = bindings, .intent = &intent };
+    const wire = "hold\x11Z";
+    const budget = 64;
+
+    // Learn the real editor's allocation budget, then reject any extra copy.
+    const editor_allocs = count: {
+        var reader = Io.Reader.fixed(wire);
+        var probe = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        const draft = try editor.edit(&reader, probe.allocator(), null, opts, budget, false);
+        defer probe.allocator().free(draft);
+        try t.expectEqual(Intent.hold_follow_up, intent);
+        try t.expectEqualStrings("hold", draft);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+        try t.expect(probe.alloc_index != 0);
+        break :count probe.alloc_index;
+    };
+
+    intent = .submit;
+    var reader = Io.Reader.fixed(wire);
+    var tight = std.testing.FailingAllocator.init(a, .{ .fail_index = editor_allocs, .resize_fail_index = 0 });
+    {
+        const held = try readBounded(&reader, tight.allocator(), null, budget, opts);
+        defer tight.allocator().free(held.text);
+        try t.expectEqual(Intent.hold_follow_up, held.intent);
+        try t.expect(held.literal);
+        try t.expectEqualStrings("hold", held.text);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+        try t.expectEqual(editor_allocs, tight.alloc_index);
+    }
+    try t.expectEqual(tight.allocated_bytes, tight.freed_bytes);
 }
 
 test "key editor shares multiline framing and protects pasted local commands" {

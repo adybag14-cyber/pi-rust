@@ -595,6 +595,16 @@ fn start(init: std.process.Init) !void {
     var opened_export_input: ?[]u8 = null;
     defer if (opened_export_input) |path| gpa.free(path);
 
+    // A forced interactive reader can confirm a saved row from redirected
+    // input. Keep prior startup refusals, then validate before admitting the
+    // selected archive to the Store. Real TTY choices were checked earlier.
+    if (cli.resume_session and cli.interactive and cli.mode == .text and cli.session != null and
+        (!input_terminal or !output_terminal) and !cli.no_session and
+        cli.export_path == null and cli.fork == null and cli.session_leaf == null)
+    {
+        if (cli.name) |name| try agent.session.validateLiteralName(name);
+    }
+
     // Session directory
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
@@ -1216,8 +1226,8 @@ fn start(init: std.process.Init) !void {
             settings.project_output_pad orelse (presentation.output_pad orelse false)
         else
             output_pad;
-        // Keep streamed and verbose events at their startup formatting.
-        const turn_code_indent = if (local_fullscreen_terminal and !agent_cfg.stream and !agent_cfg.verbose)
+        // Local non-verbose turns share the committed owner indent.
+        const turn_code_indent = if (local_fullscreen_terminal and !agent_cfg.verbose)
             presentation.codeBlockIndent(settings.project_markdown_code_indent)
         else
             code_indent;
@@ -1418,6 +1428,7 @@ fn runOne(
         return;
     }
     var diagram_stream: tui.markdown.mermaid.Stream = .{};
+    var code_stream: coding.modes.PrintEmitter.CodeStream = .{};
     var emitter = coding.modes.PrintEmitter{
         .io = io,
         .verbose = verbose,
@@ -1425,6 +1436,7 @@ fn runOne(
         .markdown_code_indent = code_indent,
         .output_pad = output_pad,
         .diagrams = if (stream_diagrams and agent_cfg.stream) &diagram_stream else null,
+        .code_stream = if (agent_cfg.stream and !verbose and code_indent.text().len != 0) &code_stream else null,
         .notice_settings = usage_notices,
         .notice_session = &store.session,
     };
@@ -1435,7 +1447,7 @@ fn runOne(
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
-    if (outcome) |_| {} else |_| try emitter.finishDiagrams(false);
+    if (outcome) |_| {} else |_| try emitter.finishPresentation(false);
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             final_state = .idle;
@@ -1454,7 +1466,7 @@ fn runOne(
         else => return err,
     };
     defer result.deinit(gpa);
-    try emitter.finishDiagrams(true);
+    try emitter.finishPresentation(true);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
