@@ -208,7 +208,14 @@ fn prose(line: *Line, p: Palette, text: []const u8, links: bool) void {
             if (links) {
                 i = linkedCodeEnd(text, start) orelse break;
             } else {
-                i = (std.mem.indexOfScalarPos(u8, text, i, 0x60) orelse break) + 1;
+                const legacy_end = (std.mem.indexOfScalarPos(u8, text, i, 0x60) orelse break) + 1;
+                // Only an actual multi-backtick opener can opt into matching
+                // runs here. Adjacent legacy single spans share closing and
+                // opening runs; don't treat a leftover suffix as a new opener.
+                i = if (text[i] == 0x60 and (start == 0 or text[start - 1] != 0x60))
+                    linkedCodeEnd(text, start) orelse legacy_end
+                else
+                    legacy_end;
             }
             line.add(start, i, p.mdCode);
         } else if (c == '[') {
@@ -385,6 +392,53 @@ pub const Formatter = struct {
         }
     }
 };
+
+test "color-only Markdown keeps complete inline code across differing backtick runs" {
+    const Probe = struct {
+        fn verify(text: []const u8, colored: []const u8, links: bool) !void {
+            var formatter: Formatter = .{ .links = links };
+            var line: Line = .{};
+            formatter.classify(&line, .{ .mdCode = ansi.cyan }, text);
+            var colored_storage: [256]u8 = undefined;
+            var plain_storage: [256]u8 = undefined;
+            var colored_writer = std.Io.Writer.fixed(&colored_storage);
+            var plain_writer = std.Io.Writer.fixed(&plain_storage);
+            try line.drawWithColor(&colored_writer, text, true);
+            try line.drawWithColor(&plain_writer, text, false);
+            try std.testing.expectEqualStrings(colored, colored_writer.buffered());
+            try std.testing.expectEqualStrings(text, plain_writer.buffered());
+        }
+    };
+    const short = "\x60single\x60";
+    const long = "\x60\x60inside \x60 [literal](local)\x60\x60";
+    const longer_inside = "\x60\x60one\x60\x60\x60two\x60\x60";
+    const left = "\x60one\x60";
+    const right = "\x60two\x60";
+    const pair = "\x60\x60";
+    for ([_]bool{ false, true }) |links| {
+        try Probe.verify("before " ++ short ++ " after", "before " ++ ansi.cyan ++ short ++ ansi.reset ++ " after", links);
+        try Probe.verify("before " ++ long ++ " and **bold**.", "before " ++ ansi.cyan ++ long ++ ansi.reset ++ " and " ++ ansi.bold ++ "**bold**" ++ ansi.reset ++ ".", links);
+        try Probe.verify("before " ++ longer_inside ++ " after", "before " ++ ansi.cyan ++ longer_inside ++ ansi.reset ++ " after", links);
+    }
+    try Probe.verify(
+        "before " ++ left ++ right ++ " after",
+        "before " ++ ansi.cyan ++ left ++ ansi.reset ++ ansi.cyan ++ right ++ ansi.reset ++ " after",
+        false,
+    );
+    try Probe.verify(
+        "before " ++ left ++ right ++ " after",
+        "before " ++ ansi.cyan ++ left ++ right ++ ansi.reset ++ " after",
+        true,
+    );
+    try Probe.verify(
+        "before " ++ left ++ pair ++ "two" ++ pair ++ " after",
+        "before " ++ ansi.cyan ++ left ++ ansi.reset ++ ansi.cyan ++ pair ++ ansi.reset ++ "two" ++ ansi.cyan ++ pair ++ ansi.reset ++ " after",
+        false,
+    );
+    const incomplete = "before \x60\x60unclosed";
+    try Probe.verify(incomplete, "before " ++ ansi.cyan ++ "\x60\x60" ++ ansi.reset ++ "unclosed", false);
+    try Probe.verify(incomplete, incomplete, true);
+}
 
 test "explicit Markdown URL links are visible bounded and closed independently" {
     const t = std.testing;
