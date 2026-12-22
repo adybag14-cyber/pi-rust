@@ -6,7 +6,7 @@ const Writer = std.Io.Writer;
 const max_source = 8192;
 const max_nodes = 32;
 const max_edges = 64;
-const Direction = enum { horizontal, vertical, right_to_left };
+const Direction = enum { horizontal, vertical, right_to_left, bottom_to_top };
 const Node = struct { id: []const u8, label: ?[]const u8 = null };
 const Edge = struct { from: usize, to: usize };
 const Fence = struct { mark: u8, width: usize };
@@ -77,6 +77,11 @@ pub const Diagram = struct {
                 try out.print("{s}[{s}] --> [{s}]{s}\n", .{ pad, left, right, pad });
             } else if (self.direction == .right_to_left) {
                 try out.print("{s}[{s}] <-- [{s}]{s}\n", .{ pad, right, left, pad });
+            } else if (self.direction == .bottom_to_top) {
+                if (i != 0) try out.print("{s}{s}\n", .{ pad, pad });
+                // The destination is above the source; the edge itself stays directed from source to destination.
+                try out.print("{s}[{s}]{s}\n{s}  ^{s}\n", .{ pad, right, pad, pad, pad });
+                try out.print("{s}  |{s}\n{s}[{s}]{s}\n", .{ pad, pad, pad, left, pad });
             } else {
                 if (i != 0) try out.print("{s}{s}\n", .{ pad, pad });
                 try out.print("{s}[{s}]{s}\n{s}  |{s}\n{s}  v{s}\n{s}[{s}]{s}\n", .{
@@ -105,6 +110,8 @@ fn parse(body: []const u8) ?Diagram {
             .right_to_left
         else if (eq(value, "TD") or eq(value, "TB"))
             .vertical
+        else if (eq(kind, "flowchart") and eq(value, "BT"))
+            .bottom_to_top
         else
             return null;
         break;
@@ -498,7 +505,7 @@ test "bounded Mermaid text layout supports labelled native flowchart edges only"
     try down.draw(&out, true);
     try t.expectEqualStrings(" [A] \n   | \n   v \n [B] \n", out.buffered());
     for ([_][]const u8{
-        "sequenceDiagram\nA --> B",                       "flowchart BT\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
+        "sequenceDiagram\nA --> B",                       "flowchart ZZ\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
         "flowchart LR\nA[X] --> B\nA[Y] --> C",           "flowchart LR\nA --> B\nclick A \"example\"", "flowchart LR\nA --> B[<b>unsafe</b>]", "flowchart LR\nA[\x1b] --> B", "flowchart LR\nA[\u{202e}x] --> B",
         "flowchart LR\nA --> B\n" ++ (" " ** max_source),
     }) |unsupported| try t.expect(parse(unsupported) == null);
@@ -540,6 +547,47 @@ test "bounded Mermaid RL reverses the display without changing edge identity" {
     try t.expect(parse("flowchart RLL\nA --> B") == null);
 }
 
+test "bounded Mermaid flowchart BT draws upward without changing directed edges" {
+    const t = std.testing;
+    const wire = "~~~mermaid\r\nflowchart BT\r\nA[Lower landing] --> B[Relay π]\r\nB --> C[Upper landing]\r\n~~~\r\nafter";
+    const plain = "[Relay π]\n  ^\n  |\n[Lower landing]\n\n[Upper landing]\n  ^\n  |\n[Relay π]\n";
+    const padded = " [Relay π] \n   ^ \n   | \n [Lower landing] \n  \n [Upper landing] \n   ^ \n   | \n [Relay π] \n";
+    var lines = std.mem.splitScalar(u8, wire, '\n');
+    const diagram = readBlock(lines.next().?, wire, &lines) orelse return error.NoDiagram;
+    try t.expectEqualStrings("after", lines.next().?);
+    try t.expectEqual(@as(usize, 3), diagram.node_count);
+    try t.expectEqual(@as(usize, 2), diagram.edge_count);
+    for ([_][]const u8{ "A", "B", "C" }, 0..) |id, i| try t.expectEqualStrings(id, diagram.nodes[i].id);
+    try t.expectEqualDeep(Edge{ .from = 0, .to = 1 }, diagram.edges[0]);
+    try t.expectEqualDeep(Edge{ .from = 1, .to = 2 }, diagram.edges[1]);
+
+    var storage: [256]u8 = undefined;
+    var out = Writer.fixed(&storage);
+    try diagram.draw(&out, false);
+    try t.expectEqualStrings(plain, out.buffered());
+    for (0..wire.len + 1) |split| {
+        var stream: Stream = .{};
+        out = Writer.fixed(&storage);
+        try stream.push(&out, wire[0..split], true);
+        try stream.push(&out, wire[split..], true);
+        try stream.finish(&out, true, true);
+        try t.expectEqualStrings(padded ++ "after", out.buffered());
+    }
+
+    const unfinished = "~~~mermaid\nflowchart BT\nA --> B\n~~\nafter";
+    var fallback = std.mem.splitScalar(u8, unfinished, '\n');
+    try t.expect(readBlock(fallback.next().?, unfinished, &fallback) == null);
+    try t.expectEqualStrings("flowchart BT", fallback.next().?);
+    var held: Stream = .{};
+    out = Writer.fixed(&storage);
+    try held.push(&out, unfinished, true);
+    try held.finish(&out, true, true);
+    try t.expectEqualStrings(unfinished, out.buffered());
+    try t.expect(parse("flowchart BT\nA --> B\n" ++ (" " ** max_source)) == null);
+    try t.expect(parse("flowchart bt\nA --> B") == null);
+    try t.expect(parse("graph BT\nA --> B") == null);
+}
+
 test "collected Mermaid RL advances only past a complete supported fence" {
     const t = std.testing;
     const rtl_complete = "~~~mermaid\r\ngraph RL\r\nA[Plan] --> B[Done]\r\n~~~~\r\nafter";
@@ -561,7 +609,7 @@ test "streaming Mermaid RL is invariant across every chunk split" {
     const t = std.testing;
     const rtl_wire = "before\n~~~mermaid\r\nflowchart RL\r\nA[Start] --> B[R\u{e9}sum\u{e9}]\r\n~~~~\r\nafter";
     const rtl_presented = "before\n [R\u{e9}sum\u{e9}] <-- [Start] \nafter";
-    const rtl_refused = "before\n~~~mermaid\nflowchart BT\nA --> B\n~~~\nafter";
+    const rtl_refused = "before\n~~~mermaid\nflowchart ZZ\nA --> B\n~~~\nafter";
     const rtl_cases = [_]struct { raw: []const u8, expected: []const u8 }{
         .{ .raw = rtl_wire, .expected = rtl_presented },
         .{ .raw = rtl_refused, .expected = rtl_refused },
