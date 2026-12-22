@@ -692,13 +692,15 @@ fn start(init: std.process.Init) !void {
         try cli.messages.append(arena, labeled);
     }
 
-    // Legacy bare names append a template; paths register commands only.
-    for (cli.prompt_templates.items) |arg| {
-        if (try snapshot.initialTemplate(arena, arg, model orelse "", vendor)) |text| {
-            try text_budget.add(text.len);
-            try cli.messages.append(arena, text);
-        }
-    }
+    const initial_template_at_front = try appendInitialTemplates(
+        arena,
+        &snapshot,
+        cli.prompt_templates.items,
+        model orelse "",
+        vendor,
+        &cli.messages,
+        &text_budget,
+    );
     if (cli.prompt_sequence) try cli.messages.append(arena, sequence[0]);
     try text_budget.add(cli.messages.items.len -| 1); // Join separators.
 
@@ -941,7 +943,7 @@ fn start(init: std.process.Init) !void {
     if (cli.export_path) |ep| {
         if (cli.messages.items.len > 0) {
             // run first then export
-            const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+            const prompt = try expandInitialPrompt(&live, arena, try joinMessages(arena, cli.messages.items), vendor, initial_template_at_front);
             var result = try agent.runStored(gpa, io, cwd, client, &store, prompt, agent_cfg, null, null);
             defer result.deinit(gpa);
             if (result.hit_turn_limit) {
@@ -957,7 +959,7 @@ fn start(init: std.process.Init) !void {
 
     // Validate the entire sequence before issuing even one model call.
     const prompts: []const []const u8 = if (cli.print or cli.mode == .json)
-        try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns)
+        try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns, initial_template_at_front)
     else
         &.{};
 
@@ -1103,7 +1105,7 @@ fn start(init: std.process.Init) !void {
         environ.get("TMUX") == null and environ.get("STY") == null;
     const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
-        const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
+        const prompt = try expandInitialPrompt(&live, arena, try joinMessages(arena, cli.messages.items), vendor, initial_template_at_front);
         try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
@@ -1824,6 +1826,40 @@ const PromptBudget = struct {
     }
 };
 
+// Legacy bare names append a rendered template; paths register commands only.
+fn appendInitialTemplates(
+    arena: std.mem.Allocator,
+    snapshot: *const coding.resources.Snapshot,
+    names: []const []const u8,
+    model: []const u8,
+    vendor: []const u8,
+    parts: *std.ArrayList([]const u8),
+    budget: *PromptBudget,
+) !bool {
+    var template_at_front = false;
+    for (names) |arg| {
+        if (try snapshot.initialTemplate(arena, arg, model, vendor)) |text| {
+            try budget.add(text.len);
+            if (parts.items.len == 0) template_at_front = true;
+            try parts.append(arena, text);
+        }
+    }
+    return template_at_front;
+}
+
+fn expandInitialPrompt(
+    live: *const coding.live_state.LiveState,
+    arena: std.mem.Allocator,
+    raw: []const u8,
+    vendor: []const u8,
+    initial_template_at_front: bool,
+) ![]const u8 {
+    if (!initial_template_at_front) return coding.live_state.expand(live, arena, raw, vendor);
+    // A leading slash in an already rendered template is data, not another lookup.
+    if (tui.input.containsLogin(raw)) return error.LoginCommandInPrompt;
+    return raw;
+}
+
 fn preparePrompts(
     arena: std.mem.Allocator,
     live: *const coding.live_state.LiveState,
@@ -1831,6 +1867,7 @@ fn preparePrompts(
     initial_parts: []const []const u8,
     sequence: []const []const u8,
     max_turns: usize,
+    initial_template_at_front: bool,
 ) ![]const []const u8 {
     const count = @max(1, sequence.len);
     if (count > max_turns) return error.TurnLimit;
@@ -1843,7 +1880,7 @@ fn preparePrompts(
             try std.mem.join(arena, "\n", initial_parts)
         else
             try joinMessages(arena, initial_parts);
-        slot.* = try coding.live_state.expand(live, arena, raw, vendor);
+        slot.* = try expandInitialPrompt(live, arena, raw, vendor, i == 0 and initial_template_at_front);
         if (std.mem.trim(u8, slot.*, " \r\n\t").len == 0) return error.ExpectedPrompt;
         try budget.add(slot.len);
     }
@@ -1863,6 +1900,78 @@ fn joinMessages(arena: std.mem.Allocator, msgs: []const []const u8) ![]const u8 
 
 fn readLine(reader: *Io.File.Reader, arena: std.mem.Allocator) ![]u8 {
     return tui.input.line(&reader.interface, arena);
+}
+
+test "startup named prompt templates keep their rendered text without a second lookup" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const generated = "/second kept";
+    var snapshot: coding.resources.Snapshot = .{
+        .arena = .init(t.allocator),
+        .opts = .{},
+        .cwd = "fictional workspace",
+        .agent_dir = null,
+        .commands = &.{},
+        .templates = &.{
+            .{ .name = "first", .path = "first.md", .content = generated },
+            .{ .name = "second", .path = "second.md", .content = "second body: $1" },
+            .{ .name = "blocked", .path = "blocked.md", .content = "/login\u{00a0}fictional-marker" },
+        },
+        .found = &.{},
+        .context_count = 0,
+        .context_prompt = "",
+        .base = "",
+        .bare_template_paths = &.{"registered-directory"},
+    };
+    defer snapshot.deinit();
+    var cfg: agent.AgentConfig = .{};
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    const live: coding.live_state.LiveState = .{
+        .gpa = t.allocator,
+        .io = t.io,
+        .cwd = snapshot.cwd,
+        .agent_dir = null,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+
+    var parts: std.ArrayList([]const u8) = .empty;
+    var budget: PromptBudget = .{};
+    const paths_only = [_][]const u8{ "./registered.md", "registered-directory" };
+    try t.expect(!(try appendInitialTemplates(arena, &snapshot, &paths_only, "", "fictional", &parts, &budget)));
+    try t.expectEqual(@as(usize, 0), parts.items.len);
+    try t.expect(try appendInitialTemplates(arena, &snapshot, &.{"first"}, "", "fictional", &parts, &budget));
+    try t.expectEqual(@as(usize, 1), parts.items.len);
+    try t.expectEqualStrings(generated, try expandInitialPrompt(&live, arena, try joinMessages(arena, parts.items), "fictional", true));
+
+    const sequence = [_][]const u8{ "first sequence piece", "/second next" };
+    try parts.append(arena, sequence[0]);
+    const turns = try preparePrompts(arena, &live, "fictional", parts.items, &sequence, 2, true);
+    try t.expectEqual(@as(usize, 2), turns.len);
+    try t.expectEqualStrings(generated ++ "\nfirst sequence piece", turns[0]);
+    try t.expectEqualStrings("second body: next", turns[1]);
+
+    // The same bytes supplied at the front by the user still select the
+    // second template, even when later pieces came from a rendered template.
+    parts.clearRetainingCapacity();
+    try parts.append(arena, generated);
+    try t.expect(!(try appendInitialTemplates(arena, &snapshot, &.{"first"}, "", "fictional", &parts, &budget)));
+    const raw_turn = try preparePrompts(arena, &live, "fictional", parts.items, &.{}, 1, false);
+    try t.expectEqualStrings("second body: kept", raw_turn[0]);
+
+    parts.clearRetainingCapacity();
+    try t.expect(try appendInitialTemplates(arena, &snapshot, &.{"blocked"}, "", "fictional", &parts, &budget));
+    try t.expectError(error.LoginCommandInPrompt, preparePrompts(arena, &live, "fictional", parts.items, &.{}, 1, true));
+    try t.expectError(error.LoginCommandInPrompt, expandInitialPrompt(&live, arena, "/blocked", "fictional", false));
 }
 
 test "identity stable" {
