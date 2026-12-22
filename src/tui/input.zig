@@ -236,11 +236,20 @@ fn didEnterLiteralSeed(raw_editor_seed: ?[]const u8, message: Message) bool {
 }
 
 fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool) !PhysicalLine {
-    const config = opts orelse return readLine(reader, a, budget);
+    var config = opts orelse return readLine(reader, a, budget);
+    var receipt: ?editor.SeededReviewFrame = null;
+    config.seeded_review_frame = &receipt;
     const text = try editor.edit(reader, a, io, config, budget.*, block);
     errdefer a.free(text);
-    if (text.len > budget.*) return error.LineTooLong;
-    budget.* -= text.len;
+    const charge = if (receipt) |frame| owned: {
+        const framing = start.len + end.len;
+        if (block or config.initial_literal == null or text.ptr != frame.wire.ptr or text.len != frame.wire.len or
+            text.len < framing or text.len - framing != frame.body_len or
+            !std.mem.startsWith(u8, text, start) or !std.mem.endsWith(u8, text, end)) return error.InvalidInput;
+        break :owned frame.body_len;
+    } else text.len;
+    if (charge > budget.*) return error.LineTooLong;
+    budget.* -= charge;
     return .{ .text = text };
 }
 
@@ -363,6 +372,78 @@ test "discard, fail closed on malformed framing, enforce one aggregate budget" {
     try std.testing.expectError(error.LineTooLong, readBounded(&many, a, null, 14, null));
     var secret = Io.Reader.fixed("/paste\n /login demo fixture\n/send\n");
     try std.testing.expectError(error.CredentialsInPaste, read(&secret, a, null));
+}
+
+test "seeded review charges the exact body and keeps raw frame limits" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Delayed = struct {
+        reader: Io.Reader,
+        parts: []const []const u8,
+        part: usize = 0,
+        offset: usize = 0,
+        wait_once: bool = false,
+        pauses: usize = 0,
+
+        fn init(storage: []u8, parts: []const []const u8) @This() {
+            return .{
+                .reader = .{ .vtable = &.{ .stream = stream }, .buffer = storage, .seek = 0, .end = 0 },
+                .parts = parts,
+            };
+        }
+
+        fn stream(r: *Io.Reader, out: *Io.Writer, available: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.part == self.parts.len) return error.EndOfStream;
+            if (self.wait_once) {
+                self.wait_once = false;
+                self.pauses += 1;
+                return 0;
+            }
+            const fragment = self.parts[self.part];
+            const count = try out.write(available.sliceConst(fragment[self.offset..]));
+            self.offset += count;
+            if (self.offset == fragment.len) {
+                self.part += 1;
+                self.offset = 0;
+                self.wait_once = true;
+            }
+            return count;
+        }
+    };
+    const body = "north star";
+    const budget = body.len;
+    var intent: Intent = .submit;
+    const seeded: editor.Options = .{ .history = &.{}, .commands = &.{}, .initial_literal = "north", .intent = &intent };
+    const fragments = &[_][]const u8{ "\x1b[2", "00~ st", "ar\x1b[20", "1~\rZ" };
+    var good_storage: [16]u8 = undefined;
+    var exact = Delayed.init(&good_storage, fragments);
+    const submitted = try readBounded(&exact.reader, a, null, budget, seeded);
+    defer a.free(submitted.text);
+    try t.expectEqualStrings(body, submitted.text);
+    try t.expect(didEnterLiteralSeed(seeded.initial_literal, submitted));
+    try t.expectEqual(@as(u8, 'Z'), try exact.reader.takeByte());
+    try t.expectEqual(@as(usize, fragments.len - 1), exact.pauses);
+
+    var over = Io.Reader.fixed(start ++ " stars" ++ end ++ "\r");
+    try t.expectError(error.LineTooLong, readBounded(&over, a, null, budget, seeded));
+
+    var cancel_storage: [16]u8 = undefined;
+    var canceled = Delayed.init(&cancel_storage, &.{ "\x1b[2", "00~ st", "ar\x1b[20", "1~\x03Y" });
+    const discarded = try readBounded(&canceled.reader, a, null, budget, seeded);
+    defer a.free(discarded.text);
+    try t.expectEqualStrings("", discarded.text);
+    try t.expect(!discarded.literal);
+    try t.expect(!didEnterLiteralSeed(seeded.initial_literal, discarded));
+    try t.expect(canceled.pauses != 0);
+    try t.expectEqual(@as(u8, 'Y'), try canceled.reader.takeByte());
+
+    var unseeded = seeded;
+    unseeded.initial_literal = null;
+    var plain_editor = Io.Reader.fixed(start ++ body ++ end ++ "\r");
+    try t.expectError(error.LineTooLong, readBounded(&plain_editor, a, null, budget, unseeded));
+    var plain_line = Io.Reader.fixed(start ++ body ++ end ++ "\n");
+    try t.expectError(error.LineTooLong, readBounded(&plain_line, a, null, budget, null));
 }
 
 test "only a seeded raw Enter can acknowledge a follow-up review" {

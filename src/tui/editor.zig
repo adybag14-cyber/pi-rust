@@ -70,6 +70,12 @@ pub const DoubleEscapeAction = enum {
     }
 };
 
+// The raw editor may identify only its own complete seeded review frame.
+pub const SeededReviewFrame = struct {
+    wire: []const u8,
+    body_len: usize,
+};
+
 pub const Options = struct {
     history: *const History,
     commands: []const []const u8,
@@ -77,6 +83,7 @@ pub const Options = struct {
     rows: usize = 1,
     bindings: keys.Bindings = .{},
     initial_literal: ?[]const u8 = null,
+    seeded_review_frame: ?*?SeededReviewFrame = null,
     autocomplete_max_visible: usize = 4,
     editor_padding_x: usize = 0,
     live_viewport: bool = false,
@@ -298,7 +305,13 @@ const Buffer = struct {
         const text = self.bytes.items;
         const moved = visual_rows.vertical(text, width, self.cursor, up, distance) orelse return false;
         if (moved.origin.begin == moved.target.begin) return true;
-        if (self.preferred_column == null) {
+        // A short row may have clamped the old goal at its last legal slot.
+        // If reflow puts that caret inside this row, use its actual column.
+        const last_origin_caret = if (moved.origin.logical_end)
+            moved.origin.end
+        else
+            moved.origin.begin + previous(text[moved.origin.begin..moved.origin.end], moved.origin.end - moved.origin.begin);
+        if (self.preferred_column == null or self.cursor < last_origin_caret) {
             self.preferred_column = clusters.count(text[moved.origin.begin..self.cursor]);
         }
         var dest = moved.target.begin;
@@ -971,12 +984,15 @@ pub fn validDraft(text: []const u8) bool {
 /// allows adjacent commands and split escape/UTF-8 sequences on one tty.
 pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options, budget: usize, block: bool) ![]u8 {
     var opts = initial_options;
+    if (opts.seeded_review_frame) |receipt| receipt.* = null;
     var buf: Buffer = .{};
     defer buf.deinit(a);
+    var installed_seed = false;
     if (!block) if (opts.initial_literal) |initial| {
         if (!validDraft(initial)) return error.InvalidDraft;
         try buf.insert(a, initial, budget);
         buf.literal = true;
+        installed_seed = true;
     };
     var edits: Edits = .{};
     defer edits.clear(a);
@@ -1205,7 +1221,14 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             '\r', '\n' => {
                 buf.selection_anchor = null;
                 try frame.paint(io, &buf, opts, block, true);
-                return buf.submit(a);
+                const text = try buf.submit(a);
+                const is_submit = if (opts.intent) |received| received.* == .submit else true;
+                if (installed_seed and buf.literal and is_submit and (raw == '\r' or raw == '\n')) {
+                    // submit constructed this envelope; input bytes cannot supply a receipt.
+                    if (opts.seeded_review_frame) |receipt|
+                        receipt.* = .{ .wire = text, .body_len = buf.bytes.items.len };
+                }
+                return text;
             },
             0x03 => {
                 if (io) |channel| try frame.cancel(channel);
@@ -2194,6 +2217,37 @@ test "literal vertical edits retain a grapheme goal across short lines, never di
         try std.testing.expect(std.mem.endsWith(u8, raw, input.end));
         try std.testing.expectEqualStrings(item.want, raw[input.start.len .. raw.len - input.end.len]);
     }
+}
+
+test "literal visual motion resets a rewrapped interior goal but keeps a soft-edge goal" {
+    const t = std.testing;
+    const a = t.allocator;
+    const history: History = .{};
+    const narrow: Options = .{ .history = &history, .commands = &.{}, .columns = 12, .rows = 22 };
+    var wider = narrow;
+    wider.columns = 14;
+    const lines = "abcdefg\n0123456789abcdefghijklmnopqrstuvwxyz";
+    var buf: Buffer = .{ .literal = true };
+    defer buf.deinit(a);
+    try buf.insert(a, lines, 128);
+
+    buf.cursor = 7;
+    try t.expect(buf.stepVisualRows(false, narrow, 1));
+    try t.expectEqual(@as(usize, 14), buf.cursor);
+    try t.expectEqual(@as(?usize, 7), buf.preferred_column);
+    try t.expect(buf.stepVisualRows(false, wider, 1));
+    try t.expectEqual(@as(usize, 23), buf.cursor);
+    try t.expectEqual(@as(?usize, 6), buf.preferred_column);
+
+    // With the same width, the clipped caret still belongs to the soft edge.
+    buf.cursor = 7;
+    buf.preferred_column = null;
+    try t.expect(buf.stepVisualRows(false, narrow, 1));
+    try t.expectEqual(@as(usize, 14), buf.cursor);
+    try t.expect(buf.stepVisualRows(false, narrow, 1));
+    try t.expectEqual(@as(usize, 21), buf.cursor);
+    try t.expectEqual(@as(?usize, 7), buf.preferred_column);
+    try t.expectEqualStrings(lines, buf.bytes.items);
 }
 
 test "five-row draft viewport follows active line, clears stale rows and masks credentials" {
