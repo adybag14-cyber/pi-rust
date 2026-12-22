@@ -55,6 +55,7 @@ pub const Palette = struct {
     syntaxNumber: []const u8 = ansi.magenta,
     syntaxType: []const u8 = ansi.blue,
     mdQuote: []const u8 = ansi.dim,
+    mdQuoteBorder: ?[]const u8 = null,
     mdListBullet: []const u8 = ansi.cyan,
 };
 
@@ -109,6 +110,7 @@ fn parseDepth(a: Allocator, json: []const u8, rgb_enabled: bool) !Palette {
             if (palette.object.get(f.name)) |v| @field(out, f.name) = try code(a, v, vars, rgb_enabled);
         }
     }
+    if (palette.object.get("mdQuoteBorder")) |v| out.mdQuoteBorder = try code(a, v, vars, rgb_enabled);
     if (!palette.object.contains("toolTitle")) out.toolTitle = out.accent;
     if (!palette.object.contains("mdCodeBlock")) out.mdCodeBlock = out.mdCode;
     if (!palette.object.contains("mdCodeBlockBorder")) out.mdCodeBlockBorder = out.mdCode;
@@ -829,6 +831,36 @@ test "theme fallback quantizes RGB only, keeping explicit indices and aliases" {
     try std.testing.expectEqualStrings("\x1b[38;5;233m", palette.success);
     try std.testing.expectEqualStrings("\x1b[38;5;196m", palette.@"error");
     try std.testing.expectEqualStrings("", palette.muted);
+}
+
+test "theme quote border is optional and uses existing color validation and depth" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const without = try parse(a, "{\"name\":\"old quote\",\"colors\":{\"mdQuote\":91}}");
+    try t.expect(without.mdQuoteBorder == null);
+    try t.expectEqualStrings("\x1b[38;5;91m", without.mdQuote);
+
+    const data =
+        \\{"name":"quote style","vars":{"border":"#123456"},
+        \\ "colors":{"mdQuote":91,"mdQuoteBorder":"border"}}
+    ;
+    const rgb = try parseDepth(a, data, true);
+    const indexed = try parseDepth(a, data, false);
+    try t.expectEqualStrings("\x1b[38;2;18;52;86m", rgb.mdQuoteBorder.?);
+    try t.expectEqualStrings("\x1b[38;5;23m", indexed.mdQuoteBorder.?);
+    try t.expectEqualStrings(without.mdQuote, rgb.mdQuote);
+    try t.expectEqualStrings(without.mdQuote, indexed.mdQuote);
+
+    const blank = try parse(a, "{\"name\":\"plain border\",\"colors\":{\"mdQuoteBorder\":\"\"}}");
+    try t.expectEqualStrings("", blank.mdQuoteBorder.?);
+    try t.expectError(error.InvalidColor, parse(a,
+        \\{"name":"bad border","colors":{"mdQuoteBorder":"\u001b[2J"}}
+    ));
+    try t.expectError(error.CyclicThemeColor, parse(a,
+        \\{"name":"bad border","vars":{"a":"b","b":"a"},"colors":{"mdQuoteBorder":"a"}}
+    ));
 }
 
 test "theme values cannot supply ANSI, escape the palette range or loop" {
