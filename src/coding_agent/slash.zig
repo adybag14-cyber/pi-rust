@@ -67,6 +67,7 @@ pub const SlashContext = struct {
     live: ?*live_state.LiveState = null,
     themes: ?*theme.Snapshot = null,
     local_presentation: ?*@import("settings.zig").LocalPresentation = null,
+    owner_palette_auto_rgb: ?bool = null,
     // Resolved by the REPL from its current collected presentation settings.
     pad_collected_reports: bool = false,
     mcp_disabled: bool = false,
@@ -677,12 +678,22 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
             // Stage every resource before changing the live prompt, palette
             // or keymap. A bad file leaves the last good snapshot intact.
             const bindings = if (ctx.bindings != null) try ctx.keybindings_source.load(ctx.gpa, ctx.io) else null;
-            var replacement = if (ctx.themes) |themes| try themes.reload(ctx.io) else null;
+            const owner_auto = if (ctx.local_fullscreen and ctx.local_presentation != null and ctx.agent_dir != null)
+                ctx.owner_palette_auto_rgb
+            else
+                null;
+            var replacement = if (ctx.themes) |themes|
+                (if (owner_auto != null) try themes.reloadForOwnerDepth(ctx.io) else try themes.reload(ctx.io))
+            else
+                null;
             defer if (replacement) |*fresh| fresh.deinit();
             const presentation = if (ctx.local_fullscreen and ctx.local_presentation != null)
                 (if (ctx.agent_dir) |dir| try @import("settings.zig").LocalPresentation.stage(ctx.gpa, ctx.io, dir) else null)
             else
                 null;
+            if (owner_auto) |auto_rgb| if (replacement) |*fresh| {
+                try fresh.finishOwnerDepth(ctx.local_presentation.?.stagedPaletteRgb(presentation.?, auto_rgb));
+            };
             const msg = try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
             if (bindings) |map| ctx.bindings.?.* = map;

@@ -9,6 +9,7 @@ const Endpoint = @import("loopback.zig");
 pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
+    .{ "test_posix_fullscreen_truecolor_reload_uses_committed_owner_depth", reloadOwnerTrueColor },
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
@@ -4270,6 +4271,135 @@ fn themeDepth(ctx: *Case) !void {
             try std.testing.expectEqualStrings(json, try ctx.read("agent/settings.json"));
         }
     }
+}
+
+fn reloadOwnerTrueColor(ctx: *Case) !void {
+    // Exact phase-local raw SGR is not a ConPTY rendered-cell assertion.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const profile = "agent/settings.json";
+    const initial = "{\"terminal\":{\"trueColor\":false}}";
+    const enabled = "{\"terminal\":{\"trueColor\":true}}";
+    const malformed = "{\"terminal\":{\"trueColor\":\"True\"}}";
+    const automatic = "{\"terminal\":{\"trueColor\":\"auto\"}}";
+    const theme_file = "owner-depth.json";
+    const theme_bytes = "{\"name\":\"owner-depth\",\"colors\":{\"mdLink\":\"#abc\",\"mdCode\":34,\"syntaxKeyword\":233}}";
+    const valid_id = "cfg28-depth-enable";
+    const bad_id = "cfg28-depth-bad";
+    const auto_id = "cfg28-depth-auto";
+    const wrote_valid = "cfg28 owner depth enabled on disk";
+    const wrote_bad = "cfg28 invalid depth written on disk";
+    const wrote_auto = "cfg28 owner depth auto on disk";
+
+    const Fixture = struct {
+        fn paint(c: *Case, tag: []const u8) !Case.Json {
+            const content = try std.fmt.allocPrint(c.a, "cfg28 begin {s}\n[{s}](file:never)\n\x60\x60\x60zig\nconst {s} = 1;\n\x60\x60\x60\ncfg28 end {s}", .{ tag, tag, tag, tag });
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = content,
+                .expect = .{ .streaming = false },
+            }, .{}));
+        }
+
+        fn writeProfile(c: *Case, value: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = id, .name = "write", .arguments = .{ .path = "agent/settings.json", .content = value } }},
+                .expect = .{ .streaming = false },
+            }, .{}));
+        }
+
+        fn wroteProfile(c: *Case, value: []const u8, id: []const u8, content: []const u8) !Case.Json {
+            const receipt = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{value.len});
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = content,
+                .expect = .{
+                    .streaming = false,
+                    .last_contains = receipt,
+                    .last_tool_call_id = id,
+                    .last_is_error = false,
+                },
+            }, .{}));
+        }
+
+        fn advance(output: []const u8, from: usize, marker: []const u8) !usize {
+            try Case.contains(output[from..], marker);
+            return from + std.mem.indexOf(u8, output[from..], marker).? + marker.len;
+        }
+    };
+
+    const Probe = struct {
+        tag: []const u8,
+        rgb: bool,
+        receipt: ?[]const u8 = null,
+        reloaded: bool = false,
+    };
+    const phases = [_]Probe{
+        .{ .tag = "depthinitial", .rgb = false },
+        .{ .tag = "depthpending", .rgb = false, .receipt = wrote_valid },
+        .{ .tag = "depthcommitted", .rgb = true, .reloaded = true },
+        .{ .tag = "depthretained", .rgb = true, .receipt = wrote_bad, .reloaded = true },
+        .{ .tag = "depthauto", .rgb = false, .receipt = wrote_auto, .reloaded = true },
+    };
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("PI_TRUE_COLOR", "0");
+    _ = ctx.env.orderedRemove("NO_COLOR");
+    try ctx.write(profile, initial);
+    try ctx.write(theme_file, theme_bytes);
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.paint(ctx, phases[0].tag),
+        try Fixture.writeProfile(ctx, enabled, valid_id),
+        try Fixture.wroteProfile(ctx, enabled, valid_id, wrote_valid),
+        try Fixture.paint(ctx, phases[1].tag),
+        try Fixture.paint(ctx, phases[2].tag),
+        try Fixture.writeProfile(ctx, malformed, bad_id),
+        try Fixture.wroteProfile(ctx, malformed, bad_id, wrote_bad),
+        try Fixture.paint(ctx, phases[3].tag),
+        try Fixture.writeProfile(ctx, automatic, auto_id),
+        try Fixture.wroteProfile(ctx, automatic, auto_id, wrote_auto),
+        try Fixture.paint(ctx, phases[4].tag),
+    });
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--theme", theme_file, "--use-theme", "owner-depth", "--approve", "--tools", "write" },
+        .timeout_ms = 24000,
+        .stages = &.{
+            .{ .keys = "show initial depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "write enabled depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "show uncommitted depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show committed depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "write malformed depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show retained depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "write auto depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "show auto depth fixture\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+
+    const indexed = "\x1b[38;5;146m";
+    const rgb = "\x1b[38;2;170;187;204m";
+    var cursor: usize = 0;
+    for (phases) |phase| {
+        if (phase.receipt) |receipt| cursor = try Fixture.advance(output, cursor, receipt);
+        if (phase.reloaded) cursor = try Fixture.advance(output, cursor, "Reloaded:");
+        const open = try std.fmt.allocPrint(ctx.a, "cfg28 begin {s}", .{phase.tag});
+        const close = try std.fmt.allocPrint(ctx.a, "cfg28 end {s}", .{phase.tag});
+        const first = try Fixture.advance(output, cursor, open);
+        cursor = try Fixture.advance(output, first, close);
+        const paint = output[first .. cursor - close.len];
+        const expected = try std.fmt.allocPrint(ctx.a, "{s}[{s}]", .{ if (phase.rgb) rgb else indexed, phase.tag });
+        const opposite = try std.fmt.allocPrint(ctx.a, "{s}[{s}]", .{ if (phase.rgb) indexed else rgb, phase.tag });
+        try Case.contains(paint, expected);
+        try Case.absent(paint, opposite);
+        try Case.contains(paint, "\x1b[38;5;233mconst");
+        const code = try std.fmt.allocPrint(ctx.a, "const {s} = 1;", .{phase.tag});
+        try Case.contains(try stripSgr(ctx, paint), code);
+    }
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, output, "Reloaded:"));
+    try t.expectEqualStrings(automatic, try ctx.read(profile));
+    try t.expectEqualStrings(theme_bytes, try ctx.read(theme_file));
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn terminalAppearanceThemes(ctx: *Case) !void {
