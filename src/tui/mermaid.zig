@@ -138,10 +138,23 @@ fn parse(body: []const u8) ?Diagram {
         if (line[line.len - 1] == ';') line = std.mem.trimEnd(u8, line[0 .. line.len - 1], " \t");
         if (std.mem.indexOf(u8, line, "-->")) |at| {
             if (diagram.edge_count == diagram.edges.len) return null;
-            const from = diagram.put(node(line[0..at]) orelse return null) orelse return null;
-            const to = diagram.put(node(line[at + 3 ..]) orelse return null) orelse return null;
-            diagram.edges[diagram.edge_count] = .{ .from = from, .to = to };
-            diagram.edge_count += 1;
+            var from = diagram.put(node(line[0..at]) orelse return null) orelse return null;
+            var remaining = line[at + 3 ..];
+            const has_interior_cr = std.mem.indexOfScalar(u8, line, '\r') != null;
+            while (true) {
+                // Admitted labels cannot contain '>', so a new arrow can
+                // only end an operand. Keep legacy CR trimming single-edge only.
+                const next = std.mem.indexOf(u8, remaining, "-->");
+                if (next != null and has_interior_cr) return null;
+                const end = next orelse remaining.len;
+                const to = diagram.put(node(remaining[0..end]) orelse return null) orelse return null;
+                diagram.edges[diagram.edge_count] = .{ .from = from, .to = to };
+                diagram.edge_count += 1;
+                const split = next orelse break;
+                if (diagram.edge_count == diagram.edges.len) return null;
+                from = to;
+                remaining = remaining[split + 3 ..];
+            }
         } else {
             _ = diagram.put(node(line) orelse return null) orelse return null;
         }
@@ -505,10 +518,73 @@ test "bounded Mermaid text layout supports labelled native flowchart edges only"
     try down.draw(&out, true);
     try t.expectEqualStrings(" [A] \n   | \n   v \n [B] \n", out.buffered());
     for ([_][]const u8{
-        "sequenceDiagram\nA --> B",                       "flowchart ZZ\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> C", "flowchart LR\nA --> B\nC[Separate]",
+        "sequenceDiagram\nA --> B",                       "flowchart ZZ\nA --> B",                      "flowchart LR\nA",                      "flowchart LR\nA --> B --> 0", "flowchart LR\nA --> B\nC[Separate]",
         "flowchart LR\nA[X] --> B\nA[Y] --> C",           "flowchart LR\nA --> B\nclick A \"example\"", "flowchart LR\nA --> B[<b>unsafe</b>]", "flowchart LR\nA[\x1b] --> B", "flowchart LR\nA[\u{202e}x] --> B",
         "flowchart LR\nA --> B\n" ++ (" " ** max_source),
     }) |unsupported| try t.expect(parse(unsupported) == null);
+}
+
+test "bounded Mermaid same-line chains keep adjacent edges and literal fallback" {
+    const t = std.testing;
+    const header = "~~~mermaid\r\nflowchart RL\r\n%% ordinary note A --> Z\r\n";
+    const chain = "A[Start] --> B[Relay \u{03c0}] --> C[Finish];\r\n";
+    const close = "~~~\r\nafter";
+    const wire = header ++ chain ++ close;
+    const plain = "[Relay \u{03c0}] <-- [Start]\n[Finish] <-- [Relay \u{03c0}]\n";
+    const padded = " [Relay \u{03c0}] <-- [Start] \n [Finish] <-- [Relay \u{03c0}] \nafter";
+    var lines = std.mem.splitScalar(u8, wire, '\n');
+    const diagram = readBlock(lines.next().?, wire, &lines) orelse return error.NoDiagram;
+    try t.expectEqualStrings("after", lines.next().?);
+    try t.expectEqual(@as(usize, 3), diagram.node_count);
+    try t.expectEqual(@as(usize, 2), diagram.edge_count);
+    for ([_][]const u8{ "A", "B", "C" }, 0..) |id, i|
+        try t.expectEqualStrings(id, diagram.nodes[i].id);
+    try t.expectEqualDeep(Edge{ .from = 0, .to = 1 }, diagram.edges[0]);
+    try t.expectEqualDeep(Edge{ .from = 1, .to = 2 }, diagram.edges[1]);
+
+    var storage: [512]u8 = undefined;
+    var out = Writer.fixed(&storage);
+    try diagram.draw(&out, false);
+    try t.expectEqualStrings(plain, out.buffered());
+
+    const incomplete = header ++ chain ++ "~~\r\nafter";
+    const missing = header ++ "A[Start] --> B -->\r\n" ++ close;
+    const annotated = header ++ "A[Start] --> B -->|late annotation| C\r\n" ++ close;
+    for ([_][]const u8{ incomplete, missing, annotated }) |literal| {
+        var lookahead = std.mem.splitScalar(u8, literal, '\n');
+        try t.expect(readBlock(lookahead.next().?, literal, &lookahead) == null);
+        try t.expectEqualStrings("flowchart RL\r", lookahead.next().?);
+    }
+    for ([_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = wire, .expected = padded },
+        .{ .input = incomplete, .expected = incomplete },
+        .{ .input = missing, .expected = missing },
+        .{ .input = annotated, .expected = annotated },
+    }) |fixture| {
+        for (0..fixture.input.len + 1) |split| {
+            var stream: Stream = .{};
+            out = Writer.fixed(&storage);
+            try stream.push(&out, fixture.input[0..split], true);
+            try stream.push(&out, fixture.input[split..], true);
+            try stream.finish(&out, true, true);
+            try t.expectEqualStrings(fixture.expected, out.buffered());
+        }
+    }
+
+    const edge_limit = "flowchart LR\nA" ++ (" --> A" ** max_edges);
+    const with_edge_limit = parse(edge_limit) orelse return error.NoDiagram;
+    try t.expectEqual(@as(usize, max_edges), with_edge_limit.edge_count);
+    try t.expect(parse(edge_limit ++ " --> A") == null);
+    out = Writer.fixed(&storage);
+    try out.writeAll("flowchart LR\nN0");
+    for (1..max_nodes) |i| try out.print(" --> N{d}", .{i});
+    const with_node_limit = parse(out.buffered()) orelse return error.NoDiagram;
+    try t.expectEqual(@as(usize, max_nodes), with_node_limit.node_count);
+    try out.writeAll(" --> Overflow");
+    try t.expect(parse(out.buffered()) == null);
+    try t.expect(parse("flowchart LR\nA[X] --> B --> A[Y]") == null);
+    try t.expect(parse("flowchart LR\nA --> B\r --> C") == null);
+    try t.expect(parse("graph BT\nA --> B --> C") == null);
 }
 
 test "diagram lookahead leaves unsupported and incomplete fences untouched" {

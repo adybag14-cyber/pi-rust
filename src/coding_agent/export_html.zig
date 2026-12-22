@@ -297,8 +297,46 @@ fn block(w: *ExportWriter, text: []const u8, code: bool) !void {
     try w.writeAll(if (code) "</code></pre>" else "</pre>");
 }
 
-/// Display code fences without promoting Markdown links, embedded HTML or
-/// language tags to active markup. Leave delimiters intact for copying.
+fn blankBodyLine(line: []const u8) bool {
+    return std.mem.trim(u8, line, " \t\r").len == 0;
+}
+
+fn plainQuoteLine(line: []const u8) bool {
+    if (!std.mem.startsWith(u8, line, "> ")) return false;
+    const end = if (line[line.len - 1] == '\r') line.len - 1 else line.len;
+    const prose = line[2..end];
+    if (prose.len == 0 or std.mem.indexOfScalar(u8, prose, '\r') != null) return false;
+    switch (prose[0]) {
+        ' ', '\t', '>' => return false,
+        else => {},
+    }
+    return !std.mem.startsWith(u8, prose, "\x60\x60\x60") and
+        !std.mem.startsWith(u8, prose, "~~~");
+}
+
+// Accept an entire blank-delimited paragraph of explicit, simple quote lines.
+// Keep its following blank separators with it so a new <pre> does not eat an
+// initial newline from the next plain block.
+fn quoteRunEnd(text: []const u8, start: usize) ?usize {
+    var i = start;
+    var separated = false;
+    while (i < text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        const line = text[i..end];
+        if (blankBodyLine(line)) {
+            if (i == start) return null;
+            separated = true;
+        } else if (separated) {
+            // A stray leading CR would also disappear at a new <pre> boundary.
+            return if (line[0] == '\r') null else i;
+        } else if (!plainQuoteLine(line)) return null;
+        i = if (end == text.len) end else end + 1;
+    }
+    return i;
+}
+
+/// Display fences and standalone quotes without turning Markdown links,
+/// embedded HTML or language tags into markup. Keep literals for copying.
 fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
     if (!assistant or text.len > 256 * 1024) return block(w, text, false);
     var start: usize = 0;
@@ -306,9 +344,26 @@ fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
     var marker: u8 = 0;
     var width: usize = 0;
     var allow_indented = true;
+    var after_blank = true;
     var i: usize = 0;
     while (i < text.len) {
         const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        const raw_line = text[i..end];
+        const paragraph_start = after_blank;
+        after_blank = blankBodyLine(raw_line);
+        // Do not classify quote-looking text during a fence or its legacy replay.
+        if (allow_indented and marker == 0 and paragraph_start and std.mem.startsWith(u8, raw_line, "> ")) {
+            if (quoteRunEnd(text, i)) |quote_end| {
+                try block(w, text[start..i], false);
+                try w.writeAll("<blockquote>");
+                try block(w, text[i..quote_end], false);
+                try w.writeAll("</blockquote>");
+                start = quote_end;
+                i = quote_end;
+                after_blank = true;
+                continue;
+            }
+        }
         var marker_at = i;
         while (allow_indented and marker_at - i < 3 and marker_at < end and text[marker_at] == ' ') marker_at += 1;
         const line = std.mem.trimEnd(u8, text[marker_at..end], " \t\r");
@@ -682,4 +737,73 @@ test "export escapes session metadata, attributes and IDs; excludes sibling bran
         try std.testing.expect(std.mem.indexOf(u8, html, raw) == null);
     }
     try std.testing.expect(std.mem.indexOf(u8, html, "&lt;tag&gt;") != null);
+}
+
+test "export HTML quotes only standalone assistant prose without changing copied text" {
+    const t = std.testing;
+    const Fixture = struct {
+        source: []const u8,
+        expected: []const u8,
+        assistant: bool = true,
+    };
+    const quote = "> <tag a=\"x\"> & O'Reilly\x01\r\n> [literal](https://example.invalid)\r\n\r\n";
+    const escaped_quote = "&gt; &lt;tag a=&quot;x&quot;&gt; &amp; O&#39;Reilly&#xfffd;\r\n&gt; [literal](https://example.invalid)\r\n\r\n";
+    for ([_]Fixture{
+        .{
+            .source = "before\r\n\r\n" ++ quote ++ "after",
+            .expected = "<pre>before\r\n\r\n</pre><blockquote><pre>" ++ escaped_quote ++ "</pre></blockquote><pre>after</pre>",
+        },
+        .{
+            .source = "> at the end",
+            .expected = "<blockquote><pre>&gt; at the end</pre></blockquote>",
+        },
+        .{
+            .source = quote,
+            .expected = "<pre>" ++ escaped_quote ++ "</pre>",
+            .assistant = false,
+        },
+        .{
+            .source = "~~~md\n\n> fenced <&>\n\n~~~\n",
+            .expected = "<pre class=\"code\"><code>~~~md\n\n&gt; fenced &lt;&amp;&gt;\n\n~~~\n</code></pre>",
+        },
+        .{
+            .source = "> before fence\n\n~~~\n> inside fence\n~~~\n\n> after fence",
+            .expected = "<blockquote><pre>&gt; before fence\n\n</pre></blockquote>" ++
+                "<pre class=\"code\"><code>~~~\n&gt; inside fence\n~~~\n</code></pre>" ++
+                "<pre>\n</pre><blockquote><pre>&gt; after fence</pre></blockquote>",
+        },
+        .{
+            .source = "  \x60\x60\x60unclosed\n\n> still in the legacy tail\n\n",
+            .expected = "<pre>  \x60\x60\x60unclosed\n\n&gt; still in the legacy tail\n\n</pre>",
+        },
+        .{
+            .source = "> top\n> > nested\n\n",
+            .expected = "<pre>&gt; top\n&gt; &gt; nested\n\n</pre>",
+        },
+        .{
+            .source = "> top\nlazy continuation\n> not a separate quote\n\n",
+            .expected = "<pre>&gt; top\nlazy continuation\n&gt; not a separate quote\n\n</pre>",
+        },
+        .{
+            .source = "paragraph\n> not standalone\n\n",
+            .expected = "<pre>paragraph\n&gt; not standalone\n\n</pre>",
+        },
+        .{
+            .source = "> top\n> \n> malformed run\n",
+            .expected = "<pre>&gt; top\n&gt; \n&gt; malformed run\n</pre>",
+        },
+        .{
+            .source = "> top\n> \x60\x60\x60zig\n> quoted fence\n> \x60\x60\x60\n",
+            .expected = "<pre>&gt; top\n&gt; \x60\x60\x60zig\n&gt; quoted fence\n&gt; \x60\x60\x60\n</pre>",
+        },
+    }) |sample| {
+        var exact: ExportWriter = .{ .output = .init(t.allocator), .limit = sample.expected.len };
+        defer exact.output.deinit();
+        try body(&exact, sample.source, sample.assistant);
+        try t.expectEqualStrings(sample.expected, exact.output.written());
+
+        var short: ExportWriter = .{ .output = .init(t.allocator), .limit = sample.expected.len - 1 };
+        defer short.output.deinit();
+        try t.expectError(error.ExportTooLarge, body(&short, sample.source, sample.assistant));
+    }
 }
