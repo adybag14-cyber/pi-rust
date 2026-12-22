@@ -185,10 +185,47 @@ fn natural(raw: []const u8) ?usize {
     return std.fmt.parseInt(usize, raw, 10) catch std.math.maxInt(usize);
 }
 
-fn lookup(target: []const u8, args: []const []const u8, all: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, target, "@") or std.mem.eql(u8, target, "ARGUMENTS")) return all;
+const ArgumentValue = union(enum) {
+    bytes: []const u8,
+    joined: []const []const u8,
+
+    fn isEmpty(self: ArgumentValue) bool {
+        return switch (self) {
+            .bytes => |bytes| bytes.len == 0,
+            .joined => |parts| parts.len == 0 or (parts.len == 1 and parts[0].len == 0),
+        };
+    }
+
+    fn appendBounded(self: ArgumentValue, gpa: Allocator, out: *std.ArrayList(u8), remaining: usize) !void {
+        switch (self) {
+            .bytes => |bytes| {
+                if (bytes.len > remaining) return error.PromptTooLarge;
+                try out.appendSlice(gpa, bytes);
+            },
+            .joined => |parts| {
+                // Count space separators and borrowed bytes before reserving
+                // destination space. Subtract to avoid overflow.
+                const separators = parts.len -| 1;
+                if (separators > remaining) return error.PromptTooLarge;
+                var left = remaining - separators;
+                for (parts) |part| {
+                    if (part.len > left) return error.PromptTooLarge;
+                    left -= part.len;
+                }
+                try out.ensureUnusedCapacity(gpa, remaining - left);
+                for (parts, 0..) |part, index| {
+                    if (index != 0) out.appendAssumeCapacity(' ');
+                    try out.appendSlice(gpa, part);
+                }
+            },
+        }
+    }
+};
+
+fn lookup(target: []const u8, args: []const []const u8) ?ArgumentValue {
+    if (std.mem.eql(u8, target, "@") or std.mem.eql(u8, target, "ARGUMENTS")) return .{ .joined = args };
     const n = natural(target) orelse return null;
-    return if (n == 0 or n > args.len) "" else args[n - 1];
+    return .{ .bytes = if (n == 0 or n > args.len) "" else args[n - 1] };
 }
 
 fn digits(raw: []const u8) usize {
@@ -203,12 +240,12 @@ fn targetLength(raw: []const u8) usize {
     return digits(raw);
 }
 
-const Replacement = struct { value: []const u8, consumed: usize };
+const Replacement = struct { value: ArgumentValue, consumed: usize };
 
 /// Match only a valid prefix following `${`. A malformed brace does not
 /// swallow later tokens. Search for a closing brace only after matching a
 /// valid default prefix; a failed search covers the rest of the template.
-fn braced(arena: Allocator, raw: []const u8, args: []const []const u8, all: []const u8, exhausted: *bool) !?Replacement {
+fn braced(raw: []const u8, args: []const []const u8, exhausted: *bool) ?Replacement {
     const key = targetLength(raw);
     if (key == 0) return null;
     if (std.mem.startsWith(u8, raw[key..], ":-")) {
@@ -216,8 +253,8 @@ fn braced(arena: Allocator, raw: []const u8, args: []const []const u8, all: []co
             exhausted.* = true;
             return null;
         };
-        const value = lookup(raw[0..key], args, all) orelse unreachable;
-        return .{ .value = if (value.len == 0) raw[key + 2 .. end] else value, .consumed = end + 1 };
+        const value = lookup(raw[0..key], args) orelse unreachable;
+        return .{ .value = if (value.isEmpty()) .{ .bytes = raw[key + 2 .. end] } else value, .consumed = end + 1 };
     }
     if (!std.mem.startsWith(u8, raw, "@:")) return null;
     var i = 2 + digits(raw[2..]);
@@ -230,7 +267,7 @@ fn braced(arena: Allocator, raw: []const u8, args: []const []const u8, all: []co
     }
     if (i >= raw.len or raw[i] != '}') return null;
     return .{
-        .value = if (start >= args.len) "" else try std.mem.join(arena, " ", args[start..@min(start +| length, args.len)]),
+        .value = if (start >= args.len) .{ .bytes = "" } else .{ .joined = args[start..@min(start +| length, args.len)] },
         .consumed = i + 1,
     };
 }
@@ -239,9 +276,6 @@ fn braced(arena: Allocator, raw: []const u8, args: []const []const u8, all: []co
 /// Bound the expanded prompt to avoid accidental quadratic memory growth.
 pub fn substituteArgs(gpa: Allocator, template: []const u8, args: []const []const u8) ![]u8 {
     const max = 2 * 1024 * 1024;
-    var tmp = std.heap.ArenaAllocator.init(gpa);
-    defer tmp.deinit();
-    const all = try std.mem.join(tmp.allocator(), " ", args);
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(gpa);
     var no_more_braces = false;
@@ -249,21 +283,20 @@ pub fn substituteArgs(gpa: Allocator, template: []const u8, args: []const []cons
     while (i < template.len) {
         if (template[i] == '$' and i + 1 < template.len) {
             var end = i + 1;
-            var value: ?[]const u8 = null;
+            var value: ?ArgumentValue = null;
             if (template[end] == '{') {
                 if (!no_more_braces) {
-                    if (try braced(tmp.allocator(), template[end + 1 ..], args, all, &no_more_braces)) |match| {
+                    if (braced(template[end + 1 ..], args, &no_more_braces)) |match| {
                         value = match.value;
                         end += 1 + match.consumed;
                     }
                 }
             } else {
                 end += targetLength(template[end..]);
-                value = lookup(template[i + 1 .. end], args, all);
+                value = lookup(template[i + 1 .. end], args);
             }
             if (value) |v| {
-                if (v.len > max - output.items.len) return error.PromptTooLarge;
-                try output.appendSlice(gpa, v);
+                try v.appendBounded(gpa, &output, max - output.items.len);
                 i = end;
                 continue;
             }
@@ -443,6 +476,49 @@ test "invalid outer placeholders preserve valid inner references; inserted value
     const result = try substituteArgs(t.allocator, "${invalid:$1}|${@:1:$2}|${1:-$2}|${3:-$2}|${@:0:0}|${3:-$2", &.{ "$2", "z" });
     defer t.allocator.free(result);
     try t.expectEqualStrings("${invalid:$2}|${@:1:z}|$2|$2||${3:-z", result);
+}
+
+test "joined prompt arguments respect the remaining budget before allocation" {
+    const t = std.testing;
+    const limit = 2 * 1024 * 1024;
+    const payload = try t.allocator.alloc(u8, limit - 1);
+    defer t.allocator.free(payload);
+    @memset(payload, 'x');
+
+    const too_long = [_][]const u8{ "a", payload };
+    var refused = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const blocked = refused.allocator();
+    try t.expectError(error.PromptTooLarge, substituteArgs(blocked, "${@:1:2}", &too_long));
+    try t.expectError(error.PromptTooLarge, substituteArgs(blocked, "$ARGUMENTS", &too_long));
+    try t.expect(!refused.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), refused.alloc_index);
+
+    const fitting = [_][]const u8{ "a", payload[0 .. payload.len - 1], "unselected" };
+    var after_prefix = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    try t.expectError(error.PromptTooLarge, substituteArgs(after_prefix.allocator(), "p${@:1:2}", &fitting));
+    try t.expect(!after_prefix.has_induced_failure);
+    const exact = try substituteArgs(t.allocator, "${@:1:2}", &fitting);
+    defer t.allocator.free(exact);
+    try t.expectEqual(@as(usize, limit), exact.len);
+    try t.expectEqualStrings("a ", exact[0..2]);
+    try t.expect(std.mem.eql(u8, fitting[1], exact[2..]));
+
+    var scratch: [1024]u8 = undefined;
+    var small = std.heap.FixedBufferAllocator.init(&scratch);
+    const small_allocator = small.allocator();
+    const used = try substituteArgs(small_allocator, "$1", &.{ "kept", payload });
+    defer small_allocator.free(used);
+    try t.expectEqualStrings("kept", used);
+
+    for ([_]struct { parts: []const []const u8, expected: []const u8 }{
+        .{ .parts = &.{}, .expected = "fallback" },
+        .{ .parts = &.{""}, .expected = "fallback" },
+        .{ .parts = &.{ "", "" }, .expected = " " },
+    }) |example| {
+        const result = try substituteArgs(t.allocator, "${ARGUMENTS:-fallback}", example.parts);
+        defer t.allocator.free(result);
+        try t.expectEqualStrings(example.expected, result);
+    }
 }
 
 test "pinned Pi prompt argument and substitution assertions" {
