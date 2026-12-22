@@ -93,6 +93,8 @@ fn fallbackBodyDescription(line: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, line, " \r\t");
     // Keep skipping blank and hash-only lines, including mixed hash and space.
     if (std.mem.trim(u8, trimmed, " \r\t#").len == 0) return "";
+    // Match Pi's blank-line test without trimming any selected summary.
+    if (@import("../agent/command_space.zig").trim(trimmed).len == 0) return "";
 
     const candidate = std.mem.trimStart(u8, line, " ");
     if (line.len - candidate.len > 3) return trimmed;
@@ -225,5 +227,29 @@ test "Markdown body descriptions preserve literal hashes and only strip ATX head
     try t.expect(explicit.has_description);
     try t.expect(explicit.manual_only);
     try t.expectEqualStrings("#literal C#", explicit.description);
+    try t.expectEqualStrings(body, explicit.body);
+}
+
+test "prompt body descriptions skip ECMAScript-whitespace-only lines" {
+    const t = std.testing;
+    const cases = [_]struct { source: []const u8, summary: []const u8 }{
+        .{ .source = " \u{00a0}\u{2003}\t\u{3000}\r\nVisible project summary\nOther text", .summary = "Visible project summary" },
+        .{ .source = "\u{00a0}\n\u{3000}\n", .summary = "" },
+        .{ .source = "\u{00a0}Visible margin\nOther text", .summary = "\u{00a0}Visible margin" },
+        .{ .source = "\u{200b}\nOther text", .summary = "\u{200b}" },
+        .{ .source = "\u{0085}\nOther text", .summary = "\u{0085}" },
+    };
+    for (cases) |example| {
+        const doc = parse(example.source);
+        try t.expect(!doc.has_description);
+        try t.expectEqualStrings(example.summary, doc.description);
+        try t.expectEqualStrings(example.source, doc.body);
+    }
+
+    const body = "\u{00a0}\nThe body stays literal\n";
+    const explicit = parse("---\ndescription: '\u{00a0}'\ndisable-model-invocation: true\n---\n" ++ body);
+    try t.expect(explicit.has_description);
+    try t.expect(explicit.manual_only);
+    try t.expectEqualStrings("\u{00a0}", explicit.description);
     try t.expectEqualStrings(body, explicit.body);
 }
