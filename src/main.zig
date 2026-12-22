@@ -93,8 +93,9 @@ fn start(init: std.process.Init) !void {
     const io = init.io;
     const environ: *const std.process.Environ.Map = init.environ_map;
 
-    tui.render.setColor(environ.get("NO_COLOR") == null and
-        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb") and (Io.File.stdout().isTty(io) catch false));
+    const color_output_enabled = environ.get("NO_COLOR") == null and
+        !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb") and (Io.File.stdout().isTty(io) catch false);
+    tui.render.setColor(color_output_enabled);
 
     const raw_args = try init.minimal.args.toSlice(arena);
     var cli = try coding.args.parseArgs(arena, raw_args);
@@ -1091,6 +1092,15 @@ fn start(init: std.process.Init) !void {
     const local_fullscreen_terminal = fullscreen and environ.get("SSH_CONNECTION") == null and
         environ.get("SSH_CLIENT") == null and environ.get("SSH_TTY") == null and
         environ.get("TMUX") == null and environ.get("STY") == null;
+    const owner_palette_auto_rgb: ?bool = if (coding.settings.LocalPresentation.ownerPaletteReloadAllowed(
+        &settings,
+        color_output_enabled,
+        local_fullscreen_terminal,
+        agent_dir != null,
+    ))
+        (if (settings.true_color == null) themes.options.rgb_enabled else tui.theme.trueColor(environ, null))
+    else
+        null;
     const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try coding.live_state.expand(&live, arena, try joinMessages(arena, cli.messages.items), vendor);
@@ -1306,6 +1316,7 @@ fn start(init: std.process.Init) !void {
                 .live = &live,
                 .themes = &themes,
                 .local_presentation = if (local_fullscreen_terminal) &presentation else null,
+                .owner_palette_auto_rgb = owner_palette_auto_rgb,
                 .pad_collected_reports = local_collected_output and turn_output_pad,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
