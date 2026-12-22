@@ -400,14 +400,23 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
     if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
     var text: std.Io.Writer.Allocating = .init(arena);
     var calls: std.Io.Writer.Allocating = .init(arena);
+    // Keep the historical presentation (including its image placeholder) separate
+    // from actual assistant text for RPC. Most entries need no second buffer.
+    var rpc_text: ?std.Io.Writer.Allocating = null;
     if (content == .string) {
         try text.writer.writeAll(content.string);
     } else if (content == .array) {
         for (content.array.items) |block| {
             const kind = try string(block, "type");
             if (eq(kind, "text")) {
-                try text.writer.writeAll(try string(block, "text"));
+                const body = try string(block, "text");
+                try text.writer.writeAll(body);
+                if (rpc_text) |*actual| try actual.writer.writeAll(body);
             } else if (eq(kind, "image")) {
+                if (assistant and rpc_text == null) {
+                    rpc_text = .init(arena);
+                    try rpc_text.?.writer.writeAll(text.written());
+                }
                 try text.writer.writeAll("[image omitted]");
             } else if (eq(kind, "toolCall") and assistant) {
                 const args = try field(block, "arguments");
@@ -450,6 +459,7 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
         .display = display.bool,
         .stop_reason = if (assistant and msg.object.contains("stopReason")) try @import("session.zig").StopReason.parse(try string(msg, "stopReason")) else null,
         .content = text.written(),
+        .projected_assistant_rpc_text = if (rpc_text) |*actual| actual.written() else null,
         .tool_call_id = if (tool) try string(msg, "toolCallId") else null,
         .tool_calls_json = if (calls.written().len > 0) calls.written() else null,
         .tool_name = if (tool and msg.object.contains("toolName")) try string(msg, "toolName") else null,
@@ -462,6 +472,19 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
         .duration_ms = if (assistant) try @import("session.zig").durationMs(msg.object.get("durationMs")) else null,
         .timestamp_ms = if (!time_known.bool) null else if (msg.object.get("timestamp")) |v| if (v == .integer) v.integer else null else null,
     });
+}
+
+test "Pi assistant image placeholders remain presentation only for the RPC read" {
+    const t = std.testing;
+    const source =
+        \\{"type":"session","version":3,"id":"assistant-image-view","cwd":"."}
+        \\{"type":"message","id":"user","parentId":null,"message":{"role":"user","content":"fictional original question"}}
+        \\{"type":"message","id":"answer","parentId":"user","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"before "},{"type":"image","data":"not read"},{"type":"text","text":"after [image omitted]"}]}}
+    ;
+    var sess = try project(t.allocator, source);
+    defer sess.deinit();
+    try t.expectEqualStrings("before [image omitted]after [image omitted]", sess.lastAssistantText().?);
+    try t.expectEqualStrings("before after [image omitted]", sess.lastAssistantRpcText().?);
 }
 
 test "Pi projection preserves bookmarks on retained compaction and branch summaries" {

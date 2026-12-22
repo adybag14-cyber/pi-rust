@@ -5,6 +5,7 @@ const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
 const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ pixel ++ "\"}";
 pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
+    .{ "test_rpc_last_assistant_text_ignores_imported_display_only_image_markers", lastAssistantAuthoredText },
     .{ "test_rpc_queue_inventory_reports_only_lane_counts", queueInventory },
     .{ "test_rpc_pi_command_format_preserves_admitted_resource_provenance_and_order", piCommandFormat },
     .{ "test_rpc_prompt_catalogue_preserves_literal_hashes_in_body_fallback_descriptions", promptCatalogueLiteralHashes },
@@ -19,6 +20,76 @@ pub const cases = .{
     .{ "test_rpc_visible_fork_messages_fail_closed_on_projection_limits", visibleForkBounds },
     .{ "test_rpc_visible_fork_targets_report_only_admitted_boundaries", visibleForkTargetReads },
 };
+
+fn lastAssistantAuthoredText(ctx: *Case) !void {
+    try ctx.answers(&.{});
+    const prefix =
+        \\{"type":"session","version":3,"id":"assistant-authored-blocks","cwd":"."}
+        \\{"type":"message","id":"old-user","parentId":null,"message":{"role":"user","content":"fictional original prompt"}}
+        \\{"type":"message","id":"old","parentId":"old-user","message":{"role":"assistant","stopReason":"stop","content":"\u00a0earlier visible answer\u3000"}}
+        \\{"type":"message","id":"user","parentId":"old","message":{"role":"user","content":"fictional current prompt"}}
+        \\
+    ;
+    const authored_requests =
+        \\{"type":"get_last_assistant_text","id":"legacy"}
+        \\{"type":"get_last_assistant_text","id":"scoped","assistantTextScope":"current-turn"}
+        \\
+    ;
+    const scenarios = [_]struct { record: []const u8, legacy: []const u8, scoped: []const u8, status: []const u8 }{
+        .{
+            .record =
+            \\{"type":"message","id":"latest","parentId":"user","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"\u00a0literal [image omitted] "},{"type":"thinking","thinking":"hidden fictional thought"},{"type":"image","mimeType":"image/png","data":"fictional image bytes not used"},{"type":"redacted_thinking","data":"hidden fictional redaction"},{"type":"text","text":"suffix\u3000"}]}}
+            \\
+            ,
+            .legacy = "\"literal [image omitted] suffix\"",
+            .scoped = "\"literal [image omitted] suffix\"",
+            .status = "complete",
+        },
+        .{
+            .record =
+            \\{"type":"message","id":"latest","parentId":"user","message":{"role":"assistant","stopReason":"stop","content":[{"type":"image","data":"not read"},{"type":"thinking","thinking":"hidden fictional thought"},{"type":"text","text":"\u0009\u00a0\u3000"}]}}
+            \\
+            ,
+            .legacy = "null",
+            .scoped = "null",
+            .status = "noVisibleText",
+        },
+        .{
+            .record =
+            \\{"type":"message","id":"latest","parentId":"user","message":{"role":"assistant","stopReason":"length","content":[{"type":"image","data":"not read"},{"type":"text","text":"\u0009\u00a0\u3000"}]}}
+            \\
+            ,
+            .legacy = "\"earlier visible answer\"",
+            .scoped = "null",
+            .status = "incomplete",
+        },
+        .{
+            .record =
+            \\{"type":"message","id":"latest","parentId":"user","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"\u00a0partial "},{"type":"image","data":"not read"},{"type":"text","text":"answer\u3000"}]}}
+            \\
+            ,
+            .legacy = "\"partial answer\"",
+            .scoped = "null",
+            .status = "incomplete",
+        },
+    };
+    for (scenarios, 0..) |scenario, i| {
+        const archive = try std.fmt.allocPrint(ctx.a, "owned-assistant-authored-{d}.jsonl", .{i});
+        const source = try std.mem.concat(ctx.a, u8, &.{ prefix, scenario.record });
+        try ctx.write(archive, source);
+        const result = try ctx.pi(&.{ "--mode", "rpc", "--session", archive, "--no-session", "--no-tools", "--no-mcp" }, .{ .input = authored_requests });
+        const envelope = ",\"type\":\"response\",\"command\":\"get_last_assistant_text\",\"success\":true,\"data\":{\"text\":";
+        const expected = try std.mem.concat(ctx.a, u8, &.{
+            "{\"id\":\"legacy\"", envelope, scenario.legacy, "}}\n",
+            "{\"id\":\"scoped\"", envelope, scenario.scoped, ",\"status\":\"",
+            scenario.status,      "\"}}\n",
+        });
+        try std.testing.expectEqualStrings("", result.stderr);
+        try std.testing.expectEqualStrings(expected, result.stdout);
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
 
 fn pagedEntries(ctx: *Case) !void {
     const first = "page-entries-first.jsonl";

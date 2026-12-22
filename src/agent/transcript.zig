@@ -71,6 +71,14 @@ const current_assistant_max_bytes: usize = 256 * 1024;
 /// turn on this selected ancestry. Do not cross ambiguous or replayed
 /// boundaries, and only inspect text once the relevant row is known.
 pub fn currentTurnAssistantText(sess: *const session.Session) !CurrentTurnAssistantText {
+    return currentTurnAssistantTextImpl(sess, false);
+}
+
+pub fn currentTurnAssistantRpcText(sess: *const session.Session) !CurrentTurnAssistantText {
+    return currentTurnAssistantTextImpl(sess, true);
+}
+
+fn currentTurnAssistantTextImpl(sess: *const session.Session, comptime rpc: bool) !CurrentTurnAssistantText {
     var current = sess.lastEntryId();
     var latest: ?*const session.SessionEntry = null;
     var scanned: usize = 0;
@@ -94,7 +102,15 @@ pub fn currentTurnAssistantText(sess: *const session.Session) !CurrentTurnAssist
             if (reason != .stop or selected.tool_call_id != null or selected.tool_name != null) return .incomplete;
             if (selected.content.len > current_assistant_max_bytes) return error.AssistantTurnTooLarge;
             if (hidden(selected) != null) return .noVisibleText;
-            const answer_text = @import("command_space.zig").trim(selected.content);
+            const raw = if (rpc) selected.projected_assistant_rpc_text orelse selected.content else selected.content;
+            if (rpc and selected.projected_assistant_rpc_text != null) {
+                // Removing a display marker can join formerly separated words.
+                // Apply the same exclusion to that view without broadening it.
+                var projected = selected.*;
+                projected.content = raw;
+                if (hidden(&projected) != null) return .noVisibleText;
+            }
+            const answer_text = @import("command_space.zig").trim(raw);
             if (answer_text.len == 0) return .noVisibleText;
             return .{ .complete = answer_text };
         }
