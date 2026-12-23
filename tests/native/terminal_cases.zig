@@ -5407,22 +5407,22 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
 
     const profile = "agent/settings.json";
     const project = ".pi/settings.json";
-    const initial = "{\"showHardwareCursor\":true,\"editorPaddingX\":0}";
-    const soft = "{\"showHardwareCursor\":false}";
+    const initial = "{\"editorPaddingX\":0}";
+    const hard = "{\"showHardwareCursor\":true}";
     const malformed = "{\"showHardwareCursor\":\"false\"}";
     const omitted = "{}";
-    const off_request = "write fictional cursor off";
+    const on_request = "write fictional cursor on";
     const bad_request = "write fictional malformed cursor";
     const omit_request = "write fictional absent cursor";
-    const off_done = "q40 off profile write finished";
+    const on_done = "q40 on profile write finished";
     const bad_done = "q40 malformed profile write finished";
     const omit_done = "q40 omission profile write finished";
-    const off_id = "q40-owner-cursor-off";
+    const on_id = "q40-owner-cursor-on";
     const bad_id = "q40-owner-cursor-malformed";
     const omit_id = "q40-owner-cursor-omitted";
     const old_probe = "q40-start-";
     const pending_probe = "q40-pending-";
-    const soft_probe = "q40-soft-";
+    const hard_probe = "q40-hard-";
     const retained_probe = "q40-retained-";
     const reset_probe = "q40-default-";
     const move_inside = "Z\x1b[D";
@@ -5430,6 +5430,7 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
     // present in both modes; only software paints the reverse-video cell.
     const hardware = "\x1b7Z\x1b8";
     const software = "\x1b7\x1b[7mZ\x1b[27m\x1b8";
+    const software_prompt = "> \x1b7\x1b[7m \x1b[27m\x1b8";
 
     const Fixture = struct {
         fn writeProfile(c: *Case, request: []const u8, value: []const u8, id: []const u8) !Case.Json {
@@ -5454,8 +5455,8 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
     try ctx.write(profile, initial);
     try ctx.write(project, "{}");
     try ctx.answersValue([_]Case.Json{
-        try Fixture.writeProfile(ctx, off_request, soft, off_id),
-        try Fixture.wroteProfile(ctx, off_done, soft, off_id),
+        try Fixture.writeProfile(ctx, on_request, hard, on_id),
+        try Fixture.wroteProfile(ctx, on_done, hard, on_id),
         try Fixture.writeProfile(ctx, bad_request, malformed, bad_id),
         try Fixture.wroteProfile(ctx, bad_done, malformed, bad_id),
         try Fixture.writeProfile(ctx, omit_request, omitted, omit_id),
@@ -5468,22 +5469,22 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
         .report_timeout_state = true,
         .stages = &.{
             .{ .keys = old_probe ++ move_inside },
-            .{ .wait_for = .{ .saw = old_probe ++ hardware }, .keys = "\x03" },
-            .{ .wait_for = .prompt, .keys = off_request ++ "\r" },
-            .{ .wait_for = .prompt, .keys = pending_probe ++ move_inside },
-            .{ .wait_for = .{ .saw = pending_probe ++ hardware }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = old_probe ++ software }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = software_prompt }, .keys = on_request ++ "\r" },
+            .{ .wait_for = .{ .saw = software_prompt }, .keys = pending_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = pending_probe ++ software }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = software_prompt }, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = hard_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = hard_probe ++ hardware }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = bad_request ++ "\r" },
             .{ .wait_for = .prompt, .keys = "/reload\r" },
-            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = soft_probe ++ move_inside },
-            .{ .wait_for = .{ .saw = soft_probe ++ software }, .keys = "\x03" },
-            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = bad_request ++ "\r" },
-            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = "/reload\r" },
-            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = retained_probe ++ move_inside },
-            .{ .wait_for = .{ .saw = retained_probe ++ software }, .keys = "\x03" },
-            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = omit_request ++ "\r" },
-            .{ .wait_for = .{ .saw = "> \x1b7\x1b[7m \x1b[27m\x1b8" }, .keys = "/reload\r" },
-            .{ .wait_for = .prompt, .keys = reset_probe ++ move_inside },
-            .{ .wait_for = .{ .saw = reset_probe ++ hardware }, .keys = "\x03" },
-            .{ .wait_for = .prompt, .keys = "/quit\r" },
+            .{ .wait_for = .prompt, .keys = retained_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = retained_probe ++ hardware }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = omit_request ++ "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = software_prompt }, .keys = reset_probe ++ move_inside },
+            .{ .wait_for = .{ .saw = reset_probe ++ software }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = software_prompt }, .keys = "/quit\r" },
         },
     }));
 
@@ -5491,17 +5492,17 @@ fn reloadComposerHardwareCursor(ctx: *Case) !void {
     // the opposite tuple only before that stage's verified pre-cancel paint.
     var ordered_cursor: usize = 0;
     for ([_]struct { expected: []const u8, opposite: ?[]const u8 = null }{
-        .{ .expected = old_probe ++ hardware, .opposite = old_probe ++ software },
-        .{ .expected = off_done },
-        .{ .expected = pending_probe ++ hardware, .opposite = pending_probe ++ software },
+        .{ .expected = old_probe ++ software, .opposite = old_probe ++ hardware },
+        .{ .expected = on_done },
+        .{ .expected = pending_probe ++ software, .opposite = pending_probe ++ hardware },
         .{ .expected = "Reloaded:" },
-        .{ .expected = soft_probe ++ software, .opposite = soft_probe ++ hardware },
+        .{ .expected = hard_probe ++ hardware, .opposite = hard_probe ++ software },
         .{ .expected = bad_done },
         .{ .expected = "Reloaded:" },
-        .{ .expected = retained_probe ++ software, .opposite = retained_probe ++ hardware },
+        .{ .expected = retained_probe ++ hardware, .opposite = retained_probe ++ software },
         .{ .expected = omit_done },
         .{ .expected = "Reloaded:" },
-        .{ .expected = reset_probe ++ hardware, .opposite = reset_probe ++ software },
+        .{ .expected = reset_probe ++ software, .opposite = reset_probe ++ hardware },
     }) |phase| {
         const fresh = output[ordered_cursor..];
         try Case.contains(fresh, phase.expected);
