@@ -304,12 +304,13 @@ fn start(init: std.process.Init) !void {
     }
 
     // Informational and archive modes above, as well as the saved picker,
-    // keep their existing dispositions. Check literal titles before opening
-    // a normal text session or resolving model and credential inputs.
+    // keep their existing dispositions. Normalize launch titles before
+    // opening a normal text session or resolving model and credential inputs.
+    var launch_title_storage: [launch_title_max_bytes]u8 = undefined;
     const ordinary_title_launch = cli.mode == .text and !cli.no_session and cli.export_path == null and
         !cli.list_sessions and !cli.resume_session and cli.fork == null and cli.session_leaf == null;
     if (ordinary_title_launch) {
-        if (cli.name) |name| try agent.session.validateLiteralName(name);
+        if (cli.name) |name| cli.name = try normalizeLaunchName(name, &launch_title_storage);
     }
 
     // Noninteractive sessions cannot grant trust on the user's behalf.
@@ -385,12 +386,12 @@ fn start(init: std.process.Init) !void {
         const choice = try selectSession(gpa, io, prompt_reader, sessions, &parent_hints, fullscreen, keybindings_source, title_scope) orelse return;
         const selected_row = sessions[choice];
         cli.session = try arena.dupe(u8, selected_row.path);
-        // A forced plain reader can select from a pipe. Validate only after
+        // A forced plain reader can select from a pipe. Normalize only after
         // a real TTY confirmation, before model, credentials or Store work.
         if (cli.resume_session and cli.mode == .text and !cli.no_session and input_terminal and output_terminal and
             cli.export_path == null and cli.fork == null and cli.session_leaf == null)
         {
-            if (cli.name) |name| try agent.session.validateLiteralName(name);
+            if (cli.name) |name| cli.name = try normalizeLaunchName(name, &launch_title_storage);
         }
         if (cli.resume_session and cli.name != null and cli.mode == .text and !cli.no_session and
             cli.export_path == null and cli.fork == null and cli.session_leaf == null)
@@ -605,15 +606,20 @@ fn start(init: std.process.Init) !void {
     defer if (opened_export_input) |path| gpa.free(path);
 
     // A forced interactive reader can confirm a saved row from redirected
-    // input. Keep prior startup refusals, then validate before admitting the
-    // selected archive to the Store. Real TTY choices were checked earlier.
+    // input. Keep prior startup refusals, then normalize before admitting the
+    // selected archive to the Store. Real TTY choices were handled earlier.
     if (cli.resume_session and cli.interactive and cli.mode == .text and cli.session != null and
         (!input_terminal or !output_terminal) and !cli.no_session and
         cli.export_path == null and cli.fork == null and cli.session_leaf == null)
     {
-        if (cli.name) |name| try agent.session.validateLiteralName(name);
+        if (cli.name) |name| cli.name = try normalizeLaunchName(name, &launch_title_storage);
     }
 
+    // A bare title selector names existing history, not a new path or ID.
+    const titled_existing_source = ordinary_title_launch and cli.name != null and (if (cli.session) |source|
+        std.mem.indexOfAny(u8, source, "/\\") == null and !std.mem.endsWith(u8, source, ".jsonl")
+    else
+        false);
     // Session directory
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
         .source = cli.session,
@@ -621,7 +627,7 @@ fn start(init: std.process.Init) !void {
         .leaf_id = cli.session_leaf,
         .fork_source = cli.fork,
         .latest = cli.continue_session,
-        .require_existing = cli.resume_session,
+        .require_existing = cli.resume_session or titled_existing_source,
         .project_only = cli.resume_session,
         .expected_source_id = confirmed_title_id,
         .persist = !cli.no_session,
@@ -630,13 +636,17 @@ fn start(init: std.process.Init) !void {
     });
     defer store.deinit();
     const sess = &store.session;
+    // A filename alone cannot make an unrelated stored ID a match.
+    if (titled_existing_source and store.exists and !sess.foreign_source and agent.session.sameProject(sess.cwd, cwd)) {
+        if (!std.mem.startsWith(u8, sess.id, cli.session.?)) return error.SessionChanged;
+    }
 
     if (cli.export_path) |ep|
         try coding.export_html.checkPrintSessionDestination(gpa, io, &store, opened_export_input, ep);
 
     if (cli.name) |n| {
-        // Only a literally repeated title on our clean existing native file
-        // can skip dirtying it, and the admitted bytes must still match.
+        // An unchanged effective title on our clean existing native file
+        // can skip dirtying it, but the admitted bytes must still match.
         const same_stored_title = cli.mode == .text and !cli.print and !cli.no_session and
             cli.session_leaf == null and cli.export_path == null and cli.fork == null and
             store.exists and store.path != null and !sess.foreign_source and !sess.dirty and
@@ -645,6 +655,16 @@ fn start(init: std.process.Init) !void {
             try store.ensureCurrent(io);
         } else {
             try sess.setName(n);
+            const explicit_slot = cli.session_id != null or (if (cli.session) |source|
+                std.mem.indexOfAny(u8, source, "/\\") != null or std.mem.endsWith(u8, source, ".jsonl")
+            else
+                false);
+            if (ordinary_title_launch and explicit_slot and store.path != null and !store.exists and
+                sess.saved_hash == null and sess.parent_session == null and sess.tip_id == null and sess.entries.items.len == 0)
+            {
+                // A new explicit slot uses the same deferred first save as a generated slot.
+                store.defer_generated_title_only = true;
+            }
         }
     }
 
@@ -1652,6 +1672,48 @@ fn printSessions(gpa: std.mem.Allocator, io: Io, sessions: []const agent.session
             }
         }
     }
+}
+
+const launch_title_max_bytes = 256;
+
+fn normalizeLaunchName(raw: []const u8, storage: *[launch_title_max_bytes]u8) ![]const u8 {
+    const view = std.unicode.Utf8View.init(raw) catch return error.InvalidSessionName;
+    var it = view.iterator();
+    var first: ?usize = null;
+    var last: usize = 0;
+    var offset: usize = 0;
+    // Match Pi's ECMAScript trim before collapsing interior CR/LF runs.
+    while (it.nextCodepointSlice()) |part| {
+        const scalar_start = offset;
+        offset += part.len;
+        switch (std.unicode.utf8Decode(part) catch return error.InvalidSessionName) {
+            0x09...0x0d, 0x20, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => {},
+            else => {
+                if (first == null) first = scalar_start;
+                last = offset;
+            },
+        }
+    }
+    const title_start = first orelse return error.InvalidSessionName;
+    const trimmed = raw[title_start..last];
+    if (std.mem.indexOfAny(u8, trimmed, "\r\n") == null) {
+        if (!agent.session.validLabel(trimmed)) return error.InvalidSessionName;
+        return trimmed;
+    }
+
+    var len: usize = 0;
+    var in_break = false;
+    for (trimmed) |byte| {
+        const line_break = byte == '\r' or byte == '\n';
+        if (line_break and in_break) continue;
+        in_break = line_break;
+        if (len == storage.len) return error.InvalidSessionName;
+        storage[len] = if (line_break) ' ' else byte;
+        len += 1;
+    }
+    const title = storage[0..len];
+    if (!agent.session.validLabel(title)) return error.InvalidSessionName;
+    return title;
 }
 
 const LineResumeChoice = union(enum) {

@@ -32,6 +32,8 @@ pub const cases = .{
     .{ "test_cli_plain_saved_listing_refuses_name_and_keeps_archive_unchanged", plainListingRejectsName },
     .{ "test_cli_generated_title_persists_only_with_conversation", deferGeneratedTitle },
     .{ "test_cli_confirmed_plain_resume_refuses_blank_launch_title_without_writes", confirmedPlainResumeLaunchTitle },
+    .{ "test_cli_titled_bare_session_requires_existing_unique_selection", titledBareSessionSelector },
+    .{ "test_cli_titled_bare_session_refuses_unrelated_native_id_at_fast_path", titledBareFastPathIdentity },
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_last_assistant_text_distinguishes_blank_stop_from_blank_length", blankAssistantFinishWire },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
@@ -211,13 +213,14 @@ fn continueFork(ctx: *Case) !void {
 }
 
 fn deferGeneratedContinueTitle(ctx: *Case) !void {
-    const title = "  fictional continue title \u{03a9}  ";
+    const requested_title = "\u{3000}  fictional\r\n\rcontinue  title \u{03a9}\t ";
+    const title = "fictional continue  title \u{03a9}";
     const question = "fictional first question after continue";
     const reply = "fictional first reply after continue";
     try expect((try ctx.sessionFiles()).len == 0);
     try ctx.answers(&.{});
 
-    const empty = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "-n", title }, .{
+    const empty = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "-n", requested_title }, .{
         .input = "/name\n/quit\n",
     });
     try has(empty.stdout, "Session name: " ++ title);
@@ -225,7 +228,7 @@ fn deferGeneratedContinueTitle(ctx: *Case) !void {
     try expect((try ctx.sessionFiles()).len == 0);
 
     try ctx.answers(&.{reply});
-    const first = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "--name", title }, .{
+    const first = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "--name", requested_title }, .{
         .input = question ++ "\n/quit\n",
     });
     try has(first.stdout, reply);
@@ -245,7 +248,7 @@ fn deferGeneratedContinueTitle(ctx: *Case) !void {
     try eql(reply, try text(rows[2], "content"));
 
     try ctx.answers(&.{});
-    const selected = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "-n", title }, .{
+    const selected = try ctx.pi(&.{ "-i", "--continue", "--no-tools", "--no-mcp", "--no-approve", "-n", requested_title }, .{
         .input = "/session\n/quit\n",
     });
     const status = try std.fmt.allocPrint(ctx.a, "session id={s} name={s} messages=2 tip={s}\n", .{ id, title, tip });
@@ -584,6 +587,10 @@ fn repeatLiteralLaunchTitle(ctx: *Case) !void {
         try expect(std.mem.eql(u8, original, try ctx.read(archive)));
     }
 
+    const equivalent = " \u{feff}Exact\r\n\rtitle\u{3000} ";
+    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", archive, "-n", equivalent }, .{ .input = "/quit\n" });
+    try eql(original, try ctx.read(archive));
+
     _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", archive, "-n", "Changed title" }, .{ .input = "/quit\n" });
     const changed = try ctx.read(archive);
     try expect(!std.mem.eql(u8, original, changed));
@@ -636,13 +643,13 @@ fn bareCurrentName(ctx: *Case) !void {
 fn validateLaunchTitle(ctx: *Case) !void {
     const bad_provider = "not-a-real-title-fixture-provider";
     for ([_][]const u8{ "--name", "-n" }) |flag| {
-        for ([_][]const u8{ "", " \u{3000} ", "invalid\x1btitle", "invalid\r\nline", "unsafe\u{202e}title", "n" ** 257 }) |bad| {
+        for ([_][]const u8{ "", " \u{3000} ", "invalid\x1btitle", "\t\r\n\r \u{3000}\r\n", "unsafe\u{202e}title", "n" ** 257 }) |bad| {
             const result = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--provider", bad_provider, flag, bad }, .{ .mock = false, .success = false });
             try has(result.stderr, "InvalidSessionName");
             try not(result.stderr, "UnknownProvider");
             try eql("", result.stdout);
         }
-        const real_route = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--provider", bad_provider, flag, "  fictional name  " }, .{ .mock = false, .success = false });
+        const real_route = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--provider", bad_provider, flag, "  fictional\r\n\rname  " }, .{ .mock = false, .success = false });
         try has(real_route.stderr, "UnknownProvider");
         try not(real_route.stderr, "InvalidSessionName");
     }
@@ -697,10 +704,11 @@ fn plainListingRejectsName(ctx: *Case) !void {
 }
 
 fn deferGeneratedTitle(ctx: *Case) !void {
-    const title = "  fictional launch \u{03a9}  ";
+    const requested_title = "  fictional" ++ ("\r\n" ** 130) ++ "launch  \u{03a9}  ";
+    const title = "fictional launch  \u{03a9}";
     try ctx.answers(&.{});
     for ([_][]const u8{ "--name", "-n" }) |flag| {
-        const seen = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", flag, title }, .{ .input = "/name\n/help\n/quit\n" });
+        const seen = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", flag, requested_title }, .{ .input = "/name\n/help\n/quit\n" });
         try has(seen.stdout, "Session name: " ++ title);
         try expect((try ctx.sessionFiles()).len == 0);
     }
@@ -710,7 +718,7 @@ fn deferGeneratedTitle(ctx: *Case) !void {
     try expect((try ctx.sessionFiles()).len == 0);
 
     try ctx.answersValue(.{.{ .failure = "rate_limit" }});
-    const rejected = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--retries", "0", "-n", title }, .{
+    const rejected = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--retries", "0", "-n", requested_title }, .{
         .input = "fictional rejected first question\n/name\n/quit\n",
     });
     try has(rejected.stdout, "Turn failed: ProviderRateLimited");
@@ -718,7 +726,7 @@ fn deferGeneratedTitle(ctx: *Case) !void {
     try expect((try ctx.sessionFiles()).len == 0);
 
     try ctx.answers(&.{"fictional saved first reply"});
-    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--name", title }, .{ .input = "fictional saved first question\n/quit\n" });
+    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--name", requested_title }, .{ .input = "fictional saved first question\n/quit\n" });
     const path = try sole(ctx, "sessions");
     const before = try ctx.read(path);
     const rows = try ctx.jsonLines(before);
@@ -730,30 +738,52 @@ fn deferGeneratedTitle(ctx: *Case) !void {
     try eql("fictional saved first reply", try text(rows[2], "content"));
 
     try ctx.answers(&.{});
-    const reopened = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session-id", id, "-n", title }, .{ .input = "/name\n/quit\n" });
+    const reopened = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session-id", id, "-n", requested_title }, .{ .input = "/name\n/quit\n" });
     try has(reopened.stdout, "Session name: " ++ title);
     try eql(before, try ctx.read(path));
     try eql(path, try sole(ctx, "sessions"));
 
     const explicit_path = "requested-native-title.jsonl";
-    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session", explicit_path, "-n", title }, .{ .input = "/quit\n" });
+    const path_flags: []const []const u8 = &.{ "-i", "--no-tools", "--no-mcp", "--session", explicit_path, "-n", requested_title };
+    const path_quit = try ctx.pi(path_flags, .{ .input = "/name\n/quit\n" });
+    try has(path_quit.stdout, "Session name: " ++ title);
+    try eql("", path_quit.stderr);
+    try std.testing.expectError(error.FileNotFound, ctx.read(explicit_path));
+
+    try ctx.answers(&.{"fictional explicit path reply"});
+    _ = try ctx.pi(path_flags, .{ .input = "fictional explicit path prompt\n/quit\n" });
     const explicit_rows = try ctx.jsonLines(try ctx.read(explicit_path));
-    try expect(explicit_rows.len == 1);
+    try expect(explicit_rows.len == 3);
     try eql(title, try text(explicit_rows[0], "name"));
-    try eql(path, try sole(ctx, "sessions"));
+    try eql("fictional explicit path prompt", try text(explicit_rows[1], "content"));
+    try eql("fictional explicit path reply", try text(explicit_rows[2], "content"));
 
     const explicit_dir = "requested-title-slots";
     const explicit_id = "requested-local-title";
-    _ = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--session-dir", try ctx.path(explicit_dir), "--session-id", explicit_id, "-n", title }, .{ .input = "/quit\n" });
+    try ctx.makeDir(explicit_dir);
+    const id_flags: []const []const u8 = &.{ "-i", "--no-tools", "--no-mcp", "--session-dir", try ctx.path(explicit_dir), "--session-id", explicit_id, "--name", requested_title };
+    try ctx.answers(&.{});
+    const id_quit = try ctx.pi(id_flags, .{ .input = "/name\n/quit\n" });
+    try has(id_quit.stdout, "Session name: " ++ title);
+    try eql("", id_quit.stderr);
+    try expect((try sessionNames(ctx, explicit_dir)).len == 0);
+
+    try ctx.answers(&.{"fictional explicit ID reply"});
+    _ = try ctx.pi(id_flags, .{ .input = "fictional explicit ID prompt\n/quit\n" });
     const id_rows = try ctx.jsonLines(try ctx.read(try sole(ctx, explicit_dir)));
-    try expect(id_rows.len == 1);
+    try expect(id_rows.len == 3);
     try eql(explicit_id, try text(id_rows[0], "id"));
     try eql(title, try text(id_rows[0], "name"));
+    try eql("fictional explicit ID prompt", try text(id_rows[1], "content"));
+    try eql("fictional explicit ID reply", try text(id_rows[2], "content"));
+    try eql(path, try sole(ctx, "sessions"));
+    try eql(before, try ctx.read(path));
 }
 
 fn confirmedPlainResumeLaunchTitle(ctx: *Case) !void {
     const invalid_title = " \u{3000} ";
-    const requested_title = "  Fictional selected title \u{03a9}  ";
+    const requested_title = "  Fictional\r\n\rselected  title \u{03a9}  ";
+    const effective_title = "Fictional selected  title \u{03a9}";
     const target = "confirmed-title-target";
     const neighbor = "confirmed-title-neighbor";
     const files = [_][]const u8{
@@ -812,17 +842,143 @@ fn confirmedPlainResumeLaunchTitle(ctx: *Case) !void {
         "--no-tools",    "--no-mcp", "--no-approve", "-n",
         requested_title,
     }, .{ .input = target ++ "\n/name\n/quit\n" });
-    try has(accepted.stdout, "Session name: " ++ requested_title);
+    try has(accepted.stdout, "Session name: " ++ effective_title);
     try eql("", accepted.stderr);
     const rows = try ctx.jsonLines(try ctx.read(files[0]));
     try expect(rows.len == 2);
     try eql(target, try text(rows[0], "id"));
-    try eql(requested_title, try text(rows[0], "name"));
+    try eql(effective_title, try text(rows[0], "name"));
     try eql("owned-line", try text(rows[0], "tipId"));
     try eql("owned-line", try text(rows[1], "id"));
     try eql(messages[0], try text(rows[1], "content"));
     try eql(original[1], try ctx.read(files[1]));
     try Case.expectStringList(initial_files, try ctx.sessionFiles());
+}
+
+fn titledBareSessionSelector(ctx: *Case) !void {
+    const files = [_][]const u8{
+        "sessions/owned-title-select-primary.jsonl",
+        "sessions/owned-title-select-neighbor.jsonl",
+    };
+    const ids = [_][]const u8{ "titled-exact", "titled-other" };
+    const inputs = [_][]const u8{ "fictional exact entry", "fictional neighboring entry" };
+    var original: [files.len][]const u8 = undefined;
+    for (files, ids, inputs, &original) |path, id, input, *bytes| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "header",
+            .id = id,
+            .cwd = ctx.root,
+            .name = "Shared fictional title",
+            .tipId = "titled-line",
+            .next_seq = 2,
+        }, .{});
+        const row = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = "titled-line",
+            .parentId = @as(?[]const u8, null),
+            .role = "user",
+            .content = input,
+        }, .{});
+        bytes.* = try std.fmt.allocPrint(ctx.a, "{s}\r\n{s}\r\n", .{ header, row });
+        try ctx.write(path, bytes.*);
+    }
+    const initial = try ctx.sessionFiles();
+    try expect(initial.len == files.len);
+    try ctx.answers(&.{});
+
+    const title = "Chosen fictional title";
+    for ([_]struct { key: []const u8, reason: []const u8 }{
+        .{ .key = "titled-missing", .reason = "pi: SelectedSessionNotFound\n" },
+        .{ .key = "titled-", .reason = "pi: AmbiguousSession\n" },
+    }) |bad| {
+        const refused = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", bad.key, "--name", title }, .{
+            .input = "/quit\n",
+            .success = false,
+        });
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        try eql("", refused.stdout);
+        try eql(bad.reason, refused.stderr);
+        try Case.expectStringList(initial, try ctx.sessionFiles());
+        for (files, original) |path, bytes| try eql(bytes, try ctx.read(path));
+    }
+
+    const chosen = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", "titled-ex", "-n", title }, .{
+        .input = "/session\n/quit\n",
+    });
+    try eql("", chosen.stderr);
+    try has(chosen.stdout, "session id=titled-exact name=" ++ title ++ " messages=1 tip=titled-line\n");
+    try not(chosen.stdout, "session id=titled-other ");
+    const rows = try ctx.jsonLines(try ctx.read(files[0]));
+    try expect(rows.len == 2);
+    try eql(ids[0], try text(rows[0], "id"));
+    try eql(title, try text(rows[0], "name"));
+    try eql("titled-line", try text(rows[0], "tipId"));
+    try eql("titled-line", try text(rows[1], "id"));
+    try eql(inputs[0], try text(rows[1], "content"));
+    try eql(original[1], try ctx.read(files[1]));
+    try Case.expectStringList(initial, try ctx.sessionFiles());
+}
+
+fn titledBareFastPathIdentity(ctx: *Case) !void {
+    const key = "requested-title-id";
+    const good = "confirmed-fast-id";
+    const files = [_][]const u8{
+        "sessions/" ++ key ++ ".jsonl",
+        "sessions/actual-selected-title.jsonl",
+        "sessions/" ++ good ++ ".jsonl",
+    };
+    const ids = [_][]const u8{ "unrelated-title-id", key, good };
+    const contents = [_][]const u8{ "unrelated fictional entry", "requested fictional entry", "confirmed fictional entry" };
+    var original: [files.len][]const u8 = undefined;
+    for (files, ids, contents, &original) |file, id, content, *bytes| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "header",
+            .id = id,
+            .cwd = ctx.root,
+            .name = "Shared fictional title",
+            .tipId = "owned-title-line",
+            .next_seq = 2,
+        }, .{});
+        const row = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = "owned-title-line",
+            .parentId = @as(?[]const u8, null),
+            .role = "user",
+            .content = content,
+        }, .{});
+        bytes.* = try std.fmt.allocPrint(ctx.a, "{s}\r\n{s}\r\n", .{ header, row });
+        try ctx.write(file, bytes.*);
+    }
+    const initial = try ctx.sessionFiles();
+    try expect(initial.len == files.len);
+    try ctx.answers(&.{});
+
+    const title = "Chosen fictional title";
+    const refused = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", key, "--name", title }, .{
+        .input = "/quit\n",
+        .success = false,
+    });
+    try expect(refused.term == .exited and refused.term.exited == 1);
+    try eql("", refused.stdout);
+    try eql("pi: SessionChanged\n", refused.stderr);
+    try Case.expectStringList(initial, try ctx.sessionFiles());
+    for (files, original) |file, bytes| try eql(bytes, try ctx.read(file));
+
+    const chosen = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", good, "-n", title }, .{
+        .input = "/session\n/quit\n",
+    });
+    try eql("", chosen.stderr);
+    try has(chosen.stdout, "session id=" ++ good ++ " name=" ++ title ++ " messages=1 tip=owned-title-line\n");
+    const rows = try ctx.jsonLines(try ctx.read(files[2]));
+    try expect(rows.len == 2);
+    try eql(good, try text(rows[0], "id"));
+    try eql(title, try text(rows[0], "name"));
+    try eql("owned-title-line", try text(rows[0], "tipId"));
+    try eql("owned-title-line", try text(rows[1], "id"));
+    try eql(contents[2], try text(rows[1], "content"));
+    try eql(original[0], try ctx.read(files[0]));
+    try eql(original[1], try ctx.read(files[1]));
+    try Case.expectStringList(initial, try ctx.sessionFiles());
 }
 
 fn plainNameSubmissionFraming(ctx: *Case) !void {
