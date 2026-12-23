@@ -13,7 +13,9 @@ pub const cases = .{
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
     .{ "test_rpc_context_counts_match_active_messages_after_branch_selection", contextCounts },
+    .{ "test_cli_bare_session_refuses_unrelated_basename_before_resume", bareSessionBasenameIdentity },
     .{ "test_exact_session_ids_create_resume_and_fork_without_prefix_or_case_confusion", exactIds },
+    .{ "test_cli_bare_fork_refuses_unrelated_basename_before_copying", bareForkBasenameIdentity },
 };
 
 fn rows(ctx: *Case, path: []const u8) ![]const Case.Json {
@@ -383,6 +385,56 @@ fn lookupSession(ctx: *Case, sid: []const u8) ![]const u8 {
     return error.MissingFixtureSession;
 }
 
+fn bareSessionBasenameIdentity(ctx: *Case) !void {
+    const Seed = struct { path: []const u8, id: []const u8, prior: []const u8 };
+    const wrong: Seed = .{ .path = "sessions/resume-key.jsonl", .id = "unrelated-id", .prior = "fictional wrong archive" };
+    const exact: Seed = .{ .path = "sessions/real-header.jsonl", .id = "resume-key", .prior = "fictional exact neighbor" };
+    const matching: Seed = .{ .path = "sessions/kept-prefix.jsonl", .id = "kept-prefix-stored", .prior = "fictional prefix history" };
+    const literal: Seed = .{ .path = "sessions/literal-file.jsonl", .id = "other-literal-id", .prior = "fictional literal history" };
+    for ([_]Seed{ wrong, exact, matching, literal }) |seed| {
+        const archive = try std.fmt.allocPrint(
+            ctx.a,
+            "{{\"type\":\"header\",\"id\":\"{s}\",\"cwd\":\".\"}}\n" ++
+                "{{\"type\":\"message\",\"id\":\"u\",\"parentId\":null,\"role\":\"user\",\"content\":\"{s}\"}}\n",
+            .{ seed.id, seed.prior },
+        );
+        try ctx.write(seed.path, archive);
+    }
+    const wrong_bytes = try ctx.read(wrong.path);
+    const exact_bytes = try ctx.read(exact.path);
+    const before = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 4), before.len);
+    const next = "fictional follow-up";
+    const answer = "fictional resumed answer";
+    try ctx.answers(&.{answer});
+    const refused = try ctx.pi(&.{
+        "--session", "resume-key", "--no-tools", "--no-mcp", "--no-approve", "-p", next,
+    }, .{ .success = false });
+    try Case.contains(refused.stderr, "SessionChanged");
+    try std.testing.expectEqualStrings("", refused.stdout);
+    try Case.expectStringList(before, try ctx.sessionFiles());
+    try std.testing.expectEqualStrings(wrong_bytes, try ctx.read(wrong.path));
+    try std.testing.expectEqualStrings(exact_bytes, try ctx.read(exact.path));
+
+    for ([_]struct { selector: []const u8, archive: Seed }{
+        .{ .selector = "kept-prefix", .archive = matching },
+        .{ .selector = literal.path, .archive = literal },
+    }) |keep| {
+        const continued = try ctx.pi(&.{
+            "--session", keep.selector, "--no-tools", "--no-mcp", "--no-approve", "-p", next,
+        }, .{});
+        try std.testing.expectEqualStrings(answer ++ "\n", continued.stdout);
+        try Case.expectStringList(&.{ keep.archive.prior, next }, try ctx.userMessages(keep.archive.path));
+    }
+    const memory_only = try ctx.pi(&.{
+        "--session", "resume-key", "--no-session", "--no-tools", "--no-mcp", "--no-approve", "-p", next,
+    }, .{});
+    try std.testing.expectEqualStrings(answer ++ "\n", memory_only.stdout);
+    try Case.expectStringList(before, try ctx.sessionFiles());
+    try std.testing.expectEqualStrings(wrong_bytes, try ctx.read(wrong.path));
+    try std.testing.expectEqualStrings(exact_bytes, try ctx.read(exact.path));
+}
+
 fn exactIds(ctx: *Case) !void {
     const names = [_][]const u8{ "Review-1.0", "Review", "review", "CON", "label.jsonl" };
     for (names) |name| {
@@ -414,4 +466,63 @@ fn exactIds(ctx: *Case) !void {
     try ctx.write("sessions/duplicate.jsonl", before);
     const ambiguous = try ctx.pi(&.{ "--session-id", "Review", "-p", "skip" }, .{ .success = false });
     try Case.contains(ambiguous.stderr, "AmbiguousSession");
+}
+
+fn bareForkBasenameIdentity(ctx: *Case) !void {
+    const wrong_path = "sessions/source-key.jsonl";
+    const exact_path = "sessions/correct-header.jsonl";
+    const matching_path = "sessions/kept-prefix.jsonl";
+    const wrong =
+        \\{"type":"header","id":"unrelated-id","cwd":"."}
+        \\{"type":"message","id":"u","parentId":null,"role":"user","content":"literal file contents"}
+        \\
+    ;
+    const exact =
+        \\{"type":"header","id":"source-key","cwd":"."}
+        \\{"type":"message","id":"u","parentId":null,"role":"user","content":"exact neighbor contents"}
+        \\
+    ;
+    const matching =
+        \\{"type":"header","id":"kept-prefix-longer","cwd":"."}
+        \\{"type":"message","id":"u","parentId":null,"role":"user","content":"matching prefix contents"}
+        \\
+    ;
+    try ctx.write(wrong_path, wrong);
+    try ctx.write(exact_path, exact);
+    try ctx.write(matching_path, matching);
+    try ctx.answers(&.{});
+
+    const before = try ctx.sessionFiles();
+    try std.testing.expectEqual(@as(usize, 3), before.len);
+    const refused = try ctx.pi(&.{
+        "--fork", "source-key", "--no-tools", "--no-mcp", "--no-approve", "-i",
+    }, .{ .input = "/quit\n", .success = false });
+    try Case.contains(refused.stderr, "SessionChanged");
+    try std.testing.expectEqualStrings("", refused.stdout);
+    try Case.expectStringList(before, try ctx.sessionFiles());
+    try std.testing.expectEqualStrings(wrong, try ctx.read(wrong_path));
+    try std.testing.expectEqualStrings(exact, try ctx.read(exact_path));
+    try std.testing.expectEqualStrings(matching, try ctx.read(matching_path));
+
+    for ([_]struct { selector: []const u8, expected: []const u8 }{
+        .{ .selector = "kept-prefix", .expected = "matching prefix contents" },
+        .{ .selector = wrong_path, .expected = "literal file contents" },
+    }) |keep| {
+        const existing = try ctx.sessionFiles();
+        _ = try ctx.pi(&.{
+            "--fork", keep.selector, "--no-tools", "--no-mcp", "--no-approve", "-i",
+        }, .{ .input = "/quit\n" });
+        const after = try ctx.sessionFiles();
+        try std.testing.expectEqual(existing.len + 1, after.len);
+        const child = found: for (after) |path| {
+            for (existing) |old| {
+                if (Case.eql(path, old)) continue :found;
+            }
+            break :found path;
+        } else return error.MissingFixtureSession;
+        try Case.expectStringList(&.{keep.expected}, try ctx.userMessages(child));
+    }
+    try std.testing.expectEqualStrings(wrong, try ctx.read(wrong_path));
+    try std.testing.expectEqualStrings(exact, try ctx.read(exact_path));
+    try std.testing.expectEqualStrings(matching, try ctx.read(matching_path));
 }

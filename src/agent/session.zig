@@ -2053,6 +2053,21 @@ fn idPath(gpa: std.mem.Allocator, dir: []const u8, id: []const u8) ![]u8 {
 
 /// Resolve explicit paths, exact IDs and only unambiguous ID prefixes.
 pub fn resolvePath(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) ![]u8 {
+    return resolvePathTrackingBasename(gpa, io, dir, name, null);
+}
+
+fn resolvePathTrackingBasename(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8, used_basename: ?*bool) ![]u8 {
+    return resolvePathWithCatalogueId(gpa, io, dir, name, used_basename, null);
+}
+
+fn resolvePathWithCatalogueId(
+    gpa: std.mem.Allocator,
+    io: Io,
+    dir: []const u8,
+    name: []const u8,
+    used_basename: ?*bool,
+    catalogue_id: ?*?[]u8,
+) ![]u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidSession;
     if (std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.endsWith(u8, name, ".jsonl")) {
         return gpa.dupe(u8, name);
@@ -2063,27 +2078,34 @@ pub fn resolvePath(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []cons
         error.FileNotFound => {
             const sessions = try listSessions(gpa, io, dir);
             defer freeSessions(gpa, sessions);
-            var exact: ?[]const u8 = null;
-            var prefix: ?[]const u8 = null;
+            var exact: ?*const SessionInfo = null;
+            var prefix: ?*const SessionInfo = null;
             var ambiguous = false;
-            for (sessions) |info| {
+            for (sessions) |*info| {
                 if (std.mem.eql(u8, info.id, name)) {
                     if (exact != null) return error.AmbiguousSession;
-                    exact = info.path;
+                    exact = info;
                 } else if (std.mem.startsWith(u8, info.id, name)) {
                     if (prefix != null) ambiguous = true;
-                    prefix = info.path;
+                    prefix = info;
                 }
             }
             if (exact == null and ambiguous) return error.AmbiguousSession;
-            const path = exact orelse prefix orelse return candidate;
-            const copy = try gpa.dupe(u8, path);
+            const chosen = exact orelse prefix orelse return candidate;
+            const copy = try gpa.dupe(u8, chosen.path);
+            errdefer gpa.free(copy);
+            if (catalogue_id) |receipt| receipt.* = try gpa.dupe(u8, chosen.id);
             gpa.free(candidate);
             return copy;
         },
         else => return err,
     };
+    if (used_basename) |used| used.* = true;
     return candidate;
+}
+
+fn requireForkCatalogueId(loaded: *const Session, expected_id: []const u8) !void {
+    if (!std.mem.eql(u8, loaded.id, expected_id)) return error.SessionChanged;
 }
 
 pub const PickerTitleRevision = struct {
@@ -2155,10 +2177,16 @@ pub const Store = struct {
             }
         }
         if (opts.fork_source) |source| {
-            const path = try resolvePath(gpa, io, dir, source);
+            var used_basename = false;
+            var catalogue_id: ?[]u8 = null;
+            defer if (catalogue_id) |selected| gpa.free(selected);
+            const path = try resolvePathWithCatalogueId(gpa, io, dir, source, &used_basename, &catalogue_id);
             defer gpa.free(path);
             var loaded = try Session.loadAt(gpa, io, path, opts.leaf_id);
             defer loaded.deinit();
+            // A bare filename shortcut must still match the loaded session ID.
+            if (used_basename and !std.mem.startsWith(u8, loaded.id, source)) return error.SessionChanged;
+            if (catalogue_id) |selected| try requireForkCatalogueId(&loaded, selected);
             var cloned = try loaded.fork(gpa, id);
             errdefer cloned.deinit();
             try cloned.rebindCopyToProject(cwd);
@@ -2166,12 +2194,24 @@ pub const Store = struct {
             state.session.deinit();
             state.session = cloned;
         } else {
-            const path = if (opts.source) |source| try resolvePath(gpa, io, dir, source) else if (opts.latest) try mostRecentSessionPathForCwd(gpa, io, dir, cwd) else null;
+            // Main passes the existing deferral flag for an ordinary persisted text launch.
+            // Selections with stronger identity or project checks keep their old path.
+            const check_bare_source = opts.persist and opts.defer_generated_title_only and
+                !opts.project_only and !opts.require_existing and !opts.latest and opts.leaf_id == null and
+                opts.session_id == null and opts.expected_source_id == null and opts.selected_input == null;
+            var used_basename = false;
+            const path = if (opts.source) |source|
+                try resolvePathTrackingBasename(gpa, io, dir, source, if (check_bare_source) &used_basename else null)
+            else if (opts.latest)
+                try mostRecentSessionPathForCwd(gpa, io, dir, cwd)
+            else
+                null;
             if (path) |p| {
                 defer gpa.free(p);
                 const expected = if (opts.latest or opts.project_only) cwd else null;
                 const expected_id = if (opts.source != null) opts.expected_source_id else null;
-                if (try state.loadIfPresentWithSourceId(io, p, opts.persist, opts.leaf_id, false, expected, expected_id)) {
+                const expected_prefix = if (used_basename) opts.source else null;
+                if (try state.loadIfPresentWithSourceId(io, p, opts.persist, opts.leaf_id, false, expected, expected_id, expected_prefix)) {
                     if (opts.selected_input) |out| out.* = try gpa.dupe(u8, p);
                     return state;
                 }
@@ -2190,7 +2230,7 @@ pub const Store = struct {
     }
 
     fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool, expected_cwd: ?[]const u8) !bool {
-        return self.loadIfPresentWithSourceId(io, path, persist, leaf, save_derived, expected_cwd, null);
+        return self.loadIfPresentWithSourceId(io, path, persist, leaf, save_derived, expected_cwd, null, null);
     }
 
     fn loadIfPresentWithSourceId(
@@ -2202,6 +2242,7 @@ pub const Store = struct {
         save_derived: bool,
         expected_cwd: ?[]const u8,
         expected_id: ?[]const u8,
+        expected_prefix: ?[]const u8,
     ) !bool {
         const gpa = self.session.gpa;
         var loaded = Session.loadAt(gpa, io, path, leaf) catch |err| switch (err) {
@@ -2211,6 +2252,7 @@ pub const Store = struct {
         errdefer loaded.deinit();
         if (expected_cwd) |base| if (!sameProject(loaded.cwd, base)) return error.SessionChanged;
         if (expected_id) |id| if (!std.mem.eql(u8, loaded.id, id)) return error.SessionChanged;
+        if (expected_prefix) |prefix| if (!std.mem.startsWith(u8, loaded.id, prefix)) return error.SessionChanged;
         if (loaded.foreign_source and persist) {
             // Never rewrite an upstream extension-rich session as a flat native file.
             const id = try generateSessionId(gpa, io);
@@ -2658,6 +2700,43 @@ test "saved picker title rename refuses stale generations and keeps sibling byte
     const other = try Session.readBytes(a, t.io, sibling.path.?);
     defer a.free(other);
     try t.expectEqualStrings(sibling_before, other);
+}
+
+test "fork catalogue binds the exact selected header rather than its prefix" {
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix = "owned-catalogue-";
+    const chosen =
+        \\{"type":"header","id":"owned-catalogue-one","cwd":"fictional-project"}
+        \\{"type":"message","id":"picked-row","parentId":null,"role":"user","content":"chosen transcript"}
+    ;
+    const same_prefix =
+        \\{"type":"header","id":"owned-catalogue-two","cwd":"fictional-project"}
+        \\{"type":"message","id":"other-row","parentId":null,"role":"user","content":"other transcript"}
+    ;
+    const unrelated =
+        \\{"type":"header","id":"elsewhere","cwd":"fictional-project"}
+        \\{"type":"message","id":"unrelated-row","parentId":null,"role":"user","content":"unrelated transcript"}
+    ;
+
+    var selected_header = try inspectJsonlHeader(a, chosen);
+    defer selected_header.deinit();
+    var exact = try Session.parseJsonl(a, chosen);
+    defer exact.deinit();
+    try requireForkCatalogueId(&exact, selected_header.id);
+    try t.expectEqualStrings("chosen transcript", exact.entries.items[0].content);
+
+    var other = try Session.parseJsonl(a, same_prefix);
+    defer other.deinit();
+    try t.expect(std.mem.startsWith(u8, selected_header.id, prefix));
+    try t.expect(std.mem.startsWith(u8, other.id, prefix));
+    try t.expectError(error.SessionChanged, requireForkCatalogueId(&other, selected_header.id));
+    try t.expectEqualStrings("other transcript", other.entries.items[0].content);
+
+    var separate = try Session.parseJsonl(a, unrelated);
+    defer separate.deinit();
+    try t.expectError(error.SessionChanged, requireForkCatalogueId(&separate, selected_header.id));
+    try t.expectEqualStrings("unrelated transcript", separate.entries.items[0].content);
 }
 
 test "guarded no-save selection refuses a stale staged target without swapping or writing" {
