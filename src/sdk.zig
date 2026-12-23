@@ -358,7 +358,7 @@ pub const CustomMessage = struct {
     fn validateForStorage(message: CustomMessage) !void {
         if (!agent.session.validLabel(message.custom_type)) return error.InvalidCustomType;
         if (message.content.len > 64 * 1024) return error.CustomMessageTooLarge;
-        try validate(message.content);
+        if (std.mem.trim(u8, message.content, " \r\n\t").len != 0) try validate(message.content);
     }
 };
 
@@ -2746,6 +2746,21 @@ pub fn createAgentSession(gpa: Allocator, io: Io, options: Options) !AgentSessio
     return result;
 }
 
+/// Copy and validate the initial cycling scope before opening the session
+/// or notifying startup. The configured active client and model are unchanged.
+/// Keep the supplied clients alive while registered or active.
+pub fn createAgentSessionWithScopedModels(gpa: Allocator, io: Io, options: Options, models: []const Model) !AgentSession {
+    if (models.len == 0) return createAgentSession(gpa, io, options);
+    var scope = try Scope.init(gpa, models);
+    errdefer scope.memory.deinit();
+    var owner = try createAgentSession(gpa, io, options);
+    // Startup receives no new owner handle. Publish the already-owned scope
+    // before returning the owner; issuing its process-local stamp cannot fail.
+    scope.stamp = scope_stamp_issuer.issue();
+    owner.scope = scope;
+    return owner;
+}
+
 /// One owner. Do not copy, move or deinitialize while running. This synchronous
 /// facade does not spawn threads. From a listener, use only queue operations
 /// (except clearQueue), state, unsubscribe, abort, isRetrying and abortRetry.
@@ -3036,11 +3051,15 @@ pub const AgentSession = struct {
         return .committed;
     }
 
-    fn runPromptInput(self: *AgentSession, input: Input, listener: ?CallListener, entered_run: ?*bool) !agent.RunResult {
+    fn runPromptInput(self: *AgentSession, caller_input: Input, listener: ?CallListener, entered_run: ?*bool) !agent.RunResult {
         if (self.running) return error.AgentBusy;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const images = try self.prepare(scratch.allocator(), input);
+        const arena = scratch.allocator();
+        const images = try self.prepare(arena, caller_input);
+        // The submitted text must not change during pre-input notifications.
+        var input = caller_input;
+        input.text = try arena.dupe(u8, caller_input.text);
         self.running = true;
         defer self.finishDelivery();
         var outcome: ?NativePromptOutcome = null;
@@ -4411,6 +4430,167 @@ test "embedded session streams, drains steering before follow-ups and rejects un
     try session.clearQueue();
 }
 
+test "SDK owns admitted prompt text before start and first compaction callbacks" {
+    const t = std.testing;
+    const a = t.allocator;
+    const submitted = "original draft";
+    const start_edit = "updated buffer";
+    const compaction_edit = "current buffer";
+    const OwnedPromptTextWitness = struct {
+        editor: *[submitted.len]u8,
+        client: ai.ModelClient,
+        startup: usize = 0,
+        prompt_starts: usize = 0,
+        projection_starts: usize = 0,
+        projections: usize = 0,
+        ordinary_events: usize = 0,
+        registered_events: usize = 0,
+        user_events: usize = 0,
+        chunks: usize = 0,
+        done_events: usize = 0,
+        model_attempts: usize = 0,
+        saw_submitted_at_start: bool = false,
+        saw_start_edit_at_compaction: bool = false,
+        user_saw_submitted: bool = false,
+        model_saw_submitted: bool = false,
+        outcome: ?NativePromptOutcome = null,
+
+        fn lifecycle(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.kind == .session_start) self.startup += 1;
+        }
+
+        fn activity(raw: ?*anyopaque, mark: NativePromptActivity) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (mark != .prompt_started) return;
+            self.prompt_starts += 1;
+            self.saw_submitted_at_start = std.mem.eql(u8, self.editor, submitted);
+            @memcpy(self.editor, start_edit);
+        }
+
+        fn finished(raw: ?*anyopaque, outcome: NativePromptOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.outcome = outcome;
+        }
+
+        fn caller(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ordinary_events += 1;
+            switch (event.kind) {
+                .compaction_start => {
+                    self.projection_starts += 1;
+                    self.saw_start_edit_at_compaction = self.prompt_starts == 1 and std.mem.eql(u8, self.editor, start_edit);
+                    @memcpy(self.editor, compaction_edit);
+                },
+                .compaction_end => {
+                    if (!event.is_error and event.compaction != null) self.projections += 1;
+                },
+                .user => {
+                    self.user_events += 1;
+                    self.user_saw_submitted = std.mem.eql(u8, event.text, submitted);
+                },
+                .text_delta => self.chunks += 1,
+                .done => self.done_events += 1,
+                else => {},
+            }
+        }
+
+        fn registered(raw: ?*anyopaque, _: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.registered_events += 1;
+        }
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.model_attempts += 1;
+            if (messages.len != 0) {
+                const last = messages[messages.len - 1];
+                self.model_saw_submitted = std.mem.eql(u8, last.role, "user") and std.mem.eql(u8, last.content, submitted);
+            }
+            return self.client.completeFn(self.client.ptr, allocator, messages, tools_json);
+        }
+    };
+
+    var editor: [submitted.len]u8 = undefined;
+    @memcpy(&editor, submitted);
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"local snapshot reply\",\"expect\":{\"tools\":[]}}]");
+    defer mock.deinit(a);
+    var witness: OwnedPromptTextWitness = .{ .editor = &editor, .client = mock.client() };
+    var failure = t.FailingAllocator.init(a, .{});
+    const owner_allocator = failure.allocator();
+    var live = try createAgentSession(owner_allocator, t.io, .{
+        .client = .{ .ptr = &witness, .completeFn = OwnedPromptTextWitness.complete },
+        .id = "owned-prompt-text-fixture",
+        .system = "fixture",
+        .stream = true,
+        .auto_compact = true,
+        .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        .native_extension = .{
+            .id = "owned-prompt-text.fixture",
+            .manifest = "{\"id\":\"owned-prompt-text.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-activity\"}",
+            .context = &witness,
+            .receive = OwnedPromptTextWitness.lifecycle,
+            .observe_activity = OwnedPromptTextWitness.activity,
+            .observe_prompt = OwnedPromptTextWitness.finished,
+        },
+    });
+    defer live.deinit();
+    const sub = try live.subscribe(.{ .context = &witness, .receive = OwnedPromptTextWitness.registered });
+    const local: Listener = .{ .context = &witness, .receive = OwnedPromptTextWitness.caller };
+    const stored = &live.store.session;
+    const seed_rows = 12;
+    for (0..seed_rows) |i| {
+        const detail = if (i < 9) "historical " ++ "x" ** 3200 else "recent";
+        const body = try std.fmt.allocPrint(a, "{d}:{s}", .{ i, detail });
+        defer a.free(body);
+        _ = try stored.appendMessage(stored.lastEntryId(), if ((i & 1) == 0) "user" else "assistant", body, null, null);
+    }
+    const forecast = switch (try live.forecastAutomaticCompaction(@intCast(agent.budget.pendingTokens(submitted, 0)))) {
+        .would_project => |value| value,
+        else => return error.ExpectedCompactionForecast,
+    };
+    const before = try live.checkpointActiveHistory();
+    const queue_before = live.inspectPendingQueue(null).?;
+    const next_before = stored.next_seq;
+    const dirty_before = stored.dirty;
+
+    const original_fail_at = failure.fail_index;
+    failure.fail_index = failure.alloc_index;
+    var refused = live.promptInputWithOutcome(.{ .text = &editor }, local);
+    failure.fail_index = original_fail_at;
+    defer refused.deinit(owner_allocator);
+    try t.expect(std.meta.activeTag(refused) == .not_started and refused.not_started == error.OutOfMemory);
+    try t.expect(failure.has_induced_failure);
+    try t.expectEqualDeep(before, try live.checkpointActiveHistory());
+    try t.expectEqualDeep(queue_before, live.inspectPendingQueue(null).?);
+    try t.expectEqual(seed_rows, try live.getEntryCount());
+    try t.expectEqual(next_before, stored.next_seq);
+    try t.expectEqual(dirty_before, stored.dirty);
+    try t.expectEqual(@as(usize, 1), live.observers.items.len);
+    try t.expect(!live.state().running and !live.state().compacting);
+    try t.expect(witness.startup == 1 and witness.outcome == null);
+    try t.expect(witness.prompt_starts == 0 and witness.ordinary_events == 0 and witness.registered_events == 0 and witness.model_attempts == 0);
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expectEqualStrings(submitted, &editor);
+
+    var result = try live.promptInput(.{ .text = &editor }, local);
+    defer result.deinit(owner_allocator);
+    try t.expectEqualStrings("local snapshot reply", result.final_text);
+    try t.expectEqualStrings(compaction_edit, &editor);
+    try t.expect(witness.prompt_starts == 1 and witness.saw_submitted_at_start and witness.saw_start_edit_at_compaction);
+    try t.expect(witness.projection_starts == 1 and witness.projections == 1);
+    try t.expect(witness.user_events == 1 and witness.user_saw_submitted and witness.chunks == 1 and witness.done_events == 1);
+    try t.expect(witness.model_attempts == 1 and witness.model_saw_submitted and mock.index == 1);
+    try t.expect(witness.registered_events == witness.ordinary_events and witness.outcome == .succeeded);
+    const assistant = stored.entry(stored.lastEntryId().?).?;
+    const user = stored.entry(assistant.parent_id.?).?;
+    try t.expectEqualStrings("user", user.role);
+    try t.expectEqualStrings(submitted, user.content);
+    try t.expectEqual(seed_rows + 1 + forecast.retained + 2, try live.getEntryCount());
+    try t.expect(!live.state().running and !live.state().compacting and live.pending() == 0 and live.store.path == null);
+    try t.expect(live.unsubscribe(sub));
+}
+
 test "embedded compaction delivers catch-up steering only after the complete tool batch" {
     const a = std.testing.allocator;
     const Counter = struct {
@@ -5251,6 +5431,117 @@ test "SDK idle custom messages append atomically, copy input and never trigger t
     defer result.deinit(a);
     try std.testing.expectEqualStrings("ok", result.final_text);
     try std.testing.expectEqual(1, (try resumed.stats()).userMessages);
+}
+
+test "SDK stores owned literal blank custom messages through deferred settlement and reopen" {
+    const t = std.testing;
+    const a = t.allocator;
+    const LiteralBlankCustomWitness = struct {
+        owner: *AgentSession,
+        editor: [4]u8 = .{ '\t', ' ', '\r', '\n' },
+        submit_empty: bool,
+        attempted: usize = 0,
+        staged: bool = false,
+
+        fn local(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event.kind != .user or self.attempted != 0) return;
+            self.attempted += 1;
+            const content: []const u8 = if (self.submit_empty) "" else &self.editor;
+            const admitted = self.owner.stageCustomMessageAfterRun(.{
+                .custom_type = if (self.submit_empty) "deferred-empty" else "deferred-space",
+                .content = content,
+                .display = self.submit_empty,
+            }) catch return;
+            self.staged = admitted == .staged;
+            @memset(&self.editor, 'z');
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buffer[0..try tmp.dir.realPath(t.io, &path_buffer)];
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[
+        \\  {"content":"first mock reply","expect":{"tools":[],"last_contains":"first explicit prompt"}},
+        \\  {"content":"second mock reply","expect":{"tools":[],"last_contains":"second explicit prompt"}}
+        \\]
+    );
+    defer mock.deinit(a);
+    const options: Options = .{ .client = mock.client(), .id = "literal-custom-fixture", .directory = directory, .tools = &.{} };
+    var live = try createAgentSession(a, t.io, options);
+    defer live.deinit();
+    try live.sendCustomMessage(.{ .custom_type = "idle-empty", .content = "", .display = false });
+
+    var stale = try createAgentSession(a, t.io, options);
+    defer stale.deinit();
+    var idle_editor = " \t\r\n".*;
+    try live.sendCustomMessage(.{ .custom_type = "idle-space", .content = &idle_editor, .display = true });
+    @memset(&idle_editor, 'x');
+
+    const rejected_before = try stale.store.session.toJsonl(a);
+    defer a.free(rejected_before);
+    const stale_sequence = stale.store.session.next_seq;
+    const stale_dirty = stale.store.session.dirty;
+    try t.expectError(error.SessionChanged, stale.sendCustomMessage(.{ .custom_type = "stale-blank", .content = "\t", .display = true }));
+    const rejected_after = try stale.store.session.toJsonl(a);
+    defer a.free(rejected_after);
+    try t.expectEqualStrings(rejected_before, rejected_after);
+    try t.expectEqual(stale_sequence, stale.store.session.next_seq);
+    try t.expectEqual(stale_dirty, stale.store.session.dirty);
+
+    try t.expectError(error.InvalidCustomType, live.sendCustomMessage(.{ .custom_type = "", .content = "", .display = false }));
+    try t.expectError(error.BinaryInputNotSupported, live.sendCustomMessage(.{ .custom_type = "nul", .content = " \x00", .display = false }));
+    try t.expectError(error.BinaryInputNotSupported, live.sendCustomMessage(.{ .custom_type = "malformed", .content = "\xff", .display = true }));
+    try t.expectError(error.CustomMessageTooLarge, live.sendCustomMessage(.{ .custom_type = "oversized", .content = " " ** (64 * 1024 + 1), .display = false }));
+    try t.expectError(error.EmptyPrompt, live.prompt("", null));
+    try t.expectError(error.EmptyPrompt, live.prompt("\t\n ", null));
+    try t.expectError(error.EmptyPrompt, live.steer(""));
+    try t.expectError(error.EmptyPrompt, live.followUp("\t\n "));
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expectEqual(@as(usize, 2), try live.getEntryCount());
+    try t.expectEqual(@as(usize, 0), live.pending());
+
+    for ([_]bool{ true, false }, [_][]const u8{ "first explicit prompt", "second explicit prompt" }, [_][]const u8{ "first mock reply", "second mock reply" }, 1..) |submit_empty, prompt_text, reply_text, index| {
+        var capture: LiteralBlankCustomWitness = .{ .owner = &live, .submit_empty = submit_empty };
+        var result = live.promptInputWithDeferredCustomMessage(.{ .text = prompt_text }, .{ .context = &capture, .receive = LiteralBlankCustomWitness.local });
+        defer result.deinit(a);
+        try t.expect(result.prompt == .completed and result.custom == .committed);
+        try t.expectEqualStrings(reply_text, result.prompt.completed.final_text);
+        try t.expect(capture.staged and capture.attempted == 1);
+        try t.expectEqualStrings("zzzz", &capture.editor);
+        try t.expectEqual(index, mock.index);
+        try t.expect(!live.state().running and live.pending() == 0);
+    }
+
+    var reopened = try createAgentSession(a, t.io, options);
+    defer reopened.deinit();
+    var recorded = try reopened.getMessages(a);
+    defer recorded.deinit();
+    try t.expectEqual(@as(usize, 8), recorded.entries.len);
+    const Case = struct { ordinal: usize, kind: []const u8, text: []const u8, display: bool };
+    const expected = [_]Case{
+        .{ .ordinal = 0, .kind = "idle-empty", .text = "", .display = false },
+        .{ .ordinal = 1, .kind = "idle-space", .text = " \t\r\n", .display = true },
+        .{ .ordinal = 4, .kind = "deferred-empty", .text = "", .display = true },
+        .{ .ordinal = 7, .kind = "deferred-space", .text = "\t \r\n", .display = false },
+    };
+    for (expected) |want| {
+        const row = recorded.entries[want.ordinal];
+        try t.expectEqualStrings("custom", row.role);
+        try t.expectEqualStrings(want.kind, row.custom_type.?);
+        try t.expectEqualStrings(want.text, row.content);
+        try t.expectEqual(want.display, row.display.?);
+        if (want.ordinal == 0) {
+            try t.expect(row.parent_id == null);
+        } else {
+            try t.expectEqualStrings(recorded.entries[want.ordinal - 1].id, row.parent_id.?);
+        }
+    }
+    try t.expectEqualStrings("assistant", recorded.entries[3].role);
+    try t.expectEqualStrings("assistant", recorded.entries[6].role);
+    try t.expectEqual(@as(usize, 2), mock.index);
 }
 
 test "SDK deferred custom message stays out of the tool pair and waits for prompt settlement" {
@@ -8877,6 +9168,125 @@ test "SDK initial read schemas remain inspectable without advertising them" {
     defer a.free(granted_unchanged);
     try t.expectEqualStrings(granted, granted_unchanged);
     try t.expectEqual(0, mock.index);
+}
+
+test "SDK initial scoped model factory owns choices before startup without binding a new active client" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ScopedFactoryObserver = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+
+        fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event.kind) {
+                .session_start => self.starts += 1,
+                .shutdown => self.stops += 1,
+            }
+        }
+    };
+    var incumbent = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer incumbent.deinit(a);
+    var alternative = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer alternative.deinit(a);
+    var watch: ScopedFactoryObserver = .{};
+    const options: Options = .{
+        .client = incumbent.client(),
+        .id = "initial-scope-fixture",
+        .provider = "existing",
+        .api = "mock",
+        .model = "starting-model",
+        .tools = &.{.read},
+        .native_extension = .{
+            .id = "scope-factory",
+            .manifest = "{\"id\":\"scope-factory\",\"version\":1,\"capability\":\"lifecycle\"}",
+            .context = &watch,
+            .receive = ScopedFactoryObserver.receive,
+        },
+    };
+    var model_name = [_]u8{ 's', 'c', 'o', 'p', 'e', 'd', '-', 'a' };
+    var levels = [_]ThinkingLevel{ .low, .high };
+    const models = [_]Model{
+        .{
+            .client = alternative.client(),
+            .provider = "registered",
+            .api = "mock",
+            .model = &model_name,
+            .model_window = 4096,
+            .thinking_level = "low",
+            .declared_thinking_levels = &levels,
+        },
+        .{
+            .client = incumbent.client(),
+            .provider = "registered",
+            .api = "mock",
+            .model = "scoped-b",
+        },
+    };
+
+    const final_scope_allocation = counted: {
+        var counter = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        var measured = try Scope.init(counter.allocator(), &models);
+        defer measured.memory.deinit();
+        try t.expect(counter.alloc_index != 0);
+        break :counted counter.alloc_index - 1;
+    };
+    var last_copy_refusal = t.FailingAllocator.init(a, .{
+        .fail_index = final_scope_allocation,
+        .resize_fail_index = 0,
+    });
+    try t.expectError(error.OutOfMemory, createAgentSessionWithScopedModels(last_copy_refusal.allocator(), t.io, options, &models));
+    try t.expect(last_copy_refusal.has_induced_failure);
+    try t.expectEqual(final_scope_allocation, last_copy_refusal.alloc_index);
+    try t.expectEqual(last_copy_refusal.allocated_bytes, last_copy_refusal.freed_bytes);
+    try t.expectError(error.DuplicateModel, createAgentSessionWithScopedModels(a, t.io, options, &.{ models[0], models[0] }));
+    try t.expect(watch.starts == 0 and watch.stops == 0);
+
+    var invalid_owner = options;
+    invalid_owner.cwd = "";
+    var after_scope = t.FailingAllocator.init(a, .{});
+    try t.expectError(error.InvalidWorkingDirectory, createAgentSessionWithScopedModels(after_scope.allocator(), t.io, invalid_owner, &models));
+    try t.expect(after_scope.allocated_bytes != 0 and after_scope.allocated_bytes == after_scope.freed_bytes);
+    try t.expect(watch.starts == 0 and watch.stops == 0);
+
+    {
+        var live = try createAgentSessionWithScopedModels(a, t.io, options, &models);
+        defer live.deinit();
+        try t.expect(watch.starts == 1 and watch.stops == 0);
+        try t.expect(live.client.ptr == incumbent.client().ptr);
+        try t.expectEqualStrings("starting-model", live.currentModel().?.model);
+        try t.expectEqualStrings("off", live.state().thinking_level);
+        try t.expect(live.getDeclaredThinkingLevels() == null and live.store.path == null);
+        try t.expectEqual(@as(usize, 0), try live.getEntryCount());
+
+        @memset(&model_name, 'x');
+        levels[0] = .off;
+        var choices = try live.snapshotScopedModels(a);
+        defer choices.deinit();
+        try t.expectEqual(@as(usize, 2), choices.rows.len);
+        try t.expectEqualStrings("scoped-a", choices.rows[0].model);
+        try t.expectEqualStrings("scoped-b", choices.rows[1].model);
+        try t.expect(choices.rows[0].model.ptr != models[0].model.ptr);
+
+        const selected = try live.selectScopedModelFromSnapshot(&choices, 0);
+        try t.expectEqualStrings("scoped-a", selected.model);
+        try t.expect(live.client.ptr == alternative.client().ptr);
+        try t.expectEqualStrings("low", live.state().thinking_level);
+        try t.expectEqualSlices(ThinkingLevel, &.{ .low, .high }, live.getDeclaredThinkingLevels().?);
+        try t.expectEqual(@as(?usize, 4096), live.config.compaction.model_window);
+        try t.expect(live.getGrantedTools().contains(.read) and live.getActiveTools().contains(.read));
+        try t.expectEqual(@as(usize, 1), live.getGrantedTools().count());
+        try t.expect(watch.starts == 1 and watch.stops == 0);
+    }
+    try t.expect(watch.starts == 1 and watch.stops == 1);
+
+    var empty_options = options;
+    empty_options.native_extension = null;
+    var empty = try createAgentSessionWithScopedModels(a, t.io, empty_options, &.{});
+    defer empty.deinit();
+    try t.expectEqualStrings("starting-model", empty.currentModel().?.model);
+    try t.expectError(error.NoScopedModels, empty.snapshotScopedModels(a));
+    try t.expect(incumbent.index == 0 and alternative.index == 0);
 }
 
 test "SDK scoped clients are copied atomically and cycle without requests or widening tools" {
