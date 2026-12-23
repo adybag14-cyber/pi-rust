@@ -433,6 +433,14 @@ test "archive header inspection bounds the first complete record" {
     try t.expectEqualStrings("first", h.id);
 }
 
+// Implementation entry for SDK detached tree inspection only.
+pub fn parseArchiveTreeForInspection(gpa: std.mem.Allocator, raw: []const u8) !Session {
+    if (raw.len > Session.max_session_bytes) return error.SessionTooLarge;
+    var loaded = try Session.parseAtWithTreeUse(gpa, raw, null, true, .inspection);
+    loaded.foreign_source = true;
+    return loaded;
+}
+
 pub const Session = struct {
     gpa: std.mem.Allocator,
     id: []const u8,
@@ -929,7 +937,13 @@ pub const Session = struct {
         return parseAt(gpa, raw, null, true);
     }
 
+    const ArchiveTreeUse = enum { ordinary, inspection };
+
     fn parseAt(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool) !Session {
+        return parseAtWithTreeUse(gpa, raw, leaf, tree, .ordinary);
+    }
+
+    fn parseAtWithTreeUse(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, tree_use: ArchiveTreeUse) !Session {
         var session: ?Session = null;
         var empty_root = false;
         errdefer if (session) |*s| s.deinit();
@@ -948,6 +962,7 @@ pub const Session = struct {
             if (id.len == 0) return error.InvalidSession;
             if (session == null and std.mem.eql(u8, typ, "session")) {
                 const pi = @import("pi_session.zig");
+                if (tree and tree_use == .inspection) return pi.projectTreeForInspection(gpa, raw);
                 return if (tree) pi.projectTree(gpa, raw) else pi.projectAt(gpa, raw, leaf);
             }
             if (std.mem.eql(u8, typ, "header")) {

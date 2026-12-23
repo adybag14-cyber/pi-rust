@@ -483,14 +483,42 @@ fn start(init: std.process.Init) !void {
         if (std.mem.eql(u8, api, "openai-completions")) break :blk false;
         return error.UnknownApi;
     } else scoped_responses or (custom_base == null and !provider.scopedTextChat());
-    if (cli.report_output_cutoff and (provider != .openai or responses_api or has_custom or cli.offline or
-        !std.mem.eql(u8, cli.provider orelse "", "openai") or
-        !std.mem.eql(u8, cli.api orelse "", "openai-completions"))) return error.ExpectedChatOutputCutoff;
+    const responses_cutoff_cap: ?usize = cap: {
+        if (!cli.report_output_cutoff or provider != .openai or !responses_api or has_custom or cli.offline or
+            custom_base != null or cli.models_file != null or cli.mode != .text or !cli.print or
+            cli.stream or cli.verbose or cli.event_format != null or cli.rpc_shell or cli.name != null or
+            !std.mem.eql(u8, cli.provider orelse "", "openai") or
+            !std.mem.eql(u8, cli.api orelse "", "openai-responses")) break :cap null;
+        const limit = cli.max_output_tokens orelse break :cap null;
+        break :cap if (limit != 0) limit else null;
+    };
+    const messages_cutoff_cap: ?usize = messages_limit: {
+        if (!cli.report_output_cutoff or provider != .anthropic or cli.api != null or has_custom or cli.offline or
+            custom_base != null or cli.models_file != null or cli.mode != .text or !cli.print or
+            cli.stream or cli.verbose or cli.event_format != null or cli.rpc_shell or cli.name != null or
+            !std.mem.eql(u8, cli.provider orelse "", "anthropic")) break :messages_limit null;
+        const limit = cli.max_output_tokens orelse break :messages_limit null;
+        break :messages_limit if (limit != 0) limit else null;
+    };
+    const google_cutoff_cap: ?usize = google_limit: {
+        if (!cli.report_output_cutoff or provider != .google or cli.api != null or has_custom or cli.offline or
+            custom_base != null or cli.models_file != null or cli.mode != .text or !cli.print or
+            cli.stream or cli.verbose or cli.event_format != null or cli.rpc_shell or cli.name != null or
+            !std.mem.eql(u8, cli.provider orelse "", "google")) break :google_limit null;
+        const limit = cli.max_output_tokens orelse break :google_limit null;
+        break :google_limit if (limit != 0) limit else null;
+    };
+    const non_chat_cutoff = responses_cutoff_cap != null or messages_cutoff_cap != null or google_cutoff_cap != null;
+    if (cli.report_output_cutoff and !non_chat_cutoff and
+        (provider != .openai or responses_api or has_custom or cli.offline or
+            !std.mem.eql(u8, cli.provider orelse "", "openai") or
+            !std.mem.eql(u8, cli.api orelse "", "openai-completions"))) return error.ExpectedChatOutputCutoff;
     if (alias_launch_model != null) try checkAliasNativeRoute(provider, responses_api, endpoint != null, custom_base, cli.offline);
     const prefer_native_responses_sse = try settings.provider_transport.useNativeResponsesSse(
         provider == .openai and responses_api and !has_custom and custom_base == null and cli.models_file == null,
         (cli.no_tools or cli.no_builtin_tools) and cli.tools == null and !cli.rpc_shell,
     );
+    if (responses_cutoff_cap != null and prefer_native_responses_sse) return error.ExpectedChatOutputCutoff;
     const api_name: []const u8 = switch (provider) {
         .mock => "mock",
         .openai => if (responses_api) "openai-responses" else "openai-completions",
@@ -784,7 +812,7 @@ fn start(init: std.process.Init) !void {
         }
     };
 
-    const cutoff_buffer: []u8 = if (cli.report_output_cutoff and !cli.stream)
+    const cutoff_buffer: []u8 = if (cli.report_output_cutoff and !non_chat_cutoff and !cli.stream)
         try gpa.alloc(u8, ai.wire.ChatOutputCutoff.max_collected_bytes)
     else
         &.{};
@@ -869,7 +897,7 @@ fn start(init: std.process.Init) !void {
                     .http_idle_timeout_ms = settings.http_idle_timeout_ms,
                     .first_text_retry = first_text_retry,
                     .prefer_native_responses_sse = prefer_native_responses_sse,
-                    .output_cutoff = if (cli.report_output_cutoff) &output_cutoff else null,
+                    .output_cutoff = if (cli.report_output_cutoff and responses_cutoff_cap == null) &output_cutoff else null,
                 };
             active_model_field = &openai_storage.?.model;
             output_field = &openai_storage.?.max_output_tokens;
@@ -996,6 +1024,33 @@ fn start(init: std.process.Init) !void {
     else
         &.{};
 
+    if (responses_cutoff_cap) |cap| {
+        if (prompts.len != 1) return error.ExpectedChatOutputCutoff;
+        if (agent_cfg.max_turns == 0) return error.TurnLimit;
+        if (openai_storage) |*source| {
+            return coding.modes.printFinalCollectedResponsesCutoff(gpa, io, cwd, client, source, &store, prompts[0], &agent_cfg, cap);
+        }
+        return error.ExpectedChatOutputCutoff;
+    }
+
+    if (messages_cutoff_cap) |cap| {
+        if (prompts.len != 1) return error.ExpectedChatOutputCutoff;
+        if (agent_cfg.max_turns == 0) return error.TurnLimit;
+        if (anthropic_storage) |*source| {
+            return coding.modes.printFinalCollectedMessagesCutoff(gpa, io, cwd, client, source, &store, prompts[0], &agent_cfg, cap);
+        }
+        return error.ExpectedChatOutputCutoff;
+    }
+
+    if (google_cutoff_cap) |cap| {
+        if (prompts.len != 1) return error.ExpectedChatOutputCutoff;
+        if (agent_cfg.max_turns == 0) return error.TurnLimit;
+        if (google_storage) |*source| {
+            return coding.modes.printFinalCollectedGoogleCutoff(gpa, io, cwd, client, source, &store, prompts[0], &agent_cfg, cap);
+        }
+        return error.ExpectedChatOutputCutoff;
+    }
+
     // RPC control mode and Pi-style print JSON share an event codec.
     if (cli.mode == .rpc or cli.event_format == .pi) {
         var server = coding.rpc.Server{
@@ -1032,7 +1087,11 @@ fn start(init: std.process.Init) !void {
             if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose and
                 !cli.report_output_cutoff and
                 ((provider == .openai and (!responses_api or !prefer_native_responses_sse)) or
-                    (provider == .ant_ling and native_ant_ling)) and
+                    (provider == .ant_ling and native_ant_ling) or
+                    (provider == .xai and scoped_responses and responses_api and !prefer_native_responses_sse and
+                        cli.print and !cli.prompt_sequence and !cli.offline and
+                        std.mem.eql(u8, cli.provider orelse "", "xai") and
+                        (cli.no_tools or cli.no_builtin_tools) and cli.tools == null and !cli.rpc_shell)) and
                 !has_custom and custom_base == null and cli.models_file == null)
             {
                 if (openai_storage) |*source| {

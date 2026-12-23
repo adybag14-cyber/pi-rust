@@ -189,6 +189,7 @@ const Candidate = struct {
 
     source: ResourceSource,
     payload: Payload,
+    configured_prompt_rank: u8 = 0,
 
     fn name(self: Candidate) []const u8 {
         return switch (self.payload) {
@@ -208,7 +209,7 @@ const Candidate = struct {
         const content = switch (self.payload) {
             inline else => |item| item.content,
         };
-        var doc = markdown.parse(content);
+        var doc = if (is_skill) markdown.parse(content) else try markdown.parsePrompt(a, content);
         if (!is_skill and doc.has_description and doc.style == .plain and
             !doc.description_quoted and unambiguousPlainNonString(doc.description))
         {
@@ -241,10 +242,16 @@ const SelectionPlan = struct {
     fn accept(self: *SelectionPlan, a: Allocator, incoming: Candidate, prefer_configured: bool) !void {
         for (self.slots.items) |*current| {
             if ((current.payload == .skill) != (incoming.payload == .skill) or !eq(current.name(), incoming.name())) continue;
+            if (!prefer_configured) return;
             // Preserve the first attribution when a literal file is seen
             // through two lanes. No case folding or filesystem alias probes.
-            if (prefer_configured and !eq(current.path(), incoming.path()) and incoming.source.rank() > current.source.rank())
+            if (eq(current.path(), incoming.path())) {
+                const configured_prompt = incoming.payload == .prompt and
+                    (incoming.source == .configured_project or incoming.source == .configured_profile);
+                if (configured_prompt) current.configured_prompt_rank = @max(current.configured_prompt_rank, incoming.source.rank());
+            } else if (incoming.source.rank() > @max(current.source.rank(), current.configured_prompt_rank)) {
                 current.* = incoming;
+            }
             return;
         }
         if (self.slots.items.len >= max_commands) return error.TooManyResources;
@@ -582,7 +589,7 @@ const Inventory = struct {
                     try skills.loadFile(self.a, self.io, path)
                 else
                     try configured_files.PromptLeaf.fromExplicitPath(prompts.PromptTemplate, self.a, self.io, path);
-                if (!skill and !validPromptCommandName(item.name)) return error.NoResourcesAtPath;
+                if (!skill and (eq(std.fs.path.basename(path), ".md") or !validPromptCommandName(item.name))) return error.NoResourcesAtPath;
                 try self.add(item, .temporary);
             } else {
                 if (!try self.scanExplicitPresence(path, .temporary, skill)) return error.NoResourcesAtPath;
@@ -743,6 +750,88 @@ pub const Snapshot = struct {
         return try prompts.invoke(gpa, template, input[end..], self.cwd, model, provider);
     }
 };
+
+test "strict CR-only prompt frontmatter keeps raw resources and supplies only the selected body" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const Example = struct {
+        file: []const u8,
+        command: []const u8,
+        raw: []const u8,
+        expected: []const u8,
+    };
+    const examples = [_]Example{
+        .{
+            .file = "classic.md",
+            .command = "/classic kept",
+            .raw = "\xef\xbb\xbf---\rdescription: Fictional CR prompt\rargument-hint: '<value>'\r---\r  first $1\rsecond line \r\t",
+            .expected = "first kept\nsecond line",
+        },
+        .{
+            .file = "lf.md",
+            .command = "/lf kept",
+            .raw = "---\ndescription: LF control\n---\n first $1\nlast \n",
+            .expected = " first kept\nlast \n",
+        },
+        .{
+            .file = "crlf.md",
+            .command = "/crlf kept",
+            .raw = "---\r\ndescription: CRLF control\r\n---\r\n first $1\r\nlast \r\n",
+            .expected = " first kept\r\nlast \r\n",
+        },
+        .{
+            .file = "mixed.md",
+            .command = "/mixed kept",
+            .raw = "---\rdescription: Mixed control\r---\n first $1\r\n",
+            .expected = "---\rdescription: Mixed control\r---\n first kept\r\n",
+        },
+        .{
+            .file = "unclosed.md",
+            .command = "/unclosed kept",
+            .raw = "---\rdescription: Unclosed control\r first $1\r",
+            .expected = "---\rdescription: Unclosed control\r first kept\r",
+        },
+        .{
+            .file = "ambiguous.md",
+            .command = "/ambiguous kept",
+            .raw = "---\rdescription: Ambiguous control\r---suffix\r---\r first $1",
+            .expected = "---\rdescription: Ambiguous control\r---suffix\r---\r first kept",
+        },
+    };
+    var paths: [examples.len][]const u8 = undefined;
+    for (examples, &paths) |example, *path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = example.file, .data = example.raw });
+        path.* = example.file;
+    }
+
+    var snapshot = try Snapshot.load(a, io, cwd, null, .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .template_args = &paths,
+        .system_prompt = "Fictional system input.",
+        .no_default_append_system_prompt = true,
+    });
+    defer snapshot.deinit();
+    try t.expectEqual(@as(usize, examples.len), snapshot.templates.len);
+    try t.expectEqual(@as(usize, examples.len), snapshot.commands.len);
+    try t.expectEqualStrings("classic", snapshot.commands[0].name);
+    try t.expectEqualStrings("Fictional CR prompt", snapshot.commands[0].description);
+    try t.expectEqualStrings("<value>", snapshot.commands[0].argumentHint.?);
+    try t.expectEqualStrings("temporary", snapshot.commands[0].sourceInfo.scope);
+    for (examples, snapshot.templates) |example, template| {
+        try t.expectEqualStrings(example.raw, template.content);
+        const expanded = (try snapshot.expand(a, example.command, "", "")) orelse return error.TestUnexpectedResult;
+        defer a.free(expanded);
+        try t.expectEqualStrings(example.expected, expanded);
+    }
+}
 
 test "a smaller instruction snapshot fits beside the last good file-backed prompt" {
     const t = std.testing;
@@ -1041,6 +1130,56 @@ test "selected prompt hints omit plain typed scalars without changing skill or e
         const expanded = (try snapshot.expand(a, "/selected fictional", "model", "mock")).?;
         defer a.free(expanded);
         try t.expectEqualStrings("Keep fictional.\n\n", expanded);
+    }
+}
+
+test "configured prompt order keeps the first ranked choice at the same literal path" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".pi/prompts");
+    try tmp.dir.createDirPath(io, ".pi/other");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/prompts/choice.md", .data = "fictional conventional choice $1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/other/choice.md", .data = "fictional other choice $1" });
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const first_path = try std.fs.path.join(a, &.{ cwd, ".pi", "prompts", "choice.md" });
+    defer a.free(first_path);
+    const other_path = try std.fs.path.join(a, &.{ cwd, ".pi", "other", "choice.md" });
+    defer a.free(other_path);
+
+    const orders = [_]struct { settings: []const u8, other_first: bool }{
+        .{ .settings = "{\"prompts\":[\"prompts/choice.md\",\"other/choice.md\"]}", .other_first = false },
+        .{ .settings = "{\"prompts\":[\"other/choice.md\",\"prompts/choice.md\"]}", .other_first = true },
+    };
+    for (orders) |order| {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".pi/settings.json", .data = order.settings });
+        for ([_]bool{ false, true }) |prefer_configured| {
+            var snapshot = try Snapshot.load(a, io, cwd, null, .{
+                .trusted = true,
+                .no_context_files = true,
+                .no_skills = true,
+                .prefer_configured_resources = prefer_configured,
+                .system_prompt = "Fictional system input.",
+                .no_default_append_system_prompt = true,
+            });
+            defer snapshot.deinit();
+            const other = prefer_configured and order.other_first;
+            const expected_path = if (other) other_path else first_path;
+            try t.expectEqual(@as(usize, 1), snapshot.commands.len);
+            try t.expectEqual(@as(usize, 1), snapshot.templates.len);
+            try t.expectEqualStrings("choice", snapshot.commands[0].name);
+            try t.expectEqualStrings(expected_path, snapshot.commands[0].sourceInfo.path);
+            try t.expectEqualStrings(expected_path, snapshot.templates[0].path);
+            try t.expectEqualStrings("project", snapshot.commands[0].sourceInfo.scope);
+            try t.expectEqualStrings("local", snapshot.commands[0].sourceInfo.source);
+            try t.expectEqualStrings("top-level", snapshot.commands[0].sourceInfo.origin);
+            const expanded = (try snapshot.expand(a, "/choice kept", "", "")) orelse return error.TestUnexpectedResult;
+            defer a.free(expanded);
+            try t.expectEqualStrings(if (other) "fictional other choice kept" else "fictional conventional choice kept", expanded);
+        }
     }
 }
 

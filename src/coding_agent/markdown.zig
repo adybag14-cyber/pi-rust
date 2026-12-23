@@ -184,6 +184,28 @@ pub fn parse(raw: []const u8) Document {
     return doc;
 }
 
+/// A strictly framed CR-only prompt gets an arena-backed document view.
+pub fn parsePrompt(arena: std.mem.Allocator, raw: []const u8) !Document {
+    if (raw.len > 512 * 1024) return parse(raw);
+    const source = if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
+    if (!std.mem.startsWith(u8, source, "---\r") or std.mem.indexOfScalar(u8, source, '\n') != null)
+        return parse(raw);
+
+    const fence = "\r---";
+    const closing = std.mem.indexOf(u8, source[3..], fence) orelse return parse(raw);
+    const after_closing = 3 + closing + fence.len;
+    if (after_closing < source.len and source[after_closing] != '\r') return parse(raw);
+
+    const normalized = try arena.dupe(u8, source);
+    for (normalized) |*byte| {
+        if (byte.* == '\r') byte.* = '\n';
+    }
+    var doc = parse(normalized);
+    doc.body = @import("../agent/command_space.zig").trim(doc.body);
+    if (!doc.has_description) doc.description = firstBodyDescription(doc.body) orelse "";
+    return doc;
+}
+
 test "front matter handles BOM and CRLF without evaluating syntax" {
     const d = parse("\xef\xbb\xbf---\r\nname: hi\r\ndescription: 'hello'\r\ndisable-model-invocation: true\r\n---\r\nbody\r\n");
     try std.testing.expectEqualStrings("hi", d.name.?);

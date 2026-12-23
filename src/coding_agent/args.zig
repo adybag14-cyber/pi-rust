@@ -143,6 +143,11 @@ fn looksLikeFlag(word: []const u8) bool {
     return false;
 }
 
+fn isInstructionValue(word: []const u8) bool {
+    // A Markdown rule ending in a line break is part of one literal argv value.
+    return !looksLikeFlag(word) or std.mem.startsWith(u8, word, "---\n") or std.mem.startsWith(u8, word, "---\r\n");
+}
+
 fn printMessage(word: []const u8) bool {
     if (std.mem.startsWith(u8, word, "@")) return false;
     if (!std.mem.startsWith(u8, word, "-")) return true;
@@ -329,11 +334,11 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
             result.base_url = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--system-prompt")) {
             i += 1;
-            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            if (i >= raw_args.len or !isInstructionValue(raw_args[i])) return error.MissingArg;
             result.system_prompt = raw_args[i];
         } else if (std.mem.eql(u8, arg, "--append-system-prompt")) {
             i += 1;
-            if (i >= raw_args.len or looksLikeFlag(raw_args[i])) return error.MissingArg;
+            if (i >= raw_args.len or !isInstructionValue(raw_args[i])) return error.MissingArg;
             try result.append_system_prompt.append(arena, raw_args[i]);
         } else if (std.mem.eql(u8, arg, "--no-default-append-system-prompt")) {
             result.no_default_append_system_prompt = true;
@@ -834,7 +839,7 @@ pub fn printHelp(writer: anytype) !void {
         \\  --tool-call-deltas         One validated argument delta per call (RPC/Pi events with --stream)
         \\  --pi-wire-deltas           Omit cumulative message snapshots from RPC/Pi stream updates
         \\  --pi-text-lifecycle-events Add bounded text-segment markers on compact Pi streams
-        \\  --report-output-cutoff    Preserve bounded Chat text on a proven cutoff (still a failure)
+        \\  --report-output-cutoff    Preserve proven bounded partial text (still fails): explicit OpenAI Chat with tools disabled; or explicit canonical non-stream OpenAI Responses, Anthropic Messages, or Google with --print --no-tools --max-output-tokens.
         \\  --pi-retry-attempt-events  Observe admitted first-request retries (Pi wire and settlement required)
         \\  --pi-all-request-retry-events
         \\                            Also observe later admitted retries; requires --pi-retry-attempt-events

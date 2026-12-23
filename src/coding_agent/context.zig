@@ -141,12 +141,12 @@ pub fn discoverSnapshotInputs(
     return .{ .files = try files.toOwnedSlice(gpa), .system_override = system_override, .append_system = joined };
 }
 
-// A profile declared with one trailing native separator names the same
-// already consumed ordinary ancestor. Do not resolve or otherwise alias it.
+// A profile with one trailing platform separator can name the same already
+// consumed ordinary ancestor. Do not resolve or otherwise alias it.
 fn isConsumedProfileDirectory(ancestor: []const u8, profile: []const u8) bool {
     if (std.mem.eql(u8, ancestor, profile)) return true;
     const sep = std.fs.path.sep_str[0];
-    if (profile.len == 0 or profile[profile.len - 1] != sep or
+    if (profile.len == 0 or !std.fs.path.isSep(profile[profile.len - 1]) or
         !std.mem.eql(u8, ancestor, profile[0 .. profile.len - 1])) return false;
 
     const windows = @import("builtin").os.tag == .windows;
@@ -231,7 +231,20 @@ fn readContext(gpa: std.mem.Allocator, io: Io, path: []const u8, required: bool)
     // The reader's limit is exclusive. For explicit @files, reserve one
     // bounded lookahead byte so an exact 1 MiB file can end at EOF.
     const read_limit: usize = if (required) max_bytes + 1 else max_bytes;
-    const data = try dir.readFileAlloc(io, path, gpa, .limited(read_limit));
+    const data = read: {
+        // Keep the selected ordinary leaf check at the read-only open too.
+        var file = try dir.openFile(io, path, .{
+            .allow_directory = if (@import("builtin").os.tag == .windows) false else true,
+            .follow_symlinks = false,
+        });
+        defer file.close(io);
+        if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
+        var file_reader = file.reader(io, &.{});
+        break :read file_reader.interface.allocRemainingAlignedSentinel(gpa, .limited(read_limit), .of(u8), null) catch |err| switch (err) {
+            error.ReadFailed => return file_reader.err.?,
+            error.OutOfMemory, error.StreamTooLong => |e| return e,
+        };
+    };
     errdefer gpa.free(data);
     if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.InvalidContextEncoding;
     if (std.mem.startsWith(u8, data, "\xef\xbb\xbf")) {
@@ -685,6 +698,70 @@ test "explicit prompt files accept exactly one MiB and still refuse oversized in
     try Probe.expectCalls(1);
 }
 
+test "ordinary conventional and explicit context keep the final read-only open no-follow" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const leaf = "SYSTEM.md";
+    const text = "Owned ordinary instruction";
+    try tmp.dir.writeFile(plain, .{ .sub_path = leaf, .data = "\xef\xbb\xbf" ++ text });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try std.fs.path.resolve(a, &.{buf[0..try tmp.dir.realPath(plain, &buf)]});
+
+    const Probe = struct {
+        threadlocal var path: []const u8 = "";
+        threadlocal var stats: usize = 0;
+        threadlocal var opens: usize = 0;
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (dir.handle != Io.Dir.cwd().handle or opts.follow_symlinks or !std.mem.eql(u8, sub_path, path)) return error.AccessDenied;
+            stats += 1;
+            return t.io.vtable.dirStatFile(userdata, dir, sub_path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const allow_directory = @import("builtin").os.tag != .windows;
+            if (dir.handle != Io.Dir.cwd().handle or opts.mode != .read_only or opts.follow_symlinks or
+                opts.allow_directory != allow_directory or !std.mem.eql(u8, sub_path, path)) return error.AccessDenied;
+            opens += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, sub_path, opts);
+        }
+
+        fn reset() void {
+            stats = 0;
+            opens = 0;
+        }
+
+        fn expectOne() !void {
+            try t.expectEqual(@as(usize, 1), stats);
+            try t.expectEqual(@as(usize, 1), opens);
+        }
+    };
+    Probe.path = try std.fs.path.join(a, &.{ root, leaf });
+    defer {
+        Probe.path = "";
+        Probe.reset();
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    Probe.reset();
+    const conventional = try loadOptional(a, io, root, leaf) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings(text, conventional);
+    try Probe.expectOne();
+
+    Probe.reset();
+    try t.expectEqualStrings(text, try promptInput(a, io, root, "@" ++ leaf));
+    try Probe.expectOne();
+}
+
 test "empty conventional APPEND bodies do not add separators" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -865,6 +942,115 @@ test "conventional SYSTEM and APPEND inputs do not repeat a profile when only CW
         .stats = &.{ .cwd_append, .local_system, .local_append },
         .opens = &.{ .cwd_append, .local_system, .local_append },
     });
+}
+
+test "ordinary trailing Windows slash consumes only the already selected context profile" {
+    const t = std.testing;
+    const plain = t.io;
+    const windows = @import("builtin").os.tag == .windows;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    // On POSIX the final backslash is a real byte in this second name.
+    const distinct = if (windows) "different-profile" else "work\\";
+    try tmp.dir.createDirPath(plain, "work");
+    try tmp.dir.createDirPath(plain, distinct);
+    const leaves = [_]struct { dir: []const u8, name: []const u8, data: []const u8 }{
+        .{ .dir = "work", .name = "AGENTS.md", .data = "Working context" },
+        .{ .dir = "work", .name = "APPEND_SYSTEM.md", .data = "Working append" },
+        .{ .dir = distinct, .name = "AGENTS.md", .data = "Distinct context" },
+        .{ .dir = distinct, .name = "APPEND_SYSTEM.md", .data = "Distinct append" },
+        .{ .dir = distinct, .name = "SYSTEM.md", .data = "Distinct fallback" },
+    };
+    for (leaves) |leaf| try tmp.dir.writeFile(plain, .{
+        .sub_path = try std.fs.path.join(a, &.{ leaf.dir, leaf.name }),
+        .data = leaf.data,
+    });
+
+    const Probe = struct {
+        const names = [_][]const u8{ "AGENTS.md", "SYSTEM.md", "APPEND_SYSTEM.md" };
+        threadlocal var owned: [2 * names.len][]const u8 = .{ "", "", "", "", "", "" };
+        threadlocal var stats: [names.len]usize = .{ 0, 0, 0 };
+        threadlocal var opens: [names.len]usize = .{ 0, 0, 0 };
+
+        fn slot(path: []const u8) ?usize {
+            for (owned, 0..) |candidate, index| {
+                if (std.mem.eql(u8, path, candidate)) return index % names.len;
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (dir.handle != Io.Dir.cwd().handle or opts.follow_symlinks) return error.AccessDenied;
+            // Other conventional names and ancestors are absent in this test,
+            // without reading anything outside the selected test leaves.
+            const index = slot(path) orelse return error.FileNotFound;
+            stats[index] += 1;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (dir.handle != Io.Dir.cwd().handle or opts.mode != .read_only) return error.AccessDenied;
+            const index = slot(path) orelse return error.AccessDenied;
+            opens[index] += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn check(
+            alloc: std.mem.Allocator,
+            io: Io,
+            cwd: []const u8,
+            profile: []const u8,
+            same: bool,
+        ) !void {
+            stats = .{ 0, 0, 0 };
+            opens = .{ 0, 0, 0 };
+            for ([_][]const u8{ cwd, profile }, 0..) |dir, group| {
+                for (names, 0..) |name, index| {
+                    owned[group * names.len + index] = try std.fs.path.join(alloc, &.{ dir, name });
+                }
+            }
+            var snapshot = try discoverSnapshotInputs(t.allocator, io, cwd, profile, true, true, true, true);
+            defer snapshot.deinit(t.allocator);
+            try t.expectEqual(@as(usize, if (same) 1 else 2), snapshot.files.len);
+            try t.expectEqualStrings(owned[names.len], snapshot.files[0].path);
+            try t.expectEqualStrings(if (same) "Working context" else "Distinct context", snapshot.files[0].content);
+            if (same) {
+                try t.expect(snapshot.system_override == null);
+                try t.expectEqualStrings("Working append", snapshot.append_system);
+                try t.expectEqualSlices(usize, &.{ 1, 1, 1 }, &stats);
+                try t.expectEqualSlices(usize, &.{ 1, 0, 1 }, &opens);
+            } else {
+                try t.expectEqualStrings(owned[0], snapshot.files[1].path);
+                try t.expectEqualStrings("Working context", snapshot.files[1].content);
+                try t.expectEqualStrings("Distinct fallback", snapshot.system_override orelse return error.TestUnexpectedResult);
+                try t.expectEqualStrings("Distinct append\n\nWorking append", snapshot.append_system);
+                try t.expectEqualSlices(usize, &.{ 2, 2, 2 }, &stats);
+                try t.expectEqualSlices(usize, &.{ 2, 1, 2 }, &opens);
+            }
+        }
+    };
+    defer Probe.owned = .{ "", "", "", "", "", "" };
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(plain, &buf)];
+    const cwd = try std.fs.path.join(a, &.{ root, "work" });
+    const profile = try std.fs.path.join(a, &.{ root, distinct });
+    if (windows) {
+        const trailing = try std.mem.concat(a, u8, &.{ cwd, "/" });
+        try Probe.check(a, io, cwd, trailing, true);
+        try Probe.check(a, io, trailing, cwd, true);
+        const distinct_trailing = try std.mem.concat(a, u8, &.{ profile, "/" });
+        try Probe.check(a, io, cwd, distinct_trailing, false);
+    } else {
+        try Probe.check(a, io, cwd, profile, false);
+    }
 }
 
 test "ordinary context override retains its joined path and frees it on failure" {

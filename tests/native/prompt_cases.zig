@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_prompt_sequence_collected_turn_limit_keeps_history_without_partial_stdout", sequenceCollectedTurnLimit },
     .{ "test_read_demo_runs_real_tool_and_verifies_history_with_offline_chunks", readDemo },
     .{ "test_offline_expectations_cover_the_transport_and_private_envelope", expectationGuards },
+    .{ "test_report_output_cutoff_cli_preserves_admission_before_requests", outputCutoffCliPreflight },
     .{ "test_rpc_rejected_input_rolls_back_active_leaf_without_resending", rollback },
 };
 
@@ -305,6 +306,69 @@ fn expectationGuards(ctx: *Case) !void {
             try Case.absent(mismatch.stderr, secret);
         }
     }
+}
+
+fn outputCutoffCliPreflight(ctx: *Case) !void {
+    const absent_key = "PI_FIXTURE_PROVIDER_KEY";
+    try std.testing.expect(ctx.env.get(absent_key) == null);
+    // The isolated child has no value for this fixture variable. Passing
+    // cutoff admission reaches MissingKeyVariable before any client or Store.
+    const common = [_][]const u8{ "-p", "--no-session", "--api-key-env", absent_key };
+    const chat = [_][]const u8{ "--provider", "openai", "--api", "openai-completions" };
+    const implicit_openai = [_][]const u8{ "--provider", "openai" };
+    const responses = [_][]const u8{ "--provider", "openai", "--api", "openai-responses" };
+    const messages = [_][]const u8{ "--provider", "anthropic" };
+    const google = [_][]const u8{ "--provider", "google" };
+    const no_tools = [_][]const u8{"--no-tools"};
+    const cap = [_][]const u8{ "--max-output-tokens", "17" };
+    const collected = no_tools ++ cap;
+    const compact = [_][]const u8{
+        "--no-builtin-tools",
+        "--mode",
+        "json",
+        "--event-format",
+        "pi",
+        "--stream",
+        "--pi-wire-deltas",
+    };
+    const forced_profile = "{\"transport\":\"sse\"}";
+    const Variant = struct {
+        extra: []const []const u8,
+        error_name: []const u8,
+        report: bool = true,
+        force_responses_sse: bool = false,
+    };
+    for ([_]Variant{
+        .{ .extra = &(collected ++ chat), .error_name = "MissingKeyVariable" },
+        .{ .extra = &(collected ++ responses), .error_name = "MissingKeyVariable" },
+        .{ .extra = &(collected ++ messages), .error_name = "MissingKeyVariable" },
+        .{ .extra = &(collected ++ google), .error_name = "MissingKeyVariable" },
+        .{ .extra = &(compact ++ cap ++ chat), .error_name = "MissingKeyVariable" },
+        .{ .extra = &(compact ++ cap ++ responses), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(cap ++ responses), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(collected ++ responses ++ [_][]const u8{ "--tools", "read" }), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(collected ++ implicit_openai), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(collected ++ implicit_openai), .error_name = "MissingKeyVariable", .report = false },
+        .{ .extra = &(collected ++ [_][]const u8{ "--provider", "xai", "--api", "openai-responses" }), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(no_tools ++ responses), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(no_tools ++ messages), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(no_tools ++ google), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(collected ++ google ++ [_][]const u8{ "--api", "openai-responses" }), .error_name = "ProviderMismatch" },
+        .{ .extra = &(collected ++ messages ++ [_][]const u8{"--stream"}), .error_name = "ExpectedChatOutputCutoff" },
+        .{ .extra = &(collected ++ responses ++ [_][]const u8{"--offline"}), .error_name = "ExpectedMockScript" },
+        .{ .extra = &(collected ++ responses), .error_name = "ExpectedChatOutputCutoff", .force_responses_sse = true },
+    }) |variant| {
+        if (variant.force_responses_sse) try ctx.write("agent/settings.json", forced_profile);
+        const opt_in: []const []const u8 = if (variant.report) &.{"--report-output-cutoff"} else &.{};
+        const argv = try std.mem.concat(ctx.a, []const u8, &.{ &common, opt_in, variant.extra, &.{"fictional cutoff launch"} });
+        const result = try ctx.pi(argv, .{ .mock = false, .success = false });
+        try std.testing.expect(result.term == .exited and result.term.exited == 1);
+        try std.testing.expectEqualStrings("", result.stdout);
+        const expected = try std.fmt.allocPrint(ctx.a, "pi: {s}", .{variant.error_name});
+        try std.testing.expectEqualStrings(expected, trim(result.stderr));
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+    try std.testing.expectEqualStrings(forced_profile, try ctx.read("agent/settings.json"));
 }
 
 fn rollback(ctx: *Case) !void {

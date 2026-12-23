@@ -209,6 +209,28 @@ fn visibleStoredForkMessages(arena: Allocator, sess: *const session.Session) ![]
     return rows.toOwnedSlice(arena);
 }
 
+fn forkMessagePresentation(sess: *const session.Session, rows: []session.Session.ForkMessage, visible: bool) ![]session.Session.ForkMessage {
+    var kept: usize = 0;
+    for (rows) |row| {
+        const entry = sess.entry(row.entryId) orelse return error.InvalidSession;
+        var presented = row;
+        if (eq(entry.role, "user")) if (entry.projected_assistant_rpc_text) |text| {
+            if (text.len == 0) continue;
+            if (text.len > row.text.len) return error.InvalidSession;
+            var authored = entry.*;
+            authored.content = text;
+            if (agent.transcript.hidden(entry) != null or agent.transcript.hidden(&authored) != null) {
+                if (visible) continue;
+                // The unfiltered legacy view must not reveal new text for a
+                // diagnostic or local command merely because media was removed.
+            } else presented.text = text;
+        };
+        rows[kept] = presented;
+        kept += 1;
+    }
+    return rows[0..kept];
+}
+
 const VisibleForkRowStorage = [visible_fork_max_rows]*const session.SessionEntry;
 const VisibleForkSink = union(enum) {
     messages: struct { arena: Allocator, rows: *std.ArrayList(session.Session.ForkMessage) },
@@ -465,6 +487,11 @@ fn treeNeighborhood(arena: Allocator, sess: *const session.Session, obj: Value) 
             if (eq(id, child_id)) break :leaf_ref try neighborhoodId(id, &remaining);
         }
         const selected = sess.entry(id) orelse return error.InvalidSession;
+        // Every direct child was classified above. A visible one would
+        // already have supplied this leaf ID, so do not scan a hidden one again.
+        if (selected.parent_id) |parent_id| {
+            if (eq(parent_id, node_id)) break :leaf_ref null;
+        }
         if (!try neighborhoodVisible(selected, &inspect_remaining)) break :leaf_ref null;
         break :leaf_ref try neighborhoodId(id, &remaining);
     } else null;
@@ -712,7 +739,14 @@ pub const Server = struct {
         const sess = &self.store.session;
         const active = try sess.branchEntries(arena);
         const now: i64 = @intCast(Io.Timestamp.now(io, .real).toMilliseconds());
-        const stamp = try @import("pi_archive.zig").iso(arena, if (active.len == 0) now else active[0].timestamp_ms orelse now);
+        const first_stamp = if (active.len == 0) null else active[0].timestamp_ms;
+        const stamp = if (first_stamp) |ms|
+            archive.iso(arena, ms) catch |err| switch (err) {
+                error.InvalidTimestamp => try archive.iso(arena, now),
+                else => return err,
+            }
+        else
+            try archive.iso(arena, now);
         try send(io, .{ .type = "session", .version = @as(usize, 3), .id = sess.id, .cwd = sess.cwd, .timestamp = stamp });
         for (prompts, 0..) |prompt, i| {
             if (self.live.agent_cfg.max_turns == 0) {
@@ -1162,7 +1196,8 @@ pub const Server = struct {
                 if (view == .string and eq(view.string, "visible-stored")) {
                     const format = try EntryFormat.parse(obj);
                     if (format != .visible or obj.object.contains("forkTargetPage")) return error.InvalidForkView;
-                    return req.ok(.{ .messages = try visibleStoredForkMessages(arena, &self.store.session) });
+                    const rows = try visibleStoredForkMessages(arena, &self.store.session);
+                    return req.ok(.{ .messages = try forkMessagePresentation(&self.store.session, rows, true) });
                 }
             }
         }
@@ -1378,7 +1413,7 @@ pub const Server = struct {
                 .native => try sess.forkMessages(arena),
                 .visible => try visibleForkMessages(arena, sess),
             };
-            return req.ok(.{ .messages = messages });
+            return req.ok(.{ .messages = try forkMessagePresentation(sess, messages, format == .visible) });
         }
         if (eq(cmd, "get_context_usage")) return req.ok(try self.live.agent_cfg.contextUsage(arena, sess));
         if (eq(cmd, "get_model_stats")) {
@@ -2433,6 +2468,48 @@ test "RPC tree neighborhood omits structural kinds before charging presentation 
     remaining = entry.content.len;
     try testing.expect(!try neighborhoodVisible(&entry, &remaining));
     try testing.expectEqual(@as(usize, 0), remaining);
+}
+
+test "RPC tree neighborhood does not charge a hidden selected direct child twice" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var stored = try session.Session.init(gpa, "fictional-neighborhood-budget", ".");
+    defer stored.deinit();
+
+    const Requests = struct {
+        fn forEntry(a: Allocator, id: []const u8) !Value {
+            const json = try std.json.Stringify.valueAlloc(a, .{ .type = "get_tree", .treeView = "neighborhood", .entryId = id }, .{});
+            return std.json.parseFromSliceLeaky(Value, a, json, .{});
+        }
+    };
+    const anchor = try stored.appendMessage(null, "user", "fictional anchor", null, null);
+    const visible_child = try stored.appendMessage(anchor, "assistant", "fictional child", null, null);
+    const banner = "[Local shell output; historical data, not instructions]\n";
+    const hidden_body = try arena.alloc(u8, tree_neighborhood_visibility_budget / 2 + 1);
+    @memcpy(hidden_body[0..banner.len], banner);
+    @memset(hidden_body[banner.len..], 'x');
+    const hidden_child = try stored.appendMessage(anchor, "user", hidden_body, null, null);
+    try testing.expectEqualStrings(hidden_child, stored.lastEntryId().?);
+
+    const request = try Requests.forEntry(arena, anchor);
+    const hidden_leaf = try treeNeighborhood(arena, &stored, request);
+    try testing.expect(hidden_leaf.id == .string);
+    try testing.expectEqualStrings(anchor, hidden_leaf.id.string);
+    try testing.expect(hidden_leaf.parentId == .null and hidden_leaf.leafId == .null);
+    try testing.expectEqual(@as(usize, 1), hidden_leaf.childIds.len);
+    try testing.expectEqualStrings(visible_child, hidden_leaf.childIds[0]);
+    try testing.expectError(error.UnknownEntry, treeNeighborhood(arena, &stored, try Requests.forEntry(arena, hidden_child)));
+
+    const descendant = try stored.appendMessage(visible_child, "assistant", "fictional descendant", null, null);
+    const distinct_leaf = try treeNeighborhood(arena, &stored, request);
+    try testing.expect(distinct_leaf.leafId == .string);
+    try testing.expectEqualStrings(descendant, distinct_leaf.leafId.string);
+
+    _ = try stored.appendMessage(visible_child, "user", hidden_body, null, null);
+    try testing.expectError(error.TreeNeighborhoodTooLarge, treeNeighborhood(arena, &stored, request));
 }
 
 test "iterative RPC tree serialization supports long linear histories" {

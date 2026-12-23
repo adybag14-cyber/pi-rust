@@ -370,6 +370,10 @@ const Buffer = struct {
     }
 
     fn complete(self: *Buffer, a: Allocator, opts: Options, budget: usize) !void {
+        return self.completeWithUndo(a, opts, budget, null);
+    }
+
+    fn completeWithUndo(self: *Buffer, a: Allocator, opts: Options, budget: usize, undo: ?*Edits) !void {
         const show = opts.suggestionCapacity() != 0;
         self.suggestions.clearRetainingCapacity();
         self.selected = 0;
@@ -399,6 +403,10 @@ const Buffer = struct {
         if (common) |found| {
             const new_bytes = found.len - prefix.len + @as(usize, @intFromBool(matches == 1 and !has_arguments));
             if (new_bytes > budget -| text.len) return error.LineTooLong;
+            // A menu opening alone does not edit text or move the caret.
+            if (undo) |edits| {
+                if (new_bytes != 0 or (matches == 1 and has_arguments)) try edits.save(a, self);
+            }
             try self.insert(a, found[prefix.len..], budget);
             if (matches == 1) {
                 self.suggestions.clearRetainingCapacity();
@@ -675,14 +683,22 @@ const Edits = struct {
     fn yank(self: *Edits, a: Allocator, buf: *Buffer, budget: usize, cycle: bool) !void {
         if (buf.masked or buf.bytes.items.len > limit or self.count == 0 or (cycle and self.count == 1)) return;
         const last = if (cycle) self.yanked orelse return else null;
-        const index = if (last) |i| (i + self.count - 1) % self.count else self.count - 1;
+        const top = self.count - 1;
+        const index = if (cycle) top - 1 else top;
         const start = if (last) |i| buf.cursor - self.cuts[i].text().len else buf.cursor;
         const text = self.cuts[index].text();
         if (text.len > budget - (buf.bytes.items.len - (buf.cursor - start))) return;
         try self.save(a, buf);
         buf.cut(start, buf.cursor);
         try buf.insert(a, text, budget);
-        self.yanked = index;
+        if (cycle) {
+            // Rotate the existing owners so an ordinary Yank also sees the chosen cut.
+            const newest = self.cuts[top];
+            var i = top;
+            while (i != 0) : (i -= 1) self.cuts[i] = self.cuts[i - 1];
+            self.cuts[0] = newest;
+        }
+        self.yanked = top;
     }
 };
 
@@ -843,6 +859,15 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
 }
 
 pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@import("wheel.zig").Motion) !Action {
+    return decodeEscape(reader, shortcut, motion, null);
+}
+
+fn decodeEscape(
+    reader: *Io.Reader,
+    shortcut: *?keys.Key,
+    motion: ?*?@import("wheel.zig").Motion,
+    backward_released: ?*bool,
+) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
         '\r', '\n' => {
@@ -931,7 +956,11 @@ pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@imp
         if (eq(key, "1;5C") or eq(key, "1;3C")) return .next_word;
         if (eq(key, "45;5u")) return .undo;
         if (initial == '[' and eq(key, "93;5u")) return .jump_forward;
-        if (initial == '[' and eq(key, "93;7u")) return .jump_backward;
+        if (initial == '[' and csiEditorKey(key, "93;7")) return .jump_backward;
+        if (initial == '[' and eq(key, "93;7:3u")) {
+            if (backward_released) |released| released.* = true;
+            return .ignore;
+        }
         if (eq(key, "13;2u")) return .literal_newline;
         // Match only these encoded actions on press or repeat. Do not reinterpret release,
         // mouse or arbitrary extended keyboard packets as editing commands.
@@ -1113,7 +1142,14 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             }
         }
         var shortcut = keys.Key.editorControl(raw);
-        const escaped: ?Action = if (raw == 0x1b) try escape(reader, &shortcut) else null;
+        var backward_released = false;
+        const escaped: ?Action = if (raw == 0x1b) try decodeEscape(reader, &shortcut, null, &backward_released) else null;
+        if (backward_released and jump != null and jump.? == .backward) {
+            pending_jump = jump;
+            edits.typed = prior_typed;
+            edits.killing = prior_kill;
+            continue;
+        }
         if (!block and !buf.masked and jump == null) if (shortcut) |key| {
             if (opts.bindings.opensExternalEditor(key) and reader.bufferedLen() == 0) if (opts.external_editor) |choice| {
                 if (opts.composer_job) |control| if (io) |channel| {
@@ -1247,10 +1283,7 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             0x15 => .delete_to_start, // Ctrl+U
             0x17 => .delete_word_backward, // Ctrl+W
             '\t' => blk: {
-                if (!block) {
-                    try edits.save(a, &buf);
-                    try buf.complete(a, opts, budget);
-                }
+                if (!block) try buf.completeWithUndo(a, opts, budget, &edits);
                 break :blk .ignore;
             },
             else => blk: {
@@ -1299,7 +1332,33 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             break :resolve physical;
         };
         if (had_suggestions) {
-            if (buf.moveSuggestion(action, opts.suggestionCapacity())) {
+            const page = opts.suggestionCapacity();
+            var movement = action;
+            var keep_selection = false;
+            if (page != 0 and !block and !buf.literal and !buf.masked) {
+                if (shortcut) |key| {
+                    const bound = opts.bindings.gesture(key);
+                    const picker = opts.bindings.picker_moves.get(key);
+                    // A remap that belongs only to the editor must not move a suggestion.
+                    keep_selection = picker == null and switch (action) {
+                        .page_up => physical != .page_up and bound == .@"tui.editor.pageUp",
+                        .page_down => physical != .page_down and bound == .@"tui.editor.pageDown",
+                        else => false,
+                    };
+                    // Replacing the editor action does not replace the list's physical default.
+                    if (key == .pageUp and action == .ignore and bound == null and
+                        picker == .@"tui.select.pageUp" and opts.bindings.replaces(.@"tui.editor.pageUp"))
+                    {
+                        movement = .page_up;
+                    }
+                    if (key == .pageDown and action == .ignore and bound == null and
+                        picker == .@"tui.select.pageDown" and opts.bindings.replaces(.@"tui.editor.pageDown"))
+                    {
+                        movement = .page_down;
+                    }
+                }
+            }
+            if (keep_selection or buf.moveSuggestion(movement, page)) {
                 if (reader.bufferedLen() == 0) try frame.paint(io, &buf, opts, block, false);
                 continue;
             }
@@ -1321,7 +1380,9 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             }
         }
         if (action != .older and action != .newer and action != .page_up and action != .page_down) buf.preferred_column = null;
-        if (action != .yank_pop) edits.yanked = null;
+        const empty_forward_kill = buf.cursor == buf.bytes.items.len and
+            (action == .delete_to_end or action == .delete_word_forward);
+        if (action != .yank_pop and !empty_forward_kill) edits.yanked = null;
         switch (action) {
             .select_left,
             .select_right,
@@ -1873,6 +1934,57 @@ test "character jumps consume one key, stay on grapheme boundaries and cancel sa
     try std.testing.expectError(error.CredentialsInPaste, edit(&masked_prefix, a, null, opts, 512, false));
 }
 
+test "backward jump accepts explicit press and repeat without consuming its release" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const schema = "{\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const remapped = try keys.Bindings.parse(arena.allocator(), schema ++ "\"tui.editor.jumpBackward\":\"f6\"}");
+    const disabled = try keys.Bindings.parse(arena.allocator(), schema ++ "\"tui.editor.jumpBackward\":[]}");
+    const draft = "aXbXc";
+    const press = "\x1b[93;7:1u";
+    const repeat = "\x1b[93;7:2u";
+    const release = "\x1b[93;7:3u";
+    const finish = "X!\rZ";
+    const moved = "aXb!Xc";
+    const unmoved = draft ++ "X!";
+    const multiline = input.start ++ "αXmiddle\nfinal" ++ input.end;
+    const history: History = .{};
+    const Profile = enum { stock, remapped, disabled };
+    for ([_]struct { typed: []const u8, want: []const u8, profile: Profile = .stock }{
+        .{ .typed = draft ++ "\x1b\x1d" ++ finish, .want = moved },
+        .{ .typed = draft ++ "\x1b[93;7u" ++ finish, .want = moved },
+        .{ .typed = draft ++ press ++ finish, .want = moved },
+        .{ .typed = draft ++ repeat ++ release ++ finish, .want = moved },
+        .{ .typed = draft ++ release ++ finish, .want = unmoved },
+        .{ .typed = draft ++ press ++ release ++ finish, .want = moved },
+        .{ .typed = draft ++ press ++ repeat ++ release ++ finish, .want = unmoved },
+        .{ .typed = draft ++ press ++ release ++ "\x1b[D!\rZ", .want = "aXbX!c" },
+        .{ .typed = draft ++ press ++ release ++ "\x03Z", .want = "" },
+        .{ .typed = multiline ++ press ++ release ++ finish, .want = input.start ++ "α!Xmiddle\nfinal" ++ input.end },
+        .{ .typed = draft ++ "\x1b[17~" ++ finish, .want = moved, .profile = .remapped },
+        .{ .typed = draft ++ press ++ release ++ finish, .want = unmoved, .profile = .remapped },
+        .{ .typed = draft ++ repeat ++ release ++ finish, .want = unmoved, .profile = .disabled },
+        .{ .typed = draft ++ "\x1bO93;7:1u" ++ finish, .want = unmoved },
+    }) |case| {
+        const opts: Options = .{
+            .history = &history,
+            .commands = &.{},
+            .bindings = switch (case.profile) {
+                .stock => .{},
+                .remapped => remapped,
+                .disabled => disabled,
+            },
+        };
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(got);
+        try t.expectEqualStrings(case.want, got);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
+}
+
 test "exact encoded editor key presses preserve existing literal and cut semantics" {
     const a = std.testing.allocator;
     const opts = Options{ .history = &.{}, .commands = &.{} };
@@ -2142,6 +2254,75 @@ test "consecutive backward and forward cuts track one bounded draft-local yank" 
     try std.testing.expect(!edits.killing);
 }
 
+test "yank-pop makes the selected draft cut the next ordinary yank" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const schema = "{\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const remapped = try keys.Bindings.parse(arena.allocator(), schema ++ "\"tui.editor.yankPop\":\"f6\"}");
+    const disabled = try keys.Bindings.parse(arena.allocator(), schema ++ "\"tui.editor.yankPop\":[]}");
+    const cuts = "one two\x17\x02\x15\x19";
+    const stock_pop = "\x1by";
+    const f6 = "\x1b[17~";
+    const again = "\x06\x19\rZ";
+    const history: History = .{};
+    const Profile = enum { stock, remapped, disabled };
+    for ([_]struct { typed: []const u8, want: []const u8, profile: Profile = .stock }{
+        .{ .typed = cuts ++ stock_pop ++ again, .want = "two two" },
+        .{ .typed = cuts ++ f6 ++ again, .want = "two two", .profile = .remapped },
+        .{ .typed = cuts ++ f6 ++ f6 ++ again, .want = "one one", .profile = .remapped },
+        .{ .typed = cuts ++ "\x06" ++ f6 ++ "\x19\rZ", .want = "one one", .profile = .remapped },
+        .{ .typed = cuts ++ stock_pop ++ again, .want = "one one", .profile = .disabled },
+    }) |case| {
+        const opts: Options = .{
+            .history = &history,
+            .commands = &.{},
+            .bindings = switch (case.profile) {
+                .stock => .{},
+                .remapped => remapped,
+                .disabled => disabled,
+            },
+        };
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 128, false);
+        defer a.free(got);
+        try t.expectEqualStrings(case.want, got);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
+
+    var buf: Buffer = .{};
+    defer buf.deinit(a);
+    var edits: Edits = .{};
+    defer edits.clear(a);
+    for ([_][]const u8{ "long", "mid", "x" }) |cut| {
+        try buf.insert(a, cut, 4);
+        try edits.kill(a, &buf, 0, cut.len, false, false);
+    }
+    try edits.yank(a, &buf, 1, false);
+    const owners = [_][*]u8{ edits.cuts[0].storage.ptr, edits.cuts[1].storage.ptr, edits.cuts[2].storage.ptr };
+    const undo_count = edits.len;
+    try edits.yank(a, &buf, 1, true);
+    var empty: [0]u8 = undefined;
+    var failing = std.heap.FixedBufferAllocator.init(&empty);
+    try t.expectError(error.OutOfMemory, edits.yank(failing.allocator(), &buf, 4, true));
+    try t.expectEqualStrings("x", buf.bytes.items);
+    try t.expectEqual(undo_count, edits.len);
+    try t.expectEqual(@as(?usize, 2), edits.yanked);
+    for (owners, edits.cuts[0..3]) |owner, cut| try t.expect(owner == cut.storage.ptr);
+
+    for ([_]struct { []const u8, [3]usize }{
+        .{ "mid", .{ 2, 0, 1 } },
+        .{ "long", .{ 1, 2, 0 } },
+        .{ "x", .{ 0, 1, 2 } },
+    }) |step| {
+        try edits.yank(a, &buf, 4, true);
+        try t.expectEqualStrings(step[0], buf.bytes.items);
+        try t.expectEqual(@as(usize, 3), edits.count);
+        for (step[1], edits.cuts[0..3]) |original, cut| try t.expect(owners[original] == cut.storage.ptr);
+    }
+}
+
 test "cut and undo history evicts old records and clears on oversize drafts" {
     const a = std.testing.allocator;
     var buf = Buffer{};
@@ -2164,6 +2345,47 @@ test "cut and undo history evicts old records and clears on oversize drafts" {
     try edits.kill(a, &buf, 0, big.len, false, false);
     try std.testing.expectEqual(0, edits.count);
     try std.testing.expectEqual(0, edits.len);
+}
+
+test "a forward kill that changes no bytes at draft end leaves yank-pop available" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const mapped = try keys.Bindings.parse(arena.allocator(),
+        \\{"$schema":"https://pi.dev/schemas/keybindings.schema.json",
+        \\"tui.editor.deleteToLineEnd":"f7","tui.editor.deleteWordForward":"f8","tui.editor.yankPop":"f6"}
+    );
+    const at_end = "one two\x17\x05\x17\x19";
+    const interior = "one two\x17\x02\x15\x19";
+    const at_newline = input.start ++ "one two\nkeep" ++ input.end ++ "\x1b[1;5H\x05\x17\x05\x17\x19";
+    const pop = "\x1by";
+    const f6 = "\x1b[17~";
+    const end_pop = pop ++ "\rZ";
+    const history: History = .{};
+    for ([_]struct { typed: []const u8, want: []const u8, configured: bool = false }{
+        .{ .typed = at_end ++ "\x0b" ++ end_pop, .want = "two" },
+        .{ .typed = at_end ++ "\x1bd" ++ end_pop, .want = "two" },
+        .{ .typed = at_end ++ "\x1b[18~" ++ f6 ++ "\rZ", .want = "two", .configured = true },
+        .{ .typed = at_end ++ "\x1b[19~" ++ f6 ++ "\rZ", .want = "two", .configured = true },
+        .{ .typed = at_end ++ "\x1b[3~" ++ end_pop, .want = "one " },
+        .{ .typed = at_end ++ "\x06" ++ end_pop, .want = "one " },
+        .{ .typed = interior ++ "\x0b" ++ end_pop, .want = "one" },
+        .{ .typed = interior ++ "\x1bd" ++ end_pop, .want = "one" },
+        .{ .typed = at_newline ++ "\x0b" ++ pop ++ "\x06\x19\rZ", .want = input.start ++ "one k\neep" ++ input.end },
+        .{ .typed = at_end ++ "\x0b\x03Z", .want = "" },
+    }) |case| {
+        const opts: Options = .{
+            .history = &history,
+            .commands = &.{},
+            .bindings = if (case.configured) mapped else .{},
+        };
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 128, false);
+        defer a.free(got);
+        try t.expectEqualStrings(case.want, got);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
 }
 
 test "editor renders only safe text and does not replay local login commands" {
@@ -2324,6 +2546,29 @@ test "literal cluster movement preserves bytes and login-safe viewport clipping"
     try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "<!"));
 }
 
+test "ignored Tab does not consume undo and applied completion keeps its checkpoint" {
+    const t = std.testing;
+    const a = t.allocator;
+    const opts = Options{ .history = &.{}, .commands = &.{ "model", "choice-a", "choice-b" }, .rows = 20 };
+    const argument_cursor = "/model arg" ++ ("\x1b[D" ** 4);
+
+    for ([_]struct { wire: []const u8, want: []const u8 }{
+        .{ .wire = "draft\t\x1fkept\rZ", .want = "kept" },
+        .{ .wire = "/missing\t\x1fkept\rZ", .want = "kept" },
+        .{ .wire = "/choice-\t\x1fkept\rZ", .want = "kept" },
+        .{ .wire = "/mo\t\rZ", .want = "/model " },
+        .{ .wire = "/mo\t\x1f!\rZ", .want = "/mo!" },
+        .{ .wire = argument_cursor ++ "\t!\rZ", .want = "/model !arg" },
+        .{ .wire = argument_cursor ++ "\t\x1f!\rZ", .want = "/model! arg" },
+    }) |case| {
+        var reader = Io.Reader.fixed(case.wire);
+        const line = try edit(&reader, a, null, opts, 128, false);
+        defer a.free(line);
+        try t.expectEqualStrings(case.want, line);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
+}
+
 test "slash completion preserves an existing argument tail and needs selection" {
     const t = std.testing;
     const opts = Options{
@@ -2365,6 +2610,54 @@ test "slash completion preserves an existing argument tail and needs selection" 
     try buf.complete(t.allocator, opts, 128);
     try t.expectEqual(@as(usize, 0), buf.suggestions.items.len);
     try t.expectEqualStrings("/lo fixture-argument", buf.bytes.items);
+}
+
+test "editor PageUp remaps do not steer or dismiss the focused completion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const schema = "{\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const editor_f6 = "\"tui.editor.pageUp\":\"f6\"}";
+    const remapped = try keys.Bindings.parse(arena.allocator(), schema ++ editor_f6);
+    const legacy = try keys.Bindings.parse(arena.allocator(), "{" ++ editor_f6);
+    const disabled = try keys.Bindings.parse(arena.allocator(), schema ++ "\"tui.editor.pageUp\":[]}");
+    const open = "/picker-\t" ++ "\x1b[B" ** 4;
+    const page_up = "\x1b[5~";
+    const ctrl_page_up = "\x1b[5;5~";
+    const f6 = "\x1b[17~";
+    const complete_prompt = "\r\rZ";
+    const body = input.start ++ "alpha\none\ntwo\nthree\nfour\nfive\nsix" ++ input.end;
+    const history: History = .{};
+    const Profile = enum { stock, remapped, legacy, disabled };
+    for ([_]struct { typed: []const u8, want: []const u8, profile: Profile = .stock }{
+        .{ .typed = open ++ page_up ++ complete_prompt, .want = "/picker-b " },
+        .{ .typed = open ++ ctrl_page_up ++ complete_prompt, .want = "/picker-b " },
+        .{ .typed = open ++ f6 ++ complete_prompt, .want = "/picker-e ", .profile = .remapped },
+        .{ .typed = open ++ f6 ++ complete_prompt, .want = "/picker-e ", .profile = .legacy },
+        .{ .typed = open ++ page_up ++ complete_prompt, .want = "/picker-b ", .profile = .remapped },
+        .{ .typed = open ++ page_up ++ complete_prompt, .want = "/picker-b ", .profile = .disabled },
+        .{ .typed = open ++ ctrl_page_up ++ "!\rZ", .want = "/picker-!", .profile = .remapped },
+        .{ .typed = body ++ f6 ++ "!\rZ", .want = input.start ++ "alpha\none!\ntwo\nthree\nfour\nfive\nsix" ++ input.end, .profile = .remapped },
+    }) |case| {
+        const opts: Options = .{
+            .history = &history,
+            .commands = &.{ "picker-a", "picker-b", "picker-c", "picker-d", "picker-e", "picker-f" },
+            .rows = 16,
+            .autocomplete_max_visible = 3,
+            .bindings = switch (case.profile) {
+                .stock => .{},
+                .remapped => remapped,
+                .legacy => legacy,
+                .disabled => disabled,
+            },
+        };
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(got);
+        try t.expectEqualStrings(case.want, got);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
 }
 
 test "autocomplete viewport respects preference and terminal capacity" {
@@ -2421,6 +2714,54 @@ test "autocomplete viewport respects preference and terminal capacity" {
     try frame.draw(&writer, &tall, wide, false);
     try t.expectEqual(21, frame.height);
     try t.expect(writer.buffered().len < storage.len);
+}
+
+test "editor PageDown remaps do not steer or dismiss the focused completion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const schema = "{\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const editor_f7 = "\"tui.editor.pageDown\":\"f7\"}";
+    const remapped = try keys.Bindings.parse(arena.allocator(), schema ++ editor_f7);
+    const legacy = try keys.Bindings.parse(arena.allocator(), "{" ++ editor_f7);
+    const disabled = try keys.Bindings.parse(arena.allocator(), schema ++ "\"tui.editor.pageDown\":[]}");
+    const open = "/list-\t\x1b[B";
+    const page_down = "\x1b[6~";
+    const ctrl_page_down = "\x1b[6;5~";
+    const f7 = "\x1b[18~";
+    const complete_prompt = "\r\rZ";
+    const body = input.start ++ "alpha\none\ntwo\nthree\nfour\nfive\nsix" ++ input.end ++ "\x1b[1;5H\x1b[C\x1b[C";
+    const history: History = .{};
+    const Profile = enum { stock, remapped, legacy, disabled };
+    for ([_]struct { typed: []const u8, want: []const u8, profile: Profile = .stock }{
+        .{ .typed = open ++ page_down ++ complete_prompt, .want = "/list-e " },
+        .{ .typed = open ++ ctrl_page_down ++ complete_prompt, .want = "/list-e " },
+        .{ .typed = open ++ f7 ++ complete_prompt, .want = "/list-b ", .profile = .remapped },
+        .{ .typed = open ++ f7 ++ complete_prompt, .want = "/list-b ", .profile = .legacy },
+        .{ .typed = open ++ page_down ++ complete_prompt, .want = "/list-e ", .profile = .remapped },
+        .{ .typed = open ++ page_down ++ complete_prompt, .want = "/list-e ", .profile = .disabled },
+        .{ .typed = open ++ ctrl_page_down ++ "!\rZ", .want = "/list-!", .profile = .remapped },
+        .{ .typed = body ++ f7 ++ "!\rZ", .want = input.start ++ "alpha\none\ntwo\nthree\nfour\nfi!ve\nsix" ++ input.end, .profile = .remapped },
+    }) |case| {
+        const opts: Options = .{
+            .history = &history,
+            .commands = &.{ "list-a", "list-b", "list-c", "list-d", "list-e", "list-f" },
+            .rows = 16,
+            .autocomplete_max_visible = 3,
+            .bindings = switch (case.profile) {
+                .stock => .{},
+                .remapped => remapped,
+                .legacy => legacy,
+                .disabled => disabled,
+            },
+        };
+        var reader = Io.Reader.fixed(case.typed);
+        const got = try edit(&reader, a, null, opts, 1024, false);
+        defer a.free(got);
+        try t.expectEqualStrings(case.want, got);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
 }
 
 test "double Escape dispatches only a standalone key pair in an empty normal composer" {
