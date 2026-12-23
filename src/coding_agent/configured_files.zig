@@ -479,6 +479,11 @@ pub const ScopeSettings = struct {
     pub fn files(self: *const ScopeSettings, gpa: Allocator, kind: Kind, budget: usize) ![]File {
         return loadScopeFiles(gpa, self.io, self.dir, self.base, kind, budget, self.parsed.value);
     }
+
+    pub fn themePlan(self: *const ScopeSettings) !?ThemePlan {
+        const plan = (try compileScopeFiles(.theme, self.parsed.value)) orelse return null;
+        return .{ .scope = plan };
+    }
 };
 
 /// Ordinary files and explicitly named subdirectories in one settings scope.
@@ -489,44 +494,89 @@ pub fn load(gpa: Allocator, io: Io, base: []const u8, kind: Kind, budget: usize)
     return scope.files(gpa, kind, budget);
 }
 
-fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, settings_value: std.json.Value) ![]File {
+const ScopeFilePlan = struct {
+    roots: [max_configured][]const u8 = undefined,
+    root_count: usize = 0,
+    rules: [max_configured]Rule = undefined,
+    rule_count: usize = 0,
+
+    fn load(self: *const ScopeFilePlan, gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize) ![]File {
+        const limit = @min(max_configured, budget);
+        if (self.root_count > limit) return kind.invalidList();
+        var collector: Collector = .{ .gpa = gpa, .io = io, .kind = kind, .limit = limit, .rules = self.rules[0..self.rule_count] };
+        errdefer collector.discard();
+        for (self.roots[0..self.root_count]) |root| try collector.declared(dir, base, root, root);
+        return collector.files.toOwnedSlice(gpa);
+    }
+};
+
+// Existing top-level theme rules, borrowed from one held scope. This can
+// narrow an already enumerated conventional file, never name a new source.
+pub const ThemePlan = struct {
+    scope: ScopeFilePlan,
+
+    pub fn allowsAutomatic(self: *const ThemePlan, leaf: []const u8) bool {
+        if (self.scope.rule_count == 0) return true;
+        const prefix = "themes/";
+        var logical: [Io.Dir.max_path_bytes]u8 = undefined;
+        if (leaf.len > logical.len - prefix.len) return true;
+        @memcpy(logical[0..prefix.len], prefix);
+        @memcpy(logical[prefix.len..][0..leaf.len], leaf);
+        return allowedByRules(self.scope.rules[0..self.scope.rule_count], logical[0 .. prefix.len + leaf.len]);
+    }
+
+    pub fn files(self: *const ThemePlan, owner: *const ScopeSettings, gpa: Allocator, budget: usize) ![]File {
+        return self.scope.load(gpa, owner.io, owner.dir, owner.base, .theme, budget);
+    }
+};
+
+fn compileScopeFiles(kind: Kind, settings_value: std.json.Value) !?ScopeFilePlan {
     if (settings_value != .object) return error.InvalidSettings;
-    const list = settings_value.object.get(kind.key()) orelse return &.{};
+    const list = settings_value.object.get(kind.key()) orelse return null;
     if (list != .array or list.array.items.len > max_configured) return kind.invalidList();
 
-    var rules: [max_configured]Rule = undefined;
-    var roots: [max_configured][]const u8 = undefined;
-    var total: usize = 0;
-    var declared_roots: usize = 0;
+    var plan: ScopeFilePlan = .{};
     // Validate the whole lexical plan before opening any declared resource.
     for (list.array.items) |item| {
         if (item != .string or item.string.len == 0) return kind.invalidPath();
         const value = item.string;
         switch (value[0]) {
             '!' => {
-                rules[total] = .{ .deny_pattern = NameFilter.parse(value[1..]) orelse return kind.invalidPath() };
-                total += 1;
+                plan.rules[plan.rule_count] = .{ .deny_pattern = NameFilter.parse(value[1..]) orelse return kind.invalidPath() };
+                plan.rule_count += 1;
             },
             '+', '-' => {
                 const path = value[1..];
                 if (!pathValid(path, kind.extension())) return kind.invalidPath();
-                rules[total] = if (value[0] == '+') .{ .allow_exact = path } else .{ .deny_exact = path };
-                total += 1;
+                plan.rules[plan.rule_count] = if (value[0] == '+') .{ .allow_exact = path } else .{ .deny_exact = path };
+                plan.rule_count += 1;
             },
             else => {
                 if (!pathValid(value, "")) return kind.invalidPath();
-                roots[declared_roots] = value;
-                declared_roots += 1;
+                plan.roots[plan.root_count] = value;
+                plan.root_count += 1;
             },
         }
     }
-    const limit = @min(max_configured, budget);
-    if (declared_roots > limit) return kind.invalidList();
-    var collector: Collector = .{ .gpa = gpa, .io = io, .kind = kind, .limit = limit, .rules = rules[0..total] };
-    errdefer collector.discard();
-    for (roots[0..declared_roots]) |root| try collector.declared(dir, base, root, root);
+    if (kind == .theme) {
+        // Top-level Pi theme rules apply exact denials last, irrespective
+        // of list position. The existing generic/package priority is intact.
+        var next: usize = 0;
+        for (plan.rules[0..plan.rule_count], 0..) |rule, i| {
+            if (rule == .deny_exact) continue;
+            if (next != i) {
+                plan.rules[i] = plan.rules[next];
+                plan.rules[next] = rule;
+            }
+            next += 1;
+        }
+    }
+    return plan;
+}
 
-    return collector.files.toOwnedSlice(gpa);
+fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, settings_value: std.json.Value) ![]File {
+    const plan = (try compileScopeFiles(kind, settings_value)) orelse return &.{};
+    return plan.load(gpa, io, dir, base, kind, budget);
 }
 
 test "configured prompt paths accept portable exact relative Markdown only" {

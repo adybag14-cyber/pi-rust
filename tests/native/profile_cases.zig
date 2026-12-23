@@ -43,6 +43,7 @@ pub const cases = .{
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_explicit_owned_prompt_file_rejects_missing_stem", explicitOwnedStemlessPrompt },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
+    .{ "test_project_package_palette_opt_ins_reach_native_startup_and_reload", projectPackagePaletteOptIns },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_per_file_config_accepts_one_portable_dot_alias", configureResourceAlias },
@@ -1307,6 +1308,75 @@ fn packageCommandNames(ctx: *Case, trusted: bool, expected: []const []const u8) 
         };
         try expect(count == 1);
     }
+}
+
+fn projectPackagePaletteOptIns(ctx: *Case) !void {
+    const bundle = "project-palette-gate";
+    const registry = ".pi/packages.json";
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const rows = [_]RegistryRow{.{
+        .name = "project-palette-gate-fixture",
+        .path = try ctx.path(bundle),
+    }};
+    const registered = try std.json.Stringify.valueAlloc(ctx.a, rows, .{});
+    try ctx.write(registry, registered);
+    try ctx.write(".pi/settings.json", "{\"packages\":[{\"source\":\"./" ++ bundle ++ "\",\"themes\":[\"palettes/allowed.json\"]}]}");
+    try ctx.write(
+        bundle ++ "/package.json",
+        "{\"name\":\"project-palette-gate-fixture\",\"pi\":{\"prompts\":[\"prompts/palette-markdown.md\"],\"themes\":[\"palettes/allowed.json\",\"palettes/withheld.json\"]}}",
+    );
+    try ctx.write(bundle ++ "/prompts/palette-markdown.md", "Fictional Markdown remains available");
+    try ctx.write(bundle ++ "/palettes/allowed.json", "{\"name\":\"palette-gate-allowed\",\"colors\":{\"accent\":27}}");
+    try ctx.write(bundle ++ "/palettes/withheld.json", "{\"name\":\"palette-gate-withheld\",\"colors\":{\"accent\":47}}");
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    const unexpected_answer = "Fictional provider answer that must not be used.";
+    try ctx.answers(&.{unexpected_answer});
+
+    const base = [_][]const u8{
+        "-i",
+        "--no-session",
+        "--no-tools",
+        "--no-mcp",
+        "--no-skills",
+        "--no-context-files",
+        "--no-default-append-system-prompt",
+        "--system-prompt",
+        "Fictional system",
+    };
+    const ordinary_prompt = "/palette-markdown [project] Fictional Markdown remains available";
+    const both = [_][]const u8{ "--approve", "--package-themes", "--project-package-member-filters" };
+    const allowed = try std.mem.concat(ctx.a, []const u8, &.{ &base, &both, &.{ "--use-theme", "palette-gate-allowed" } });
+    const kept = try ctx.pi(allowed, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+    const reloaded = "Reloaded: 0 context file(s), 0 skill(s), 1 template(s)";
+    var phases = std.mem.splitSequence(u8, kept.stdout, reloaded);
+    try has(phases.next() orelse return error.MissingProjectPaletteStartup, ordinary_prompt);
+    try has(phases.next() orelse return error.MissingProjectPaletteReload, ordinary_prompt);
+    try expect(phases.next() == null);
+    try not(kept.stdout, unexpected_answer);
+    try not(kept.stderr, unexpected_answer);
+
+    const palette_only = try std.mem.concat(ctx.a, []const u8, &.{
+        &base, &.{ "--approve", "--package-themes", "--use-theme", "palette-gate-withheld" },
+    });
+    const unaffected = try ctx.pi(palette_only, .{ .input = "/commands\n/quit\n" });
+    try has(unaffected.stdout, ordinary_prompt);
+    try not(unaffected.stdout, unexpected_answer);
+
+    for ([_]struct { flags: []const []const u8, theme: []const u8, reason: []const u8 }{
+        .{ .flags = &both, .theme = "palette-gate-withheld", .reason = "UnknownTheme" },
+        .{ .flags = &.{ "--approve", "--project-package-member-filters" }, .theme = "palette-gate-allowed", .reason = "UnsupportedProjectPackageMemberField" },
+        .{ .flags = &.{ "--approve", "--package-themes", "--project-package-member-filters", "--no-themes" }, .theme = "palette-gate-allowed", .reason = "UnsupportedProjectPackageMemberField" },
+        .{ .flags = &.{ "--no-approve", "--package-themes", "--project-package-member-filters" }, .theme = "palette-gate-allowed", .reason = "UnknownTheme" },
+    }) |trial| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ &base, trial.flags, &.{ "--use-theme", trial.theme } });
+        const refused = try ctx.pi(args, .{ .input = "/quit\n", .success = false });
+        try has(refused.stderr, trial.reason);
+        try not(refused.stdout, unexpected_answer);
+        try not(refused.stderr, unexpected_answer);
+    }
+    try eql(registered, try ctx.read(registry));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn profilePackageSelection(ctx: *Case) !void {

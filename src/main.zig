@@ -709,6 +709,8 @@ fn start(init: std.process.Init) !void {
         .read_only = cli.read_only,
     };
 
+    const project_package_palette_filters =
+        trust_project and cli.project_package_member_filters and cli.package_themes and !cli.no_themes;
     var snapshot = try coding.resources.Snapshot.load(gpa, io, cwd, agent_dir, .{
         .trusted = trust_project,
         .no_context_files = cli.no_context_files,
@@ -716,6 +718,7 @@ fn start(init: std.process.Init) !void {
         .skill_reader = if (tool_filter.isEnabled("read")) .read else if (tool_filter.isEnabled("bash")) .bash else null,
         .no_prompt_templates = cli.no_prompt_templates,
         .project_package_member_filters = cli.project_package_member_filters,
+        .project_package_palette_filters = project_package_palette_filters,
         .prefer_configured_resources = cli.prefer_configured_resources,
         .skill_args = cli.skills.items,
         .template_args = cli.prompt_templates.items,
@@ -1205,6 +1208,7 @@ fn start(init: std.process.Init) !void {
         .paths = cli.themes.items,
         .disabled = cli.no_themes,
         .package_themes = cli.package_themes,
+        .project_package_palette_filters = project_package_palette_filters,
         .rgb_enabled = tui.theme.trueColor(environ, settings.true_color),
         .appearance = tui.theme.terminalAppearance(if (interactive_terminal) environ.get("COLORFGBG") else null),
     });

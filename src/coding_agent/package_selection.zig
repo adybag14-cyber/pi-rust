@@ -141,6 +141,19 @@ pub fn loadRegistered(a: Allocator, io: std.Io, profile: ?[]const u8, trusted_pr
     return rows.select(a, policy);
 }
 
+pub fn loadRegisteredForPaletteOwner(a: Allocator, scope: *const grammar.ScopeSettings, trusted_project: ?[]const u8) !RegisteredPlan {
+    var rows = try loadRegisteredRows(a, scope.io, null, trusted_project);
+    rows.user = try packages.listCapturedPaletteRegistry(a, scope);
+    const policy: Policy = if (rows.user.len == 0) .unchanged else try profilePolicyForCaptured(
+        a,
+        scope.parsed.value,
+        HeldProfileBase{ .io = scope.io, .dir = scope.dir },
+        false,
+    );
+    defer policy.deinit(a);
+    return rows.select(a, policy);
+}
+
 fn selectRegistered(a: Allocator, project: []const packages.Package, user: []const packages.Package, policy: Policy) !RegisteredPlan {
     var retained: std.ArrayList(packages.Package) = .empty;
     errdefer retained.deinit(a);
@@ -474,7 +487,22 @@ fn requestsProjectDelta(settings: std.json.Value) bool {
     return false;
 }
 
+pub fn projectPoliciesFromSettingsWithPalettes(a: Allocator, settings: std.json.Value, cwd: []const u8, plan: RegisteredPlan) !ProjectPackagePolicies {
+    return compileProjectPackagePolicyProjection(a, settings, cwd, plan.project, plan.user, true);
+}
+
 fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []const u8, registered: []const packages.Package, retained_personal: ?[]const packages.Package) !ProjectPackagePolicies {
+    return compileProjectPackagePolicyProjection(a, settings, cwd, registered, retained_personal, false);
+}
+
+fn compileProjectPackagePolicyProjection(
+    a: Allocator,
+    settings: std.json.Value,
+    cwd: []const u8,
+    registered: []const packages.Package,
+    retained_personal: ?[]const packages.Package,
+    allow_palettes: bool,
+) !ProjectPackagePolicies {
     if (registered.len == 0 and (retained_personal == null or !requestsProjectDelta(settings))) return .{};
     const entries = (try sourceList(settings)) orelse return .{};
     var seen: [max_sources][]const u8 = undefined;
@@ -488,7 +516,9 @@ fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []
         const source = entry.object.get("source") orelse return error.UnsupportedProjectPackageMemberSource;
         const skills = entry.object.get("skills");
         const prompts = entry.object.get("prompts");
-        const fields = 1 + @as(usize, @intFromBool(skills != null)) + @as(usize, @intFromBool(prompts != null));
+        const themes = if (allow_palettes and autoload == null) entry.object.get("themes") else null;
+        const fields = 1 + @as(usize, @intFromBool(skills != null)) +
+            @as(usize, @intFromBool(prompts != null)) + @as(usize, @intFromBool(themes != null));
         if (autoload) |mode| {
             if (mode != .bool or mode.bool) return error.UnsupportedProjectPackageAutoload;
             if (entry.object.count() != fields + 1) return error.UnsupportedProjectPackageMemberField;
@@ -522,13 +552,63 @@ fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []
             .skills = if (skills) |list| try parseMarkdownMembers(a, list, true) else null,
             .prompts = if (prompts) |list| try parseMarkdownMembers(a, list, false) else null,
         };
+        if (themes) |value| {
+            const validated = try parsePaletteMembers(a, value);
+            defer freeNames(a, validated);
+            if (match == null) return error.UnregisteredProjectPackageMemberSource;
+        }
         if (match) |registered_path| {
-            try matching.append(a, .{ .path = registered_path, .filters = filters });
+            // Palette-only declarations do not switch Markdown to its held-member lane.
+            if (themes == null or skills != null or prompts != null)
+                try matching.append(a, .{ .path = registered_path, .filters = filters });
         } else if (selected.requires_registration) {
             return error.UnregisteredProjectPackageMemberSource;
         }
     }
     return .{ .installed = try matching.toOwnedSlice(a), .personal = try deltas.toOwnedSlice(a) };
+}
+
+const ProjectPaletteRow = struct { path: []const u8, members: []const []const u8 };
+
+pub const ProjectPaletteFilters = struct {
+    rows: []const ProjectPaletteRow = &.{},
+
+    pub fn forPath(self: ProjectPaletteFilters, path: []const u8) ?[]const []const u8 {
+        for (self.rows) |row| if (std.mem.eql(u8, path, row.path)) return row.members;
+        return null;
+    }
+};
+
+/// A palette projection only. The caller already holds the trusted project's
+/// ordinary settings generation and has selected the admitted project rows.
+pub fn projectPaletteFiltersFromSettings(a: Allocator, settings: std.json.Value, cwd: []const u8, registered: []const packages.Package) !ProjectPaletteFilters {
+    if (registered.len == 0 or settings != .object) return .{};
+    const entries = settings.object.get("packages") orelse return .{};
+    if (entries != .array) return .{};
+    for (entries.array.items) |entry| {
+        if (entry == .object and entry.object.contains("themes")) break;
+    } else return .{};
+    if (entries.array.items.len > max_sources) return error.InvalidPackageSelectionList;
+
+    var rows: std.ArrayList(ProjectPaletteRow) = .empty;
+    for (entries.array.items) |entry| {
+        if (entry != .object) continue;
+        const themes = entry.object.get("themes") orelse continue;
+        const source = entry.object.get("source") orelse return error.UnsupportedProjectPackageMemberSource;
+        const fields = 2 + @as(usize, @intFromBool(entry.object.contains("skills"))) +
+            @as(usize, @intFromBool(entry.object.contains("prompts")));
+        if (entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
+        if (source != .string) return error.UnsupportedProjectPackageMemberSource;
+        const key = try projectSourceKey(a, cwd, source.string);
+        const selected = for (registered) |row| {
+            if (std.mem.eql(u8, key.path, row.path)) break row.path;
+        } else return error.UnregisteredProjectPackageMemberSource;
+        for (rows.items) |row| {
+            if (std.mem.eql(u8, selected, row.path)) return error.DuplicateProjectPackageMemberSource;
+        }
+        try rows.append(a, .{ .path = selected, .members = try parsePaletteMembers(a, themes) });
+    }
+    return .{ .rows = try rows.toOwnedSlice(a) };
 }
 
 fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8) !Policy {
