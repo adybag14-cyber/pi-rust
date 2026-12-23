@@ -5552,9 +5552,8 @@ fn reloadOwnedTreeFilter(ctx: *Case) !void {
         try stages.append(ctx.a, .{ .wait_for = .prompt, .keys = "/quit\r" });
         try ctx.answersValue(replies);
         const output = try checkTerm(try terminal.run(ctx, .{
-            .session = archive,
             .no_session = true,
-            .flags = &.{ "--approve", "--tools", "write" },
+            .flags = &.{ "--approve", "--tools", "write", "--session", archive },
             .timeout_ms = 25000,
             .stages = stages.items,
         }));
