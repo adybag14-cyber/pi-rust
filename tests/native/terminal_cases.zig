@@ -5526,7 +5526,7 @@ fn reloadOwnedTreeFilter(ctx: *Case) !void {
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = labeled }, .keys = "\x03" },
         });
-        var last = labeled;
+        var last: []const u8 = labeled;
         for (changes, 0..) |change, i| {
             replies[2 * i] = try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{
                 .tool_calls = .{.{ .id = change.id, .name = "write", .arguments = .{ .path = profile, .content = change.bytes } }},
