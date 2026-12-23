@@ -194,9 +194,9 @@ fn promptPrecedenceReloadExecution(ctx: *Case) !void {
         .session = archive,
         .timeout_ms = 16000,
         .flags = &.{
-            "--approve", "--tools", "write", "--prefer-configured-resources", "--no-skills",
-            "--no-context-files", "--no-themes", "--no-mcp", "--no-default-append-system-prompt",
-            "--system-prompt", "Fictional system", "--prompt-template", "./explicit/owned-explicit.md",
+            "--approve",          "--tools",           "write",                        "--prefer-configured-resources",     "--no-skills",
+            "--no-context-files", "--no-themes",       "--no-mcp",                     "--no-default-append-system-prompt", "--system-prompt",
+            "Fictional system",   "--prompt-template", "./explicit/owned-explicit.md",
         },
         .stages = &.{
             .{ .keys = "/commands\r" },
@@ -669,9 +669,8 @@ fn foregroundLocalDebug(ctx: *Case) !void {
         .{ .content = reply, .expect = .{ .last_contains = entered } },
     });
     const out = try ctx.pi(&.{
-        "-i", "--session", archive, "--no-approve", "--no-tools", "--no-skills",
-        "--no-context-files", "--no-themes", "--no-mcp", "--no-default-append-system-prompt",
-        "--system-prompt", "Fictional system",
+        "-i",                 "--session",   archive,    "--no-approve",                      "--no-tools",      "--no-skills",
+        "--no-context-files", "--no-themes", "--no-mcp", "--no-default-append-system-prompt", "--system-prompt", "Fictional system",
     }, .{ .input = "/commands\n/debug\n/debug words\n/quit\n" });
     try has(out.stdout, "/debug [user] Configured debug template");
     try has(out.stdout, "Debug is unavailable. Nothing was sent.");
@@ -745,7 +744,7 @@ fn heldExplicitReservedPrompt(ctx: *Case) !void {
     try ctx.write(reserved, "Fictional reserved prompt.");
     const base = [_][]const u8{
         "--no-session", "--no-tools", "--no-context-files", "--no-skills", "--no-prompt-templates",
-        "--no-approve", "--no-mcp", "--mode", "rpc",
+        "--no-approve", "--no-mcp",   "--mode",             "rpc",
     };
 
     const kept = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "./ordinary.md", "--prompt-template", "./.hidden.md" }), .{
