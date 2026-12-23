@@ -89,6 +89,26 @@ pub fn writeCurrentFileWithHiddenCustomPolicy(
     return path;
 }
 
+/// Pending RPC metadata has an owned, planned name but not a saved archive.
+pub fn writeRpcCurrentFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    store: *const session_mod.Store,
+    requested: ?[]const u8,
+    omit_hidden: bool,
+) ![]u8 {
+    if (!store.awaitingRpcConversation())
+        return writeCurrentFileWithHiddenCustomPolicy(gpa, io, sess, store, requested, omit_hidden);
+
+    const source = store.path.?;
+    const default_source: ?[]const u8 = if (sess.name.len != 0 or sess.parent_session != null) source else null;
+    const path = if (requested) |explicit| try gpa.dupe(u8, explicit) else try currentDefaultPath(gpa, default_source);
+    errdefer gpa.free(path);
+    try writeFileWithSourcePolicy(gpa, io, sess, source, path, null, requested != null, omit_hidden, true);
+    return path;
+}
+
 /// The offline CLI has already opened this archive, but its derived output
 /// is still an inferred destination and must never replace a file.
 pub fn writeArchiveDefaultFile(gpa: std.mem.Allocator, io: std.Io, sess: *const session_mod.Session, source: []const u8) ![]u8 {
@@ -191,6 +211,10 @@ fn rejectPendingSlot(gpa: std.mem.Allocator, io: std.Io, save_path: []const u8, 
 
 /// An opened input need not be the store's eventual write path.
 fn rejectSessionDestination(gpa: std.mem.Allocator, io: std.Io, source: ?[]const u8, path: []const u8) !void {
+    return rejectSessionDestinationWhen(gpa, io, source, path, false);
+}
+
+fn rejectSessionDestinationWhen(gpa: std.mem.Allocator, io: std.Io, source: ?[]const u8, path: []const u8, pending_rpc_slot: bool) !void {
     if (source) |input| {
         const dir = std.Io.Dir.cwd();
         const output_real = dir.realPathFileAlloc(io, path, gpa) catch |err| switch (err) {
@@ -199,7 +223,10 @@ fn rejectSessionDestination(gpa: std.mem.Allocator, io: std.Io, source: ?[]const
         };
         if (output_real) |output| {
             defer gpa.free(output);
-            const input_real = try dir.realPathFileAlloc(io, input, gpa);
+            const input_real = dir.realPathFileAlloc(io, input, gpa) catch |err| {
+                if (pending_rpc_slot and err == error.FileNotFound) return;
+                return err;
+            };
             defer gpa.free(input_real);
             if (std.ascii.eqlIgnoreCase(input_real, output)) return error.ExportWouldOverwriteSession;
         }
@@ -216,9 +243,24 @@ fn writeFileWithPolicy(
     replace: bool,
     omit_hidden: bool,
 ) !void {
+    return writeFileWithSourcePolicy(gpa, io, sess, source, path, from, replace, omit_hidden, false);
+}
+
+fn writeFileWithSourcePolicy(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sess: *const session_mod.Session,
+    source: ?[]const u8,
+    path: []const u8,
+    from: ?[]const u8,
+    replace: bool,
+    omit_hidden: bool,
+    pending_rpc_slot: bool,
+) !void {
     const ext = std.fs.path.extension(path);
     if (!std.ascii.eqlIgnoreCase(ext, ".html") and !std.ascii.eqlIgnoreCase(ext, ".htm")) return error.ExpectedHtmlPath;
-    try rejectSessionDestination(gpa, io, source, path);
+    if (pending_rpc_slot) try rejectPendingSlot(gpa, io, source.?, path);
+    try rejectSessionDestinationWhen(gpa, io, source, path, pending_rpc_slot);
     const html = try exportHtmlWithPolicy(gpa, sess, from, max_bytes, omit_hidden);
     defer gpa.free(html);
     var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{

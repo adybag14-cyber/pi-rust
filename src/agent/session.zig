@@ -2151,6 +2151,10 @@ fn resolvePathTrackingBasename(gpa: std.mem.Allocator, io: Io, dir: []const u8, 
     return resolvePathWithCatalogueId(gpa, io, dir, name, used_basename, null);
 }
 
+fn isExplicitSessionPath(name: []const u8) bool {
+    return std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.endsWith(u8, name, ".jsonl");
+}
+
 fn resolvePathWithCatalogueId(
     gpa: std.mem.Allocator,
     io: Io,
@@ -2160,9 +2164,7 @@ fn resolvePathWithCatalogueId(
     catalogue_id: ?*?[]u8,
 ) ![]u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidSession;
-    if (std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.endsWith(u8, name, ".jsonl")) {
-        return gpa.dupe(u8, name);
-    }
+    if (isExplicitSessionPath(name)) return gpa.dupe(u8, name);
     const candidate = try newSessionPath(gpa, dir, name);
     errdefer gpa.free(candidate);
     Io.Dir.cwd().access(io, candidate, .{}) catch |err| switch (err) {
@@ -2195,6 +2197,30 @@ fn resolvePathWithCatalogueId(
     return candidate;
 }
 
+/// The named offline export already owns a read of the resolved source.
+/// Check that single loaded archive before handing it to a destination writer.
+pub fn loadNamedArchiveForExport(
+    gpa: std.mem.Allocator,
+    paths: std.mem.Allocator,
+    io: Io,
+    dir: []const u8,
+    name: []const u8,
+    leaf: ?[]const u8,
+) !struct { path: []u8, archive: Session } {
+    var catalogue_id: ?[]u8 = null;
+    defer if (catalogue_id) |id| paths.free(id);
+    const path = try resolvePathWithCatalogueId(paths, io, dir, name, null, &catalogue_id);
+    errdefer paths.free(path);
+    var archive = try Session.loadAt(gpa, io, path, leaf);
+    errdefer archive.deinit();
+    if (catalogue_id) |id| {
+        if (!std.mem.eql(u8, archive.id, id)) return error.SessionChanged;
+    } else if (!isExplicitSessionPath(name) and !std.mem.startsWith(u8, archive.id, name)) {
+        return error.SessionChanged;
+    }
+    return .{ .path = path, .archive = archive };
+}
+
 fn requireForkCatalogueId(loaded: *const Session, expected_id: []const u8) !void {
     if (!std.mem.eql(u8, loaded.id, expected_id)) return error.SessionChanged;
 }
@@ -2217,6 +2243,9 @@ pub const Store = struct {
     path: ?[]u8 = null,
     exists: bool = false,
     defer_generated_title_only: bool = false,
+    origin: Origin = .ordinary,
+
+    const Origin = enum { ordinary, rpc_generated };
 
     pub const Selection = struct {
         session_id: ?[]const u8 = null,
@@ -2240,6 +2269,14 @@ pub const Store = struct {
     };
 
     pub fn open(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection) !Store {
+        return openWithOrigin(gpa, io, cwd, dir, opts, .ordinary);
+    }
+
+    pub fn openRpc(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection) !Store {
+        return openWithOrigin(gpa, io, cwd, dir, opts, .rpc_generated);
+    }
+
+    fn openWithOrigin(gpa: std.mem.Allocator, io: Io, cwd: []const u8, dir: []const u8, opts: Selection, origin: Origin) !Store {
         if (opts.leaf_id != null and opts.source == null and opts.fork_source == null) return error.MissingSessionSource;
         if (opts.session_id) |key| {
             if (opts.source != null or opts.latest or opts.require_existing) return error.ConflictingSessions;
@@ -2316,6 +2353,13 @@ pub const Store = struct {
             state.defer_generated_title_only = opts.defer_generated_title_only and opts.session_id == null and
                 opts.source == null and opts.fork_source == null and opts.leaf_id == null and
                 !opts.require_existing and !opts.project_only;
+            if (origin == .rpc_generated and opts.session_id == null and opts.source == null and
+                opts.fork_source == null and opts.leaf_id == null and !opts.latest and
+                !opts.require_existing and !opts.project_only and opts.expected_source_id == null and
+                opts.selected_input == null)
+            {
+                state.origin = .rpc_generated;
+            }
         }
         return state;
     }
@@ -2448,6 +2492,7 @@ pub const Store = struct {
         self.path = path;
         self.exists = exists;
         self.defer_generated_title_only = false;
+        self.origin = .ordinary;
     }
 
     /// Restore a copy under the source ID without using any archived string
@@ -2487,6 +2532,15 @@ pub const Store = struct {
     };
 
     pub fn switchTo(self: *Store, io: Io, target: Destination) !void {
+        return self.switchWithOrigin(io, target, .ordinary);
+    }
+
+    pub fn newRpcSession(self: *Store, io: Io, cwd: []const u8, parent: ?[]const u8) !void {
+        const target: Destination = if (parent) |path| .{ .linked = .{ .cwd = cwd, .parent = path } } else .{ .fresh = cwd };
+        return self.switchWithOrigin(io, target, .rpc_generated);
+    }
+
+    fn switchWithOrigin(self: *Store, io: Io, target: Destination, origin: Origin) !void {
         // Reject an empty active branch or a missing explicit anchor before
         // writing any file. A null branch anchor instead means fork at root.
         switch (target) {
@@ -2535,9 +2589,10 @@ pub const Store = struct {
         }
         const new_path = if (self.path != null) try newSessionPath(gpa, self.dir, id) else null;
         errdefer if (new_path) |p| gpa.free(p);
-        var candidate = Store{ .session = s, .path = new_path, .dir = self.dir };
+        var candidate = Store{ .session = s, .path = new_path, .dir = self.dir, .origin = if (new_path == null) .ordinary else origin };
         try candidate.save(io);
         self.swap(candidate.session, new_path, candidate.exists);
+        self.origin = candidate.origin;
     }
 
     /// Validate one explicit user anchor and copy its text before replacing
@@ -2681,9 +2736,22 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &Session.digest(raw), &(self.session.saved_hash orelse return error.SessionChanged))) return error.SessionChanged;
     }
 
+    pub fn awaitingRpcConversation(self: *const Store) bool {
+        if (self.origin != .rpc_generated or self.path == null or self.exists) return false;
+        for (self.session.entries.items) |entry| {
+            if (entry.kind == .message and (std.mem.eql(u8, entry.role, "user") or std.mem.eql(u8, entry.role, "assistant")))
+                return false;
+        }
+        return true;
+    }
+
     pub fn save(self: *Store, io: Io) !void {
         const path = self.path orelse return;
         if (!self.session.dirty) return;
+        if (self.awaitingRpcConversation()) {
+            try self.ensureCurrent(io);
+            return;
+        }
         if (!self.exists and self.defer_generated_title_only and self.session.name.len != 0 and
             self.session.entries.items.len == 0 and self.session.parent_session == null and self.session.tip_id == null)
         {
@@ -2697,6 +2765,7 @@ pub const Store = struct {
         self.session.dirty = false;
         self.exists = true;
         self.defer_generated_title_only = false;
+        self.origin = .ordinary;
     }
 
     pub fn deinit(self: *Store) void {

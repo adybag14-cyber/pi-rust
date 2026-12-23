@@ -18,7 +18,9 @@ pub const cases = .{
     .{ "test_pi_row_ids_timestamps_and_cursors_survive_edits_archive_and_append", cursors },
     .{ "test_read_only_legacy_pi_session_migrations", legacy },
     .{ "test_explicit_archive_migration_validates_references_before_publishing", migrateReferences },
+    .{ "test_archive_migration_report_only_accepts_one_leading_utf8_marker", migrationArchiveMarker },
     .{ "test_archive_migration_json_reports_only_validated_version_and_count", migrationJsonValidation },
+    .{ "test_selected_pi_archive_export_preserves_legacy_assistant_failure", namedLegacyAssistantFailure },
     .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
     .{ "test_importing_context_edits_and_compaction_keeps_accounting_but_resets_measurements", barrierUsage },
     .{ "test_native_model_usage_matches_repl_and_rpc_after_compaction", compactedUsage },
@@ -151,6 +153,47 @@ fn cursors(ctx: *Case) !void {
     try eql(source, try ctx.read("rows.jsonl"));
 }
 
+fn migrationArchiveMarker(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const bom = "\xEF\xBB\xBF";
+    const source = "read-only-marked-migration.jsonl";
+    const header = "{\"type\":\"session\",\"version\":2,\"id\":\"marker-family\",\"cwd\":\".\"}\n";
+    const rows =
+        \\{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"inert migration fixture"}}
+        \\{"type":"message","id":"second","parentId":"first","message":{"role":"user","content":"kept source bytes"}}
+        \\
+    ;
+    const raw = bom ++ header ++ rows;
+    try ctx.write(source, raw);
+    const report = try ctx.pi(&.{ "--migrate-session", source, "--mode", "json" }, .{ .mock = false });
+    try eql("{\"scope\":\"session-migration-validation\",\"sourceVersion\":2,\"targetVersion\":3,\"entries\":2}\n", report.stdout);
+    try eql("", report.stderr);
+    const plain = try ctx.pi(&.{ "--migrate-session", source }, .{ .mock = false });
+    try has(plain.stdout, "Pi session v2 -> v3: 2 entries; validated");
+    try not(plain.stdout, "inert migration fixture");
+
+    const old_writer = try ctx.pi(&.{ "--migrate-session", source, "--write", "must-not-publish.jsonl" }, .{ .mock = false, .success = false });
+    try eql("", old_writer.stdout);
+    try expect(old_writer.term == .exited and old_writer.term.exited == 1);
+    try expect(!(try ctx.exists("must-not-publish.jsonl")));
+
+    for ([_]struct { bytes: []const u8, invalid_graph: bool }{
+        .{ .bytes = bom ++ raw, .invalid_graph = false },
+        .{ .bytes = header ++ bom ++ rows, .invalid_graph = false },
+        .{ .bytes = raw ++ "{\"type\":\"message\",\"id\":\"first\",\"parentId\":\"second\",\"message\":{\"role\":\"user\",\"content\":\"duplicate inert row\"}}\n", .invalid_graph = true },
+    }) |candidate| {
+        try ctx.write("invalid-migration-marker.jsonl", candidate.bytes);
+        const refused = try ctx.pi(&.{ "--migrate-session", "invalid-migration-marker.jsonl", "--mode", "json" }, .{ .mock = false, .success = false });
+        try eql("", refused.stdout);
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        if (candidate.invalid_graph) try has(refused.stderr, "InvalidSession");
+        try not(refused.stderr, "duplicate inert row");
+        try eql(candidate.bytes, try ctx.read("invalid-migration-marker.jsonl"));
+    }
+    try eql(raw, try ctx.read(source));
+    try expect(!(try ctx.exists("sessions")));
+}
+
 fn migrationJsonValidation(ctx: *Case) !void {
     const valid =
         \\{"type":"session","version":2,"id":"private-fixture-id","cwd":"/fictional-location"}
@@ -249,6 +292,57 @@ fn legacy(ctx: *Case) !void {
         try has(migrated, "retained");
         _ = try ctx.pi(&.{ "--session", name, "-p", "follow up" }, .{});
         try eql(input, try ctx.read(name));
+    }
+}
+
+fn namedLegacyAssistantFailure(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const native =
+        \\{"type":"header","id":"fixture-native-legacy","cwd":".","tipId":"limit"}
+        \\{"type":"message","id":"root","role":"user","content":"fictional question","timestamp":1704067200000}
+        \\{"type":"message","id":"legacy","parentId":"root","role":"assistant","content":"legacy non-success fixture","isError":true,"timestamp":1704067200001}
+        \\{"type":"message","id":"limit","parentId":"legacy","role":"assistant","content":"explicit typed cutoff fixture","stopReason":"length","timestamp":1704067200002}
+        \\
+    ;
+    const imported =
+        \\{"type":"session","version":3,"id":"fixture-pi-legacy","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional question","timestamp":1704067200000}}
+        \\{"type":"message","id":"legacy","parentId":"root","message":{"role":"assistant","content":"legacy non-success fixture","isError":true,"timestamp":1704067200001}}
+        \\{"type":"message","id":"limit","parentId":"legacy","message":{"role":"assistant","content":"explicit typed cutoff fixture","stopReason":"length","timestamp":1704067200002}}
+        \\
+    ;
+    for ([_]struct { source: []const u8, bytes: []const u8 }{
+        .{ .source = "native-legacy-in.jsonl", .bytes = native },
+        .{ .source = "pi-legacy-in.jsonl", .bytes = imported },
+    }, 0..) |input, index| {
+        const selected = try std.fmt.allocPrint(ctx.a, "legacy-selected-{d}.jsonl", .{index});
+        const baseline = try std.fmt.allocPrint(ctx.a, "legacy-default-{d}.jsonl", .{index});
+        const reopened = try std.fmt.allocPrint(ctx.a, "legacy-reopened-{d}.jsonl", .{index});
+        try ctx.write(input.source, input.bytes);
+        const exported = try ctx.pi(&.{ "--export-jsonl", input.source, selected }, .{ .mock = false });
+        try eql("", exported.stderr);
+        const selected_bytes = try ctx.read(selected);
+        const archived = try ctx.jsonLines(selected_bytes);
+        try expect(archived.len == 4);
+        try eql("legacy", try text(archived[2], "id"));
+        try eql("error", try text(try field(archived[2], "message"), "stopReason"));
+        try eql("length", try text(try field(archived[3], "message"), "stopReason"));
+
+        _ = try ctx.pi(&.{ "--export", input.source, baseline }, .{ .mock = false });
+        const unchanged = try ctx.jsonLines(try ctx.read(baseline));
+        try expect(unchanged.len == 4);
+        try eql("stop", try text(try field(unchanged[2], "message"), "stopReason"));
+        try eql("length", try text(try field(unchanged[3], "message"), "stopReason"));
+
+        _ = try ctx.pi(&.{ "--export-jsonl", selected, reopened }, .{ .mock = false });
+        const reopened_bytes = try ctx.read(reopened);
+        try not(reopened_bytes, "legacy non-success fixture");
+        try has(reopened_bytes, "explicit typed cutoff fixture");
+        const refused = try ctx.pi(&.{ "--export-jsonl", input.source, selected }, .{ .mock = false, .success = false });
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        try eql("", refused.stdout);
+        try eql(selected_bytes, try ctx.read(selected));
+        try eql(input.bytes, try ctx.read(input.source));
     }
 }
 

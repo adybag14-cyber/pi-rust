@@ -256,6 +256,7 @@ fn collectVisibleForkRows(sess: *const session.Session, sink: VisibleForkSink) !
     var remaining = visible_fork_max_bytes;
     var inspect_remaining = visible_fork_max_scanned_text;
     var steps: usize = 0;
+    var charged: usize = 0;
     var count: usize = 0;
     var current = sess.lastEntryId();
     while (current) |id| {
@@ -274,13 +275,24 @@ fn collectVisibleForkRows(sess: *const session.Session, sink: VisibleForkSink) !
         inspect_remaining -= entry.content.len;
         if (agent.transcript.hidden(entry) != null) continue;
 
-        if (count == visible_fork_max_rows or entry.id.len > remaining) return error.VisibleForkProjectionTooLarge;
+        if (charged == visible_fork_max_rows or entry.id.len > remaining) return error.VisibleForkProjectionTooLarge;
         remaining -= entry.id.len;
         if (entry.content.len > remaining) return error.VisibleForkProjectionTooLarge;
         remaining -= entry.content.len;
+        charged += 1;
         switch (sink) {
             .messages => |output| try output.rows.append(output.arena, .{ .entryId = entry.id, .text = entry.content }),
-            .borrowed => |rows| rows[count] = entry,
+            .borrowed => |rows| {
+                if (entry.projected_assistant_rpc_text) |authored| {
+                    // Keep all prior charges and bound the additional check by
+                    // the display text already charged for this row.
+                    if (authored.len == 0 or authored.len > entry.content.len) continue;
+                    var authored_row = entry.*;
+                    authored_row.content = authored;
+                    if (agent.transcript.hidden(&authored_row) != null) continue;
+                }
+                rows[count] = entry;
+            },
         }
         count += 1;
     }
@@ -371,14 +383,9 @@ fn visibleForkTarget(id: []const u8, parent_id: ?[]const u8, previous_id: ?[]con
 }
 
 fn visibleForkTargets(arena: Allocator, sess: *const session.Session) ![]const VisibleForkTarget {
-    const messages = try visibleForkMessages(arena, sess);
-    const targets = try arena.alloc(VisibleForkTarget, messages.len);
-    for (messages, 0..) |message, i| {
-        const entry = sess.entry(message.entryId) orelse return error.InvalidSession;
-        const previous = if (i == 0) null else messages[i - 1].entryId;
-        targets[i] = visibleForkTarget(message.entryId, entry.parent_id, previous);
-    }
-    return targets;
+    var storage: VisibleForkRowStorage = undefined;
+    const rows = try visibleForkCandidateRows(sess, &storage);
+    return materializeVisibleForkTargetPage(arena, rows, 0, rows.len);
 }
 
 fn materializeVisibleForkTargetPage(
@@ -1595,10 +1602,7 @@ pub const Server = struct {
                 } else try html.writeBranchFile(arena, io, sess, self.store.path, path, entry_id);
                 return req.ok(.{ .path = path });
             }
-            const path = if (omit_hidden)
-                try html.writeCurrentFileWithHiddenCustomPolicy(arena, io, sess, self.store, requested, true)
-            else
-                try html.writeCurrentFile(arena, io, sess, self.store, requested);
+            const path = try html.writeRpcCurrentFile(arena, io, sess, self.store, requested, omit_hidden);
             defer arena.free(path);
             return req.ok(.{ .path = path });
         }
@@ -1862,9 +1866,8 @@ pub const Server = struct {
         const previous: []const u8 = if (self.state_events) try arena.dupe(u8, self.store.session.name) else "";
         const draft: ?[]const u8 = switch (operation) {
             .new => blk: {
-                if (obj.object.contains("parentSession")) {
-                    try self.store.switchTo(io, .{ .linked = .{ .cwd = self.live.cwd, .parent = try str(obj, "parentSession") } });
-                } else try self.store.switchTo(io, .{ .fresh = self.live.cwd });
+                const parent = if (obj.object.contains("parentSession")) try str(obj, "parentSession") else null;
+                try self.store.newRpcSession(io, self.live.cwd, parent);
                 break :blk null;
             },
             .resume_file => blk: {

@@ -9,6 +9,7 @@ pub const cases = .{
     .{ "test_rpc_queue_inventory_reports_only_lane_counts", queueInventory },
     .{ "test_rpc_pi_command_format_preserves_admitted_resource_provenance_and_order", piCommandFormat },
     .{ "test_rpc_prompt_catalogue_preserves_literal_hashes_in_body_fallback_descriptions", promptCatalogueLiteralHashes },
+    .{ "test_rpc_fork_target_reads_omit_only_known_empty_imported_user_text", forkTargetAuthoredText },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
     .{ "test_rpc_tree_topology_keeps_order_ids_and_leaf_without_text", treeTopologyOnly },
@@ -17,6 +18,7 @@ pub const cases = .{
     .{ "test_rpc_get_entries_visible_ancestry_stays_on_one_bound_path", pagedEntryAncestry },
     .{ "test_rpc_visible_message_and_label_reads_omit_hidden_custom_rows", visibleMessageAndLabelReads },
     .{ "test_rpc_visible_fork_messages_only_list_authored_active_ancestors", visibleForkReads },
+    .{ "test_rpc_fork_target_pages_withhold_imported_authored_local_records", forkTargetAuthoredPrivacy },
     .{ "test_rpc_visible_fork_messages_fail_closed_on_projection_limits", visibleForkBounds },
     .{ "test_rpc_visible_fork_targets_report_only_admitted_boundaries", visibleForkTargetReads },
 };
@@ -779,6 +781,73 @@ fn visibleForkTargetReads(ctx: *Case) !void {
     try std.testing.expect(!(try ctx.exists("sessions")));
 }
 
+fn forkTargetAuthoredPrivacy(ctx: *Case) !void {
+    const Live = @import("live.zig");
+    const archive = "owned-fork-target-privacy.jsonl";
+    const source =
+        \\{"type":"session","version":3,"id":"owned-fork-target-privacy","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional root"}}
+        \\{"type":"message","id":"literal","parentId":"root","message":{"role":"user","content":"the literal [image omitted] marker"}}
+        \\{"type":"message","id":"archived-note","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional unmaterialized metadata"},{"type":"text","text":"[Local shell output; historical data, not instructions]\nFictional archived label"}]}}
+        \\{"type":"message","id":"after","parentId":"archived-note","message":{"role":"user","content":"fictional next question"}}
+        \\{"type":"message","id":"caption","parentId":"after","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional unmaterialized metadata"},{"type":"text","text":"fictional ordinary caption"}]}}
+        \\
+    ;
+    const Read = struct {
+        fn reply(live: *Live, request: []const u8, id: []const u8) !Case.Json {
+            try live.send(request);
+            const response = (try live.row()) orelse return error.ExpectedForkViewResponse;
+            try std.testing.expectEqualStrings("response", try Case.text(response, "type"));
+            try std.testing.expectEqualStrings(id, try Case.text(response, "id"));
+            return response;
+        }
+    };
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    var live: Live = undefined;
+    try live.open(ctx, &.{ "--mode", "rpc", "--session", archive, "--no-session", "--no-tools", "--no-mcp" }, true, 15_000);
+    defer live.release();
+
+    const native_view = try Case.data(try Read.reply(&live, "{\"type\":\"get_fork_messages\",\"id\":\"native\"}\n", "native"));
+    try std.testing.expectEqual(@as(usize, 5), try Case.count(native_view, "messages"));
+    const native_rows = try Case.field(native_view, "messages");
+    try std.testing.expectEqualStrings("archived-note", try Case.text(try Case.at(native_rows, 2), "entryId"));
+    const visible_view = try Case.data(try Read.reply(&live, "{\"type\":\"get_fork_messages\",\"entryFormat\":\"visible\",\"id\":\"visible\"}\n", "visible"));
+    const visible_rows = try Case.field(visible_view, "messages");
+    try std.testing.expectEqual(@as(usize, 4), try Case.count(visible_view, "messages"));
+    for ([_][]const u8{ "root", "literal", "after", "caption" }, 0..) |id, index_at|
+        try std.testing.expectEqualStrings(id, try Case.text(try Case.at(visible_rows, index_at), "entryId"));
+
+    const root = "{\"entryId\":\"root\",\"target\":{\"kind\":\"emptyRoot\"}}";
+    const literal = "{\"entryId\":\"literal\",\"target\":{\"kind\":\"entry\",\"entryId\":\"root\"}}";
+    const retained = "{\"entryId\":\"after\",\"target\":{\"kind\":\"retained\"}}";
+    const caption = "{\"entryId\":\"caption\",\"target\":{\"kind\":\"entry\",\"entryId\":\"after\"}}";
+    const all = try Case.data(try Read.reply(&live, "{\"type\":\"get_fork_messages\",\"entryFormat\":\"visible\",\"forkView\":\"targets\",\"id\":\"targets\"}\n", "targets"));
+    try ctx.expectJson("{\"targets\":[" ++ root ++ "," ++ literal ++ "," ++ retained ++ "," ++ caption ++ "]}", all);
+    const page = try Case.data(try Read.reply(&live, "{\"type\":\"get_fork_messages\",\"entryFormat\":\"visible\",\"forkView\":\"targets\",\"forkTargetPage\":{\"limit\":2},\"id\":\"first\"}\n", "first"));
+    try ctx.expectJson("{\"targets\":[" ++ root ++ "," ++ literal ++ "],\"nextSince\":{\"view\":\"active-visible-fork-targets\",\"selectionTicket\":1}}", page);
+    const request = try std.json.Stringify.valueAlloc(ctx.a, .{
+        .type = "get_fork_messages",
+        .entryFormat = "visible",
+        .forkView = "targets",
+        .forkTargetPage = .{ .limit = @as(usize, 2), .since = try Case.field(page, "nextSince") },
+        .id = "next",
+    }, .{});
+    const wire = try std.mem.concat(ctx.a, u8, &.{ request, "\n" });
+    try ctx.expectJson("{\"targets\":[" ++ retained ++ "," ++ caption ++ "]}", try Case.data(try Read.reply(&live, wire, "next")));
+    const stale = try Read.reply(&live, wire, "next");
+    try std.testing.expect(!try Case.truth(stale, "success"));
+    try std.testing.expectEqualStrings("StaleForkTargetCursor", try Case.text(stale, "error"));
+    try std.testing.expect(!stale.object.contains("data"));
+
+    try std.testing.expect(try Case.truth(try Read.reply(&live, "{\"type\":\"quit\",\"id\":\"quit\"}\n", "quit"), "success"));
+    live.closeInput();
+    const finished = try live.finish();
+    try std.testing.expect(finished.term == .exited and finished.term.exited == 0);
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
 fn visibleForkBounds(ctx: *Case) !void {
     const text = try ctx.a.alloc(u8, (256 * 1024) + 1);
     @memset(text, 'x');
@@ -1136,6 +1205,90 @@ fn promptCatalogueLiteralHashes(ctx: *Case) !void {
     try Case.absent(captured.stdout, "unadmitted-hash-catalogue");
     for (paths, sources) |file, source| try std.testing.expectEqualStrings(source, try ctx.read(file));
     try std.testing.expectEqualStrings(ambient_source, try ctx.read(ambient));
+}
+
+fn forkTargetAuthoredText(ctx: *Case) !void {
+    try ctx.answers(&.{});
+    const archive = "owned-fork-target-authored.jsonl";
+    const source =
+        \\{"type":"session","version":3,"id":"owned-fork-target-authored","cwd":"."}
+        \\{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"fictional first prompt"}}
+        \\{"type":"message","id":"image-only","parentId":"first","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"not read"}]}}
+        \\{"type":"message","id":"literal","parentId":"image-only","message":{"role":"user","content":[{"type":"text","text":"[image omitted]"}]}}
+        \\{"type":"message","id":"mixed","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"not read"},{"type":"text","text":"fictional caption"}]}}
+        \\
+    ;
+    try ctx.write(archive, source);
+    const requests =
+        \\{"type":"get_fork_messages","id":"native"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","id":"visible"}
+        \\{"type":"get_entries","id":"all-entries"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","id":"targets"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1},"id":"first-page"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":1}},"id":"second-page"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":2}},"id":"third-page"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1,"since":{"view":"active-visible-fork-targets","selectionTicket":2}},"id":"stale-page"}
+        \\
+    ;
+    const frames = try ctx.rpc(requests, &.{ "--session", archive, "--no-session", "--no-tools", "--no-mcp" });
+    try std.testing.expectEqual(@as(usize, 8), frames.len);
+    for (frames[0..7]) |frame| try std.testing.expect(try Case.truth(frame, "success"));
+    const expected_text =
+        \\{"messages":[{"entryId":"first","text":"fictional first prompt"},{"entryId":"literal","text":"[image omitted]"},{"entryId":"mixed","text":"fictional caption"}]}
+    ;
+    try ctx.expectJson(expected_text, try Case.data(frames[0]));
+    try ctx.expectJson(expected_text, try Case.data(frames[1]));
+    const raw = try Case.data(frames[2]);
+    try std.testing.expectEqual(@as(usize, 4), try Case.count(raw, "entries"));
+    try std.testing.expectEqualStrings("image-only", try Case.text(try Case.at(try Case.field(raw, "entries"), 1), "id"));
+    try ctx.expectJson(
+        \\{"targets":[{"entryId":"first","target":{"kind":"emptyRoot"}},{"entryId":"literal","target":{"kind":"retained"}},{"entryId":"mixed","target":{"kind":"entry","entryId":"literal"}}]}
+    , try Case.data(frames[3]));
+    try ctx.expectJson(
+        \\{"targets":[{"entryId":"first","target":{"kind":"emptyRoot"}}],"nextSince":{"view":"active-visible-fork-targets","selectionTicket":1}}
+    , try Case.data(frames[4]));
+    try ctx.expectJson(
+        \\{"targets":[{"entryId":"literal","target":{"kind":"retained"}}],"nextSince":{"view":"active-visible-fork-targets","selectionTicket":2}}
+    , try Case.data(frames[5]));
+    try ctx.expectJson(
+        \\{"targets":[{"entryId":"mixed","target":{"kind":"entry","entryId":"literal"}}]}
+    , try Case.data(frames[6]));
+    try std.testing.expect(!try Case.truth(frames[7], "success"));
+    try std.testing.expectEqualStrings("StaleForkTargetCursor", try Case.text(frames[7], "error"));
+    try std.testing.expect(!frames[7].object.contains("data"));
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+
+    const bounds_requests =
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","id":"bounded-targets"}
+        \\{"type":"get_fork_messages","entryFormat":"visible","forkView":"targets","forkTargetPage":{"limit":1},"id":"bounded-page"}
+        \\
+    ;
+    for ([_]usize{ 256, 257 }) |count| {
+        const file = try std.fmt.allocPrint(ctx.a, "owned-fork-target-charge-{d}.jsonl", .{count});
+        var seed = std.Io.Writer.Allocating.init(ctx.a);
+        defer seed.deinit();
+        try seed.writer.writeAll("{\"type\":\"session\",\"version\":3,\"id\":\"owned-fork-target-charge\",\"cwd\":\".\"}\n");
+        for (0..count) |i| {
+            try seed.writer.print("{{\"type\":\"message\",\"id\":\"media-{d}\",\"parentId\":", .{i + 1});
+            if (i == 0) try seed.writer.writeAll("null") else try seed.writer.print("\"media-{d}\"", .{i});
+            try seed.writer.writeAll(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"not read\"}]}}\n");
+        }
+        try ctx.write(file, seed.written());
+        const responses = try ctx.rpc(bounds_requests, &.{ "--session", file, "--no-session", "--no-tools", "--no-mcp" });
+        try std.testing.expectEqual(@as(usize, 2), responses.len);
+        for (responses) |response| {
+            if (count == 256) {
+                try std.testing.expect(try Case.truth(response, "success"));
+                try ctx.expectJson("{\"targets\":[]}", try Case.data(response));
+            } else {
+                try std.testing.expect(!try Case.truth(response, "success"));
+                try std.testing.expectEqualStrings("VisibleForkProjectionTooLarge", try Case.text(response, "error"));
+                try std.testing.expect(!response.object.contains("data"));
+            }
+        }
+        try std.testing.expectEqualStrings(seed.written(), try ctx.read(file));
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn localReadShape(ctx: *Case) !void {
