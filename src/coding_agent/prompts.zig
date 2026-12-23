@@ -95,6 +95,9 @@ fn scanOpenedEntries(
     it: anytype,
     comptime readChild: anytype,
 ) !void {
+    const conventional = if (gate) |filter| filter.conventional_prompts else null;
+    var prepared = false;
+    var denied_slots: usize = 0;
     var saw_stemless = false;
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
@@ -106,7 +109,18 @@ fn scanOpenedEntries(
             saw_stemless = true;
             continue;
         }
-        if (out.items.len >= max_scanned_templates) return error.TooManyTemplates;
+        if (out.items.len >= max_scanned_templates - denied_slots) return error.TooManyTemplates;
+        if (conventional) |policy| {
+            if (!prepared) {
+                try policy.prepareFn(policy.context);
+                prepared = true;
+            }
+            if (!policy.allowsFn(policy.context, entry.name)) {
+                // A denied ordinary name still uses a slot, without a leaf probe.
+                denied_slots += 1;
+                continue;
+            }
+        }
         const content = (try readChild(gpa, io, dir, entry.name)) orelse continue;
         errdefer gpa.free(content);
         try out.ensureUnusedCapacity(gpa, 1);
@@ -116,7 +130,7 @@ fn scanOpenedEntries(
 
     // A bare .md can validate below capacity, but cannot take a name slot.
     // Decide after named entries so a full scan never probes this leaf.
-    if (saw_stemless and out.items.len < max_scanned_templates) {
+    if (saw_stemless and out.items.len < max_scanned_templates - denied_slots) {
         const content = (try readChild(gpa, io, dir, ".md")) orelse return;
         defer gpa.free(content);
         if (!std.unicode.utf8ValidateSlice(content)) return error.InvalidMarkdown;
@@ -579,6 +593,98 @@ test "bare prompt validation is deferred behind named capacity in either directo
             }
         }
     }
+}
+
+test "conventional prompt exclusions consume capacity without reading the denied name" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Cursor = struct {
+        const Entry = struct { name: []const u8, kind: Io.File.Kind = .file };
+        names: []const []const u8,
+        position: usize = 0,
+
+        fn next(self: *@This(), _: Io) !?Entry {
+            if (self.position == self.names.len) return null;
+            const entry: Entry = .{ .name = self.names[self.position] };
+            self.position += 1;
+            return entry;
+        }
+    };
+    const ReaderProbe = struct {
+        preparations: usize = 0,
+        threadlocal var named_reads: usize = 0;
+        threadlocal var stemless_reads: usize = 0;
+
+        fn prepare(hook: *anyopaque) anyerror!void {
+            const probe: *@This() = @ptrCast(@alignCast(hook));
+            probe.preparations += 1;
+            if (probe.preparations != 1) return error.UnexpectedFixturePrepare;
+        }
+
+        fn allows(_: *const anyopaque, leaf: []const u8) bool {
+            return !std.mem.eql(u8, leaf, "drop.md");
+        }
+
+        fn read(gpa: Allocator, _: Io, _: Io.Dir, name: []const u8) !?[]u8 {
+            if (std.mem.eql(u8, name, ".md")) {
+                stemless_reads += 1;
+                return try gpa.dupe(u8, "\xff");
+            }
+            if (!std.mem.eql(u8, name, ".hidden.md")) return error.UnexpectedFixtureRead;
+            named_reads += 1;
+            return try gpa.dupe(u8, "kept named prompt");
+        }
+
+        fn reset() void {
+            named_reads = 0;
+            stemless_reads = 0;
+        }
+    };
+    defer ReaderProbe.reset();
+    const orders = [_][3][]const u8{
+        .{ ".md", "drop.md", ".hidden.md" },
+        .{ ".hidden.md", "drop.md", ".md" },
+    };
+    for (orders, 0..) |order, i| {
+        for (509..512) |filled| {
+            var out: std.ArrayList(PromptTemplate) = .empty;
+            defer out.deinit(a);
+            for (0..filled) |_| try out.append(a, .{ .name = "earlier", .path = "", .content = "" });
+            defer {
+                for (out.items[filled..]) |*item| item.deinit(a);
+            }
+            var probe = ReaderProbe{};
+            ReaderProbe.reset();
+            const policy: MemberGate.ConventionalPrompts = .{ .context = &probe, .prepareFn = ReaderProbe.prepare, .allowsFn = ReaderProbe.allows };
+            var cursor: Cursor = .{ .names = &order };
+            const result = scanOpenedEntries(a, t.io, Io.Dir.cwd(), "fictional", &out, policy.attach(null), &cursor, ReaderProbe.read);
+            switch (filled) {
+                509 => try t.expectError(error.InvalidMarkdown, result),
+                510 => try result,
+                511 => try t.expectError(error.TooManyTemplates, result),
+                else => unreachable,
+            }
+            const emitted: usize = if (filled == 511 and i == 0) 0 else 1;
+            try t.expectEqual(@as(usize, 1), probe.preparations);
+            try t.expectEqual(filled + emitted, out.items.len);
+            try t.expectEqual(emitted, ReaderProbe.named_reads);
+            try t.expectEqual(@as(usize, if (filled == 509) 1 else 0), ReaderProbe.stemless_reads);
+            if (emitted != 0) {
+                try t.expectEqualStrings(".hidden", out.items[filled].name);
+                try t.expectEqualStrings("kept named prompt", out.items[filled].content);
+            }
+        }
+    }
+
+    var empty: std.ArrayList(PromptTemplate) = .empty;
+    defer empty.deinit(a);
+    var stemless: Cursor = .{ .names = &.{".md"} };
+    var probe = ReaderProbe{};
+    ReaderProbe.reset();
+    const policy: MemberGate.ConventionalPrompts = .{ .context = &probe, .prepareFn = ReaderProbe.prepare, .allowsFn = ReaderProbe.allows };
+    try t.expectError(error.InvalidMarkdown, scanOpenedEntries(a, t.io, Io.Dir.cwd(), "fictional", &empty, policy.attach(null), &stemless, ReaderProbe.read));
+    try t.expectEqual(@as(usize, 0), probe.preparations);
+    try t.expectEqual(@as(usize, 1), ReaderProbe.stemless_reads);
 }
 
 test "held explicit prompt directories admit the exact named file byte limit" {

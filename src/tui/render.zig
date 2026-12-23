@@ -178,11 +178,62 @@ fn exitRecordTail(sess: *const ExitSession.Session, storage: *[exit_record_limit
     return storage[0..kept];
 }
 
+const exit_body_limit = 1024;
+const ExitBodyStorage = [3 * exit_body_limit + 4]u8;
+const ExitBody = struct { text: []const u8, clipped: bool };
+
+fn exitRawCut(text: []const u8) usize {
+    const end = @min(text.len, exit_body_limit);
+    if (end == 0 or end == text.len or text[end] & 0xc0 != 0x80) return end;
+
+    // An excluded orphan continuation cannot undo an admitted scalar.
+    const floor = end -| 3;
+    var start = end - 1;
+    while (start > floor and text[start] & 0xc0 == 0x80) start -= 1;
+    const width: usize = std.unicode.utf8ByteSequenceLength(text[start]) catch return end;
+    if (width <= end - start or width > text.len - start) return end;
+    _ = std.unicode.utf8Decode(text[start..][0..width]) catch return end;
+    return start;
+}
+
+fn exitBody(storage: *ExitBodyStorage, text: []const u8) !ExitBody {
+    const raw = text[0..exitRawCut(text)];
+    const split_break = raw.len != 0 and raw.len < text.len and raw[raw.len - 1] == '\r' and text[raw.len] == '\n';
+    const raw_end = raw.len - @as(usize, @intFromBool(split_break));
+    var sanitized = Io.Writer.fixed(storage);
+    try safeText(&sanitized, text[0..raw_end]);
+    const safe_end = sanitized.buffered().len;
+    if (raw_end < text.len) {
+        // This witness is never emitted. CRLF is one normalized break
+        // whether the raw cap fell before the pair or inside it.
+        const suffix = text[raw_end..];
+        if (std.mem.startsWith(u8, suffix, "\r\n")) {
+            try sanitized.writeByte('\n');
+        } else {
+            const right: usize = probe: {
+                const n = std.unicode.utf8ByteSequenceLength(suffix[0]) catch break :probe 1;
+                if (n > suffix.len) break :probe 1;
+                _ = std.unicode.utf8Decode(suffix[0..n]) catch break :probe 1;
+                break :probe n;
+            };
+            try safeText(&sanitized, suffix[0..right]);
+        }
+    }
+
+    const witness = sanitized.buffered();
+    if (!std.unicode.utf8ValidateSlice(witness)) return error.InvalidExitBody;
+    const grapheme = @import("grapheme.zig");
+    var end = preview(witness[0..safe_end], exit_body_limit).len;
+    if (!grapheme.boundary(witness, end)) end = grapheme.previous(witness, end);
+    return .{ .text = witness[0..end], .clipped = raw_end != text.len or end != safe_end };
+}
+
 /// Explicit opt-in fullscreen exit. Limit scrollback to a small active-only
 /// conversation excerpt; never redisplay imported commands or tool payloads.
 pub fn exitTranscript(io: Io, _: std.mem.Allocator, sess: *const ExitSession.Session) !void {
     var storage: [exit_record_limit]*const ExitSession.SessionEntry = undefined;
     const entries = try exitRecordTail(sess, &storage);
+    var body_storage: ExitBodyStorage = undefined;
     var header = false;
     for (entries) |entry| {
         const row = @import("../agent/transcript.zig").Row.from(entry);
@@ -195,9 +246,9 @@ pub fn exitTranscript(io: Io, _: std.mem.Allocator, sess: *const ExitSession.Ses
         }
         try writeAll(io, @tagName(row.role));
         try writeAll(io, ": ");
-        const body = preview(text, 1024);
-        try writeText(io, body);
-        try writeAll(io, if (body.len < text.len) " […]\n" else "\n");
+        const body = try exitBody(&body_storage, text);
+        try writeText(io, body.text);
+        try writeAll(io, if (body.clipped) " […]\n" else "\n");
     }
 }
 
@@ -503,6 +554,58 @@ test "fullscreen recap keeps a fixed active tail but still rejects invalid older
     oldest.parent_id = oldest.id;
     try t.expectError(error.InvalidSession, sess.branchEntries(a));
     try t.expectError(error.InvalidSession, exitRecordTail(&sess, &storage));
+}
+
+test "fullscreen exit recap caps emitted body bytes and retains only whole graphemes" {
+    const t = std.testing;
+    const limit = exit_body_limit;
+    const plain = "a" ** limit;
+    const accent_fit = ("a" ** (limit - 3)) ++ "e\u{301}";
+    const accent_prefix = "a" ** (limit - 1);
+    const joined_prefix = "j" ** (limit - 7);
+    const with_break = ("r" ** (limit - 2)) ++ "\r\n";
+    const break_prefix = "r" ** (limit - 1);
+    const before_prepend = "p" ** (limit - 2);
+    const prepend_fit = before_prepend ++ "\u{0600}";
+    const replacement_prefix = "d" ** (limit - 4);
+    const after_invalid = "m" ** (limit - 10);
+    for ([_]struct { input: []const u8, expected: []const u8, clipped: bool }{
+        .{ .input = plain, .expected = plain, .clipped = false },
+        .{ .input = accent_fit, .expected = accent_fit, .clipped = false },
+        .{ .input = accent_fit ++ "z", .expected = accent_fit, .clipped = true },
+        .{ .input = accent_prefix ++ "e\u{301}", .expected = accent_prefix, .clipped = true },
+        .{ .input = joined_prefix ++ "\u{1f469}\u{200d}\u{1f4bb}", .expected = joined_prefix, .clipped = true },
+        .{ .input = "\x01" ** limit, .expected = "\u{fffd}" ** (limit / 3), .clipped = true },
+        .{ .input = replacement_prefix ++ "\x01\u{301}k", .expected = replacement_prefix, .clipped = true },
+        .{ .input = "\xff\x80ok", .expected = "\u{fffd}\u{fffd}ok", .clipped = false },
+        .{
+            .input = "\xff" ++ ("\r\n" ** 4) ++ after_invalid ++ "e\u{301}",
+            .expected = "\u{fffd}" ++ ("\n" ** 4) ++ after_invalid,
+            .clipped = true,
+        },
+        .{ .input = accent_fit ++ "\x80z", .expected = accent_fit, .clipped = true },
+        .{ .input = "\x80" ** (limit + 7), .expected = "\u{fffd}" ** (limit / 3), .clipped = true },
+        .{
+            .input = ("u" ** (limit - 3)) ++ "\u{1f642}",
+            .expected = "u" ** (limit - 3),
+            .clipped = true,
+        },
+        .{ .input = plain ++ "\xf0\x9f", .expected = plain, .clipped = true },
+        .{ .input = with_break, .expected = ("r" ** (limit - 2)) ++ "\n", .clipped = false },
+        .{ .input = break_prefix ++ "\r\n", .expected = break_prefix, .clipped = true },
+        .{ .input = prepend_fit ++ "\r\n", .expected = prepend_fit, .clipped = true },
+        .{ .input = prepend_fit ++ "\rz", .expected = before_prepend, .clipped = true },
+        .{ .input = "e" ++ ("\u{301}" ** limit), .expected = "", .clipped = true },
+    }) |case| {
+        var staged: ExitBodyStorage = undefined;
+        const body = try exitBody(&staged, case.input);
+        var emitted: [limit]u8 = undefined;
+        var writer = Io.Writer.fixed(&emitted);
+        try safeText(&writer, body.text);
+        try t.expectEqualStrings(case.expected, writer.buffered());
+        try t.expectEqual(case.clipped, body.clipped);
+        try t.expect(writer.buffered().len <= limit and std.unicode.utf8ValidateSlice(writer.buffered()));
+    }
 }
 
 test "terminal output filters controls, C1, bidi, invalid bytes and keeps Unicode" {
