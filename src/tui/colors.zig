@@ -63,6 +63,15 @@ const Sample = struct {
         return -f * u;
     }
 
+    fn inSrgbGamut(self: Sample) bool {
+        const epsilon: f64 = 1e-7;
+        for (rows) |row| {
+            const channel = dot(row, self.cube);
+            if (!(channel >= -epsilon and channel <= 1.0 + epsilon)) return false;
+        }
+        return true;
+    }
+
     fn rgb(self: Sample) RGB {
         var out: RGB = undefined;
         for (rows, 0..) |row, i| {
@@ -73,6 +82,26 @@ const Sample = struct {
         return out;
     }
 };
+
+fn mappedOklch(slopes: Vec, lightness: f64, requested_chroma: f64) Sample {
+    const direct = Sample.at(slopes, lightness, requested_chroma);
+    if (direct.inSrgbGamut()) return direct;
+
+    var best = Sample.at(slopes, lightness, 0);
+    var low: f64 = 0;
+    var high = requested_chroma;
+    for (0..20) |_| {
+        const middle = (low + high) / 2;
+        const candidate = Sample.at(slopes, lightness, middle);
+        if (candidate.inSrgbGamut()) {
+            best = candidate;
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    return best;
+}
 
 fn sq(x: f64) f64 {
     return x * x;
@@ -158,7 +187,8 @@ pub fn parse(text: []const u8) !RGB {
     if (hsl) l = (l * l + 0.206 * l) / ((1.206 / 1.03) * (l + 0.03));
     const c = if (hsl) chroma(l, a, b, slopes, try fraction(y)) else try number(y);
     if (c < 0 or c > 4 or !std.math.isFinite(c)) return error.InvalidColor;
-    return Sample.at(slopes, l, c).rgb();
+    if (hsl) return Sample.at(slopes, l, c).rgb();
+    return mappedOklch(slopes, l, c).rgb();
 }
 
 test "Pi OKHSL red cusp, grayscale endpoints, wrapped hue and RGB shorthands" {
