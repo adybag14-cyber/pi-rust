@@ -192,20 +192,35 @@ pub const Registry = struct {
 
     const Pair = struct { light: []const u8, dark: []const u8 };
 
+    fn trimPairPart(value: []const u8, comptime explicit_cli: bool) []const u8 {
+        return if (explicit_cli)
+            @import("../agent/command_space.zig").trim(value)
+        else
+            std.mem.trim(u8, value, " \t\r\n");
+    }
+
     fn themePair(name: []const u8) !?Pair {
+        return themePairWithSpace(name, false);
+    }
+
+    fn themePairWithSpace(name: []const u8, comptime explicit_cli: bool) !?Pair {
         const slash = std.mem.indexOfScalar(u8, name, '/') orelse return null;
-        const light = std.mem.trim(u8, name[0..slash], " \t\r\n");
-        const dark = std.mem.trim(u8, name[slash + 1 ..], " \t\r\n");
+        const light = trimPairPart(name[0..slash], explicit_cli);
+        const dark = trimPairPart(name[slash + 1 ..], explicit_cli);
         if (!validName(light) or !validName(dark)) return error.UnknownTheme;
         return .{ .light = light, .dark = dark };
     }
 
-    pub fn select(self: *Registry, name: []const u8) !void {
-        const effective = if (try themePair(name)) |pair|
+    fn selectWithPairSpace(self: *Registry, name: []const u8, comptime explicit_cli: bool) !void {
+        const effective = if (try themePairWithSpace(name, explicit_cli)) |pair|
             if (self.appearance == .light) pair.light else pair.dark
         else
             name;
         self.active = self.index(effective) orelse return error.UnknownTheme;
+    }
+
+    pub fn select(self: *Registry, name: []const u8) !void {
+        return self.selectWithPairSpace(name, false);
     }
 
     fn persistableName(self: Registry, name: []const u8) bool {
@@ -481,6 +496,8 @@ pub const Snapshot = struct {
     arena: *std.heap.ArenaAllocator,
     options: Options,
     registry: Registry,
+    // This borrows only the original, process-lifetime CLI argument.
+    cli_selection: ?[]const u8 = null,
 
     pub const Options = struct {
         agent_dir: ?[]const u8,
@@ -521,9 +538,26 @@ pub const Snapshot = struct {
         return .{ .gpa = gpa, .arena = storage, .options = opts, .registry = entries };
     }
 
+    /// Keep the process-owned argv spelling after a successful explicit choice.
+    pub fn selectExplicitCli(self: *Snapshot, name: []const u8) !void {
+        try self.registry.selectWithPairSpace(name, true);
+        self.cli_selection = name;
+    }
+
+    fn reselectAfterReload(self: *const Snapshot, fresh: *Snapshot) void {
+        fresh.cli_selection = self.cli_selection;
+        if (self.cli_selection) |requested| {
+            fresh.registry.selectWithPairSpace(requested, true) catch {
+                fresh.registry.select("system") catch unreachable;
+            };
+        } else {
+            fresh.registry.select(self.registry.get().name) catch {};
+        }
+    }
+
     pub fn reload(self: *const Snapshot, io: Io) !Snapshot {
         var fresh = try init(self.gpa, io, self.options);
-        fresh.registry.select(self.registry.get().name) catch {};
+        self.reselectAfterReload(&fresh);
         return fresh;
     }
 
@@ -531,7 +565,7 @@ pub const Snapshot = struct {
     /// settings decide the depth. Neither step opens another palette.
     pub fn reloadForOwnerDepth(self: *const Snapshot, io: Io) !Snapshot {
         var fresh = try initCapturingDepth(self.gpa, io, self.options, true);
-        fresh.registry.select(self.registry.get().name) catch {};
+        self.reselectAfterReload(&fresh);
         return fresh;
     }
 
@@ -555,6 +589,109 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 };
+
+test "explicit CLI theme selection recovers through system across valid reloads" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+
+    const file = "remember.json";
+    const other = "alternate.json";
+    const remembered = "{\"name\":\"owned-requested\",\"colors\":{\"accent\":\"#123456\"}}";
+    const alternate = "{\"name\":\"owned-alternate\",\"colors\":{\"accent\":54}}";
+    const renamed = "{\"name\":\"owned-renamed\",\"colors\":{\"accent\":63}}";
+    const invalid = "{\"name\":\"owned-requested\",\"colors\":{\"accent\":null}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = remembered });
+    try tmp.dir.writeFile(io, .{ .sub_path = other, .data = alternate });
+    const paths = [_][]const u8{
+        try tmp.dir.realPathFileAlloc(io, file, a),
+        try tmp.dir.realPathFileAlloc(io, other, a),
+    };
+
+    for ([_]bool{ false, true }) |rgb| {
+        const opts: Snapshot.Options = .{
+            .agent_dir = null,
+            .project_dir = null,
+            .paths = &paths,
+            .disabled = true,
+            .rgb_enabled = rgb,
+            .appearance = if (rgb) .dark else .light,
+        };
+        const ordinary_request = if (rgb) "owned-alternate/owned-requested" else "owned-requested/owned-alternate";
+        const requested = if (rgb)
+            "\u{a0}owned-alternate\u{feff}/\u{feff}owned-requested\u{a0}"
+        else
+            "\u{a0}owned-requested\u{feff}/\u{feff}owned-alternate\u{a0}";
+        const expected = try parseDepth(a, remembered, rgb);
+        var current = try Snapshot.init(t.allocator, io, opts);
+        defer current.deinit();
+        try current.selectExplicitCli(requested);
+
+        const nel = if (rgb)
+            "owned-alternate/owned-requested\u{85}"
+        else
+            "\u{85}owned-requested/owned-alternate";
+        for ([_][]const u8{
+            "\u{feff}owned-requested",
+            "owned-requested\u{a0}",
+            "owned-requested/\u{feff}",
+            "\u{a0}/owned-requested",
+            "owned-requested/owned-alternate/system",
+            nel,
+        }) |invalid_cli_pair| {
+            try t.expectError(error.UnknownTheme, current.selectExplicitCli(invalid_cli_pair));
+        }
+        try t.expectError(error.UnknownTheme, current.registry.select(requested));
+        try t.expectEqualStrings(requested, current.cli_selection.?);
+        try t.expectEqualStrings(expected.name, current.registry.get().name);
+        try t.expectEqualStrings(expected.accent, current.registry.get().accent);
+
+        var ordinary = try Snapshot.init(t.allocator, io, opts);
+        defer ordinary.deinit();
+        try ordinary.registry.select(ordinary_request);
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = renamed });
+        var old_fallback = try ordinary.reload(io);
+        defer old_fallback.deinit();
+        try t.expectEqualStrings("dark", old_fallback.registry.get().name);
+        try t.expect(old_fallback.cli_selection == null);
+
+        var missing = try current.reload(io);
+        defer missing.deinit();
+        var staged_missing = try current.reloadForOwnerDepth(io);
+        defer staged_missing.deinit();
+        try staged_missing.finishOwnerDepth(!rgb);
+        try t.expectEqualStrings("system", missing.registry.get().name);
+        try t.expectEqualStrings("system", staged_missing.registry.get().name);
+        try t.expectEqualStrings(requested, missing.cli_selection.?);
+        try t.expectEqualStrings(requested, staged_missing.cli_selection.?);
+        try t.expectEqual(!rgb, staged_missing.options.rgb_enabled);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = invalid });
+        try t.expectError(error.InvalidColor, missing.reload(io));
+        try t.expectError(error.InvalidColor, staged_missing.reloadForOwnerDepth(io));
+        try t.expectEqualStrings("system", missing.registry.get().name);
+        try t.expectEqualStrings(requested, staged_missing.cli_selection.?);
+        try t.expectEqualStrings(expected.name, current.registry.get().name);
+        try t.expectEqualStrings(expected.accent, current.registry.get().accent);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = remembered });
+        var restored = try missing.reload(io);
+        defer restored.deinit();
+        var restored_owner = try staged_missing.reloadForOwnerDepth(io);
+        defer restored_owner.deinit();
+        try restored_owner.finishOwnerDepth(rgb);
+        for ([_]*const Snapshot{ &restored, &restored_owner }) |candidate| {
+            try t.expectEqualStrings(expected.name, candidate.registry.get().name);
+            try t.expectEqualStrings(expected.accent, candidate.registry.get().accent);
+            try t.expectEqualStrings(requested, candidate.cli_selection.?);
+            try t.expectEqual(rgb, candidate.options.rgb_enabled);
+        }
+    }
+}
 
 test "a direct explicit palette accepts its exact documented byte limit" {
     const t = std.testing;

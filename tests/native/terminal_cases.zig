@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_fullscreen_and_truecolor_are_interactive_only", truecolor },
     .{ "test_theme_depth_settings_environment_reload_and_redirected_output", themeDepth },
     .{ "test_posix_fullscreen_truecolor_reload_uses_committed_owner_depth", reloadOwnerTrueColor },
+    .{ "test_posix_explicit_theme_selection_survives_cancel_and_yields_to_manual_choices", explicitThemeSelectionReload },
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
@@ -5495,6 +5496,109 @@ fn reloadOwnerTrueColor(ctx: *Case) !void {
     try t.expectEqual(@as(usize, 3), std.mem.count(u8, output, "Reloaded:"));
     try t.expectEqualStrings(automatic, try ctx.read(profile));
     try t.expectEqualStrings(theme_bytes, try ctx.read(theme_file));
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn explicitThemeSelectionReload(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const file = "cli032-selection.json";
+    const wanted = "cli032-wanted";
+    const paired = "\u{a0}" ++ wanted ++ "\u{feff}/\u{feff}" ++ wanted ++ "\u{a0}";
+    const present = "{\"name\":\"" ++ wanted ++ "\",\"colors\":{\"accent\":42}}";
+    const absent = "{\"name\":\"cli032-renamed\",\"colors\":{\"accent\":67}}";
+    const malformed = "{\"name\":\"" ++ wanted ++ "\",\"colors\":{\"accent\":null}}";
+    const hide_receipt = "cli032 valid rename receipt";
+    const bad_receipt = "cli032 malformed file receipt";
+    const restore_receipt = "cli032 restored file receipt";
+
+    const Fixture = struct {
+        fn write(c: *Case, bytes: []const u8, id: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = id, .name = "write", .arguments = .{ .path = file, .content = bytes } }},
+                .expect = .{ .streaming = false },
+            }, .{}));
+        }
+
+        fn receipt(c: *Case, bytes: []const u8, id: []const u8, marker: []const u8) !Case.Json {
+            const exact = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to " ++ file, .{bytes.len});
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = marker,
+                .expect = .{ .streaming = false, .last_contains = exact, .last_tool_call_id = id, .last_is_error = false },
+            }, .{}));
+        }
+
+        fn ordered(output: []const u8, markers: []const []const u8) !void {
+            var from: usize = 0;
+            for (markers) |marker| {
+                try Case.contains(output[from..], marker);
+                from += std.mem.indexOf(u8, output[from..], marker).? + marker.len;
+            }
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write(file, present);
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.write(ctx, absent, "cli032-hide"),
+        try Fixture.receipt(ctx, absent, "cli032-hide", hide_receipt),
+        try Fixture.write(ctx, malformed, "cli032-invalid"),
+        try Fixture.receipt(ctx, malformed, "cli032-invalid", bad_receipt),
+        try Fixture.write(ctx, present, "cli032-restore"),
+        try Fixture.receipt(ctx, present, "cli032-restore", restore_receipt),
+    });
+    const picked = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--no-themes", "--theme", file, "--use-theme", paired, "--approve", "--tools", "write" },
+        .timeout_ms = 24000,
+        .stages = &.{
+            .{ .keys = "/theme cli032-unknown\r" },
+            .{ .wait_for = .prompt, .keys = "/theme\r" },
+            .{ .wait_for = .{ .saw = "Select theme" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "Rename the fictional palette.\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Theme: system" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "Write the malformed fictional palette.\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Theme: system" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "Restore the fictional palette.\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Theme: " ++ wanted }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/theme\r" },
+            .{ .wait_for = .{ .saw = "Select theme" }, .keys = "light\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Theme: light" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+    try Fixture.ordered(try stripSgr(ctx, picked), &.{
+        "UnknownTheme",      "Select theme", hide_receipt,    "Reloaded:",     "Theme: system",
+        bad_receipt,         "InvalidColor", "Theme: system", restore_receipt, "Reloaded:",
+        "Theme: " ++ wanted, "Select theme", "Theme: light",  "Reloaded:",     "Theme: light",
+    });
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, picked, "Reloaded:"));
+    try t.expectEqualStrings(present, try ctx.read(file));
+
+    const manual = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--no-themes", "--theme", file, "--use-theme", paired },
+        .timeout_ms = 12000,
+        .stages = &.{
+            .{ .keys = "/theme light\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Theme: light" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+    try Fixture.ordered(try stripSgr(ctx, manual), &.{ "* light", "Reloaded:", "Theme: light" });
+    try t.expectEqualStrings(present, try ctx.read(file));
     try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
