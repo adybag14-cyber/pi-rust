@@ -268,7 +268,10 @@ fn validateExclusions(entries: []const []const u8) !void {
 }
 
 fn read(a: Allocator, io: Io, path: []const u8) !?[]const u8 {
-    const dir = Io.Dir.cwd();
+    return readAt(a, io, Io.Dir.cwd(), path);
+}
+
+fn readAt(a: Allocator, io: Io, dir: Io.Dir, path: []const u8) !?[]const u8 {
     const stat = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
@@ -284,7 +287,11 @@ const Registry = struct {
 
     fn load(a: Allocator, io: Io, agent_dir: []const u8) !Registry {
         const path = try std.fs.path.join(a, &.{ agent_dir, "packages.json" });
-        const raw = try read(a, io, path);
+        return loadAt(a, io, Io.Dir.cwd(), path);
+    }
+
+    fn loadAt(a: Allocator, io: Io, dir: Io.Dir, path: []const u8) !Registry {
+        const raw = try readAt(a, io, dir, path);
         var registry = Registry{ .path = path, .original = raw };
         if (raw) |data| {
             const entries = try std.json.parseFromSliceLeaky([]const Package, a, data, .{});
@@ -319,9 +326,27 @@ const Registry = struct {
 };
 
 pub fn list(gpa: Allocator, io: Io, agent_dir: []const u8) ![]Package {
+    return listRegistry(gpa, io, .{ .profile = agent_dir });
+}
+
+/// Use only the existing personal registry leaf under the admitted palette owner's settings directory.
+pub fn listCapturedPaletteRegistry(gpa: Allocator, scope: *const @import("configured_files.zig").ScopeSettings) ![]Package {
+    return listRegistry(gpa, scope.io, .{ .captured_palette_owner = scope.dir });
+}
+
+const RegistryListSource = union(enum) {
+    profile: []const u8,
+    captured_palette_owner: Io.Dir,
+};
+
+fn listRegistry(gpa: Allocator, io: Io, source: RegistryListSource) ![]Package {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    const registry = try Registry.load(scratch.allocator(), io, agent_dir);
+    const a = scratch.allocator();
+    const registry = switch (source) {
+        .profile => |agent_dir| try Registry.load(a, io, agent_dir),
+        .captured_palette_owner => |dir| try Registry.loadAt(a, io, dir, "packages.json"),
+    };
     const result = try gpa.alloc(Package, registry.items.items.len);
     var copied: usize = 0;
     errdefer {

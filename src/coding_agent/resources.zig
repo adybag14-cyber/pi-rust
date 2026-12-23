@@ -21,6 +21,7 @@ pub const Options = struct {
     skill_reader: ?skills.Reader = null,
     no_prompt_templates: bool = false,
     project_package_member_filters: bool = false,
+    project_package_palette_filters: bool = false,
     prefer_configured_resources: bool = false,
     skill_args: []const []const u8 = &.{},
     template_args: []const []const u8 = &.{},
@@ -537,7 +538,10 @@ const Inventory = struct {
                         defer scope.deinit(a);
                         if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
                         if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
-                        policies = try package_selection.projectPoliciesFromSettings(a, scope.parsed.value, cwd, planned);
+                        policies = if (opts.project_package_palette_filters)
+                            try package_selection.projectPoliciesFromSettingsWithPalettes(a, scope.parsed.value, cwd, planned)
+                        else
+                            try package_selection.projectPoliciesFromSettings(a, scope.parsed.value, cwd, planned);
                     }
                 }
             } else if (!opts.no_skills and !opts.no_prompt_templates) {
