@@ -3185,8 +3185,8 @@ fn reloadTerminalProgress(ctx: *Case) !void {
     // ConPTY may consume progress OSCs, so absence there cannot prove a veto.
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const profile = "agent/settings.json";
-    const off = "{\"terminal\":{\"showTerminalProgress\":false}}";
-    const on = "{\"terminal\":{\"showTerminalProgress\":true}}";
+    const off = "{\"terminal\":{\"showTerminalProgress\":false},\"outputPad\":0}";
+    const on = "{\"terminal\":{\"showTerminalProgress\":true},\"outputPad\":0}";
     const malformed = "{\"terminal\":{\"showTerminalProgress\":\"true\"},\"outputPad\":1}";
     const veto_on = "{\"terminal\":{\"showTerminalProgress\":true},\"outputPad\":1}";
     const baseline = "C44-WITNESS-BASELINE";
