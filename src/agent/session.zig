@@ -1631,6 +1631,80 @@ pub fn jsonlTree(gpa: std.mem.Allocator, raw: []const u8) !SessionTree {
     return tree;
 }
 
+/// The raw structural view is separate from projected or writable history.
+pub const ArchiveEntryStructure = struct {
+    memory: std.heap.ArenaAllocator,
+    rows: []const Row,
+
+    pub const Scope = union(enum) {
+        active,
+        ancestry: []const u8,
+    };
+
+    pub const Kind = enum {
+        message,
+        thinking_level_change,
+        model_change,
+        usage,
+        compaction,
+        branch_summary,
+        custom,
+        custom_message,
+        context_edit,
+        label,
+        session_info,
+        other,
+    };
+
+    pub const Row = struct {
+        entry_id: []const u8,
+        parent_id: ?[]const u8,
+        kind: Kind,
+    };
+
+    pub fn deinit(self: *ArchiveEntryStructure) void {
+        self.memory.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Inspect one raw ancestry, not a conversation projection. A missing explicit
+/// ID returns null after structural validation; a valid empty root has no rows.
+/// Only selected IDs, original parent links and fixed kind tags are copied out.
+pub fn inspectJsonlEntryStructure(gpa: std.mem.Allocator, raw: []const u8, scope: ArchiveEntryStructure.Scope) !?ArchiveEntryStructure {
+    var tree = SessionTree{ .memory = std.heap.ArenaAllocator.init(gpa) };
+    defer tree.deinit();
+    const staging_allocator = tree.memory.allocator();
+    var kinds: std.ArrayList(ArchiveEntryStructure.Kind) = .empty;
+    _ = try inspect(staging_allocator, raw, .{ .tree = &tree, .structure_kinds = &kinds });
+
+    const indices = switch (scope) {
+        .active => try tree.branchIndices(staging_allocator, null),
+        .ancestry => |id| tree.branchIndices(staging_allocator, id) catch |err| switch (err) {
+            error.UnknownEntry => return null,
+            else => return err,
+        },
+    };
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    errdefer memory.deinit();
+    const result_allocator = memory.allocator();
+    const rows = try result_allocator.alloc(ArchiveEntryStructure.Row, indices.len);
+    // Ancestry is root-to-tip; every recorded parent is the preceding row.
+    // Reuse its owned ID so no result slice remains in the temporary tree.
+    var previous: ?[]const u8 = null;
+    for (rows, indices) |*row, index| {
+        const source = tree.entries[index];
+        const entry_id = try result_allocator.dupe(u8, source.entryId);
+        row.* = .{
+            .entry_id = entry_id,
+            .parent_id = if (source.parentId != null) previous.? else null,
+            .kind = kinds.items[index],
+        };
+        previous = entry_id;
+    }
+    return .{ .memory = memory, .rows = rows };
+}
+
 pub fn fileTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !SessionTree {
     const raw = try Session.readBytes(gpa, io, path);
     defer gpa.free(raw);
@@ -1713,6 +1787,7 @@ const Inspection = struct {
     usage: ?*accounting.File = null,
     groups: ?*accounting.Builder = null,
     leaf: ?[]const u8 = null,
+    structure_kinds: ?*std.ArrayList(ArchiveEntryStructure.Kind) = null,
     archive_evidence: ?*accounting.ArchiveEvidenceBuilder = null,
 };
 
@@ -1793,6 +1868,8 @@ fn inspect(arena: std.mem.Allocator, raw: []const u8, options: Inspection) ![]co
         }
         try ids.put(arena, id, nodes.items.len);
         try nodes.append(arena, .{ .entryId = id, .active = false, .leaf = true });
+        if (options.structure_kinds) |out|
+            try out.append(arena, std.meta.stringToEnum(ArchiveEntryStructure.Kind, kind) orelse .other);
     }
     if (!header) return error.InvalidSession;
     if (nodes.items.len == 0) {

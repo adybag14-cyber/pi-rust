@@ -509,6 +509,61 @@ pub const Inbox = struct {
         return drafts;
     }
 
+    fn copyPlainDrafts(allocator: Allocator, pending: []const Pending) ![]const []const u8 {
+        var plain_count: usize = 0;
+        for (pending) |item| {
+            if (item.images.len == 0) plain_count += 1;
+        }
+        if (plain_count == 0) return &.{};
+        const result = try allocator.alloc([]const u8, plain_count);
+        errdefer allocator.free(result);
+        var copied: usize = 0;
+        errdefer {
+            for (result[0..copied]) |text| allocator.free(text);
+        }
+        for (pending) |item| {
+            if (item.images.len != 0) continue;
+            result[copied] = try allocator.dupe(u8, item.text);
+            copied += 1;
+        }
+        return result;
+    }
+
+    /// Copy both lanes before taking any pending plaintext draft. Claimed
+    /// batches and drafts carrying attachments are not part of this take.
+    pub fn takeAllPlainDrafts(self: *Inbox, allocator: Allocator) !Snapshot {
+        self.mu.lockUncancelable(self.io);
+        defer self.unlockAndDeliverPendingText();
+        const steering = try copyPlainDrafts(allocator, self.steering.pending.items);
+        errdefer {
+            if (steering.len != 0) {
+                for (steering) |text| allocator.free(text);
+                allocator.free(steering);
+            }
+        }
+        const follow_up = try copyPlainDrafts(allocator, self.follow.pending.items);
+        const result: Snapshot = .{ .steering = steering, .followUp = follow_up };
+        if (steering.len == 0 and follow_up.len == 0) return result;
+
+        for ([_]*List{ &self.steering.pending, &self.follow.pending }, [_][]const []const u8{ steering, follow_up }) |lane, copied| {
+            if (copied.len == 0) continue;
+            var retained: usize = 0;
+            for (lane.items) |item| {
+                if (item.images.len != 0) {
+                    lane.items[retained] = item;
+                    retained += 1;
+                } else {
+                    self.bytes -= item.text.len;
+                    item.deinit(self.gpa);
+                }
+            }
+            lane.shrinkRetainingCapacity(retained);
+        }
+        self.revision +|= 1;
+        self.markPendingTextChangedLocked();
+        return result;
+    }
+
     /// Copy a coherent text-only view if the queue has changed. This never
     /// serializes images, and the caller does I/O after the queue lock is free.
     pub fn snapshotSince(self: *Inbox, arena: Allocator, revision: u64) !?VersionedSnapshot {
