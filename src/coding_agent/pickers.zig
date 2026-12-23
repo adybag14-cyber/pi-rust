@@ -846,11 +846,13 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     }
 
     if (eq(menu, "/theme")) {
-        const themes = &(ctx.themes orelse return .skip).registry;
+        const palette_state = ctx.themes orelse return .skip;
+        const themes = &palette_state.registry;
         const labels = try a.alloc([]const u8, themes.items.items.len);
         for (themes.items.items, labels) |item, *label| label.* = item.name;
         const selected = try selectFlat(ctx, reader, "Select theme", labels, themes.active) orelse return .handled;
         try themes.select(labels[selected]);
+        palette_state.cli_selection = null;
         render.setPalette(themes.get());
         try render.printLine(ctx.io, try std.fmt.allocPrint(a, "Theme: {s}", .{themes.get().name}));
         return .handled;

@@ -437,9 +437,11 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "theme")) {
-        const themes = &(ctx.themes orelse return error.NoThemeRegistry).registry;
+        const palette_state = ctx.themes orelse return error.NoThemeRegistry;
+        const themes = &palette_state.registry;
         if (arg.len != 0) {
             try themes.select(arg);
+            palette_state.cli_selection = null;
             tui_render.setPalette(themes.get());
         }
         for (themes.items.items, 0..) |item, i| {

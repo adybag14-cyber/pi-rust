@@ -209,3 +209,13 @@ With these two earned grade changes, the cumulative overlay folds to **182 Verif
 - **Unchanged effective name:** both aliases and the normalized-equivalent input keep the existing native bytes unchanged. [Pinned Pi](https://github.com/earendil-works/pi/blob/23b38e60d3506a7fefc2b31db65e680f4d7a8350/packages/coding-agent/src/main.ts#L777-L784) still appends a metadata event for an identical effective title. This is a raw-event difference, not a difference in the stored or displayed title, selector result, or changed-title overwrite. This grade does not cover RPC, interactive `/name`, cross-project picker or selection authority, or the upstream in-place archive format.
 
 The overlay now contains 287 evidence entries across the 771 frozen acceptance rows: **183 Verified, 343 Partial, 231 Missing, and 14 Not applicable**. Only CLI-012 changes grade.
+
+### 23 December: CFG-017 initial fullscreen tree filter
+
+**CFG-017 moves from Partial to Verified** for the original [documented treeFilterMode setting](https://github.com/earendil-works/pi/blob/23b38e60d3506a7fefc2b31db65e680f4d7a8350/packages/coding-agent/docs/settings.md#L38). [#287](https://github.com/adybag14-cyber/pi-rust/pull/287) implemented the original behavior. The named tests passed on the independent [#287 main run](https://github.com/adybag14-cyber/pi-rust/actions/runs/51319119394) and again on the [exact merged main](https://github.com/adybag14-cyber/pi-rust/commit/111b68a5b8fa835eb80cdc444e847c7c425ccf64) after [#292](https://github.com/adybag14-cyber/pi-rust/pull/292) in the [independent Windows/Ubuntu workflow](https://github.com/adybag14-cyber/pi-rust/actions/runs/51386724743). [Native Nix](https://github.com/adybag14-cyber/pi-rust/actions/runs/51386724864/job/158770380349) proves source and installed-profile behavior, not another terminal pass.
+
+- **Initial selection filter:** the configured labeled-only picker starts labeled. An omitted setting starts in the native default view, distinct from explicit all. Existing filter keys stay scoped to that tree view.
+- **Supported values and rollback:** the exact named Settings test checks supported values, trusted-project precedence and last-good rollback. Ubuntu genuinely reloads the committed owner view without selecting a branch. Windows reports a typed skip for that POSIX case, not an owner-reload pass.
+- **Scope:** this grade is for the initial filter setting. The broader branch chooser, text-summary fallback and any Windows POSIX-equivalent owner reload remain outside this claim. CFG-016 stays Partial.
+
+The overlay now contains 288 evidence entries across the same 771 frozen acceptance rows: **184 Verified, 342 Partial, 231 Missing, and 14 Not applicable**. Only CFG-017 changes grade.

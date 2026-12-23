@@ -1214,7 +1214,7 @@ fn start(init: std.process.Init) !void {
     });
     defer themes.deinit();
     if (cli.use_theme) |name| {
-        try themes.registry.select(name);
+        try themes.selectExplicitCli(name);
     } else if (settings.theme) |name| {
         // A title can select built-in or explicitly loaded palettes without
         // bringing any disabled discovery back into scope.
