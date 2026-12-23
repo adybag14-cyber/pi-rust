@@ -25,6 +25,7 @@ pub const cases = .{
     .{ "test_scripted_batch_is_validated_entirely_before_first_write", preflight },
     .{ "test_offline_script_checks_denied_tool_status_and_roles", scriptExpect },
     .{ "test_typed_json_lifecycle_and_streamed_message", lifecycle },
+    .{ "test_pi_json_header_keeps_lifecycle_when_legacy_timestamp_is_unusable", legacyJsonHeaderTimestamp },
     .{ "test_pi_json_settles_each_started_prompt_after_its_agent_end", jsonSettled },
     .{ "test_pi_json_settles_a_started_failure_but_never_a_rejected_prompt", jsonSettledFailure },
     .{ "test_pi_wire_final_failure_reports_no_retry_in_rpc_and_json", finalFailureRetryShape },
@@ -326,6 +327,61 @@ fn lifecycle(ctx: *Case) !void {
     try expect((try ctx.pick(rows, "type", "response")).len == 0);
     try expect(!(try ctx.exists("sessions")));
     _ = try ctx.pi(&.{ "--event-format", "pi", "hello" }, .{ .success = false });
+}
+
+fn legacyJsonHeaderTimestamp(ctx: *Case) !void {
+    const archive = "owned-json-header-timestamp.jsonl";
+    const header = "{\"type\":\"header\",\"id\":\"fixture-json-timestamp\",\"cwd\":\".\",\"tipId\":\"retained\"}\n";
+    const first = "{\"type\":\"message\",\"id\":\"retained\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional prior question\"";
+    try ctx.answersValue(.{.{ .chunks = .{ "fictional ", "final reply" } }});
+    const Sample = struct { suffix: []const u8, recorded: ?i64 = null };
+    for ([_]Sample{
+        .{ .suffix = ",\"timestamp\":123", .recorded = 123 },
+        .{ .suffix = "" },
+        .{ .suffix = ",\"timestamp\":-1" },
+        .{ .suffix = ",\"timestamp\":253402300800000" },
+    }) |sample| {
+        const original = try std.mem.concat(ctx.a, u8, &.{ header, first, sample.suffix, "}\n" });
+        try ctx.write(archive, original);
+        const result = try ctx.pi(&.{
+            "--mode",
+            "json",
+            "--event-format",
+            "pi",
+            "--stream",
+            "--no-session",
+            "--no-tools",
+            "--no-mcp",
+            "--session",
+            archive,
+            "-p",
+            "fictional next question",
+        }, .{});
+        try eql("", result.stderr);
+        const rows = try ctx.jsonLines(result.stdout);
+        try expect(rows.len >= 4);
+        for ([_][]const u8{ "session", "agent_start", "turn_start" }, rows[0..3]) |tag, row| try eql(tag, try text(row, "type"));
+        try expectEq(@as(i64, 3), try num(rows[0], "version"));
+        try eql("fixture-json-timestamp", try text(rows[0], "id"));
+        const stamp = try epochMillis(try text(rows[0], "timestamp"));
+        if (sample.recorded) |ms| {
+            try expectEq(ms, stamp);
+        } else {
+            try expect(stamp > 0);
+        }
+        const end = try index(rows, 3, "turn_end");
+        try expect((try index(rows, 3, "message_update")) < end);
+        try expect(end < rows.len - 1);
+        const final = rows[rows.len - 1];
+        try eql("agent_end", try text(final, "type"));
+        const messages = try field(final, "messages");
+        try expect(messages == .array and messages.array.items.len > 0);
+        try eql("fictional final reply", try firstText(messages.array.items[messages.array.items.len - 1]));
+        for ([_][]const u8{ "session", "agent_start", "agent_end" }) |tag| try expectEq(@as(usize, 1), (try ctx.pick(rows, "type", tag)).len);
+        for ([_][]const u8{ "error", "response", "tool_execution_start" }) |tag| try expectEq(@as(usize, 0), (try ctx.pick(rows, "type", tag)).len);
+        try eql(original, try ctx.read(archive));
+        try expectEq(@as(usize, 0), (try ctx.sessionFiles()).len);
+    }
 }
 
 fn expectSettled(row: Json) !void {

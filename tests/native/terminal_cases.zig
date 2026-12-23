@@ -20,6 +20,7 @@ pub const cases = .{
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_posix_inline_collected_markdown_indent_uses_startup_profile", inlineCollectedMarkdownIndent },
+    .{ "test_posix_inline_streamed_markdown_indent_uses_startup_profile", inlineStreamedMarkdownIndent },
     .{ "test_local_fullscreen_markdown_code_indent_reloads_for_later_collected_replies", reloadMarkdownCodeIndent },
     .{ "test_posix_streamed_markdown_indent_follows_mermaid_and_keeps_redirected_bytes", streamedMarkdownIndent },
     .{ "test_explicit_native_mermaid_final_changes_only_supported_collected_terminal_fences", mermaidFinal },
@@ -4361,6 +4362,55 @@ fn reloadMarkdownCodeIndent(ctx: *Case) !void {
     try Case.absent(plain.stdout, "\x1b[?1049h");
     try std.testing.expectEqualStrings(changed, try ctx.read(profile));
     try std.testing.expectEqualStrings("{}", try ctx.read(project));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn inlineStreamedMarkdownIndent(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const profile = "agent/settings.json";
+    const indent = "|inline-stream| ";
+    const configured = "{\"markdown\":{\"codeBlockIndent\":\"" ++ indent ++ "\"}}";
+    const before = "cfg50 regular stream prose before";
+    const first_start = "cfg50 regular stream ";
+    const first = first_start ++ "first body";
+    const second = "cfg50 regular stream second body";
+    const after = "cfg50 regular stream prose complete";
+    const pair = "\x60\x60";
+    const wide = pair ++ pair;
+    const short = pair ++ "\x60";
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, configured);
+    try ctx.answersValue(.{.{
+        .chunks = &.{
+            before ++ "\n" ++ pair,
+            pair ++ "zig\n" ++ first_start,
+            "first body\n" ++ pair,
+            "\x60\n" ++ second ++ "\n" ++ pair,
+            pair ++ "\n" ++ after,
+        },
+        .expect = .{ .streaming = true },
+    }});
+
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        // Regular is the final mode flag, overriding the stock fullscreen default.
+        .flags = &.{ "--stream", "--no-tools", "--tui-mode", "regular" },
+        .stages = &.{
+            .{ .wait_for = .{ .saw = "> " }, .keys = "show regular streamed indentation\n" },
+            .{ .wait_for = .{ .saw = after }, .keys = "/quit\n" },
+        },
+    }));
+
+    const lf = before ++ "\n" ++ wide ++ "zig\n" ++ indent ++ first ++ "\n" ++ indent ++ short ++
+        "\n" ++ indent ++ second ++ "\n" ++ wide ++ "\n" ++ after;
+    const crlf = before ++ "\r\n" ++ wide ++ "zig\r\n" ++ indent ++ first ++ "\r\n" ++ indent ++ short ++
+        "\r\n" ++ indent ++ second ++ "\r\n" ++ wide ++ "\r\n" ++ after;
+    try std.testing.expect(std.mem.indexOf(u8, output, lf) != null or std.mem.indexOf(u8, output, crlf) != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, indent));
+    try Case.absent(output, "session entries");
+    try Case.absent(output, "\x1b[?1049h");
+    try std.testing.expectEqualStrings(configured, try ctx.read(profile));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 

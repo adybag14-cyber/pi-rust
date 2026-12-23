@@ -51,6 +51,10 @@ pub fn projectTree(gpa: Allocator, raw: []const u8) !Session {
     return convert(gpa, raw, null, true, null);
 }
 
+pub fn projectTreeForInspection(gpa: Allocator, raw: []const u8) !Session {
+    return convertWithTreeUse(gpa, raw, null, true, null, .inspection);
+}
+
 /// Source-to-message provenance for a single Pi context. Source ordinals
 /// count records after the header, not physical lines. Entries do not retain
 /// payloads, unprojected siblings, old replacements or hidden reasoning.
@@ -159,7 +163,13 @@ fn record(context: *Context, session: *const Session, branch: []const Row, start
     context.entries = entries[0..retained];
 }
 
+const TreeUse = enum { ordinary, inspection };
+
 fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, context: ?*Context) !Session {
+    return convertWithTreeUse(gpa, raw, leaf, tree, context, .ordinary);
+}
+
+fn convertWithTreeUse(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, context: ?*Context, tree_use: TreeUse) !Session {
     var temp = std.heap.ArenaAllocator.init(gpa);
     defer temp.deinit();
     const arena = temp.allocator();
@@ -352,8 +362,15 @@ fn convert(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: bool, conte
         try applyProjectedLabel(&session, row.id, labels.get(row.id));
     }
     if (tree and session.entries.items.len != 0) {
-        const active = retained[retained.len - 1] orelse return error.NoActiveMessage;
-        try session.setTip(active);
+        if (retained[retained.len - 1]) |active| {
+            try session.setTip(active);
+        } else {
+            if (tree_use != .inspection) return error.NoActiveMessage;
+            // The latest raw root emitted no message. Keep its empty
+            // selection rather than promoting an earlier stored sibling.
+            if (session.tip_id) |tip| gpa.free(tip);
+            session.tip_id = null;
+        }
     }
     if (context) |dest| {
         try record(dest, &session, branch.items, start, last_compaction, &edits, &index);
@@ -400,8 +417,8 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
     if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
     var text: std.Io.Writer.Allocating = .init(arena);
     var calls: std.Io.Writer.Allocating = .init(arena);
-    // Keep the historical presentation (including its image placeholder) separate
-    // from actual assistant text for RPC. Most entries need no second buffer.
+    // Keep the historical display separate from authored RPC text. The
+    // existing sidecar is used only for assistant text and user fork rows.
     var rpc_text: ?std.Io.Writer.Allocating = null;
     if (content == .string) {
         try text.writer.writeAll(content.string);
@@ -413,7 +430,7 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
                 try text.writer.writeAll(body);
                 if (rpc_text) |*actual| try actual.writer.writeAll(body);
             } else if (eq(kind, "image")) {
-                if (assistant and rpc_text == null) {
+                if ((assistant or eq(role, "user")) and rpc_text == null) {
                     rpc_text = .init(arena);
                     try rpc_text.?.writer.writeAll(text.written());
                 }

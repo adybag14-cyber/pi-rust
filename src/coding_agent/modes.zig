@@ -62,8 +62,39 @@ const CollectedEmitter = struct {
 
 const collected_line_feeds = "\n" ** 128;
 
+fn writeGoogleCollectedText(output: anytype, text: []const u8, view: openai_impl.CliSettledReceipt.Layout.Google) !void {
+    const limit = openai_impl.CliSettledReceipt.Layout.Google.max_bytes;
+    if (view.count == 0 or view.count > view.pieces.len or text.len > limit) return output.line(text);
+    var visible: [limit]u8 = undefined;
+    var used: usize = 0;
+    defer @memset(visible[0..used], 0);
+    var flat_end: usize = 0;
+
+    for (view.pieces[0..view.count], 0..) |piece, i| {
+        const start: usize = piece.start;
+        const len: usize = piece.len;
+        const synthetic_lf = flat_end != 0 and len != 0;
+        if (synthetic_lf and (flat_end >= text.len or text[flat_end] != '\n')) return output.line(text);
+        if (start != flat_end + @as(usize, @intFromBool(synthetic_lf)) or start > text.len or
+            len > text.len - start or (i == 0 and !piece.new_block)) return output.line(text);
+        if (i != 0 and piece.new_block) {
+            if (used == limit) return output.line(text);
+            visible[used] = '\n';
+            used += 1;
+        }
+        if (len > limit - used) return output.line(text);
+        @memcpy(visible[used .. used + len], text[start .. start + len]);
+        used += len;
+        flat_end = start + len;
+    }
+    if (flat_end != text.len) return output.line(text);
+    // Sanitize once so an authored CR/LF can span two adjacent pieces.
+    return output.line(visible[0..used]);
+}
+
 fn writeCollectedText(output: anytype, text: []const u8, layout: ?openai_impl.CliSettledReceipt.Layout) !void {
     const authored = layout orelse return output.line(text);
+    if (authored.google) |view| return writeGoogleCollectedText(output, text, view);
     if (authored.count > authored.gaps.len or
         authored.leading > collected_line_feeds.len or authored.trailing > collected_line_feeds.len) return output.line(text);
     const gaps = authored.gaps[0..authored.count];
@@ -114,10 +145,35 @@ fn renderFinalCollected(
     receipt: *openai_impl.CliSettledReceipt,
     output: anytype,
 ) !void {
+    return renderFinalCollectedWithCutoff(gpa, io, cwd, client, store, prompt, config, receipt, null, output);
+}
+
+fn renderFinalCollectedWithCutoff(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: *agent_loop.AgentConfig,
+    receipt: *openai_impl.CliSettledReceipt,
+    cutoff: ?*openai_impl.CliResponsesCutoff,
+    output: anytype,
+) !void {
     defer receipt.clear();
+    if (cutoff) |bound| bound.reset();
+    defer if (cutoff) |bound| bound.reset();
     std.debug.assert(!config.stream and !config.verbose);
     var emitter = CollectedEmitter{ .printer = .{ .io = io }, .receipt = receipt };
-    var result = try runVisible(gpa, io, cwd, client, store, prompt, config.*, &emitter);
+    var result = runVisible(gpa, io, cwd, client, store, prompt, config.*, &emitter) catch |err| {
+        if (err == error.OutputTruncated and emitter.delivery.err == null) {
+            if (cutoff) |bound| {
+                const prefix = bound.take();
+                if (prefix.len != 0) output.line(prefix) catch {};
+            }
+        }
+        return err;
+    };
     defer result.deinit(gpa);
     config.max_turns -|= result.turns;
     if (result.hit_turn_limit) return error.TurnLimit;
@@ -174,6 +230,26 @@ pub fn printFinalCollectedChat(
     return renderOwnedFinalCollected(gpa, io, cwd, client, .{ .chat = source }, store, prompt, config, CollectedConsole{ .io = io });
 }
 
+pub fn printFinalCollectedResponsesCutoff(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    source: *openai_impl.OpenAIClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: *agent_loop.AgentConfig,
+    requested_tokens: usize,
+) !void {
+    var bytes: [openai_impl.CliResponsesCutoff.max_collected_bytes]u8 = undefined;
+    defer @memset(bytes[0..], 0);
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var cutoff = openai_impl.CliResponsesCutoff{ .requested_tokens = requested_tokens, .buffer = &bytes };
+    var captured = openai_impl.CliCollectedClient{ .source = source, .receipt = &receipt, .responses_cutoff = &cutoff };
+    const admitted = captured.client(client) orelse return error.ExpectedChatOutputCutoff;
+    return renderFinalCollectedWithCutoff(gpa, io, cwd, admitted, store, prompt, config, &receipt, &cutoff, CollectedConsole{ .io = io });
+}
+
 /// Use the same selected-client writer for existing collected Messages text.
 /// The candidate is not returned and cannot outlive this one print call.
 pub fn printFinalCollectedMessages(
@@ -189,6 +265,27 @@ pub fn printFinalCollectedMessages(
     return renderOwnedFinalCollected(gpa, io, cwd, client, .{ .messages = source }, store, prompt, config, CollectedConsole{ .io = io });
 }
 
+pub fn printFinalCollectedMessagesCutoff(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    source: *@import("../ai/root.zig").anthropic.AnthropicClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: *agent_loop.AgentConfig,
+    requested_tokens: usize,
+) !void {
+    if (config.stream or config.verbose) return error.ExpectedChatOutputCutoff;
+    var bytes: [openai_impl.CliCollectedOutputLimit.max_collected_bytes]u8 = undefined;
+    defer @memset(bytes[0..], 0);
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var cutoff = openai_impl.CliCollectedOutputLimit{ .requested_tokens = requested_tokens, .buffer = &bytes };
+    var captured = anthropic_impl.CollectedClient{ .source = source, .receipt = &receipt, .cutoff = &cutoff };
+    const admitted = captured.client(client) orelse return error.ExpectedChatOutputCutoff;
+    return renderFinalCollectedWithCutoff(gpa, io, cwd, admitted, store, prompt, config, &receipt, &cutoff, CollectedConsole{ .io = io });
+}
+
 /// Use the existing final collected writer for the selected Google client.
 pub fn printFinalCollectedGoogle(
     gpa: std.mem.Allocator,
@@ -201,6 +298,27 @@ pub fn printFinalCollectedGoogle(
     config: *agent_loop.AgentConfig,
 ) !void {
     return renderOwnedFinalCollected(gpa, io, cwd, client, .{ .google = source }, store, prompt, config, CollectedConsole{ .io = io });
+}
+
+pub fn printFinalCollectedGoogleCutoff(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: @import("../ai/root.zig").ModelClient,
+    source: *@import("../ai/root.zig").google.GoogleClient,
+    store: *@import("../agent/session.zig").Store,
+    prompt: []const u8,
+    config: *agent_loop.AgentConfig,
+    requested_tokens: usize,
+) !void {
+    if (config.stream or config.verbose) return error.ExpectedChatOutputCutoff;
+    var bytes: [openai_impl.CliCollectedOutputLimit.max_collected_bytes]u8 = undefined;
+    defer @memset(bytes[0..], 0);
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var cutoff = openai_impl.CliCollectedOutputLimit{ .requested_tokens = requested_tokens, .buffer = &bytes };
+    var captured = google_impl.CollectedClient{ .source = source, .receipt = &receipt, .cutoff = &cutoff };
+    const admitted = captured.client(client) orelse return error.ExpectedChatOutputCutoff;
+    return renderFinalCollectedWithCutoff(gpa, io, cwd, admitted, store, prompt, config, &receipt, &cutoff, CollectedConsole{ .io = io });
 }
 
 const Delivery = struct {
@@ -961,7 +1079,7 @@ test "ordinary collected Google preserves authored final blanks and keeps hidden
     var script = Script{ .receipt = &receipt, .frames = &.{ tool, settled } };
     try renderFinalCollected(a, t.io, ".", script.client(), &store, "fictional complete prompt", &config, &receipt, writer);
     try t.expectEqual(@as(usize, 2), script.index);
-    try t.expectEqualStrings("\nalpha\n\nβ\n\n", out.written());
+    try t.expectEqualStrings("alpha\nβ\n", out.written());
     const history = store.session.entries.items;
     try t.expectEqual(@as(usize, 4), history.len);
     try t.expectEqualStrings("fictional earlier text", history[1].content);
@@ -997,6 +1115,112 @@ test "ordinary collected Google preserves authored final blanks and keeps hidden
     try t.expectError(error.Aborted, renderFinalCollected(a, t.io, ".", stopped.client(), &store, "fictional stopped before request", &config, &receipt, writer));
     try t.expectEqual(@as(usize, 0), stopped.index);
     try t.expectEqual(before_abort, out.written().len);
+}
+
+test "ordinary collected Google groups settled visible pieces only across real thought boundaries" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+
+    const Script = struct {
+        receipt: *openai_impl.CliSettledReceipt,
+        frame: []const u8,
+        entered: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered += 1;
+            try t.expectEqualStrings("[]", tools_json);
+            return google_impl.parseForModel(gpa, self.frame, "gemini-3-fictional", messages.len, self.receipt);
+        }
+    };
+
+    const Capture = struct {
+        writer: *Io.Writer,
+        lines: *usize,
+
+        fn text(_: @This(), _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            self.lines.* += 1;
+            try tui_render.safeText(self.writer, bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(_: @This(), _: usize) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    const adjacent =
+        \\{"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":""},{"text":"one"},{"text":""},{"text":"two","thoughtSignature":"fictional-opaque"}]}}]}
+    ;
+    const separated =
+        \\{"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"alpha\r"},{"text":"\nβ","thoughtSignature":"fictional-signed-visible"},{"text":""},{"thought":true,"text":"fictional hidden first"},{"text":""},{"thought":true,"text":"fictional hidden second"},{"text":"end"}]}}]}
+    ;
+    const ambiguous =
+        \\{"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"left"},{"text":"right","thoughtSignature":{"malformed":true}}]}}]}
+    ;
+    const above_piece_bound = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[" ++
+        "{\"text\":\"x\"}," ** 64 ++ "{\"text\":\"y\"}]}}]}";
+
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var store: Store = .{ .session = try Session.init(a, "fictional-google-assembled-groups", "."), .dir = "." };
+    defer store.deinit();
+    var config: agent_loop.AgentConfig = .{
+        .api = "google-generative-ai",
+        .model = "gemini-3-fictional",
+        .provider = "google",
+        .tool_filter = .{ .no_tools = true },
+        .max_turns = 8,
+    };
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var lines: usize = 0;
+    const writer = Capture{ .writer = &out.writer, .lines = &lines };
+
+    for ([_]struct { frame: []const u8, old_flat: []const u8, visible: []const u8 }{
+        .{ .frame = adjacent, .old_flat = "one\ntwo", .visible = "onetwo\n" },
+        .{ .frame = separated, .old_flat = "alpha\r\n\nβ\nend", .visible = "alpha\nβ\n\nend\n" },
+        .{ .frame = ambiguous, .old_flat = "left\nright", .visible = "left\nright\n" },
+        .{ .frame = above_piece_bound, .old_flat = "x\n" ** 64 ++ "y", .visible = "x\n" ** 64 ++ "y\n" },
+    }) |case| {
+        var legacy = try ai.google.parseGoogleResponse(a, case.frame);
+        defer legacy.deinit(a);
+        try t.expectEqualStrings(case.old_flat, legacy.content);
+        try t.expect(legacy.continuation == null and legacy.tool_calls.len == 0);
+        const before_text = out.written().len;
+        const before_lines = lines;
+        const before_entries = store.session.entries.items.len;
+        var run = Script{ .receipt = &receipt, .frame = case.frame };
+        try renderFinalCollected(a, t.io, ".", run.client(), &store, "fictional grouped output", &config, &receipt, writer);
+        try t.expectEqual(@as(usize, 1), run.entered);
+        try t.expectEqual(before_lines + 1, lines);
+        try t.expectEqualStrings(case.visible, out.written()[before_text..]);
+        const entries = store.session.entries.items;
+        try t.expectEqual(before_entries + 2, entries.len);
+        try t.expectEqualStrings(case.old_flat, entries[entries.len - 1].content);
+        try t.expect(entries[entries.len - 1].continuation == null and store.path == null);
+        try t.expect(receipt.candidate == null and receipt.terminal == null);
+    }
+
+    // A bad later span must not publish a partially assembled result.
+    var broken: openai_impl.CliSettledReceipt.Layout.Google = .{};
+    try t.expect(broken.add(0, 4, true));
+    try t.expect(broken.add(4, 5, false));
+    broken.pieces[1].start = 4;
+    const start = out.written().len;
+    const before_lines = lines;
+    try writeCollectedText(writer, "left\nright", .{ .google = broken });
+    try t.expectEqual(before_lines + 1, lines);
+    try t.expectEqualStrings("left\nright\n", out.written()[start..]);
 }
 
 test "ordinary collected fixed provider owners keep a different admitted client on flat output" {
@@ -1063,6 +1287,250 @@ test "ordinary collected fixed provider owners keep a different admitted client 
         try t.expectEqual(@as(usize, 2), store.session.entries.items.len);
         try t.expectEqualStrings("admitted offline answer", store.session.entries.items[1].content);
     }
+}
+
+test "ordinary collected built-in xAI uses settled message groups without accepting a cutoff" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+
+    const Script = struct {
+        owner: *const ai.openai.OpenAIClient,
+        receipt: *openai_impl.CliSettledReceipt,
+        frame: []const u8,
+        entered: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, _: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered += 1;
+            try t.expectEqualStrings("[]", tools_json);
+            return openai_impl.parseCliCollectedResponses(self.owner, gpa, self.frame, self.receipt);
+        }
+    };
+    const Capture = struct {
+        writer: *Io.Writer,
+        line_count: *usize,
+
+        fn text(_: @This(), _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            self.line_count.* += 1;
+            try tui_render.safeText(self.writer, bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(_: @This(), _: usize) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const settled =
+        \\{"status":"completed","output":[{"type":"message","id":"msg-fictional-xai","role":"assistant","status":"completed","content":[{"type":"output_text","text":"grok ","logprobs":null,"annotations":[]},{"type":"output_text","text":"reply","logprobs":null,"annotations":[]}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"fictional private text"}]},{"type":"message","role":"assistant","status":"completed","content":[]},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"last","logprobs":[],"annotations":[]}]}]}
+    ;
+    const incomplete =
+        \\{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"fictional private cutoff","annotations":[]}]}],"usage":{"output_tokens":17}}
+    ;
+    const flat = "grok \nreply\nlast";
+    var legacy = try ai.responses.parseResponse(a, settled);
+    defer legacy.deinit(a);
+    try t.expectEqualStrings(flat, legacy.content);
+    try t.expect(legacy.continuation == null and legacy.tool_calls.len == 0);
+
+    var owner: ai.openai.OpenAIClient = .{
+        .gpa = a,
+        .io = Io.failing,
+        .api_key = "",
+        .base_url = ai.providers.defaultBaseUrl(.xai),
+        .model = "fictional-xai-responses",
+        .api = .responses,
+        .scoped_responses_text = true,
+        .max_output_tokens = 17,
+    };
+    var foreign = owner;
+    foreign.base_url = "https://example.invalid/v1";
+    var unscoped = owner;
+    unscoped.scoped_responses_text = false;
+    var forced = owner;
+    forced.prefer_native_responses_sse = true;
+    var original_openai = owner;
+    original_openai.base_url = ai.providers.defaultBaseUrl(.openai);
+    original_openai.scoped_responses_text = false;
+
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var owned = openai_impl.CliCollectedClient{ .source = &owner, .receipt = &receipt };
+    try t.expect(owned.client(owner.client()) != null);
+    try t.expect(owned.client(foreign.client()) == null);
+    var foreign_probe = openai_impl.CliCollectedClient{ .source = &foreign, .receipt = &receipt };
+    try t.expect(foreign_probe.client(foreign.client()) == null);
+    var forced_probe = openai_impl.CliCollectedClient{ .source = &forced, .receipt = &receipt };
+    try t.expect(forced_probe.client(forced.client()) == null);
+    var unscoped_probe = openai_impl.CliCollectedClient{ .source = &unscoped, .receipt = &receipt };
+    try t.expect(unscoped_probe.client(unscoped.client()) == null);
+
+    var bytes: [64]u8 = undefined;
+    var cutoff = openai_impl.CliResponsesCutoff{ .requested_tokens = 17, .buffer = &bytes };
+    owned.responses_cutoff = &cutoff;
+    try t.expect(owned.client(owner.client()) == null);
+    var old_cutoff_owner = openai_impl.CliCollectedClient{ .source = &original_openai, .receipt = &receipt, .responses_cutoff = &cutoff };
+    try t.expect(old_cutoff_owner.client(original_openai.client()) != null);
+    try t.expectError(error.OutputTruncated, openai_impl.parseCapturedCliResponses(&owner, a, incomplete, &receipt, &cutoff, 17));
+    try t.expect(cutoff.take().len == 0 and receipt.candidate == null);
+
+    var store: Store = .{ .session = try Session.init(a, "fictional-xai-groups", "."), .dir = "." };
+    defer store.deinit();
+    var config: agent_loop.AgentConfig = .{
+        .api = "openai-responses",
+        .model = "fictional-xai-responses",
+        .provider = "xai",
+        .tool_filter = .{ .no_tools = true },
+        .max_turns = 8,
+    };
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var lines: usize = 0;
+    const writer = Capture{ .writer = &out.writer, .line_count = &lines };
+
+    for ([_]struct { owner: *const ai.openai.OpenAIClient, visible: []const u8 }{
+        .{ .owner = &owner, .visible = "grok reply\n\nlast\n" },
+        .{ .owner = &foreign, .visible = flat ++ "\n" },
+        .{ .owner = &forced, .visible = flat ++ "\n" },
+        .{ .owner = &unscoped, .visible = flat ++ "\n" },
+        .{ .owner = &original_openai, .visible = flat ++ "\n" },
+    }) |case| {
+        const before_text = out.written().len;
+        const before_lines = lines;
+        const before_entries = store.session.entries.items.len;
+        var script = Script{ .owner = case.owner, .receipt = &receipt, .frame = settled };
+        try renderFinalCollected(a, t.io, ".", script.client(), &store, "fictional xAI completed message items", &config, &receipt, writer);
+        try t.expectEqual(@as(usize, 1), script.entered);
+        try t.expectEqual(before_lines + 1, lines);
+        try t.expectEqualStrings(case.visible, out.written()[before_text..]);
+        const entries = store.session.entries.items;
+        try t.expectEqual(before_entries + 2, entries.len);
+        try t.expectEqualStrings(flat, entries[entries.len - 1].content);
+        try t.expect(entries[entries.len - 1].continuation == null and store.path == null);
+        try t.expect(receipt.candidate == null and receipt.terminal == null);
+    }
+}
+
+test "ordinary collected Responses prints one block per completed assistant message item" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+
+    const Script = struct {
+        owner: *const ai.openai.OpenAIClient,
+        receipt: *openai_impl.CliSettledReceipt,
+        frame: []const u8,
+        entered: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, _: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered += 1;
+            try t.expectEqualStrings("[]", tools_json);
+            return openai_impl.parseCliCollectedResponses(self.owner, gpa, self.frame, self.receipt);
+        }
+    };
+
+    const Capture = struct {
+        writer: *Io.Writer,
+        lines: *usize,
+
+        fn text(_: @This(), _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            self.lines.* += 1;
+            try tui_render.safeText(self.writer, bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(_: @This(), _: usize) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    const ordinary =
+        \\{"status":"completed","output":[{"type":"message","id":"fictional-first","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":""},{"type":"output_text","text":"b"}]},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"c"}]}]}
+    ;
+    const separated =
+        \\{"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":""},{"type":"output_text","text":"first\r"},{"type":"output_text","text":"\njoin","annotations":[]},{"type":"output_text","text":""}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"fictional hidden"}]},{"type":"message","role":"assistant","status":"completed","content":[]},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":""},{"type":"output_text","text":""}]},{"type":"message","id":"fictional-last","phase":"final_answer","role":"assistant","status":"completed","content":[{"type":"output_text","text":"last"},{"type":"output_text","text":""}]}]}
+    ;
+    const ambiguous =
+        \\{"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"left"},{"type":"output_text","text":"right","annotations":{"fictional":"unknown shape"}}]}]}
+    ;
+    const entirely_empty =
+        \\{"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[]},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":""}]}]}
+    ;
+    var owner: ai.openai.OpenAIClient = .{
+        .gpa = a,
+        .io = Io.failing,
+        .api_key = "",
+        .base_url = ai.providers.defaultBaseUrl(.openai),
+        .model = "fictional-responses-groups",
+        .api = .responses,
+    };
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var store: Store = .{ .session = try Session.init(a, "fictional-responses-message-groups", "."), .dir = "." };
+    defer store.deinit();
+    var config: agent_loop.AgentConfig = .{
+        .api = "openai-responses",
+        .model = "fictional-responses-groups",
+        .provider = "openai",
+        .tool_filter = .{ .no_tools = true },
+        .max_turns = 8,
+    };
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var lines: usize = 0;
+    const writer = Capture{ .writer = &out.writer, .lines = &lines };
+
+    for ([_]struct { frame: []const u8, flat: []const u8, visible: []const u8 }{
+        .{ .frame = ordinary, .flat = "a\nb\nc", .visible = "ab\nc\n" },
+        .{ .frame = separated, .flat = "first\r\n\njoin\nlast", .visible = "first\njoin\n\n\nlast\n" },
+        .{ .frame = ambiguous, .flat = "left\nright", .visible = "left\nright\n" },
+    }) |case| {
+        var legacy = try ai.responses.parseResponse(a, case.frame);
+        defer legacy.deinit(a);
+        try t.expectEqualStrings(case.flat, legacy.content);
+        try t.expect(legacy.continuation == null and legacy.tool_calls.len == 0);
+        const before_text = out.written().len;
+        const before_lines = lines;
+        const before_entries = store.session.entries.items.len;
+        var script = Script{ .owner = &owner, .receipt = &receipt, .frame = case.frame };
+        try renderFinalCollected(a, t.io, ".", script.client(), &store, "fictional completed message items", &config, &receipt, writer);
+        try t.expectEqual(@as(usize, 1), script.entered);
+        try t.expectEqual(before_lines + 1, lines);
+        try t.expectEqualStrings(case.visible, out.written()[before_text..]);
+        const entries = store.session.entries.items;
+        try t.expectEqual(before_entries + 2, entries.len);
+        try t.expectEqualStrings(case.flat, entries[entries.len - 1].content);
+        try t.expect(entries[entries.len - 1].continuation == null and store.path == null);
+        try t.expect(receipt.candidate == null and receipt.terminal == null);
+    }
+
+    const before_text = out.written().len;
+    const before_lines = lines;
+    const before_entries = store.session.entries.items.len;
+    var empty = Script{ .owner = &owner, .receipt = &receipt, .frame = entirely_empty };
+    try t.expectError(error.EmptyResponse, renderFinalCollected(a, t.io, ".", empty.client(), &store, "fictional empty message items", &config, &receipt, writer));
+    try t.expectEqual(@as(usize, 1), empty.entered);
+    try t.expectEqual(before_lines, lines);
+    try t.expectEqual(before_text, out.written().len);
+    try t.expectEqual(before_entries, store.session.entries.items.len);
+    try t.expect(receipt.candidate == null and receipt.terminal == null);
 }
 
 test "ordinary collected Responses preserves settled blanks only for the canonical non-SSE owner" {
@@ -1159,7 +1627,7 @@ test "ordinary collected Responses preserves settled blanks only for the canonic
     var script = Script{ .owner = &owner, .receipt = &receipt, .frames = &.{ tool, settled } };
     try renderFinalCollected(a, t.io, ".", script.client(), &store, "fictional settled prompt", &config, &receipt, writer);
     try t.expectEqual(@as(usize, 2), script.index);
-    try t.expectEqualStrings("\nalpha\n\nβ\n\n", out.written());
+    try t.expectEqualStrings("alpha\nβ\n", out.written());
     const entries = store.session.entries.items;
     try t.expectEqual(@as(usize, 4), entries.len);
     try t.expectEqualStrings("fictional earlier reply", entries[1].content);
@@ -1209,4 +1677,511 @@ test "ordinary collected Responses preserves settled blanks only for the canonic
         try t.expectEqual(stored_before, store.session.entries.items.len);
         try t.expect(receipt.candidate == null and receipt.terminal == null);
     }
+}
+
+test "collected Responses reports only a proven output limit without settling an assistant" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+    try t.expect(!@hasDecl(ai.openai, "CliResponsesCutoff"));
+    try t.expect(!@hasDecl(ai.responses, "outputLimitText"));
+
+    const Script = struct {
+        owner: *const ai.openai.OpenAIClient,
+        receipt: *openai_impl.CliSettledReceipt,
+        cutoff: *openai_impl.CliResponsesCutoff,
+        frame: []const u8,
+        effective_limit: ?usize = 17,
+        cancelled: bool = false,
+        entered: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, _: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered += 1;
+            try t.expectEqualStrings("[]", tools_json);
+            var result = openai_impl.parseCapturedCliResponses(self.owner, gpa, self.frame, self.receipt, self.cutoff, self.effective_limit) catch |err| {
+                if (self.cancelled and err == error.OutputTruncated) return error.Aborted;
+                return err;
+            };
+            result.deinit(gpa);
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    const Capture = struct {
+        writer: *Io.Writer,
+        fail: bool = false,
+
+        fn text(self: @This(), bytes: []const u8) !void {
+            try tui_render.safeText(self.writer, bytes);
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            if (self.fail) return error.AccessDenied;
+            try self.text(bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(self: @This(), count: usize) !void {
+            try self.writer.writeAll(collected_line_feeds[0..count]);
+        }
+    };
+
+    const header =
+        \\{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":
+    ;
+    const filtered_header =
+        \\{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":
+    ;
+    const visible =
+        \\{"type":"message","role":"assistant","status":"incomplete","phase":"final_answer","content":[{"type":"output_text","text":"partial\r\nβ","annotations":[],"logprobs":[]}]}
+    ;
+    const reasoning_item =
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"fictional private summary"}]}
+    ;
+    const refusal =
+        \\{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"refusal","refusal":"fictional refusal"}]}
+    ;
+    const commentary =
+        \\{"type":"message","role":"assistant","status":"incomplete","phase":"commentary","content":[{"type":"output_text","text":"fictional interim text"}]}
+    ;
+    const tool =
+        \\{"type":"function_call","status":"incomplete","call_id":"fictional-denied","name":"fictional-tool","arguments":"{}"}
+    ;
+    const usage = ",\"usage\":{\"output_tokens\":17}}";
+    const partial = header ++ "[" ++ reasoning_item ++ "," ++ visible ++ "]" ++ usage;
+
+    var owner: ai.openai.OpenAIClient = .{
+        .gpa = a,
+        .io = Io.failing,
+        .api_key = "",
+        .base_url = ai.providers.defaultBaseUrl(.openai),
+        .model = "fictional-responses-cutoff",
+        .api = .responses,
+        .max_output_tokens = 17,
+    };
+    var other = owner;
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    const raw_partial = "partial\r\nβ";
+    var bytes: [raw_partial.len]u8 = undefined;
+    var cutoff = openai_impl.CliResponsesCutoff{ .requested_tokens = 17, .buffer = &bytes };
+    var selected = openai_impl.CliCollectedClient{ .source = &owner, .receipt = &receipt, .responses_cutoff = &cutoff };
+    const guarded = selected.client(owner.client()) orelse return error.TestUnexpectedResult;
+    try t.expect(selected.client(other.client()) == null);
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &.{}, "[{}]"));
+    owner.max_output_tokens = 16;
+    try t.expect(selected.client(owner.client()) == null);
+    owner.max_output_tokens = 17;
+    owner.prefer_native_responses_sse = true;
+    try t.expect(selected.client(owner.client()) == null);
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &.{}, "[]"));
+    owner.prefer_native_responses_sse = false;
+
+    var store: Store = .{ .session = try Session.init(a, "fictional-responses-cutoff", "."), .dir = "." };
+    defer store.deinit();
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var config: agent_loop.AgentConfig = .{ .api = "openai-responses", .model = "fictional-responses-cutoff", .provider = "openai", .tool_filter = .{ .no_tools = true }, .max_turns = 1 };
+    const before = store.session.entries.items.len;
+    var matching = Script{ .owner = &owner, .receipt = &receipt, .cutoff = &cutoff, .frame = partial };
+    try t.expectError(error.OutputTruncated, ai.responses.parseResponse(a, partial));
+    try t.expectError(error.OutputTruncated, renderFinalCollectedWithCutoff(a, t.io, ".", matching.client(), &store, "fictional bounded prompt", &config, &receipt, &cutoff, Capture{ .writer = &out.writer }));
+    try t.expectEqual(@as(usize, 1), matching.entered);
+    try t.expectEqualStrings("partial\nβ\n", out.written());
+    try t.expectEqual(before, store.session.entries.items.len);
+    try t.expect(store.path == null and cutoff.take().len == 0);
+
+    for ([_]struct {
+        frame: []const u8,
+        limit: ?usize = 17,
+        writable: bool = true,
+        one_byte_short: bool = false,
+        forced_sse: bool = false,
+        cancelled: bool = false,
+    }{
+        .{ .frame = partial, .limit = 16 },
+        .{ .frame = partial, .limit = null },
+        .{ .frame = partial, .one_byte_short = true },
+        .{ .frame = partial, .forced_sse = true },
+        .{ .frame = partial, .cancelled = true },
+        .{ .frame = partial, .writable = false },
+        .{ .frame = header ++ "[" ++ visible ++ "],\"usage\":{\"output_tokens\":16}}" },
+        .{ .frame = header ++ "[" ++ visible ++ "],\"max_output_tokens\":16" ++ usage },
+        .{ .frame = header ++ "[" ++ visible ++ "]}" },
+        .{ .frame = filtered_header ++ "[" ++ visible ++ "]" ++ usage },
+        .{ .frame = header ++ "[" ++ refusal ++ "]" ++ usage },
+        .{ .frame = header ++ "[" ++ commentary ++ "]" ++ usage },
+        .{ .frame = header ++ "[" ++ visible ++ "," ++ tool ++ "]" ++ usage },
+    }) |case| {
+        try t.expectError(error.OutputTruncated, openai_impl.parseCapturedCliResponses(&owner, a, partial, &receipt, &cutoff, 17));
+        try t.expectEqual(raw_partial.len, cutoff.len);
+        if (case.one_byte_short) cutoff.buffer = bytes[0 .. bytes.len - 1];
+        owner.prefer_native_responses_sse = case.forced_sse;
+        var script = Script{ .owner = &owner, .receipt = &receipt, .cutoff = &cutoff, .frame = case.frame, .effective_limit = case.limit, .cancelled = case.cancelled };
+        const failure: anyerror = if (case.cancelled) error.Aborted else error.OutputTruncated;
+        try t.expectError(failure, renderFinalCollectedWithCutoff(a, t.io, ".", script.client(), &store, "fictional bounded refusal", &config, &receipt, &cutoff, Capture{ .writer = &out.writer, .fail = !case.writable }));
+        cutoff.buffer = &bytes;
+        owner.prefer_native_responses_sse = false;
+        try t.expectEqual(@as(usize, 1), script.entered);
+        try t.expectEqualStrings("partial\nβ\n", out.written());
+        try t.expectEqual(before, store.session.entries.items.len);
+        try t.expect(cutoff.take().len == 0 and receipt.candidate == null and receipt.terminal == null);
+    }
+
+    config.before_request = struct {
+        fn abort(_: ?*anyopaque) anyerror!void {
+            return error.Aborted;
+        }
+    }.abort;
+    try t.expectError(error.OutputTruncated, openai_impl.parseCapturedCliResponses(&owner, a, partial, &receipt, &cutoff, 17));
+    try t.expectEqual(raw_partial.len, cutoff.len);
+    var never = Script{ .owner = &owner, .receipt = &receipt, .cutoff = &cutoff, .frame = partial };
+    try t.expectError(error.Aborted, renderFinalCollectedWithCutoff(a, t.io, ".", never.client(), &store, "fictional aborted prompt", &config, &receipt, &cutoff, Capture{ .writer = &out.writer }));
+    try t.expectEqual(@as(usize, 0), never.entered);
+    try t.expect(cutoff.take().len == 0);
+    try t.expectEqual(before, store.session.entries.items.len);
+    try t.expectEqualStrings("partial\nβ\n", out.written());
+}
+
+test "collected Messages distinguishes an explicit output cutoff from the context limit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+    try t.expect(!@hasDecl(ai.anthropic, "parseCollectedWithOutputLimit"));
+    try t.expect(!@hasDecl(ai.openai, "CliCollectedOutputLimit"));
+
+    const Script = struct {
+        receipt: *openai_impl.CliSettledReceipt,
+        cutoff: *openai_impl.CliCollectedOutputLimit,
+        frame: []const u8,
+        limit: ?usize,
+        cancelled: bool = false,
+        entered: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, _: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered += 1;
+            try t.expectEqualStrings("[]", tools_json);
+            var result = anthropic_impl.parseCollectedWithOutputLimit(gpa, self.frame, self.receipt, self.cutoff, self.limit) catch |err| {
+                if (self.cancelled and err == error.OutputTruncated) return error.Aborted;
+                return err;
+            };
+            result.deinit(gpa);
+            return error.TestUnexpectedResult;
+        }
+
+        fn abortBefore(_: ?*anyopaque) anyerror!void {
+            return error.Aborted;
+        }
+    };
+    const Capture = struct {
+        writer: *Io.Writer,
+
+        fn text(self: @This(), bytes: []const u8) !void {
+            try tui_render.safeText(self.writer, bytes);
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            try self.text(bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(self: @This(), count: usize) !void {
+            try self.writer.writeAll(collected_line_feeds[0..count]);
+        }
+    };
+    const header =
+        \\{"id":"msg-fictional","type":"message","role":"assistant","model":"fictional-messages-cutoff","stop_sequence":null,"stop_reason":
+    ;
+    const block =
+        \\{"type":"text","text":"message prefix\r\nβ","citations":null}
+    ;
+    const private_block =
+        \\{"type":"thinking","thinking":"fictional private reasoning","signature":"ignored-fictional"}
+    ;
+    const tool =
+        \\{"type":"tool_use","id":"fictional-denied","name":"fictional-tool","input":{}}
+    ;
+    const content = ",\"content\":[";
+    const usage = ",\"usage\":{\"input_tokens\":3,\"output_tokens\":17}}";
+    const capped = header ++ "\"max_tokens\"" ++ content ++ block ++ "]" ++ usage;
+    const output = "message prefix\nβ\n";
+
+    var owner: ai.anthropic.AnthropicClient = .{
+        .gpa = a,
+        .io = Io.failing,
+        .api_key = "",
+        .base_url = ai.providers.defaultBaseUrl(.anthropic),
+        .model = "fictional-messages-cutoff",
+        .max_output_tokens = 17,
+    };
+    var other = owner;
+    const request = try anthropic_impl.requestBody(a, owner.model, &.{.{ .role = "user", .content = "fictional prompt" }}, "[]", false, owner.max_output_tokens);
+    defer a.free(request);
+    var sent = try std.json.parseFromSlice(std.json.Value, a, request, .{});
+    defer sent.deinit();
+    const fields = sent.value.object;
+    const sent_cap = fields.get("max_tokens") orelse return error.TestUnexpectedResult;
+    try t.expect(sent_cap == .integer and sent_cap.integer == 17);
+    try t.expect(!fields.contains("tools") and !fields.contains("stream"));
+
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    const decoded = "message prefix\r\nβ";
+    var bytes: [decoded.len]u8 = undefined;
+    var cutoff = openai_impl.CliCollectedOutputLimit{ .requested_tokens = 17, .buffer = &bytes };
+    var selected = anthropic_impl.CollectedClient{ .source = &owner, .receipt = &receipt, .cutoff = &cutoff };
+    const guarded = selected.client(owner.client()) orelse return error.TestUnexpectedResult;
+    try t.expect(selected.client(other.client()) == null);
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &.{}, "[{}]"));
+    const prior_tool = [_]ai.ChatMessage{.{ .role = "tool", .content = "fictional historical tool result", .tool_call_id = "fictional-old" }};
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &prior_tool, "[]"));
+    const stream = guarded.streamFn orelse return error.TestUnexpectedResult;
+    try t.expectError(error.ExpectedChatOutputCutoff, stream(guarded.ptr, a, &.{}, "[]", .{}));
+    owner.max_output_tokens = 16;
+    try t.expect(selected.client(owner.client()) == null);
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &.{}, "[]"));
+    owner.max_output_tokens = 17;
+
+    var store: Store = .{ .session = try Session.init(a, "fictional-messages-cutoff", "."), .dir = "." };
+    defer store.deinit();
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var config: agent_loop.AgentConfig = .{ .api = "anthropic-messages", .model = "fictional-messages-cutoff", .provider = "anthropic", .tool_filter = .{ .no_tools = true }, .max_turns = 1 };
+    const earlier = store.session.entries.items.len;
+    const writer = Capture{ .writer = &out.writer };
+    const limit: usize = @intCast(sent_cap.integer);
+    var matching = Script{ .receipt = &receipt, .cutoff = &cutoff, .frame = capped, .limit = limit };
+    try t.expectError(error.OutputTruncated, ai.anthropic.parseAnthropicResponse(a, capped));
+    try t.expectError(error.OutputTruncated, renderFinalCollectedWithCutoff(a, t.io, ".", matching.client(), &store, "fictional bounded Messages prompt", &config, &receipt, &cutoff, writer));
+    try t.expectEqual(@as(usize, 1), matching.entered);
+    try t.expectEqualStrings(output, out.written());
+    try t.expectEqual(earlier, store.session.entries.items.len);
+    try t.expect(store.path == null and cutoff.take().len == 0);
+
+    for ([_]struct {
+        frame: []const u8,
+        effective: ?usize = 17,
+        failure: anyerror = error.OutputTruncated,
+        short: bool = false,
+    }{
+        .{ .frame = header ++ "\"model_context_window_exceeded\"" ++ content ++ block ++ "]" ++ usage },
+        .{ .frame = header ++ "\"refusal\"" ++ content ++ block ++ "]" ++ usage, .failure = error.ProviderStopped },
+        .{ .frame = header ++ "\"max_tokens\"" ++ content ++ private_block ++ "," ++ block ++ "]" ++ usage },
+        .{ .frame = header ++ "\"max_tokens\"" ++ content ++ block ++ "," ++ tool ++ "]" ++ usage },
+        .{ .frame = header ++ "\"max_tokens\"" ++ content ++ block ++ "],\"usage\":{\"output_tokens\":16}}" },
+        .{ .frame = header ++ "\"max_tokens\"" ++ content ++ block ++ "]}" },
+        .{ .frame = capped, .effective = 16 },
+        .{ .frame = capped, .effective = null },
+        .{ .frame = capped, .short = true },
+        .{ .frame = capped, .failure = error.Aborted },
+    }) |case| {
+        try t.expectError(error.OutputTruncated, anthropic_impl.parseCollectedWithOutputLimit(a, capped, &receipt, &cutoff, limit));
+        try t.expectEqual(decoded.len, cutoff.len);
+        if (case.short) cutoff.buffer = bytes[0 .. bytes.len - 1];
+        var script = Script{ .receipt = &receipt, .cutoff = &cutoff, .frame = case.frame, .limit = case.effective, .cancelled = case.failure == error.Aborted };
+        try t.expectError(case.failure, renderFinalCollectedWithCutoff(a, t.io, ".", script.client(), &store, "fictional denied Messages prefix", &config, &receipt, &cutoff, writer));
+        cutoff.buffer = &bytes;
+        try t.expectEqual(@as(usize, 1), script.entered);
+        try t.expectEqualStrings(output, out.written());
+        try t.expectEqual(earlier, store.session.entries.items.len);
+        try t.expect(cutoff.take().len == 0 and receipt.candidate == null and receipt.terminal == null);
+    }
+
+    config.before_request = Script.abortBefore;
+    try t.expectError(error.OutputTruncated, anthropic_impl.parseCollectedWithOutputLimit(a, capped, &receipt, &cutoff, limit));
+    try t.expectEqual(decoded.len, cutoff.len);
+    var never = Script{ .receipt = &receipt, .cutoff = &cutoff, .frame = capped, .limit = limit };
+    try t.expectError(error.Aborted, renderFinalCollectedWithCutoff(a, t.io, ".", never.client(), &store, "fictional aborted Messages prompt", &config, &receipt, &cutoff, writer));
+    try t.expectEqual(@as(usize, 0), never.entered);
+    try t.expect(cutoff.take().len == 0 and store.path == null);
+    try t.expectEqual(earlier, store.session.entries.items.len);
+    try t.expectEqualStrings(output, out.written());
+}
+
+test "collected Google requires explicit reconciled counters for a visible output cutoff" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ai = @import("../ai/root.zig");
+    const Store = @import("../agent/session.zig").Store;
+    try t.expect(!@hasDecl(ai.google, "parseCollectedWithOutputLimit"));
+
+    const Script = struct {
+        receipt: *openai_impl.CliSettledReceipt,
+        cutoff: *openai_impl.CliCollectedOutputLimit,
+        frame: []const u8,
+        limit: ?usize,
+        aborted: bool = false,
+        entered: usize = 0,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete };
+        }
+
+        fn complete(ptr: *anyopaque, gpa: std.mem.Allocator, _: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered += 1;
+            try t.expectEqualStrings("[]", tools_json);
+            var result = google_impl.parseCollectedWithOutputLimit(gpa, self.frame, "fictional-google-cutoff", 1, self.receipt, self.cutoff, self.limit) catch |err| {
+                if (self.aborted and err == error.OutputTruncated) return error.Aborted;
+                return err;
+            };
+            result.deinit(gpa);
+            return error.TestUnexpectedResult;
+        }
+
+        fn abortBefore(_: ?*anyopaque) anyerror!void {
+            return error.Aborted;
+        }
+    };
+    const Capture = struct {
+        writer: *Io.Writer,
+
+        fn text(self: @This(), bytes: []const u8) !void {
+            try tui_render.safeText(self.writer, bytes);
+        }
+
+        fn line(self: @This(), bytes: []const u8) !void {
+            try self.text(bytes);
+            try self.writer.writeByte('\n');
+        }
+
+        fn blanks(self: @This(), count: usize) !void {
+            try self.writer.writeAll(collected_line_feeds[0..count]);
+        }
+    };
+
+    const head = "{\"candidates\":[{\"index\":0,\"finishReason\":";
+    const part_start = ",\"content\":{\"role\":\"model\",\"parts\":[";
+    const close_candidate = "]}}]";
+    const plain =
+        \\{"text":"google prefix\r\nβ","thought":false}
+    ;
+    const hidden =
+        \\{"text":"fictional internal thought","thought":true}
+    ;
+    const signed =
+        \\{"text":"fictional signed output","thoughtSignature":"not-for-output"}
+    ;
+    const tool =
+        \\{"functionCall":{"id":"fictional-denied","name":"fictional-tool","args":{}}}
+    ;
+    const same_usage =
+        \\,"usageMetadata":{"candidatesTokenCount":17,"promptTokenCount":3,"totalTokenCount":20,"thoughtsTokenCount":0,"toolUsePromptTokenCount":0}}
+    ;
+    const max = head ++ "\"MAX_TOKENS\"" ++ part_start;
+    const plain_candidate = max ++ plain ++ close_candidate;
+    const capped = plain_candidate ++ same_usage;
+    const expected = "google prefix\nβ\n";
+    const decoded = "google prefix\r\nβ";
+
+    var owner: ai.google.GoogleClient = .{
+        .gpa = a,
+        .io = Io.failing,
+        .api_key = "",
+        .base_url = ai.providers.defaultBaseUrl(.google),
+        .model = "fictional-google-cutoff",
+        .max_output_tokens = 17,
+    };
+    var other = owner;
+    const request = try google_impl.requestBody(a, owner.model, &.{.{ .role = "user", .content = "fictional prompt" }}, "[]", owner.max_output_tokens);
+    defer a.free(request);
+    var request_json = try std.json.parseFromSlice(std.json.Value, a, request, .{});
+    defer request_json.deinit();
+    const generation = request_json.value.object.get("generationConfig") orelse return error.TestUnexpectedResult;
+    try t.expect(generation == .object);
+    const sent_cap = generation.object.get("maxOutputTokens") orelse return error.TestUnexpectedResult;
+    try t.expect(sent_cap == .integer and sent_cap.integer == 17);
+    try t.expect(!request_json.value.object.contains("tools") and !generation.object.contains("thinkingConfig"));
+
+    var receipt: openai_impl.CliSettledReceipt = .{};
+    var bytes: [decoded.len]u8 = undefined;
+    var cutoff = openai_impl.CliCollectedOutputLimit{ .requested_tokens = 17, .buffer = &bytes };
+    var selected = google_impl.CollectedClient{ .source = &owner, .receipt = &receipt, .cutoff = &cutoff };
+    const guarded = selected.client(owner.client()) orelse return error.TestUnexpectedResult;
+    try t.expect(selected.client(other.client()) == null);
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &.{}, "[{}]"));
+    const prior_tool = [_]ai.ChatMessage{.{ .role = "tool", .content = "fictional retained tool result", .tool_call_id = "fictional-old" }};
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &prior_tool, "[]"));
+    const stream = guarded.streamFn orelse return error.TestUnexpectedResult;
+    try t.expectError(error.ExpectedChatOutputCutoff, stream(guarded.ptr, a, &.{}, "[]", .{}));
+    owner.max_output_tokens = 16;
+    try t.expect(selected.client(owner.client()) == null);
+    try t.expectError(error.ExpectedChatOutputCutoff, guarded.completeFn(guarded.ptr, a, &.{}, "[]"));
+    owner.max_output_tokens = 17;
+
+    var store: Store = .{ .session = try Session.init(a, "fictional-google-cutoff", "."), .dir = "." };
+    defer store.deinit();
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var config: agent_loop.AgentConfig = .{ .api = "google-generative-ai", .model = "fictional-google-cutoff", .provider = "google", .tool_filter = .{ .no_tools = true }, .max_turns = 1 };
+    const earlier = store.session.entries.items.len;
+    const writer = Capture{ .writer = &out.writer };
+    const limit: usize = @intCast(sent_cap.integer);
+    var good = Script{ .receipt = &receipt, .cutoff = &cutoff, .frame = capped, .limit = limit };
+    try t.expectError(error.OutputTruncated, ai.google.parseGoogleResponse(a, capped));
+    try t.expectError(error.OutputTruncated, renderFinalCollectedWithCutoff(a, t.io, ".", good.client(), &store, "fictional bounded Google prompt", &config, &receipt, &cutoff, writer));
+    try t.expectEqual(@as(usize, 1), good.entered);
+    try t.expectEqualStrings(expected, out.written());
+    try t.expectEqual(earlier, store.session.entries.items.len);
+    try t.expect(store.path == null and cutoff.take().len == 0);
+
+    for ([_]struct {
+        frame: []const u8,
+        effective: ?usize = 17,
+        failure: anyerror = error.OutputTruncated,
+        short: bool = false,
+    }{
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":20,\"toolUsePromptTokenCount\":0}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":20,\"thoughtsTokenCount\":0}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":20}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":20,\"thoughtsTokenCount\":false,\"toolUsePromptTokenCount\":0}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":21,\"thoughtsTokenCount\":1,\"toolUsePromptTokenCount\":0}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":21,\"thoughtsTokenCount\":0,\"toolUsePromptTokenCount\":1}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":17,\"promptTokenCount\":3,\"totalTokenCount\":21,\"thoughtsTokenCount\":0,\"toolUsePromptTokenCount\":0}}" },
+        .{ .frame = plain_candidate ++ ",\"usageMetadata\":{\"candidatesTokenCount\":16,\"promptTokenCount\":3,\"totalTokenCount\":19,\"thoughtsTokenCount\":0,\"toolUsePromptTokenCount\":0}}" },
+        .{ .frame = head ++ "\"SAFETY\"" ++ part_start ++ plain ++ close_candidate ++ same_usage, .failure = error.ProviderStopped },
+        .{ .frame = head ++ "\"OTHER\"" ++ part_start ++ plain ++ close_candidate ++ same_usage, .failure = error.ProviderStopped },
+        .{ .frame = head ++ "\"CONTINUATION\"" ++ part_start ++ plain ++ close_candidate ++ same_usage, .failure = error.ProviderStopped },
+        .{ .frame = max ++ hidden ++ "," ++ plain ++ close_candidate ++ same_usage },
+        .{ .frame = max ++ signed ++ close_candidate ++ same_usage },
+        .{ .frame = max ++ plain ++ "," ++ tool ++ close_candidate ++ same_usage },
+        .{ .frame = max ++ plain ++ "]},\"safetyRatings\":[{\"blocked\":true}]}]" ++ same_usage },
+        .{ .frame = plain_candidate ++ ",\"promptFeedback\":{\"blockReason\":\"SAFETY\"}" ++ same_usage },
+        .{ .frame = plain_candidate ++ ",\"refusal\":\"fictional refusal\"" ++ same_usage },
+        .{ .frame = plain_candidate ++ ",\"continuationToken\":\"fictional-opaque\"" ++ same_usage },
+        .{ .frame = capped, .effective = 16 },
+        .{ .frame = capped, .effective = null },
+        .{ .frame = capped, .short = true },
+        .{ .frame = capped, .failure = error.Aborted },
+    }) |case| {
+        try t.expectError(error.OutputTruncated, google_impl.parseCollectedWithOutputLimit(a, capped, owner.model, 1, &receipt, &cutoff, limit));
+        try t.expectEqual(decoded.len, cutoff.len);
+        if (case.short) cutoff.buffer = bytes[0 .. bytes.len - 1];
+        var script = Script{ .receipt = &receipt, .cutoff = &cutoff, .frame = case.frame, .limit = case.effective, .aborted = case.failure == error.Aborted };
+        try t.expectError(case.failure, renderFinalCollectedWithCutoff(a, t.io, ".", script.client(), &store, "fictional denied Google prefix", &config, &receipt, &cutoff, writer));
+        cutoff.buffer = &bytes;
+        try t.expectEqual(@as(usize, 1), script.entered);
+        try t.expectEqualStrings(expected, out.written());
+        try t.expectEqual(earlier, store.session.entries.items.len);
+        try t.expect(cutoff.take().len == 0 and receipt.candidate == null and receipt.terminal == null);
+    }
+
+    config.before_request = Script.abortBefore;
+    try t.expectError(error.OutputTruncated, google_impl.parseCollectedWithOutputLimit(a, capped, owner.model, 1, &receipt, &cutoff, limit));
+    var never = Script{ .receipt = &receipt, .cutoff = &cutoff, .frame = capped, .limit = limit };
+    try t.expectError(error.Aborted, renderFinalCollectedWithCutoff(a, t.io, ".", never.client(), &store, "fictional aborted Google prompt", &config, &receipt, &cutoff, writer));
+    try t.expectEqual(@as(usize, 0), never.entered);
+    try t.expect(cutoff.take().len == 0 and store.path == null);
+    try t.expectEqual(earlier, store.session.entries.items.len);
+    try t.expectEqualStrings(expected, out.written());
 }

@@ -253,6 +253,11 @@ pub const PromptLeaf = struct {
         return fromOwnedBytes(Template, gpa, path, content);
     }
 
+    pub fn readExplicitDirectoryMember(gpa: Allocator, io: Io, dir: Io.Dir, leaf: []const u8) !?[]u8 {
+        try validateOrdinaryResourceLeaf(leaf);
+        return readConfiguredWithPromptBoundary(gpa, io, dir, leaf, Kind.prompt.fileLimit(), true, true);
+    }
+
     // Only the explicit ordinary CLI route uses this fixed prompt boundary.
     pub fn fromExplicitChild(comptime Template: type, gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !Template {
         const leaf = std.fs.path.basename(path);

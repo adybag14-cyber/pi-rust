@@ -1237,6 +1237,7 @@ fn boundBranchCopy(owner: *const agent.Session, tip: ?[]const u8) !void {
             entry.api,
             entry.provider,
             entry.model,
+            entry.projected_assistant_rpc_text,
             entry.continuation,
         }) |field| {
             if (field) |value| bytes +|= value.len;
@@ -1713,8 +1714,12 @@ pub const migrateSessionEntries = @import("agent/session_migration.zig").migrate
 
 /// Parse caller-supplied bytes without opening any path or model. The
 /// resulting transcript is independent of the input. Call History.deinit.
+/// A detached tree may contain stored siblings and no active message.
 pub fn inspectJsonl(gpa: Allocator, bytes: []const u8, view: ArchiveView) !History {
-    var loaded = try agent.Session.parseArchive(gpa, bytes, view);
+    var loaded = if (view == .tree)
+        try agent.session.parseArchiveTreeForInspection(gpa, bytes)
+    else
+        try agent.Session.parseArchive(gpa, bytes, view);
     defer loaded.deinit();
     return History.snapshot(gpa, &loaded, .{ .after = null });
 }
@@ -1975,6 +1980,87 @@ test "SDK archive transcript owns only the visible requested ancestry" {
     try t.expectEqualStrings("m1", chosen.rows[0].entryId);
     try t.expectEqualStrings("m2", chosen.rows[1].entryId);
     try t.expectEqualStrings("alternate sibling", chosen.rows[1].text.?);
+}
+
+test "SDK native transcript reader preserves an explicit empty root without hiding selected branches" {
+    const t = std.testing;
+    const a = t.allocator;
+    const header = "{\"type\":\"header\",\"id\":\"native-empty-transcript\",\"cwd\":\"fictional\"";
+    const rows =
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"shared visible root"}
+        \\{"type":"message","id":"hidden","parentId":"root","role":"custom","customType":"fixture","display":false,"content":"unshown fictional note"}
+        \\{"type":"message","id":"picked","parentId":"hidden","role":"assistant","content":"explicitly selected reply"}
+        \\{"type":"message","id":"legacy","parentId":"root","role":"assistant","content":"legacy latest reply"}
+    ;
+    const empty = header ++ ",\"tipId\":{\"emptyRoot\":true}}\n" ++ rows;
+    const legacy_null = header ++ ",\"tipId\":null}\n" ++ rows;
+    const legacy_missing = header ++ "}\n" ++ rows;
+    const Source = struct {
+        bytes: []const u8,
+        offset: usize = 0,
+        eof_checks: usize = 0,
+        eof_request: usize = 0,
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (dest.len == 0) return error.ReadFailed;
+            if (self.offset == self.bytes.len) {
+                self.eof_checks += 1;
+                self.eof_request = dest.len;
+                return 0;
+            }
+            const count = @min(dest.len, self.bytes.len - self.offset);
+            @memcpy(dest[0..count], self.bytes[self.offset..][0..count]);
+            self.offset += count;
+            return count;
+        }
+    };
+    const Expected = struct {
+        id: []const u8,
+        text: ?[]const u8,
+        omission: ?agent.transcript.Hidden = null,
+    };
+    const latest = [_]Expected{
+        .{ .id = "root", .text = "shared visible root" },
+        .{ .id = "legacy", .text = "legacy latest reply" },
+    };
+    const chosen = [_]Expected{
+        .{ .id = "root", .text = "shared visible root" },
+        .{ .id = "hidden", .text = null, .omission = .custom },
+        .{ .id = "picked", .text = "explicitly selected reply" },
+    };
+    const cases = [_]struct { bytes: []const u8, leaf: ?[]const u8 = null, expected: []const Expected }{
+        .{ .bytes = empty, .expected = &.{} },
+        .{ .bytes = legacy_null, .expected = &latest },
+        .{ .bytes = legacy_missing, .expected = &latest },
+        .{ .bytes = empty, .leaf = "picked", .expected = &chosen },
+        .{ .bytes = empty, .expected = &.{} },
+    };
+    for (cases) |example| {
+        var direct = try inspectJsonlTranscript(a, example.bytes, example.leaf);
+        defer direct.deinit();
+        var from_reader = captured: {
+            const caller_bytes = try a.dupe(u8, example.bytes);
+            defer a.free(caller_bytes);
+            var source: Source = .{ .bytes = caller_bytes };
+            var result = try inspectJsonlTranscriptFromReader(a, .{ .context = &source, .readFn = Source.read }, caller_bytes.len, example.leaf);
+            errdefer result.deinit();
+            try t.expectEqual(caller_bytes.len, source.offset);
+            try t.expectEqual(@as(usize, 1), source.eof_checks);
+            try t.expectEqual(@as(usize, 1), source.eof_request);
+            try t.expectEqualStrings(example.bytes, caller_bytes);
+            @memset(caller_bytes, 'x');
+            break :captured result;
+        };
+        defer from_reader.deinit();
+        try t.expectEqualDeep(direct.rows, from_reader.rows);
+        try t.expectEqual(example.expected.len, from_reader.rows.len);
+        for (from_reader.rows, example.expected) |row, expected| {
+            try t.expectEqualStrings(expected.id, row.entryId);
+            try t.expectEqualDeep(expected.text, row.text);
+            try t.expectEqual(expected.omission, row.omitted);
+        }
+    }
 }
 
 test "SDK archive transcript reader preserves the chosen presentation and owns its rows" {
@@ -2536,11 +2622,14 @@ pub const AgentSession = struct {
     }
 
     /// Detach only between prompts; emits shutdown exactly once if active.
+    /// The owner stays busy while delivering shutdown, as during handoff.
     /// After success, the host can release the extension context.
     pub fn detachNativeExtension(self: *AgentSession) !bool {
         if (self.running) return error.AgentBusy;
         const extension = self.native_extension orelse return false;
         self.native_extension = null;
+        self.running = true;
+        defer self.finishDelivery();
         extension.notify(.shutdown);
         return true;
     }
@@ -4120,6 +4209,117 @@ test "embedded compaction delivers catch-up steering only after the complete too
     }
 }
 
+test "SDK abort at first compaction completion never admits the next user input" {
+    const t = std.testing;
+    const a = t.allocator;
+    const input = "fictional input after preflight";
+    const FirstCompactionAbortWitness = struct {
+        owner: ?*AgentSession = null,
+        client: ai.ModelClient,
+        abort_at_commit: bool,
+        starts: usize = 0,
+        ends: usize = 0,
+        user_events: usize = 0,
+        done_events: usize = 0,
+        attempts: usize = 0,
+        abort_accepted: bool = false,
+        committed: ?struct { rows: usize, next_id: u64 } = null,
+
+        fn receive(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const owner = self.owner.?;
+            switch (event.kind) {
+                .compaction_start => self.starts += 1,
+                .compaction_end => {
+                    self.ends += 1;
+                    if (event.is_error or event.compaction == null) return;
+                    self.committed = .{
+                        .rows = owner.store.session.entries.items.len,
+                        .next_id = owner.store.session.next_seq,
+                    };
+                    if (self.abort_at_commit) self.abort_accepted = owner.abort();
+                },
+                .user => self.user_events += 1,
+                .done => self.done_events += 1,
+                else => {},
+            }
+        }
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.attempts += 1;
+            return self.client.completeFn(self.client.ptr, allocator, messages, tools_json);
+        }
+    };
+
+    for ([_]bool{ true, false }) |should_abort| {
+        var local = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"local fixture reply\",\"expect\":{\"tools\":[]}}]");
+        defer local.deinit(a);
+        var probe: FirstCompactionAbortWitness = .{ .client = local.client(), .abort_at_commit = should_abort };
+        var live = try createAgentSession(a, t.io, .{
+            .client = .{ .ptr = &probe, .completeFn = FirstCompactionAbortWitness.complete },
+            .id = "first-compaction-abort-fixture",
+            .system = "fixture",
+            .stream = false,
+            .auto_compact = true,
+            .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        });
+        defer live.deinit();
+        probe.owner = &live;
+        const stored = &live.store.session;
+        const seed_rows = 12;
+        for (0..seed_rows) |i| {
+            const detail = if (i < 9) "historical " ++ "x" ** 3200 else "recent";
+            const body = try std.fmt.allocPrint(a, "{d}:{s}", .{ i, detail });
+            defer a.free(body);
+            _ = try stored.appendMessage(stored.lastEntryId(), if ((i & 1) == 0) "user" else "assistant", body, null, null);
+        }
+        const forecast = switch (try live.forecastAutomaticCompaction(@intCast(agent.budget.pendingTokens(input, 0)))) {
+            .would_project => |value| value,
+            else => return error.ExpectedCompactionForecast,
+        };
+        var outcome = live.promptInputWithOutcome(.{ .text = input }, .{ .context = &probe, .receive = FirstCompactionAbortWitness.receive });
+        defer outcome.deinit(a);
+        try t.expectEqual(@as(usize, 1), probe.starts);
+        try t.expectEqual(@as(usize, 1), probe.ends);
+        const committed = probe.committed orelse return error.ExpectedCommittedProjection;
+        try t.expectEqual(seed_rows + 1 + forecast.retained, committed.rows);
+        try t.expect(stored.entries.items[seed_rows].kind == .summary);
+        try t.expect(std.mem.startsWith(u8, stored.entry("m1").?.content, "0:historical"));
+        try t.expect(!live.state().running and !live.state().compacting and live.pending() == 0);
+
+        if (should_abort) {
+            try t.expect(probe.abort_accepted);
+            try t.expectEqual(@as(std.meta.Tag(PromptCompletion), .aborted), std.meta.activeTag(outcome));
+            try t.expectEqual(@as(usize, 0), probe.user_events);
+            try t.expectEqual(@as(usize, 0), probe.done_events);
+            try t.expectEqual(@as(usize, 0), probe.attempts);
+            try t.expectEqual(@as(usize, 0), local.index);
+            try t.expectEqual(committed.rows, try live.getEntryCount());
+            try t.expectEqual(committed.next_id, stored.next_seq);
+
+            try live.setAutoCompaction(false);
+            var recovered = try live.prompt("explicit fictional recovery", null);
+            defer recovered.deinit(a);
+            try t.expectEqualStrings("local fixture reply", recovered.final_text);
+            try t.expectEqualStrings("explicit fictional recovery", stored.entries.items[committed.rows].content);
+        } else {
+            switch (outcome) {
+                .completed => |result| try t.expectEqualStrings("local fixture reply", result.final_text),
+                else => return error.ExpectedCompletedPrompt,
+            }
+            try t.expectEqual(@as(usize, 1), probe.user_events);
+            try t.expectEqual(@as(usize, 1), probe.done_events);
+            try t.expectEqualStrings(input, stored.entries.items[committed.rows].content);
+        }
+        try t.expectEqual(@as(usize, 1), probe.attempts);
+        try t.expectEqual(@as(usize, 1), local.index);
+        try t.expectEqual(committed.rows + 2, try live.getEntryCount());
+        try t.expectEqual(committed.next_id + 2, stored.next_seq);
+        try t.expect(live.store.path == null and live.pending() == 0 and !live.state().running);
+    }
+}
+
 test "embedded session can abort a delta, recover and reopen a named directory" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -5412,6 +5612,161 @@ test "SDK bounded branch copy refuses unknown, busy, queued and unallocatable co
     try t.expectEqual(@as(usize, 2), try owner.getEntryCount());
     try t.expect(stored.entry("m3") == null and stored.entry("m5") == null);
     try t.expect(mock.index == 0 and owner.store.path == null);
+}
+
+test "SDK bounded branch copy counts authored Pi text that is not displayed separately" {
+    const t = std.testing;
+    const a = t.allocator;
+    const shared_rows = 64;
+    const block_len = 64 * 1024 - 512;
+    const authored_tail = 31721;
+    const OwnedPiBranchLimitWitness = struct {
+        forks: usize = 0,
+        changes: usize = 0,
+        last: ?NativeSessionChange = null,
+        requests: usize = 0,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn before(raw: ?*anyopaque, operation: NativeSessionOperation) NativeSessionDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (operation != .fork) return .refuse;
+            self.forks += 1;
+            return .permit;
+        }
+
+        fn committed(raw: ?*anyopaque, change: NativeSessionChange) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.changes += 1;
+            self.last = change;
+        }
+
+        fn reject(raw: *anyopaque) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.requests += 1;
+            return error.UnexpectedBranchCopyRequest;
+        }
+
+        fn complete(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            return reject(raw);
+        }
+
+        fn stream(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8, _: @import("ai/sse.zig").Sink) anyerror!ai.ModelResponse {
+            return reject(raw);
+        }
+
+        fn writeReply(writer: *Io.Writer, id: []const u8, parent: []const u8, body: []const u8) !void {
+            try writer.print("{{\"type\":\"message\",\"id\":\"{s}\",\"parentId\":\"{s}\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"", .{ id, parent });
+            try writer.writeAll(body);
+            try writer.writeAll("\"},{\"type\":\"image\",\"data\":\"AA==\",\"mimeType\":\"image/png\"}]}}\n");
+        }
+
+        fn sizes(stored: *const agent.Session, selected: []const u8) !struct { ordinary: usize, authored: usize } {
+            var ordinary = stored.cwd.len + stored.name.len;
+            var authored: usize = 0;
+            var tip: ?[]const u8 = selected;
+            for (0..shared_rows + 2) |_| {
+                const row = stored.entry(tip orelse return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+                ordinary += row.id.len + row.role.len + row.content.len;
+                if (row.parent_id) |parent| ordinary += parent.len;
+                if (row.projected_assistant_rpc_text) |text| authored += text.len;
+                tip = row.parent_id;
+            }
+            try t.expect(tip == null);
+            return .{ .ordinary = ordinary, .authored = authored };
+        }
+    };
+
+    var probe: OwnedPiBranchLimitWitness = .{};
+    var faults = t.FailingAllocator.init(a, .{});
+    var owner = try createAgentSession(faults.allocator(), t.io, .{
+        .id = "bounded-copy-owner",
+        .cwd = ".",
+        .client = .{ .ptr = &probe, .completeFn = OwnedPiBranchLimitWitness.complete, .streamFn = OwnedPiBranchLimitWitness.stream },
+        .native_extension = .{
+            .id = "branch.bound",
+            .manifest = "{\"id\":\"branch.bound\",\"version\":2,\"capabilities\":[\"lifecycle\",\"session-preflight\",\"session-transitions\"]}",
+            .context = &probe,
+            .receive = OwnedPiBranchLimitWitness.lifecycle,
+            .before_session_transition = OwnedPiBranchLimitWitness.before,
+            .observe_session = OwnedPiBranchLimitWitness.committed,
+        },
+    });
+    defer owner.deinit();
+
+    const body = try a.alloc(u8, block_len);
+    defer a.free(body);
+    @memset(body, 'x');
+    {
+        var archive: Io.Writer.Allocating = .init(a);
+        defer archive.deinit();
+        try archive.writer.writeAll(
+            \\{"type":"session","version":3,"id":"owned-branch-fixture","cwd":"foreign-fixture"}
+            \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"hello"}}
+        );
+        try archive.writer.writeByte('\n');
+        var ids: [shared_rows][4]u8 = undefined;
+        var parent: []const u8 = "root";
+        for (&ids, 0..) |*slot, i| {
+            const id = try std.fmt.bufPrint(slot, "r{d:0>3}", .{i});
+            try OwnedPiBranchLimitWitness.writeReply(&archive.writer, id, parent, body);
+            parent = id;
+        }
+        // Identical stored text and one extra identifier byte on the right.
+        try OwnedPiBranchLimitWitness.writeReply(&archive.writer, "left", parent, body[0..authored_tail]);
+        try OwnedPiBranchLimitWitness.writeReply(&archive.writer, "right", parent, body[0..authored_tail]);
+        try owner.importJsonl(archive.written(), .tree);
+    }
+
+    const stored = &owner.store.session;
+    try t.expect(stored.parent_session == null and owner.store.path == null and !stored.foreign_source);
+    try t.expectEqualStrings(".", stored.cwd);
+    try t.expectEqual(@as(usize, 1), probe.changes);
+    try t.expectEqual(@as(?NativeSessionChange, .imported), probe.last);
+    const left = try OwnedPiBranchLimitWitness.sizes(stored, "left");
+    const right = try OwnedPiBranchLimitWitness.sizes(stored, "right");
+    try t.expectEqual(@as(usize, 4193257), left.authored);
+    try t.expectEqual(left.authored, right.authored);
+    try t.expectEqual(left.ordinary + 1, right.ordinary);
+    try t.expectEqual(@as(usize, max_branch_copy_bytes), left.ordinary + left.authored);
+    try t.expectEqual(@as(usize, max_branch_copy_bytes + 1), right.ordinary + right.authored);
+    try t.expect(right.ordinary < max_branch_copy_bytes);
+
+    const before = try owner.checkpointActiveHistory();
+    const previous_id = try a.dupe(u8, owner.state().session_id);
+    defer a.free(previous_id);
+    {
+        const index = faults.alloc_index;
+        const previous_fail_index = faults.fail_index;
+        faults.fail_index = index;
+        defer faults.fail_index = previous_fail_index;
+        try t.expectError(error.BranchCopyLimit, owner.copyBranch(.active));
+        try t.expectError(error.BranchCopyLimit, owner.copyBranch(.{ .inclusive_entry = "right" }));
+        try t.expectEqual(index, faults.alloc_index);
+        try t.expect(!faults.has_induced_failure);
+    }
+    try t.expectEqualStrings(previous_id, owner.state().session_id);
+    try t.expectEqualStrings("right", owner.state().active_leaf.?);
+    try t.expectEqualDeep(before, try owner.checkpointActiveHistory());
+    try t.expectEqual(@as(usize, shared_rows + 3), try owner.getEntryCount());
+    try t.expect(stored.entry("left") != null and !owner.state().running and owner.pending() == 0);
+    try t.expectEqual(@as(usize, 0), probe.forks);
+    try t.expectEqual(@as(usize, 1), probe.changes);
+
+    try owner.copyBranch(.{ .inclusive_entry = "left" });
+    try t.expectEqual(@as(usize, 1), probe.forks);
+    try t.expectEqual(@as(usize, 2), probe.changes);
+    try t.expectEqual(@as(?NativeSessionChange, .forked), probe.last);
+    try t.expectEqualStrings("left", owner.state().active_leaf.?);
+    try t.expectEqual(@as(usize, shared_rows + 2), try owner.getEntryCount());
+    try t.expect(stored.entry("right") == null and owner.store.path == null);
+    const retained = stored.entry("left").?;
+    try t.expectEqualStrings("r063", retained.parent_id.?);
+    try t.expectEqualStrings(body[0..authored_tail], retained.projected_assistant_rpc_text.?);
+    try t.expectEqualStrings(body[0..authored_tail], retained.content[0..authored_tail]);
+    try t.expectEqualStrings("[image omitted]", retained.content[authored_tail..]);
+    try t.expectError(error.StaleActiveHistoryCheckpoint, owner.getActiveEntriesSinceCheckpoint(a, before));
+    try t.expectEqual(@as(usize, 0), probe.requests);
 }
 
 test "embedded lifecycle blocks reentrancy and crossing queues" {
@@ -9693,6 +10048,98 @@ test "SDK archive reader inspection owns selected history and unwinds failures" 
     try t.checkAllAllocationFailures(a, Source.inspectUnderAllocationFaults, .{});
 }
 
+test "SDK detached Pi tree reader retains siblings with an empty projected active root" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rows =
+        \\{"type":"session","version":3,"id":"pi-empty-root-fixture","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"prior question"}}
+        \\{"type":"message","id":"left","parentId":"root","message":{"role":"assistant","content":"left answer"}}
+        \\{"type":"message","id":"right","parentId":"root","message":{"role":"assistant","content":"right answer"}}
+    ;
+    const metadata_root =
+        \\{"type":"model_change","id":"next-model","parentId":null,"provider":"fixture","modelId":"model"}
+    ;
+    const metadata_child =
+        \\{"type":"model_change","id":"next-model","parentId":"right","provider":"fixture","modelId":"model"}
+    ;
+    const edit =
+        \\{"type":"context_edit","id":"edit","parentId":"right","targetId":"root","replacement":{"content":"edited question"}}
+    ;
+    const empty_archive = rows ++ "\n" ++ metadata_root;
+    const ordinary_archive = rows ++ "\n" ++ metadata_child;
+    const edited_archive = rows ++ "\n" ++ edit;
+    const Source = struct {
+        remaining: []const u8,
+
+        fn reader(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = read };
+        }
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const count = @min(@min(dest.len, self.remaining.len), 13);
+            @memcpy(dest[0..count], self.remaining[0..count]);
+            self.remaining = self.remaining[count..];
+            return count;
+        }
+    };
+
+    var retained = capture: {
+        const caller_bytes = try a.dupe(u8, empty_archive);
+        defer a.free(caller_bytes);
+        var from_active: Source = .{ .remaining = caller_bytes };
+        var active_history = try inspectJsonlFromReader(a, from_active.reader(), caller_bytes.len, .active);
+        defer active_history.deinit();
+        try t.expect(active_history.leaf == null and active_history.entries.len == 0);
+
+        var from_leaf: Source = .{ .remaining = caller_bytes };
+        var selected_history = try inspectJsonlFromReader(a, from_leaf.reader(), caller_bytes.len, .{ .leaf = "left" });
+        defer selected_history.deinit();
+        try t.expectEqualStrings("left", selected_history.leaf.?);
+        try t.expectEqual(@as(usize, 2), selected_history.entries.len);
+        try t.expectEqualStrings("root", selected_history.entries[0].id);
+        try t.expectEqualStrings("left answer", selected_history.entries[1].content);
+
+        var from_tree: Source = .{ .remaining = caller_bytes };
+        const owned_tree = try inspectJsonlFromReader(a, from_tree.reader(), caller_bytes.len, .tree);
+        @memset(caller_bytes, 'x');
+        break :capture owned_tree;
+    };
+    defer retained.deinit();
+    try t.expect(retained.leaf == null);
+    try t.expectEqual(@as(usize, 3), retained.entries.len);
+    for (retained.entries, [_][]const u8{ "root", "left", "right" }) |row, id| try t.expectEqualStrings(id, row.id);
+    try t.expect(retained.entries[0].parent_id == null);
+    try t.expectEqualStrings("root", retained.entries[1].parent_id.?);
+    try t.expectEqualStrings("root", retained.entries[2].parent_id.?);
+    try t.expectEqualStrings("left answer", retained.entries[1].content);
+    try t.expectEqualStrings("right answer", retained.entries[2].content);
+
+    var ordinary = try inspectJsonl(a, ordinary_archive, .tree);
+    defer ordinary.deinit();
+    try t.expectEqualStrings("right", ordinary.leaf.?);
+    try t.expectEqualDeep(retained.entries, ordinary.entries);
+
+    var from_edited: Source = .{ .remaining = edited_archive };
+    try t.expectError(error.TreeRequiresProjection, inspectJsonlFromReader(a, from_edited.reader(), edited_archive.len, .tree));
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "pi-tree-refusal-keeps-owner" });
+    defer live.deinit();
+    _ = try live.store.session.appendMessage(null, "user", "held original", null, null);
+    const before = try live.checkpointActiveHistory();
+    var from_import: Source = .{ .remaining = empty_archive };
+    try t.expectError(error.NoActiveMessage, live.importJsonlFromReader(from_import.reader(), empty_archive.len, .tree));
+    try t.expectEqualDeep(before, try live.checkpointActiveHistory());
+    var unchanged = try live.getMessages(a);
+    defer unchanged.deinit();
+    try t.expectEqual(@as(usize, 1), unchanged.entries.len);
+    try t.expectEqualStrings("held original", unchanged.entries[0].content);
+    try t.expect(live.store.path == null and mock.index == 0);
+}
+
 test "limited search callbacks report an actual extra hit without leaking it into history" {
     const t = std.testing;
     const a = t.allocator;
@@ -13024,6 +13471,99 @@ test "explicit native SDK lifecycle fires once per phase and owns its identity" 
     }
     try t.expect(fixture.exact);
     try t.expectEqual(@as(usize, 2), fixture.count);
+}
+
+test "SDK native shutdown fences detach and teardown without activating the queue" {
+    const t = std.testing;
+    const a = t.allocator;
+    const NativeShutdownFenceWitness = struct {
+        owner: ?*AgentSession = null,
+        starts: usize = 0,
+        shutdowns: usize = 0,
+        requests: usize = 0,
+        identity_intact: bool = true,
+        fenced: bool = false,
+        rename_refused: bool = false,
+        prompt_refused: bool = false,
+        queue_intact: bool = false,
+
+        fn complete(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.requests += 1;
+            return error.UnexpectedShutdownModelCall;
+        }
+
+        fn receive(raw: ?*anyopaque, event: NativeLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.identity_intact = self.identity_intact and std.mem.eql(u8, event.extension_id, "detach-fence.fixture");
+            switch (event.kind) {
+                .session_start => {
+                    self.starts += 1;
+                    return;
+                },
+                .shutdown => self.shutdowns += 1,
+            }
+            const owner = self.owner orelse return;
+            self.fenced = owner.state().running and owner.native_extension == null and !owner.queue.busy();
+            const inventory = owner.inspectPendingQueue(null);
+            self.rename_refused = if (owner.setSessionName("not during shutdown")) |_| false else |err| err == error.AgentBusy;
+            var nested = owner.promptInputWithOutcome(.{ .text = "fictional nested prompt" }, null);
+            defer nested.deinit(owner.gpa);
+            self.prompt_refused = switch (nested) {
+                .not_started => |err| err == error.AgentBusy,
+                else => false,
+            };
+            self.queue_intact = owner.pending() == 1 and !owner.queue.busy() and
+                std.meta.eql(inventory, owner.inspectPendingQueue(null));
+        }
+    };
+
+    for ([_]bool{ true, false }) |manual| {
+        var probe: NativeShutdownFenceWitness = .{};
+        {
+            var owner = try createAgentSession(a, t.io, .{
+                .id = "native-shutdown-fixture",
+                .client = .{ .ptr = &probe, .completeFn = NativeShutdownFenceWitness.complete },
+                .stream = false,
+                .native_extension = .{
+                    .id = "detach-fence.fixture",
+                    .manifest = "{\"id\":\"detach-fence.fixture\",\"version\":1,\"capability\":\"lifecycle\"}",
+                    .context = &probe,
+                    .receive = NativeShutdownFenceWitness.receive,
+                },
+            });
+            defer owner.deinit();
+            probe.owner = &owner;
+            try owner.setSessionName("before shutdown");
+            try owner.queue.push(.followUp, "existing fictional draft", false);
+            const inventory = owner.inspectPendingQueue(null);
+            try t.expectEqual(@as(usize, 1), probe.starts);
+            try t.expectEqual(@as(usize, 0), probe.shutdowns);
+
+            if (manual) {
+                try t.expect(try owner.detachNativeExtension());
+                try t.expect(!(try owner.detachNativeExtension()));
+                try t.expectEqual(@as(usize, 1), probe.shutdowns);
+                try t.expect(!owner.state().running and owner.state().session_file == null);
+                try t.expectEqualStrings("before shutdown", owner.state().session_name.?);
+                try t.expectEqualDeep(inventory, owner.inspectPendingQueue(null));
+                var pending_drafts = try owner.getQueue(a);
+                defer pending_drafts.deinit();
+                try t.expectEqual(@as(usize, 1), pending_drafts.follow_up.len);
+                try t.expectEqualStrings("existing fictional draft", pending_drafts.follow_up[0]);
+                var detached = try owner.getNativeExtensionCommands(a);
+                defer detached.deinit();
+                try t.expect(detached.rows.len == 0 and detached.source_info == null);
+                try owner.setSessionName("after shutdown");
+                try t.expectEqualStrings("after shutdown", owner.state().session_name.?);
+            }
+        }
+        probe.owner = null;
+        try t.expectEqual(@as(usize, 1), probe.starts);
+        try t.expectEqual(@as(usize, 1), probe.shutdowns);
+        try t.expectEqual(@as(usize, 0), probe.requests);
+        try t.expect(probe.identity_intact and probe.fenced and probe.rename_refused and probe.prompt_refused and probe.queue_intact);
+    }
 }
 
 test "SDK native command metadata owns raw registrations and disappears on detach" {

@@ -60,11 +60,11 @@ pub const OpenAIClient = struct {
 
     fn completeImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
         const self: *OpenAIClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json, null, null);
+        return self.request(gpa, messages, tools_json, null, null, null);
     }
     fn streamImpl(ptr: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sink: ai.sse.Sink) anyerror!ai.ModelResponse {
         const self: *OpenAIClient = @ptrCast(@alignCast(ptr));
-        return self.request(gpa, messages, tools_json, sink, null);
+        return self.request(gpa, messages, tools_json, sink, null, null);
     }
 
     fn checkedAntLing(self: *const OpenAIClient) !void {
@@ -115,9 +115,13 @@ pub const OpenAIClient = struct {
     }
 
     fn requestPayload(self: *const OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sse: bool, flavor: ChatFlavor) ![]u8 {
+        return self.requestPayloadAtLimit(gpa, messages, tools_json, sse, flavor, self.max_output_tokens);
+    }
+
+    fn requestPayloadAtLimit(self: *const OpenAIClient, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8, sse: bool, flavor: ChatFlavor, limit: ?usize) ![]u8 {
         return switch (self.api) {
-            .chat => requestBody(gpa, self.model, messages, tools_json, sse, self.max_output_tokens, flavor),
-            .responses => responses.requestBodyLimited(gpa, self.model, messages, tools_json, sse, self.max_output_tokens),
+            .chat => requestBody(gpa, self.model, messages, tools_json, sse, limit, flavor),
+            .responses => responses.requestBodyLimited(gpa, self.model, messages, tools_json, sse, limit),
         };
     }
 
@@ -144,6 +148,13 @@ pub const OpenAIClient = struct {
             self.first_text_retry == null and std.mem.eql(u8, self.base_url, ai.providers.defaultBaseUrl(.openai));
     }
 
+    fn isCanonicalCollectedXaiResponses(self: *const OpenAIClient) bool {
+        return self.api == .responses and self.scoped_responses_text and !self.prefer_native_responses_sse and
+            self.output_cutoff == null and !self.deepseek_text and !self.scoped_text and
+            !self.scoped_completion_limit and !self.scoped_mimo_text and !self.scoped_ant_ling_text and
+            self.first_text_retry == null and std.mem.eql(u8, self.base_url, ai.providers.defaultBaseUrl(.xai));
+    }
+
     fn parseSettledChat(
         self: *const OpenAIClient,
         gpa: std.mem.Allocator,
@@ -164,8 +175,10 @@ pub const OpenAIClient = struct {
         tools_json: []const u8,
         sink: ?ai.sse.Sink,
         cli_receipt: ?*CliSettledReceipt,
+        cli_responses_cutoff: ?*CliResponsesCutoff,
     ) !ai.ModelResponse {
         if (self.output_cutoff) |receipt| receipt.reset();
+        if (cli_responses_cutoff) |receipt| receipt.reset();
         const wire_sse = try self.wireUsesSse(messages, tools_json, sink != null);
         const options = self.takeRequestOptions(messages, tools_json, wire_sse);
         if (self.deepseek_text and self.api != .chat) return error.DeepSeekTextRequiresChatCompletions;
@@ -186,7 +199,18 @@ pub const OpenAIClient = struct {
             if (self.scoped_ant_ling_text) .ant_ling else if (self.scoped_mimo_text) .mimo else if (self.scoped_completion_limit) .scoped_completion else .scoped
         else
             .standard;
-        const payload = try self.requestPayload(gpa, messages, tools_json, wire_sse, flavor);
+        const request_limit = self.max_output_tokens;
+        const responses_cutoff: ?*CliResponsesCutoff = observe: {
+            const receipt = cli_responses_cutoff orelse break :observe null;
+            if (wire_sse or !self.isCanonicalCollectedResponses() or !receipt.matches(request_limit) or
+                !std.mem.eql(u8, tools_json, "[]")) return error.ExpectedChatOutputCutoff;
+            try requireTextTranscript(messages, error.ExpectedChatOutputCutoff);
+            break :observe receipt;
+        };
+        const payload = if (responses_cutoff != null)
+            try self.requestPayloadAtLimit(gpa, messages, tools_json, wire_sse, flavor, request_limit)
+        else
+            try self.requestPayload(gpa, messages, tools_json, wire_sse, flavor);
         defer gpa.free(payload);
         try self.input_limits.check(payload.len, messages);
         const path = if (self.api == .chat) "chat/completions" else "responses";
@@ -210,7 +234,7 @@ pub const OpenAIClient = struct {
             defer gpa.free(result);
             break :parsed try switch (self.api) {
                 .chat => self.parseSettledChat(gpa, result, cutoff, flavor, cli_receipt),
-                .responses => parseCliCollectedResponses(self, gpa, result, cli_receipt),
+                .responses => parseCapturedCliResponses(self, gpa, result, cli_receipt, responses_cutoff, request_limit),
             };
         };
         errdefer output.deinit(gpa);
@@ -233,6 +257,24 @@ pub const CliSettledReceipt = struct {
         trailing: usize = 0,
         gaps: [32]Gap = undefined,
         count: usize = 0,
+        google: ?Google = null,
+
+        // Offsets refer only to already-owned visible text in Completion.
+        pub const Google = struct {
+            pub const max_bytes = 64 * 1024 - 1;
+            const Piece = struct { start: u16, len: u16, new_block: bool };
+            pieces: [64]Piece = undefined,
+            count: usize = 0,
+
+            pub fn add(self: *Google, existing: usize, len: usize, new_block: bool) bool {
+                if (self.count == self.pieces.len or existing > max_bytes) return false;
+                const start = existing + @as(usize, @intFromBool(existing != 0 and len != 0));
+                if (start > max_bytes or len > max_bytes - start) return false;
+                self.pieces[self.count] = .{ .start = @intCast(start), .len = @intCast(len), .new_block = new_block };
+                self.count += 1;
+                return true;
+            }
+        };
     };
 
     const Identity = struct {
@@ -321,9 +363,44 @@ pub const CliLayoutBuilder = struct {
     }
 };
 
+// Error-path receipt for this one CLI-owned request. It is not a response,
+// transcript entry, stream observer or the public Chat cutoff type.
+pub const CliResponsesCutoff = struct {
+    pub const max_collected_bytes = 64 * 1024;
+
+    requested_tokens: usize,
+    buffer: []u8,
+    len: usize = 0,
+
+    pub fn matches(self: *const CliResponsesCutoff, limit: ?usize) bool {
+        return self.requested_tokens != 0 and (limit orelse 0) == self.requested_tokens;
+    }
+
+    pub fn reset(self: *CliResponsesCutoff) void {
+        self.len = 0;
+    }
+
+    pub fn record(self: *CliResponsesCutoff, visible: []const u8) void {
+        self.reset();
+        if (visible.len == 0 or visible.len > @min(self.buffer.len, max_collected_bytes) or
+            !std.unicode.utf8ValidateSlice(visible)) return;
+        @memcpy(self.buffer[0..visible.len], visible);
+        self.len = visible.len;
+    }
+
+    pub fn take(self: *CliResponsesCutoff) []const u8 {
+        const prefix = self.buffer[0..self.len];
+        self.reset();
+        return prefix;
+    }
+};
+
+pub const CliCollectedOutputLimit = CliResponsesCutoff;
+
 pub const CliCollectedClient = struct {
     source: *OpenAIClient,
     receipt: *CliSettledReceipt,
+    responses_cutoff: ?*CliResponsesCutoff = null,
 
     pub fn client(self: *CliCollectedClient, base: ai.ModelClient) ?ai.ModelClient {
         const stream_fn = base.streamFn orelse return null;
@@ -333,9 +410,13 @@ pub const CliCollectedClient = struct {
         const canonical = switch (self.source.api) {
             .chat => std.mem.eql(u8, self.source.base_url, ai.providers.defaultBaseUrl(.openai)) or
                 self.source.isCanonicalCollectedAntLing(),
-            .responses => self.source.isCanonicalCollectedResponses(),
+            .responses => self.source.isCanonicalCollectedResponses() or
+                (self.responses_cutoff == null and self.source.isCanonicalCollectedXaiResponses()),
         };
         if (!canonical) return null;
+        if (self.responses_cutoff) |cutoff| {
+            if (self.source.api != .responses or !cutoff.matches(self.source.max_output_tokens)) return null;
+        }
         return .{ .ptr = self, .completeFn = complete, .streamFn = stream };
     }
 
@@ -343,7 +424,7 @@ pub const CliCollectedClient = struct {
         const self: *CliCollectedClient = @ptrCast(@alignCast(ptr));
         self.receipt.clear();
         errdefer self.receipt.clear();
-        return self.source.request(gpa, messages, tools_json, null, self.receipt);
+        return self.source.request(gpa, messages, tools_json, null, self.receipt, self.responses_cutoff);
     }
 
     fn stream(
@@ -355,7 +436,7 @@ pub const CliCollectedClient = struct {
     ) anyerror!ai.ModelResponse {
         const self: *CliCollectedClient = @ptrCast(@alignCast(ptr));
         self.receipt.clear();
-        return self.source.request(gpa, messages, tools_json, sink, null);
+        return self.source.request(gpa, messages, tools_json, sink, null, self.responses_cutoff);
     }
 };
 
@@ -478,19 +559,61 @@ pub fn parseOpenAIResponse(gpa: std.mem.Allocator, response_json: []const u8) !a
 
 const ResponsesPrintCapture = struct {
     receipt: *CliSettledReceipt,
+    cutoff: ?*CliResponsesCutoff,
     layout: CliLayoutBuilder = .{},
+    groups: ?CliSettledReceipt.Layout.Google = .{},
+    starts_message: bool = true,
+    xai_nullable_logprobs: bool = false,
 
     pub fn reset(self: *ResponsesPrintCapture) void {
         self.receipt.clear();
         self.layout = .{};
+        self.groups = .{};
+        self.starts_message = true;
     }
 
     pub fn add(self: *ResponsesPrintCapture, existing_bytes: usize, text: []const u8) void {
         self.layout.add(existing_bytes, text);
     }
 
+    pub fn beginMessage(self: *ResponsesPrintCapture, existing_bytes: usize, empty: bool) void {
+        self.starts_message = true;
+        if (empty) self.addMessagePiece(existing_bytes, 0);
+    }
+
+    pub fn addMessagePiece(self: *ResponsesPrintCapture, existing_bytes: usize, len: usize) void {
+        if (self.groups) |*view| {
+            if (!view.add(existing_bytes, len, self.starts_message)) {
+                self.groups = null;
+            } else {
+                self.starts_message = false;
+            }
+        }
+    }
+
+    pub fn discardGroups(self: *ResponsesPrintCapture) void {
+        self.groups = null;
+    }
+
+    pub fn completeMessageGroups(self: *ResponsesPrintCapture, result: ai.ModelResponse) void {
+        if (self.groups) |view| {
+            if (view.count != 0) {
+                // Both settled decoders share the same bounded span verifier.
+                self.receipt.decoded(result, .{ .google = view });
+                return;
+            }
+        }
+        self.complete(result);
+    }
+
     pub fn complete(self: *ResponsesPrintCapture, result: ai.ModelResponse) void {
         if (self.layout.finish()) |layout| self.receipt.decoded(result, layout);
+    }
+
+    pub fn outputLimit(self: *ResponsesPrintCapture, root: std.json.Value) void {
+        const cutoff = self.cutoff orelse return;
+        const visible = @import("responses_private.zig").outputLimitText(root, cutoff.requested_tokens) orelse return;
+        cutoff.record(visible);
     }
 };
 
@@ -502,10 +625,31 @@ pub fn parseCliCollectedResponses(
     response_json: []const u8,
     receipt: ?*CliSettledReceipt,
 ) !ai.ModelResponse {
+    return parseCapturedCliResponses(source, gpa, response_json, receipt, null, null);
+}
+
+pub fn parseCapturedCliResponses(
+    source: *const OpenAIClient,
+    gpa: std.mem.Allocator,
+    response_json: []const u8,
+    receipt: ?*CliSettledReceipt,
+    cutoff: ?*CliResponsesCutoff,
+    effective_limit: ?usize,
+) !ai.ModelResponse {
+    if (cutoff) |bound| bound.reset();
     if (receipt) |tape| {
         tape.clear();
         if (source.isCanonicalCollectedResponses()) {
-            var capture: ResponsesPrintCapture = .{ .receipt = tape };
+            const observed: ?*CliResponsesCutoff = observe: {
+                const bound = cutoff orelse break :observe null;
+                if (!bound.matches(effective_limit) or !bound.matches(source.max_output_tokens)) break :observe null;
+                break :observe bound;
+            };
+            var capture: ResponsesPrintCapture = .{ .receipt = tape, .cutoff = observed };
+            return @import("responses_private.zig").parseResponse(gpa, response_json, &capture);
+        }
+        if (cutoff == null and source.isCanonicalCollectedXaiResponses()) {
+            var capture: ResponsesPrintCapture = .{ .receipt = tape, .cutoff = null, .xai_nullable_logprobs = true };
             return @import("responses_private.zig").parseResponse(gpa, response_json, &capture);
         }
     }
