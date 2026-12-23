@@ -102,6 +102,8 @@ fn label(raw: ?[]const u8) []const u8 {
     return if (@import("session.zig").validLabel(text)) text else "";
 }
 
+const max_model_groups = 256;
+
 pub const Builder = struct {
     memory: std.heap.ArenaAllocator,
     indices: std.StringHashMapUnmanaged(usize) = .empty,
@@ -112,6 +114,10 @@ pub const Builder = struct {
     }
 
     pub fn add(self: *Builder, source: Source, u: ?Usage, vendor: ?[]const u8, flavor: ?[]const u8, id: ?[]const u8) !void {
+        _ = try self.addIndexed(source, u, vendor, flavor, id);
+    }
+
+    fn addIndexed(self: *Builder, source: Source, u: ?Usage, vendor: ?[]const u8, flavor: ?[]const u8, id: ?[]const u8) !usize {
         const provider = label(vendor);
         const api = label(flavor);
         const model = label(id);
@@ -121,7 +127,7 @@ pub const Builder = struct {
         const key = try std.fmt.bufPrint(&buf, "{s}\x00{s}\x00{s}", .{ provider, api, model });
         const i = self.indices.get(key) orelse blk: {
             const n = self.groups.items.len;
-            if (n >= 256) return error.TooManyUsageModels;
+            if (n >= max_model_groups) return error.TooManyUsageModels;
             const a = self.memory.allocator();
             const owned = try a.dupe(u8, key);
             try self.groups.append(a, .{
@@ -137,12 +143,60 @@ pub const Builder = struct {
             inline else => |kind| @field(group.byKind, @tagName(kind)) += 1,
         }
         group.totals.add(u);
+        return i;
     }
 
     /// Move the allocation owner; do not reuse this builder afterwards.
     pub fn finish(self: *Builder) Models {
         for (self.groups.items) |*group| group.totals.finish();
         const result: Models = .{ .memory = self.memory, .groups = self.groups.items };
+        self.* = undefined;
+        return result;
+    }
+};
+
+const GroupChargeCeiling = struct {
+    exact_sum: ChargeUnits = 0,
+    has_only_finite_nonnegative_amounts: bool = true,
+    above_ceiling: bool = false,
+};
+
+/// Explicit stored-branch evidence keeps the original rounding and output
+/// shape, but never reports a finite cost for an exact sum above the ceiling.
+pub const BranchModelBuilder = struct {
+    grouped: Builder,
+    // Indexed only by the existing capped group table. No extra allocations.
+    ceilings: [max_model_groups]GroupChargeCeiling = undefined,
+
+    pub fn init(a: std.mem.Allocator) BranchModelBuilder {
+        return .{ .grouped = Builder.init(a) };
+    }
+
+    pub fn deinit(self: *BranchModelBuilder) void {
+        self.grouped.memory.deinit();
+        self.* = undefined;
+    }
+
+    pub fn add(self: *BranchModelBuilder, source: Source, u: ?Usage, vendor: ?[]const u8, flavor: ?[]const u8, id: ?[]const u8) !void {
+        const old_count = self.grouped.groups.items.len;
+        const i = try self.grouped.addIndexed(source, u, vendor, flavor, id);
+        if (i == old_count) self.ceilings[i] = .{};
+        const charge = (if (u) |usage| usage.cost else null) orelse return;
+        const check = &self.ceilings[i];
+        if (!std.math.isFinite(charge.total) or charge.total < 0) {
+            // Malformed amounts are a separate policy; do not reinterpret them here.
+            check.has_only_finite_nonnegative_amounts = false;
+            return;
+        }
+        if (!check.has_only_finite_nonnegative_amounts or check.above_ceiling) return;
+        check.above_ceiling = !accumulateChargeUnits(&check.exact_sum, chargeUnits(charge.total));
+    }
+
+    pub fn finish(self: *BranchModelBuilder) Models {
+        for (self.grouped.groups.items, self.ceilings[0..self.grouped.groups.items.len]) |*group, check| {
+            if (check.has_only_finite_nonnegative_amounts and check.above_ceiling) group.totals.cost = .null;
+        }
+        const result = self.grouped.finish();
         self.* = undefined;
         return result;
     }
@@ -201,27 +255,33 @@ fn storedChargeKind(raw_usage: Value, charge: Cost) StoredChargeKind {
     return .legacy_unclassified;
 }
 
-const ArchiveCharges = struct {
-    // Measure admitted nonnegative binary64 prices in units of 2^-1074.
-    // The maximum finite value has a 53-bit significand shifted by 2045.
-    const Units = u2098;
-    const ceiling_units = chargeUnits(std.math.floatMax(f64));
+// Measure admitted nonnegative binary64 prices in units of 2^-1074.
+// The maximum finite value has a 53-bit significand shifted by 2045.
+const ChargeUnits = u2098;
+const ceiling_units = chargeUnits(std.math.floatMax(f64));
 
+fn chargeUnits(amount: f64) ChargeUnits {
+    std.debug.assert(std.math.isFinite(amount) and amount >= 0);
+    const bits: u64 = @bitCast(amount);
+    const fraction: u52 = @truncate(bits);
+    const exponent: u11 = @truncate(bits >> 52);
+    if (exponent == 0) return fraction; // Includes either signed zero.
+    const significand = (@as(u53, 1) << 52) | @as(u53, fraction);
+    const shift: u12 = @intCast(exponent - 1);
+    return @as(ChargeUnits, significand) << shift;
+}
+
+fn accumulateChargeUnits(sum: *ChargeUnits, increment: ChargeUnits) bool {
+    if (increment > ceiling_units - sum.*) return false;
+    sum.* += increment;
+    return true;
+}
+
+const ArchiveCharges = struct {
     result: ArchiveChargeEvidence = .{},
     sum: f64 = 0,
-    exact_sum: Units = 0,
+    exact_sum: ChargeUnits = 0,
     overflowed: bool = false,
-
-    fn chargeUnits(amount: f64) Units {
-        std.debug.assert(std.math.isFinite(amount) and amount >= 0);
-        const bits: u64 = @bitCast(amount);
-        const fraction: u52 = @truncate(bits);
-        const exponent: u11 = @truncate(bits >> 52);
-        if (exponent == 0) return fraction; // Includes either signed zero.
-        const significand = (@as(u53, 1) << 52) | @as(u53, fraction);
-        const shift: u12 = @intCast(exponent - 1);
-        return @as(Units, significand) << shift;
-    }
 
     fn add(self: *ArchiveCharges, usage: ?Usage, raw: Value) void {
         const charge = (if (usage) |valid| valid.cost else null) orelse {
@@ -245,11 +305,10 @@ const ArchiveCharges = struct {
         const increment = chargeUnits(charge.total);
         // Keep the reported number rounded as before, but never let that
         // rounding hide an exact aggregate above the finite range.
-        if (!std.math.isFinite(after) or increment > ceiling_units - self.exact_sum) {
+        if (!std.math.isFinite(after) or !accumulateChargeUnits(&self.exact_sum, increment)) {
             self.overflowed = true;
             return;
         }
-        self.exact_sum += increment;
         self.sum = after;
     }
 

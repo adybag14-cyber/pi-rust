@@ -1459,8 +1459,8 @@ pub const Session = struct {
             if (row.usageSource()) |source| try newest_first.append(a, .{ .entry = row, .source = source });
         }
 
-        var builder = accounting.Builder.init(a);
-        errdefer builder.memory.deinit();
+        var builder = accounting.BranchModelBuilder.init(a);
+        errdefer builder.deinit();
         var remaining = newest_first.items.len;
         while (remaining != 0) {
             remaining -= 1;

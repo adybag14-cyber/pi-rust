@@ -357,7 +357,7 @@ fn convertWithTreeUse(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: 
         // A retained pre-compaction response, or an edited prefix, no
         // longer measures the projected conversation. Preserve its cost.
         const stale = if (reset_at) |n| i <= n else false;
-        try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale);
+        try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale, context != null);
         if (tree) retained[i] = row.id;
         try applyProjectedLabel(&session, row.id, labels.get(row.id));
     }
@@ -411,7 +411,7 @@ fn addSummary(s: *Session, arena: Allocator, row: Row, label: []const u8, text: 
     try s.appendProjected(.{ .id = row.id, .parent_id = null, .kind = .summary, .role = "user", .content = summary, .source_stamp = row.stamp() });
 }
 
-fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, role: []const u8, msg: Value, content: Value, reset: bool) !void {
+fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, role: []const u8, msg: Value, content: Value, reset: bool, detached_explanation: bool) !void {
     const assistant = eq(role, "assistant");
     const tool = eq(role, "toolResult");
     if (!assistant and !tool and !eq(role, "user") and !eq(role, "custom")) return error.UnsupportedMessage;
@@ -467,6 +467,14 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
     const custom = eq(role, "custom");
     const display = if (custom) msg.object.get("display") orelse Value{ .bool = false } else Value{ .bool = false };
     if (display != .bool) return error.InvalidSession;
+    // A capped Pi reply can have tool blocks that were never executed.
+    // Keep its length status, but omit those calls from detached inspection.
+    // The regular import still checks the original native stop/call invariant.
+    const archived_stop = if (detached_explanation and assistant)
+        msg.object.get("stopReason") orelse Value.null
+    else
+        Value.null;
+    const omit_capped_calls = archived_stop == .string and eq(archived_stop.string, "length");
     try s.appendProjectedNode(.{
         .id = row.id,
         .source_stamp = row.stamp(),
@@ -478,7 +486,7 @@ fn addMessage(s: *Session, arena: Allocator, row: Row, parent_id: ?[]const u8, r
         .content = text.written(),
         .projected_assistant_rpc_text = if (rpc_text) |*actual| actual.written() else null,
         .tool_call_id = if (tool) try string(msg, "toolCallId") else null,
-        .tool_calls_json = if (calls.written().len > 0) calls.written() else null,
+        .tool_calls_json = if (calls.written().len > 0 and !omit_capped_calls) calls.written() else null,
         .tool_name = if (tool and msg.object.contains("toolName")) try string(msg, "toolName") else null,
         .is_error = if (msg.object.get("isError")) |v| v == .bool and v.bool else false,
         .usage = usage,
