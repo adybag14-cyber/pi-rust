@@ -229,3 +229,34 @@ The frozen 771-row checklist is unchanged. The three additional overlay records 
 - **SES-034 (non-billable local compaction)**: Independently executed Windows L762/L765/L767 and Ubuntu L748/L751/L753 establish active-path local compaction, no extra call and no rebilling or inflated usage across compaction and reopen. Provider-generated summaries remain separate under RPC-016.
 
 Reconciliation with these three overlay records is **187 Verified / 339 Partial / 231 Missing / 14 Not applicable** over 771 original criteria. This is a reconciliation of the append, not a claim of additional source changes or platform coverage.
+
+### 2026-12-23: explicit palette loading in the native CLI (CLI-031)
+
+This single overlay record uses independently accepted main 4eac9c10bf034ba26d3e5e1efa4f5657c012ec73, tree f503eb9d4383008132df8f8a02c9a5513594e301. [Protected Windows and Ubuntu](https://github.com/adybag14-cyber/pi-rust/actions/runs/51407376019) used the exact normal #296 preview; [independent Windows and Ubuntu](https://github.com/adybag14-cyber/pi-rust/actions/runs/51409333720) rebuilt merged main. Both reported the same 568 native outcomes as the previous accepted source: Windows 525 passed and 43 skipped, Ubuntu 563 passed and five skipped, zero failures. The stock root counts are 910/912 Windows and 911/912 Ubuntu. No macOS claim.
+
+Six exact local controls also passed the protected checks (Windows lines , , , , ,  and Ubuntu lines , , , , , ) and the independent checks (Windows lines 641, 642, 643, 644, 647, 984 and Ubuntu lines 628, 629, 630, 631, 634, 971). Separately, exact same-tree local Windows and genuine Ubuntu WSL passed all 11 named roots (18 total) and all six selected native controls without skips. Local Windows canonical 03CFDCF6C010BE3EC3EEBB135E87C114AA3862F9851FDB349E2C100E6987614E; WSL canonical B80B225C711E1162189B742CB0347977C945259FCC206033AF293D91622BBDC4.
+
+Exact local root names:
+- portable leading-dot explicit theme directory aliases share one successful snapshot load
+- repeated explicit theme spellings open once per snapshot within the existing file budget
+- direct explicit palette no-follow open preserves the ordinary byte boundary and last good
+- explicit palette name collisions retain the first validated color generation
+- explicit OKLCH palettes retain gamut mapping at both terminal color depths
+- a direct explicit palette accepts its exact documented byte limit
+- an explicit held palette directory accepts its exact documented byte limit
+- declared and explicit palettes cannot replace the built-in system choice
+- top-level theme rules precede automatic payloads and keep batch limits and last good
+- Pi OKHSL red cusp, grayscale endpoints, wrapped hue and RGB shorthands
+- reject malformed colors, infinities and terminal controls
+
+Exact native control names:
+- test_interactive_themes_are_inert_trust_scoped_and_tty_gated
+- test_configured_theme_files_respect_project_scope_and_no_themes
+- test_no_themes_keeps_explicit_palettes_and_selected_builtin_through_reload
+- test_registered_package_palettes_are_opt_in_trust_scoped_and_disabled_before_open
+- test_invalid_theme_file_never_renders_supplied_escape_sequences
+- test_reload_replaces_theme_snapshot_only_after_success
+
+Native handles ordinary JSON FILE/DIR sources with first successful explicit parsed-name precedence. Distinct supplied files still validate and count. Byte-identical spelling and one leading ./ on a valid portable relative spelling share an already-held comparison key after actual success; the path is not rewritten. Both 33-file argument orders load once, 64 succeeds and 65 refuses. A direct ordinary file uses an existing no-follow read-only descriptor and retains the exact 64 KiB and one-byte-over boundary and BOM handling. Trust, no-follow, file/byte limits and atomic last-good rollback remain. Native intentionally does not equate all resolved aliases, and its enabled missing/invalid-file refusal differs from Pi warning and continuation. The native ASCII-insensitive JSON suffix differs from Pi lowercase suffix selection. Explicit present files remain available with automatic discovery disabled. No executable-module, expanded resource, or CLI-032 claim.
+
+Reconciliation after this single append: **188 Verified / 338 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
