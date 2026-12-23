@@ -1270,10 +1270,11 @@ fn start(init: std.process.Init) !void {
     const code_indent: tui.markdown.CodeIndent = if (interactive_terminal) settings.markdown_code_indent else .{};
     const output_pad = interactive_terminal and settings.output_pad;
     const usage_notices: coding.settings.NoticeSettings = if (interactive_terminal) settings.notices else .{};
-    const terminal_links = interactive_terminal and tui.capabilities.links(
+    var terminal_links = interactive_terminal and tui.capabilities.links(
         if (settings.terminal_links_explicit) settings.terminal_links else null,
         environ.get("PI_HYPERLINKS"),
     );
+    const startup_terminal_links = terminal_links;
     const hardware_cursor_override = environ.get("PI_HARDWARE_CURSOR");
     const terminal_clipboard = tui.clipboard.allowed(
         fullscreen,
@@ -1436,6 +1437,10 @@ fn start(init: std.process.Init) !void {
             fullscreen and settings.terminal_progress,
             local_fullscreen_terminal and screen_open and paste_enabled and !trust_project,
         );
+        terminal_links = presentation.laterTurnLinks(
+            startup_terminal_links,
+            local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null and !agent_cfg.stream and !agent_cfg.verbose,
+        );
         if (!input.literal and std.mem.eql(u8, trimmed[0..command_end], "/attach")) {
             if (!local_fullscreen_terminal) {
                 try tui.render.printLine(io, "Attachments require a direct local fullscreen terminal.");
@@ -1530,7 +1535,7 @@ fn start(init: std.process.Init) !void {
                     &settings,
                     local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null,
                 ),
-                .transcript_wheel = settings.transcript_wheel,
+                .transcript_wheel = presentation.transcriptWheel(settings.transcript_wheel, local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null),
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = presentation.collapseChangelog(
                     settings.collapse_changelog,

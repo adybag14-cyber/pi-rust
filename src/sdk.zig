@@ -32,6 +32,10 @@ pub const BranchList = agent.session.BranchList;
 pub const SessionTree = agent.session.SessionTree;
 pub const TreeEntry = agent.session.TreeEntry;
 pub const jsonlTree = agent.session.jsonlTree;
+pub const ArchiveEntryStructure = agent.session.ArchiveEntryStructure;
+/// Read only one raw ancestry from caller-supplied native or Pi JSONL.
+/// No contents or payloads are returned. Call deinit on a present result.
+pub const inspectJsonlEntryStructure = agent.session.inspectJsonlEntryStructure;
 pub const ModelStats = @import("agent/accounting.zig").Models;
 pub const UsageEvidenceSource = usage_evidence.Source;
 pub const UsageEvidenceReading = usage_evidence.Reading;
@@ -1784,6 +1788,23 @@ pub fn inspectJsonlFromReader(gpa: Allocator, reader: ArchiveReader, expected_le
     return inspectJsonl(gpa, staged.bytes, staged.view);
 }
 
+/// Read exactly expected_len caller bytes and verify EOF before the same
+/// numeric archive audit as inspectArchiveUsageEvidence. Scope and origin
+/// are explicit; the result holds no source slices. No file or model is opened.
+pub fn inspectArchiveUsageEvidenceFromReader(gpa: Allocator, reader: ArchiveReader, expected_len: usize, options: ArchiveUsageOptions) !ArchiveUsageEvidence {
+    // The staging view only determines whether to copy a selector.
+    const view: ArchiveView = switch (options.scope) {
+        .whole_file => .active,
+        .ancestry => |id| .{ .leaf = if (id.len != 0) id else return error.UnknownEntry },
+    };
+    try checkArchiveReaderBounds(expected_len, view);
+    const staged = try stageArchiveRead(gpa, reader, expected_len, view);
+    defer staged.deinit(gpa);
+    var audit = options;
+    if (staged.view == .leaf) audit.scope = .{ .ancestry = staged.view.leaf };
+    return inspectArchiveUsageEvidence(gpa, staged.bytes, audit);
+}
+
 /// Export one exact, unprojected branch of caller-supplied native JSONL as
 /// Pi v3. Both archives use the existing size limit. The caller supplies a
 /// fallback Unix time in milliseconds and frees the owned result with gpa.
@@ -2324,6 +2345,10 @@ pub fn inspectPiProjection(gpa: Allocator, bytes: []const u8, leaf_id: ?[]const 
     var loaded = try pi.explain(gpa, bytes, leaf_id, &context);
     defer loaded.deinit();
     errdefer context.deinit();
+    // Pi clears a blank latest title. Keep nonblank names literal and do
+    // not apply this presentation rule to shared or writable archives.
+    if (loaded.name.len != 0 and @import("agent/command_space.zig").trim(loaded.name).len == 0)
+        try loaded.setName("");
     const history = try History.snapshot(gpa, &loaded, .{ .after = null });
     return .{ .context = context, .history = history };
 }
@@ -2505,6 +2530,7 @@ pub const ActiveVisibleForkCandidates = struct {
         var positions: [maximum_candidates]usize = undefined;
         var count: usize = 0;
         var inspected: usize = 0;
+        var charged_candidates: usize = 0;
         var before = physical_rows;
         var identifiers_left: usize = PreparedTreeInputs.max_identifier_bytes;
         var presentation_left: usize = max_presentation_scan;
@@ -2533,8 +2559,14 @@ pub const ActiveVisibleForkCandidates = struct {
             // Preserve the visible view's admitted-source budget even
             // though the result never owns or returns this message text.
             const source_bytes = entry.id.len +| entry.content.len;
-            if (count == positions.len or source_bytes > source_left) return error.VisibleForkReviewLimit;
+            if (charged_candidates == positions.len or source_bytes > source_left) return error.VisibleForkReviewLimit;
             source_left -= source_bytes;
+            charged_candidates += 1;
+            // Preserve the old review budget even when an imported image
+            // marker stands in for an empty authored draft.
+            if (entry.projected_assistant_rpc_text) |authored| {
+                if (authored.len == 0) continue;
+            }
             positions[count] = position;
             count += 1;
         }
@@ -3056,6 +3088,17 @@ pub const AgentSession = struct {
             .steering = if (kind == .steer) texts else &.{},
             .follow_up = if (kind == .followUp) texts else &.{},
         };
+    }
+
+    /// Atomically take both lanes' pending plaintext drafts, preserving
+    /// each lane's order, attachments and already claimed work. Allocation
+    /// failure leaves both lanes unchanged. Safe from a prompt listener.
+    /// Call deinit on the returned snapshot.
+    pub fn takePendingPlainTextDrafts(self: *AgentSession, allocator: Allocator) !QueueSnapshot {
+        var memory = std.heap.ArenaAllocator.init(allocator);
+        errdefer memory.deinit();
+        const pending_text = try self.queue.takeAllPlainDrafts(memory.allocator());
+        return .{ .memory = memory, .steering = pending_text.steering, .follow_up = pending_text.followUp };
     }
 
     /// Discard only queued drafts in this lane, never an already claimed
@@ -6205,6 +6248,128 @@ test "SDK pulls plain text from one queue lane without losing images or the acti
     try t.expectEqualStrings("image-only kept", reply.final_text);
 }
 
+test "SDK atomically recovers both plaintext lanes without taking attachments or claimed drafts" {
+    const t = std.testing;
+    const a = t.allocator;
+    const PlainRecoveryWatch = struct {
+        events: usize = 0,
+        steering: usize = 0,
+        follow_up: usize = 0,
+
+        fn receive(raw: ?*anyopaque, pending_text: PendingQueueText) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.events += 1;
+            self.steering = pending_text.steering.len;
+            self.follow_up = pending_text.follow_up.len;
+        }
+    };
+    const steering_one = "first plain steer";
+    const steering_two = "second plain steer";
+    const follow_one = "first plain follow-up";
+    const long_follow = [_]u8{'x'} ** (8 * 1024);
+    const image = "GIF89a0000";
+
+    // Independently price the first lane and one second-lane copy. The long
+    // final draft then takes a real, later backing allocation with resize off.
+    const late_index = calibrated: {
+        var backing = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        var reference = std.heap.ArenaAllocator.init(backing.allocator());
+        defer reference.deinit();
+        const scratch = reference.allocator();
+        const steering_rows = try scratch.alloc([]const u8, 2);
+        steering_rows[0] = try scratch.dupe(u8, steering_one);
+        steering_rows[1] = try scratch.dupe(u8, steering_two);
+        const follow_rows = try scratch.alloc([]const u8, 2);
+        follow_rows[0] = try scratch.dupe(u8, follow_one);
+        const before_last = backing.alloc_index;
+        follow_rows[1] = try scratch.dupe(u8, &long_follow);
+        try t.expect(before_last > 0 and backing.alloc_index > before_last);
+        break :calibrated before_last;
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var recovered = capture: {
+        var watch: PlainRecoveryWatch = .{};
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .allow_images = true, .follow_up_mode = .all });
+        defer live.deinit();
+        try live.subscribePendingQueue(.{ .context = &watch, .receive = PlainRecoveryWatch.receive });
+        live.queue.begin(0);
+        defer live.queue.finish();
+
+        try live.queueInput(.steer, .{ .text = "already claimed", .images = &.{image} });
+        const claimed = (try live.queue.pop(false)) orelse return error.MissingClaimedFixture;
+        defer claimed.deinit();
+        const claimed_data = claimed.items[0].images[0].data.ptr;
+
+        try live.steer(steering_one);
+        try live.queueInput(.steer, .{ .text = "keep the steer attachment", .images = &.{image} });
+        try live.steer(steering_two);
+        try live.followUp(follow_one);
+        try live.queueInput(.followUp, .{ .images = &.{image} });
+        try live.followUp(&long_follow);
+
+        const before = live.inspectPendingQueue(null).?;
+        const before_events = watch.events;
+        const before_bytes = live.queue.bytes;
+        const first_address = @intFromPtr(live.queue.steering.pending.items[0].text.ptr);
+        const steer_image = live.queue.steering.pending.items[1].images.ptr;
+        const later_image = live.queue.follow.pending.items[1].images.ptr;
+        var old = try live.getQueue(a);
+        defer old.deinit();
+
+        var refused = t.FailingAllocator.init(a, .{ .fail_index = late_index, .resize_fail_index = 0 });
+        try t.expectError(error.OutOfMemory, live.takePendingPlainTextDrafts(refused.allocator()));
+        try t.expect(refused.has_induced_failure);
+        try t.expectEqual(late_index, refused.alloc_index);
+        try t.expectEqual(refused.allocated_bytes, refused.freed_bytes);
+        try t.expectEqualDeep(before, live.inspectPendingQueue(null).?);
+        try t.expectEqual(before_events, watch.events);
+        try t.expectEqual(before_bytes, live.queue.bytes);
+        try t.expectEqual(first_address, @intFromPtr(live.queue.steering.pending.items[0].text.ptr));
+        try t.expect(live.queue.steering.pending.items[1].images.ptr == steer_image);
+        try t.expect(live.queue.follow.pending.items[1].images.ptr == later_image);
+        var current = try live.getQueue(a);
+        defer current.deinit();
+        try t.expectEqualDeep(old.steering, current.steering);
+        try t.expectEqualDeep(old.follow_up, current.follow_up);
+
+        var result = try live.takePendingPlainTextDrafts(a);
+        errdefer result.deinit();
+        try t.expectEqual(@as(usize, 2), result.steering.len);
+        try t.expectEqual(@as(usize, 2), result.follow_up.len);
+        try t.expect(@intFromPtr(result.steering[0].ptr) != first_address);
+        try t.expectEqual(before.revision + 1, live.inspectPendingQueue(null).?.revision);
+        try t.expectEqual(before_events + 1, watch.events);
+        try t.expectEqual(@as(usize, 1), watch.steering);
+        try t.expectEqual(@as(usize, 1), watch.follow_up);
+        try t.expectEqual(@as(usize, 2), live.pending());
+        try t.expectEqualStrings("keep the steer attachment", live.queue.steering.pending.items[0].text);
+        try t.expectEqualStrings("", live.queue.follow.pending.items[0].text);
+        try t.expect(live.queue.steering.pending.items[0].images.ptr == steer_image);
+        try t.expect(live.queue.follow.pending.items[0].images.ptr == later_image);
+        try t.expectEqualStrings("already claimed", claimed.items[0].text);
+        try t.expect(claimed.items[0].images[0].data.ptr == claimed_data);
+        try t.expect(live.queue.busy() and !live.queue.aborted());
+        try t.expect(live.queueMode(.steer) == .@"one-at-a-time" and live.queueMode(.followUp) == .all);
+
+        var no_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        var no_plain = try live.takePendingPlainTextDrafts(no_allocation.allocator());
+        defer no_plain.deinit();
+        try t.expect(no_plain.steering.len == 0 and no_plain.follow_up.len == 0);
+        try t.expect(!no_allocation.has_induced_failure);
+        try t.expectEqual(before.revision + 1, live.inspectPendingQueue(null).?.revision);
+        try t.expectEqual(before_events + 1, watch.events);
+        break :capture result;
+    };
+    defer recovered.deinit();
+    try t.expectEqualStrings(steering_one, recovered.steering[0]);
+    try t.expectEqualStrings(steering_two, recovered.steering[1]);
+    try t.expectEqualStrings(follow_one, recovered.follow_up[0]);
+    try t.expectEqualStrings(&long_follow, recovered.follow_up[1]);
+    try t.expect(mock.index == 0);
+}
+
 test "SDK pending queue subscription observes committed drafts before old user delivery" {
     const t = std.testing;
     const a = t.allocator;
@@ -9164,6 +9329,127 @@ test "direct children fit final owned history without a temporary pointer vector
     try t.expectEqualStrings("y", result.entries[1].content);
 }
 
+test "SDK raw entry structure owns one original ancestry through compaction and edits" {
+    const t = std.testing;
+    const a = t.allocator;
+    const extension =
+        \\{"type":"future_opaque_kind","id":"other-branch","parentId":"a","data":"fictional opaque data"}
+        \\{"type":"thinking_level_change","id":"level","parentId":"k","thinkingLevel":"low"}
+        \\{"type":"model_change","id":"model","parentId":"level","provider":"fictional","modelId":"model"}
+        \\{"type":"usage","id":"receipt","parentId":"model","usage":{"input":1}}
+        \\{"type":"branch_summary","id":"branch-summary","parentId":"receipt","summary":"branch recap"}
+        \\{"type":"label","id":"bookmark","parentId":"branch-summary","targetId":"b","label":"fictional label"}
+        \\{"type":"session_info","id":"title","parentId":"bookmark","name":"fictional title"}
+    ;
+    const archive = projection_fixture ++ "\n" ++ extension;
+    const raw_ids = [_][]const u8{
+        "a",     "b",     "c",       "d",              "e",        "f",     "g", "h", "i", "j", "k",
+        "level", "model", "receipt", "branch-summary", "bookmark", "title",
+    };
+    const tags = [_]ArchiveEntryStructure.Kind{
+        .message,               .message,      .message, .custom,         .compaction, .message,      .compaction, .context_edit, .context_edit, .custom_message, .context_edit,
+        .thinking_level_change, .model_change, .usage,   .branch_summary, .label,      .session_info,
+    };
+
+    var owned = capture: {
+        const mutable_bytes = try a.dupe(u8, archive);
+        defer a.free(mutable_bytes);
+        var selector = [_]u8{'h'};
+        var selected = (try inspectJsonlEntryStructure(a, mutable_bytes, .{ .ancestry = &selector })) orelse return error.MissingStructureFixture;
+        errdefer selected.deinit();
+        const active = (try inspectJsonlEntryStructure(a, mutable_bytes, .active)) orelse return error.MissingStructureFixture;
+        @memset(mutable_bytes, 'x');
+        @memset(&selector, 'x');
+        break :capture .{ .active = active, .selected = selected };
+    };
+    defer owned.active.deinit();
+    defer owned.selected.deinit();
+
+    try t.expectEqual(raw_ids.len, owned.active.rows.len);
+    try t.expectEqual(@as(usize, 8), owned.selected.rows.len);
+    try t.expectEqualDeep(@as([]const ArchiveEntryStructure.Row, owned.active.rows[0..8]), owned.selected.rows);
+    for (owned.active.rows, raw_ids, tags, 0..) |row, id, tag, i| {
+        try t.expectEqualStrings(id, row.entry_id);
+        try t.expectEqual(tag, row.kind);
+        if (i == 0) {
+            try t.expect(row.parent_id == null);
+        } else {
+            try t.expectEqualStrings(raw_ids[i - 1], row.parent_id.?);
+        }
+    }
+
+    const shape_only = try std.json.Stringify.valueAlloc(a, owned.active.rows, .{});
+    defer a.free(shape_only);
+    for ([_][]const u8{ "sibling", "other-branch", "forgotten", "superseded", "branch recap", "fictional title" }) |omitted|
+        try t.expect(std.mem.indexOf(u8, shape_only, omitted) == null);
+
+    // The projected reader really prunes a/c/e/j, advances g, and edits b.
+    // Neither the original parent links nor the selected raw tip did that.
+    var projected = try inspectPiProjection(a, archive, null);
+    defer projected.deinit();
+    try t.expectEqualStrings("title", projected.context.selected_leaf.?);
+    try t.expectEqualStrings("branch-summary", projected.history.leaf.?);
+    const projected_ids = [_][]const u8{ "g", "b", "f", "branch-summary" };
+    try t.expectEqual(projected_ids.len, projected.history.entries.len);
+    for (projected.history.entries, projected_ids) |row, id| try t.expectEqualStrings(id, row.id);
+    try t.expectEqualStrings("edited", projected.history.entries[1].content);
+    try t.expectError(error.UnknownEntry, inspectPiProjection(a, archive, "absent"));
+
+    var sibling = (try inspectJsonlEntryStructure(a, archive, .{ .ancestry = "sibling" })) orelse return error.MissingStructureFixture;
+    defer sibling.deinit();
+    try t.expectEqual(@as(usize, 2), sibling.rows.len);
+    try t.expectEqualStrings("a", sibling.rows[1].parent_id.?);
+    try t.expectEqualStrings("sibling", sibling.rows[1].entry_id);
+    var future = (try inspectJsonlEntryStructure(a, archive, .{ .ancestry = "other-branch" })) orelse return error.MissingStructureFixture;
+    defer future.deinit();
+    try t.expectEqual(@as(usize, 2), future.rows.len);
+    try t.expectEqual(.other, future.rows[1].kind);
+    try t.expectEqualStrings("a", future.rows[1].parent_id.?);
+    try t.expectEqualStrings("other-branch", future.rows[1].entry_id);
+    for ([_][]const u8{ "absent", "" }) |missing_id| {
+        if (try inspectJsonlEntryStructure(a, archive, .{ .ancestry = missing_id })) |unexpected_value| {
+            var unexpected = unexpected_value;
+            defer unexpected.deinit();
+            return error.ExpectedMissingStructureFixture;
+        }
+    }
+
+    const native =
+        \\{"type":"header","id":"native-structure","cwd":".","tipId":{"emptyRoot":true}}
+        \\{"type":"message","id":"held","parentId":null,"role":"user","content":"held native data"}
+    ;
+    var empty = (try inspectJsonlEntryStructure(a, native, .active)) orelse return error.MissingStructureFixture;
+    defer empty.deinit();
+    try t.expectEqual(@as(usize, 0), empty.rows.len);
+    var native_selected = (try inspectJsonlEntryStructure(a, native, .{ .ancestry = "held" })) orelse return error.MissingStructureFixture;
+    defer native_selected.deinit();
+    try t.expectEqual(@as(usize, 1), native_selected.rows.len);
+    try t.expectEqualStrings("held", native_selected.rows[0].entry_id);
+    try t.expect(native_selected.rows[0].parent_id == null);
+    try t.expectEqual(.message, native_selected.rows[0].kind);
+
+    // Even an earlier or missing selection does not bypass validation of
+    // later supplied rows. Only the selected output is withheld or returned.
+    const head = "{\"type\":\"session\",\"version\":3,\"id\":\"bad-structure\",\"cwd\":\".\"}\n";
+    const first_node = "{\"type\":\"message\",\"id\":\"first\",\"parentId\":null}\n";
+    const bad_parent = "{\"type\":\"message\",\"id\":\"later\",\"parentId\":\"missing-parent\"}";
+    const missing_parent = "{\"type\":\"message\",\"id\":\"later\"}";
+    try t.expectError(error.InvalidSession, inspectJsonlEntryStructure(a, head ++ first_node ++ bad_parent, .{ .ancestry = "first" }));
+    try t.expectError(error.InvalidSession, inspectJsonlEntryStructure(a, head ++ first_node ++ missing_parent, .{ .ancestry = "absent" }));
+    try t.expectError(error.InvalidSession, inspectJsonlEntryStructure(a, head ++ first_node ++ first_node, .active));
+    const deep = "{\"type\":\"custom\",\"id\":\"later\",\"parentId\":\"first\",\"data\":" ++ ("[" ** 97) ++ "0" ++ ("]" ** 97) ++ "}";
+    try t.expectError(error.JsonTooDeep, inspectJsonlEntryStructure(a, head ++ first_node ++ deep, .{ .ancestry = "first" }));
+
+    const RawAncestrySweep = struct {
+        fn check(allocator: Allocator) !void {
+            var captured = (try inspectJsonlEntryStructure(allocator, archive, .active)) orelse return error.MissingStructureFixture;
+            defer captured.deinit();
+            try std.testing.expectEqual(raw_ids.len, captured.rows.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RawAncestrySweep.check, .{});
+}
+
 test "embedded entry inspection follows side branches without changing the active leaf" {
     const t = std.testing;
     const a = t.allocator;
@@ -9471,6 +9757,89 @@ const projection_fixture =
     \\{"type":"custom_message","id":"j","parentId":"i","customType":"note","display":true}
     \\{"type":"context_edit","id":"k","parentId":"j","targetId":"j","replacement":null}
 ;
+
+test "SDK detached Pi projection clears the latest blank title without changing selected rows or other views" {
+    const t = std.testing;
+    const a = t.allocator;
+    const head =
+        \\{"type":"session","version":3,"id":"pi-detached-title","cwd":"."}
+        \\{"type":"session_info","id":"old-title","parentId":null,"name":"earlier title"}
+        \\{"type":"message","id":"early","parentId":"old-title","message":{"role":"user","content":"early selected text"}}
+        \\{"type":"message","id":"later","parentId":"old-title","message":{"role":"user","content":"other branch text"}}
+    ;
+    const blank = head ++ "\n{\"type\":\"session_info\",\"id\":\"latest-title\",\"parentId\":\"later\",\"name\":\" \\u00a0\\u3000 \"}";
+    const nonblank = head ++ "\n{\"type\":\"session_info\",\"id\":\"latest-title\",\"parentId\":\"later\",\"name\":\"  intact title\\u00a0 \"}";
+    const blank_value = " \u{a0}\u{3000} ";
+    const TitleRead = struct {
+        bytes: []const u8,
+        offset: usize = 0,
+        eof_checks: usize = 0,
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const count = @min(@min(dest.len, 7), self.bytes.len - self.offset);
+            if (count == 0) {
+                self.eof_checks += 1;
+                return 0;
+            }
+            @memcpy(dest[0..count], self.bytes[self.offset..][0..count]);
+            self.offset += count;
+            return count;
+        }
+    };
+
+    var direct = try inspectPiProjection(a, blank, "early");
+    defer direct.deinit();
+    var from_reader = captured: {
+        const supplied = try a.dupe(u8, blank);
+        defer a.free(supplied);
+        var selected = [_]u8{ 'e', 'a', 'r', 'l', 'y' };
+        var source: TitleRead = .{ .bytes = supplied };
+        var outcome = try inspectPiProjectionFromReader(a, .{ .context = &source, .readFn = TitleRead.read }, supplied.len, &selected);
+        errdefer outcome.deinit();
+        try t.expectEqual(supplied.len, source.offset);
+        try t.expectEqual(@as(usize, 1), source.eof_checks);
+        @memset(supplied, 'x');
+        @memset(&selected, 'x');
+        break :captured outcome;
+    };
+    defer from_reader.deinit();
+    for ([_]*const PiProjection{ &direct, &from_reader }) |projection| {
+        try t.expectEqualStrings("", projection.history.name);
+        try t.expectEqualStrings("early", projection.context.selected_leaf.?);
+        try t.expectEqualStrings("early", projection.history.leaf.?);
+        try t.expectEqual(@as(usize, 1), projection.history.entries.len);
+        try t.expectEqualStrings("early selected text", projection.history.entries[0].content);
+        try t.expectEqualStrings("old-title", projection.context.entries[0].id);
+    }
+
+    var active = try inspectPiProjection(a, blank, null);
+    defer active.deinit();
+    try t.expectEqualStrings("", active.history.name);
+    try t.expectEqualStrings("latest-title", active.context.selected_leaf.?);
+    try t.expectEqualStrings("later", active.history.leaf.?);
+    try t.expectEqualStrings("other branch text", active.history.entries[0].content);
+
+    var still_literal = try inspectPiProjection(a, nonblank, "early");
+    defer still_literal.deinit();
+    try t.expectEqualStrings("  intact title\u{a0} ", still_literal.history.name);
+    try t.expectEqualStrings("early", still_literal.history.leaf.?);
+
+    var common_pi = try inspectJsonl(a, blank, .{ .leaf = "early" });
+    defer common_pi.deinit();
+    try t.expectEqualStrings(blank_value, common_pi.name);
+    try t.expectEqualStrings("early", common_pi.leaf.?);
+
+    const native =
+        \\{"type":"header","id":"native-detached-title","cwd":".","name":" \u00a0\u3000 "}
+        \\{"type":"message","id":"native","parentId":null,"role":"user","content":"native text"}
+    ;
+    var common_native = try inspectJsonl(a, native, .active);
+    defer common_native.deinit();
+    try t.expectEqualStrings(blank_value, common_native.name);
+    try t.expectEqualStrings("native text", common_native.entries[0].content);
+    try t.expectError(error.InvalidSession, inspectPiProjection(a, native, null));
+}
 
 test "Pi projection owns source IDs, last edit IDs and visible message positions" {
     const t = std.testing;
@@ -12096,6 +12465,128 @@ test "SDK active usage evidence is idle-only and does not dispatch or save" {
     try t.expect(live.store.path == null and !stored.dirty);
 }
 
+test "SDK archive usage reader preserves numeric scope and origin and unwinds after EOF" {
+    const t = std.testing;
+    const a = t.allocator;
+    const raw =
+        \\{"type":"session","version":3,"id":"numeric-reader-fixture","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"assistant","content":"not audit output","usage":{"input":2,"output":3,"cacheRead":0,"cacheWrite":0}}}
+        \\{"type":"message","id":"branch","parentId":"root","message":{"role":"assistant","usage":{"input":100,"output":5,"cacheRead":4}}}
+        \\{"type":"usage","id":"target","parentId":"root","usage":{"input":7,"output":0}}
+    ;
+    const NumericReader = struct {
+        bytes: []const u8,
+        selector: ?[]u8 = null,
+        interrupt_at: ?usize = null,
+        offset: usize = 0,
+        calls: usize = 0,
+        eof_checks: usize = 0,
+        last_request: usize = 0,
+
+        fn read(ptr: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.calls += 1;
+            self.last_request = dest.len;
+            if (self.selector) |selection| {
+                @memcpy(selection, "branch");
+                self.selector = null;
+            }
+            if (self.interrupt_at) |at| {
+                if (self.offset >= at) return error.Canceled;
+            }
+            const size = @min(@min(dest.len, 13), self.bytes.len - self.offset);
+            if (size == 0) {
+                self.eof_checks += 1;
+                return 0;
+            }
+            @memcpy(dest[0..size], self.bytes[self.offset..][0..size]);
+            self.offset += size;
+            return size;
+        }
+
+        fn borrowed(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = read };
+        }
+    };
+
+    const find_target: ArchiveUsageOptions = .{ .scope = .{ .ancestry = "target" }, .origin = .caller_declared_independent_pi };
+    const selected_bytes = try inspectArchiveUsageEvidence(a, raw, find_target);
+    const selected_read = captured: {
+        const supplied = try a.dupe(u8, raw);
+        defer a.free(supplied);
+        var selector = [_]u8{ 't', 'a', 'r', 'g', 'e', 't' };
+        var source: NumericReader = .{ .bytes = supplied, .selector = &selector };
+        const evidence = try inspectArchiveUsageEvidenceFromReader(a, source.borrowed(), supplied.len, .{
+            .scope = .{ .ancestry = &selector },
+            .origin = .caller_declared_independent_pi,
+        });
+        try t.expectEqualStrings("branch", &selector);
+        try t.expectEqual(supplied.len, source.offset);
+        try t.expectEqual(@as(usize, 1), source.eof_checks);
+        try t.expectEqual(@as(usize, 1), source.last_request);
+        @memset(supplied, 'x');
+        @memset(&selector, 'x');
+        break :captured evidence;
+    };
+    try t.expectEqualDeep(selected_bytes, selected_read);
+    try t.expectEqual(@as(?u64, 9), selected_read.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(usize, 1), selected_read.by_kind.assistant);
+    try t.expectEqual(@as(usize, 1), selected_read.by_kind.usage);
+    try t.expectEqual(@as(usize, 1), selected_read.supplied_pi_cache_zeros.?.cache_read_entries);
+    try t.expect(selected_read.recorded.cache_read.subtotal.tokens == null);
+
+    var every: NumericReader = .{ .bytes = raw };
+    const full = try inspectArchiveUsageEvidenceFromReader(a, every.borrowed(), raw.len, .{ .scope = .whole_file });
+    try t.expectEqualDeep(try inspectArchiveUsageEvidence(a, raw, .{ .scope = .whole_file }), full);
+    try t.expectEqual(@as(?u64, 109), full.recorded.input.subtotal.tokens);
+    try t.expectEqual(@as(?u64, 4), full.recorded.cache_read.subtotal.tokens);
+    try t.expect(full.supplied_pi_cache_zeros == null);
+
+    const native = "{\"type\":\"header\",\"id\":\"native-numeric-reader\",\"cwd\":\".\"}";
+    var wrong_origin: NumericReader = .{ .bytes = native };
+    try t.expectError(error.ArchiveUsageOriginMismatch, inspectArchiveUsageEvidenceFromReader(a, wrong_origin.borrowed(), native.len, .{
+        .scope = .whole_file,
+        .origin = .caller_declared_independent_pi,
+    }));
+    try t.expectEqual(@as(usize, 1), wrong_origin.eof_checks);
+    var missing: NumericReader = .{ .bytes = raw };
+    try t.expectError(error.UnknownEntry, inspectArchiveUsageEvidenceFromReader(a, missing.borrowed(), raw.len, .{ .scope = .{ .ancestry = "absent" } }));
+    try t.expectEqual(@as(usize, 1), missing.eof_checks);
+
+    var stop_source: NumericReader = .{ .bytes = raw, .interrupt_at = 13 };
+    var stop_allocator = t.FailingAllocator.init(a, .{});
+    try t.expectError(error.Canceled, inspectArchiveUsageEvidenceFromReader(stop_allocator.allocator(), stop_source.borrowed(), raw.len, find_target));
+    try t.expectEqual(@as(usize, 13), stop_source.offset);
+    try t.expectEqual(@as(usize, 0), stop_source.eof_checks);
+    try t.expectEqual(raw.len + "target".len, stop_allocator.allocated_bytes);
+    try t.expectEqual(stop_allocator.allocated_bytes, stop_allocator.freed_bytes);
+
+    var short: NumericReader = .{ .bytes = raw };
+    try t.expectError(error.ArchiveLengthMismatch, inspectArchiveUsageEvidenceFromReader(a, short.borrowed(), raw.len + 1, find_target));
+    var trailing: NumericReader = .{ .bytes = raw ++ "\n" };
+    try t.expectError(error.ArchiveLengthMismatch, inspectArchiveUsageEvidenceFromReader(a, trailing.borrowed(), raw.len, find_target));
+    try t.expectEqual(raw.len + 1, trailing.offset);
+    try t.expectEqual(@as(usize, 1), trailing.last_request);
+
+    var untouched: NumericReader = .{ .bytes = raw };
+    var before_read = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.UnknownEntry, inspectArchiveUsageEvidenceFromReader(before_read.allocator(), untouched.borrowed(), raw.len, .{ .scope = .{ .ancestry = "" } }));
+    try t.expectError(error.SessionTooLarge, inspectArchiveUsageEvidenceFromReader(before_read.allocator(), untouched.borrowed(), agent.Session.max_session_bytes + 1, find_target));
+    try t.expect(untouched.calls == 0 and !before_read.has_induced_failure);
+
+    // The copied selector and raw archive consume the first two allocations.
+    // The caller's next allocation is in accounting, after the complete read.
+    var read_all: NumericReader = .{ .bytes = raw };
+    var after_eof = t.FailingAllocator.init(a, .{ .fail_index = 2, .resize_fail_index = 0 });
+    try t.expectError(error.OutOfMemory, inspectArchiveUsageEvidenceFromReader(after_eof.allocator(), read_all.borrowed(), raw.len, find_target));
+    try t.expect(after_eof.has_induced_failure);
+    try t.expectEqual(raw.len, read_all.offset);
+    try t.expectEqual(@as(usize, 1), read_all.eof_checks);
+    try t.expectEqual(@as(usize, 1), read_all.last_request);
+    try t.expectEqual(raw.len + "target".len, after_eof.allocated_bytes);
+    try t.expectEqual(after_eof.allocated_bytes, after_eof.freed_bytes);
+}
+
 test "SDK archive usage evidence follows exact ancestry and counts only original receipt kinds" {
     const t = std.testing;
     const a = t.allocator;
@@ -13129,6 +13620,101 @@ test "SDK active visible fork review fails closed on stale owners, limits and fa
     try t.expectError(error.VisibleForkReviewLimit, live.reviewActiveVisibleForkCandidates(no_space.allocator(), expensive));
     try t.expectEqualDeep(expensive, try live.checkpointActiveHistory());
     try t.expect(mock.index == 0 and live.store.path == null);
+}
+
+test "SDK active visible fork review omits imported image-only drafts without changing its admission bounds" {
+    const t = std.testing;
+    const a = t.allocator;
+    const source =
+        \\{"type":"session","version":3,"id":"fork-review-image-source","cwd":"."}
+        \\{"type":"message","id":"image-root","parentId":null,"message":{"role":"user","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="}]}}
+        \\{"type":"message","id":"mixed","parentId":"image-root","message":{"role":"user","content":[{"type":"text","text":"authored "},{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":"draft"}]}}
+        \\{"type":"message","id":"literal","parentId":"mixed","message":{"role":"user","content":"[image omitted]"}}
+        \\{"type":"message","id":"authored-marker","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":"[image omitted]"}]}}
+        \\{"type":"message","id":"space","parentId":"authored-marker","message":{"role":"user","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":" \t "}]}}
+        \\{"type":"message","id":"image-child","parentId":"space","message":{"role":"user","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="}]}}
+        \\{"type":"message","id":"selected","parentId":"image-child","message":{"role":"user","content":"selected text"}}
+        \\{"type":"message","id":"sibling","parentId":"image-root","message":{"role":"user","content":"inactive text"}}
+    ;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    var owned = capture: {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client() });
+        defer live.deinit();
+        try live.importJsonl(source, .tree);
+        try live.selectLeaf("selected");
+        const tree = &live.store.session;
+        try t.expectEqualStrings("", tree.entry("image-root").?.projected_assistant_rpc_text.?);
+        try t.expectEqualStrings("authored draft", tree.entry("mixed").?.projected_assistant_rpc_text.?);
+        try t.expect(tree.entry("literal").?.projected_assistant_rpc_text == null);
+        try t.expectEqualStrings("[image omitted]", tree.entry("authored-marker").?.projected_assistant_rpc_text.?);
+        try t.expectEqualStrings(" \t ", tree.entry("space").?.projected_assistant_rpc_text.?);
+        try t.expectEqualStrings("", tree.entry("image-child").?.projected_assistant_rpc_text.?);
+
+        var legacy = try live.getUserMessagesForForking(a);
+        defer legacy.deinit();
+        try t.expectEqual(@as(usize, 8), legacy.messages.len);
+        try t.expectEqualStrings("[image omitted]", legacy.messages[0].text);
+        try t.expectEqualStrings("[image omitted]", legacy.messages[5].text);
+        try t.expectEqualStrings("sibling", legacy.messages[7].entryId);
+        var active = try live.getMessages(a);
+        defer active.deinit();
+        try t.expectEqual(@as(usize, 7), active.entries.len);
+        try t.expectEqualStrings("[image omitted]", active.entries[0].content);
+
+        const before = try live.checkpointActiveHistory();
+        const next = tree.next_seq;
+        const dirty = tree.dirty;
+        var review = try live.reviewActiveVisibleForkCandidates(a, before);
+        errdefer review.deinit();
+        try t.expectEqual(@as(usize, 5), review.candidates.len);
+        try t.expect(review.candidates[0].entry_id.ptr != tree.entry("mixed").?.id.ptr);
+        try t.expectEqualDeep(before, try live.checkpointActiveHistory());
+        try t.expectEqual(next, tree.next_seq);
+        try t.expectEqual(dirty, tree.dirty);
+        try t.expectEqualStrings("selected", live.state().active_leaf.?);
+        try t.expect(live.store.path == null);
+        break :capture review;
+    };
+    defer owned.deinit();
+    const wanted = [_][]const u8{ "mixed", "literal", "authored-marker", "space", "selected" };
+    try t.expectEqual(wanted.len, owned.candidates.len);
+    for (owned.candidates, wanted) |row, id| try t.expectEqualStrings(id, row.entry_id);
+    try t.expect(owned.candidates[0].target == .retained);
+    try t.expectEqual(@as(usize, 0), owned.candidates[1].target.candidate);
+    try t.expectEqual(@as(usize, 1), owned.candidates[2].target.candidate);
+    try t.expectEqual(@as(usize, 2), owned.candidates[3].target.candidate);
+    try t.expect(owned.candidates[4].target == .retained);
+
+    // Suppressing all these rows doesn't make the old candidate bound larger.
+    var archive: std.Io.Writer.Allocating = .init(a);
+    defer archive.deinit();
+    try archive.writer.writeAll("{\"type\":\"session\",\"version\":3,\"id\":\"fork-review-limit\",\"cwd\":\".\"}\n");
+    const maximum = ActiveVisibleForkCandidates.maximum_candidates;
+    var through_limit: usize = 0;
+    for (0..maximum + 1) |i| {
+        var previous_buf: [32]u8 = undefined;
+        const previous: []const u8 = if (i == 0) "null" else try std.fmt.bufPrint(&previous_buf, "\"r{d}\"", .{i - 1});
+        try archive.writer.print("{{\"type\":\"message\",\"id\":\"r{d}\",\"parentId\":{s},\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"mimeType\":\"image/gif\",\"data\":\"R0lGODlhMDAwMA==\"}}]}}}}\n", .{ i, previous });
+        if (i + 1 == maximum) through_limit = archive.written().len;
+    }
+    var capped = try createAgentSession(a, t.io, .{ .client = mock.client() });
+    defer capped.deinit();
+    var no_space = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try capped.importJsonl(archive.written()[0..through_limit], .active);
+    const cap_checkpoint = try capped.checkpointActiveHistory();
+    var exact = try capped.reviewActiveVisibleForkCandidates(no_space.allocator(), cap_checkpoint);
+    defer exact.deinit();
+    try t.expectEqual(@as(usize, 0), exact.candidates.len);
+    try t.expect(!no_space.has_induced_failure);
+
+    try capped.importJsonl(archive.written(), .active);
+    const over_checkpoint = try capped.checkpointActiveHistory();
+    try t.expectError(error.VisibleForkReviewLimit, capped.reviewActiveVisibleForkCandidates(no_space.allocator(), over_checkpoint));
+    try t.expect(!no_space.has_induced_failure);
+    try t.expectEqualDeep(over_checkpoint, try capped.checkpointActiveHistory());
+    try t.expect(mock.index == 0);
 }
 
 test "SDK active history pages advance selected rows and can poll later appends" {
