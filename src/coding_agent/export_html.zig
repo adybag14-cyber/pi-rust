@@ -347,6 +347,8 @@ fn quoteRunEnd(text: []const u8, start: usize) ?usize {
 /// embedded HTML or language tags into markup. Keep literals for copying.
 fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
     if (!assistant or text.len > 256 * 1024) return block(w, text, false);
+    const cr_only = std.mem.indexOfScalar(u8, text, '\n') == null and std.mem.indexOfScalar(u8, text, '\r') != null;
+    const separator: u8 = if (cr_only) '\r' else '\n';
     var start: usize = 0;
     var fence_start: usize = 0;
     var marker: u8 = 0;
@@ -355,12 +357,14 @@ fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
     var after_blank = true;
     var i: usize = 0;
     while (i < text.len) {
-        const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        const end = std.mem.indexOfScalarPos(u8, text, i, separator) orelse text.len;
         const raw_line = text[i..end];
         const paragraph_start = after_blank;
         after_blank = blankBodyLine(raw_line);
-        // Do not classify quote-looking text during a fence or its legacy replay.
-        if (allow_indented and marker == 0 and paragraph_start and std.mem.startsWith(u8, raw_line, "> ")) {
+        // Only fences gain CR-only line boundaries; the whole-body quote probe is unchanged.
+        if (allow_indented and marker == 0 and paragraph_start and (!cr_only or i == 0) and
+            std.mem.startsWith(u8, raw_line, "> "))
+        {
             if (quoteRunEnd(text, i)) |quote_end| {
                 try block(w, text[start..i], false);
                 try w.writeAll("<blockquote>");
@@ -382,8 +386,8 @@ fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
             if (marker == 0 and n >= 3 and
                 (line[0] != 0x60 or std.mem.indexOfScalar(u8, line[n..], 0x60) == null))
             {
-                // Keep the old zero-margin prefix split even when its opener is unmatched.
-                if (marker_at == i) {
+                // Keep the old LF zero-margin split, not a new split on unmatched CR-only text.
+                if (!cr_only and marker_at == i) {
                     try block(w, text[start..i], false);
                     start = i;
                 }
@@ -398,8 +402,8 @@ fn body(w: *ExportWriter, text: []const u8, assistant: bool) !void {
             }
         }
         i = next;
-        if (i == text.len and allow_indented and marker != 0 and text[fence_start] == ' ') {
-            // An unmatched indented opener leaves the untouched tail to the legacy scan.
+        if (!cr_only and i == text.len and allow_indented and marker != 0 and text[fence_start] == ' ') {
+            // An unmatched indented LF opener leaves the untouched tail to the legacy scan.
             allow_indented = false;
             marker = 0;
             i = start;
@@ -474,7 +478,11 @@ fn entryHtml(gpa: std.mem.Allocator, w: *ExportWriter, e: *const Entry, i: usize
         try w.writeAll(" · ");
         try escaped(w, name);
     }
-    if (e.is_error) try w.writeAll(" · error");
+    if (assistant and e.stop_reason == .aborted) {
+        try w.writeAll(" · aborted");
+    } else if (e.is_error) {
+        try w.writeAll(" · error");
+    }
     if (e.stop_reason == .length) try w.writeAll(" (output truncated)");
     if (e.label) |label| {
         try w.writeAll(" <b>");
@@ -689,6 +697,64 @@ test "export HTML leaves backtick info containing a backtick as plain text" {
     }
 }
 
+test "export HTML recognizes complete CR-only assistant fences without widening plain rendering" {
+    const t = std.testing;
+    const complete = "before\r ~~~zig\r<tag>&\r ~~~\rafter";
+    const Fixture = struct {
+        source: []const u8,
+        expected: []const u8,
+        assistant: bool = true,
+    };
+    for ([_]Fixture{
+        .{
+            .source = complete,
+            .expected = "<pre>before\r</pre><pre class=\"code\"><code> ~~~zig\r&lt;tag&gt;&amp;\r ~~~\r</code></pre><pre>after</pre>",
+        },
+        .{
+            .source = "\x60\x60\x60zig\r<body>\r\x60\x60\x60\x60 \t",
+            .expected = "<pre class=\"code\"><code>\x60\x60\x60zig\r&lt;body&gt;\r\x60\x60\x60\x60 \t</code></pre>",
+        },
+        .{
+            .source = "prefix\r~~~\r<unclosed>\r",
+            .expected = "<pre>prefix\r~~~\r&lt;unclosed&gt;\r</pre>",
+        },
+        .{
+            .source = "prefix\r   \x60\x60\x60unclosed\r<plain>\r~~~\r<nested>\r~~~\rafter",
+            .expected = "<pre>prefix\r   \x60\x60\x60unclosed\r&lt;plain&gt;\r~~~\r&lt;nested&gt;\r~~~\rafter</pre>",
+        },
+        .{
+            .source = "before\r \x60\x60\x60lang\x60bad\r<tag>&\r \x60\x60\x60\rafter",
+            .expected = "<pre>before\r \x60\x60\x60lang\x60bad\r&lt;tag&gt;&amp;\r \x60\x60\x60\rafter</pre>",
+        },
+        .{
+            .source = complete,
+            .expected = "<pre>before\r ~~~zig\r&lt;tag&gt;&amp;\r ~~~\rafter</pre>",
+            .assistant = false,
+        },
+        .{
+            .source = "before\n ~~~zig\r<tag>&\r ~~~\rafter",
+            .expected = "<pre>before\n ~~~zig\r&lt;tag&gt;&amp;\r ~~~\rafter</pre>",
+        },
+        .{
+            .source = "> at the end\r",
+            .expected = "<blockquote><pre>&gt; at the end\r</pre></blockquote>",
+        },
+        .{
+            .source = "before\r\r> keep as plain text",
+            .expected = "<pre>before\r\r&gt; keep as plain text</pre>",
+        },
+    }) |sample| {
+        var exact: ExportWriter = .{ .output = .init(t.allocator), .limit = sample.expected.len };
+        defer exact.output.deinit();
+        try body(&exact, sample.source, sample.assistant);
+        try t.expectEqualStrings(sample.expected, exact.output.written());
+
+        var short: ExportWriter = .{ .output = .init(t.allocator), .limit = sample.expected.len - 1 };
+        defer short.output.deinit();
+        try t.expectError(error.ExportTooLarge, body(&short, sample.source, sample.assistant));
+    }
+}
+
 test "export HTML keeps original leading line breaks in plain pre blocks" {
     const t = std.testing;
     const Fixture = struct {
@@ -814,6 +880,61 @@ test "export HTML withholds only an overflowing reported token aggregate" {
         try testing.expectEqual(item.large_receipts, std.mem.count(u8, html, "9223372036854775807 total tokens"));
     }
     try testing.expectEqualStrings("overflow", stored.lastEntryId().?);
+}
+
+test "export HTML distinguishes aborted assistant replies on selected branches" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var s = try session_mod.Session.parseJsonl(gpa,
+        \\{"type":"header","id":"export-outcome-fixture","cwd":".","tipId":"aborted-row"}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"Owned export question"}
+        \\{"type":"message","id":"aborted-row","parentId":"root","role":"assistant","content":"interrupted body <&>","isError":true,"stopReason":"aborted"}
+        \\{"type":"message","id":"error-row","parentId":"root","role":"assistant","content":"failed sibling <&>","isError":true,"stopReason":"error"}
+        \\{"type":"message","id":"length-row","parentId":"root","role":"assistant","content":"limited sibling <&>","stopReason":"length"}
+    );
+    defer s.deinit();
+
+    const Fixture = struct {
+        from: ?[]const u8,
+        article: []const u8,
+        heading: []const u8,
+        body_text: []const u8,
+        omitted: [2][]const u8,
+    };
+    const failed = "<article id=\"entry-2\" class=\"assistant failed\"><h2>";
+    for ([_]Fixture{
+        .{
+            .from = null,
+            .article = failed,
+            .heading = "assistant · aborted<small class=\"meta\">aborted-row</small>",
+            .body_text = "<pre>interrupted body &lt;&amp;&gt;</pre>",
+            .omitted = .{ "error-row", "length-row" },
+        },
+        .{
+            .from = "error-row",
+            .article = failed,
+            .heading = "assistant · error<small class=\"meta\">error-row</small>",
+            .body_text = "<pre>failed sibling &lt;&amp;&gt;</pre>",
+            .omitted = .{ "aborted-row", "length-row" },
+        },
+        .{
+            .from = "length-row",
+            .article = "<article id=\"entry-2\" class=\"assistant\"><h2>",
+            .heading = "assistant (output truncated)<small class=\"meta\">length-row</small>",
+            .body_text = "<pre>limited sibling &lt;&amp;&gt;</pre>",
+            .omitted = .{ "aborted-row", "error-row" },
+        },
+    }) |sample| {
+        const html = try exportHtmlWithPolicy(gpa, &s, sample.from, max_bytes, false);
+        defer gpa.free(html);
+        try t.expect(std.mem.indexOf(u8, html, if (sample.from == null) "Active branch only" else "Requested branch only") != null);
+        try t.expect(std.mem.indexOf(u8, html, "<pre>Owned export question</pre>") != null);
+        try t.expect(std.mem.indexOf(u8, html, sample.article) != null);
+        try t.expect(std.mem.indexOf(u8, html, sample.heading) != null);
+        try t.expect(std.mem.indexOf(u8, html, sample.body_text) != null);
+        for (sample.omitted) |excluded| try t.expect(std.mem.indexOf(u8, html, excluded) == null);
+        try t.expectEqualStrings("aborted-row", s.lastEntryId().?);
+    }
 }
 
 test "export html contains messages" {

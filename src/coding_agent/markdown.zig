@@ -7,7 +7,9 @@ pub const Document = struct {
     body: []const u8,
     name: ?[]const u8 = null,
     description: []const u8 = "",
+    description_quoted: bool = false,
     argument_hint: ?[]const u8 = null,
+    argument_hint_quoted: bool = false,
     manual_only: bool = false,
     has_description: bool = false,
     style: enum { plain, folded, literal } = .plain,
@@ -111,6 +113,17 @@ fn fallbackBodyDescription(line: []const u8) []const u8 {
     return std.mem.trimEnd(u8, before_close, " \r\t");
 }
 
+// Borrow the same first usable line for both absent and non-string
+// catalogue descriptions; do not rewrite the selected prompt body.
+pub fn firstBodyDescription(raw: []const u8) ?[]const u8 {
+    var body = std.mem.splitScalar(u8, raw, '\n');
+    while (body.next()) |line| {
+        const value = fallbackBodyDescription(line);
+        if (value.len != 0) return value;
+    }
+    return null;
+}
+
 pub fn parse(raw: []const u8) Document {
     const source = if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
     var doc = Document{ .body = source };
@@ -137,6 +150,7 @@ pub fn parse(raw: []const u8) Document {
             if (std.mem.eql(u8, key, "name")) doc.name = v;
             if (std.mem.eql(u8, key, "description")) {
                 const spec = withoutComment(raw_value);
+                doc.description_quoted = spec[0] == '\'' or spec[0] == '"';
                 if (spec.len <= 2 and (spec[0] == '|' or spec[0] == '>') and (spec.len == 1 or spec[1] == '-' or spec[1] == '+')) {
                     const block = lines.rest();
                     while (true) {
@@ -153,19 +167,19 @@ pub fn parse(raw: []const u8) Document {
                 }
                 doc.has_description = std.mem.trim(u8, doc.description, " \t\r\n").len != 0;
             }
-            if (std.mem.eql(u8, key, "argument-hint")) doc.argument_hint = v;
+            if (std.mem.eql(u8, key, "argument-hint")) {
+                doc.argument_hint = v;
+                // Retain the winning scalar's original quoting without
+                // changing its legacy value or parsing additional YAML.
+                const original = std.mem.trimStart(u8, raw_value, " \r\t");
+                doc.argument_hint_quoted = original[0] == '\'' or original[0] == '"';
+            }
         }
         if (!closed) doc = .{ .body = source, .manual_only = true };
     }
     if (!doc.has_description) {
         doc.style = .plain;
-        var body = std.mem.splitScalar(u8, doc.body, '\n');
-        while (body.next()) |line| {
-            const summary = fallbackBodyDescription(line);
-            if (summary.len == 0) continue;
-            doc.description = summary;
-            break;
-        }
+        if (firstBodyDescription(doc.body)) |summary| doc.description = summary;
     }
     return doc;
 }
