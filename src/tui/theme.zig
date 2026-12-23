@@ -258,7 +258,20 @@ pub const Registry = struct {
         if (stat.kind != .file or !std.ascii.endsWithIgnoreCase(path, ".json")) return error.ExpectedThemeFile;
         // The reader cutoff is exclusive; reserve one EOF byte without
         // admitting a palette beyond the documented limit.
-        const json = try dir.readFileAlloc(io, path, self.arena, .limited(max_file_size + 1));
+        const json = read: {
+            var file = try dir.openFile(io, path, .{
+                .mode = .read_only,
+                .allow_directory = if (@import("builtin").os.tag == .windows) false else true,
+                .follow_symlinks = false,
+            });
+            defer file.close(io);
+            if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
+            var file_reader = file.reader(io, &.{});
+            break :read file_reader.interface.allocRemainingAlignedSentinel(self.arena, .limited(max_file_size + 1), .of(u8), null) catch |err| switch (err) {
+                error.ReadFailed => return file_reader.err.?,
+                error.OutOfMemory, error.StreamTooLong => |e| return e,
+            };
+        };
         if (json.len > max_file_size) return error.StreamTooLong;
         try self.applyFile(json, origin);
     }
@@ -281,7 +294,7 @@ pub const Registry = struct {
         }
         parsed.origin = origin;
         if (self.index(parsed.name)) |i| {
-            if (origin == .package) return;
+            if (origin == .package or (origin == .explicit and self.items.items[i].origin == .explicit)) return;
             self.items.items[i] = parsed;
             if (self.depth_slots) |slots| slots[i] = captured;
         } else {
@@ -437,6 +450,13 @@ pub const Registry = struct {
         return initDepth(a, io, agent_dir, project_dir, paths, disabled, true, .dark, null, false, null);
     }
 
+    /// Compare one ordinary leading-dot spelling without resolving a path
+    /// or changing the original explicit input used for the actual load.
+    fn explicitComparisonKey(path: []const u8) []const u8 {
+        if (std.mem.startsWith(u8, path, "./") and scope_files.isPortableRelativePath(path[2..])) return path[2..];
+        return path;
+    }
+
     fn initDepth(
         a: Allocator,
         io: Io,
@@ -467,7 +487,11 @@ pub const Registry = struct {
                 try self.discover(io, dir, true, capture);
             }
         }
+        var loaded_explicit: std.StringHashMapUnmanaged(void) = .empty;
+        defer loaded_explicit.deinit(a);
         for (paths) |path| {
+            const key = explicitComparisonKey(path);
+            if (loaded_explicit.contains(key)) continue;
             const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 // Preserve the discovery-off missing-path no-op, without
                 // ignoring any present explicit source or later read error.
@@ -475,6 +499,8 @@ pub const Registry = struct {
                 else => return err,
             };
             if (stat.kind == .directory) try self.loadDir(io, path, .explicit) else try self.loadFile(io, Io.Dir.cwd(), path, .explicit);
+            // Remember the comparison key only after the original explicit input completes.
+            if (paths.len > 1) try loaded_explicit.put(a, key, {});
         }
         if (!disabled) {
             // Registered palettes are fallbacks. Existing choices, including
@@ -729,6 +755,84 @@ test "a direct explicit palette accepts its exact documented byte limit" {
     try t.expectEqualStrings("\x1b[38;5;37m", snapshot.registry.get().accent);
 }
 
+test "direct explicit palette no-follow open preserves the ordinary byte boundary and last good" {
+    const t = std.testing;
+    const plain = t.io;
+    const a = t.allocator;
+    const Observation = struct {
+        threadlocal var opens: usize = 0;
+        threadlocal var expected_flags: usize = 0;
+
+        fn reset() void {
+            opens = 0;
+            expected_flags = 0;
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (std.mem.eql(u8, std.fs.path.basename(path), "direct-nofollow.json")) {
+                opens += 1;
+                const allow_directory = @import("builtin").os.tag != .windows;
+                if (opts.mode == .read_only and !opts.follow_symlinks and opts.allow_directory == allow_directory)
+                    expected_flags += 1;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn expectOne() !void {
+            try t.expectEqual(@as(usize, 1), opens);
+            try t.expectEqual(@as(usize, 1), expected_flags);
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try a.alloc(u8, max_file_size + 1);
+    defer a.free(bytes);
+    @memset(bytes, ' ');
+    const first = "\xef\xbb\xbf" ++ "{\"name\":\"direct-boundary-choice\",\"colors\":{\"accent\":23}}";
+    const updated = "\xef\xbb\xbf" ++ "{\"name\":\"direct-boundary-choice\",\"colors\":{\"accent\":41}}";
+    @memcpy(bytes[0..first.len], first);
+    try tmp.dir.writeFile(plain, .{ .sub_path = "direct-nofollow.json", .data = bytes[0..max_file_size] });
+    const path = try tmp.dir.realPathFileAlloc(plain, "direct-nofollow.json", a);
+    defer a.free(path);
+
+    var table = plain.vtable.*;
+    table.dirOpenFile = Observation.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Observation.reset();
+    defer Observation.reset();
+    var original = try Snapshot.init(a, io, .{
+        .agent_dir = null,
+        .project_dir = null,
+        .paths = &.{path},
+        .disabled = true,
+    });
+    defer original.deinit();
+    try Observation.expectOne();
+    try t.expectEqual(@as(usize, 1), original.registry.attempts);
+    try original.registry.select("direct-boundary-choice");
+    try t.expectEqualStrings("\x1b[38;5;23m", original.registry.get().accent);
+
+    @memcpy(bytes[0..updated.len], updated);
+    try tmp.dir.writeFile(plain, .{ .sub_path = "direct-nofollow.json", .data = bytes[0..max_file_size] });
+    Observation.reset();
+    var refreshed = try original.reload(io);
+    defer refreshed.deinit();
+    try Observation.expectOne();
+    try t.expectEqual(@as(usize, 1), refreshed.registry.attempts);
+    try t.expectEqualStrings("direct-boundary-choice", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;41m", refreshed.registry.get().accent);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "direct-nofollow.json", .data = bytes });
+    Observation.reset();
+    try t.expectError(error.StreamTooLong, refreshed.reload(io));
+    try Observation.expectOne();
+    try t.expectEqual(@as(usize, 1), refreshed.registry.attempts);
+    try t.expectEqualStrings("direct-boundary-choice", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;41m", refreshed.registry.get().accent);
+    try t.expectEqualStrings("\x1b[38;5;23m", original.registry.get().accent);
+}
+
 test "theme appearance follows only a valid ANSI background hint" {
     const t = std.testing;
     for ([_][]const u8{ "0;7", "8;15", "1;xpm;09", "0; 12 ", "7" }) |hint|
@@ -736,6 +840,178 @@ test "theme appearance follows only a valid ANSI background hint" {
     for ([_][]const u8{ "", "0;", "15;0", "15;6", "15;8", "0;16", "0;42", "0;default", "0;-7", "0;0x7", "0;007", "0;\x1b[7m" }) |hint|
         try t.expectEqual(Appearance.dark, terminalAppearance(hint));
     try t.expectEqual(Appearance.dark, terminalAppearance(null));
+}
+
+test "portable leading-dot explicit theme directory aliases share one successful snapshot load" {
+    const t = std.testing;
+    const plain = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(a);
+    defer memory.deinit();
+    const owned = memory.allocator();
+
+    try t.expectEqualStrings("themes", Registry.explicitComparisonKey("themes"));
+    try t.expectEqualStrings("themes", Registry.explicitComparisonKey("./themes"));
+    try t.expectEqualStrings("themes/nested", Registry.explicitComparisonKey("./themes/nested"));
+    try t.expectEqualStrings("Themes", Registry.explicitComparisonKey("./Themes"));
+    for ([_][]const u8{
+        "./",
+        "././themes",
+        "./../themes",
+        "../themes",
+        "./themes/./nested",
+        "./themes//nested",
+        "./themes/",
+        "./.hidden",
+        "./con.json",
+        ".\\themes",
+        "/themes",
+        "C:\\themes",
+    }) |other_spelling| try t.expectEqualStrings(other_spelling, Registry.explicitComparisonKey(other_spelling));
+
+    const Probe = struct {
+        threadlocal var fixture_root: ?Io.Dir = null;
+        threadlocal var group_dirs: usize = 0;
+        threadlocal var tail_dirs: usize = 0;
+        threadlocal var group_payloads: usize = 0;
+        threadlocal var tail_payloads: usize = 0;
+        threadlocal var group_opened_with_dot: bool = false;
+
+        fn reset() void {
+            group_dirs = 0;
+            tail_dirs = 0;
+            group_payloads = 0;
+            tail_payloads = 0;
+            group_opened_with_dot = false;
+        }
+
+        fn groupPath(path: []const u8) bool {
+            return std.mem.eql(u8, path, "themes") or std.mem.eql(u8, path, "./themes");
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            // Keep the real relative spelling; substitute only the fictional
+            // fixture's already held root for CWD in this local test.
+            if (dir.handle == Io.Dir.cwd().handle and (groupPath(path) or std.mem.eql(u8, path, "tail")))
+                return t.io.vtable.dirStatFile(userdata, fixture_root.?, path, options);
+            return t.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (dir.handle == Io.Dir.cwd().handle) {
+                if (groupPath(path)) {
+                    group_dirs += 1;
+                    group_opened_with_dot = std.mem.startsWith(u8, path, "./");
+                    return t.io.vtable.dirOpenDir(userdata, fixture_root.?, path, options);
+                }
+                if (std.mem.eql(u8, path, "tail")) {
+                    tail_dirs += 1;
+                    return t.io.vtable.dirOpenDir(userdata, fixture_root.?, path, options);
+                }
+            }
+            return t.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.startsWith(u8, leaf, "alias-member-")) group_payloads += 1;
+            if (std.mem.startsWith(u8, leaf, "tail-member-")) tail_payloads += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+
+        fn expectCounts(directories: [2]usize, payloads: [2]usize, leading_dot: bool) !void {
+            try t.expectEqual(directories[0], group_dirs);
+            try t.expectEqual(directories[1], tail_dirs);
+            try t.expectEqual(payloads[0], group_payloads);
+            try t.expectEqual(payloads[1], tail_payloads);
+            try t.expectEqual(leading_dot, group_opened_with_dot);
+        }
+    };
+
+    const Fixture = struct {
+        fn members(alloc: Allocator, dir: Io.Dir, folder: []const u8, prefix: []const u8, count: usize) !void {
+            try dir.createDirPath(t.io, folder);
+            for (0..count) |i| {
+                const name = try std.fmt.allocPrint(alloc, "{s}-{d}", .{ prefix, i });
+                const path = try std.fmt.allocPrint(alloc, "{s}/{s}.json", .{ folder, name });
+                const data = try std.fmt.allocPrint(alloc, "{{\"name\":\"{s}\",\"colors\":{{\"accent\":23}}}}", .{name});
+                try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+            }
+        }
+
+        fn options(paths: []const []const u8) Snapshot.Options {
+            return .{ .agent_dir = null, .project_dir = null, .paths = paths, .disabled = true };
+        }
+    };
+
+    try Fixture.members(owned, tmp.dir, "themes", "alias-member", 33);
+    try Fixture.members(owned, tmp.dir, "tail", "tail-member", 31);
+    Probe.fixture_root = tmp.dir;
+    defer {
+        Probe.reset();
+        Probe.fixture_root = null;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    const orders = [_][2][]const u8{
+        .{ "themes", "./themes" },
+        .{ "./themes", "themes" },
+    };
+    for (orders, 0..) |order, i| {
+        Probe.reset();
+        var snapshot = try Snapshot.init(a, io, Fixture.options(&order));
+        defer snapshot.deinit();
+        try Probe.expectCounts(.{ 1, 0 }, .{ 33, 0 }, i == 1);
+        try t.expectEqual(@as(usize, 33), snapshot.registry.attempts);
+        try snapshot.registry.select("alias-member-0");
+        try t.expectEqualStrings("\x1b[38;5;23m", snapshot.registry.get().accent);
+    }
+
+    const full_paths = [_][]const u8{ "./themes", "themes", "tail" };
+    Probe.reset();
+    var full = try Snapshot.init(a, io, Fixture.options(&full_paths));
+    defer full.deinit();
+    try Probe.expectCounts(.{ 1, 1 }, .{ 33, 31 }, true);
+    try t.expectEqual(@as(usize, max_files), full.registry.attempts);
+    try full.registry.select("alias-member-0");
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "themes/alias-member-0.json", .data = "{\"name\":\"alias-member-0\",\"colors\":{\"accent\":49}}" });
+    Probe.reset();
+    var refreshed = try full.reload(io);
+    defer refreshed.deinit();
+    try Probe.expectCounts(.{ 1, 1 }, .{ 33, 31 }, true);
+    try t.expectEqual(@as(usize, max_files), refreshed.registry.attempts);
+    try t.expectEqualStrings("alias-member-0", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;49m", refreshed.registry.get().accent);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "tail/tail-member-31.json", .data = "{\"name\":\"tail-member-31\",\"colors\":{\"accent\":23}}" });
+    Probe.reset();
+    try t.expectError(error.TooManyThemes, refreshed.reload(io));
+    try Probe.expectCounts(.{ 1, 1 }, .{ 33, 0 }, true);
+    try t.expectEqual(@as(usize, max_files), refreshed.registry.attempts);
+    try t.expectEqualStrings("alias-member-0", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;49m", refreshed.registry.get().accent);
+    try tmp.dir.deleteFile(plain, "tail/tail-member-31.json");
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "themes/alias-member-0.json", .data = "{\"name\":\"alias-member-0\",\"colors\":{\"accent\":null}}" });
+    for (orders, 0..) |order, i| {
+        const failure_paths = [_][]const u8{ order[0], order[1], "tail" };
+        Probe.reset();
+        try t.expectError(error.InvalidColor, Snapshot.init(a, io, Fixture.options(&failure_paths)));
+        try Probe.expectCounts(.{ 1, 0 }, .{ 1, 0 }, i == 1);
+    }
+    Probe.reset();
+    try t.expectError(error.InvalidColor, refreshed.reload(io));
+    try Probe.expectCounts(.{ 1, 0 }, .{ 1, 0 }, true);
+    try t.expectEqualStrings("alias-member-0", refreshed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;49m", refreshed.registry.get().accent);
+    try t.expectEqualStrings("\x1b[38;5;23m", full.registry.get().accent);
 }
 
 test "theme appearance handles canonical xterm grayscale without guessing other indices" {
@@ -904,6 +1180,119 @@ test "direct explicit palettes check the JSON filename before opening the payloa
     try t.expectEqualStrings("\x1b[38;5;37m", good.registry.get().accent);
     try good.registry.select("upper-choice");
     try t.expectEqualStrings("\x1b[38;5;54m", good.registry.get().accent);
+}
+
+test "explicit palette name collisions retain the first validated color generation" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(gpa);
+    defer storage.deinit();
+    const a = storage.allocator();
+
+    const name = "m04-explicit-collision";
+    const file_json = "{\"name\":\"" ++ name ++ "\",\"vars\":{\"ink\":\"#123456\"},\"colors\":{\"accent\":\"ink\",\"mdCode\":19,\"mdQuoteBorder\":\"#0f8\"}}";
+    const alpha = "{\"name\":\"" ++ name ++ "\",\"colors\":{\"accent\":\"#ff0000\",\"mdCode\":31,\"mdQuoteBorder\":\"\"}}";
+    const zulu = "{\"name\":\"" ++ name ++ "\",\"colors\":{\"accent\":\"#005fff\",\"mdCode\":42,\"mdQuoteBorder\":\"#c9a\"}}";
+    const ambient = "{\"name\":\"" ++ name ++ "\",\"colors\":{\"accent\":72}}";
+    const distinct = "{\"name\":\"m04-explicit-distinct\",\"colors\":{\"accent\":63}}";
+    const malformed = "{\"name\":\"" ++ name ++ "\",\"colors\":{\"accent\":null}}";
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, text: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = text });
+        }
+
+        fn expectWinner(alloc: Allocator, snapshot: *const Snapshot, bytes: []const u8, rgb: bool, attempts: usize) !void {
+            var expected = try parseDepth(alloc, bytes, rgb);
+            expected.origin = .explicit;
+            const actual = snapshot.registry.get();
+            try t.expectEqualDeep(expected, actual);
+            try t.expect(actual.toolTitle.ptr == actual.accent.ptr);
+            try t.expectEqual(rgb, snapshot.options.rgb_enabled);
+            try t.expectEqual(attempts, snapshot.registry.attempts);
+            const other = snapshot.registry.index("m04-explicit-distinct") orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings("\x1b[38;5;63m", snapshot.registry.items.items[other].accent);
+        }
+    };
+
+    try tmp.dir.createDirPath(io, "profile/themes");
+    try tmp.dir.createDirPath(io, "explicit");
+    try Fixture.write(tmp.dir, "profile/themes/ambient.json", ambient);
+    try Fixture.write(tmp.dir, "one.json", file_json);
+    // Creation order is deliberately the reverse of the two same-name
+    // directory leaves; the existing scanner's lexical order selects alpha.
+    try Fixture.write(tmp.dir, "explicit/zulu.json", zulu);
+    try Fixture.write(tmp.dir, "explicit/middle.json", distinct);
+    try Fixture.write(tmp.dir, "explicit/alpha.json", alpha);
+    const profile = try tmp.dir.realPathFileAlloc(io, "profile", a);
+    const file = try tmp.dir.realPathFileAlloc(io, "one.json", a);
+    const folder = try tmp.dir.realPathFileAlloc(io, "explicit", a);
+
+    const orders = [_]struct {
+        paths: [2][]const u8,
+        winner: []const u8,
+        later: []const u8,
+        valid_later: []const u8,
+    }{
+        .{ .paths = .{ file, folder }, .winner = file_json, .later = "explicit/zulu.json", .valid_later = zulu },
+        .{ .paths = .{ folder, file }, .winner = alpha, .later = "one.json", .valid_later = file_json },
+    };
+    for (orders) |order| {
+        for ([_]bool{ false, true }) |rgb| {
+            const opts: Snapshot.Options = .{
+                .agent_dir = profile,
+                .project_dir = null,
+                .paths = &order.paths,
+                .disabled = false,
+                .rgb_enabled = rgb,
+            };
+            var current = try Snapshot.init(gpa, io, opts);
+            defer current.deinit();
+            try current.registry.select(name);
+            try Fixture.expectWinner(a, &current, order.winner, rgb, 5);
+
+            var staged = try current.reloadForOwnerDepth(io);
+            defer staged.deinit();
+            try staged.finishOwnerDepth(!rgb);
+            try Fixture.expectWinner(a, &staged, order.winner, !rgb, 5);
+            try Fixture.expectWinner(a, &current, order.winner, rgb, 5);
+
+            try Fixture.write(tmp.dir, order.later, malformed);
+            try t.expectError(error.InvalidColor, current.reload(io));
+            try t.expectError(error.InvalidColor, current.reloadForOwnerDepth(io));
+            try Fixture.expectWinner(a, &current, order.winner, rgb, 5);
+            try Fixture.expectWinner(a, &staged, order.winner, !rgb, 5);
+
+            try Fixture.write(tmp.dir, order.later, order.valid_later);
+            var recovered = try current.reload(io);
+            defer recovered.deinit();
+            try Fixture.expectWinner(a, &recovered, order.winner, rgb, 5);
+        }
+    }
+
+    // Even valid losing bodies consume ordinary file slots, including
+    // siblings under the same single explicit directory argument.
+    var filename: [64]u8 = undefined;
+    for (0..max_files - 5) |i| {
+        const path = try std.fmt.bufPrint(&filename, "explicit/filler-{d}.json", .{i});
+        try Fixture.write(tmp.dir, path, zulu);
+    }
+    const at_limit: Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = null,
+        .paths = &.{ file, folder },
+        .disabled = false,
+    };
+    var limited = try Snapshot.init(gpa, io, at_limit);
+    defer limited.deinit();
+    try limited.registry.select(name);
+    try Fixture.expectWinner(a, &limited, file_json, true, max_files);
+    try Fixture.write(tmp.dir, "explicit/over-limit.json", zulu);
+    try t.expectError(error.TooManyThemes, limited.reload(io));
+    try Fixture.expectWinner(a, &limited, file_json, true, max_files);
 }
 
 test "declared and explicit palettes cannot replace the built-in system choice" {
@@ -2032,6 +2421,62 @@ test "top-level theme rules precede automatic payloads and keep batch limits and
     try Probe.unopened(4);
 }
 
+test "explicit OKLCH palettes retain gamut mapping at both terminal color depths" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const name = "cli031-oklch-fixture";
+    const body = "{\"name\":\"" ++ name ++ "\",\"vars\":{\"mapped\":\"oklch(70% 0.35 30deg)\"},\"colors\":{" ++
+        "\"accent\":\"mapped\",\"mdHeading\":\"oklch(100% 0.3 150)\",\"mdCode\":\"oklch(0 0.3 150)\"," ++
+        "\"mdLink\":\"oklch(0.62 0.1 270)\",\"syntaxKeyword\":34}}";
+    try tmp.dir.createDirPath(io, "palette-dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "gamut.json", .data = body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "palette-dir/gamut.json", .data = body });
+    const file = try tmp.dir.realPathFileAlloc(io, "gamut.json", a);
+    const directory = try tmp.dir.realPathFileAlloc(io, "palette-dir", a);
+
+    const Fixture = struct {
+        fn verify(alloc: Allocator, snapshot: *const Snapshot, rgb: bool) !void {
+            const palette = snapshot.registry.get();
+            try t.expectEqualStrings(name, palette.name);
+            try t.expectEqual(Origin.explicit, palette.origin);
+            try t.expectEqual(rgb, snapshot.options.rgb_enabled);
+            try t.expectEqualStrings(try rgbCode(alloc, .{ 255, 101, 81 }, rgb), palette.accent);
+            try t.expectEqualStrings(try rgbCode(alloc, .{ 255, 255, 255 }, rgb), palette.mdHeading);
+            try t.expectEqualStrings(try rgbCode(alloc, .{ 0, 0, 0 }, rgb), palette.mdCode);
+            try t.expectEqualStrings(try rgbCode(alloc, .{ 111, 131, 195 }, rgb), palette.mdLink);
+            try t.expectEqualStrings(palette.accent, palette.toolTitle);
+            try t.expectEqualStrings("\x1b[38;5;34m", palette.syntaxKeyword);
+        }
+    };
+
+    for ([_][]const u8{ file, directory }) |path| {
+        const paths = [_][]const u8{path};
+        for ([_]bool{ false, true }) |rgb| {
+            var current = try Snapshot.init(t.allocator, io, .{
+                .agent_dir = null,
+                .project_dir = null,
+                .paths = &paths,
+                .disabled = true,
+                .rgb_enabled = rgb,
+            });
+            defer current.deinit();
+            try current.registry.select(name);
+            try Fixture.verify(a, &current, rgb);
+
+            var staged = try current.reloadForOwnerDepth(io);
+            defer staged.deinit();
+            try staged.finishOwnerDepth(!rgb);
+            try Fixture.verify(a, &staged, !rgb);
+            try Fixture.verify(a, &current, rgb);
+        }
+    }
+}
+
 test "theme quote border is optional and uses existing color validation and depth" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -2109,6 +2554,192 @@ test "owner palette reload materializes only the winning typed colors at either 
         try t.expectEqualDeep(with_absent, registry.items.items[registry.index("absent-border").?]);
         try t.expect(registry.items.items[registry.index("absent-border").?].mdQuoteBorder == null);
     }
+}
+
+test "repeated explicit theme spellings open once per snapshot within the existing file budget" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const first = "repeat-input.json";
+    const peer = "later-input.json";
+    const missing = "missing-input.json";
+    const overflow = "overflow-input.json";
+    const shared = "explicit-duplicate-shared";
+    const fresh = "explicit-duplicate-fresh";
+
+    const Probe = struct {
+        threadlocal var file_stats: [6]usize = .{ 0, 0, 0, 0, 0, 0 };
+        threadlocal var file_opens: [6]usize = .{ 0, 0, 0, 0, 0, 0 };
+        threadlocal var directory_opens: [2]usize = .{ 0, 0 };
+
+        fn reset() void {
+            file_stats = .{ 0, 0, 0, 0, 0, 0 };
+            file_opens = .{ 0, 0, 0, 0, 0, 0 };
+            directory_opens = .{ 0, 0 };
+        }
+
+        fn fileSlot(path: []const u8) ?usize {
+            const leaf = std.fs.path.basename(path);
+            const named = [_][]const u8{ first, peer, missing, overflow };
+            for (named, 0..) |candidate, i| {
+                if (std.mem.eql(u8, leaf, candidate)) return i;
+            }
+            if (std.mem.startsWith(u8, leaf, "repeat-member-")) return 4;
+            if (std.mem.startsWith(u8, leaf, "tail-member-")) return 5;
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (fileSlot(path)) |i| file_stats[i] += 1;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (fileSlot(path)) |i| file_opens[i] += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "repeat-themes")) directory_opens[0] += 1;
+            if (std.mem.eql(u8, leaf, "tail-themes")) directory_opens[1] += 1;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn expect(files: [6]usize, directories: [2]usize) !void {
+            try t.expectEqualSlices(usize, &files, &file_opens);
+            try t.expectEqualSlices(usize, &directories, &directory_opens);
+        }
+    };
+
+    const Fixture = struct {
+        fn options(paths: []const []const u8, disabled: bool) Snapshot.Options {
+            return .{ .agent_dir = null, .project_dir = null, .paths = paths, .disabled = disabled, .rgb_enabled = false };
+        }
+
+        fn members(alloc: Allocator, dir: Io.Dir, sub: []const u8, prefix: []const u8, count: usize) !void {
+            try dir.createDirPath(t.io, sub);
+            for (0..count) |i| {
+                const name = try std.fmt.allocPrint(alloc, "{s}-{d}", .{ prefix, i });
+                const leaf = try std.fmt.allocPrint(alloc, "{s}/{s}.json", .{ sub, name });
+                const data = try std.fmt.allocPrint(alloc, "{{\"name\":\"{s}\",\"colors\":{{\"accent\":42}}}}", .{name});
+                try dir.writeFile(t.io, .{ .sub_path = leaf, .data = data });
+            }
+        }
+    };
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = first, .data = "{\"name\":\"" ++ shared ++ "\",\"colors\":{\"accent\":17}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = peer, .data = "{\"name\":\"" ++ shared ++ "\",\"colors\":{\"accent\":31}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = overflow, .data = "{\"name\":\"explicit-duplicate-overflow\",\"colors\":{\"accent\":24}}" });
+    const one = try tmp.dir.realPathFileAlloc(plain, first, a);
+    const later = try tmp.dir.realPathFileAlloc(plain, peer, a);
+    const extra = try tmp.dir.realPathFileAlloc(plain, overflow, a);
+    const parent = std.fs.path.dirname(one).?;
+    const sep = std.fs.path.sep_str;
+    const alias = try std.fmt.allocPrint(a, "{s}{s}.{s}{s}", .{ parent, sep, sep, first });
+    const absent = try std.fs.path.join(a, &.{ parent, missing });
+    try t.expect(!std.mem.eql(u8, one, alias));
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.openFile;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+
+    // Same-name different files and different raw spellings still count.
+    const small = [_][]const u8{ one, later, one, alias };
+    Probe.reset();
+    var current = try Snapshot.init(t.allocator, io, Fixture.options(&small, true));
+    defer current.deinit();
+    try Probe.expect(.{ 2, 1, 0, 0, 0, 0 }, .{ 0, 0 });
+    try t.expectEqual(@as(usize, 3), current.registry.attempts);
+    try current.registry.select(shared);
+    const old_accent = current.registry.get().accent;
+
+    // The next snapshot must open the first occurrence again.
+    try tmp.dir.writeFile(plain, .{ .sub_path = first, .data = "{\"name\":\"" ++ fresh ++ "\",\"colors\":{\"accent\":71}}" });
+    Probe.reset();
+    var replacement = try current.reloadForOwnerDepth(io);
+    defer replacement.deinit();
+    try Probe.expect(.{ 2, 1, 0, 0, 0, 0 }, .{ 0, 0 });
+    try replacement.finishOwnerDepth(true);
+    try replacement.registry.select(fresh);
+    try t.expectEqualStrings("\x1b[38;5;71m", replacement.registry.get().accent);
+
+    // A different file cannot hide behind a matching parsed palette name.
+    try tmp.dir.writeFile(plain, .{ .sub_path = peer, .data = "{\"name\":\"" ++ fresh ++ "\",\"colors\":{\"accent\":null}}" });
+    Probe.reset();
+    try t.expectError(error.InvalidColor, replacement.reload(io));
+    try Probe.expect(.{ 1, 1, 0, 0, 0, 0 }, .{ 0, 0 });
+    try t.expectEqualStrings(fresh, replacement.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;71m", replacement.registry.get().accent);
+    try t.expectEqualStrings(shared, current.registry.get().name);
+    try t.expectEqualStrings(old_accent, current.registry.get().accent);
+
+    const failing = [_][]const u8{ later, one, later };
+    Probe.reset();
+    try t.expectError(error.InvalidColor, Snapshot.init(t.allocator, io, Fixture.options(&failing, true)));
+    try Probe.expect(.{ 0, 1, 0, 0, 0, 0 }, .{ 0, 0 });
+
+    const unseen = [_][]const u8{ absent, one, absent };
+    Probe.reset();
+    var optional = try Snapshot.init(t.allocator, io, Fixture.options(&unseen, true));
+    defer optional.deinit();
+    try Probe.expect(.{ 1, 0, 0, 0, 0, 0 }, .{ 0, 0 });
+    try t.expectEqual(@as(usize, 2), Probe.file_stats[2]);
+    Probe.reset();
+    try t.expectError(error.FileNotFound, Snapshot.init(t.allocator, io, Fixture.options(&unseen, false)));
+    try Probe.expect(.{ 0, 0, 0, 0, 0, 0 }, .{ 0, 0 });
+    try t.expectEqual(@as(usize, 1), Probe.file_stats[2]);
+
+    try Fixture.members(a, tmp.dir, "repeat-themes", "repeat-member", 33);
+    try Fixture.members(a, tmp.dir, "tail-themes", "tail-member", 30);
+    const directory = try tmp.dir.realPathFileAlloc(plain, "repeat-themes", a);
+    const tail = try tmp.dir.realPathFileAlloc(plain, "tail-themes", a);
+    const directory_alias = try std.fmt.allocPrint(a, "{s}{s}.{s}repeat-themes", .{ parent, sep, sep });
+
+    const repeated = [_][]const u8{ directory, one, directory };
+    Probe.reset();
+    var once = try Snapshot.init(t.allocator, io, Fixture.options(&repeated, true));
+    defer once.deinit();
+    try Probe.expect(.{ 1, 0, 0, 0, 33, 0 }, .{ 1, 0 });
+    try t.expectEqual(@as(usize, 34), once.registry.attempts);
+
+    const at_limit = [_][]const u8{ directory, one, directory, tail };
+    Probe.reset();
+    var full = try Snapshot.init(t.allocator, io, Fixture.options(&at_limit, true));
+    defer full.deinit();
+    try Probe.expect(.{ 1, 0, 0, 0, 33, 30 }, .{ 1, 1 });
+    try t.expectEqual(@as(usize, max_files), full.registry.attempts);
+
+    Probe.reset();
+    var reloaded_full = try full.reload(io);
+    defer reloaded_full.deinit();
+    try Probe.expect(.{ 1, 0, 0, 0, 33, 30 }, .{ 1, 1 });
+    try t.expectEqual(@as(usize, max_files), reloaded_full.registry.attempts);
+
+    const over_limit = [_][]const u8{ directory, one, directory, tail, extra };
+    Probe.reset();
+    try t.expectError(error.TooManyThemes, Snapshot.init(t.allocator, io, Fixture.options(&over_limit, true)));
+    try Probe.expect(.{ 1, 0, 0, 0, 33, 30 }, .{ 1, 1 });
+    try t.expectEqual(@as(usize, 1), Probe.file_stats[3]);
+
+    // A different spelling of that directory does not receive the exemption.
+    const distinct = [_][]const u8{ directory, one, directory_alias };
+    Probe.reset();
+    try t.expectError(error.TooManyThemes, Snapshot.init(t.allocator, io, Fixture.options(&distinct, true)));
+    try Probe.expect(.{ 1, 0, 0, 0, 33, 0 }, .{ 2, 0 });
+
+    // A partial directory load cannot make a later input run after failure.
+    try tmp.dir.writeFile(plain, .{ .sub_path = "repeat-themes/repeat-member-0.json", .data = "{\"name\":\"repeat-member-0\",\"colors\":{\"accent\":null}}" });
+    Probe.reset();
+    try t.expectError(error.InvalidColor, once.reload(io));
+    try Probe.expect(.{ 0, 0, 0, 0, 1, 0 }, .{ 1, 0 });
+    try t.expectEqual(@as(usize, 34), once.registry.attempts);
 }
 
 test "theme values cannot supply ANSI, escape the palette range or loop" {
