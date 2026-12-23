@@ -620,26 +620,29 @@ fn start(init: std.process.Init) !void {
         std.mem.indexOfAny(u8, source, "/\\") == null and !std.mem.endsWith(u8, source, ".jsonl")
     else
         false);
-    // Session directory
+    const titled_saved_source: ?TitledSavedSource = if (titled_existing_source)
+        try resolveTitledSavedSource(gpa, arena, io, session_dir, cwd, cli.session.?)
+    else
+        null;
+
+    // Pass the catalogue's explicit path and exact ID so Store does not
+    // resolve a bare selector again or adopt a different archive.
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
-        .source = cli.session,
+        .source = if (titled_saved_source) |picked| picked.path else cli.session,
         .session_id = cli.session_id,
         .leaf_id = cli.session_leaf,
         .fork_source = cli.fork,
         .latest = cli.continue_session,
         .require_existing = cli.resume_session or titled_existing_source,
-        .project_only = cli.resume_session,
-        .expected_source_id = confirmed_title_id,
+        .project_only = cli.resume_session or titled_existing_source,
+        .expected_source_id = if (titled_saved_source) |picked| picked.id else confirmed_title_id,
         .persist = !cli.no_session,
         .defer_generated_title_only = ordinary_title_launch,
         .selected_input = if (cli.export_path != null) &opened_export_input else null,
     });
     defer store.deinit();
     const sess = &store.session;
-    // A filename alone cannot make an unrelated stored ID a match.
-    if (titled_existing_source and store.exists and !sess.foreign_source and agent.session.sameProject(sess.cwd, cwd)) {
-        if (!std.mem.startsWith(u8, sess.id, cli.session.?)) return error.SessionChanged;
-    }
+    if (titled_saved_source) |picked| try verifyTitledSavedSource(&store, picked);
 
     if (cli.export_path) |ep|
         try coding.export_html.checkPrintSessionDestination(gpa, io, &store, opened_export_input, ep);
@@ -1026,6 +1029,32 @@ fn start(init: std.process.Init) !void {
         for (prompts, 0..) |prompt, i| {
             if (agent_cfg.max_turns == 0) return error.TurnLimit;
             if (i != 0) agent_cfg.input_images = &.{};
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose and
+                !cli.report_output_cutoff and
+                ((provider == .openai and (!responses_api or !prefer_native_responses_sse)) or
+                    (provider == .ant_ling and native_ant_ling)) and
+                !has_custom and custom_base == null and cli.models_file == null)
+            {
+                if (openai_storage) |*source| {
+                    return coding.modes.printFinalCollectedChat(gpa, io, cwd, client, source, &store, prompt, &agent_cfg);
+                }
+            }
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose and
+                !cli.report_output_cutoff and provider == .anthropic and !has_custom and
+                custom_base == null and cli.models_file == null)
+            {
+                if (anthropic_storage) |*source| {
+                    return coding.modes.printFinalCollectedMessages(gpa, io, cwd, client, source, &store, prompt, &agent_cfg);
+                }
+            }
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose and
+                !cli.report_output_cutoff and provider == .google and !has_custom and
+                custom_base == null and cli.models_file == null)
+            {
+                if (google_storage) |*source| {
+                    return coding.modes.printFinalCollectedGoogle(gpa, io, cwd, client, source, &store, prompt, &agent_cfg);
+                }
+            }
             var json = coding.modes.JsonEmitter{ .io = io };
             var plain = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
             var result = if (cli.mode == .json)
@@ -1121,7 +1150,7 @@ fn start(init: std.process.Init) !void {
         if (settings.terminal_links_explicit) settings.terminal_links else null,
         environ.get("PI_HYPERLINKS"),
     );
-    const hardware_cursor = tui.capabilities.hardwareCursor(settings.show_hardware_cursor, environ.get("PI_HARDWARE_CURSOR"));
+    const hardware_cursor_override = environ.get("PI_HARDWARE_CURSOR");
     const terminal_clipboard = tui.clipboard.allowed(
         fullscreen,
         environ.get("PI_CLIPBOARD_OSC52"),
@@ -1183,6 +1212,10 @@ fn start(init: std.process.Init) !void {
         next_draft = null;
         defer if (draft) |text| gpa.free(text);
         const autocomplete_limit = presentation.autocompleteLimit(&settings, local_fullscreen_terminal);
+        const hardware_cursor = tui.capabilities.hardwareCursor(
+            presentation.composerHardwareCursor(&settings, local_fullscreen_terminal and screen_open and paste_enabled),
+            hardware_cursor_override,
+        );
         const queued_review = if (follow_up_review_pending and draft == null)
             follow_up_drafts.latestForReview(sess.id, sess.tip_id)
         else
@@ -1190,7 +1223,7 @@ fn start(init: std.process.Init) !void {
         follow_up_review_pending = false;
         var queued_review_entered = false;
         const initial_literal: ?[]const u8 = if (queued_review) |text| text else draft;
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = settings.editor_padding_x, .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
+        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = presentation.composerPadding(&settings, local_fullscreen_terminal and screen_open and paste_enabled), .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
             error.EndOfStream => break,
             error.CredentialsInPaste => {
                 try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
@@ -1198,7 +1231,8 @@ fn start(init: std.process.Init) !void {
             },
             else => return err,
         };
-        defer gpa.free(input.text);
+        var owned_input_text: ?[]u8 = input.text;
+        defer if (owned_input_text) |text| gpa.free(text);
         switch (input.intent) {
             .submit => {
                 if (queued_review_entered) {
@@ -1210,7 +1244,7 @@ fn start(init: std.process.Init) !void {
             .hold_follow_up => {
                 follow_up_drafts.stage(gpa, input.text, sess.id, sess.tip_id) catch |err| switch (err) {
                     error.FollowUpDraftQueueFull, error.InvalidFollowUpDraft, error.FollowUpDraftContextChanged => {
-                        next_draft = try gpa.dupe(u8, input.text);
+                        retainRefusedFollowUpDraft(&next_draft, &owned_input_text);
                         try tui.render.printLine(io, "Follow-up draft was not queued; it is back in the editor for review.");
                         continue;
                     },
@@ -1333,6 +1367,11 @@ fn start(init: std.process.Init) !void {
                 var label: [112]u8 = undefined;
                 try tui.render.printLine(io, try std.fmt.bufPrint(&label, "{d} follow-up drafts held; use /follow-up send to send the oldest.", .{follow_up_drafts.len()}));
             } else try tui.render.printLine(io, "Use /follow-up send in fullscreen to send one held draft.");
+            continue;
+        }
+
+        if (!input.literal and std.mem.eql(u8, trimmed, "/debug")) {
+            try tui.render.printLine(io, "Debug is unavailable. Nothing was sent.");
             continue;
         }
 
@@ -1716,6 +1755,46 @@ fn normalizeLaunchName(raw: []const u8, storage: *[launch_title_max_bytes]u8) ![
     return title;
 }
 
+const TitledSavedSource = struct {
+    path: []const u8,
+    id: []const u8,
+    native: bool,
+};
+
+fn resolveTitledSavedSource(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: []const u8, cwd: []const u8, key: []const u8) !TitledSavedSource {
+    if (key.len == 0 or std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidSession;
+    // Request the existing native-file marker, not parent relationships.
+    var titled_hints: agent.session.PickerParentHints = .{ .complete = false };
+    const titled_rows = try agent.session.listPickerSessions(gpa, io, dir, cwd, &titled_hints);
+    defer agent.session.freeSessions(gpa, titled_rows);
+    defer titled_hints.deinit(gpa);
+    const titled_index = switch (savedIdChoice(titled_rows, key)) {
+        .row => |index| index,
+        .ambiguous => return error.AmbiguousSession,
+        .missing => return error.SelectedSessionNotFound,
+    };
+    const titled_header = titled_rows[titled_index];
+    return .{
+        .path = try arena.dupe(u8, titled_header.path),
+        .id = try arena.dupe(u8, titled_header.id),
+        .native = titled_header.picker_title_stat != null,
+    };
+}
+
+fn verifyTitledSavedSource(store: *const agent.session.Store, picked: TitledSavedSource) !void {
+    const sess = &store.session;
+    const titled_save_path = store.path orelse return error.SessionChanged;
+    if (sess.foreign_source) return error.SessionChanged;
+    if (picked.native) {
+        if (!store.exists or !std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, sess.id, picked.id))
+            return error.SessionChanged;
+    } else {
+        const titled_parent_path = sess.parent_session orelse return error.SessionChanged;
+        if (store.exists or std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, titled_parent_path, picked.path))
+            return error.SessionChanged;
+    }
+}
+
 const LineResumeChoice = union(enum) {
     row: usize,
     ambiguous,
@@ -1726,7 +1805,10 @@ fn lineResumeChoice(sessions: []const agent.session.SessionInfo, token: []const 
     if (std.fmt.parseInt(usize, token, 10)) |n| {
         if (n > 0 and n <= sessions.len) return .{ .row = n - 1 };
     } else |_| {}
+    return savedIdChoice(sessions, token);
+}
 
+fn savedIdChoice(sessions: []const agent.session.SessionInfo, token: []const u8) LineResumeChoice {
     var exact: ?usize = null;
     var prefix: ?usize = null;
     var ambiguous_prefix = false;
@@ -1854,6 +1936,98 @@ test "alias launch admits only an explicit foreground canonical Responses grant"
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, true, null, false));
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, false, null, true));
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.mock, true, false, null, false));
+}
+
+test "titled bare session rejects native and Pi swaps after catalogue selection" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const project = "fictional-title-project";
+    const key = "owned-title-id";
+    const chosen_file = "chosen-title.jsonl";
+    const neighbor_file = "neighbor-title.jsonl";
+    const chosen_path = try std.fs.path.join(gpa, &.{ directory, chosen_file });
+    defer gpa.free(chosen_path);
+
+    const native =
+        \\{"type":"header","id":"owned-title-id","cwd":"fictional-title-project","name":"Fictional title","tipId":"native-row"}
+        \\{"type":"message","id":"native-row","parentId":null,"role":"user","content":"fictional native text"}
+        \\
+    ;
+    const pi_archive =
+        \\{"type":"session","version":3,"id":"owned-title-id","cwd":"fictional-title-project"}
+        \\{"type":"message","id":"pi-row","parentId":null,"message":{"role":"user","content":"fictional Pi text"}}
+        \\
+    ;
+    const neighbor =
+        \\{"type":"header","id":"neighbor-title-id","cwd":"fictional-title-project","name":"Keep this title"}
+        \\
+    ;
+    const Fixture = struct {
+        fn put(io_arg: Io, dir_arg: Io.Dir, file_name: []const u8, bytes: []const u8) !void {
+            const file = try dir_arg.createFile(io_arg, file_name, .{});
+            defer file.close(io_arg);
+            try file.writeStreamingAll(io_arg, bytes);
+        }
+    };
+    try Fixture.put(io, tmp.dir, neighbor_file, neighbor);
+
+    for ([_]struct { catalogued: []const u8, replacement: []const u8, native_header: bool }{
+        .{ .catalogued = native, .replacement = pi_archive, .native_header = true },
+        .{ .catalogued = pi_archive, .replacement = native, .native_header = false },
+    }) |fixture_case| {
+        try Fixture.put(io, tmp.dir, chosen_file, fixture_case.catalogued);
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const picked = try resolveTitledSavedSource(gpa, scratch.allocator(), io, directory, project, key);
+        try t.expectEqualStrings(chosen_path, picked.path);
+        try t.expectEqualStrings(key, picked.id);
+        try t.expectEqual(fixture_case.native_header, picked.native);
+
+        try tmp.dir.deleteFile(io, chosen_file);
+        try Fixture.put(io, tmp.dir, chosen_file, fixture_case.replacement);
+        var adopted = try agent.session.Store.open(gpa, io, project, directory, .{
+            .source = picked.path,
+            .require_existing = true,
+            .project_only = true,
+            .expected_source_id = picked.id,
+            .defer_generated_title_only = true,
+        });
+        defer adopted.deinit();
+        try t.expectEqual(!fixture_case.native_header, adopted.exists);
+        if (picked.native) {
+            try t.expectEqualStrings(chosen_path, adopted.session.parent_session.?);
+            try t.expect(!std.mem.eql(u8, chosen_path, adopted.path.?));
+        } else {
+            try t.expectEqualStrings(chosen_path, adopted.path.?);
+            try t.expectEqualStrings(key, adopted.session.id);
+        }
+        try t.expectError(error.SessionChanged, verifyTitledSavedSource(&adopted, picked));
+
+        const still_selected = try tmp.dir.readFileAlloc(io, chosen_file, gpa, .limited(4096));
+        defer gpa.free(still_selected);
+        try t.expectEqualStrings(fixture_case.replacement, still_selected);
+        const still_neighbor = try tmp.dir.readFileAlloc(io, neighbor_file, gpa, .limited(4096));
+        defer gpa.free(still_neighbor);
+        try t.expectEqualStrings(neighbor, still_neighbor);
+        {
+            const listing = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+            defer listing.close(io);
+            var names = listing.iterate();
+            var count: usize = 0;
+            while (try names.next(io)) |entry| {
+                try t.expect(entry.kind == .file);
+                try t.expect(std.mem.eql(u8, entry.name, chosen_file) or std.mem.eql(u8, entry.name, neighbor_file));
+                count += 1;
+            }
+            try t.expectEqual(@as(usize, 2), count);
+        }
+        try tmp.dir.deleteFile(io, chosen_file);
+    }
 }
 
 test "plain resume prefers a unique exact ID without changing numeric or ambiguous selection" {
@@ -2053,6 +2227,50 @@ test "startup named prompt templates keep their rendered text without a second l
     try t.expect(try appendInitialTemplates(arena, &snapshot, &.{"blocked"}, "", "fictional", &parts, &budget));
     try t.expectError(error.LoginCommandInPrompt, preparePrompts(arena, &live, "fictional", parts.items, &.{}, 1, true));
     try t.expectError(error.LoginCommandInPrompt, expandInitialPrompt(&live, arena, "/blocked", "fictional", false));
+}
+
+fn retainRefusedFollowUpDraft(next_draft: *?[]u8, input_text: *?[]u8) void {
+    std.debug.assert(next_draft.* == null);
+    next_draft.* = input_text.* orelse unreachable;
+    input_text.* = null;
+}
+
+test "refused foreground follow-up reuses the owned draft without allocating" {
+    const t = std.testing;
+    const sample = "  fictional follow-up\nkeep these bytes  ";
+    var storage: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const a = fixed.allocator();
+    var held: coding.followup_drafts.Queue = .{};
+    defer held.deinit(a);
+    for (0..16) |_| try held.stage(a, "already held", "fictional-owner", "fictional-tip");
+    const latest = held.latestForReview("fictional-owner", "fictional-tip").?;
+
+    const reserve = try a.alloc(u8, storage.len - fixed.end_index - sample.len);
+    defer a.free(reserve);
+    const original = try a.dupe(u8, sample);
+    var input_text: ?[]u8 = original;
+    defer if (input_text) |text| a.free(text);
+    var next_draft: ?[]u8 = null;
+    defer if (next_draft) |draft| a.free(draft);
+
+    try t.expectError(error.FollowUpDraftQueueFull, held.stage(a, original, "fictional-owner", "fictional-tip"));
+    try t.expectError(error.OutOfMemory, a.dupe(u8, original));
+    {
+        retainRefusedFollowUpDraft(&next_draft, &input_text);
+        try t.expect(input_text == null);
+        try t.expectEqual(@as(usize, 16), held.len());
+        try t.expect(held.latestForReview("fictional-owner", "fictional-tip").?.ptr == latest.ptr);
+        const recovered = next_draft.?;
+        next_draft = null;
+        defer a.free(recovered);
+        try t.expect(recovered.ptr == original.ptr);
+        try t.expectEqualStrings(sample, recovered);
+    }
+
+    const reclaimed = try a.alloc(u8, sample.len);
+    defer a.free(reclaimed);
+    try t.expect(reclaimed.ptr == storage[storage.len - sample.len ..].ptr);
 }
 
 test "identity stable" {

@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_local_package_commands_keep_same_name_registries_separate", scopedSameNamePackageCommands },
     .{ "test_registered_package_identity_project_filter_shadows_personal_duplicate_only", packageIdentity },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
+    .{ "test_posix_prompt_precedence_and_reload_execute_last_good_selection", promptPrecedenceReloadExecution },
     .{ "test_declared_prompt_and_skill_directories_keep_scope_order_and_explicit_invocation", configuredResourceDirectories },
     .{ "test_explicit_skill_and_prompt_paths_classify_owned_files_and_directories_offline", explicitResourceKinds },
     .{ "test_discovery_flags_gate_configured_and_registered_markdown_across_reload", configuredRegisteredDiscoveryFlags },
@@ -47,6 +48,7 @@ pub const cases = .{
     .{ "test_local_package_resource_inventory_inspects_only_the_named_category", listResourceCategory },
     .{ "test_rejects_bad_package_paths_and_preserves_registry", badPackage },
     .{ "test_local_package_update_matches_one_direct_registered_source", updatePackageDirectSource },
+    .{ "test_foreground_bare_debug_stays_local_but_suffixed_template_runs", foregroundLocalDebug },
 };
 
 fn quietStartup(ctx: *Case) !void {
@@ -147,6 +149,99 @@ fn configuredPrompts(ctx: *Case) !void {
     const only = (try Case.field(try Case.data(only_explicit[0]), "commands")).array.items;
     try std.testing.expectEqual(@as(usize, 1), only.len);
     try std.testing.expectEqualStrings("one-off", try Case.text(only[0], "name"));
+}
+
+fn promptPrecedenceReloadExecution(ctx: *Case) !void {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const terminal = if (builtin.os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
+
+    const owner = "agent/settings.json";
+    const initial = "{\"prompts\":[\"first/owned-profile.md\",\"first/owned-explicit.md\"]}";
+    const replacement = "{\"prompts\":[\"next/owned-profile.md\",\"first/owned-explicit.md\"]}";
+    const malformed = "{\"prompts\":true}";
+    const archive = "owned-prompt-reload.jsonl";
+    const good_id = "owned-prompt-valid-write";
+    const bad_id = "owned-prompt-invalid-write";
+    const good_ack = "Fictional settings written.";
+    const bad_ack = "Fictional invalid list written.";
+    const good_receipt = try std.fmt.allocPrint(ctx.a, "Wrote {d} bytes to {s}", .{ replacement.len, owner });
+    const bad_receipt = try std.fmt.allocPrint(ctx.a, "Wrote {d} bytes to {s}", .{ malformed.len, owner });
+
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(owner, initial);
+    try ctx.write("agent/prompts/owned-profile.md", "Unselected ambient profile body.");
+    try ctx.write("agent/prompts/owned-explicit.md", "Unselected ambient explicit body.");
+    try ctx.write("agent/first/owned-explicit.md", "Unselected configured explicit body.");
+    try ctx.write("agent/first/owned-profile.md", "---\ndescription: Old owner selection\n---\nPROFILE-FIRST $1");
+    try ctx.write("agent/next/owned-profile.md", "---\ndescription: 'true'\n---\nPROFILE-NEXT $1");
+    try ctx.write("explicit/owned-explicit.md", "---\ndescription: true\n---\nEXPLICIT-ONLY $1");
+
+    try ctx.answersValue(.{
+        .{ .content = "Explicit before fixture." },
+        .{ .content = "Profile before fixture." },
+        .{ .tool_calls = .{.{ .id = good_id, .name = "write", .arguments = .{ .path = owner, .content = replacement } }} },
+        .{ .content = good_ack, .expect = .{ .streaming = false, .last_contains = good_receipt, .last_tool_call_id = good_id, .last_is_error = false } },
+        .{ .content = "Profile reloaded fixture." },
+        .{ .tool_calls = .{.{ .id = bad_id, .name = "write", .arguments = .{ .path = owner, .content = malformed } }} },
+        .{ .content = bad_ack, .expect = .{ .streaming = false, .last_contains = bad_receipt, .last_tool_call_id = bad_id, .last_is_error = false } },
+        .{ .content = "Profile retained fixture." },
+        .{ .content = "Explicit retained fixture." },
+    });
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .flags = &.{
+            "--approve",          "--tools",           "write",                        "--prefer-configured-resources",     "--no-skills",
+            "--no-context-files", "--no-themes",       "--no-mcp",                     "--no-default-append-system-prompt", "--system-prompt",
+            "Fictional system",   "--prompt-template", "./explicit/owned-explicit.md",
+        },
+        .stages = &.{
+            .{ .keys = "/commands\r" },
+            .{ .wait_for = .prompt, .keys = "/owned-explicit before\r" },
+            .{ .wait_for = .prompt, .keys = "/owned-profile before\r" },
+            .{ .wait_for = .prompt, .keys = "Change fictional prompt selection.\r" },
+            .{ .wait_for = .{ .saw = good_ack }, .keys = "/commands\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/commands\r" },
+            .{ .wait_for = .prompt, .keys = "/owned-profile renewed\r" },
+            .{ .wait_for = .prompt, .keys = "Break fictional prompt selection.\r" },
+            .{ .wait_for = .{ .saw = bad_ack }, .keys = "/commands\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/commands\r" },
+            .{ .wait_for = .prompt, .keys = "/owned-profile retained\r" },
+            .{ .wait_for = .prompt, .keys = "/owned-explicit retained\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    });
+    try expect(result.term == .exited and result.term.exited == 0);
+    const good = "Reloaded: 0 context file(s), 0 skill(s), 2 template(s)";
+    const bad = "InvalidConfiguredPromptList";
+    const good_at = std.mem.indexOf(u8, result.output, good) orelse return error.MissingOwnedPromptReload;
+    const bad_at = std.mem.indexOfPos(u8, result.output, good_at + good.len, bad) orelse return error.MissingOwnedPromptReloadRefusal;
+    const before = result.output[0..good_at];
+    const reloaded = result.output[good_at..bad_at];
+    const retained = result.output[bad_at..];
+    try has(before, good_ack);
+    try has(reloaded, bad_ack);
+    try has(before, "/owned-profile [user] Old owner selection");
+    try has(reloaded, "/owned-profile [user] true");
+    try has(retained, "/owned-profile [user] true");
+    for ([_][]const u8{ before, reloaded, retained }) |phase|
+        try has(phase, "/owned-explicit [temporary] EXPLICIT-ONLY $1");
+    try not(result.output, "MockExhausted");
+
+    try ctx.expectUsers(archive, &.{
+        "EXPLICIT-ONLY before",
+        "PROFILE-FIRST before",
+        "Change fictional prompt selection.",
+        "PROFILE-NEXT renewed",
+        "Break fictional prompt selection.",
+        "PROFILE-NEXT retained",
+        "EXPLICIT-ONLY retained",
+    });
+    try eql(malformed, try ctx.read(owner));
 }
 
 fn configuredResourceDirectories(ctx: *Case) !void {
@@ -559,6 +654,29 @@ fn configuredResourceFilters(ctx: *Case) !void {
     try std.testing.expectEqualStrings("SYNTHETIC KEPT example", try Case.text(saved[1], "content"));
     try std.testing.expectEqualStrings(user_settings, try ctx.read("agent/settings.json"));
     try std.testing.expectEqualStrings(project_settings, try ctx.read(".pi/settings.json"));
+}
+
+fn foregroundLocalDebug(ctx: *Case) !void {
+    const entered = "Admitted debug template words";
+    const reply = "Fictional suffixed prompt response.";
+    const archive = "foreground-debug-fixture.jsonl";
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"prompts\":[\"chosen/debug.md\"]}");
+    try ctx.write("agent/chosen/debug.md", "---\ndescription: Configured debug template\n---\nAdmitted debug template $1");
+    try ctx.answersValue(.{
+        .{ .content = reply, .expect = .{ .last_contains = entered } },
+    });
+    const out = try ctx.pi(&.{
+        "-i",                 "--session",   archive,    "--no-approve",                      "--no-tools",      "--no-skills",
+        "--no-context-files", "--no-themes", "--no-mcp", "--no-default-append-system-prompt", "--system-prompt", "Fictional system",
+    }, .{ .input = "/commands\n/debug\n/debug words\n/quit\n" });
+    try has(out.stdout, "/debug [user] Configured debug template");
+    try has(out.stdout, "Debug is unavailable. Nothing was sent.");
+    try has(out.stdout, reply);
+    try not(out.stdout, "MockExhausted");
+    try not(out.stderr, "MockExhausted");
+    try ctx.expectUsers(archive, &.{entered});
 }
 
 fn explicitOwnedStemlessPrompt(ctx: *Case) !void {

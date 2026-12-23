@@ -1317,13 +1317,13 @@ pub const BranchLinkPage = struct {
             .completion = .empty_root,
             .memory = memory,
         };
-        var position = try checkedPosition(session, seed, session.entries.items.len);
-        const a = memory.allocator();
-        const links = try a.alloc(Link, limits.max_rows);
+        const first_position = try checkedPosition(session, seed, session.entries.items.len);
+        var position = first_position;
         var used: usize = 0;
         var count: usize = 0;
-        var next_entry_id: ?[]const u8 = null;
         var completion: Completion = .complete;
+        // Both limits are ceilings. Admit a prefix, including its logical
+        // continuation bytes, before allocating the actual copied links.
         while (true) {
             const row = &session.entries.items[position];
             const parent_position = if (row.parent_id) |id| try checkedPosition(session, id, position) else null;
@@ -1331,27 +1331,35 @@ pub const BranchLinkPage = struct {
             const row_bytes = row.id.len + parent_bytes;
             if (row_bytes + parent_bytes > limits.max_identifier_bytes - used) {
                 if (count == 0) return error.BranchLinkIdentifierBudgetTooSmall;
-                next_entry_id = links[count - 1].parent_id.?;
                 completion = .identifier_byte_limit;
                 break;
             }
-            links[count] = .{
-                .id = try a.dupe(u8, row.id),
-                .parent_id = try copied(a, row.parent_id),
-            };
             used += row_bytes;
             count += 1;
             const parent = parent_position orelse break;
-            if (count == links.len) {
-                next_entry_id = links[count - 1].parent_id.?;
+            if (count == limits.max_rows) {
                 completion = .row_limit;
                 break;
             }
             position = parent;
         }
+
+        const a = memory.allocator();
+        const links = try a.alloc(Link, count);
+        position = first_position;
+        for (links, 0..) |*link, i| {
+            const row = &session.entries.items[position];
+            link.* = .{
+                .id = try a.dupe(u8, row.id),
+                .parent_id = try copied(a, row.parent_id),
+            };
+            if (i + 1 < links.len) {
+                position = try checkedPosition(session, row.parent_id orelse return error.InvalidSession, position);
+            }
+        }
         return .{
-            .links = links[0..count],
-            .next_entry_id = next_entry_id,
+            .links = links,
+            .next_entry_id = if (completion == .complete) null else links[count - 1].parent_id.?,
             .completion = completion,
             .memory = memory,
         };
@@ -1444,10 +1452,23 @@ pub const History = struct {
                 break :result rows;
             },
             .branch => |from| result: {
-                const branch = try session.branchEntriesAt(gpa, from);
-                defer gpa.free(branch);
-                const rows = try a.alloc(Entry, branch.len);
-                for (rows, branch) |*row, e| row.* = try Entry.from(a, e);
+                const count = try session.branchEntryCountAt(from);
+                const rows = try a.alloc(Entry, count);
+                // Stage the checked lookup keys in private final rows, then
+                // own every field in the original root-to-tip copy order.
+                var current: ?[]const u8 = if (from) |id| id else session.lastEntryId();
+                var remaining = count;
+                while (remaining != 0) {
+                    const key = current orelse return error.InvalidSession;
+                    const entry = session.entry(key) orelse return error.InvalidSession;
+                    remaining -= 1;
+                    rows[remaining].id = key;
+                    current = entry.parent_id;
+                }
+                for (rows) |*row| {
+                    const entry = session.entry(row.id) orelse return error.InvalidSession;
+                    row.* = try Entry.from(a, entry);
+                }
                 break :result rows;
             },
             .active_suffix => |count| result: {
@@ -1733,6 +1754,19 @@ pub fn inspectJsonlTranscript(gpa: Allocator, bytes: []const u8, leaf_id: ?[]con
     return Transcript.init(gpa, &loaded);
 }
 
+/// Read exactly expected_len caller bytes and verify EOF before inspecting
+/// the same selected transcript as inspectJsonlTranscript. The snapshot owns
+/// its rows; call Transcript.deinit. No path, live session or model is used.
+/// The cap and read errors match inspectJsonlFromReader.
+pub fn inspectJsonlTranscriptFromReader(gpa: Allocator, reader: ArchiveReader, expected_len: usize, leaf_id: ?[]const u8) !Transcript {
+    const view: ArchiveView = if (leaf_id) |leaf| .{ .leaf = leaf } else .active;
+    try checkArchiveReaderBounds(expected_len, view);
+    const staged = try stageArchiveRead(gpa, reader, expected_len, view);
+    defer staged.deinit(gpa);
+    const selected_leaf: ?[]const u8 = if (staged.view == .leaf) staged.view.leaf else null;
+    return inspectJsonlTranscript(gpa, staged.bytes, selected_leaf);
+}
+
 test "SDK strict native branch exchange owns the exact ancestry despite a projected sibling" {
     const t = std.testing;
     const a = t.allocator;
@@ -1943,6 +1977,144 @@ test "SDK archive transcript owns only the visible requested ancestry" {
     try t.expectEqualStrings("alternate sibling", chosen.rows[1].text.?);
 }
 
+test "SDK archive transcript reader preserves the chosen presentation and owns its rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const transcript_bytes =
+        \\{"type":"header","id":"reader-transcript","cwd":"fictional","tipId":"m8"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"visible root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","piZigEntryKind":"summary","piZigContextReset":true,"content":"omitted reset summary"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"custom","customType":"note","display":false,"content":"omitted custom body"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"custom","customType":"note","display":true,"content":"visible custom"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"user","content":"local line\n /login fictional-only"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"user","piZigContextReset":true,"content":"visible ordinary reset"}
+        \\{"type":"message","id":"m7","parentId":"m6","role":"assistant","content":"selected answer"}
+        \\{"type":"message","id":"m8","parentId":"m1","role":"assistant","content":"alternate sibling"}
+    ;
+    const Source = struct {
+        bytes: []const u8 = transcript_bytes,
+        offset: usize = 0,
+        calls: usize = 0,
+        eof_checks: usize = 0,
+        last_request: usize = 0,
+        cancel_after: ?usize = null,
+        fail_eof: bool = false,
+        redirect: ?[]u8 = null,
+
+        fn borrowed(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = read };
+        }
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (dest.len == 0) return error.ReadFailed;
+            self.calls += 1;
+            self.last_request = dest.len;
+            if (self.calls == 1) {
+                if (self.redirect) |leaf| leaf[1] = '8';
+            }
+            if (self.cancel_after) |stop| {
+                if (self.offset >= stop) return error.Canceled;
+            }
+            if (self.offset == self.bytes.len) {
+                self.eof_checks += 1;
+                if (self.fail_eof) return error.ReadFailed;
+                return 0;
+            }
+            const count = @min(@min(dest.len, 9), self.bytes.len - self.offset);
+            @memcpy(dest[0..count], self.bytes[self.offset..][0..count]);
+            self.offset += count;
+            return count;
+        }
+
+        fn takeSnapshot(allocator: Allocator) !void {
+            var source: @This() = .{};
+            var snapshot = try inspectJsonlTranscriptFromReader(allocator, source.borrowed(), transcript_bytes.len, "m7");
+            defer snapshot.deinit();
+        }
+    };
+
+    var owned = capture: {
+        const source_bytes = try a.dupe(u8, transcript_bytes);
+        defer a.free(source_bytes);
+        var requested_leaf = [_]u8{ 'm', '7' };
+        var source: Source = .{ .bytes = source_bytes, .redirect = &requested_leaf };
+        var selected = try inspectJsonlTranscriptFromReader(a, source.borrowed(), source_bytes.len, &requested_leaf);
+        errdefer selected.deinit();
+        try t.expectEqualStrings("m8", &requested_leaf);
+        try t.expect(source.calls > 2);
+        try t.expectEqual(source_bytes.len, source.offset);
+        try t.expectEqual(@as(usize, 1), source.eof_checks);
+        try t.expectEqual(@as(usize, 1), source.last_request);
+        @memset(source_bytes, 'x');
+        break :capture selected;
+    };
+    defer owned.deinit();
+
+    var selected_bytes = try inspectJsonlTranscript(a, transcript_bytes, "m7");
+    defer selected_bytes.deinit();
+    try t.expectEqualDeep(selected_bytes.rows, owned.rows);
+    const expected_ids = [_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m6", "m7" };
+    try t.expectEqual(expected_ids.len, owned.rows.len);
+    for (owned.rows, expected_ids) |row, id| try t.expectEqualStrings(id, row.entryId);
+    try t.expectEqualStrings("visible root", owned.rows[0].text.?);
+    try t.expect(owned.rows[1].kind == .summary and owned.rows[1].omitted == .summary and owned.rows[1].text == null);
+    try t.expect(owned.rows[2].omitted == .custom and owned.rows[2].text == null);
+    try t.expectEqualStrings("visible custom", owned.rows[3].text.?);
+    try t.expect(owned.rows[4].omitted == .command and owned.rows[4].text == null);
+    try t.expectEqualStrings("visible ordinary reset", owned.rows[5].text.?);
+    try t.expectEqualStrings("selected answer", owned.rows[6].text.?);
+
+    var active_source: Source = .{};
+    var active_reader = try inspectJsonlTranscriptFromReader(a, active_source.borrowed(), transcript_bytes.len, null);
+    defer active_reader.deinit();
+    var active_bytes = try inspectJsonlTranscript(a, transcript_bytes, null);
+    defer active_bytes.deinit();
+    try t.expectEqualDeep(active_bytes.rows, active_reader.rows);
+    try t.expectEqual(@as(usize, 2), active_reader.rows.len);
+    try t.expectEqualStrings("alternate sibling", active_reader.rows[1].text.?);
+
+    var missing: Source = .{};
+    try t.expectError(error.UnknownEntry, inspectJsonlTranscriptFromReader(a, missing.borrowed(), transcript_bytes.len, "missing"));
+    var short: Source = .{};
+    try t.expectError(error.ArchiveLengthMismatch, inspectJsonlTranscriptFromReader(a, short.borrowed(), transcript_bytes.len + 1, "m7"));
+    try t.expectEqual(@as(usize, 1), short.eof_checks);
+    var trailing: Source = .{ .bytes = transcript_bytes ++ "\n" };
+    try t.expectError(error.ArchiveLengthMismatch, inspectJsonlTranscriptFromReader(a, trailing.borrowed(), transcript_bytes.len, "m7"));
+    try t.expectEqual(transcript_bytes.len + 1, trailing.offset);
+    try t.expectEqual(@as(usize, 1), trailing.last_request);
+
+    var canceled: Source = .{ .cancel_after = 9 };
+    var canceled_allocator = t.FailingAllocator.init(a, .{});
+    try t.expectError(error.Canceled, inspectJsonlTranscriptFromReader(canceled_allocator.allocator(), canceled.borrowed(), transcript_bytes.len, "m7"));
+    try t.expectEqual(@as(usize, 9), canceled.offset);
+    try t.expectEqual(@as(usize, 2), canceled.calls);
+    try t.expectEqual(@as(usize, 0), canceled.eof_checks);
+    try t.expectEqual(transcript_bytes.len + 2, canceled_allocator.allocated_bytes);
+    try t.expectEqual(canceled_allocator.allocated_bytes, canceled_allocator.freed_bytes);
+    var failed_probe: Source = .{ .fail_eof = true };
+    try t.expectError(error.ReadFailed, inspectJsonlTranscriptFromReader(a, failed_probe.borrowed(), transcript_bytes.len, "m7"));
+    try t.expectEqual(@as(usize, 1), failed_probe.eof_checks);
+    try t.expectEqual(@as(usize, 1), failed_probe.last_request);
+
+    var over_limit: Source = .{};
+    var untouched = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.SessionTooLarge, inspectJsonlTranscriptFromReader(untouched.allocator(), over_limit.borrowed(), agent.Session.max_session_bytes + 1, null));
+    try t.expect(over_limit.calls == 0 and !untouched.has_induced_failure);
+
+    // The two staging allocations succeed; the next allocation is after EOF
+    // in the original byte path. No partial transcript may escape.
+    var after_eof: Source = .{};
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 2, .resize_fail_index = 0 });
+    try t.expectError(error.OutOfMemory, inspectJsonlTranscriptFromReader(failing.allocator(), after_eof.borrowed(), transcript_bytes.len, "m7"));
+    try t.expect(failing.has_induced_failure);
+    try t.expectEqual(transcript_bytes.len, after_eof.offset);
+    try t.expectEqual(@as(usize, 1), after_eof.eof_checks);
+    try t.expectEqual(transcript_bytes.len + 2, failing.allocated_bytes);
+    try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try t.checkAllAllocationFailures(a, Source.takeSnapshot, .{});
+}
+
 /// Single-branch projection of a Pi JSONL archive. Entries map retained
 /// source IDs to the history produced in this same parse. The selected
 /// source leaf can differ from the last projected message. Both snapshots
@@ -1966,6 +2138,19 @@ pub fn inspectPiProjection(gpa: Allocator, bytes: []const u8, leaf_id: ?[]const 
     errdefer context.deinit();
     const history = try History.snapshot(gpa, &loaded, .{ .after = null });
     return .{ .context = context, .history = history };
+}
+
+/// Inspect the same detached Pi projection as inspectPiProjection, after
+/// reading exactly expected_len valid caller bytes and verifying EOF.
+/// Uses the same 32 MiB limit and read errors as inspectJsonlFromReader.
+/// The reader is borrowed, and both returned snapshots are independently owned.
+pub fn inspectPiProjectionFromReader(gpa: Allocator, reader: ArchiveReader, expected_len: usize, leaf_id: ?[]const u8) !PiProjection {
+    const view: ArchiveView = if (leaf_id) |leaf| .{ .leaf = leaf } else .active;
+    try checkArchiveReaderBounds(expected_len, view);
+    const staged = try stageArchiveRead(gpa, reader, expected_len, view);
+    defer staged.deinit(gpa);
+    const selected_leaf: ?[]const u8 = if (staged.view == .leaf) staged.view.leaf else null;
+    return inspectPiProjection(gpa, staged.bytes, selected_leaf);
 }
 
 /// Header metadata from the configured project directory, newest first.
@@ -8503,6 +8688,122 @@ test "embedded entry inspection follows side branches without changing the activ
     for (newer.entries, [_][]const u8{ "m4", "m5", "m6" }) |row, expected| try t.expectEqualStrings(expected, row.id);
 }
 
+test "an explicit branch fits final owned history without retaining an ancestry vector" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Reference = struct {
+        fn measure(backing: *std.heap.FixedBufferAllocator, tree: *const agent.Session, expected: []const *const agent.SessionEntry) !usize {
+            var arena = std.heap.ArenaAllocator.init(backing.allocator());
+            defer arena.deinit();
+            const allocator = arena.allocator();
+            const rows = try allocator.alloc(History.Entry, expected.len);
+            const first_extent = backing.end_index;
+            for (rows, expected) |*row, source| row.* = try History.Entry.from(allocator, source);
+            _ = try allocator.dupe(u8, tree.id);
+            _ = try allocator.dupe(u8, tree.name);
+            _ = try copied(allocator, tree.lastEntryId());
+            try t.expectEqual(first_extent, backing.end_index);
+            return backing.end_index;
+        }
+    };
+
+    var storage: [4096]u8 align(64) = undefined;
+    var output_backing: std.heap.FixedBufferAllocator = undefined;
+    var history = capture: {
+        var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "branch-owner" });
+        defer live.deinit();
+        const tree = &live.store.session;
+        const root_id = try tree.appendMessage(null, "user", "root", null, null);
+        const old_answer = try tree.append(.{
+            .id = "",
+            .parent_id = root_id,
+            .role = "assistant",
+            .content = "old answer",
+            .continuation = "fictional private continuation",
+        });
+        const selected_tip = try tree.appendMessage(old_answer, "user", "old follow-up", null, null);
+        const active_tip = try tree.appendMessage(root_id, "assistant", "current sibling", null, null);
+        try tree.setName("held branch");
+        try tree.setLabel(old_answer, "bookmark", null);
+        try t.expect(tree.entry(old_answer).?.continuation != null and !@hasField(History.Entry, "continuation"));
+
+        var active_history = try live.getBranch(a, null);
+        defer active_history.deinit();
+        try t.expectEqual(@as(usize, 2), active_history.entries.len);
+        try t.expectEqualStrings(active_tip, active_history.entries[1].id);
+        var fail_first = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.UnknownEntry, live.getBranch(fail_first.allocator(), "missing"));
+        try t.expect(!fail_first.has_induced_failure);
+        {
+            // Only this synthetic owner is deliberately corrupted; restore
+            // its original parent before any further use or deinitialization.
+            const first_row = &tree.entries.items[0];
+            const original_parent = first_row.parent_id;
+            defer first_row.parent_id = original_parent;
+            first_row.parent_id = "missing";
+            try t.expectError(error.InvalidSession, tree.branchEntriesAt(a, selected_tip));
+            try t.expectError(error.InvalidSession, live.getBranch(a, selected_tip));
+            first_row.parent_id = selected_tip;
+            try t.expectError(error.InvalidSession, tree.branchEntriesAt(a, selected_tip));
+            try t.expectError(error.InvalidSession, live.getBranch(a, selected_tip));
+        }
+
+        // Calibrate only the final owned rows and footer, not the candidate
+        // or its branch scratch, at the same aligned backing address.
+        const expected = [_]*const agent.SessionEntry{ tree.entry(root_id).?, tree.entry(old_answer).?, tree.entry(selected_tip).? };
+        var calibration = std.heap.FixedBufferAllocator.init(&storage);
+        const limit = try Reference.measure(&calibration, tree, &expected);
+        {
+            var crowded = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+            const allocator = crowded.allocator();
+            const prior_branch = try tree.branchEntriesAt(allocator, selected_tip);
+            defer allocator.free(prior_branch);
+            try t.expectEqual(expected.len, prior_branch.len);
+            for (prior_branch, expected) |actual, source| try t.expect(actual == source);
+            try t.expect(crowded.end_index > 0);
+            try t.expectError(error.OutOfMemory, Reference.measure(&crowded, tree, prior_branch));
+        }
+
+        output_backing = std.heap.FixedBufferAllocator.init(storage[0..limit]);
+        var owned = try live.getBranch(output_backing.allocator(), selected_tip);
+        errdefer owned.deinit();
+        try t.expectEqual(limit, output_backing.end_index);
+        try t.expectEqual(expected.len, owned.entries.len);
+        for (owned.entries, expected) |row, source| {
+            try t.expect(row.id.ptr != source.id.ptr and row.content.ptr != source.content.ptr);
+        }
+        try t.expectEqualStrings(active_tip, live.state().active_leaf.?);
+
+        try live.store.resetLeaf(t.io);
+        var empty = try live.getBranch(a, null);
+        defer empty.deinit();
+        try t.expect(empty.leaf == null and empty.entries.len == 0);
+        try t.expectEqual(@as(usize, 4), try live.getEntryCount());
+        try t.expect(live.store.path == null and mock.index == 0);
+        break :capture owned;
+    };
+    defer history.deinit();
+
+    try t.expectEqualStrings("branch-owner", history.session_id);
+    try t.expectEqualStrings("held branch", history.name);
+    // History's footer is the owner tip when it was captured, not the
+    // explicitly requested branch's tip.
+    try t.expectEqualStrings("m4", history.leaf.?);
+    try t.expectEqual(@as(usize, 3), history.entries.len);
+    try t.expectEqualStrings("m1", history.entries[0].id);
+    try t.expect(history.entries[0].parent_id == null);
+    try t.expectEqualStrings("root", history.entries[0].content);
+    try t.expectEqualStrings("m2", history.entries[1].id);
+    try t.expectEqualStrings("m1", history.entries[1].parent_id.?);
+    try t.expectEqualStrings("old answer", history.entries[1].content);
+    try t.expectEqualStrings("bookmark", history.entries[1].label.?);
+    try t.expectEqualStrings("m3", history.entries[2].id);
+    try t.expectEqualStrings("m2", history.entries[2].parent_id.?);
+    try t.expectEqualStrings("old follow-up", history.entries[2].content);
+}
+
 test "incremental history copies no bytes from earlier large messages" {
     const t = std.testing;
     const a = t.allocator;
@@ -8735,6 +9036,218 @@ test "SDK selected Pi import owns the edited branch after caller bytes are overw
     try t.expect(live.store.session.parent_session == null and !live.store.session.foreign_source);
     try t.expect(live.store.path == null);
     try t.expectEqual(@as(usize, 0), import_requests);
+}
+
+test "SDK caller reader owns isolated earlier and sibling Pi projections" {
+    const t = std.testing;
+    const a = t.allocator;
+    // h and side-edit are separate children of g; the old fixture already
+    // extends h with later edits. Each exact branch edits b independently.
+    const new_sibling =
+        \\{"type":"context_edit","id":"side-edit","parentId":"g","targetId":"b","replacement":{"content":"sibling edition"}}
+    ;
+    const archive = projection_fixture ++ "\n" ++ new_sibling;
+    const Source = struct {
+        bytes: []const u8 = archive,
+        offset: usize = 0,
+        calls: usize = 0,
+        eof_checks: usize = 0,
+        last_request: usize = 0,
+        replace_leaf: ?[]u8 = null,
+        cancel_after: ?usize = null,
+        fail_eof: bool = false,
+
+        fn reader(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = read };
+        }
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (dest.len == 0) return error.ReadFailed;
+            self.calls += 1;
+            self.last_request = dest.len;
+            if (self.calls == 1) {
+                if (self.replace_leaf) |leaf| @memset(leaf, 'x');
+            }
+            if (self.cancel_after) |stop| {
+                if (self.offset >= stop) return error.Canceled;
+            }
+            if (self.offset == self.bytes.len) {
+                self.eof_checks += 1;
+                if (self.fail_eof) return error.ReadFailed;
+                return 0;
+            }
+            const count = @min(@min(dest.len, 11), self.bytes.len - self.offset);
+            @memcpy(dest[0..count], self.bytes[self.offset..][0..count]);
+            self.offset += count;
+            return count;
+        }
+
+        fn allocationPass(allocator: Allocator) !void {
+            var source: @This() = .{};
+            var projection = try inspectPiProjectionFromReader(allocator, source.reader(), archive.len, "h");
+            defer projection.deinit();
+        }
+    };
+    var held = capture: {
+        const caller_bytes = try a.dupe(u8, archive);
+        defer a.free(caller_bytes);
+        var requested = [_]u8{'h'};
+        var selected_source: Source = .{ .bytes = caller_bytes, .replace_leaf = &requested };
+        var earlier = try inspectPiProjectionFromReader(a, selected_source.reader(), caller_bytes.len, &requested);
+        errdefer earlier.deinit();
+        try t.expectEqualStrings("x", &requested);
+        try t.expect(selected_source.calls > 2);
+        try t.expectEqual(caller_bytes.len, selected_source.offset);
+        try t.expectEqual(@as(usize, 1), selected_source.eof_checks);
+        try t.expectEqual(@as(usize, 1), selected_source.last_request);
+
+        var sibling_source: Source = .{ .bytes = caller_bytes };
+        const sibling = try inspectPiProjectionFromReader(a, sibling_source.reader(), caller_bytes.len, null);
+        @memset(caller_bytes, 'x');
+        break :capture .{ .earlier = earlier, .sibling = sibling };
+    };
+    defer held.earlier.deinit();
+    defer held.sibling.deinit();
+
+    var earlier_bytes = try inspectPiProjection(a, archive, "h");
+    defer earlier_bytes.deinit();
+    var sibling_bytes = try inspectPiProjection(a, archive, "side-edit");
+    defer sibling_bytes.deinit();
+    try t.expectEqualDeep(earlier_bytes.context.entries, held.earlier.context.entries);
+    try t.expectEqualDeep(sibling_bytes.context.entries, held.sibling.context.entries);
+    try t.expectEqualDeep(earlier_bytes.history.entries, held.earlier.history.entries);
+    try t.expectEqualDeep(sibling_bytes.history.entries, held.sibling.history.entries);
+    try t.expectEqualStrings("h", held.earlier.context.selected_leaf.?);
+    try t.expectEqualStrings("side-edit", held.sibling.context.selected_leaf.?);
+    for ([_]*const PiProjection{ &held.earlier, &held.sibling }) |projection| {
+        try t.expectEqualStrings("f", projection.history.leaf.?);
+        const expected = [_][]const u8{ "g", "b", "f" };
+        try t.expectEqual(expected.len, projection.history.entries.len);
+        for (projection.history.entries, expected) |row, id| try t.expectEqualStrings(id, row.id);
+        const edited = projection.context.entries[1];
+        try t.expectEqualStrings("b", edited.id);
+        try t.expectEqual(@as(usize, 2), edited.source_index);
+        try t.expectEqual(@as(?usize, 1), edited.message_index);
+        try t.expectEqualStrings(projection.context.selected_leaf.?, edited.edit_id.?);
+        const raw_tip = projection.context.entries[projection.context.entries.len - 1];
+        try t.expectEqualStrings(projection.context.selected_leaf.?, raw_tip.id);
+        try t.expectEqualStrings("context_edit", raw_tip.kind);
+        try t.expect(raw_tip.message_index == null);
+    }
+    try t.expectEqualStrings("intermediate", held.earlier.history.entries[1].content);
+    try t.expectEqualStrings("sibling edition", held.sibling.history.entries[1].content);
+    try t.expectEqual(@as(usize, 8), held.earlier.context.entries[held.earlier.context.entries.len - 1].source_index);
+    try t.expectEqual(@as(usize, 12), held.sibling.context.entries[held.sibling.context.entries.len - 1].source_index);
+    for (held.earlier.context.entries) |row| {
+        for ([_][]const u8{ "side-edit", "sibling", "i", "j", "k" }) |outside| {
+            try t.expect(!std.mem.eql(u8, row.id, outside));
+        }
+    }
+    for (held.sibling.context.entries) |row| {
+        for ([_][]const u8{ "h", "i", "j", "k" }) |outside| try t.expect(!std.mem.eql(u8, row.id, outside));
+    }
+
+    var missing: Source = .{};
+    try t.expectError(error.UnknownEntry, inspectPiProjectionFromReader(a, missing.reader(), archive.len, "not-stored"));
+    var short: Source = .{};
+    try t.expectError(error.ArchiveLengthMismatch, inspectPiProjectionFromReader(a, short.reader(), archive.len + 1, "h"));
+    try t.expectEqual(@as(usize, 1), short.eof_checks);
+    var interrupted: Source = .{ .cancel_after = 11 };
+    var cancel_memory = t.FailingAllocator.init(a, .{});
+    try t.expectError(error.Canceled, inspectPiProjectionFromReader(cancel_memory.allocator(), interrupted.reader(), archive.len, "h"));
+    try t.expectEqual(@as(usize, 11), interrupted.offset);
+    try t.expectEqual(@as(usize, 2), interrupted.calls);
+    try t.expectEqual(@as(usize, 0), interrupted.eof_checks);
+    try t.expectEqual(archive.len + 1, cancel_memory.allocated_bytes);
+    try t.expectEqual(cancel_memory.allocated_bytes, cancel_memory.freed_bytes);
+    var failed_probe: Source = .{ .fail_eof = true };
+    try t.expectError(error.ReadFailed, inspectPiProjectionFromReader(a, failed_probe.reader(), archive.len, "h"));
+    try t.expectEqual(@as(usize, 1), failed_probe.eof_checks);
+    try t.expectEqual(@as(usize, 1), failed_probe.last_request);
+    var over_limit: Source = .{};
+    var no_allocation = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try t.expectError(error.SessionTooLarge, inspectPiProjectionFromReader(no_allocation.allocator(), over_limit.reader(), agent.Session.max_session_bytes + 1, null));
+    try t.expect(over_limit.calls == 0 and !no_allocation.has_induced_failure);
+
+    // Both staging copies succeeded, and this real failure is after EOF
+    // in the old detached Pi parser. No context or history escapes.
+    var after_eof: Source = .{};
+    var forced = t.FailingAllocator.init(a, .{ .fail_index = 2, .resize_fail_index = 0 });
+    try t.expectError(error.OutOfMemory, inspectPiProjectionFromReader(forced.allocator(), after_eof.reader(), archive.len, "h"));
+    try t.expect(forced.has_induced_failure);
+    try t.expectEqual(archive.len, after_eof.offset);
+    try t.expectEqual(@as(usize, 1), after_eof.eof_checks);
+    try t.expectEqual(archive.len + 1, forced.allocated_bytes);
+    try t.expectEqual(forced.allocated_bytes, forced.freed_bytes);
+    try t.checkAllAllocationFailures(a, Source.allocationPass, .{});
+}
+
+test "SDK detached Pi readers keep selected provenance separate from transcript presentation" {
+    const t = std.testing;
+    const a = t.allocator;
+    const sibling_edit =
+        \\{"type":"context_edit","id":"transcript-side","parentId":"g","targetId":"b","replacement":{"content":"separate sibling text"}}
+    ;
+    const archive = projection_fixture ++ "\n" ++ sibling_edit;
+    const Feed = struct {
+        remaining: []const u8,
+
+        fn reader(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = read };
+        }
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const count = @min(dest.len, self.remaining.len);
+            @memcpy(dest[0..count], self.remaining[0..count]);
+            self.remaining = self.remaining[count..];
+            return count;
+        }
+    };
+
+    var owned = capture: {
+        const caller_bytes = try a.dupe(u8, archive);
+        defer a.free(caller_bytes);
+        var selected_leaf = [_]u8{'h'};
+        var projection_feed: Feed = .{ .remaining = caller_bytes };
+        var projection = try inspectPiProjectionFromReader(a, projection_feed.reader(), caller_bytes.len, &selected_leaf);
+        defer projection.deinit();
+        var selected_feed: Feed = .{ .remaining = caller_bytes };
+        var selected = try inspectJsonlTranscriptFromReader(a, selected_feed.reader(), caller_bytes.len, &selected_leaf);
+        errdefer selected.deinit();
+        var sibling_feed: Feed = .{ .remaining = caller_bytes };
+        var sibling = try inspectJsonlTranscriptFromReader(a, sibling_feed.reader(), caller_bytes.len, null);
+        errdefer sibling.deinit();
+
+        try t.expectEqualStrings("h", projection.context.selected_leaf.?);
+        try t.expectEqualStrings("f", projection.history.leaf.?);
+        try t.expectEqualStrings("b", projection.context.entries[1].id);
+        try t.expectEqualStrings("h", projection.context.entries[1].edit_id.?);
+        try t.expectEqual(@as(?usize, 1), projection.context.entries[1].message_index);
+        try t.expectEqual(@as(usize, 3), projection.history.entries.len);
+        try t.expectEqualStrings("[Compaction summary]\nfinal", projection.history.entries[0].content);
+        try t.expectEqual(projection.history.entries.len, selected.rows.len);
+        for (projection.history.entries, selected.rows) |entry, row| {
+            try t.expectEqualStrings(entry.id, row.entryId);
+        }
+        try t.expectEqualStrings(projection.history.entries[1].content, selected.rows[1].text.?);
+
+        @memset(caller_bytes, 'x');
+        @memset(&selected_leaf, 'x');
+        break :capture .{ .selected = selected, .sibling = sibling };
+    };
+    defer owned.selected.deinit();
+    defer owned.sibling.deinit();
+
+    const retained_ids = [_][]const u8{ "g", "b", "f" };
+    for ([_]*const Transcript{ &owned.selected, &owned.sibling }) |snapshot| {
+        try t.expectEqual(retained_ids.len, snapshot.rows.len);
+        for (snapshot.rows, retained_ids) |row, id| try t.expectEqualStrings(id, row.entryId);
+        try t.expect(snapshot.rows[0].kind == .summary and snapshot.rows[0].omitted == .summary and snapshot.rows[0].text == null);
+    }
+    try t.expectEqualStrings("intermediate", owned.selected.rows[1].text.?);
+    try t.expectEqualStrings("separate sibling text", owned.sibling.rows[1].text.?);
 }
 
 test "Pi projection reads model changes along the whole branch, even before the kept range" {
@@ -12165,6 +12678,94 @@ test "SDK reads bounded owned branch links without reading payloads or moving th
     try t.expectEqual(.empty_root, selected_empty.completion);
     try t.expect(selected_empty.links.len == 0 and selected_empty.next_entry_id == null);
     try t.expectEqualStrings(leaf, capped.links[0].id);
+}
+
+test "SDK branch link pages allocate only the admitted owned links" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Reference = struct {
+        fn finalFootprint(backing: *std.heap.FixedBufferAllocator, leaf: []const u8, parent: []const u8) !usize {
+            var memory = std.heap.ArenaAllocator.init(backing.allocator());
+            defer memory.deinit();
+            const allocator = memory.allocator();
+            const links = try allocator.alloc(BranchLinkPage.Link, 1);
+            const first_extent = backing.end_index;
+            links[0] = .{ .id = try allocator.dupe(u8, leaf), .parent_id = try copied(allocator, parent) };
+            try t.expectEqual(first_extent, backing.end_index);
+            return backing.end_index;
+        }
+
+        fn oldReservation(allocator: Allocator, max_rows: usize) !void {
+            var memory = std.heap.ArenaAllocator.init(allocator);
+            defer memory.deinit();
+            _ = try memory.allocator().alloc(BranchLinkPage.Link, max_rows);
+        }
+    };
+
+    var storage: [4096]u8 align(64) = undefined;
+    var fixed_output: std.heap.FixedBufferAllocator = undefined;
+    var retained = capture: {
+        var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "bounded-page-owner" });
+        defer live.deinit();
+        const stored = &live.store.session;
+        const ancestor = try stored.appendMessage(null, "user", "fictional root", null, null);
+        const parent = try stored.appendMessage(ancestor, "assistant", "fictional earlier answer", null, null);
+        const selected = try stored.appendMessage(parent, "user", "fictional leaf", null, null);
+        const active = try stored.appendMessage(ancestor, "assistant", "fictional active sibling", null, null);
+        stored.dirty = false;
+
+        const first_link_budget = selected.len + 2 * parent.len;
+        const limits: BranchLinkPage.Limits = .{
+            .max_rows = BranchLinkPage.maximum_rows,
+            .max_identifier_bytes = first_link_budget,
+        };
+        // Independently size one final link and its two owned IDs at the
+        // same aligned address, with no reservation for unused rows.
+        var calibration = std.heap.FixedBufferAllocator.init(&storage);
+        const capacity = try Reference.finalFootprint(&calibration, selected, parent);
+        {
+            var crowded = std.heap.FixedBufferAllocator.init(storage[0..capacity]);
+            try t.expectError(error.OutOfMemory, Reference.oldReservation(crowded.allocator(), limits.max_rows));
+        }
+
+        fixed_output = std.heap.FixedBufferAllocator.init(storage[0..capacity]);
+        var page = try live.getBranchLinks(fixed_output.allocator(), .{ .entry = selected }, limits);
+        errdefer page.deinit();
+        try t.expectEqual(capacity, fixed_output.end_index);
+        try t.expectEqual(.identifier_byte_limit, page.completion);
+        try t.expectEqual(@as(usize, 1), page.links.len);
+        try t.expect(page.links[0].id.ptr != selected.ptr and page.links[0].parent_id.?.ptr != parent.ptr);
+        try t.expect(page.next_entry_id.?.ptr == page.links[0].parent_id.?.ptr);
+        try t.expectEqual(first_link_budget, page.links[0].id.len + page.links[0].parent_id.?.len + page.next_entry_id.?.len);
+        try t.expectError(error.BranchLinkIdentifierBudgetTooSmall, live.getBranchLinks(a, .{ .entry = selected }, .{
+            .max_rows = limits.max_rows,
+            .max_identifier_bytes = first_link_budget - 1,
+        }));
+
+        var continued = try live.getBranchLinks(a, .{ .entry = page.next_entry_id.? }, .{
+            .max_rows = limits.max_rows,
+            .max_identifier_bytes = 32,
+        });
+        defer continued.deinit();
+        try t.expectEqual(.complete, continued.completion);
+        try t.expectEqual(@as(usize, 2), continued.links.len);
+        try t.expectEqualStrings(parent, continued.links[0].id);
+        try t.expectEqualStrings(ancestor, continued.links[1].id);
+        try t.expect(continued.links[1].parent_id == null and continued.next_entry_id == null);
+        try t.expectEqualStrings(active, live.state().active_leaf.?);
+        try t.expectEqual(@as(usize, 4), try live.getEntryCount());
+        try t.expect(live.store.path == null and !stored.dirty and mock.index == 0);
+        break :capture page;
+    };
+    defer retained.deinit();
+    try t.expectEqual(.identifier_byte_limit, retained.completion);
+    try t.expectEqual(@as(usize, 1), retained.links.len);
+    try t.expectEqualStrings("m3", retained.links[0].id);
+    try t.expectEqualStrings("m2", retained.links[0].parent_id.?);
+    try t.expectEqualStrings("m2", retained.next_entry_id.?);
+    try t.expect(retained.next_entry_id.?.ptr == retained.links[0].parent_id.?.ptr);
 }
 
 test "SDK groups original model usage on an explicit branch without switching or repricing" {
