@@ -767,42 +767,130 @@ fn historyDraft(ctx: *Case) !void {
     try Case.contains(output, "deduped receipt");
 }
 
-fn windowsExitRecapMatchesSplit(
+const WindowsExitRecapScreen = struct {
+    // The unresized owned Windows fixture uses this size. Zero denotes an
+    // unknown cell of the primary buffer, not a painted space.
+    const columns = 100;
+    const rows = 30;
+    const Position = struct { row: usize, column: usize };
+
+    cells: [rows][columns]u8 = @splat(@splat(0)),
+    cursor: ?Position = null,
+
+    fn coordinate(digits: []const u8, limit: usize) ?usize {
+        if (digits.len == 0 or digits.len > 3) return null;
+        var n: usize = 0;
+        for (digits) |byte| {
+            if (!std.ascii.isDigit(byte)) return null;
+            n = n * 10 + byte - '0';
+        }
+        if (n == 0 or n > limit) return null;
+        return n - 1;
+    }
+
+    fn csi(self: *WindowsExitRecapScreen, argument: []const u8, final: u8) bool {
+        switch (final) {
+            'h', 'l' => {
+                // Only the nonpainting modes used by this fixture. They may
+                // arrive before, between, or after the actual paint.
+                if (std.mem.eql(u8, argument, "?25")) return true;
+                return final == 'l' and
+                    (std.mem.eql(u8, argument, "?2004") or
+                        std.mem.eql(u8, argument, "?9001") or
+                        std.mem.eql(u8, argument, "?1004"));
+            },
+            'H' => {
+                const position: Position = if (argument.len == 0)
+                    .{ .row = 0, .column = 0 }
+                else blk: {
+                    const split = std.mem.indexOfScalar(u8, argument, ';') orelse return false;
+                    break :blk .{
+                        .row = coordinate(argument[0..split], rows) orelse return false,
+                        .column = coordinate(argument[split + 1 ..], columns) orelse return false,
+                    };
+                };
+                if (self.cursor == null and (position.row != 0 or position.column != 0)) return false;
+                self.cursor = position;
+                return true;
+            },
+            'K' => {
+                const position = self.cursor orelse return false;
+                const row = &self.cells[position.row];
+                if (argument.len == 0 or std.mem.eql(u8, argument, "0")) {
+                    @memset(row[position.column..], ' ');
+                } else if (std.mem.eql(u8, argument, "1")) {
+                    @memset(row[0 .. position.column + 1], ' ');
+                } else if (std.mem.eql(u8, argument, "2")) {
+                    @memset(row, ' ');
+                } else return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn replay(self: *WindowsExitRecapScreen, raw: []const u8) bool {
+        const leave = "\x1b[?1049l";
+        if (raw.len > 8192 or !std.mem.startsWith(u8, raw, leave)) return false;
+        var at: usize = leave.len;
+        while (at < raw.len) {
+            const byte = raw[at];
+            at += 1;
+            if (byte == 0x1b) {
+                if (at == raw.len or raw[at] != '[') return false;
+                at += 1;
+                const start = at;
+                while (at < raw.len and raw[at] >= 0x30 and raw[at] <= 0x3f) : (at += 1) {
+                    if (at - start == 8) return false;
+                }
+                if (at == raw.len or !self.csi(raw[start..at], raw[at])) return false;
+                at += 1;
+                continue;
+            }
+
+            var position = self.cursor orelse return false;
+            switch (byte) {
+                '\r' => position.column = 0,
+                '\n' => {
+                    // Scrolling could move the original role and answer.
+                    if (position.row + 1 == rows) return false;
+                    position.row += 1;
+                },
+                else => {
+                    // Do not infer the terminal's pending-autowrap state.
+                    if (!std.ascii.isPrint(byte) or position.column + 1 == columns) return false;
+                    self.cells[position.row][position.column] = byte;
+                    position.column += 1;
+                },
+            }
+            self.cursor = position;
+        }
+
+        // With incomplete repaint evidence we do not know the contents of
+        // the restored primary buffer, even where it is expected to be blank.
+        for (&self.cells) |*row| {
+            if (std.mem.indexOfScalar(u8, row, 0) != null) return false;
+        }
+        return true;
+    }
+
+    fn rowIs(self: *const WindowsExitRecapScreen, index: usize, expected: []const u8) bool {
+        const row = &self.cells[index];
+        if (!std.mem.startsWith(u8, row, expected)) return false;
+        for (row[expected.len..]) |byte| if (byte != ' ') return false;
+        return true;
+    }
+};
+
+fn windowsExitRecapMatchesScreen(
     raw: []const u8,
     comptime recap: []const u8,
     comptime question: []const u8,
     comptime reply: []const u8,
 ) bool {
-    // This unresized fixture has a 100 by 30 ConPTY. The repaint advances
-    // to row 30 without scrolling: its last erase has no newline. The
-    // role is still on row 3 when the answer is painted at column 12.
-    const columns = 100;
-    const lower_rows = 26;
-    const clear_row = "\x1b[K\r\n";
-    const opening = "\x1b[?1049l\x1b[?2004l\x1b[?25l\x1b[H" ++ recap ++ clear_row ++
-        "user: " ++ question ++ clear_row ++ "assistant:" ++ clear_row;
-    const answer_at = (clear_row ** lower_rows) ++ "\x1b[K\x1b[3;12H";
-    if (raw.len > 8192 or recap.len >= columns or question.len + 6 >= columns or
-        reply.len + 11 >= columns) return false;
-    if (!std.mem.startsWith(u8, raw, opening ++ answer_at)) return false;
-    var remaining_wire = raw[opening.len + answer_at.len ..];
-    for ([_][]const u8{ "\x1b[?25h", "\x1b[?9001l", "\x1b[?1004l" }) |mode| {
-        if (std.mem.startsWith(u8, remaining_wire, mode)) remaining_wire = remaining_wire[mode.len..];
-    }
-    if (!std.mem.startsWith(u8, remaining_wire, reply ++ "\r\n")) return false;
-    remaining_wire = remaining_wire[reply.len + 2 ..];
-    // Short, forward-only ASCII rows cannot wrap, scroll, or rewrite
-    // the paint we just witnessed. All later controls are refused.
-    var rows: usize = 0;
-    while (remaining_wire.len != 0) {
-        if (rows == 8) return false;
-        const end = std.mem.indexOf(u8, remaining_wire, "\r\n") orelse return false;
-        if (end >= columns) return false;
-        for (remaining_wire[0..end]) |byte| if (!std.ascii.isPrint(byte)) return false;
-        rows += 1;
-        remaining_wire = remaining_wire[end + 2 ..];
-    }
-    return true;
+    var screen: WindowsExitRecapScreen = .{};
+    return screen.replay(raw) and screen.rowIs(0, recap) and
+        screen.rowIs(1, "user: " ++ question) and screen.rowIs(2, "assistant: " ++ reply);
 }
 
 fn reloadFullscreenExitOutput(ctx: *Case) !void {
@@ -835,16 +923,24 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
         const opening = leave ++ "\x1b[?2004l\x1b[?25l\x1b[H" ++ recap ++ "\x1b[K\r\nuser: " ++ question ++
             "\x1b[K\r\nassistant:\x1b[K\r\n" ++ ("\x1b[K\r\n" ** 26);
         const position = "\x1b[K\x1b[3;12H";
-        const modes = "\x1b[?25h\x1b[?9001l\x1b[?1004l";
+        const modes = "\x1b[?9001l\x1b[?1004l";
+        const cursor_mode = "\x1b[?25h";
         const painted = active ++ "\r\nuser: another ordinary row\r\n";
-        try std.testing.expect(windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ painted, recap, question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ "\x1b[K\x1b[4;12H" ++ modes ++ painted, recap, question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ "\x1b[K\x1b[3;11H" ++ modes ++ painted, recap, question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ "\x1b[K\r\n" ++ position ++ modes ++ painted, recap, question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ "wrong answer\r\n", recap, question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ painted ++ "\x1b[3;1H", recap, question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ painted, "wrong header", question, active));
-        try std.testing.expect(!windowsExitRecapMatchesSplit("\x1b[2;5r" ++ opening ++ position ++ modes ++ painted, recap, question, active));
+        const normal = opening ++ position ++ cursor_mode ++ painted ++ modes;
+        try std.testing.expect(windowsExitRecapMatchesScreen(normal, recap, question, active));
+        try std.testing.expect(windowsExitRecapMatchesScreen(opening ++ position ++ cursor_mode ++ modes ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[K\x1b[4;12H" ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[K\x1b[3;11H" ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[K\r\n" ++ position ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[3;12H" ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ position ++ cursor_mode ++ "wrong answer\r\n", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal, "wrong header", question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal, recap, "wrong question", active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[3;1Hcorrupted", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[3;12H\x1b[K", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[6;1H" ++ ("r" ** 101), recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[2;5r", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[30;101H", recap, question, active));
     }
 
     try ctx.env.put("TERM", "xterm-256color");
@@ -891,7 +987,7 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
             if (comptime builtin.os.tag == .windows) {
                 const after_exit = output[end..];
                 if (std.mem.indexOf(u8, after_exit, "assistant: " ++ active) == null and
-                    !windowsExitRecapMatchesSplit(after_exit, recap, question, active))
+                    !windowsExitRecapMatchesScreen(after_exit, recap, question, active))
                     try Case.contains(after_exit, "assistant: " ++ active);
             } else try Case.contains(output[end..], "assistant: " ++ active);
             try Case.absent(output, saved);
