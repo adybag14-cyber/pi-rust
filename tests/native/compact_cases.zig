@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_context_usage_observed_not_lifetime_and_invalid_budget_settings", liveUsage },
     .{ "test_compaction_never_inflates_usage_messages_or_fork_choices", accounting },
     .{ "test_custom_compaction_is_local_and_preserves_utf8_keywords", custom },
+    .{ "test_local_manual_and_automatic_compaction_exclude_ignored_archive_system_rows", ignoredArchiveSystemCompaction },
     .{ "test_session_compact_preview_matches_the_local_cut_without_mutation", previewCut },
     .{ "test_explicit_bad_attachment_does_not_send_incomplete_prompt", badAttachment },
 };
@@ -289,6 +290,100 @@ fn custom(ctx: *Case) !void {
     const good = try tagged(ctx, result, "ok");
     try Case.contains(try Case.text(good, "summary"), "rocket-path ★");
     try std.testing.expectEqualStrings("local-keyword-extractive", try Case.text(good, "strategy"));
+}
+
+fn ignoredArchiveSystemCompaction(ctx: *Case) !void {
+    const legacy = "[Compacted conversation summary]\nlegitimate legacy summary";
+    const ignored = "orbital fictional inert-system-record";
+    const manual_source = "ignored-system-manual.jsonl";
+    const manual =
+        \\{"type":"header","id":"ignored-manual","cwd":".","tipId":"a10"}
+        \\{"type":"message","id":"a1","role":"user","content":"orbital visible conversation"}
+        \\{"type":"message","id":"a2","parentId":"a1","role":"system","content":"orbital fictional inert-system-record"}
+        \\{"type":"message","id":"a3","parentId":"a2","role":"system","content":"[Compacted conversation summary]\nlegitimate legacy summary"}
+        \\{"type":"message","id":"a4","parentId":"a3","role":"system","content":"orbital second ignored system record"}
+        \\{"type":"message","id":"a5","parentId":"a4","role":"user","content":"recent question"}
+        \\{"type":"message","id":"a6","parentId":"a5","role":"assistant","content":"recent answer"}
+        \\{"type":"message","id":"a7","parentId":"a6","role":"user","content":"next question"}
+        \\{"type":"message","id":"a8","parentId":"a7","role":"assistant","content":"next answer"}
+        \\{"type":"message","id":"a9","parentId":"a8","role":"user","content":"last question"}
+        \\{"type":"message","id":"a10","parentId":"a9","role":"assistant","content":"last answer"}
+        \\
+    ;
+    try ctx.answers(&.{});
+    try ctx.write(manual_source, manual);
+    const preview_frames = try ctx.rpc("{\"type\":\"get_compaction_preview\",\"id\":\"preview\",\"customInstructions\":\"orbital\"}\n", &.{ "--session", manual_source });
+    const plan = try tagged(ctx, preview_frames, "preview");
+    try std.testing.expectEqual(@as(i64, 4), try Case.number(plan, "replaced"));
+    try std.testing.expectEqual(@as(i64, 6), try Case.number(plan, "retained"));
+    try std.testing.expectEqualStrings(manual, try ctx.read(manual_source));
+
+    const manual_frames = try ctx.rpc("{\"type\":\"compact\",\"id\":\"apply\",\"customInstructions\":\"orbital\"}\n", &.{ "--session", manual_source });
+    const result = try tagged(ctx, manual_frames, "apply");
+    const summary = try Case.text(result, "summary");
+    try std.testing.expectEqual(@as(i64, @intCast(summary.len)), try Case.number(plan, "summaryBytes"));
+    try Case.contains(summary, "orbital visible conversation");
+    try Case.contains(summary, "legitimate legacy summary");
+    try Case.absent(summary, "inert-system-record");
+    try Case.absent(summary, "second ignored system record");
+    const manual_rows = try ctx.jsonLines(try ctx.read(manual_source));
+    try std.testing.expectEqualStrings(summary, try Case.text(try firstOrOnly(try ctx.pick(manual_rows, "piZigEntryKind", "summary")), "content"));
+    try std.testing.expectEqual(@as(usize, 6), (try ctx.pick(manual_rows, "piZigEntryKind", "replay")).len);
+    try std.testing.expectEqualStrings(ignored, try Case.text(try firstOrOnly(try ctx.pick(manual_rows, "id", "a2")), "content"));
+    try std.testing.expectEqualStrings(legacy, try Case.text(try firstOrOnly(try ctx.pick(manual_rows, "id", "a3")), "content"));
+
+    const ignored_source = "ignored-system-only.jsonl";
+    const ignored_only =
+        \\{"type":"header","id":"ignored-only","cwd":".","tipId":"o8"}
+        \\{"type":"message","id":"o1","role":"system","content":"orbital ignored archive one"}
+        \\{"type":"message","id":"o2","parentId":"o1","role":"system","content":"orbital ignored archive two"}
+        \\{"type":"message","id":"o3","parentId":"o2","role":"user","content":"recent user"}
+        \\{"type":"message","id":"o4","parentId":"o3","role":"assistant","content":"recent assistant"}
+        \\{"type":"message","id":"o5","parentId":"o4","role":"user","content":"next user"}
+        \\{"type":"message","id":"o6","parentId":"o5","role":"assistant","content":"next assistant"}
+        \\{"type":"message","id":"o7","parentId":"o6","role":"user","content":"last user"}
+        \\{"type":"message","id":"o8","parentId":"o7","role":"assistant","content":"last assistant"}
+        \\
+    ;
+    try ctx.write(ignored_source, ignored_only);
+    const refused = try ctx.rpc(
+        "{\"type\":\"get_compaction_preview\",\"id\":\"none\",\"customInstructions\":\"orbital\"}\n" ++
+            "{\"type\":\"compact\",\"id\":\"refused\",\"customInstructions\":\"orbital\"}\n",
+        &.{ "--session", ignored_source },
+    );
+    try std.testing.expect((try tagged(ctx, refused, "none")) == .null);
+    try std.testing.expectEqualStrings("NoSafeCompactionBoundary", try Case.text(try response(ctx, refused, "refused"), "error"));
+    try std.testing.expectEqualStrings(ignored_only, try ctx.read(ignored_source));
+
+    const auto_source = "ignored-system-auto.jsonl";
+    const prefix =
+        \\{"type":"header","id":"ignored-auto","cwd":".","tipId":"h4"}
+        \\{"type":"message","id":"h1","role":"user","content":"initial ordinary conversation"}
+        \\{"type":"message","id":"h2","parentId":"h1","role":"system","content":"orbital fictional inert-system-record"}
+        \\{"type":"message","id":"h3","parentId":"h2","role":"system","content":"[Compacted conversation summary]\nlegitimate legacy summary"}
+        \\{"type":"message","id":"h4","parentId":"h3","role":"system","content":"orbital second ignored system record"}
+        \\
+    ;
+    try ctx.write(auto_source, prefix);
+    try ctx.write("agent/settings.json", "{\"compaction\":{\"enabled\":true,\"contextWindow\":1800,\"reserveTokens\":128,\"keepRecentTokens\":30}}");
+    try ctx.answers(&.{ "one", "two", "three" });
+    const x = "{\"type\":\"prompt\",\"message\":\"" ++ ("x" ** 8500) ++ "\"}\n";
+    const y = "{\"type\":\"prompt\",\"message\":\"" ++ ("y" ** 300) ++ "\"}\n";
+    const z = "{\"type\":\"prompt\",\"message\":\"final\"}\n";
+    const automatic = try ctx.rpc(x ++ y ++ z ++ "{\"type\":\"get_session_stats\",\"id\":\"stats\"}\n", &.{ "--session", auto_source, "--no-tools" });
+    const done = try firstOrOnly(try ctx.pick(automatic, "type", "compaction_end"));
+    try std.testing.expectEqualStrings("threshold", try Case.text(done, "reason"));
+    try std.testing.expect(!(try Case.truth(done, "willRetry")));
+    try std.testing.expect(!(try Case.truth(done, "aborted")));
+    const auto_summary = try Case.text(try Case.field(done, "result"), "summary");
+    try Case.contains(auto_summary, "legitimate legacy summary");
+    try Case.absent(auto_summary, "inert-system-record");
+    try Case.absent(auto_summary, "second ignored system record");
+    try std.testing.expectEqual(@as(i64, 3), try Case.number(try tagged(ctx, automatic, "stats"), "assistantMessages"));
+    const auto_rows = try ctx.jsonLines(try ctx.read(auto_source));
+    try std.testing.expectEqualStrings(auto_summary, try Case.text(try firstOrOnly(try ctx.pick(auto_rows, "piZigEntryKind", "summary")), "content"));
+    try std.testing.expectEqualStrings(ignored, try Case.text(try firstOrOnly(try ctx.pick(auto_rows, "id", "h2")), "content"));
+    try std.testing.expectEqualStrings(legacy, try Case.text(try firstOrOnly(try ctx.pick(auto_rows, "id", "h3")), "content"));
 }
 
 fn previewCut(ctx: *Case) !void {

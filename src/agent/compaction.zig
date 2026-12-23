@@ -92,7 +92,7 @@ const Focus = struct {
         if (self.count == 0) return 0;
         var hits = [_]Hit{.{}} ** 6;
         for (older, 0..) |entry, i| {
-            if (entry.hiddenCustom() or entry.terminalDiagnostic()) continue;
+            if (!summaryEligible(entry)) continue;
             var next = self.match(entry.content, i);
             if (next.score == 0) continue;
             for (&hits) |*previous| {
@@ -137,10 +137,13 @@ fn writeExcerpt(w: *SummaryWriter, role: []const u8, value: Excerpt) error{Write
     try w.write(&.{ "- ", role, ": ", if (value.leading) "..." else "", value.content, if (value.trailing) "..." else "", "\n" });
 }
 
+fn summaryEligible(entry: *const Entry) bool {
+    return !entry.hiddenCustom() and !entry.terminalDiagnostic() and !replay.ignoresArchiveSystemRow(entry.role, entry.content);
+}
+
 fn excerpt(w: *SummaryWriter, e: *const Entry, offset: usize) error{WriteFailed}!void {
-    // A summary is displayed and exported. Hidden custom messages and
-    // terminal diagnostics cannot be used for ordinary or focused excerpts.
-    if (e.hiddenCustom() or e.terminalDiagnostic()) return;
+    // Summary excerpts share the existing visible and provider-projection exclusions.
+    if (!summaryEligible(e)) return;
     try writeExcerpt(w, e.role, snippet(e.content, offset -| 60, 200));
 }
 
@@ -178,7 +181,7 @@ fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit:
     const room = limit -| (summary_header.len + tight_summary_notice.len);
     var best: ?struct { excerpt: Excerpt, hit: Focus.Hit, keeps_term: bool } = null;
     for (older, 0..) |entry, i| {
-        if (entry.hiddenCustom() or entry.terminalDiagnostic()) continue;
+        if (!summaryEligible(entry)) continue;
         const overhead = entry.role.len +| 11; // Both optional ellipses, role and line delimiters.
         if (room <= overhead) continue;
         const hit = focus.match(entry.content, i);
@@ -196,6 +199,27 @@ fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit:
             if (old.keeps_term == keeps_term and hit.score < old.hit.score) continue;
         }
         best = .{ .excerpt = candidate_excerpt, .hit = hit, .keeps_term = keeps_term };
+    }
+    if (focus.count != 0 and (best == null or !best.?.keeps_term)) {
+        // The old width reserves both ellipses even for a whole row. Try an
+        // exact unellipsized record only when no complete term was retained.
+        for (older, 0..) |entry, i| {
+            if (entry.hiddenCustom() or entry.terminalDiagnostic() or
+                replay.ignoresArchiveSystemRow(entry.role, entry.content)) continue;
+            if (entry.content.len == 0 or entry.content.len > 200 or !std.unicode.utf8ValidateSlice(entry.content)) continue;
+            const overhead = entry.role.len +| 5;
+            if (room <= overhead or entry.content.len > room - overhead) continue;
+            const hit = focus.match(entry.content, i);
+            if (hit.score == 0) continue;
+            if (best) |prior| {
+                if (prior.keeps_term and hit.score < prior.hit.score) continue;
+            }
+            best = .{
+                .excerpt = .{ .content = entry.content, .leading = false, .trailing = false },
+                .hit = hit,
+                .keeps_term = true,
+            };
+        }
     }
     const chosen = best orelse return false;
     var bounded: SummaryWriter = .{ .sink = writer, .remaining = limit };
@@ -261,7 +285,7 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
         const e = branch[begin - 1];
         // Hidden context contributes to the model budget, but must not
         // change which readable excerpts are shown in a visible summary.
-        if (e.hiddenCustom() or e.terminalDiagnostic()) {
+        if (!summaryEligible(e)) {
             begin -= 1;
             continue;
         }
@@ -273,7 +297,7 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
     const extra = try focus.writeEarlier(&bounded, branch[0..begin]);
     var older_visible: usize = 0;
     for (branch[0..begin]) |entry| {
-        if (!entry.hiddenCustom() and !entry.terminalDiagnostic()) older_visible += 1;
+        if (summaryEligible(entry)) older_visible += 1;
     }
     if (older_visible > extra) {
         var count: [3 * @sizeOf(usize)]u8 = undefined;
@@ -282,7 +306,7 @@ fn writeSummary(writer: *std.Io.Writer, branch: []const *const Entry, cut: usize
     }
     for (branch[begin..cut]) |e| {
         if (bounded.clipped) break;
-        if (e.hiddenCustom() or e.terminalDiagnostic()) continue;
+        if (!summaryEligible(e)) continue;
         try excerpt(&bounded, e, focus.match(e.content, 0).offset);
     }
     return !bounded.clipped;
@@ -493,6 +517,10 @@ fn prepare(sess: *const session_mod.Session, opts: CompactOptions, summary: *std
     if (branch.len <= opts.keep_recent) return null;
     const cut = keepToolExchangeStart(branch, branch.len - opts.keep_recent);
     if (cut <= 1) return null;
+    // Do not create a synthetic historical message for an entirely ignored prefix.
+    for (branch[0..cut]) |entry| {
+        if (!replay.ignoresArchiveSystemRow(entry.role, entry.content)) break;
+    } else return null;
     // The writer is memory-backed. A failed write here means allocation
     // failed, not a filesystem or provider error.
     const original_layout_fits = writeSummary(&summary.writer, branch, cut, opts, focus) catch return error.OutOfMemory;
@@ -574,6 +602,88 @@ test "hidden context cannot change visible compaction excerpts or omission count
         try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "older messages omitted") != null);
         try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "concealed-fixture") == null);
         if (keyword.len != 0) try std.testing.expect(std.mem.indexOf(u8, mixed.written(), "visible-plan selected earlier") != null);
+    }
+}
+
+test "local compaction consistently excludes ignored archive systems and declines ignored-only cuts" {
+    const t = std.testing;
+    const ignored: Entry = .{ .id = "ignored", .parent_id = null, .role = "system", .content = "orbital inert-system-fixture " ++ ("x" ** 200) };
+    const legacy: Entry = .{ .id = "legacy", .parent_id = null, .role = "system", .content = "[Compacted conversation summary]\nlegitimate legacy summary" };
+    const ordinary: Entry = .{ .id = "ordinary", .parent_id = null, .role = "user", .content = "ordinary visible history " ++ ("a" ** 178) };
+    const focused: Entry = .{ .id = "focus", .parent_id = null, .role = "assistant", .content = "orbital genuine visible match" };
+    var clean = [_]*const Entry{&ordinary} ** 64;
+    clean[1] = &focused;
+    clean[63] = &legacy;
+    var mixed: [67]*const Entry = undefined;
+    mixed[0] = &ignored;
+    @memcpy(mixed[1..57], clean[0..56]);
+    mixed[57] = &ignored;
+    @memcpy(mixed[58..66], clean[56..64]);
+    mixed[66] = &ignored;
+    for ([_][]const u8{ "", "orbital" }) |term| {
+        var ordinary_summary: std.Io.Writer.Allocating = .init(t.allocator);
+        defer ordinary_summary.deinit();
+        var mixed_summary: std.Io.Writer.Allocating = .init(t.allocator);
+        defer mixed_summary.deinit();
+        const opts: CompactOptions = .{ .focus = term };
+        const focus = try Focus.parse(term);
+        try t.expect(try writeSummary(&ordinary_summary.writer, &clean, clean.len, opts, focus));
+        try t.expect(try writeSummary(&mixed_summary.writer, &mixed, mixed.len, opts, focus));
+        try t.expectEqualStrings(ordinary_summary.written(), mixed_summary.written());
+        try t.expect(std.mem.indexOf(u8, mixed_summary.written(), "older messages omitted") != null);
+        try t.expect(std.mem.indexOf(u8, mixed_summary.written(), "legitimate legacy summary") != null);
+        try t.expect(std.mem.indexOf(u8, mixed_summary.written(), "inert-system-fixture") == null);
+        if (term.len != 0) try t.expect(std.mem.indexOf(u8, mixed_summary.written(), "orbital genuine visible match") != null);
+    }
+
+    const focus = try Focus.parse("orbital");
+    const tight_cap = 170;
+    var clean_tight: std.Io.Writer.Allocating = .init(t.allocator);
+    defer clean_tight.deinit();
+    var mixed_tight: std.Io.Writer.Allocating = .init(t.allocator);
+    defer mixed_tight.deinit();
+    try t.expect(try writeTightSummary(&clean_tight.writer, &.{ &focused, &legacy }, tight_cap, focus));
+    try t.expect(try writeTightSummary(&mixed_tight.writer, &.{ &ignored, &focused, &legacy, &ignored }, tight_cap, focus));
+    try t.expectEqualStrings(clean_tight.written(), mixed_tight.written());
+    try t.expect(std.mem.indexOf(u8, mixed_tight.written(), "orbital genuine visible match") != null);
+    try t.expect(std.mem.indexOf(u8, mixed_tight.written(), "inert-system-fixture") == null);
+
+    // The existing cap now fits the one eligible omission, where counting
+    // ten ignored rows would require one extra byte and no tight layout fits.
+    var smaller = try session_mod.Session.init(t.allocator, "newly-fitting", ".");
+    defer smaller.deinit();
+    _ = try smaller.appendMessage(null, "user", "real earlier conversation", null, null);
+    for (0..10) |_| _ = try smaller.appendMessage(smaller.lastEntryId(), "system", ignored.content, null, null);
+    _ = try smaller.appendMessage(smaller.lastEntryId(), "user", "kept question", null, null);
+    _ = try smaller.appendMessage(smaller.lastEntryId(), "assistant", "kept answer", null, null);
+    const old_len = smaller.entries.items.len;
+    const expected = summary_header ++ "(1 older messages omitted)\n";
+    try t.expect((try preview(&smaller, .{ .keep_recent = 2, .max_summary_bytes = expected.len - 1 })) == null);
+    try t.expectEqual(old_len, smaller.entries.items.len);
+    const options: CompactOptions = .{ .keep_recent = 2, .max_summary_bytes = expected.len };
+    const plan = (try preview(&smaller, options)).?;
+    try t.expectEqual(@as(usize, 11), plan.replaced);
+    try t.expectEqual(@as(usize, 2), plan.retained);
+    try t.expectEqual(@as(usize, expected.len), plan.summary_bytes);
+    try t.expectEqual(old_len, smaller.entries.items.len);
+    const applied = (try compactWithResult(&smaller, options, 100)).?;
+    try t.expectEqualStrings(expected, applied.summary);
+    try t.expectEqual(old_len + 3, smaller.entries.items.len);
+    try t.expectEqualStrings(ignored.content, smaller.entry("m2").?.content);
+
+    var ignored_only = try session_mod.Session.init(t.allocator, "ignored-only", ".");
+    defer ignored_only.deinit();
+    _ = try ignored_only.appendMessage(null, "system", ignored.content, null, null);
+    _ = try ignored_only.appendMessage(ignored_only.lastEntryId(), "system", "orbital other inert archive row", null, null);
+    _ = try ignored_only.appendMessage(ignored_only.lastEntryId(), "user", "kept user", null, null);
+    _ = try ignored_only.appendMessage(ignored_only.lastEntryId(), "assistant", "kept assistant", null, null);
+    for ([_]bool{ false, true }) |auto| {
+        const no_change: CompactOptions = .{ .keep_recent = 2, .focus = "orbital", .only_if_smaller = auto };
+        try t.expect((try preview(&ignored_only, no_change)) == null);
+        try t.expect((try compactWithResult(&ignored_only, no_change, 100)) == null);
+        try t.expectEqual(@as(usize, 4), ignored_only.entries.items.len);
+        try t.expectEqualStrings("m4", ignored_only.lastEntryId().?);
+        try t.expectEqualStrings(ignored.content, ignored_only.entry("m1").?.content);
     }
 }
 
@@ -860,6 +970,103 @@ test "tight local compaction preserves a complete focus term from another eligib
     writer = std.Io.Writer.fixed(&storage);
     try t.expect(try writeTightSummary(&writer, &.{ &ranked, &hidden, &diagnostic }, privacy_limit, focus));
     try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ...ééoversiz...\n", writer.buffered());
+}
+
+test "public local compaction preserves an exactly fitting whole UTF-8 focus row at nearby caps" {
+    const t = std.testing;
+    const a = t.allocator;
+    const keyword = "東京";
+    const expected = summary_header ++ tight_summary_notice ++ "- user: " ++ keyword ++ "\n";
+    try t.expectEqual(@as(usize, 121), expected.len);
+
+    const Seed = struct { role: []const u8, content: []const u8 };
+    const originals = [_]Seed{
+        .{ .role = "user", .content = keyword },
+        .{ .role = "user", .content = "x" ** 200 },
+        .{ .role = "user", .content = "kept question" },
+        .{ .role = "assistant", .content = "kept answer" },
+    };
+    for (120..131) |cap| {
+        var sess = try session_mod.Session.init(a, "whole-row-focus", ".");
+        defer sess.deinit();
+        for (originals) |row| {
+            _ = try sess.appendMessage(sess.lastEntryId(), row.role, row.content, null, null);
+        }
+        const prior_tip = try a.dupe(u8, sess.lastEntryId().?);
+        defer a.free(prior_tip);
+        const opts: CompactOptions = .{ .keep_recent = 2, .focus = keyword, .max_summary_bytes = cap };
+        const plan = try preview(&sess, opts);
+        try t.expectEqual(@as(usize, originals.len), sess.entries.items.len);
+        try t.expectEqualStrings(prior_tip, sess.lastEntryId().?);
+        if (cap == 120) {
+            try t.expect(plan == null);
+            try t.expect((try compactWithResult(&sess, opts, 0)) == null);
+            try t.expectEqual(@as(usize, originals.len), sess.entries.items.len);
+            try t.expectEqualStrings(prior_tip, sess.lastEntryId().?);
+        } else {
+            const prepared = plan orelse return error.TestMissingFocusedPlan;
+            try t.expectEqual(@as(usize, 2), prepared.replaced);
+            try t.expectEqual(@as(usize, 2), prepared.retained);
+            try t.expectEqual(expected.len, prepared.summary_bytes);
+            const result = (try compactWithResult(&sess, opts, 0)) orelse return error.TestMissingFocusedSummary;
+            try t.expectEqualStrings(expected, result.summary);
+            try t.expect(result.summary.len <= cap and std.unicode.utf8ValidateSlice(result.summary));
+            try t.expectEqualStrings("local-keyword-extractive", result.strategy);
+            try t.expectEqual(@as(usize, 3), result.activeMessages);
+            try t.expectEqual(@as(usize, originals.len + 3), sess.entries.items.len);
+            try t.expect(sess.entry(prior_tip) != null);
+            const active = try sess.branchEntries(a);
+            defer a.free(active);
+            try t.expectEqual(@as(usize, 3), active.len);
+            try t.expectEqual(session_mod.EntryKind.summary, active[0].kind);
+            try t.expectEqualStrings(expected, active[0].content);
+            try t.expectEqual(session_mod.EntryKind.replay, active[1].kind);
+            try t.expectEqualStrings("kept question", active[1].content);
+            try t.expectEqual(session_mod.EntryKind.replay, active[2].kind);
+            try t.expectEqualStrings("kept answer", active[2].content);
+        }
+        for (sess.entries.items[0..originals.len], originals) |entry, row| {
+            try t.expectEqual(session_mod.EntryKind.message, entry.kind);
+            try t.expectEqualStrings(row.role, entry.role);
+            try t.expectEqualStrings(row.content, entry.content);
+        }
+    }
+
+    // At a nearby budget that admits a whole visible row, equally ranked
+    // newer ineligible rows must not become the newly surfaced excerpt.
+    var protected = try session_mod.Session.init(a, "whole-row-privacy", ".");
+    defer protected.deinit();
+    _ = try protected.appendMessage(null, "user", keyword, null, null);
+    _ = try protected.appendMessage(protected.lastEntryId(), "user", "x" ** 200, null, null);
+    _ = try protected.appendMessage(protected.lastEntryId(), "system", keyword ++ "x", null, null);
+    _ = try protected.append(.{
+        .id = "",
+        .parent_id = protected.lastEntryId(),
+        .role = "custom",
+        .custom_type = "notice",
+        .display = false,
+        .content = keyword ++ "y",
+    });
+    _ = try protected.append(.{
+        .id = "",
+        .parent_id = protected.lastEntryId(),
+        .role = "assistant",
+        .stop_reason = .@"error",
+        .is_error = true,
+        .content = keyword,
+    });
+    _ = try protected.appendMessage(protected.lastEntryId(), "user", "kept question", null, null);
+    _ = try protected.appendMessage(protected.lastEntryId(), "assistant", "kept answer", null, null);
+    const opts: CompactOptions = .{ .keep_recent = 2, .focus = keyword, .max_summary_bytes = 126 };
+    const planned = (try preview(&protected, opts)) orelse return error.TestMissingFocusedPlan;
+    try t.expectEqual(@as(usize, 5), planned.replaced);
+    try t.expectEqual(expected.len, planned.summary_bytes);
+    const result = (try compactWithResult(&protected, opts, 0)) orelse return error.TestMissingFocusedSummary;
+    try t.expectEqualStrings(expected, result.summary);
+    try t.expectEqual(@as(usize, 10), protected.entries.items.len);
+    try t.expectEqualStrings(keyword ++ "x", protected.entries.items[2].content);
+    try t.expectEqualStrings(keyword ++ "y", protected.entries.items[3].content);
+    try t.expectEqualStrings(keyword, protected.entries.items[4].content);
 }
 
 test "local compaction keeps a readable focused excerpt under a tight byte cap" {
