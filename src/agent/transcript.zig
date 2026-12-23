@@ -155,6 +155,10 @@ pub const Snapshot = struct {
     /// Only the active ancestry; no authorization, labels or bodies of
     /// suppressed records are copied into this result.
     pub fn init(gpa: Allocator, s: *const session.Session) !Snapshot {
+        return initProjection(gpa, s, false);
+    }
+
+    fn initProjection(gpa: Allocator, s: *const session.Session, comptime check_authored: bool) !Snapshot {
         const count = try s.branchEntryCountAt(null);
         var memory = std.heap.ArenaAllocator.init(gpa);
         errdefer memory.deinit();
@@ -169,6 +173,12 @@ pub const Snapshot = struct {
             pos -= 1;
             const row = &rows[pos];
             row.* = Row.from(e);
+            if (check_authored and row.omitted == null) {
+                if (archiveOmission(e, row.role)) |omit| {
+                    row.omitted = omit;
+                    row.text = null;
+                }
+            }
             row.entryId = try a.dupe(u8, e.id);
             if (row.text) |t| row.text = try a.dupe(u8, t);
             current = e.parent_id;
@@ -182,6 +192,20 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 };
+
+fn archiveOmission(entry: *const session.SessionEntry, role: @FieldType(Row, "role")) ?Hidden {
+    if (role != .user and role != .assistant) return null;
+    const authored = entry.projected_assistant_rpc_text orelse return null;
+    if (authored.len > entry.content.len) return null;
+    var candidate = entry.*;
+    candidate.content = authored;
+    return hidden(&candidate);
+}
+
+/// Detached SDK projection only; the default snapshot keeps its display rules.
+pub fn snapshotArchive(gpa: Allocator, s: *const session.Session) !Snapshot {
+    return Snapshot.initProjection(gpa, s, true);
+}
 
 test "text snapshots fit final owned storage without a temporary ancestry vector" {
     const t = std.testing;

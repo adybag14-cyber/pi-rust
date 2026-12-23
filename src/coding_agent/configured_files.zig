@@ -213,6 +213,30 @@ pub const FilterMetadata = struct {
 pub const MemberGate = struct {
     context: *const anyopaque,
     allowsFn: *const fn (*const anyopaque, []const u8) bool,
+    conventional_prompts: ?ConventionalPrompts = null,
+    conventional_skills: ?ConventionalSkills = null,
+
+    pub const ConventionalSkills = struct {
+        context: *anyopaque,
+        prepareFn: *const fn (*anyopaque) anyerror!void,
+        allowsFn: *const fn (*anyopaque, []const u8) anyerror!bool,
+    };
+
+    pub const ConventionalPrompts = struct {
+        context: *anyopaque,
+        prepareFn: *const fn (*anyopaque) anyerror!void,
+        allowsFn: *const fn (*const anyopaque, []const u8) bool,
+
+        pub fn attach(self: ConventionalPrompts, existing: ?MemberGate) MemberGate {
+            var gate = existing orelse MemberGate{ .context = self.context, .allowsFn = allowMember };
+            gate.conventional_prompts = self;
+            return gate;
+        }
+
+        fn allowMember(_: *const anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
 
     pub fn allows(self: MemberGate, path: []const u8) bool {
         return self.allowsFn(self.context, path);
@@ -484,6 +508,26 @@ pub const ScopeSettings = struct {
         const plan = (try compileScopeFiles(.theme, self.parsed.value)) orelse return null;
         return .{ .scope = plan };
     }
+
+    pub fn promptPlan(self: *const ScopeSettings) !?PromptPlan {
+        const plan = (try compileScopeFiles(.prompt, self.parsed.value)) orelse return null;
+        return .{ .scope = plan };
+    }
+
+    pub fn skillPlan(self: *const ScopeSettings) !?SkillPlan {
+        var plan = (try compileScopeFiles(.skill, self.parsed.value)) orelse return null;
+        // The conventional plan alone gives exact exclusions final priority.
+        var next: usize = 0;
+        for (plan.rules[0..plan.rule_count], 0..) |rule, i| {
+            if (rule == .deny_exact) continue;
+            if (next != i) {
+                plan.rules[i] = plan.rules[next];
+                plan.rules[next] = rule;
+            }
+            next += 1;
+        }
+        return .{ .scope = plan };
+    }
 };
 
 /// Ordinary files and explicitly named subdirectories in one settings scope.
@@ -530,6 +574,80 @@ pub const ThemePlan = struct {
     }
 };
 
+// A conventional prompt key comes from an already enumerated ordinary name.
+pub const PromptPlan = struct {
+    scope: ScopeFilePlan,
+
+    pub fn allowsAutomatic(self: *const PromptPlan, leaf: []const u8) bool {
+        if (self.scope.rule_count == 0) return true;
+        const prefix = "prompts/";
+        var logical: [Io.Dir.max_path_bytes]u8 = undefined;
+        if (leaf.len > logical.len - prefix.len) return true;
+        @memcpy(logical[0..prefix.len], prefix);
+        @memcpy(logical[prefix.len..][0..leaf.len], leaf);
+        return allowedByRules(self.scope.rules[0..self.scope.rule_count], logical[0 .. prefix.len + leaf.len]);
+    }
+};
+
+pub const SkillPlan = struct {
+    scope: ScopeFilePlan,
+
+    // Each admitted exact path or pattern is at most 384 bytes.
+    pub const RuleStorage = [max_configured][384]u8;
+
+    fn keepRuleBytes(storage: []u8, input: []const u8) []const u8 {
+        const kept = storage[0..input.len];
+        @memcpy(kept, input);
+        return kept;
+    }
+
+    // Copy only decisions, never declaration roots or a settings handle.
+    pub fn retainRules(self: *const SkillPlan, storage: *RuleStorage) ?SkillPlan {
+        const rules = self.scope.rules[0..self.scope.rule_count];
+        if (rules.len == 0) return null;
+        var retained: SkillPlan = .{ .scope = .{ .rule_count = rules.len } };
+        for (rules, storage[0..rules.len], retained.scope.rules[0..rules.len]) |rule, *buffer, *out| {
+            out.* = switch (rule) {
+                .allow_exact => |path| .{ .allow_exact = keepRuleBytes(buffer, path) },
+                .deny_exact => |path| .{ .deny_exact = keepRuleBytes(buffer, path) },
+                .deny_pattern => |pattern| copy_pattern: {
+                    const prefix = keepRuleBytes(buffer, pattern.prefix);
+                    const leaf: ?[]const u8 = if (pattern.leaf) |name|
+                        keepRuleBytes(buffer[prefix.len..], name)
+                    else
+                        null;
+                    break :copy_pattern .{ .deny_pattern = .{
+                        .prefix = prefix,
+                        .leaf = leaf,
+                        .descendants = pattern.descendants,
+                    } };
+                },
+            };
+        }
+        return retained;
+    }
+
+    pub fn allowsAutomatic(
+        self: *const SkillPlan,
+        gpa: Allocator,
+        logical: *std.ArrayList(u8),
+        root: []const u8,
+        path: []const u8,
+    ) !bool {
+        if (self.scope.rule_count == 0) return true;
+        if (path.len <= root.len or !std.mem.startsWith(u8, path, root) or !std.fs.path.isSep(path[root.len])) return false;
+        const relative = path[root.len + 1 ..];
+        if (relative.len == 0) return false;
+        const prefix = "skills/";
+        const key_len = prefix.len + relative.len;
+        try logical.ensureTotalCapacity(gpa, key_len);
+        logical.items.len = key_len;
+        @memcpy(logical.items[0..prefix.len], prefix);
+        for (logical.items[prefix.len..], relative) |*dest, byte| dest.* = if (std.fs.path.isSep(byte)) '/' else byte;
+        return allowedByRules(self.scope.rules[0..self.scope.rule_count], logical.items);
+    }
+};
+
 fn compileScopeFiles(kind: Kind, settings_value: std.json.Value) !?ScopeFilePlan {
     if (settings_value != .object) return error.InvalidSettings;
     const list = settings_value.object.get(kind.key()) orelse return null;
@@ -558,9 +676,9 @@ fn compileScopeFiles(kind: Kind, settings_value: std.json.Value) !?ScopeFilePlan
             },
         }
     }
-    if (kind == .theme) {
-        // Top-level Pi theme rules apply exact denials last, irrespective
-        // of list position. The existing generic/package priority is intact.
+    if (kind == .theme or kind == .prompt) {
+        // Top-level Pi theme and prompt rules apply exact denials last,
+        // irrespective of list position. Skill and package rules are intact.
         var next: usize = 0;
         for (plan.rules[0..plan.rule_count], 0..) |rule, i| {
             if (rule == .deny_exact) continue;
@@ -577,6 +695,56 @@ fn compileScopeFiles(kind: Kind, settings_value: std.json.Value) !?ScopeFilePlan
 fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, settings_value: std.json.Value) ![]File {
     const plan = (try compileScopeFiles(kind, settings_value)) orelse return &.{};
     return plan.load(gpa, io, dir, base, kind, budget);
+}
+
+test "retained conventional skill rules own only the validated decisions" {
+    const t = std.testing;
+    const input = "{\"skills\":[\"skills/declared.md\",\"!skills/**/SKILL.md\"," ++
+        "\"+skills/kept/SKILL.md\",\"+skills/blocked/SKILL.md\",\"-skills/blocked/SKILL.md\",\"!skills/ignored/**\"]}";
+    var raw: [input.len]u8 = undefined;
+    @memcpy(&raw, input);
+    var owned: SkillPlan.RuleStorage = undefined;
+    const retained = capture: {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, &raw, .{});
+        defer parsed.deinit();
+        const scope: ScopeSettings = .{
+            .io = t.io,
+            .dir = Io.Dir.cwd(),
+            .base = "fixture/.pi",
+            .raw = &raw,
+            .parsed = parsed,
+        };
+        const plan = (try scope.skillPlan()) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 1), plan.scope.root_count);
+        break :capture plan.retainRules(&owned) orelse return error.TestUnexpectedResult;
+    };
+    @memset(&raw, 'x');
+    try t.expectEqual(@as(usize, 0), retained.scope.root_count);
+    try t.expectEqual(@as(usize, 5), retained.scope.rule_count);
+    const Bounds = struct {
+        fn check(storage: *const SkillPlan.RuleStorage, bytes: []const u8) !void {
+            const start = @intFromPtr(storage);
+            const address = @intFromPtr(bytes.ptr);
+            try std.testing.expect(address >= start and address <= start + @sizeOf(SkillPlan.RuleStorage) - bytes.len);
+        }
+    };
+    for (retained.scope.rules[0..retained.scope.rule_count]) |rule| switch (rule) {
+        .allow_exact, .deny_exact => |path| try Bounds.check(&owned, path),
+        .deny_pattern => |pattern| {
+            try Bounds.check(&owned, pattern.prefix);
+            if (pattern.leaf) |leaf| try Bounds.check(&owned, leaf);
+        },
+    };
+
+    const root = "fixture/.agents/skills";
+    var logical: std.ArrayList(u8) = .empty;
+    defer logical.deinit(t.allocator);
+    try t.expect(try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/kept/SKILL.md"));
+    try t.expect(!try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/blocked/SKILL.md"));
+    try t.expect(!try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/pattern-only/SKILL.md"));
+    try t.expect(!try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/ignored/example.md"));
+    try t.expect(try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/other.md"));
+    try t.expect(!try retained.allowsAutomatic(t.allocator, &logical, root, "fixture/.agents/other/kept/SKILL.md"));
 }
 
 test "configured prompt paths accept portable exact relative Markdown only" {
