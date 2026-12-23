@@ -163,7 +163,7 @@ fn nullable(id: ?[]const u8) Value {
     return if (id) |v| .{ .string = v } else .null;
 }
 
-const ActiveView = enum { ordinary, omit_hidden_custom, require_unprojected };
+const ActiveView = enum { ordinary, omit_hidden_custom, require_unprojected, named_legacy_failure };
 
 pub fn render(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 {
     return renderAt(gpa, sess, now, null, .ordinary);
@@ -210,7 +210,7 @@ fn renderAt(gpa: Allocator, sess: *const session.Session, now: i64, from: ?[]con
         }
     }
     const exported_tip: ?[]const u8 = if (active.len == 0) null else active[active.len - 1].id;
-    return renderEntries(gpa, sess, now, active, exported_tip, false, view == .omit_hidden_custom);
+    return renderEntries(gpa, sess, now, active, exported_tip, false, view == .omit_hidden_custom, view == .named_legacy_failure);
 }
 
 /// All native branches, including private inactive messages. Never use for
@@ -227,7 +227,7 @@ pub fn renderTree(gpa: Allocator, sess: *const session.Session, now: i64) ![]u8 
         if (entry.kind != .message) return error.TreeRequiresProjection;
         dest.* = entry;
     }
-    return renderEntries(gpa, sess, now, all, sess.lastEntryId(), true, false);
+    return renderEntries(gpa, sess, now, all, sess.lastEntryId(), true, false, false);
 }
 
 const FallbackStamp = struct {
@@ -256,6 +256,7 @@ fn renderEntries(
     exported_tip: ?[]const u8,
     tree: bool,
     omit_hidden_custom: bool,
+    named_legacy_failure: bool,
 ) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -281,6 +282,11 @@ fn renderEntries(
             message.piZigTimestampKnown = false;
         }
         if (eq(message.role, "assistant")) {
+            if (named_legacy_failure and entry.kind == .message and entry.stop_reason == null and
+                entry.is_error and entry.tool_calls_json == null)
+            {
+                message.stopReason = "error";
+            }
             message.api = message.api orelse "unknown";
             message.model = message.model orelse "unknown";
             message.provider = message.provider orelse "unknown";
@@ -355,6 +361,11 @@ pub fn writeFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []c
     try writeFileAt(gpa, io, sess, path, null, .ordinary);
 }
 
+/// The explicitly named file exchange preserves known legacy assistant failure.
+pub fn writeNamedActiveFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8) !void {
+    try writeFileAt(gpa, io, sess, path, null, .named_legacy_failure);
+}
+
 pub fn writeUnprojectedActiveFile(gpa: Allocator, io: Io, sess: *const session.Session, path: []const u8) !void {
     try writeFileAt(gpa, io, sess, path, null, .require_unprojected);
 }
@@ -410,6 +421,14 @@ pub const MigrationInfo = struct {
 /// Validate only the caller's explicitly named local file. If a destination
 /// is specified, publish a new file atomically without replacing anything.
 pub fn migrateCopy(gpa: Allocator, io: Io, input: []const u8, output: ?[]const u8) !MigrationInfo {
+    return migrateNamed(gpa, io, input, output, false);
+}
+
+pub fn validateNamedMigration(gpa: Allocator, io: Io, input: []const u8) !MigrationInfo {
+    return migrateNamed(gpa, io, input, null, true);
+}
+
+fn migrateNamed(gpa: Allocator, io: Io, input: []const u8, output: ?[]const u8, allow_marker: bool) !MigrationInfo {
     if (output) |path| {
         if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".jsonl")) return error.ExpectedJsonlPath;
     }
@@ -436,7 +455,12 @@ pub fn migrateCopy(gpa: Allocator, io: Io, input: []const u8, output: ?[]const u
         gpa.free(raw);
     }
     if (output == null) {
-        const checked = try @import("../agent/session_migration.zig").validate(gpa, raw);
+        const marker = "\xEF\xBB\xBF";
+        const input_bytes = if (allow_marker and std.mem.startsWith(u8, raw, marker)) blk: {
+            if (raw.len > session.Session.max_session_bytes) return error.SessionTooLarge;
+            break :blk raw[marker.len..];
+        } else raw;
+        const checked = try @import("../agent/session_migration.zig").validate(gpa, input_bytes);
         return .{ .original_version = checked.original_version, .entries = checked.entries };
     }
     var copy = try @import("../agent/session_migration.zig").migrate(gpa, raw);

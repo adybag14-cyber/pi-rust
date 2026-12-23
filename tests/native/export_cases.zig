@@ -16,6 +16,7 @@ pub const cases = .{
     .{ "test_offline_html_reader_links_and_counts_only_the_selected_branch", html },
     .{ "test_export_selects_format_and_uses_saved_profile_without_a_provider", formats },
     .{ "test_offline_export_default_is_exclusive_and_explicit_html_can_replace", defaultDestination },
+    .{ "test_cli_saved_export_binds_resolved_archive_identity_before_output", savedExportIdentity },
     .{ "test_export_input_typos_cannot_trigger_provider_calls", typos },
     .{ "test_print_html_export_preflights_destination_and_protects_its_loaded_input", printPreflight },
     .{ "test_interactive_session_stats_and_export_auto_format", interactive },
@@ -32,6 +33,7 @@ pub const cases = .{
     .{ "test_cli_html_export_stdout_escapes_only_complete_indented_assistant_fences", cliHtmlIndentedFences },
     .{ "test_cli_and_rpc_html_export_keep_malformed_backtick_info_plain", htmlBacktickInfo },
     .{ "test_cli_piped_html_can_omit_hidden_rows_and_bookmarks", cliHtmlOmitHidden },
+    .{ "test_cli_piped_html_accepts_only_one_leading_utf8_archive_marker", pipedHtmlArchiveMarker },
     .{ "test_cli_archive_stdin_requires_explicit_piped_export_and_keeps_branch_rules", cliArchiveStdin },
     .{ "test_cli_piped_selected_archive_writes_only_explicit_new_files", cliArchiveStdinNamedFiles },
     .{ "test_cli_archive_export_rejects_nonancestral_context_edits", cliArchiveRejectsNonancestralEdits },
@@ -181,6 +183,63 @@ fn defaultDestination(ctx: *Case) !void {
     try has(explicit.stdout, "Exported to: " ++ target);
     try eql(rendered, try ctx.read(target));
     try eql(input, try ctx.read(source));
+}
+
+fn savedExportIdentity(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const store = "identity-export-store";
+    const alias_path = store ++ "/claimed.jsonl";
+    const exact_neighbor = store ++ "/neighbor.jsonl";
+    const basename_path = store ++ "/matching.jsonl";
+    const catalogue_path = store ++ "/different-basename.jsonl";
+    const unrelated =
+        \\{"type":"header","id":"already-unrelated","cwd":"."}
+        \\{"type":"message","id":"root","role":"user","content":"unrelated archive fixture"}
+        \\
+    ;
+    const neighbor =
+        \\{"type":"header","id":"claimed","cwd":"."}
+        \\{"type":"message","id":"root","role":"user","content":"exact neighbor must not be chosen"}
+        \\
+    ;
+    const matching =
+        \\{"type":"header","id":"matching-long-id","cwd":"."}
+        \\{"type":"message","id":"root","role":"user","content":"valid filename prefix fixture"}
+        \\
+    ;
+    const catalogue =
+        \\{"type":"header","id":"catalogue-exact","cwd":"."}
+        \\{"type":"message","id":"root","role":"user","content":"valid catalogue fixture"}
+        \\
+    ;
+    try ctx.write(alias_path, unrelated);
+    try ctx.write(exact_neighbor, neighbor);
+    try ctx.write(basename_path, matching);
+    try ctx.write(catalogue_path, catalogue);
+
+    const untouched = "existing destination bytes\n";
+    try ctx.write("occupied.html", untouched);
+    for ([_][]const u8{ "occupied.html", "must-not-create.jsonl" }) |path| {
+        const refused = try ctx.pi(&.{ "--session-dir", store, "--session", "claimed", "--export", path }, .{ .mock = false, .success = false });
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        try eql("", refused.stdout);
+        try has(refused.stderr, "SessionChanged");
+    }
+    try eql(untouched, try ctx.read("occupied.html"));
+    try expect(!(try ctx.exists("must-not-create.jsonl")));
+
+    for ([_]struct { selector: []const u8, path: []const u8, content: []const u8 }{
+        .{ .selector = alias_path, .path = "explicit-source.html", .content = "unrelated archive fixture" },
+        .{ .selector = "matching", .path = "matching-source.jsonl", .content = "valid filename prefix fixture" },
+        .{ .selector = "catalogue-ex", .path = "catalogue-source.html", .content = "valid catalogue fixture" },
+    }) |sample| {
+        _ = try ctx.pi(&.{ "--session-dir", store, "--session", sample.selector, "--export", sample.path }, .{ .mock = false });
+        try has(try ctx.read(sample.path), sample.content);
+    }
+    try eql(unrelated, try ctx.read(alias_path));
+    try eql(neighbor, try ctx.read(exact_neighbor));
+    try eql(matching, try ctx.read(basename_path));
+    try eql(catalogue, try ctx.read(catalogue_path));
 }
 
 fn typos(ctx: *Case) !void {
@@ -568,6 +627,46 @@ fn rpcJsonlOmitHidden(ctx: *Case) !void {
     try expect(state.len == 1);
     try eql("active", try text(try Case.data(state[0]), "leafId"));
     try eql(input, try ctx.read(source));
+}
+
+fn pipedHtmlArchiveMarker(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const bom = "\xEF\xBB\xBF";
+    const header = "{\"type\":\"header\",\"id\":\"pipe-marker-fixture\",\"cwd\":\".\",\"tipId\":\"inactive\"}\n";
+    const body =
+        \\{"type":"message","id":"root","role":"user","content":"fictional marked question","timestamp":1704067200000}
+        \\{"type":"message","id":"shown","parentId":"root","role":"assistant","content":"fictional selected reply","timestamp":1704067200001}
+        \\{"type":"message","id":"inactive","parentId":"root","role":"assistant","content":"fictional inactive reply","timestamp":1704067200002}
+        \\
+    ;
+    const plain = header ++ body;
+    const selected = &[_][]const u8{ "--export-html", "-", "-", "--archive-stdin", "--session-leaf", "shown" };
+    const before = try ctx.pi(selected, .{ .mock = false, .input = plain });
+    const marked = try ctx.pi(selected, .{ .mock = false, .input = bom ++ plain });
+    try eql("", marked.stderr);
+    try eql(before.stdout, marked.stdout);
+    try has(marked.stdout, "fictional selected reply");
+    try not(marked.stdout, "fictional inactive reply");
+    for ([_][]const u8{ bom ++ bom ++ plain, header ++ bom ++ body }) |invalid| {
+        const refused = try ctx.pi(selected, .{ .mock = false, .input = invalid, .success = false });
+        try eql("", refused.stdout);
+        try expect(refused.term == .exited and refused.term.exited == 1);
+    }
+
+    const marked_file = "original-with-marker.jsonl";
+    try ctx.write(marked_file, bom ++ plain);
+    for ([_][]const []const u8{
+        &.{ "--export-jsonl", "-", "-", "--archive-stdin" },
+        &.{ "--export-html", "-", "not-written.html", "--archive-stdin" },
+        &.{ "--export-html", marked_file, "-" },
+    }) |args| {
+        const refused = try ctx.pi(args, .{ .mock = false, .input = bom ++ plain, .success = false });
+        try eql("", refused.stdout);
+        try expect(refused.term == .exited and refused.term.exited == 1);
+    }
+    try eql(bom ++ plain, try ctx.read(marked_file));
+    try expect(!(try ctx.exists("not-written.html")));
+    try expect(!(try ctx.exists("-")));
 }
 
 fn cliArchiveStdin(ctx: *Case) !void {

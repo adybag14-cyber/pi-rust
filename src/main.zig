@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) void {
 
 /// Stdin has an explicit archive-only route. Enforce the normal archive
 /// byte limit before parsing or writing anything to the output pipe.
-fn readPipedExport(gpa: std.mem.Allocator, io: Io, leaf: ?[]const u8) !agent.session.Session {
+fn readPipedExport(gpa: std.mem.Allocator, io: Io, leaf: ?[]const u8, html_stdout: bool) !agent.session.Session {
     if (try Io.File.stdin().isTty(io)) return error.RedirectArchiveInput;
     const Session = agent.session.Session;
     var buffer: [8192]u8 = undefined;
@@ -29,6 +29,11 @@ fn readPipedExport(gpa: std.mem.Allocator, io: Io, leaf: ?[]const u8) !agent.ses
         else => return err,
     };
     defer gpa.free(bytes);
+    const marker = "\xEF\xBB\xBF";
+    if (html_stdout and std.mem.startsWith(u8, bytes, marker)) {
+        if (bytes.len > Session.max_session_bytes) return error.SessionTooLarge;
+        return Session.parseJsonlAt(gpa, bytes[marker.len..], leaf);
+    }
     return Session.parseJsonlAt(gpa, bytes, leaf);
 }
 
@@ -136,7 +141,10 @@ fn start(init: std.process.Init) !void {
 
     if (cli.migrate_source) |input| {
         if (cli.mode == .json and cli.migrate_output != null) return error.ExpectedMigrationArguments;
-        const info = try coding.pi_archive.migrateCopy(gpa, io, input, cli.migrate_output);
+        const info = if (cli.migrate_output) |output|
+            try coding.pi_archive.migrateCopy(gpa, io, input, output)
+        else
+            try coding.pi_archive.validateNamedMigration(gpa, io, input);
         // Do not print any session text, identifiers, or file paths.
         if (cli.mode == .json) {
             const report = try std.json.Stringify.valueAlloc(arena, .{
@@ -236,7 +244,7 @@ fn start(init: std.process.Init) !void {
         const archive_stdout = cli.archiveStdout();
         if (archive_stdout and try Io.File.stdout().isTty(io)) return error.RedirectArchiveOutput;
         var archived = if (cli.export_archive_stdin)
-            try readPipedExport(gpa, io, cli.session_leaf)
+            try readPipedExport(gpa, io, cli.session_leaf, archive_stdout and cli.export_html_stdout)
         else
             try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
         defer archived.deinit();
@@ -264,6 +272,8 @@ fn start(init: std.process.Init) !void {
             try coding.pi_archive.writeUnprojectedActiveFile(gpa, io, &archived, cli.messages.items[0]);
         } else if (cli.export_omit_hidden_custom) {
             try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, cli.messages.items[0], null);
+        } else if (!cli.export_archive_stdin) {
+            try coding.pi_archive.writeNamedActiveFile(gpa, io, &archived, cli.messages.items[0]);
         } else try coding.pi_archive.writeFile(gpa, io, &archived, cli.messages.items[0]);
         try tui.render.printLine(io, "Exported active branch in Pi v3 format.");
         return;
@@ -277,15 +287,20 @@ fn start(init: std.process.Init) !void {
         if (!post_run) {
             const selector = cli.session != null or cli.continue_session;
             if (cli.messages.items.len > @as(usize, if (selector) 0 else 1) or cli.file_args.items.len > 0 or cli.prompt_templates.items.len > 0 or cli.print) return error.ConflictingExport;
+            var named_archive: ?agent.session.Session = null;
             const input = if (selector) blk: {
                 var profile = try coding.settings.loadMergeTrusted(gpa, io, agent_dir, cwd, cli.approve orelse false);
                 defer profile.deinit(gpa);
                 const dir = try config.sessionDirForCwd(arena, environ, cwd, cli.session_dir orelse config.sessionDirectoryEnv(environ) orelse profile.session_dir);
-                if (cli.session) |name| break :blk try agent.session.resolvePath(arena, io, dir, name);
+                if (cli.session) |name| {
+                    const selected = try agent.session.loadNamedArchiveForExport(gpa, arena, io, dir, name, cli.session_leaf);
+                    named_archive = selected.archive;
+                    break :blk selected.path;
+                }
                 break :blk try agent.session.mostRecentSessionPathForCwd(arena, io, dir, cwd) orelse return error.NoSession;
             } else ep;
             const requested: ?[]const u8 = if (selector) ep else if (cli.messages.items.len == 1) cli.messages.items[0] else null;
-            var archived = try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
+            var archived = named_archive orelse try agent.session.Session.loadAt(gpa, io, input, cli.session_leaf);
             defer archived.deinit();
             if (cli.continue_session and !agent.session.sameProject(archived.cwd, cwd)) return error.SessionChanged;
             const output: []const u8 = if (requested) |path| blk: {
@@ -656,7 +671,7 @@ fn start(init: std.process.Init) !void {
 
     // Pass the catalogue's explicit path and exact ID so Store does not
     // resolve a bare selector again or adopt a different archive.
-    var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
+    const selection: agent.session.Store.Selection = .{
         .source = if (titled_saved_source) |picked| picked.path else cli.session,
         .session_id = cli.session_id,
         .leaf_id = cli.session_leaf,
@@ -668,7 +683,11 @@ fn start(init: std.process.Init) !void {
         .persist = !cli.no_session,
         .defer_generated_title_only = ordinary_title_launch,
         .selected_input = if (cli.export_path != null) &opened_export_input else null,
-    });
+    };
+    var store = if (cli.mode == .rpc)
+        try agent.session.Store.openRpc(gpa, io, cwd, session_dir, selection)
+    else
+        try agent.session.Store.open(gpa, io, cwd, session_dir, selection);
     defer store.deinit();
     const sess = &store.session;
     if (titled_saved_source) |picked| try verifyTitledSavedSource(&store, picked);

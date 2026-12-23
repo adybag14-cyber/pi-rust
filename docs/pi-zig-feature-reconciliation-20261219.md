@@ -219,3 +219,13 @@ The overlay now contains 287 evidence entries across the 771 frozen acceptance r
 - **Scope:** this grade is for the initial filter setting. The broader branch chooser, text-summary fallback and any Windows POSIX-equivalent owner reload remain outside this claim. CFG-016 stays Partial.
 
 The overlay now contains 288 evidence entries across the same 771 frozen acceptance rows: **184 Verified, 342 Partial, 231 Missing, and 14 Not applicable**. Only CFG-017 changes grade.
+
+### 2026-12-23: accepted Windows and Ubuntu evidence for three original criteria
+
+The frozen 771-row checklist is unchanged. The three additional overlay records below are supported by the exact previously accepted main `75ea097d16430a12983b3ef2e52726d605aaa21f` (tree `ae0ed7e0eb2254da4849361a249e7e3faada2e20`). [Protected Windows/Ubuntu](https://github.com/adybag14-cyber/pi-rust/actions/runs/51389906875) and [the separate independent main run](https://github.com/adybag14-cyber/pi-rust/actions/runs/51391989601) are distinct checks. The applicable Windows and Ubuntu checks remain required; Nix supplies source/install evidence only, and this entry makes no macOS claim.
+
+- **CLI-032 (interactive `--use-theme`)**: Native single and paired selection, explicit-pair ECMAScript whitespace including NBSP/BOM, precedence, valid reload fallback and restoration, manual override, and cancellation and malformed rollback. On independent Ubuntu job 158788729126, L472 is the genuinely executed fullscreen POSIX case and L473/L626/L628 the three applicable controls. Independent Windows job 158788728086 passed L467/L640/L642 and recorded the expected POSIX-only skip L466. The separately tested exact product tree also passed 11/11 selected root tests on Windows and native WSL. This is not CLI-031 palette discovery or wider resource authority.
+- **CMD-010 (local fullscreen `/copy`)**: With the documented opt-in it sends the correct bounded OSC 52 request for the eligible authored answer. Independent Ubuntu L480/L671 captured delivery bytes and safeguards. Windows L474 exercises redirected refusal; the additional POSIX capture L685 is skipped. No operating-system clipboard confirmation, Windows delivery, or KEY-072 upgrade is claimed.
+- **SES-034 (non-billable local compaction)**: Independently executed Windows L762/L765/L767 and Ubuntu L748/L751/L753 establish active-path local compaction, no extra call and no rebilling or inflated usage across compaction and reopen. Provider-generated summaries remain separate under RPC-016.
+
+Reconciliation with these three overlay records is **187 Verified / 339 Partial / 231 Missing / 14 Not applicable** over 771 original criteria. This is a reconciliation of the append, not a claim of additional source changes or platform coverage.
