@@ -327,6 +327,16 @@ const Inventory = struct {
     // Only the legacy explicit directory lane consumes this result. A valid
     // duplicate still counts as admitted even if it adds no catalog slot.
     fn scanExplicitPresence(self: *Inventory, dir: []const u8, source: ResourceSource, comptime skill: bool) !bool {
+        return self.scanWithConventionalPlan(dir, source, skill, null);
+    }
+
+    fn scanWithConventionalPlan(
+        self: *Inventory,
+        dir: []const u8,
+        source: ResourceSource,
+        comptime skill: bool,
+        conventional: ?configured_files.MemberGate.ConventionalPrompts,
+    ) !bool {
         const gate: ?configured_files.MemberGate = if (source.packageName() != null and self.package_filter != null) .{
             .context = self,
             .allowsFn = struct {
@@ -344,7 +354,8 @@ const Inventory = struct {
             return source == .temporary and entries.items.len != 0;
         }
         var entries: std.ArrayList(prompts.PromptTemplate) = .empty;
-        try prompts.scanFilteredDir(self.a, self.io, dir, &entries, gate);
+        const prompt_gate = if (conventional) |policy| policy.attach(gate) else gate;
+        try prompts.scanFilteredDir(self.a, self.io, dir, &entries, prompt_gate);
         try self.addTemplates(entries.items, source);
         if (source == .temporary) {
             for (entries.items) |item| {
@@ -363,9 +374,101 @@ const Inventory = struct {
         for (entries) |item| try self.add(item, source);
     }
 
-    fn scanBase(self: *Inventory, base: []const u8, source: ResourceSource) !void {
-        if (!self.opts.no_skills) try self.scan(try std.fs.path.join(self.a, &.{ base, "skills" }), source, true);
-        if (!self.opts.no_prompt_templates) try self.scan(try std.fs.path.join(self.a, &.{ base, "prompts" }), source, false);
+    const ConventionalPromptScope = struct {
+        a: Allocator,
+        io: Io,
+        base: ?[]const u8,
+        attempted: bool = false,
+        settings: ?configured_files.ScopeSettings = null,
+        plan: ?configured_files.PromptPlan = null,
+        skill_plan: ?configured_files.SkillPlan = null,
+        skill_plan_prepared: bool = false,
+
+        fn capture(self: *ConventionalPromptScope) !void {
+            if (self.attempted) return;
+            if (self.base) |base| self.settings = try configured_files.ScopeSettings.open(self.a, self.io, base);
+            self.attempted = true;
+        }
+
+        fn deinit(self: ConventionalPromptScope) void {
+            if (self.settings) |scope| scope.deinit(self.a);
+        }
+
+        fn skillPlan(self: *ConventionalPromptScope) !?*const configured_files.SkillPlan {
+            try self.capture();
+            if (!self.skill_plan_prepared) {
+                if (self.settings) |*scope| self.skill_plan = try scope.skillPlan();
+                self.skill_plan_prepared = true;
+            }
+            if (self.skill_plan) |*plan| return plan;
+            return null;
+        }
+
+        fn prepare(context_arg: *anyopaque) anyerror!void {
+            const self: *ConventionalPromptScope = @ptrCast(@alignCast(context_arg));
+            try self.capture();
+            if (self.settings) |*scope| self.plan = try scope.promptPlan();
+        }
+
+        fn allows(context_arg: *const anyopaque, leaf: []const u8) bool {
+            const self: *const ConventionalPromptScope = @ptrCast(@alignCast(context_arg));
+            const plan = if (self.plan) |*rules| rules else return true;
+            return plan.allowsAutomatic(leaf);
+        }
+
+        fn gate(self: *ConventionalPromptScope) configured_files.MemberGate.ConventionalPrompts {
+            return .{ .context = self, .prepareFn = prepare, .allowsFn = allows };
+        }
+    };
+
+    const ConventionalSkillScope = struct {
+        a: Allocator,
+        root: []const u8,
+        owner: ?*ConventionalPromptScope = null,
+        plan: ?*const configured_files.SkillPlan = null,
+        logical: std.ArrayList(u8) = .empty,
+
+        fn prepare(context_arg: *anyopaque) anyerror!void {
+            const self: *ConventionalSkillScope = @ptrCast(@alignCast(context_arg));
+            if (self.owner) |owner| self.plan = try owner.skillPlan();
+        }
+
+        fn allows(context_arg: *anyopaque, path: []const u8) anyerror!bool {
+            const self: *ConventionalSkillScope = @ptrCast(@alignCast(context_arg));
+            const plan = self.plan orelse return true;
+            return plan.allowsAutomatic(self.a, &self.logical, self.root, path);
+        }
+
+        fn admitsPriorMember(_: *const anyopaque, _: []const u8) bool {
+            return true;
+        }
+
+        fn gate(self: *ConventionalSkillScope) configured_files.MemberGate {
+            return .{
+                .context = self,
+                .allowsFn = admitsPriorMember,
+                .conventional_skills = .{ .context = self, .prepareFn = prepare, .allowsFn = allows },
+            };
+        }
+    };
+
+    fn scanConventionalSkills(self: *Inventory, source: ResourceSource, initial: ConventionalSkillScope) !void {
+        var policy = initial;
+        defer policy.logical.deinit(self.a);
+        var entries: std.ArrayList(skills.Skill) = .empty;
+        try skills.scanFilteredDir(self.a, self.io, policy.root, &entries, policy.gate());
+        for (entries.items) |item| try self.add(item, source);
+    }
+
+    fn scanBase(self: *Inventory, base: []const u8, source: ResourceSource, scope: *ConventionalPromptScope) !void {
+        if (!self.opts.no_skills) {
+            const dir = try std.fs.path.join(self.a, &.{ base, "skills" });
+            try self.scanConventionalSkills(source, .{ .a = self.a, .root = dir, .owner = scope });
+        }
+        if (!self.opts.no_prompt_templates) {
+            const dir = try std.fs.path.join(self.a, &.{ base, "prompts" });
+            _ = try self.scanWithConventionalPlan(dir, source, false, scope.gate());
+        }
     }
     fn addHeldPackageMember(self: *Inventory, root: Io.Dir, resource: packages.Resource, literal: []const u8, source: ResourceSource, comptime skill: bool) !void {
         const parent = try packages.openProjectMarkdownParent(self.io, root, literal);
@@ -391,11 +494,16 @@ const Inventory = struct {
                 .profile => .{ .profile_package = pkg.name },
             };
             const project = if (scope == .project) package_selection.projectMemberFilters(policies.installed, pkg.path) else null;
-            const filters: packages.MemberFilters = project orelse if (personal) |plan| .{
+            var filters: packages.MemberFilters = project orelse if (personal) |plan| .{
                 .skills = plan.personalSkillMembers(pkg.path),
                 .prompts = plan.personalPromptMembers(pkg.path),
                 .denied = policies.personalDenials(pkg.path),
             } else .{};
+            // Presence only: palette-only policy must not select held Markdown.
+            filters.palette_filter_present = switch (scope) {
+                .project => policies.hasPaletteMembers(pkg.path),
+                .profile => if (personal) |plan| plan.personalPaletteMembers(pkg.path) != null else false,
+            };
             const load_skills = !self.opts.no_skills and pkg.loads(.skills) and
                 (if (filters.skills) |members| members.len != 0 else true);
             const load_prompts = !self.opts.no_prompt_templates and pkg.loads(.prompts) and
@@ -510,16 +618,13 @@ const Inventory = struct {
         const project_dir: ?[]const u8 = if (opts.trusted) try std.fs.path.join(a, &.{ cwd, ".pi" }) else null;
         const registered = try package_selection.loadRegisteredRows(a, io, agent_dir, project_dir);
 
-        // If personal registry selection needs settings before discovery,
-        // keep that result, even when absent. Otherwise capture only when
-        // the configured profile readers would first need the file.
-        var profile_scope: ?configured_files.ScopeSettings = if (registered.user.len != 0)
-            try configured_files.ScopeSettings.open(a, io, agent_dir.?)
-        else
-            null;
-        defer if (profile_scope) |scope| scope.deinit(a);
+        // Keep even an absent capture used for personal registry selection.
+        // Otherwise the first conventional prompt or declared reader takes it.
+        var profile_scope: ConventionalPromptScope = .{ .a = a, .io = io, .base = agent_dir };
+        defer profile_scope.deinit();
+        if (registered.user.len != 0) try profile_scope.capture();
         const planned: package_selection.RegisteredPlan = plan: {
-            const policy: package_selection.Policy = if (profile_scope) |*scope|
+            const policy: package_selection.Policy = if (profile_scope.settings) |*scope|
                 try package_selection.profilePolicyFromSettings(a, scope)
             else
                 .unchanged;
@@ -529,39 +634,43 @@ const Inventory = struct {
 
         var policies: package_selection.ProjectPackagePolicies = .{};
         if (project_dir) |project| {
-            try self.scanBase(project, .conventional_project);
-            if (opts.project_package_member_filters) {
-                // Keep the configured resources and registered Markdown
-                // restrictions on one admitted settings generation.
-                if (!opts.no_skills or !opts.no_prompt_templates) {
-                    if (try configured_files.ScopeSettings.open(a, io, project)) |scope| {
-                        defer scope.deinit(a);
-                        if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
-                        if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
+            var agents_rule_bytes: configured_files.SkillPlan.RuleStorage = undefined;
+            var agents_plan: ?configured_files.SkillPlan = null;
+            {
+                var project_scope: ConventionalPromptScope = .{ .a = a, .io = io, .base = project };
+                defer project_scope.deinit();
+                try self.scanBase(project, .conventional_project, &project_scope);
+                // A missing or empty conventional directory does not skip
+                // settings needed by declared resources or registered policy.
+                try project_scope.capture();
+                if (project_scope.settings) |*scope| {
+                    if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_project);
+                    if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_project);
+                    if (opts.project_package_member_filters) {
                         policies = if (opts.project_package_palette_filters)
                             try package_selection.projectPoliciesFromSettingsWithPalettes(a, scope.parsed.value, cwd, planned)
                         else
                             try package_selection.projectPoliciesFromSettings(a, scope.parsed.value, cwd, planned);
                     }
+                    if (!opts.no_skills) {
+                        if (try project_scope.skillPlan()) |plan| agents_plan = plan.retainRules(&agents_rule_bytes);
+                    }
                 }
-            } else if (!opts.no_skills and !opts.no_prompt_templates) {
-                // The two enabled categories share the same admitted project settings.
-                if (try configured_files.ScopeSettings.open(a, io, project)) |scope| {
-                    defer scope.deinit(a);
-                    for (try skills.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
-                    for (try prompts.loadConfiguredFromSettings(a, &scope)) |item| try self.add(item, .configured_project);
-                }
-            } else {
-                if (!opts.no_skills) for (try skills.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
-                if (!opts.no_prompt_templates) for (try prompts.loadConfigured(a, io, project)) |item| try self.add(item, .configured_project);
             }
             try self.loadPackages(planned.project, .project, null, policies);
-            if (!opts.no_skills) try self.scan(try std.fs.path.join(a, &.{ cwd, ".agents", "skills" }), .conventional_project, true);
+            if (!opts.no_skills) {
+                const dir = try std.fs.path.join(a, &.{ cwd, ".agents", "skills" });
+                if (agents_plan) |*plan| {
+                    try self.scanConventionalSkills(.conventional_project, .{ .a = a, .root = dir, .plan = plan });
+                } else {
+                    try self.scan(dir, .conventional_project, true);
+                }
+            }
         }
         if (agent_dir) |dir| {
-            try self.scanBase(dir, .conventional_profile);
-            if (registered.user.len == 0) profile_scope = try configured_files.ScopeSettings.open(a, io, dir);
-            if (profile_scope) |*scope| {
+            try self.scanBase(dir, .conventional_profile, &profile_scope);
+            try profile_scope.capture();
+            if (profile_scope.settings) |*scope| {
                 if (self.capture_owner_modes) {
                     const value = scope.parsed.value;
                     if (value != .object) return error.InvalidSettings;
@@ -1294,6 +1403,577 @@ test "profile prompt members narrow declarations before member I/O" {
     try t.expectError(error.InvalidPackagePromptPath, package_selection.parse(t.allocator, "{\"packages\":[{\"source\":\"./pkg\",\"prompts\":[\"prompts/*.md\"]}]}", profile));
 }
 
+test "conventional skill rules keep denied markers terminal and share the prompt settings capture" {
+    const t = std.testing;
+    const plain = t.io;
+    const StageProbe = struct {
+        const ScopeDir = enum { profile, project, profile_skills, blocked, kept };
+        threadlocal var opened: [5]?Io.Dir = [_]?Io.Dir{null} ** 5;
+        threadlocal var owner_base: []const u8 = "";
+        threadlocal var project_base: []const u8 = "";
+        threadlocal var owner_skill_root: []const u8 = "";
+        threadlocal var owner_settings: usize = 0;
+        threadlocal var project_settings: usize = 0;
+        threadlocal var owner_marker_stats: usize = 0;
+        threadlocal var owner_marker_opens: usize = 0;
+        threadlocal var blocked_stats: usize = 0;
+        threadlocal var blocked_opens: usize = 0;
+        threadlocal var kept_opens: usize = 0;
+        threadlocal var nested_probes: usize = 0;
+        threadlocal var sibling_probes: usize = 0;
+        threadlocal var ignored_probes: usize = 0;
+        threadlocal var body_follows_settings: bool = true;
+        threadlocal var fail_project_settings: bool = false;
+
+        fn reset(owner_dir: []const u8, project_dir: []const u8, skill_root: []const u8) void {
+            opened = [_]?Io.Dir{null} ** 5;
+            owner_base = owner_dir;
+            project_base = project_dir;
+            owner_skill_root = skill_root;
+            owner_settings = 0;
+            project_settings = 0;
+            owner_marker_stats = 0;
+            owner_marker_opens = 0;
+            blocked_stats = 0;
+            blocked_opens = 0;
+            kept_opens = 0;
+            nested_probes = 0;
+            sibling_probes = 0;
+            ignored_probes = 0;
+            body_follows_settings = true;
+            fail_project_settings = false;
+        }
+
+        fn isDir(dir: Io.Dir, which: ScopeDir) bool {
+            const expected = opened[@intFromEnum(which)] orelse return false;
+            return expected.handle == dir.handle;
+        }
+
+        fn remember(which: ScopeDir, dir: Io.Dir) void {
+            opened[@intFromEnum(which)] = dir;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "owner-inside") or eq(leaf, "blocked-inside")) nested_probes += 1;
+            if (eq(leaf, "ignored-ordinary")) ignored_probes += 1;
+            const child = try std.testing.io.vtable.dirOpenDir(userdata, dir, path, flags);
+            for (&opened) |*slot| {
+                if (slot.*) |prior| {
+                    if (prior.handle == child.handle) slot.* = null;
+                }
+            }
+            if (eq(path, owner_base)) remember(.profile, child);
+            if (eq(path, project_base)) remember(.project, child);
+            if (eq(path, owner_skill_root)) remember(.profile_skills, child);
+            if (eq(leaf, "blocked-marker")) remember(.blocked, child);
+            if (eq(leaf, "kept-marker")) remember(.kept, child);
+            return child;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (eq(path, "settings.json")) {
+                if (isDir(dir, .profile)) owner_settings += 1;
+                if (isDir(dir, .project)) {
+                    project_settings += 1;
+                    if (fail_project_settings) return error.AccessDenied;
+                }
+            }
+            if (eq(path, "SKILL.md")) {
+                if (isDir(dir, .profile_skills)) owner_marker_stats += 1;
+                if (isDir(dir, .blocked)) blocked_stats += 1;
+            }
+            if (eq(path, "side-example.md")) sibling_probes += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (eq(path, "SKILL.md")) {
+                if (isDir(dir, .profile_skills)) {
+                    owner_marker_opens += 1;
+                    if (owner_settings != 1) body_follows_settings = false;
+                }
+                if (isDir(dir, .blocked)) {
+                    blocked_opens += 1;
+                    if (project_settings != 1) body_follows_settings = false;
+                }
+                if (isDir(dir, .kept)) {
+                    kept_opens += 1;
+                    if (project_settings != 1) body_follows_settings = false;
+                }
+            }
+            if (eq(path, "side-example.md")) sibling_probes += 1;
+            if (eq(path, "owner-prompt.md") and owner_settings != 1) body_follows_settings = false;
+            if (eq(path, "project-prompt.md") and project_settings != 1) body_follows_settings = false;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+
+        fn noExamples() !void {
+            try std.testing.expectEqual(@as(usize, 0), nested_probes);
+            try std.testing.expectEqual(@as(usize, 0), sibling_probes);
+            try std.testing.expectEqual(@as(usize, 0), ignored_probes);
+        }
+
+        fn hasBody(snap: *const Snapshot, command: []const u8, expected: []const u8) !void {
+            const answer = (try snap.expand(std.testing.allocator, command, "fixture", "fixture")) orelse return error.TestUnexpectedResult;
+            defer std.testing.allocator.free(answer);
+            try std.testing.expect(std.mem.indexOf(u8, answer, expected) != null);
+        }
+
+        fn noSkill(snap: *const Snapshot, name: []const u8) !void {
+            try std.testing.expectError(error.UnknownSkill, snap.expand(std.testing.allocator, name, "fixture", "fixture"));
+            for (snap.commands) |command| try std.testing.expect(!eq(command.name, name[1..]));
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const items = [_]struct { path: []const u8, content: []const u8 }{
+        .{ .path = "profile/skills/SKILL.md", .content = "---\nname: owner-marker\ndescription: Fictional root marker\n---\nFictional owner marker" },
+        .{ .path = "profile/skills/side-example.md", .content = "---\nname: owner-side-example\ndescription: Fictional example\n---\nFictional sibling" },
+        .{ .path = "profile/skills/owner-inside/SKILL.md", .content = "---\nname: owner-nested-example\n---\nFictional nested example" },
+        .{ .path = "profile/prompts/owner-prompt.md", .content = "Fictional owner prompt" },
+        .{ .path = "profile/declared/manual.md", .content = "---\nname: declared-only\n---\nFictional declared body" },
+        .{ .path = "profile/package-owned/package.json", .content = "{\"name\":\"fixture-skill-package\",\"pi\":{\"skills\":[\"skills\"]}}" },
+        .{ .path = "profile/package-owned/skills/review/SKILL.md", .content = "---\nname: registered-skill\n---\nFictional registered body" },
+        .{ .path = "work/.pi/skills/blocked-marker/SKILL.md", .content = "---\nname: blocked-skill\n---\nFictional blocked marker" },
+        .{ .path = "work/.pi/skills/blocked-marker/blocked-inside/SKILL.md", .content = "---\nname: project-nested-example\n---\nFictional nested example" },
+        .{ .path = "work/.pi/skills/kept-marker/SKILL.md", .content = "---\nname: kept-skill\n---\nFictional chosen body" },
+        .{ .path = "work/.pi/skills/ignored-ordinary/SKILL.md", .content = "---\nname: ignored-skill\n---\nFictional ignored body" },
+        .{ .path = "work/.pi/skills/.ignore", .content = "ignored-ordinary/\n" },
+        .{ .path = "work/.pi/prompts/project-prompt.md", .content = "Fictional project prompt" },
+        .{ .path = "work/.agents/skills/legacy/SKILL.md", .content = "---\nname: agents-legacy\n---\nFictional agents body" },
+        .{ .path = "work/manual/explicit-file.md", .content = "---\nname: manual-file\n---\nFictional explicit file" },
+        .{ .path = "work/manual-dir/SKILL.md", .content = "---\nname: manual-directory\n---\nFictional explicit directory" },
+    };
+    for (items) |item| {
+        try tmp.dir.createDirPath(plain, std.fs.path.dirname(item.path).?);
+        try tmp.dir.writeFile(plain, .{ .sub_path = item.path, .data = item.content });
+    }
+    const owner_dir = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const project_settings_path = "work/.pi/settings.json";
+    const project_base = try std.fs.path.join(a, &.{ project, ".pi" });
+    const owner_skill_root = try std.fs.path.join(a, &.{ owner_dir, "skills" });
+    const owned_pkg: packages.Package = .{
+        .name = "fixture-skill-package",
+        .path = try tmp.dir.realPathFileAlloc(plain, "profile/package-owned", a),
+    };
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{owned_pkg}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_settings_path, .data = "{}" });
+
+    var table = plain.vtable.*;
+    table.dirOpenDir = StageProbe.openDir;
+    table.dirStatFile = StageProbe.stat;
+    table.dirOpenFile = StageProbe.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer StageProbe.reset("", "", "");
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+        .skill_args = &.{ "./manual/explicit-file.md", "./manual-dir" },
+    };
+    StageProbe.reset(owner_dir, project_base, owner_skill_root);
+    var initial = try Snapshot.load(t.allocator, io, project, owner_dir, opts);
+    defer initial.deinit();
+    try StageProbe.hasBody(&initial, "/skill:owner-marker", "Fictional owner marker");
+    try StageProbe.hasBody(&initial, "/skill:blocked-skill", "Fictional blocked marker");
+    try t.expectEqual(@as(usize, 1), StageProbe.owner_settings);
+    try t.expectEqual(@as(usize, 1), StageProbe.project_settings);
+    try t.expect(StageProbe.body_follows_settings);
+    try StageProbe.noExamples();
+
+    const policies = [_]struct { owner: []const u8, project: []const u8 }{
+        .{
+            .owner = "{\"skills\":[\"-skills/SKILL.md\",\"+skills/SKILL.md\",\"-skills/review/SKILL.md\"," ++
+                "\"declared/manual.md\",\"-declared/manual.md\",\"+declared/manual.md\"]}",
+            .project = "{\"skills\":[\"!skills/**/SKILL.md\",\"-skills/blocked-marker/SKILL.md\",\"+skills/blocked-marker/SKILL.md\"," ++
+                "\"+skills/kept-marker/SKILL.md\",\"+skills/ignored-ordinary/SKILL.md\",\"-skills/legacy/SKILL.md\"]}",
+        },
+        .{
+            .owner = "{\"skills\":[\"+skills/SKILL.md\",\"-skills/SKILL.md\",\"-skills/review/SKILL.md\"," ++
+                "\"declared/manual.md\",\"-declared/manual.md\",\"+declared/manual.md\"]}",
+            .project = "{\"skills\":[\"!skills/**/SKILL.md\",\"+skills/blocked-marker/SKILL.md\",\"-skills/blocked-marker/SKILL.md\"," ++
+                "\"+skills/kept-marker/SKILL.md\",\"+skills/ignored-ordinary/SKILL.md\",\"-skills/legacy/SKILL.md\"]}",
+        },
+    };
+    for (policies, 0..) |setting, n| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = setting.owner });
+        try tmp.dir.writeFile(plain, .{ .sub_path = project_settings_path, .data = setting.project });
+        StageProbe.reset(owner_dir, project_base, owner_skill_root);
+        var current = try Snapshot.load(t.allocator, io, project, owner_dir, opts);
+        defer current.deinit();
+        for ([_][]const u8{
+            "/skill:owner-marker",  "/skill:owner-side-example",     "/skill:owner-nested-example",
+            "/skill:blocked-skill", "/skill:project-nested-example", "/skill:ignored-skill",
+        }) |name| try StageProbe.noSkill(&current, name);
+        try StageProbe.hasBody(&current, "/skill:kept-skill", "Fictional chosen body");
+        try StageProbe.hasBody(&current, "/skill:manual-file", "Fictional explicit file");
+        try StageProbe.hasBody(&current, "/skill:manual-directory", "Fictional explicit directory");
+        try StageProbe.hasBody(&current, "/skill:registered-skill", "Fictional registered body");
+        try StageProbe.hasBody(&current, "/skill:declared-only", "Fictional declared body");
+        try StageProbe.noSkill(&current, "/skill:agents-legacy");
+        try StageProbe.hasBody(&current, "/owner-prompt", "Fictional owner prompt");
+        try StageProbe.hasBody(&current, "/project-prompt", "Fictional project prompt");
+        try t.expectEqual(@as(usize, 0), StageProbe.owner_marker_stats);
+        try t.expectEqual(@as(usize, 0), StageProbe.owner_marker_opens);
+        try t.expectEqual(@as(usize, 0), StageProbe.blocked_stats);
+        try t.expectEqual(@as(usize, 0), StageProbe.blocked_opens);
+        try t.expectEqual(@as(usize, 1), StageProbe.owner_settings);
+        try t.expectEqual(@as(usize, 1), StageProbe.project_settings);
+        try t.expect(StageProbe.body_follows_settings);
+        try StageProbe.noExamples();
+
+        if (n == policies.len - 1) {
+            StageProbe.reset(owner_dir, project_base, owner_skill_root);
+            StageProbe.fail_project_settings = true;
+            try t.expectError(error.AccessDenied, Snapshot.load(t.allocator, io, project, owner_dir, opts));
+            try t.expectEqual(@as(usize, 1), StageProbe.project_settings);
+            try t.expectEqual(@as(usize, 0), StageProbe.kept_opens);
+            try t.expectEqual(@as(usize, 0), StageProbe.blocked_stats);
+
+            try tmp.dir.writeFile(plain, .{ .sub_path = project_settings_path, .data = "{\"skills\":[false]}" });
+            StageProbe.reset(owner_dir, project_base, owner_skill_root);
+            try t.expectError(error.InvalidConfiguredSkillPath, Snapshot.load(t.allocator, io, project, owner_dir, opts));
+            try t.expectEqual(@as(usize, 1), StageProbe.project_settings);
+            try t.expectEqual(@as(usize, 0), StageProbe.kept_opens);
+            try t.expectEqual(@as(usize, 0), StageProbe.blocked_stats);
+            try StageProbe.hasBody(&current, "/skill:kept-skill", "Fictional chosen body");
+            try StageProbe.noSkill(&current, "/skill:blocked-skill");
+        }
+    }
+
+    var untrusted_opts = opts;
+    untrusted_opts.trusted = false;
+    StageProbe.reset(owner_dir, project_base, owner_skill_root);
+    var untrusted = try Snapshot.load(t.allocator, io, project, owner_dir, untrusted_opts);
+    defer untrusted.deinit();
+    try StageProbe.noSkill(&untrusted, "/skill:kept-skill");
+    try StageProbe.noSkill(&untrusted, "/skill:agents-legacy");
+    try StageProbe.hasBody(&untrusted, "/skill:registered-skill", "Fictional registered body");
+    try t.expectEqual(@as(usize, 0), StageProbe.project_settings);
+}
+
+test "trusted working-directory agents skills use the closed project capture" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        const State = struct {
+            base: []const u8 = "",
+            agents: []const u8 = "",
+            manifest: []const u8 = "",
+            base_dir: ?Io.Dir = null,
+            settings_dir: ?Io.Dir = null,
+            agents_dir: ?Io.Dir = null,
+            blocked_dir: ?Io.Dir = null,
+            settings_attempts: usize = 0,
+            settings_closes: usize = 0,
+            manifest_opens: usize = 0,
+            agents_opens: usize = 0,
+            marker_stats: usize = 0,
+            marker_opens: usize = 0,
+            flat_stats: usize = 0,
+            flat_opens: usize = 0,
+            example_probes: usize = 0,
+            order_ok: bool = true,
+        };
+        threadlocal var state: State = .{};
+
+        fn same(dir: Io.Dir, candidate: ?Io.Dir) bool {
+            return if (candidate) |known| dir.handle == known.handle else false;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "blocked-examples") and same(dir, state.blocked_dir)) state.example_probes += 1;
+            if (eq(path, state.agents)) {
+                state.agents_opens += 1;
+                if (state.settings_closes != 1 or state.settings_dir != null or state.manifest_opens != 1) state.order_ok = false;
+            }
+            const opened = try std.testing.io.vtable.dirOpenDir(userdata, dir, path, flags);
+            if (eq(path, state.base)) state.base_dir = opened;
+            if (eq(path, state.agents)) state.agents_dir = opened;
+            if (eq(leaf, "blocked-marker") and same(dir, state.agents_dir)) state.blocked_dir = opened;
+            return opened;
+        }
+
+        fn closeDirs(userdata: ?*anyopaque, dirs: []const Io.Dir) void {
+            for (dirs) |dir| {
+                if (same(dir, state.settings_dir)) {
+                    state.settings_closes += 1;
+                    state.settings_dir = null;
+                }
+                if (same(dir, state.base_dir)) state.base_dir = null;
+                if (same(dir, state.agents_dir)) state.agents_dir = null;
+                if (same(dir, state.blocked_dir)) state.blocked_dir = null;
+            }
+            std.testing.io.vtable.dirClose(userdata, dirs);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (eq(path, "settings.json") and same(dir, state.base_dir)) {
+                state.settings_attempts += 1;
+                state.settings_dir = dir;
+            }
+            if (eq(path, "SKILL.md") and same(dir, state.blocked_dir)) state.marker_stats += 1;
+            if (eq(path, "isolated.md") and same(dir, state.agents_dir)) state.flat_stats += 1;
+            if (eq(path, "blocked-sibling.md") and same(dir, state.blocked_dir)) state.example_probes += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (eq(path, state.manifest)) state.manifest_opens += 1;
+            if (eq(path, "SKILL.md") and same(dir, state.blocked_dir)) state.marker_opens += 1;
+            if (eq(path, "isolated.md") and same(dir, state.agents_dir)) state.flat_opens += 1;
+            if (eq(path, "blocked-sibling.md") and same(dir, state.blocked_dir)) state.example_probes += 1;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+
+        fn body(snap: *const Snapshot, command: []const u8, expected: []const u8) !void {
+            const expanded = (try snap.expand(std.testing.allocator, command, "fixture", "fixture")) orelse return error.TestUnexpectedResult;
+            defer std.testing.allocator.free(expanded);
+            try std.testing.expect(std.mem.indexOf(u8, expanded, expected) != null);
+        }
+
+        fn absent(snap: *const Snapshot, command: []const u8) !void {
+            try std.testing.expectError(error.UnknownSkill, snap.expand(std.testing.allocator, command, "fixture", "fixture"));
+            for (snap.commands) |candidate| try std.testing.expect(!eq(candidate.name, command[1..]));
+        }
+
+        fn write(dir: Io.Dir, name: []const u8, data: []const u8) !void {
+            try dir.createDirPath(std.testing.io, std.fs.path.dirname(name).?);
+            try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const files = [_]struct { path: []const u8, bytes: []const u8 }{
+        .{ .path = "work/.agents/skills/blocked-marker/SKILL.md", .bytes = "---\nname: agents-blocked\ndescription: Fictional marker\n---\nFictional explicit marker body" },
+        .{ .path = "work/.agents/skills/blocked-marker/blocked-examples/SKILL.md", .bytes = "---\nname: agents-nested\n---\nFictional nested example" },
+        .{ .path = "work/.agents/skills/blocked-marker/blocked-sibling.md", .bytes = "---\nname: agents-sibling\ndescription: Fictional example\n---\nFictional sibling example" },
+        .{ .path = "work/.agents/skills/kept-marker/SKILL.md", .bytes = "---\nname: agents-kept\n---\nFictional retained agents body" },
+        .{ .path = "work/.agents/skills/duplicate/SKILL.md", .bytes = "---\nname: registered-shared\n---\nFictional later collision" },
+        .{ .path = "work/.agents/skills/ignored-marker/SKILL.md", .bytes = "---\nname: agents-ignored\n---\nFictional ignored body" },
+        .{ .path = "work/.agents/skills/.ignore", .bytes = "ignored-marker/\n" },
+        .{ .path = "work/.agents/skills/isolated.md", .bytes = "---\nname: agents-isolated\ndescription: Fictional automatic leaf\n---\nFictional isolated leaf" },
+        .{ .path = "work/.pi/skills/pi-control/SKILL.md", .bytes = "---\nname: pi-control\n---\nFictional standard project skill" },
+        .{ .path = "work/.pi/prompts/shared-capture.md", .bytes = "Fictional shared project capture" },
+        .{ .path = "work/registered/package.json", .bytes = "{\"name\":\"registered-ordinary\",\"pi\":{\"skills\":[\"skills/review/SKILL.md\"]}}" },
+        .{ .path = "work/registered/skills/review/SKILL.md", .bytes = "---\nname: registered-shared\n---\nFictional earlier package winner" },
+        .{ .path = "profile/skills/isolated.md", .bytes = "---\nname: profile-isolated\ndescription: Fictional owner leaf\n---\nFictional unfiltered owner leaf" },
+    };
+    for (files) |file| try Probe.write(tmp.dir, file.path, file.bytes);
+
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project_base = try std.fs.path.join(a, &.{ project, ".pi" });
+    const agents_root = try std.fs.path.join(a, &.{ project, ".agents", "skills" });
+    const registered: packages.Package = .{
+        .name = "registered-ordinary",
+        .path = try tmp.dir.realPathFileAlloc(plain, "work/registered", a),
+    };
+    const manifest = try std.fs.path.join(a, &.{ registered.path, "package.json" });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "work/.pi/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registered}, .{ .emit_null_optional_fields = false }),
+    });
+
+    var table = plain.vtable.*;
+    table.dirOpenDir = Probe.openDir;
+    table.dirClose = Probe.closeDirs;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const observe: Probe.State = .{ .base = project_base, .agents = agents_root, .manifest = manifest };
+    defer Probe.state = .{};
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+    };
+    const settings_path = "work/.pi/settings.json";
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = "{}" });
+    Probe.state = observe;
+    var current = try Snapshot.load(t.allocator, io, project, profile, opts);
+    defer current.deinit();
+    try Probe.body(&current, "/skill:agents-blocked", "Fictional explicit marker body");
+    try Probe.body(&current, "/skill:registered-shared", "Fictional earlier package winner");
+    try t.expectEqual(@as(usize, 1), Probe.state.settings_attempts);
+    try t.expectEqual(@as(usize, 1), Probe.state.settings_closes);
+    try t.expect(Probe.state.order_ok);
+
+    const conflicts = [_][]const u8{
+        "\"-skills/blocked-marker/SKILL.md\",\"+skills/blocked-marker/SKILL.md\"",
+        "\"+skills/blocked-marker/SKILL.md\",\"-skills/blocked-marker/SKILL.md\"",
+    };
+    for (conflicts) |conflict| {
+        const settings = try std.fmt.allocPrint(a, "{{\"skills\":[{s},{s}]}}", .{
+            conflict,
+            "\"!skills/**/SKILL.md\",\"+skills/kept-marker/SKILL.md\",\"+skills/duplicate/SKILL.md\"," ++
+                "\"+skills/ignored-marker/SKILL.md\",\"+skills/pi-control/SKILL.md\"," ++
+                "\"-elsewhere/skills/kept-marker/SKILL.md\",\"-skills/isolated.md\"",
+        });
+        try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = settings });
+        Probe.state = observe;
+        const staged = try Snapshot.load(t.allocator, io, project, profile, opts);
+        current.deinit();
+        current = staged;
+        try Probe.body(&current, "/skill:agents-kept", "Fictional retained agents body");
+        try Probe.body(&current, "/skill:registered-shared", "Fictional earlier package winner");
+        try Probe.body(&current, "/skill:pi-control", "Fictional standard project skill");
+        try Probe.body(&current, "/skill:profile-isolated", "Fictional unfiltered owner leaf");
+        try Probe.body(&current, "/shared-capture", "Fictional shared project capture");
+        for ([_][]const u8{ "/skill:agents-blocked", "/skill:agents-nested", "/skill:agents-sibling", "/skill:agents-isolated", "/skill:agents-ignored" }) |command| {
+            try Probe.absent(&current, command);
+        }
+        try t.expectEqual(@as(usize, 1), Probe.state.settings_attempts);
+        try t.expectEqual(@as(usize, 1), Probe.state.settings_closes);
+        try t.expectEqual(@as(usize, 1), Probe.state.agents_opens);
+        try t.expectEqual(@as(usize, 1), Probe.state.manifest_opens);
+        try t.expectEqual(@as(usize, 0), Probe.state.marker_stats);
+        try t.expectEqual(@as(usize, 0), Probe.state.marker_opens);
+        try t.expectEqual(@as(usize, 0), Probe.state.flat_stats);
+        try t.expectEqual(@as(usize, 0), Probe.state.flat_opens);
+        try t.expectEqual(@as(usize, 0), Probe.state.example_probes);
+        try t.expect(Probe.state.order_ok);
+    }
+
+    var explicit = opts;
+    explicit.skill_args = &.{"./.agents/skills/blocked-marker/SKILL.md"};
+    Probe.state = observe;
+    var manual = try Snapshot.load(t.allocator, io, project, profile, explicit);
+    defer manual.deinit();
+    try Probe.body(&manual, "/skill:agents-blocked", "Fictional explicit marker body");
+    try Probe.absent(&manual, "/skill:agents-nested");
+
+    var untrusted = opts;
+    untrusted.trusted = false;
+    Probe.state = observe;
+    var withheld = try Snapshot.load(t.allocator, io, project, profile, untrusted);
+    defer withheld.deinit();
+    try Probe.absent(&withheld, "/skill:agents-kept");
+    try Probe.absent(&withheld, "/skill:registered-shared");
+    try Probe.body(&withheld, "/skill:profile-isolated", "Fictional unfiltered owner leaf");
+    try t.expectEqual(@as(usize, 0), Probe.state.settings_attempts);
+    try t.expectEqual(@as(usize, 0), Probe.state.agents_opens);
+
+    var disabled = opts;
+    disabled.no_skills = true;
+    Probe.state = observe;
+    var prompts_only = try Snapshot.load(t.allocator, io, project, profile, disabled);
+    defer prompts_only.deinit();
+    try Probe.body(&prompts_only, "/shared-capture", "Fictional shared project capture");
+    try Probe.absent(&prompts_only, "/skill:agents-kept");
+    try t.expectEqual(@as(usize, 1), Probe.state.settings_attempts);
+    try t.expectEqual(@as(usize, 0), Probe.state.agents_opens);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = settings_path, .data = "{\"skills\":[false]}" });
+    Probe.state = observe;
+    try t.expectError(error.InvalidConfiguredSkillPath, Snapshot.load(t.allocator, io, project, profile, opts));
+    try t.expectEqual(@as(usize, 1), Probe.state.settings_attempts);
+    try t.expectEqual(@as(usize, 1), Probe.state.settings_closes);
+    try t.expectEqual(@as(usize, 0), Probe.state.agents_opens);
+    try t.expectEqual(@as(usize, 0), Probe.state.manifest_opens);
+    try Probe.body(&current, "/skill:agents-kept", "Fictional retained agents body");
+    try Probe.absent(&current, "/skill:agents-blocked");
+}
+
+test "retained agents skill exclusions charge both existing capacity orders" {
+    const t = std.testing;
+    const plain = t.io;
+    const Boundary = struct {
+        const leaves = [_][]const u8{ "zz-first.md", "zz-second.md" };
+        const names = [_][]const u8{ "/skill:zz-first", "/skill:zz-second" };
+        threadlocal var stats: [2]usize = .{ 0, 0 };
+        threadlocal var opens: [2]usize = .{ 0, 0 };
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            for (leaves, 0..) |leaf, i| {
+                if (eq(path, leaf)) stats[i] += 1;
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            for (leaves, 0..) |leaf, i| {
+                if (eq(path, leaf)) opens[i] += 1;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, "work/.agents/skills");
+    const root = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const bytes = "---\ndescription: Fictional bounded capacity skill\n---\nFictional bounded body";
+    for (0..510) |i| {
+        const path = try std.fmt.allocPrint(a, "work/.agents/skills/bulk-{d}.md", .{i});
+        try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = bytes });
+    }
+    for (Boundary.leaves) |leaf| {
+        const path = try std.fs.path.join(a, &.{ "work/.agents/skills", leaf });
+        try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = bytes });
+    }
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Boundary.stat;
+    table.dirOpenFile = Boundary.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_prompt_templates = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+    };
+
+    // The existing scanner sorts flat children before validation; moving the
+    // denial between the two fixed names makes both boundary orders exact.
+    for (0..2) |overflow| {
+        if (overflow != 0) try tmp.dir.writeFile(plain, .{ .sub_path = "work/.agents/skills/bulk-510.md", .data = bytes });
+        for (Boundary.leaves, 0..) |denied, index| {
+            const json = try std.fmt.allocPrint(a, "{{\"skills\":[\"-skills/{s}\"]}}", .{denied});
+            try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/settings.json", .data = json });
+            Boundary.stats = .{ 0, 0 };
+            Boundary.opens = .{ 0, 0 };
+            const other = 1 - index;
+            if (overflow == 0) {
+                var selected = try Snapshot.load(t.allocator, io, root, null, opts);
+                defer selected.deinit();
+                try t.expectEqual(@as(usize, 511), selected.commands.len);
+                try t.expectError(error.UnknownSkill, selected.expand(t.allocator, Boundary.names[index], "fixture", "fixture"));
+                const expanded = (try selected.expand(t.allocator, Boundary.names[other], "fixture", "fixture")) orelse return error.TestUnexpectedResult;
+                defer t.allocator.free(expanded);
+                try t.expect(std.mem.indexOf(u8, expanded, "Fictional bounded body") != null);
+            } else {
+                try t.expectError(error.TooManySkills, Snapshot.load(t.allocator, io, root, null, opts));
+            }
+            try t.expectEqual(@as(usize, 0), Boundary.stats[index]);
+            try t.expectEqual(@as(usize, 0), Boundary.opens[index]);
+            const accepted: usize = if (overflow == 0 or index == 1) 1 else 0;
+            try t.expectEqual(accepted, Boundary.stats[other]);
+            try t.expectEqual(accepted, Boundary.opens[other]);
+        }
+    }
+}
+
 test "profile skill members intersect literal declarations before member I/O" {
     const t = std.testing;
     const plain = t.io;
@@ -1505,6 +2185,120 @@ test "marked explicit prompt path includes the exact cap without widening regist
     try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = body[0..cap] });
     try t.expectError(error.InvalidMarkdown, Snapshot.load(t.allocator, io, cwd, null, marked));
     try t.expectEqual(@as(u8, 'p'), selected.templates[0].content[cap - 1]);
+}
+
+test "typed palette presence prevents the registered empty-pi skill fallback" {
+    const t = std.testing;
+    const plain = t.io;
+    const TypedProbe = struct {
+        threadlocal var personal_path: []const u8 = "";
+        threadlocal var project_path: []const u8 = "";
+        threadlocal var untyped_path: []const u8 = "";
+        threadlocal var personal_stats: usize = 0;
+        threadlocal var project_stats: usize = 0;
+        threadlocal var untyped_stats: usize = 0;
+        threadlocal var palette_stats: usize = 0;
+
+        fn reset(personal: []const u8, project: []const u8, untyped: []const u8) void {
+            personal_path = personal;
+            project_path = project;
+            untyped_path = untyped;
+            personal_stats = 0;
+            project_stats = 0;
+            untyped_stats = 0;
+            palette_stats = 0;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (eq(path, personal_path)) personal_stats += 1;
+            if (eq(path, project_path)) project_stats += 1;
+            if (eq(path, untyped_path)) untyped_stats += 1;
+            if (eq(std.fs.path.basename(path), "typed-choice.json")) palette_stats += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const rows = [_]struct { relative: []const u8, label: []const u8 }{
+        .{ .relative = "profile/personal-palette", .label = "personal-palette-witness" },
+        .{ .relative = "work/project-palette", .label = "project-palette-witness" },
+        .{ .relative = "work/ordinary", .label = "untyped-ordinary-witness" },
+    };
+    const EmptyPi = struct {};
+    var registered: [rows.len]packages.Package = undefined;
+    for (rows, &registered) |row, *pkg| {
+        const leaf = try std.fs.path.join(a, &.{ row.relative, "skills", "owned" });
+        try tmp.dir.createDirPath(plain, leaf);
+        pkg.* = .{
+            .name = row.label,
+            .path = try tmp.dir.realPathFileAlloc(plain, row.relative, a),
+        };
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fs.path.join(a, &.{ row.relative, "package.json" }),
+            .data = try std.json.Stringify.valueAlloc(a, .{ .name = row.label, .pi = EmptyPi{} }, .{}),
+        });
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fs.path.join(a, &.{ leaf, "SKILL.md" }),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}\ndescription: Fictional owned skill\n---\nFictional body for {s}", .{ row.label, row.label }),
+        });
+    }
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, registered[0..1], .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "work/.pi/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, registered[1..], .{ .emit_null_optional_fields = false }),
+    });
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const personal_skills = try std.fs.path.join(a, &.{ registered[0].path, "skills" });
+    const project_skills = try std.fs.path.join(a, &.{ registered[1].path, "skills" });
+    const ordinary_skills = try std.fs.path.join(a, &.{ registered[2].path, "skills" });
+    const personal_source = try std.fmt.allocPrint(a, "path:{s}", .{registered[0].path});
+    const project_source = try std.fmt.allocPrint(a, "path:{s}", .{registered[1].path});
+    const PaletteChoice = struct { source: []const u8, themes: []const []const u8 };
+
+    var table = plain.vtable.*;
+    table.dirStatFile = TypedProbe.stat;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer TypedProbe.reset("", "", "");
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_prompt_templates = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+    };
+    for ([_][]const []const u8{ &.{"palettes/typed-choice.json"}, &.{} }) |members| {
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = "profile/settings.json",
+            .data = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]PaletteChoice{.{ .source = personal_source, .themes = members }} }, .{}),
+        });
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = "work/.pi/settings.json",
+            .data = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]PaletteChoice{.{ .source = project_source, .themes = members }} }, .{}),
+        });
+        TypedProbe.reset(personal_skills, project_skills, ordinary_skills);
+        var candidate = try Snapshot.load(t.allocator, io, project, profile, opts);
+        defer candidate.deinit();
+        try t.expectEqual(@as(usize, 1), candidate.commands.len);
+        try t.expectEqualStrings("skill:untyped-ordinary-witness", candidate.commands[0].name);
+        const expanded = (try candidate.expand(t.allocator, "/skill:untyped-ordinary-witness", "fixture", "fixture")) orelse
+            return error.TestUnexpectedResult;
+        defer t.allocator.free(expanded);
+        try t.expect(std.mem.indexOf(u8, expanded, "Fictional body for untyped-ordinary-witness") != null);
+        try t.expectEqual(@as(usize, 0), TypedProbe.personal_stats);
+        try t.expectEqual(@as(usize, 0), TypedProbe.project_stats);
+        try t.expectEqual(@as(usize, 1), TypedProbe.untyped_stats);
+        try t.expectEqual(@as(usize, 0), TypedProbe.palette_stats);
+    }
 }
 
 test "profile literal registry identity narrows an already registered sibling package" {
@@ -2385,6 +3179,248 @@ test "held explicit prompt leaf uses its exact byte cap without widening the sha
     try tmp.dir.writeFile(io, .{ .sub_path = "selected.md", .data = body[0..limit] });
     try t.expectError(error.InvalidMarkdown, Snapshot.load(a, io, cwd, null, opts));
     try t.expectEqual(@as(u8, 'p'), chosen.content[limit - 1]);
+}
+
+test "conventional prompt rules use held settings and preserve the last staged expansion" {
+    const t = std.testing;
+    const plain = t.io;
+    const PromptProbe = struct {
+        const watch = [_][]const u8{
+            "owner-drop.md", "project-drop.md", "project-pattern.md", "project-keep.md",
+            "shared.md",     "guarded.md",      "not-admitted.md",    "bad-body.md",
+        };
+        threadlocal var stat_counts: [watch.len]usize = [_]usize{0} ** watch.len;
+        threadlocal var open_counts: [watch.len]usize = [_]usize{0} ** watch.len;
+        threadlocal var profile_base: []const u8 = "";
+        threadlocal var project_base: []const u8 = "";
+        threadlocal var profile_dir: ?Io.Dir = null;
+        threadlocal var project_dir: ?Io.Dir = null;
+        threadlocal var profile_reads: usize = 0;
+        threadlocal var project_reads: usize = 0;
+        threadlocal var first_body_uses_capture: bool = true;
+
+        fn reset(profile: []const u8, project: []const u8) void {
+            @memset(&stat_counts, 0);
+            @memset(&open_counts, 0);
+            profile_base = profile;
+            project_base = project;
+            profile_dir = null;
+            project_dir = null;
+            profile_reads = 0;
+            project_reads = 0;
+            first_body_uses_capture = true;
+        }
+
+        fn slot(path: []const u8) ?usize {
+            const leaf = std.fs.path.basename(path);
+            for (watch, 0..) |name, i| {
+                if (std.mem.eql(u8, leaf, name)) return i;
+            }
+            return null;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const opened = try std.testing.io.vtable.dirOpenDir(userdata, dir, path, flags);
+            if (profile_dir) |old| {
+                if (old.handle == opened.handle) profile_dir = null;
+            }
+            if (project_dir) |old| {
+                if (old.handle == opened.handle) project_dir = null;
+            }
+            if (std.mem.eql(u8, path, profile_base)) profile_dir = opened;
+            if (std.mem.eql(u8, path, project_base)) project_dir = opened;
+            return opened;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (slot(path)) |i| stat_counts[i] += 1;
+            if (std.mem.eql(u8, path, "settings.json")) {
+                if (profile_dir) |held| {
+                    if (held.handle == dir.handle) profile_reads += 1;
+                }
+                if (project_dir) |held| {
+                    if (held.handle == dir.handle) project_reads += 1;
+                }
+            }
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (slot(path)) |i| {
+                open_counts[i] += 1;
+                if (i == 0 and profile_reads != 1) first_body_uses_capture = false;
+                if (i >= 1 and i <= 3 and project_reads != 1) first_body_uses_capture = false;
+            }
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+
+        fn unopened(i: usize) !void {
+            try std.testing.expectEqual(@as(usize, 0), stat_counts[i]);
+            try std.testing.expectEqual(@as(usize, 0), open_counts[i]);
+        }
+
+        fn expansion(snap: *const Snapshot, input: []const u8, expected: []const u8) !void {
+            const expanded = (try snap.expand(std.testing.allocator, input, "fictional-model", "fictional-provider")) orelse
+                return error.TestUnexpectedResult;
+            defer std.testing.allocator.free(expanded);
+            try std.testing.expectEqualStrings(expected, expanded);
+        }
+
+        fn missing(snap: *const Snapshot, name: []const u8) !void {
+            if (try snap.expand(std.testing.allocator, name, "fictional-model", "fictional-provider")) |unexpected| {
+                defer std.testing.allocator.free(unexpected);
+                return error.TestUnexpectedResult;
+            }
+            for (snap.commands) |cmd| try std.testing.expect(!std.mem.eql(u8, name[1..], cmd.name));
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_][]const u8{
+        "profile/prompts",   "profile/package-owned/prompts", "work/.pi/prompts",
+        "work/explicit-dir", "empty/.pi/prompts",             "empty/.pi/selected",
+    }) |dir| try tmp.dir.createDirPath(plain, dir);
+
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const project_base = try std.fs.path.join(a, &.{ project, ".pi" });
+    const profile_settings = "profile/settings.json";
+    const project_settings = "work/.pi/settings.json";
+    const staged = [_]struct { path: []const u8, payload: []const u8 }{
+        .{ .path = "profile/prompts/shared.md", .payload = "Fictional owner $1" },
+        .{ .path = "profile/prompts/owner-drop.md", .payload = "Fictional owner exclusion" },
+        .{ .path = "work/.pi/prompts/shared.md", .payload = "Fictional project $1" },
+        .{ .path = "work/.pi/prompts/guarded.md", .payload = "Fictional conventional guard" },
+        .{ .path = "work/.pi/prompts/project-drop.md", .payload = "Fictional project exclusion" },
+        .{ .path = "work/.pi/prompts/project-pattern.md", .payload = "Fictional pattern exclusion" },
+        .{ .path = "work/.pi/prompts/project-keep.md", .payload = "Fictional lifted inclusion" },
+        .{ .path = "work/explicit-file.md", .payload = "Fictional closed explicit file" },
+        .{ .path = "work/explicit-dir/guarded.md", .payload = "Fictional explicit guard" },
+        .{ .path = "profile/package-owned/prompts/registered-marker.md", .payload = "Fictional registered marker" },
+        .{ .path = "empty/.pi/selected/after-empty.md", .payload = "Fictional declared fallback" },
+    };
+    for (staged) |entry| try tmp.dir.writeFile(plain, .{ .sub_path = entry.path, .data = entry.payload });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = "{}" });
+
+    var table = plain.vtable.*;
+    table.dirOpenDir = PromptProbe.openDir;
+    table.dirStatFile = PromptProbe.stat;
+    table.dirOpenFile = PromptProbe.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer PromptProbe.reset("", "");
+
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+        .template_args = &.{ "./explicit-file.md", "./explicit-dir" },
+    };
+    PromptProbe.reset(profile, project_base);
+    var initial = try Snapshot.load(t.allocator, io, project, profile, opts);
+    defer initial.deinit();
+    try PromptProbe.expansion(&initial, "/shared token", "Fictional project token");
+    try PromptProbe.expansion(&initial, "/guarded", "Fictional explicit guard");
+    try t.expect(PromptProbe.open_counts[0] > 0 and PromptProbe.open_counts[1] > 0);
+    try t.expect(PromptProbe.first_body_uses_capture);
+    // Missing profile settings is a completed optional capture, not a retry.
+    try t.expectEqual(@as(usize, 1), PromptProbe.profile_reads);
+    try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
+
+    const registration: packages.Package = .{
+        .name = "fixture-prompt-package",
+        .path = try tmp.dir.realPathFileAlloc(plain, "profile/package-owned", a),
+    };
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/packages.json",
+        .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registration}, .{ .emit_null_optional_fields = false }),
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "profile/package-owned/package.json",
+        .data = "{\"name\":\"fixture-prompt-package\",\"pi\":{\"prompts\":[\"prompts/registered-marker.md\"]}}",
+    });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = profile_settings,
+        .data = "{\"prompts\":[\"-prompts/owner-drop.md\",\"-prompts/registered-marker.md\"]}",
+    });
+    const deny_first = "{\"prompts\":[\"prompts\",\"!prompts/project-*.md\",\"-prompts/shared.md\",\"+prompts/shared.md\"," ++
+        "\"-prompts/project-drop.md\",\"+prompts/project-drop.md\",\"+prompts/project-keep.md\"," ++
+        "\"-prompts/guarded.md\",\"-prompts/explicit-file.md\",\"+prompts/not-admitted.md\"]}";
+    const include_first = "{\"prompts\":[\"prompts\",\"!prompts/project-*.md\",\"+prompts/shared.md\",\"-prompts/shared.md\"," ++
+        "\"+prompts/project-drop.md\",\"-prompts/project-drop.md\",\"+prompts/project-keep.md\"," ++
+        "\"-prompts/guarded.md\",\"-prompts/explicit-file.md\",\"+prompts/not-admitted.md\"]}";
+    for ([_][]const u8{ deny_first, include_first }, 0..) |generation, i| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = generation });
+        PromptProbe.reset(profile, project_base);
+        var current = try Snapshot.load(t.allocator, io, project, profile, opts);
+        defer current.deinit();
+        try PromptProbe.expansion(&current, "/shared token", "Fictional owner token");
+        try PromptProbe.expansion(&current, "/guarded", "Fictional explicit guard");
+        try PromptProbe.expansion(&current, "/explicit-file", "Fictional closed explicit file");
+        try PromptProbe.expansion(&current, "/registered-marker", "Fictional registered marker");
+        try PromptProbe.expansion(&current, "/project-keep", "Fictional lifted inclusion");
+        for ([_][]const u8{ "/owner-drop", "/project-drop", "/project-pattern", "/not-admitted" }) |name|
+            try PromptProbe.missing(&current, name);
+        for ([_]usize{ 0, 1, 2, 6 }) |index| try PromptProbe.unopened(index);
+        try t.expectEqual(@as(usize, 1), PromptProbe.open_counts[4]);
+        try t.expectEqual(@as(usize, 1), PromptProbe.open_counts[5]);
+        try t.expectEqual(@as(usize, 1), PromptProbe.profile_reads);
+        try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
+        try t.expect(PromptProbe.first_body_uses_capture);
+
+        if (i == 1) {
+            try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/prompts/bad-body.md", .data = "\xff" });
+            try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = "{\"prompts\":[false]}" });
+            PromptProbe.reset(profile, project_base);
+            // The same staging call as reload cannot produce a replacement.
+            try t.expectError(error.InvalidConfiguredPromptPath, Snapshot.load(t.allocator, io, project, profile, opts));
+            try PromptProbe.unopened(7);
+            try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
+            try PromptProbe.expansion(&current, "/shared token", "Fictional owner token");
+            try PromptProbe.expansion(&current, "/project-keep", "Fictional lifted inclusion");
+            try PromptProbe.missing(&current, "/project-drop");
+        }
+    }
+
+    var restricted = opts;
+    restricted.trusted = false;
+    PromptProbe.reset(profile, project_base);
+    var untrusted = try Snapshot.load(t.allocator, io, project, profile, restricted);
+    defer untrusted.deinit();
+    try PromptProbe.expansion(&untrusted, "/shared token", "Fictional owner token");
+    try PromptProbe.missing(&untrusted, "/project-keep");
+    try t.expectEqual(@as(usize, 0), PromptProbe.project_reads);
+    try PromptProbe.unopened(7);
+
+    restricted = opts;
+    restricted.no_prompt_templates = true;
+    PromptProbe.reset(profile, project_base);
+    var disabled = try Snapshot.load(t.allocator, io, project, profile, restricted);
+    defer disabled.deinit();
+    try PromptProbe.expansion(&disabled, "/explicit-file", "Fictional closed explicit file");
+    try PromptProbe.expansion(&disabled, "/guarded", "Fictional explicit guard");
+    try PromptProbe.missing(&disabled, "/shared");
+    try PromptProbe.missing(&disabled, "/registered-marker");
+    try t.expectEqual(@as(usize, 0), PromptProbe.profile_reads);
+    try t.expectEqual(@as(usize, 0), PromptProbe.project_reads);
+
+    const empty_project = try tmp.dir.realPathFileAlloc(plain, "empty", a);
+    const empty_base = try std.fs.path.join(a, &.{ empty_project, ".pi" });
+    try tmp.dir.writeFile(plain, .{
+        .sub_path = "empty/.pi/settings.json",
+        .data = "{\"prompts\":[\"selected/after-empty.md\"]}",
+    });
+    restricted = opts;
+    restricted.template_args = &.{};
+    PromptProbe.reset("", empty_base);
+    var empty = try Snapshot.load(t.allocator, io, empty_project, null, restricted);
+    defer empty.deinit();
+    try PromptProbe.expansion(&empty, "/after-empty", "Fictional declared fallback");
+    try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {

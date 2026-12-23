@@ -167,6 +167,7 @@ test "explicit configured skills are not advertised to the model" {
 }
 
 const SkillPattern = @import("../agent/path_glob.zig").SkillPattern;
+const max_scanned_skills = 512;
 
 // One bounded data-only rule stack per discovery root. Rules from a child
 // directory never affect a sibling, even when the two share a basename.
@@ -176,6 +177,8 @@ const Scan = struct {
     files_left: usize = 16384,
     rule_bytes: usize = 256 * 1024,
     work: usize = 64 * 1024 * 1024,
+    denied_slots: usize = 0,
+    prepared_conventional: bool = false,
 
     const Rule = struct {
         skip: usize,
@@ -209,6 +212,20 @@ const Scan = struct {
                 try self.rules.append(self.arena, .{ .skip = skip, .pattern = try SkillPattern.init(self.arena, rule, anchored), .directory = directory, .negate = negate });
             }
         }
+    }
+
+    fn admitLeaf(self: *Scan, loaded: usize, gate: ?MemberGate, path: []const u8) anyerror!bool {
+        if (loaded >= max_scanned_skills - self.denied_slots) return error.TooManySkills;
+        const filter = gate orelse return true;
+        const policy = filter.conventional_skills orelse return true;
+        if (!self.prepared_conventional) {
+            try policy.prepareFn(policy.context);
+            self.prepared_conventional = true;
+        }
+        if (try policy.allowsFn(policy.context, path)) return true;
+        // A denied eligible name consumes a slot without a body probe.
+        self.denied_slots += 1;
+        return false;
     }
 
     fn ignored(self: *Scan, path: []const u8, dir: bool) !bool {
@@ -276,7 +293,7 @@ fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.Arr
             // An excluded ordinary entry still owns this skill directory.
             // Do not open it or reinterpret nested examples as new skills.
             if (gate) |filter| if (!filter.allows(path)) return;
-            if (out.items.len >= 512) return error.TooManySkills;
+            if (!try state.admitLeaf(out.items.len, gate, path)) return;
             var skill = (try scannedMarkdown(gpa, io, dir, path, false)) orelse continue;
             errdefer skill.deinit(gpa);
             try out.append(gpa, skill);
@@ -296,7 +313,7 @@ fn scan(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.Arr
             try scan(gpa, io, next, child.path, out, depth + 1, state, gate);
         } else {
             if (gate) |filter| if (!filter.allows(child.path)) continue;
-            if (out.items.len >= 512) return error.TooManySkills;
+            if (!try state.admitLeaf(out.items.len, gate, child.path)) continue;
             var skill = (try scannedMarkdown(gpa, io, dir, child.path, true)) orelse continue;
             errdefer skill.deinit(gpa);
             try out.append(gpa, skill);
@@ -502,6 +519,69 @@ test "skill summaries escape borrowed plain descriptions without allocating a co
     defer t.allocator.free(summary);
     try t.expect(std.mem.indexOf(u8, summary, "<description></description>") != null);
     try t.expect(std.mem.indexOf(u8, summary, "legacy body marker") == null);
+}
+
+test "conventional skill exclusions consume the existing cap in either order" {
+    const t = std.testing;
+    const GateProbe = struct {
+        prepared: usize = 0,
+        seen: usize = 0,
+
+        fn prepare(context_arg: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context_arg));
+            self.prepared += 1;
+            if (self.prepared != 1) return error.TestUnexpectedResult;
+        }
+
+        fn allows(context_arg: *anyopaque, path: []const u8) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(context_arg));
+            if (self.prepared != 1) return error.TestUnexpectedResult;
+            self.seen += 1;
+            return !std.mem.eql(u8, path, "fixture/denied/SKILL.md");
+        }
+
+        fn prior(_: *const anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    const kept = "fixture/kept/SKILL.md";
+    const denied = "fixture/denied/SKILL.md";
+    const orders = [_][2][]const u8{ .{ denied, kept }, .{ kept, denied } };
+    for (orders, 0..) |order, index| {
+        for (510..512) |initial| {
+            var state: Scan = .{ .arena = t.allocator };
+            var probe: GateProbe = .{};
+            const gate: MemberGate = .{
+                .context = &probe,
+                .allowsFn = GateProbe.prior,
+                .conventional_skills = .{ .context = &probe, .prepareFn = GateProbe.prepare, .allowsFn = GateProbe.allows },
+            };
+            var loaded = initial;
+            var simulated_reads: usize = 0;
+            for (order) |path| {
+                const keep = state.admitLeaf(loaded, gate, path) catch |err| {
+                    if (err != error.TooManySkills) return err;
+                    try t.expectEqual(@as(usize, 511), initial);
+                    break;
+                };
+                if (keep) {
+                    try t.expectEqualStrings(kept, path);
+                    loaded += 1;
+                    simulated_reads += 1;
+                }
+            } else try t.expectEqual(@as(usize, 510), initial);
+            try t.expectEqual(@as(usize, 1), probe.prepared);
+            try t.expectEqual(@as(usize, if (initial == 510) 2 else 1), probe.seen);
+            try t.expectEqual(@as(usize, if (initial == 511 and index == 0) 0 else 1), simulated_reads);
+            try t.expectEqual(@as(usize, if (initial == 511 and index == 1) 0 else 1), state.denied_slots);
+            try t.expectEqual(@as(usize, max_scanned_skills), loaded + state.denied_slots);
+        }
+    }
+
+    var ordinary: Scan = .{ .arena = t.allocator };
+    try t.expect(try ordinary.admitLeaf(511, null, kept));
+    try t.expectError(error.TooManySkills, ordinary.admitLeaf(512, null, kept));
+    try t.expectEqual(@as(usize, 0), ordinary.denied_slots);
 }
 
 test "discover skills from temp dir" {
