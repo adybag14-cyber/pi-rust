@@ -5500,7 +5500,7 @@ fn reloadOwnedTreeFilter(ctx: *Case) !void {
     const users = " users Filter: ";
     const archive_text =
         \\{"type":"header","id":"cfg17-owned-tree-only","cwd":".","tipId":"m3"}
-        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"cfg17 original bookmarked question","label":"anchor"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"cfg17 original bookmarked question","piZigLabel":"anchor"}
         \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"cfg17 original assistant reply","stopReason":"stop"}
         \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"cfg17 unbookmarked original question"}
         \\
