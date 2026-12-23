@@ -767,6 +767,44 @@ fn historyDraft(ctx: *Case) !void {
     try Case.contains(output, "deduped receipt");
 }
 
+fn windowsExitRecapMatchesSplit(
+    raw: []const u8,
+    comptime recap: []const u8,
+    comptime question: []const u8,
+    comptime reply: []const u8,
+) bool {
+    // This unresized fixture has a 100 by 30 ConPTY. The repaint advances
+    // to row 30 without scrolling: its last erase has no newline. The
+    // role is still on row 3 when the answer is painted at column 12.
+    const columns = 100;
+    const lower_rows = 26;
+    const clear_row = "\x1b[K\r\n";
+    const opening = "\x1b[?1049l\x1b[?2004l\x1b[?25l\x1b[H" ++ recap ++ clear_row ++
+        "user: " ++ question ++ clear_row ++ "assistant:" ++ clear_row;
+    const answer_at = (clear_row ** lower_rows) ++ "\x1b[K\x1b[3;12H";
+    if (raw.len > 8192 or recap.len >= columns or question.len + 6 >= columns or
+        reply.len + 11 >= columns) return false;
+    if (!std.mem.startsWith(u8, raw, opening ++ answer_at)) return false;
+    var remaining_wire = raw[opening.len + answer_at.len ..];
+    for ([_][]const u8{ "\x1b[?25h", "\x1b[?9001l", "\x1b[?1004l" }) |mode| {
+        if (std.mem.startsWith(u8, remaining_wire, mode)) remaining_wire = remaining_wire[mode.len..];
+    }
+    if (!std.mem.startsWith(u8, remaining_wire, reply ++ "\r\n")) return false;
+    remaining_wire = remaining_wire[reply.len + 2 ..];
+    // Short, forward-only ASCII rows cannot wrap, scroll, or rewrite
+    // the paint we just witnessed. All later controls are refused.
+    var rows: usize = 0;
+    while (remaining_wire.len != 0) {
+        if (rows == 8) return false;
+        const end = std.mem.indexOf(u8, remaining_wire, "\r\n") orelse return false;
+        if (end >= columns) return false;
+        for (remaining_wire[0..end]) |byte| if (!std.ascii.isPrint(byte)) return false;
+        rows += 1;
+        remaining_wire = remaining_wire[end + 2 ..];
+    }
+    return true;
+}
+
 fn reloadFullscreenExitOutput(ctx: *Case) !void {
     const profile = "agent/settings.json";
     const project = ".pi/settings.json";
@@ -775,6 +813,7 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
     const invalid = "{\"fullscreenExitOutput\":true}";
     const saved = "Saved session ID: owner-exit-reload";
     const recap = "Recent conversation (active branch):";
+    const question = "owned active exit question";
     const active = "owned active exit reply";
     const hidden = "INACTIVE-OWNER-EXIT-RELOAD";
     const leave = "\x1b[?1049l";
@@ -792,6 +831,22 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
             } }, .{}));
         }
     };
+    if (comptime builtin.os.tag == .windows) {
+        const opening = leave ++ "\x1b[?2004l\x1b[?25l\x1b[H" ++ recap ++ "\x1b[K\r\nuser: " ++ question ++
+            "\x1b[K\r\nassistant:\x1b[K\r\n" ++ ("\x1b[K\r\n" ** 26);
+        const position = "\x1b[K\x1b[3;12H";
+        const modes = "\x1b[?25h\x1b[?9001l\x1b[?1004l";
+        const painted = active ++ "\r\nuser: another ordinary row\r\n";
+        try std.testing.expect(windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ "\x1b[K\x1b[4;12H" ++ modes ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ "\x1b[K\x1b[3;11H" ++ modes ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ "\x1b[K\r\n" ++ position ++ modes ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ "wrong answer\r\n", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ painted ++ "\x1b[3;1H", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit(opening ++ position ++ modes ++ painted, "wrong header", question, active));
+        try std.testing.expect(!windowsExitRecapMatchesSplit("\x1b[2;5r" ++ opening ++ position ++ modes ++ painted, recap, question, active));
+    }
+
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
     for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |name| {
@@ -833,7 +888,12 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
             try Case.absent(output[end..], active);
         } else {
             try Case.contains(output[end..], recap);
-            try Case.contains(output[end..], "assistant: " ++ active);
+            if (comptime builtin.os.tag == .windows) {
+                const after_exit = output[end..];
+                if (std.mem.indexOf(u8, after_exit, "assistant: " ++ active) == null and
+                    !windowsExitRecapMatchesSplit(after_exit, recap, question, active))
+                    try Case.contains(after_exit, "assistant: " ++ active);
+            } else try Case.contains(output[end..], "assistant: " ++ active);
             try Case.absent(output, saved);
         }
         try std.testing.expectEqualStrings(invalid, try ctx.read(profile));
