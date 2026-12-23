@@ -55,6 +55,11 @@ pub fn projectTreeForInspection(gpa: Allocator, raw: []const u8) !Session {
     return convertWithTreeUse(gpa, raw, null, true, null, .inspection);
 }
 
+// Internal caller: the Session bridge returns only an owned text snapshot.
+pub fn projectAtForTranscriptInspection(gpa: Allocator, raw: []const u8, leaf: ?[]const u8) !Session {
+    return convertWithTreeUse(gpa, raw, leaf, false, null, .inspection);
+}
+
 /// Source-to-message provenance for a single Pi context. Source ordinals
 /// count records after the header, not physical lines. Entries do not retain
 /// payloads, unprojected siblings, old replacements or hidden reasoning.
@@ -357,7 +362,8 @@ fn convertWithTreeUse(gpa: Allocator, raw: []const u8, leaf: ?[]const u8, tree: 
         // A retained pre-compaction response, or an edited prefix, no
         // longer measures the projected conversation. Preserve its cost.
         const stale = if (reset_at) |n| i <= n else false;
-        try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale, context != null);
+        const detached = context != null or (!tree and tree_use == .inspection);
+        try addMessage(&session, arena, row, parent_id, role, message, content, reset.bool or stale, detached);
         if (tree) retained[i] = row.id;
         try applyProjectedLabel(&session, row.id, labels.get(row.id));
     }

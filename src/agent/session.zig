@@ -441,6 +441,14 @@ pub fn parseArchiveTreeForInspection(gpa: std.mem.Allocator, raw: []const u8) !S
     return loaded;
 }
 
+// Implementation entry for the SDK detached, redacted transcript only.
+pub fn inspectArchiveTranscript(gpa: std.mem.Allocator, raw: []const u8, leaf: ?[]const u8) !@import("transcript.zig").Snapshot {
+    const view: Session.ArchiveView = if (leaf) |id| .{ .leaf = id } else .active;
+    var loaded = try Session.parseArchiveForUse(gpa, raw, view, .inspection);
+    defer loaded.deinit();
+    return @import("transcript.zig").snapshotArchive(gpa, &loaded);
+}
+
 pub const Session = struct {
     gpa: std.mem.Allocator,
     id: []const u8,
@@ -914,8 +922,12 @@ pub const Session = struct {
     };
 
     pub fn parseArchive(gpa: std.mem.Allocator, raw: []const u8, view: ArchiveView) !Session {
+        return parseArchiveForUse(gpa, raw, view, .ordinary);
+    }
+
+    fn parseArchiveForUse(gpa: std.mem.Allocator, raw: []const u8, view: ArchiveView, tree_use: ArchiveTreeUse) !Session {
         if (raw.len > max_session_bytes) return error.SessionTooLarge;
-        var loaded = try parseAt(gpa, raw, if (view == .leaf) view.leaf else null, view == .tree);
+        var loaded = try parseAtWithTreeUse(gpa, raw, if (view == .leaf) view.leaf else null, view == .tree, tree_use);
         if (view == .active and !loaded.foreign_source) {
             // Ordinary native loading preserves all siblings; archive
             // exchange defaults to a projected ancestry instead.
@@ -962,7 +974,9 @@ pub const Session = struct {
             if (id.len == 0) return error.InvalidSession;
             if (session == null and std.mem.eql(u8, typ, "session")) {
                 const pi = @import("pi_session.zig");
-                if (tree and tree_use == .inspection) return pi.projectTreeForInspection(gpa, raw);
+                if (tree_use == .inspection) {
+                    return if (tree) pi.projectTreeForInspection(gpa, raw) else pi.projectAtForTranscriptInspection(gpa, raw, leaf);
+                }
                 return if (tree) pi.projectTree(gpa, raw) else pi.projectAt(gpa, raw, leaf);
             }
             if (std.mem.eql(u8, typ, "header")) {

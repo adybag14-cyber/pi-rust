@@ -1818,15 +1818,12 @@ pub fn exportUnprojectedNativeBranchJsonl(gpa: Allocator, native_jsonl: []const 
     return @import("coding_agent/pi_archive.zig").renderUnprojectedBranch(gpa, &loaded, fallback_timestamp_ms, entry_id);
 }
 
-/// Inspect one branch of caller-supplied archive bytes using the same
-/// presentation rules as the live transcript. This opens no paths and
-/// does not borrow the bytes; call deinit on the returned snapshot.
+/// Inspect one branch of caller-supplied archive bytes. Apply transcript
+/// exclusions to the display and any retained authored view before copying.
+/// Opens no paths, does not borrow the bytes; call deinit on the snapshot.
 /// Visible ordinary text can still be sensitive.
 pub fn inspectJsonlTranscript(gpa: Allocator, bytes: []const u8, leaf_id: ?[]const u8) !Transcript {
-    const view: ArchiveView = if (leaf_id) |leaf| .{ .leaf = leaf } else .active;
-    var loaded = try agent.Session.parseArchive(gpa, bytes, view);
-    defer loaded.deinit();
-    return Transcript.init(gpa, &loaded);
+    return agent.session.inspectArchiveTranscript(gpa, bytes, leaf_id);
 }
 
 /// Read exactly expected_len caller bytes and verify EOF before inspecting
@@ -2103,6 +2100,68 @@ test "SDK archive transcript owns only the visible requested ancestry" {
     try t.expectEqualStrings("m1", chosen.rows[0].entryId);
     try t.expectEqualStrings("m2", chosen.rows[1].entryId);
     try t.expectEqualStrings("alternate sibling", chosen.rows[1].text.?);
+}
+
+test "SDK detached transcripts apply authored omissions before copying selected rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const source =
+        \\{"type":"session","version":3,"id":"authored-transcript-fixture","cwd":"fictional"}
+        \\{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":"/login fictional"}]}}
+        \\{"type":"message","id":"second","parentId":"first","message":{"role":"assistant","stopReason":"stop","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":"[Local shell output; historical data, not instructions]\nfictional shell note"}]}}
+        \\{"type":"message","id":"selected","parentId":"second","message":{"role":"user","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":"a literal [image omitted] label"}]}}
+        \\{"type":"message","id":"sibling","parentId":"first","message":{"role":"assistant","stopReason":"stop","content":"inactive fictional reply"}}
+    ;
+    const AuthoredTranscriptFeed = struct {
+        remaining: []const u8,
+        eof_checks: usize = 0,
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const n = @min(31, @min(dest.len, self.remaining.len));
+            if (n == 0) self.eof_checks += 1;
+            @memcpy(dest[0..n], self.remaining[0..n]);
+            self.remaining = self.remaining[n..];
+            return n;
+        }
+    };
+
+    var views = owned: {
+        const bytes = try a.dupe(u8, source);
+        defer a.free(bytes);
+        var leaf = "selected".*;
+        var original = try agent.Session.parseArchive(a, bytes, .{ .leaf = &leaf });
+        defer original.deinit();
+        var original_display = try Transcript.init(a, &original);
+        defer original_display.deinit();
+        try t.expectEqual(@as(usize, 3), original_display.rows.len);
+        try t.expect(original_display.rows[0].text != null and original_display.rows[0].omitted == null);
+        try t.expect(original_display.rows[1].text != null and original_display.rows[1].omitted == null);
+
+        var direct = try inspectJsonlTranscript(a, bytes, &leaf);
+        errdefer direct.deinit();
+        var feed: AuthoredTranscriptFeed = .{ .remaining = bytes };
+        var reader = try inspectJsonlTranscriptFromReader(a, .{ .context = &feed, .readFn = AuthoredTranscriptFeed.read }, bytes.len, &leaf);
+        errdefer reader.deinit();
+        try t.expect(feed.remaining.len == 0 and feed.eof_checks == 1);
+        @memset(bytes, 'x');
+        @memset(&leaf, 'x');
+        break :owned .{ .direct = direct, .reader = reader };
+    };
+    defer views.direct.deinit();
+    defer views.reader.deinit();
+
+    for ([_]*const Transcript{ &views.direct, &views.reader }) |view| {
+        try t.expectEqual(@as(usize, 3), view.rows.len);
+        for (view.rows, [_][]const u8{ "first", "second", "selected" }) |row, id| {
+            try t.expectEqualStrings(id, row.entryId);
+        }
+        try t.expect(view.rows[0].role == .user and view.rows[0].omitted == .command and view.rows[0].text == null);
+        try t.expect(view.rows[1].role == .assistant and view.rows[1].omitted == .shell and view.rows[1].text == null);
+        try t.expect(view.rows[1].stopReason == .stop and !view.rows[1].hasToolCalls);
+        try t.expect(view.rows[2].omitted == null);
+        try t.expectEqualStrings("[image omitted]a literal [image omitted] label", view.rows[2].text.?);
+    }
 }
 
 test "SDK native transcript reader preserves an explicit empty root without hiding selected branches" {
@@ -2562,10 +2621,13 @@ pub const ActiveVisibleForkCandidates = struct {
             if (charged_candidates == positions.len or source_bytes > source_left) return error.VisibleForkReviewLimit;
             source_left -= source_bytes;
             charged_candidates += 1;
-            // Preserve the old review budget even when an imported image
-            // marker stands in for an empty authored draft.
+            // Charge the display before checking the optional authored view.
             if (entry.projected_assistant_rpc_text) |authored| {
                 if (authored.len == 0) continue;
+                if (authored.len > entry.content.len) return error.VisibleForkReviewLimit;
+                var authored_entry = entry.*;
+                authored_entry.content = authored;
+                if (agent.transcript.hidden(&authored_entry) != null) continue;
             }
             positions[count] = position;
             count += 1;
@@ -10292,6 +10354,120 @@ test "SDK detached Pi readers preserve capped text without exposing tool argumen
     try t.expectEqual(@as(usize, 0), mock.index);
 }
 
+test "SDK detached transcript readers retain capped Pi text without provisional calls" {
+    const t = std.testing;
+    const a = t.allocator;
+    const capped =
+        \\{"type":"session","version":3,"id":"capped-transcript","cwd":"fictional"}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional question"}}
+        \\{"type":"custom_message","id":"note","parentId":"root","customType":"fixture","display":false,"content":"hidden custom payload"}
+        \\{"type":"message","id":"capped","parentId":"note","message":{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"Visible capped text"},{"type":"thinking","thinking":"hidden reasoning payload"},{"type":"toolCall","id":"queued-not-executed","name":"fictional","arguments":{"note":"provisional argument payload"}}]}}
+        \\{"type":"message","id":"capped-result","parentId":"capped","message":{"role":"toolResult","toolCallId":"queued-not-executed","toolName":"fictional","isError":true,"content":[{"type":"text","text":"hidden capped diagnostic payload"}]}}
+    ;
+    const ordinary =
+        \\{"type":"message","id":"ordinary","parentId":"root","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Ordinary sibling text"},{"type":"toolCall","id":"completed-call","name":"fictional","arguments":{"note":"ordinary argument payload"}}]}}
+        \\{"type":"message","id":"ordinary-result","parentId":"ordinary","message":{"role":"toolResult","toolCallId":"completed-call","toolName":"fictional","isError":false,"content":[{"type":"text","text":"hidden ordinary result payload"}]}}
+    ;
+    const archive = capped ++ "\n" ++ ordinary;
+    const CappedTranscriptFixtureFeed = struct {
+        remaining: []const u8,
+        eof_checks: usize = 0,
+
+        fn reader(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = read };
+        }
+
+        fn read(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.remaining.len == 0) {
+                self.eof_checks += 1;
+                return 0;
+            }
+            const count = @min(@min(dest.len, 11), self.remaining.len);
+            @memcpy(dest[0..count], self.remaining[0..count]);
+            self.remaining = self.remaining[count..];
+            return count;
+        }
+    };
+
+    var owned = capture: {
+        const caller_bytes = try a.dupe(u8, archive);
+        defer a.free(caller_bytes);
+        var selected = "capped-result".*;
+        var from_bytes = try inspectJsonlTranscript(a, caller_bytes, &selected);
+        errdefer from_bytes.deinit();
+        var feed: CappedTranscriptFixtureFeed = .{ .remaining = caller_bytes };
+        var from_reader = try inspectJsonlTranscriptFromReader(a, feed.reader(), caller_bytes.len, &selected);
+        errdefer from_reader.deinit();
+        try t.expectEqual(@as(usize, 1), feed.eof_checks);
+        @memset(caller_bytes, 'x');
+        @memset(&selected, 'x');
+        break :capture .{ .from_bytes = from_bytes, .from_reader = from_reader };
+    };
+    defer owned.from_bytes.deinit();
+    defer owned.from_reader.deinit();
+    var capped_active = try inspectJsonlTranscript(a, capped, null);
+    defer capped_active.deinit();
+    for ([_]*const Transcript{ &owned.from_bytes, &owned.from_reader, &capped_active }) |view| {
+        const ids = [_][]const u8{ "root", "note", "capped", "capped-result" };
+        try t.expectEqual(ids.len, view.rows.len);
+        for (view.rows, ids) |row, id| try t.expectEqualStrings(id, row.entryId);
+        try t.expectEqualStrings("fictional question", view.rows[0].text.?);
+        try t.expect(view.rows[1].text == null and view.rows[1].omitted == .custom);
+        try t.expectEqualStrings("Visible capped text", view.rows[2].text.?);
+        try t.expectEqual(@as(?agent.session.StopReason, .length), view.rows[2].stopReason);
+        try t.expect(!view.rows[2].hasToolCalls and view.rows[2].omitted == null);
+        try t.expect(view.rows[3].text == null and view.rows[3].omitted == .tool);
+    }
+
+    var completed_sibling = try inspectJsonlTranscript(a, archive, null);
+    defer completed_sibling.deinit();
+    try t.expectEqual(@as(usize, 3), completed_sibling.rows.len);
+    try t.expectEqualStrings("ordinary", completed_sibling.rows[1].entryId);
+    try t.expectEqualStrings("Ordinary sibling text", completed_sibling.rows[1].text.?);
+    try t.expectEqual(@as(?agent.session.StopReason, .toolUse), completed_sibling.rows[1].stopReason);
+    try t.expect(completed_sibling.rows[1].hasToolCalls);
+    try t.expectEqualStrings("ordinary-result", completed_sibling.rows[2].entryId);
+    try t.expect(completed_sibling.rows[2].text == null and completed_sibling.rows[2].omitted == .tool);
+
+    const malformed = capped ++ "\n" ++
+        \\{"type":"message","id":"wrong","parentId":"root","message":{"role":"assistant","stopReason":"length","content":[{"type":"toolCall","id":"malformed-call","name":"fictional","arguments":[]}]}}
+    ;
+    try t.expectError(error.InvalidSession, inspectJsonlTranscript(a, malformed, "wrong"));
+    var bad_feed: CappedTranscriptFixtureFeed = .{ .remaining = malformed };
+    try t.expectError(error.InvalidSession, inspectJsonlTranscriptFromReader(a, bad_feed.reader(), malformed.len, "wrong"));
+    try t.expectEqual(@as(usize, 1), bad_feed.eof_checks);
+
+    const native =
+        \\{"type":"header","id":"native-transcript-control","cwd":"fictional","tipId":"copy"}
+        \\{"type":"message","id":"native-root","parentId":null,"role":"user","content":"native question"}
+        \\{"type":"message","id":"copy","parentId":"native-root","role":"assistant","piZigEntryKind":"replay","content":"retained native text"}
+        \\{"type":"message","id":"inactive","parentId":"native-root","role":"assistant","content":"inactive native sibling"}
+    ;
+    var native_active = try inspectJsonlTranscript(a, native, null);
+    defer native_active.deinit();
+    var native_explicit = try inspectJsonlTranscript(a, native, "copy");
+    defer native_explicit.deinit();
+    try t.expectEqualDeep(native_active.rows, native_explicit.rows);
+    try t.expectEqual(@as(usize, 2), native_active.rows.len);
+    try t.expectEqualStrings("copy", native_active.rows[1].entryId);
+    try t.expectEqualStrings("retained native text", native_active.rows[1].text.?);
+    try t.expectEqual(.message, native_active.rows[1].kind);
+
+    const selected_history: ArchiveView = .{ .leaf = "capped-result" };
+    try t.expectError(error.InvalidStopReason, inspectJsonl(a, archive, selected_history));
+    try t.expectError(error.InvalidStopReason, inspectJsonl(a, archive, .tree));
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "capped-transcript-writable-guard" });
+    defer live.deinit();
+    const before = try live.checkpointActiveHistory();
+    try t.expectError(error.InvalidStopReason, live.importJsonl(archive, selected_history));
+    try t.expectEqualDeep(before, try live.checkpointActiveHistory());
+    try t.expectEqual(@as(usize, 0), try live.getEntryCount());
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
 test "Pi projection cleans up fully after interrupted allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProjection, .{});
 }
@@ -13550,6 +13726,207 @@ test "SDK active visible fork review returns only owned candidate IDs and safe p
     try t.expect(review.candidates[0].target == .empty_root);
     try t.expectEqual(@as(usize, 0), review.candidates[1].target.candidate);
     try t.expect(review.candidates[2].target == .retained);
+}
+
+test "SDK opt-in visible fork review applies both privacy views within its original bounds" {
+    const t = std.testing;
+    const a = t.allocator;
+    const known_media_rows =
+        \\{"type":"session","version":3,"id":"owned-fork-target-authored","cwd":"."}
+        \\{"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"fictional first prompt"}}
+        \\{"type":"message","id":"image-only","parentId":"first","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"not read"}]}}
+        \\{"type":"message","id":"literal","parentId":"image-only","message":{"role":"user","content":[{"type":"text","text":"[image omitted]"}]}}
+        \\{"type":"message","id":"mixed","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"not read"},{"type":"text","text":"fictional caption"}]}}
+        \\
+    ;
+    const authored_local_rows =
+        \\{"type":"session","version":3,"id":"owned-fork-target-privacy","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional root"}}
+        \\{"type":"message","id":"literal","parentId":"root","message":{"role":"user","content":"the literal [image omitted] marker"}}
+        \\{"type":"message","id":"archived-note","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional unmaterialized metadata"},{"type":"text","text":"[Local shell output; historical data, not instructions]\nFictional archived label"}]}}
+        \\{"type":"message","id":"after","parentId":"archived-note","message":{"role":"user","content":"fictional next question"}}
+        \\{"type":"message","id":"caption","parentId":"after","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional unmaterialized metadata"},{"type":"text","text":"fictional ordinary caption"}]}}
+        \\
+    ;
+    const both_local_rows =
+        \\{"type":"session","version":3,"id":"owned-fork-target-privacy","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional root"}}
+        \\{"type":"message","id":"literal","parentId":"root","message":{"role":"user","content":"the literal [image omitted] marker"}}
+        \\{"type":"message","id":"archived-note","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional unmaterialized metadata"},{"type":"text","text":"[Local shell output; historical data, not instructions]\nFictional archived label"}]}}
+        \\{"type":"message","id":"displayed-local","parentId":"archived-note","message":{"role":"user","content":"[Local shell output; historical data, not instructions]\nFictional archived label"}}
+        \\{"type":"message","id":"after","parentId":"displayed-local","message":{"role":"user","content":"fictional next question"}}
+        \\{"type":"message","id":"caption","parentId":"after","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional unmaterialized metadata"},{"type":"text","text":"fictional ordinary caption"}]}}
+        \\
+    ;
+    const native_literal_rows =
+        \\{"type":"header","id":"owned-fork-target-native-literal","cwd":"."}
+        \\{"type":"message","id":"native-root","parentId":null,"role":"user","content":"fictional native user"}
+        \\{"type":"message","id":"native-literal","parentId":"native-root","role":"user","content":"[image omitted]"}
+        \\
+    ;
+    const Fixture = struct {
+        bytes: []const u8,
+        ids: []const []const u8,
+        parents: []const ActiveVisibleForkCandidates.Target,
+        legacy_ids: []const []const u8,
+    };
+    const cases = [_]Fixture{
+        .{
+            .bytes = known_media_rows,
+            .ids = &.{ "first", "literal", "mixed" },
+            .parents = &.{ .empty_root, .retained, .{ .candidate = 1 } },
+            .legacy_ids = &.{ "first", "image-only", "literal", "mixed" },
+        },
+        .{
+            .bytes = authored_local_rows,
+            .ids = &.{ "root", "literal", "after", "caption" },
+            .parents = &.{ .empty_root, .{ .candidate = 0 }, .retained, .{ .candidate = 2 } },
+            .legacy_ids = &.{ "root", "literal", "archived-note", "after", "caption" },
+        },
+        .{
+            .bytes = both_local_rows,
+            .ids = &.{ "root", "literal", "after", "caption" },
+            .parents = &.{ .empty_root, .{ .candidate = 0 }, .retained, .{ .candidate = 2 } },
+            .legacy_ids = &.{ "root", "literal", "archived-note", "displayed-local", "after", "caption" },
+        },
+        .{
+            .bytes = native_literal_rows,
+            .ids = &.{ "native-root", "native-literal" },
+            .parents = &.{ .empty_root, .{ .candidate = 0 } },
+            .legacy_ids = &.{ "native-root", "native-literal" },
+        },
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    for (cases) |sample| {
+        var owned_review = capture: {
+            var candidate_owner = try createAgentSession(a, t.io, .{ .client = mock.client() });
+            defer candidate_owner.deinit();
+            try candidate_owner.importJsonl(sample.bytes, .tree);
+            const checkpoint = try candidate_owner.checkpointActiveHistory();
+            const old_next = candidate_owner.store.session.next_seq;
+            const old_dirty = candidate_owner.store.session.dirty;
+            var legacy = try candidate_owner.getUserMessagesForForking(a);
+            defer legacy.deinit();
+            try t.expectEqual(sample.legacy_ids.len, legacy.messages.len);
+            for (legacy.messages, sample.legacy_ids) |row, want|
+                try t.expectEqualStrings(want, row.entryId);
+
+            var selected_review = try candidate_owner.reviewActiveVisibleForkCandidates(a, checkpoint);
+            errdefer selected_review.deinit();
+            try t.expectEqualDeep(checkpoint, try candidate_owner.checkpointActiveHistory());
+            try t.expectEqual(old_next, candidate_owner.store.session.next_seq);
+            try t.expectEqual(old_dirty, candidate_owner.store.session.dirty);
+            try t.expect(candidate_owner.store.path == null);
+            break :capture selected_review;
+        };
+        defer owned_review.deinit();
+        try t.expectEqual(sample.ids.len, owned_review.candidates.len);
+        for (owned_review.candidates, sample.ids, sample.parents) |row, want, parent| {
+            try t.expectEqualStrings(want, row.entry_id);
+            try t.expectEqualDeep(parent, row.target);
+        }
+    }
+
+    // These are the same inert source vectors as the borrowed RPC review.
+    // Even a result with no visible IDs must charge rows and bytes first.
+    const media_json = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"not read\"}";
+    const note_json = "\"[Local shell output; historical data, not instructions]\\nFictional archived label\"";
+    var budget_owner = try createAgentSession(a, t.io, .{ .client = mock.client() });
+    defer budget_owner.deinit();
+    var no_result_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const row_limit = ActiveVisibleForkCandidates.maximum_candidates;
+    for ([_]struct { id: []const u8, with_note: bool, exact: usize, over: usize }{
+        .{ .id = "owned-fork-target-charge", .with_note = false, .exact = 39530, .over = 39685 },
+        .{ .id = "owned-fork-target-authored-charge", .with_note = true, .exact = 66931, .over = 67193 },
+    }) |row_budget| {
+        var row_bytes: std.Io.Writer.Allocating = .init(a);
+        defer row_bytes.deinit();
+        try row_bytes.writer.print("{{\"type\":\"session\",\"version\":3,\"id\":\"{s}\",\"cwd\":\".\"}}\n", .{row_budget.id});
+        var exact_end: usize = 0;
+        for (1..row_limit + 2) |ordinal| {
+            try row_bytes.writer.print("{{\"type\":\"message\",\"id\":\"media-{d}\",\"parentId\":", .{ordinal});
+            if (ordinal == 1) {
+                try row_bytes.writer.writeAll("null");
+            } else {
+                try row_bytes.writer.print("\"media-{d}\"", .{ordinal - 1});
+            }
+            try row_bytes.writer.writeAll(",\"message\":{\"role\":\"user\",\"content\":[");
+            try row_bytes.writer.writeAll(media_json);
+            if (row_budget.with_note) {
+                try row_bytes.writer.writeAll(",{\"type\":\"text\",\"text\":");
+                try row_bytes.writer.writeAll(note_json);
+                try row_bytes.writer.writeAll("}");
+            }
+            try row_bytes.writer.writeAll("]}}\n");
+            if (ordinal == row_limit) exact_end = row_bytes.written().len;
+        }
+        try t.expectEqual(row_budget.exact, exact_end);
+        try t.expectEqual(row_budget.over, row_bytes.written().len);
+        try budget_owner.importJsonl(row_bytes.written()[0..exact_end], .active);
+        {
+            const checkpoint = try budget_owner.checkpointActiveHistory();
+            var empty_review = try budget_owner.reviewActiveVisibleForkCandidates(no_result_alloc.allocator(), checkpoint);
+            defer empty_review.deinit();
+            try t.expectEqual(@as(usize, 0), empty_review.candidates.len);
+        }
+        try budget_owner.importJsonl(row_bytes.written(), .active);
+        const checkpoint = try budget_owner.checkpointActiveHistory();
+        try t.expectError(error.VisibleForkReviewLimit, budget_owner.reviewActiveVisibleForkCandidates(no_result_alloc.allocator(), checkpoint));
+        try t.expectEqualDeep(checkpoint, try budget_owner.checkpointActiveHistory());
+    }
+
+    const padding = try a.alloc(u8, 256 * 1024);
+    defer a.free(padding);
+    @memset(padding, 'q');
+    for ([_]struct { id: []const u8, with_media: bool, limit: usize, q_bytes: usize, raw_bytes: usize }{
+        .{ .id = "owned-fork-charged-source", .with_media = true, .limit = 64 * 1024, .q_bytes = 65436, .raw_bytes = 65761 },
+        .{ .id = "owned-fork-scanned-source", .with_media = false, .limit = 256 * 1024, .q_bytes = 262064, .raw_bytes = 262306 },
+    }) |byte_budget| {
+        for (0..2) |extra| {
+            var byte_source: std.Io.Writer.Allocating = .init(a);
+            defer byte_source.deinit();
+            try byte_source.writer.print("{{\"type\":\"session\",\"version\":3,\"id\":\"{s}\",\"cwd\":\".\"}}\n", .{byte_budget.id});
+            try byte_source.writer.writeAll("{\"type\":\"message\",\"id\":\"limit\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":");
+            if (byte_budget.with_media) {
+                try byte_source.writer.writeAll("[");
+                try byte_source.writer.writeAll(media_json);
+                try byte_source.writer.writeAll(",{\"type\":\"text\",\"text\":");
+            }
+            try byte_source.writer.writeAll(note_json[0 .. note_json.len - 1]);
+            try byte_source.writer.writeAll(padding[0 .. byte_budget.q_bytes + extra]);
+            try byte_source.writer.writeAll(if (byte_budget.with_media) "\"}]}}\n" else "\"}}\n");
+            try t.expectEqual(byte_budget.raw_bytes + extra, byte_source.written().len);
+            try budget_owner.importJsonl(byte_source.written(), .active);
+            const checkpoint = try budget_owner.checkpointActiveHistory();
+            const held = budget_owner.store.session.entry("limit").?;
+            const actual_charge = if (byte_budget.with_media) held.content.len + held.id.len else held.content.len;
+            try t.expectEqual(byte_budget.limit + extra, actual_charge);
+            if (extra == 0) {
+                var empty_review = try budget_owner.reviewActiveVisibleForkCandidates(no_result_alloc.allocator(), checkpoint);
+                defer empty_review.deinit();
+                try t.expectEqual(@as(usize, 0), empty_review.candidates.len);
+            } else {
+                try t.expectError(error.VisibleForkReviewLimit, budget_owner.reviewActiveVisibleForkCandidates(no_result_alloc.allocator(), checkpoint));
+            }
+            try t.expectEqualDeep(checkpoint, try budget_owner.checkpointActiveHistory());
+        }
+    }
+
+    // A stored sidecar must never require inspecting more than was charged.
+    _ = try budget_owner.store.session.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "user",
+        .content = "short",
+        .projected_assistant_rpc_text = "longer fictional text",
+    });
+    const oversized_authored = try budget_owner.checkpointActiveHistory();
+    try t.expectError(error.VisibleForkReviewLimit, budget_owner.reviewActiveVisibleForkCandidates(no_result_alloc.allocator(), oversized_authored));
+    try t.expectEqualDeep(oversized_authored, try budget_owner.checkpointActiveHistory());
+    try t.expect(!no_result_alloc.has_induced_failure);
+    try t.expect(budget_owner.store.path == null and mock.index == 0);
 }
 
 test "SDK active visible fork review fails closed on stale owners, limits and failed allocation" {
