@@ -197,6 +197,13 @@ fn parseCollapseChangelog(value: Value) ?bool {
     return if (value == .bool) value.bool else null;
 }
 
+const TranscriptScrollbar = @import("../tui/picker.zig").Scrollbar;
+
+fn parseFullscreenScrollbar(value: Value) ?TranscriptScrollbar {
+    if (value != .string) return null;
+    return std.meta.stringToEnum(TranscriptScrollbar, value.string);
+}
+
 const PaletteDepthPreference = enum {
     automatic,
     indexed,
@@ -236,6 +243,7 @@ pub const LocalPresentation = struct {
     mermaid: Mermaid = .off,
     // A staged malformed hint holds the previous committed padding.
     output_pad: ?bool = false,
+    output_pad_omitted: bool = true,
     autocomplete_max_visible: usize = default_autocomplete_limit,
     // Malformed present padding retains the last committed editor inset.
     editor_padding_x: ?usize = 0,
@@ -247,6 +255,8 @@ pub const LocalPresentation = struct {
     collapse_changelog: ?bool = default_collapse_changelog,
     // A malformed present setting holds the last good owner depth.
     palette_depth: ?PaletteDepthPreference = .automatic,
+    // Malformed owner input keeps the last committed scrollbar.
+    transcript_scrollbar: ?TranscriptScrollbar = .auto,
 
     pub fn ownerPaletteReloadAllowed(s: *const Settings, color_output: bool, local_fullscreen: bool, has_owner: bool) bool {
         return color_output and local_fullscreen and has_owner and s.project_palette_depth == null;
@@ -259,6 +269,7 @@ pub const LocalPresentation = struct {
             .clear_on_shrink = s.terminal_clear_on_shrink,
             .mermaid = if (s.markdown_mermaid_final) .final else if (s.markdown_mermaid_streaming) .streaming else .off,
             .output_pad = s.output_pad,
+            .output_pad_omitted = !s.output_pad_explicit,
             .autocomplete_max_visible = s.autocomplete_max_visible,
             .code_block_indent = s.markdown_code_indent,
             .editor_padding_x = s.editor_padding_x,
@@ -266,6 +277,7 @@ pub const LocalPresentation = struct {
             .terminal_progress = s.terminal_progress,
             .collapse_changelog = s.collapse_changelog,
             .palette_depth = PaletteDepthPreference.fromSetting(s.true_color),
+            .transcript_scrollbar = s.transcript_scrollbar,
         };
     }
 
@@ -312,16 +324,32 @@ pub const LocalPresentation = struct {
         return self.collapse_changelog orelse startup;
     }
 
+    pub fn transcriptScrollbar(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) TranscriptScrollbar {
+        if (!owned_local_fullscreen) return startup.transcript_scrollbar;
+        return startup.project_transcript_scrollbar orelse (self.transcript_scrollbar orelse startup.transcript_scrollbar);
+    }
+
     pub fn composerHardwareCursor(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) bool {
         if (!owned_local_fullscreen) return startup.show_hardware_cursor;
         return startup.project_show_hardware_cursor orelse (self.show_hardware_cursor orelse startup.show_hardware_cursor);
     }
 
+    pub fn collectedAssistantOutputPad(self: LocalPresentation, startup: *const Settings, owned_collected: bool, fallback: bool) bool {
+        if (!owned_collected) return fallback;
+        if (startup.project_output_pad) |explicit| return explicit;
+        // Match the default one cell only here; the separate report policy stays opt-in.
+        return self.output_pad_omitted or (self.output_pad orelse false);
+    }
+
     fn merged(self: LocalPresentation, obj: std.json.ObjectMap) !LocalPresentation {
         var out = self;
+        if (obj.get("fullscreenScrollbar")) |value| out.transcript_scrollbar = parseFullscreenScrollbar(value);
         if (obj.get("collapseChangelog")) |value| out.collapse_changelog = parseCollapseChangelog(value);
         if (obj.get("showHardwareCursor")) |value| out.show_hardware_cursor = if (value == .bool) value.bool else null;
-        if (obj.get("outputPad")) |value| out.output_pad = parseOutputPad(value);
+        if (obj.get("outputPad")) |value| {
+            out.output_pad = parseOutputPad(value);
+            out.output_pad_omitted = false;
+        }
         if (obj.get("editorPaddingX")) |value| out.editor_padding_x = parseEditorPadding(value);
         if (obj.get("fullscreenExitOutput")) |value| {
             out.fullscreen_exit_output = if (value == .string)
@@ -366,6 +394,7 @@ pub const LocalPresentation = struct {
 
     pub fn commit(self: *LocalPresentation, staged: LocalPresentation) void {
         const last_good_pad = self.output_pad orelse false;
+        const last_good_pad_omitted = self.output_pad_omitted;
         const last_good_cursor = self.show_hardware_cursor orelse true;
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
         const last_good_editor_padding = self.editor_padding_x orelse 0;
@@ -373,9 +402,14 @@ pub const LocalPresentation = struct {
         const last_good_progress = self.terminal_progress orelse default_terminal_progress;
         const last_good_changelog = self.collapse_changelog orelse default_collapse_changelog;
         const last_good_depth = self.palette_depth orelse .automatic;
+        const last_good_scrollbar = self.transcript_scrollbar orelse .auto;
         self.* = staged;
+        if (self.transcript_scrollbar == null) self.transcript_scrollbar = last_good_scrollbar;
         if (self.palette_depth == null) self.palette_depth = last_good_depth;
-        if (self.output_pad == null) self.output_pad = last_good_pad;
+        if (self.output_pad == null) {
+            self.output_pad = last_good_pad;
+            self.output_pad_omitted = last_good_pad_omitted;
+        }
         if (self.code_block_indent == null) self.code_block_indent = last_good_indent;
         if (self.editor_padding_x == null) self.editor_padding_x = last_good_editor_padding;
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
@@ -558,12 +592,14 @@ pub const Settings = struct {
     markdown_mermaid_final: bool = false,
     markdown_mermaid_streaming: bool = false,
     output_pad: bool = false,
+    output_pad_explicit: bool = false,
     // Preserve a valid startup project override, including an explicit zero.
     project_output_pad: ?bool = null,
     quiet_startup: QuietStartup = .full,
     tui_mode: @import("../tui/theme.zig").Mode = .regular,
     fullscreen_exit_output: FullscreenExitOutput = .unchanged,
     transcript_scrollbar: @import("../tui/picker.zig").Scrollbar = .auto,
+    project_transcript_scrollbar: ?TranscriptScrollbar = null,
     transcript_wheel: ?@import("../tui/wheel.zig").Preference = null,
     draft_copy_on_select: bool = false,
     terminal_clear_on_shrink: ?bool = null,
@@ -725,8 +761,9 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         s.markdown_mermaid_streaming = presentation.mermaid == .streaming;
     }
     if (obj.get("fullscreenScrollbar")) |visibility| {
-        if (visibility != .string) return error.InvalidFullscreenScrollbar;
-        s.transcript_scrollbar = std.meta.stringToEnum(@TypeOf(s.transcript_scrollbar), visibility.string) orelse return error.InvalidFullscreenScrollbar;
+        const scrollbar = parseFullscreenScrollbar(visibility) orelse return error.InvalidFullscreenScrollbar;
+        s.transcript_scrollbar = scrollbar;
+        if (!profile_deadline) s.project_transcript_scrollbar = scrollbar;
     }
     if (profile_deadline) {
         // Capturing terminal mouse reports and erase-to-end controls belong
@@ -799,6 +836,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     if (obj.get("outputPad")) |v| {
         if (parseOutputPad(v)) |padding| {
             s.output_pad = padding;
+            s.output_pad_explicit = true;
             if (!profile_deadline) s.project_output_pad = padding;
         }
     }
@@ -2182,6 +2220,57 @@ test "fullscreen scrollbar accepts only the three configured modes" {
     try t.expectError(error.InvalidFullscreenScrollbar, layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"never\"}"));
     try layer(t.allocator, &s, "{\"fullscreenScrollbar\":\"hidden\"}");
     try t.expectEqual(@as(@TypeOf(s.transcript_scrollbar), .hidden), s.transcript_scrollbar);
+}
+
+test "owner transcript scrollbar reload keeps the last good mode and project precedence" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const profile = "{\"fullscreenScrollbar\":\"hidden\"}";
+    var startup = try parse(a, profile);
+    defer startup.deinit(a);
+    var trusted = try parse(a, profile);
+    defer trusted.deinit(a);
+    try layerScoped(a, &trusted, "{\"fullscreenScrollbar\":\"auto\"}", false);
+    try t.expectEqual(@as(?TranscriptScrollbar, null), startup.project_transcript_scrollbar);
+    try t.expectEqual(@as(?TranscriptScrollbar, .auto), trusted.project_transcript_scrollbar);
+
+    var owner = LocalPresentation.fromStartup(startup);
+    try t.expectEqual(TranscriptScrollbar.hidden, owner.transcriptScrollbar(&startup, true));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const name = "settings.json";
+    const absent_file = try LocalPresentation.stage(a, io, home);
+    try t.expectEqual(@as(?TranscriptScrollbar, .auto), absent_file.transcript_scrollbar);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"fullscreenScrollbar\":\"always\"}" });
+    const pending = try LocalPresentation.stage(a, io, home);
+    try t.expectEqual(@as(?TranscriptScrollbar, .always), pending.transcript_scrollbar);
+    try t.expectEqual(TranscriptScrollbar.hidden, owner.transcriptScrollbar(&startup, true));
+    owner.commit(pending);
+    try t.expectEqual(TranscriptScrollbar.always, owner.transcriptScrollbar(&startup, true));
+    try t.expectEqual(TranscriptScrollbar.hidden, owner.transcriptScrollbar(&startup, false));
+    try t.expectEqual(TranscriptScrollbar.auto, owner.transcriptScrollbar(&trusted, true));
+    try t.expectEqual(TranscriptScrollbar.auto, owner.transcriptScrollbar(&trusted, false));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"fullscreenScrollbar\":\"never\"}" });
+    const malformed = try LocalPresentation.stage(a, io, home);
+    try t.expectEqual(@as(?TranscriptScrollbar, null), malformed.transcript_scrollbar);
+    owner.commit(malformed);
+    try t.expectEqual(TranscriptScrollbar.always, owner.transcriptScrollbar(&startup, true));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = profile });
+    owner.commit(try LocalPresentation.stage(a, io, home));
+    try t.expectEqual(TranscriptScrollbar.hidden, owner.transcriptScrollbar(&startup, true));
+    try t.expectEqual(TranscriptScrollbar.auto, owner.transcriptScrollbar(&trusted, true));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
+    owner.commit(try LocalPresentation.stage(a, io, home));
+    try t.expectEqual(TranscriptScrollbar.auto, owner.transcriptScrollbar(&startup, true));
+    try t.expectEqual(TranscriptScrollbar.hidden, owner.transcriptScrollbar(&startup, false));
 }
 
 test "provider transport preference layers only from the user profile and refuses unsupported modes" {

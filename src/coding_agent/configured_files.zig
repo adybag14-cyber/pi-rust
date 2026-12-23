@@ -313,6 +313,12 @@ fn readConfiguredWithPromptBoundary(gpa: Allocator, io: Io, dir: Io.Dir, name: [
     return bytes;
 }
 
+/// A leaf already selected in an explicit palette directory.
+pub fn readHeldExplicitPalette(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) ![]u8 {
+    try validateOrdinaryResourceLeaf(name);
+    return (try readConfiguredWithPromptBoundary(gpa, io, dir, name, Kind.theme.fileLimit(), false, true)).?;
+}
+
 const Collector = struct {
     gpa: Allocator,
     io: Io,

@@ -81,11 +81,20 @@ pub const Drive = struct {
                 const software_caret = "\x1b7\x1b[7m \x1b[27m\x1b8";
                 break :blk if (windows)
                     std.mem.indexOfScalar(u8, view, '>') != null
-                else
-                    std.mem.endsWith(u8, view, "> ") or
-                        std.mem.endsWith(u8, view, "> \x1b[0m") or
-                        std.mem.endsWith(u8, view, "> " ++ software_caret) or
-                        std.mem.endsWith(u8, view, "> \x1b[0m" ++ software_caret);
+                else posix: {
+                    if (std.mem.endsWith(u8, view, "> " ++ software_caret) or
+                        std.mem.endsWith(u8, view, "> \x1b[0m" ++ software_caret))
+                        break :posix true;
+
+                    // The owned software composer hides the real cursor before
+                    // its bare prompt and restores it when it leaves. A read
+                    // can stop between this prompt and the complete caret.
+                    const hidden = std.mem.lastIndexOf(u8, view, "\x1b[?25l");
+                    const shown = std.mem.lastIndexOf(u8, view, "\x1b[?25h");
+                    const software = if (hidden) |at| shown == null or at > shown.? else false;
+                    break :posix !software and (std.mem.endsWith(u8, view, "> ") or
+                        std.mem.endsWith(u8, view, "> \x1b[0m"));
+                };
             },
             .saw => |pattern| std.mem.indexOf(u8, view, pattern) != null,
         };
@@ -171,4 +180,55 @@ test "POSIX drive waits for a complete fresh composer even when tested on Window
     try testing.expect((try later.next(io, plain ++ clear ++ "> " ++ caret, true, false)) == null);
     try testing.expect((try later.next(io, plain ++ colored[0 .. colored.len - 1], true, false)) == null);
     try testing.expectEqualStrings("B", (try later.next(io, plain ++ colored, true, false)).?);
+}
+
+test "POSIX driving waits through a fragmented known software caret" {
+    const testing = std.testing;
+    const io = testing.io;
+    const status = "\x1b[?2004h\x1b[?1049h\x1b[Hpi (pi-zig)\r\nmock / mock  |  0 session entries\r\n";
+    const hide = "\x1b[?25l";
+    const show = "\x1b[?25h";
+    const redraw = "\r\x1b[2K";
+    const soft = "\x1b7\x1b[7m \x1b[27m\x1b8";
+    const color = "\x1b[38;2;170;187;204m";
+    const reset = "\x1b[0m";
+    const opts: Options = .{ .keys = "send one owned stage" };
+
+    var d = try Drive.init(io, opts);
+    try testing.expect((try d.next(io, status ++ hide ++ "> ", true, false)) == null);
+    for ([_][]const u8{
+        status ++ hide ++ "> " ++ redraw ++ "> ",
+        status ++ show ++ hide ++ redraw ++ "  " ++ color ++ "> " ++ reset,
+    }) |prefix| {
+        d = try Drive.init(io, opts);
+        for (0..soft.len) |end| {
+            const partial = try std.mem.concat(testing.allocator, u8, &.{ prefix, soft[0..end] });
+            defer testing.allocator.free(partial);
+            try testing.expect((try d.next(io, partial, true, false)) == null);
+            try testing.expect(!d.started);
+        }
+        const complete = try std.mem.concat(testing.allocator, u8, &.{ prefix, soft });
+        defer testing.allocator.free(complete);
+        try testing.expectEqualStrings("send one owned stage", (try d.next(io, complete, true, false)).?);
+    }
+
+    for ([_][]const u8{
+        status ++ "> ",
+        status ++ color ++ "> " ++ reset,
+        status ++ hide ++ show ++ "> ",
+        status ++ hide ++ show ++ redraw ++ color ++ "> " ++ reset,
+    }) |complete| {
+        d = try Drive.init(io, opts);
+        try testing.expectEqualStrings("send one owned stage", (try d.next(io, complete, true, false)).?);
+    }
+
+    var later = try Drive.init(io, .{ .stages = &.{
+        .{ .keys = "A" },
+        .{ .wait_for = .prompt, .keys = "B" },
+    } });
+    const old_capture = status ++ hide ++ redraw ++ "> " ++ soft;
+    try testing.expectEqualStrings("A", (try later.next(io, old_capture, true, false)).?);
+    try later.written(io, 1, old_capture.len);
+    try testing.expect((try later.next(io, old_capture ++ redraw ++ "> ", true, false)) == null);
+    try testing.expectEqualStrings("B", (try later.next(io, old_capture ++ status ++ redraw ++ "> ", true, false)).?);
 }

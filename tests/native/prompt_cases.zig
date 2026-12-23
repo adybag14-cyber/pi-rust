@@ -4,12 +4,15 @@ const Case = @import("case.zig");
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 pub const cases = .{
+    .{ "test_explicit_stateless_collected_print_with_no_input_is_a_noop", emptyExplicitPrint },
     .{ "test_no_session_remains_memory_only", memoryOnly },
+    .{ "test_explicit_stateless_print_omits_one_empty_text_attachment", emptyPrintTextAttachment },
     .{ "test_invalid_sessions_never_become_empty_overwrites", invalidSessions },
     .{ "test_export_import_pi_v3_is_offline_and_preserves_source", archive },
     .{ "test_disabled_tools_cannot_mutate_files_and_retain_error_metadata", disabledTools },
     .{ "test_compact_json_delta_times_match_final_usage_without_rebilling", deltaAccounting },
     .{ "test_prompt_sequence_combines_first_input_and_keeps_one_history", firstInput },
+    .{ "test_collected_verbose_prompt_sequence_never_prints_partial_answers", verboseCollectedSequence },
     .{ "test_bundled_prompt_sequence_fixture_is_self_contained", bundled },
     .{ "test_prompt_sequence_streams_both_event_formats", sequenceEvents },
     .{ "test_prompt_sequence_preflights_all_inputs_offline_without_tool_grants", preflight },
@@ -42,11 +45,82 @@ fn findText(ctx: *Case, records: []const Case.Json, key: []const u8) ![]const []
     return out;
 }
 
+fn emptyExplicitPrint(ctx: *Case) !void {
+    try ctx.answers(&.{});
+    for ([_][]const u8{ "--print", "-p" }) |flag| {
+        const out = try ctx.pi(&.{ flag, "--no-session", "--no-tools" }, .{});
+        try std.testing.expectEqualStrings("", out.stdout);
+        try std.testing.expectEqualStrings("", out.stderr);
+    }
+
+    const refusals = [_]struct { argv: []const []const u8, input: []const u8 = "" }{
+        .{ .argv = &.{ "--print", "--no-session", "--no-tools", "" } },
+        .{ .argv = &.{ "--print", "--no-session", "--no-tools", " \t" } },
+        .{ .argv = &.{ "--print", "--no-session", "--no-tools" }, .input = " \t\n" },
+        .{ .argv = &.{ "--no-session", "--no-tools" } },
+        .{ .argv = &.{ "--print", "--no-session", "--no-tools", "--verbose" } },
+        .{ .argv = &.{ "--print", "--no-session", "--no-tools", "--mode", "json" } },
+    };
+    for (refusals) |item| {
+        const out = try ctx.pi(item.argv, .{ .input = item.input, .success = false });
+        try std.testing.expectEqualStrings("", out.stdout);
+        try Case.contains(out.stderr, "pi: ExpectedPrompt");
+    }
+
+    try ctx.answers(&.{"Fictional final answer"});
+    const ordinary = try ctx.pi(&.{ "--print", "--no-session", "--no-tools", "Fictional question" }, .{});
+    try std.testing.expectEqualStrings("Fictional final answer\n", ordinary.stdout);
+    try std.testing.expectEqualStrings("", ordinary.stderr);
+    try std.testing.expect(!(try ctx.exists("sessions")));
+}
+
 fn memoryOnly(ctx: *Case) !void {
     _ = try ctx.pi(&.{ "--interactive", "--no-session" }, .{ .input = "first\n/clone\n/fork\nsecond\n/new\nthird\n/quit\n" });
     var walk = try ctx.dir.walk(ctx.a);
     defer walk.deinit();
     while (try walk.next(ctx.io)) |entry| try std.testing.expect(!std.mem.endsWith(u8, entry.basename, ".jsonl"));
+}
+
+fn emptyPrintTextAttachment(ctx: *Case) !void {
+    const name = "empty-print-attachment.txt";
+    const base = [_][]const u8{ "--print", "--no-session", "--no-tools", "@" ++ name };
+    const with_question = base ++ [_][]const u8{"Fictional literal question"};
+    try ctx.write(name, "");
+    try ctx.answers(&.{});
+    const empty = try ctx.pi(&base, .{});
+    try std.testing.expectEqualStrings("", empty.stdout);
+    try std.testing.expectEqualStrings("", empty.stderr);
+
+    try ctx.answersValue(.{.{
+        .content = "One fictional answer.",
+        .expect = .{ .last_contains = "Fictional literal question", .message_count = @as(usize, 2), .tools = [0][]const u8{} },
+    }});
+    const ordinary = try ctx.pi(&with_question, .{});
+    try std.testing.expectEqualStrings("One fictional answer.\n", ordinary.stdout);
+    try std.testing.expectEqualStrings("", ordinary.stderr);
+
+    // The fictional mock can distinguish the exact old attachment label
+    // from an unchanged literal question. Explicit blanks keep that old path.
+    try ctx.answersValue(.{.{
+        .content = "Legacy attachment label.",
+        .expect = .{ .last_contains = "File " ++ name ++ ":" },
+    }});
+    const omitted = try ctx.pi(&with_question, .{ .success = false });
+    try std.testing.expectEqualStrings("", omitted.stdout);
+    try Case.contains(omitted.stderr, "MockMessageMismatch");
+    const explicit_blank = try ctx.pi(&(base ++ [_][]const u8{""}), .{});
+    try std.testing.expectEqualStrings("Legacy attachment label.\n", explicit_blank.stdout);
+    try std.testing.expectEqualStrings("", try ctx.read(name));
+
+    try ctx.write(name, "Fictional nonempty attachment.");
+    try ctx.answersValue(.{.{
+        .content = "Ordinary attachment kept.",
+        .expect = .{ .last_contains = "File " ++ name ++ ":\nFictional nonempty attachment." },
+    }});
+    const nonempty = try ctx.pi(&with_question, .{});
+    try std.testing.expectEqualStrings("Ordinary attachment kept.\n", nonempty.stdout);
+    try std.testing.expectEqualStrings("Fictional nonempty attachment.", try ctx.read(name));
+    try std.testing.expect(!(try ctx.exists("sessions")));
 }
 
 fn invalidSessions(ctx: *Case) !void {
@@ -160,6 +234,38 @@ fn firstInput(ctx: *Case) !void {
     try std.testing.expectEqualStrings("done", trim((try ctx.pi(&.{ "--session", path, "--no-tools", "-p", "check" }, .{})).stdout));
     try ctx.write("answers.json", "[{\"content\":\"joined\",\"expect\":{\"last_contains\":\"first follow up\"}}]");
     try std.testing.expectEqualStrings("joined", trim((try ctx.pi(&.{ "--no-session", "-p", "first", "follow up" }, .{})).stdout));
+}
+
+fn verboseCollectedSequence(ctx: *Case) !void {
+    const options = [_][]const u8{ "--prompt-sequence", "--verbose", "--retries", "0" };
+    try ctx.write("answers.json",
+        \\[{"content":"Fictional first reply.","expect":{"last_contains":"first fictional input","roles":["system","user"],"tools":[],"streaming":false}},
+        \\{"content":"Fictional final reply.","expect":{"last_contains":"second fictional input","roles":["system","user","assistant","user"],"tools":[],"streaming":false}}]
+    );
+    const successful = try ctx.pi(&(options ++ [_][]const u8{ "--no-session", "first fictional input", "second fictional input" }), .{});
+    try std.testing.expectEqualStrings("Fictional final reply.\n", successful.stdout);
+    try std.testing.expectEqualStrings("", successful.stderr);
+    try std.testing.expect(!(try ctx.exists("sessions")));
+
+    try ctx.write("answers.json",
+        \\[{"content":"Fictional durable reply.","expect":{"last_contains":"first fictional input","roles":["system","user"],"tools":[],"streaming":false}},
+        \\{"failure":"interrupted","expect":{"last_contains":"second fictional input","roles":["system","user","assistant","user"],"tools":[],"streaming":false}},
+        \\{"content":"Fictional forbidden third reply."}]
+    );
+    const interrupted_run = try ctx.pi(&(options ++ [_][]const u8{ "first fictional input", "second fictional input", "third fictional input" }), .{ .success = false });
+    try Case.contains(interrupted_run.stderr, "pi: IncompleteStream");
+    try std.testing.expectEqualStrings("", interrupted_run.stdout);
+
+    const records = try rows(ctx, try singleSession(ctx));
+    try std.testing.expectEqual(@as(usize, 3), records.len);
+    try std.testing.expectEqualStrings("header", try Case.text(records[0], "type"));
+    try std.testing.expectEqualStrings("user", try Case.text(records[1], "role"));
+    try std.testing.expectEqualStrings("first fictional input", try Case.text(records[1], "content"));
+    try std.testing.expect((try Case.field(records[1], "parentId")) == .null);
+    try std.testing.expectEqualStrings("assistant", try Case.text(records[2], "role"));
+    try std.testing.expectEqualStrings("Fictional durable reply.", try Case.text(records[2], "content"));
+    try std.testing.expectEqualStrings(try Case.text(records[1], "id"), try Case.text(records[2], "parentId"));
+    try std.testing.expectEqualStrings(try Case.text(records[2], "id"), try Case.text(records[0], "tipId"));
 }
 
 fn bundled(ctx: *Case) !void {

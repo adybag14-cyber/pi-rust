@@ -231,6 +231,21 @@ fn forkMessagePresentation(sess: *const session.Session, rows: []session.Session
     return rows[0..kept];
 }
 
+// Only the existing RPC response may use this dependent, already-owned view.
+// Prepare before the old fork replaces the selected archive; the Store still
+// validates the same anchor and copies/commits the old branch itself.
+fn ownedForkReplyText(arena: Allocator, sess: *const session.Session, id: []const u8) !?[]const u8 {
+    const entry = sess.entry(id) orelse return null;
+    if (!entry.canForkBefore()) return null;
+    const authored = entry.projected_assistant_rpc_text orelse return null;
+    if (authored.len > entry.content.len) return null;
+    var row = [_]session.Session.ForkMessage{.{ .entryId = entry.id, .text = entry.content }};
+    const presented = try forkMessagePresentation(sess, &row, false);
+    const text = if (presented.len == 0) "" else presented[0].text;
+    if (eq(text, entry.content)) return null;
+    return try arena.dupe(u8, text);
+}
+
 const VisibleForkRowStorage = [visible_fork_max_rows]*const session.SessionEntry;
 const VisibleForkSink = union(enum) {
     messages: struct { arena: Allocator, rows: *std.ArrayList(session.Session.ForkMessage) },
@@ -1877,7 +1892,9 @@ pub const Server = struct {
                         if (eq(message.entryId, id)) break;
                     } else return error.ForkCandidateNotVisible;
                 }
-                break :blk try self.store.forkBefore(io, arena, id);
+                const authored = try ownedForkReplyText(arena, &self.store.session, id);
+                const draft = try self.store.forkBefore(io, arena, id);
+                break :blk authored orelse draft;
             },
         };
         self.entry_page_generation +|= 1;
