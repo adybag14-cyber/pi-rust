@@ -642,18 +642,7 @@ fn start(init: std.process.Init) !void {
     });
     defer store.deinit();
     const sess = &store.session;
-    if (titled_saved_source) |picked| {
-        const titled_save_path = store.path orelse return error.SessionChanged;
-        if (sess.foreign_source) return error.SessionChanged;
-        if (picked.native) {
-            if (!store.exists or !std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, sess.id, picked.id))
-                return error.SessionChanged;
-        } else {
-            const titled_parent_path = sess.parent_session orelse return error.SessionChanged;
-            if (store.exists or std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, titled_parent_path, picked.path))
-                return error.SessionChanged;
-        }
-    }
+    if (titled_saved_source) |picked| try verifyTitledSavedSource(&store, picked);
 
     if (cli.export_path) |ep|
         try coding.export_html.checkPrintSessionDestination(gpa, io, &store, opened_export_input, ep);
@@ -1756,6 +1745,20 @@ fn resolveTitledSavedSource(gpa: std.mem.Allocator, arena: std.mem.Allocator, io
     };
 }
 
+fn verifyTitledSavedSource(store: *const agent.session.Store, picked: TitledSavedSource) !void {
+    const sess = &store.session;
+    const titled_save_path = store.path orelse return error.SessionChanged;
+    if (sess.foreign_source) return error.SessionChanged;
+    if (picked.native) {
+        if (!store.exists or !std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, sess.id, picked.id))
+            return error.SessionChanged;
+    } else {
+        const titled_parent_path = sess.parent_session orelse return error.SessionChanged;
+        if (store.exists or std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, titled_parent_path, picked.path))
+            return error.SessionChanged;
+    }
+}
+
 const LineResumeChoice = union(enum) {
     row: usize,
     ambiguous,
@@ -1897,6 +1900,98 @@ test "alias launch admits only an explicit foreground canonical Responses grant"
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, true, null, false));
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.openai, true, false, null, true));
     try t.expectError(error.ModelAliasRequiresCanonicalResponses, checkAliasNativeRoute(.mock, true, false, null, false));
+}
+
+test "titled bare session rejects native and Pi swaps after catalogue selection" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const project = "fictional-title-project";
+    const key = "owned-title-id";
+    const chosen_file = "chosen-title.jsonl";
+    const neighbor_file = "neighbor-title.jsonl";
+    const chosen_path = try std.fs.path.join(gpa, &.{ directory, chosen_file });
+    defer gpa.free(chosen_path);
+
+    const native =
+        \\{"type":"header","id":"owned-title-id","cwd":"fictional-title-project","name":"Fictional title","tipId":"native-row"}
+        \\{"type":"message","id":"native-row","parentId":null,"role":"user","content":"fictional native text"}
+        \\
+    ;
+    const pi_archive =
+        \\{"type":"session","version":3,"id":"owned-title-id","cwd":"fictional-title-project"}
+        \\{"type":"message","id":"pi-row","parentId":null,"message":{"role":"user","content":"fictional Pi text"}}
+        \\
+    ;
+    const neighbor =
+        \\{"type":"header","id":"neighbor-title-id","cwd":"fictional-title-project","name":"Keep this title"}
+        \\
+    ;
+    const Fixture = struct {
+        fn put(io_arg: Io, dir_arg: Io.Dir, file_name: []const u8, bytes: []const u8) !void {
+            const file = try dir_arg.createFile(io_arg, file_name, .{});
+            defer file.close(io_arg);
+            try file.writeStreamingAll(io_arg, bytes);
+        }
+    };
+    try Fixture.put(io, tmp.dir, neighbor_file, neighbor);
+
+    for ([_]struct { catalogued: []const u8, replacement: []const u8, native_header: bool }{
+        .{ .catalogued = native, .replacement = pi_archive, .native_header = true },
+        .{ .catalogued = pi_archive, .replacement = native, .native_header = false },
+    }) |fixture_case| {
+        try Fixture.put(io, tmp.dir, chosen_file, fixture_case.catalogued);
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const picked = try resolveTitledSavedSource(gpa, scratch.allocator(), io, directory, project, key);
+        try t.expectEqualStrings(chosen_path, picked.path);
+        try t.expectEqualStrings(key, picked.id);
+        try t.expectEqual(fixture_case.native_header, picked.native);
+
+        try tmp.dir.deleteFile(io, chosen_file);
+        try Fixture.put(io, tmp.dir, chosen_file, fixture_case.replacement);
+        var adopted = try agent.session.Store.open(gpa, io, project, directory, .{
+            .source = picked.path,
+            .require_existing = true,
+            .project_only = true,
+            .expected_source_id = picked.id,
+            .defer_generated_title_only = true,
+        });
+        defer adopted.deinit();
+        try t.expectEqual(!fixture_case.native_header, adopted.exists);
+        if (picked.native) {
+            try t.expectEqualStrings(chosen_path, adopted.session.parent_session.?);
+            try t.expect(!std.mem.eql(u8, chosen_path, adopted.path.?));
+        } else {
+            try t.expectEqualStrings(chosen_path, adopted.path.?);
+            try t.expectEqualStrings(key, adopted.session.id);
+        }
+        try t.expectError(error.SessionChanged, verifyTitledSavedSource(&adopted, picked));
+
+        const still_selected = try tmp.dir.readFileAlloc(io, chosen_file, gpa, .limited(4096));
+        defer gpa.free(still_selected);
+        try t.expectEqualStrings(fixture_case.replacement, still_selected);
+        const still_neighbor = try tmp.dir.readFileAlloc(io, neighbor_file, gpa, .limited(4096));
+        defer gpa.free(still_neighbor);
+        try t.expectEqualStrings(neighbor, still_neighbor);
+        {
+            const listing = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+            defer listing.close(io);
+            var names = listing.iterate();
+            var count: usize = 0;
+            while (try names.next(io)) |entry| {
+                try t.expect(entry.kind == .file);
+                try t.expect(std.mem.eql(u8, entry.name, chosen_file) or std.mem.eql(u8, entry.name, neighbor_file));
+                count += 1;
+            }
+            try t.expectEqual(@as(usize, 2), count);
+        }
+        try tmp.dir.deleteFile(io, chosen_file);
+    }
 }
 
 test "plain resume prefers a unique exact ID without changing numeric or ambiguous selection" {
