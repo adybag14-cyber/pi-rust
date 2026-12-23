@@ -14,6 +14,7 @@ pub const cases = .{
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
+    .{ "test_posix_owned_manual_compaction_reports_redacted_settled_status", manualCompactionProgramStatus },
     .{ "test_picker_reports_only_opted_in_redacted_question_and_permission_states", pickerProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
@@ -113,6 +114,7 @@ pub const cases = .{
     .{ "test_fullscreen_direct_tree_filters_toggle_back_to_default_without_selecting", directTreeFilterToggles },
     .{ "test_fullscreen_direct_tree_filters_replace_bindings_and_disable_cleanly", directTreeFilterBindings },
     .{ "test_posix_tree_default_and_user_toggles_preserve_query_and_focus", treeDefaultAndUserToggles },
+    .{ "test_posix_owned_tree_query_restores_focus_without_selecting_or_copying", ownedTreeQueryRestoresFocus },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
     .{ "test_fullscreen_tree_branch_chords_follow_only_the_bound_actions", treeBranchChords },
     .{ "test_posix_owned_tree_branch_keys_fold_and_unfold_live_filtered_rows", treeScopedProjectionFolds },
@@ -1674,6 +1676,80 @@ fn treeDefaultAndUserToggles(ctx: *Case) !void {
     });
     try std.testing.expectEqualStrings(alias_map, try ctx.read(aliases));
     try std.testing.expectEqualStrings(disabled_map, try ctx.read(disabled));
+}
+
+fn ownedTreeQueryRestoresFocus(ctx: *Case) !void {
+    // The existing POSIX driver captures the isolated child's terminal
+    // output as bytes without interpreting clipboard escape sequences.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const archive = "tree-search-retention-owned.jsonl";
+    const profile = "agent/settings.json";
+    const keypath = "agent/keybindings.json";
+    const original =
+        \\{"type":"header","id":"tree-search-retention-owner","cwd":".","tipId":"quiet-tail","next_seq":5}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"needle shared earlier result"}
+        \\{"type":"message","id":"other","parentId":"root","role":"assistant","content":"needle shared other branch"}
+        \\{"type":"message","id":"chosen","parentId":"root","role":"assistant","content":"needle shared retained focus"}
+        \\{"type":"message","id":"quiet-tail","parentId":"chosen","role":"user","content":"preserve original branch"}
+        \\
+    ;
+    const profile_contents = "{\"treeFilterMode\":\"all\"}";
+    const aliases = "{\"app.message.copy\":\"f6\",\"tui.select.cancel\":\"f8\"}";
+    try ctx.write(archive, original);
+    try ctx.write(profile, profile_contents);
+    try ctx.write(keypath, aliases);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+
+    const wipe = "\r\x1b[2K";
+    const first_hit = wipe ++ "  [1/3] all Filter: needle";
+    const selected = wipe ++ "  [2/3] all Filter: needle";
+    const narrowed = wipe ++ "  [2/3] all Filter: needle shared";
+    const empty = wipe ++ "  [0/0] all Filter: needle shared!";
+    const cleared = wipe ++ "  [2/4] all Filter: ";
+    const focused = wipe ++ ">   . | chosen assistant   needle shared retained focus";
+    const receipt = "session id=tree-search-retention-owner ";
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "f6 copy selected message" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = first_hit }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = selected }, .keys = " shared" },
+            .{ .wait_for = .{ .saw = narrowed }, .keys = "!" },
+            .{ .wait_for = .{ .saw = empty }, .keys = "\x1b[17~\r\x7f" },
+            .{ .wait_for = .{ .saw = narrowed }, .keys = "\x1b[19~" },
+            .{ .wait_for = .{ .saw = cleared }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = receipt }, .keys = "/quit\r" },
+        },
+    }));
+    const before = std.mem.indexOf(u8, output, narrowed) orelse return error.MissingFixture;
+    const no_matches = std.mem.indexOfPos(u8, output, before + narrowed.len, empty) orelse return error.MissingFixture;
+    const restored = std.mem.indexOfPos(u8, output, no_matches + empty.len, narrowed) orelse return error.MissingFixture;
+    const reset = std.mem.indexOfPos(u8, output, restored + narrowed.len, cleared) orelse return error.MissingFixture;
+    const report = std.mem.indexOfPos(u8, output, reset + cleared.len, receipt) orelse return error.MissingFixture;
+    const new_line = report + (std.mem.indexOfScalar(u8, output[report..], '\n') orelse return error.MissingFixture);
+    try Case.contains(output[before..no_matches], focused);
+    try Case.absent(output[no_matches..restored], wipe ++ "> ");
+    try Case.contains(output[restored..reset], focused);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, output[report..new_line], "\r"), " tip=quiet-tail"));
+    try Case.absent(output, "Branch selected.");
+    try Case.absent(output, "Clipboard request sent");
+    try Case.absent(output, "\x1b]52;");
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try std.testing.expectEqualStrings(original, try ctx.read(archive));
+    try std.testing.expectEqualStrings(profile_contents, try ctx.read(profile));
+    try std.testing.expectEqualStrings(aliases, try ctx.read(keypath));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn treeLabelTimes(ctx: *Case) !void {
@@ -3933,6 +4009,112 @@ fn manualProgramStatus(ctx: *Case) !void {
     const multiplexed = try checkTerm(try terminal.run(ctx, .{ .keys = draft ++ "\r/quit\r", .no_session = true }));
     try Case.contains(multiplexed, answer);
     try Case.absent(multiplexed, status_prefix);
+}
+
+fn manualCompactionProgramStatus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Fixture = struct {
+        const archive = "status-manual-compaction.jsonl";
+        const short_archive = "status-short-compaction.jsonl";
+        const marker = "\x1b]7501;";
+        const end = "\x1b\\";
+        const done = marker ++ "state=done:app=pi" ++ end;
+        const failed = marker ++ "state=error:app=pi" ++ end;
+        const short_source =
+            \\{"type":"header","id":"status-short-owner","name":"opaque short status tag","cwd":".","tipId":"b2","next_seq":3}
+            \\{"type":"message","id":"b1","parentId":null,"role":"user","content":"synthetic short confidential question"}
+            \\{"type":"message","id":"b2","parentId":"b1","role":"assistant","content":"synthetic short confidential answer"}
+            \\
+        ;
+
+        fn expectStates(output: []const u8, states: []const []const u8) !void {
+            var reports = std.mem.splitSequence(u8, output, marker);
+            _ = reports.next();
+            for (states) |state| {
+                const rest = reports.next() orelse return error.MissingFixture;
+                const last = std.mem.indexOf(u8, rest, end) orelse return error.MissingFixture;
+                var buf: [40]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&buf, "state={s}:app=pi", .{state});
+                try std.testing.expectEqualStrings(expected, rest[0..last]);
+            }
+            try std.testing.expect(reports.next() == null);
+        }
+    };
+    var archive_text: std.Io.Writer.Allocating = .init(ctx.a);
+    defer archive_text.deinit();
+    try archive_text.writer.writeAll("{\"type\":\"header\",\"id\":\"status-long-owner\",\"name\":\"opaque long status tag\",\"cwd\":\".\",\"tipId\":\"a12\",\"next_seq\":13}\n");
+    for (1..13) |i| {
+        try archive_text.writer.print("{{\"type\":\"message\",\"id\":\"a{d}\",\"parentId\":", .{i});
+        if (i == 1)
+            try archive_text.writer.writeAll("null")
+        else
+            try archive_text.writer.print("\"a{d}\"", .{i - 1});
+        const role = if (i % 2 == 1) "user" else "assistant";
+        try archive_text.writer.print(",\"role\":\"{s}\",\"content\":\"synthetic confidential row {d}\"}}\n", .{ role, i });
+    }
+    try ctx.write(Fixture.archive, archive_text.written());
+    try ctx.write(Fixture.short_archive, Fixture.short_source);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_PROGRAM_STATUS", "1");
+
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+    const committed = try checkTerm(try terminal.run(ctx, .{
+        .session = Fixture.archive,
+        .fixture_url = address,
+        .stages = &.{
+            .{ .keys = "/compact\r" },
+            .{ .wait_for = .{ .saw = "Session compacted." }, .keys = "/quit\r" },
+        },
+    }));
+    try Fixture.expectStates(committed, &.{ "idle", "working", "done", "clear" });
+    const settled = std.mem.indexOf(u8, committed, Fixture.done) orelse return error.MissingFixture;
+    try Case.contains(committed[settled + Fixture.done.len ..], "Session compacted.");
+    const saved = try ctx.read(Fixture.archive);
+    const records = try ctx.jsonLines(saved);
+    try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(records, "piZigEntryKind", "summary")).len);
+    try std.testing.expectEqual(@as(usize, 6), (try ctx.pick(records, "piZigEntryKind", "replay")).len);
+    try Case.contains(saved, "synthetic confidential row 1");
+    try Case.contains(saved, "synthetic confidential row 12");
+
+    const refused_and_idle = try checkTerm(try terminal.run(ctx, .{
+        .session = Fixture.short_archive,
+        .fixture_url = address,
+        .stages = &.{
+            .{ .keys = "/compact " ++ ("x" ** 1025) ++ "\r" },
+            .{ .wait_for = .{ .saw = "InvalidCompactionFocus" }, .keys = "/compact\r" },
+            .{ .wait_for = .{ .saw = "No safe compaction needed." }, .keys = "/quit\r" },
+        },
+    }));
+    try Fixture.expectStates(refused_and_idle, &.{ "idle", "working", "error", "working", "idle", "clear" });
+    const refused = std.mem.indexOf(u8, refused_and_idle, Fixture.failed) orelse return error.MissingFixture;
+    try Case.contains(refused_and_idle[refused + Fixture.failed.len ..], "InvalidCompactionFocus");
+    try std.testing.expectEqualStrings(Fixture.short_source, try ctx.read(Fixture.short_archive));
+
+    try ctx.env.put("PI_PROGRAM_STATUS", "0");
+    const disabled = try checkTerm(try terminal.run(ctx, .{
+        .session = Fixture.short_archive,
+        .fixture_url = address,
+        .keys = "/compact\r/quit\r",
+    }));
+    try Case.contains(disabled, "No safe compaction needed.");
+    try Case.absent(disabled, Fixture.marker);
+
+    try ctx.env.put("PI_PROGRAM_STATUS", "1");
+    const redirected = try ctx.pi(&.{
+        "--session", Fixture.short_archive, "-i", "--provider", "openai", "--base-url", address, "--api-key", "dummy", "--no-tools",
+    }, .{ .input = "/compact\n/quit\n", .mock = false });
+    try Case.contains(redirected.stdout, "No safe compaction needed.");
+    try Case.absent(redirected.stdout, Fixture.marker);
+    try Case.absent(redirected.stderr, Fixture.marker);
+    try std.testing.expectEqualStrings(Fixture.short_source, try ctx.read(Fixture.short_archive));
+    try std.testing.expectEqualStrings(saved, try ctx.read(Fixture.archive));
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn terminalUsageNotices(ctx: *Case) !void {

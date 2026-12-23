@@ -30,6 +30,7 @@ pub const cases = .{
     .{ "test_turn_limit_is_not_reported_as_a_final_answer", turns },
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_local_package_commands_keep_same_name_registries_separate", scopedSameNamePackageCommands },
+    .{ "test_registered_empty_pi_skill_is_available_only_in_the_trusted_scope_across_reload", registeredEmptyPiSkills },
     .{ "test_registered_package_identity_project_filter_shadows_personal_duplicate_only", packageIdentity },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_posix_prompt_precedence_and_reload_execute_last_good_selection", promptPrecedenceReloadExecution },
@@ -1189,6 +1190,73 @@ fn scopedSameNamePackageCommands(ctx: *Case) !void {
     try eql(validated, (try ctx.pi(&.{ "update", registered_name }, .{ .mock = false })).stdout);
     try eql(personal_before, try ctx.read(personal_registry));
     for (fixture_files) |file| try eql(file.data, try ctx.read(file.path));
+}
+
+fn registeredEmptyPiSkills(ctx: *Case) !void {
+    const package_dir = "empty-pi-fixture";
+    const package_name = "@local/empty-pi-fixture";
+    const marker_name = "skill:empty-pi-ordinary";
+    const denied_name = "skill:empty-pi-denied";
+    const registry_path = ".pi/packages.json";
+    const manifest_path = package_dir ++ "/package.json";
+    const RegistryRow = struct {
+        name: []const u8,
+        path: []const u8,
+        excluded_skills: []const []const u8,
+    };
+    const registry = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{.{
+        .name = package_name,
+        .path = try ctx.path(package_dir),
+        .excluded_skills = &.{"skills/refused/SKILL.md"},
+    }}, .{});
+    try ctx.write(
+        package_dir ++ "/skills/ordinary/SKILL.md",
+        "---\nname: empty-pi-ordinary\ndescription: Fictional conventional skill\n---\nFictional owned skill body",
+    );
+    try ctx.write(package_dir ++ "/skills/refused/SKILL.md", "\xff");
+    try ctx.write(package_dir ++ "/prompts/not-a-fallback.md", "This prompt stays unavailable.");
+    try ctx.write(registry_path, registry);
+    try ctx.write(manifest_path, "{\"name\":\"" ++ package_name ++ "\",\"pi\":{}}");
+    try ctx.env.put("PI_OFFLINE", "1");
+
+    const base_args = [_][]const u8{
+        "--no-session",
+        "--no-tools",
+        "--no-mcp",
+        "--no-context-files",
+        "--no-themes",
+        "--system-prompt",
+        "Fictional instructions.",
+    };
+    const requests = commands ++ "{\"type\":\"reload\"}\n" ++ commands;
+    const owned = try ctx.rpc(requests, &(base_args ++ [_][]const u8{"--approve"}));
+    try expect(owned.len == 3);
+    try expect(try Case.truth(owned[1], "success"));
+    const before = try field(try Case.data(owned[0]), "commands");
+    const after = try field(try Case.data(owned[2]), "commands");
+    try expect(Case.jsonEqual(before, after));
+    const selected_rows = try ctx.pick(before.array.items, "name", marker_name);
+    try expect(selected_rows.len == 1);
+    try eql("project", try text(try field(selected_rows[0], "sourceInfo"), "scope"));
+    try expect((try ctx.pick(before.array.items, "name", denied_name)).len == 0);
+    try expect((try ctx.pick(before.array.items, "name", "not-a-fallback")).len == 0);
+
+    const untrusted = try ctx.rpc(commands, &(base_args ++ [_][]const u8{"--no-approve"}));
+    const untrusted_rows = (try field(try Case.data(untrusted[0]), "commands")).array.items;
+    try expect((try ctx.pick(untrusted_rows, "name", marker_name)).len == 0);
+    const disabled = try ctx.rpc(commands, &(base_args ++ [_][]const u8{ "--approve", "--no-skills" }));
+    const disabled_rows = (try field(try Case.data(disabled[0]), "commands")).array.items;
+    try expect((try ctx.pick(disabled_rows, "name", marker_name)).len == 0);
+
+    try ctx.write(manifest_path, "{\"name\":\"" ++ package_name ++ "\",\"pi\":{\"skills\":[]}}");
+    const withheld = try ctx.rpc(requests, &(base_args ++ [_][]const u8{"--approve"}));
+    try expect(withheld.len == 3);
+    try expect(try Case.truth(withheld[1], "success"));
+    const empty_before = try field(try Case.data(withheld[0]), "commands");
+    const empty_after = try field(try Case.data(withheld[2]), "commands");
+    try expect(Case.jsonEqual(empty_before, empty_after));
+    try expect((try ctx.pick(empty_before.array.items, "name", marker_name)).len == 0);
+    try eql(registry, try ctx.read(registry_path));
 }
 
 fn packageIdentity(ctx: *Case) !void {

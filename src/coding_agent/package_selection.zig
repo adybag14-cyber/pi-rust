@@ -420,10 +420,22 @@ pub fn projectMemberFilters(selected: []const ProjectMembers, canonical: []const
 }
 
 const PersonalPackageDelta = struct { path: []const u8, denied: packages.MemberDenials };
+const ProjectPalettePaths = [max_sources]?[]const u8;
+const no_project_palette_paths = [_]?[]const u8{null} ** max_sources;
 
 pub const ProjectPackagePolicies = struct {
     installed: []const ProjectMembers = &.{},
     personal: []const PersonalPackageDelta = &.{},
+    palette_paths: ProjectPalettePaths = no_project_palette_paths,
+
+    pub fn hasPaletteMembers(self: *const ProjectPackagePolicies, canonical: []const u8) bool {
+        for (self.palette_paths) |path| {
+            if (path) |exact| {
+                if (std.mem.eql(u8, exact, canonical)) return true;
+            }
+        }
+        return false;
+    }
 
     pub fn personalDenials(self: ProjectPackagePolicies, canonical: []const u8) packages.MemberDenials {
         for (self.personal) |delta| {
@@ -509,6 +521,7 @@ fn compileProjectPackagePolicyProjection(
     var seen_count: usize = 0;
     var matching: std.ArrayList(ProjectMembers) = .empty;
     var deltas: std.ArrayList(PersonalPackageDelta) = .empty;
+    var palette_paths = no_project_palette_paths;
     for (entries) |entry| {
         const autoload = if (retained_personal != null and entry == .object) entry.object.get("autoload") else null;
         if (autoload == null and registered.len == 0) continue;
@@ -555,7 +568,9 @@ fn compileProjectPackagePolicyProjection(
         if (themes) |value| {
             const validated = try parsePaletteMembers(a, value);
             defer freeNames(a, validated);
-            if (match == null) return error.UnregisteredProjectPackageMemberSource;
+            // Keep the stored row's identity, not the setting spelling.
+            // A valid typed empty list still declares a member policy.
+            palette_paths[seen_count - 1] = match orelse return error.UnregisteredProjectPackageMemberSource;
         }
         if (match) |registered_path| {
             // Palette-only declarations do not switch Markdown to its held-member lane.
@@ -565,7 +580,11 @@ fn compileProjectPackagePolicyProjection(
             return error.UnregisteredProjectPackageMemberSource;
         }
     }
-    return .{ .installed = try matching.toOwnedSlice(a), .personal = try deltas.toOwnedSlice(a) };
+    return .{
+        .installed = try matching.toOwnedSlice(a),
+        .personal = try deltas.toOwnedSlice(a),
+        .palette_paths = palette_paths,
+    };
 }
 
 const ProjectPaletteRow = struct { path: []const u8, members: []const []const u8 };

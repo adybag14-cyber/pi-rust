@@ -1438,20 +1438,27 @@ pub const MemberFilters = struct {
     skills: ?[]const []const u8 = null,
     prompts: ?[]const []const u8 = null,
     denied: MemberDenials = .{},
+    palette_filter_present: bool = false,
 };
 
 pub fn manifestFor(a: Allocator, io: Io, base: []const u8, load_skills: bool, load_prompts: bool) !Manifest {
-    return manifestWithMembers(a, io, base, null, load_skills, load_prompts, .{}, &.{}, &.{}, null);
+    return manifestWithMembers(a, io, base, null, load_skills, load_prompts, .{}, &.{}, &.{}, null, null);
 }
 
 fn manifestForRegisteredConfig(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool) !Manifest {
-    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, .{}, &.{}, &.{}, null);
+    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, .{}, &.{}, &.{}, null, null);
 }
 
 pub fn manifestForMembers(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
     const has_typed_members = (load_skills and filters.skills != null) or
         (load_prompts and filters.prompts != null);
-    return manifestWithMembers(a, io, pkg.path, if (has_typed_members) pkg.name else null, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null);
+    const empty_pi_skill_owner = if (load_skills and pkg.loads(.skills) and
+        filters.skills == null and filters.prompts == null and !filters.palette_filter_present and
+        filters.denied.skills.len == 0 and filters.denied.prompts.len == 0)
+        pkg.name
+    else
+        null;
+    return manifestWithMembers(a, io, pkg.path, if (has_typed_members) pkg.name else null, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null, empty_pi_skill_owner);
 }
 
 pub fn openProjectMarkdownRoot(io: Io, pkg: Package) !Io.Dir {
@@ -1499,7 +1506,7 @@ pub fn openProjectMarkdownParent(io: Io, root: Io.Dir, member: []const u8) !?Io.
 }
 
 pub fn manifestForHeldProjectMembers(a: Allocator, io: Io, root: Io.Dir, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
-    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), root);
+    return manifestWithMembers(a, io, pkg.path, pkg.name, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), root, null);
 }
 
 fn validateTypedDenials(denied: []const []const u8, typed: bool, comptime skill: bool) !void {
@@ -1514,7 +1521,7 @@ fn validateTypedDenials(denied: []const []const u8, typed: bool, comptime skill:
     }
 }
 
-fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8, held_root: ?Io.Dir) !Manifest {
+fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8, held_root: ?Io.Dir, empty_pi_skill_owner: ?[]const u8) !Manifest {
     const prompt_members = if (load_prompts) filters.prompts else null;
     if (prompt_members) |allow| {
         if (allow.len == 0) return error.EmptyPackagePromptFilter;
@@ -1552,10 +1559,21 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
     if (registered_name) |expected| {
         if (!eq(name, expected)) return error.PackageNameChanged;
     }
+    var skill_pi = pi;
+    if (empty_pi_skill_owner) |expected| {
+        if (pi) |decl| {
+            // An empty object has no declarations. Verify the registered
+            // identity before opening the same conventional skills route.
+            if (decl.object.count() == 0) {
+                if (!eq(name, expected)) return error.PackageNameChanged;
+                skill_pi = null;
+            }
+        }
+    }
     return .{
         .name = name,
         .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts, filters.denied.prompts, held_root != null) else &.{},
-        .skills = if (load_skills) try resources(a, io, base, pi, true, skill_members, excluded_skills, filters.denied.skills, held_root != null) else &.{},
+        .skills = if (load_skills) try resources(a, io, base, skill_pi, true, skill_members, excluded_skills, filters.denied.skills, held_root != null) else &.{},
     };
 }
 
@@ -2101,6 +2119,97 @@ test "install list remove package" {
         gpa.free(after);
     }
     try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "registered empty pi admits only the existing conventional skill directory" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        threadlocal var skills: usize = 0;
+        threadlocal var prompts: usize = 0;
+        threadlocal var outside: usize = 0;
+
+        fn reset() void {
+            skills = 0;
+            prompts = 0;
+            outside = 0;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "skills")) skills += 1;
+            if (eq(leaf, "prompts")) prompts += 1;
+            if (eq(leaf, "unowned.md")) outside += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn none() !void {
+            try std.testing.expectEqual(@as(usize, 0), skills);
+            try std.testing.expectEqual(@as(usize, 0), prompts);
+            try std.testing.expectEqual(@as(usize, 0), outside);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var test_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer test_arena.deinit();
+    const a = test_arena.allocator();
+    try tmp.dir.createDirPath(plain, "fixture/skills");
+    try tmp.dir.createDirPath(plain, "fixture/prompts");
+    const pkg_dir = try tmp.dir.realPathFileAlloc(plain, "fixture", a);
+    const registered: Package = .{ .name = "registered-empty", .path = pkg_dir };
+    const metadata = "fixture/package.json";
+    const empty_pi = "{\"name\":\"registered-empty\",\"pi\":{}}";
+    try tmp.dir.writeFile(plain, .{ .sub_path = metadata, .data = empty_pi });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset();
+
+    Probe.reset();
+    const admitted = try manifestForMembers(a, io, registered, true, true, .{});
+    try t.expectEqual(@as(usize, 1), admitted.skills.len);
+    try t.expect(!admitted.skills[0].file and admitted.skills[0].held_member == null);
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ pkg_dir, "skills" }), admitted.skills[0].path);
+    try t.expectEqual(@as(usize, 0), admitted.prompts.len);
+    try t.expectEqual(@as(usize, 1), Probe.skills);
+    try t.expectEqual(@as(usize, 0), Probe.prompts);
+
+    Probe.reset();
+    try t.expectEqual(@as(usize, 0), (try manifestFor(a, io, pkg_dir, true, true)).skills.len);
+    try t.expectEqual(@as(usize, 0), (try manifestForRegisteredConfig(a, io, registered, true, true)).skills.len);
+    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, registered, false, true, .{})).skills.len);
+    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, registered, true, true, .{ .skills = &.{"skills/kept/SKILL.md"} })).skills.len);
+    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, registered, true, false, .{ .prompts = &.{"prompts/kept.md"} })).skills.len);
+    var disabled = registered;
+    disabled.skills_enabled = false;
+    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, disabled, true, true, .{})).skills.len);
+    try Probe.none();
+
+    const withheld = [_][]const u8{
+        "{\"name\":\"registered-empty\",\"pi\":{\"skills\":[]}}",
+        "{\"name\":\"registered-empty\",\"pi\":{\"prompts\":[]}}",
+        "{\"name\":\"registered-empty\",\"pi\":{\"changelogPath\":\"ordinary-changes.md\"}}",
+    };
+    for (withheld) |declaration| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = metadata, .data = declaration });
+        Probe.reset();
+        const result = try manifestForMembers(a, io, registered, true, true, .{});
+        try t.expectEqual(@as(usize, 0), result.skills.len);
+        try t.expectEqual(@as(usize, 0), result.prompts.len);
+        try Probe.none();
+    }
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = metadata, .data = "{\"name\":\"different-package\",\"pi\":{}}" });
+    Probe.reset();
+    try t.expectError(error.PackageNameChanged, manifestForMembers(a, io, registered, true, true, .{}));
+    try Probe.none();
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = metadata, .data = "{\"name\":\"registered-empty\",\"pi\":{\"skills\":[\"../unowned.md\"]}}" });
+    Probe.reset();
+    try t.expectError(error.UnsafeResourcePath, manifestForMembers(a, io, registered, true, true, .{}));
+    try Probe.none();
 }
 
 test "package selector review uses the native lexical grammar and returns counts only" {

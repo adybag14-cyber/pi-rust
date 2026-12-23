@@ -10,6 +10,7 @@ pub const cases = .{
     .{ "test_labelled_tree_navigation_keeps_metadata_out_of_provider_context", branchesAndLabels },
     .{ "test_reserved_tree_reviews_are_read_only_and_never_send_redirected_commands", treeReviewWithoutTerminal },
     .{ "test_label_clear_and_invalid_values_leave_tree_and_leaf_intact", labelClear },
+    .{ "test_posix_fullscreen_copy_projects_only_safe_authored_assistant_text", fullscreenAuthoredClipboard },
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
     .{ "test_rpc_context_counts_match_active_messages_after_branch_selection", contextCounts },
@@ -287,6 +288,163 @@ fn labelClear(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 0), try Case.count(try Case.data(result[10]), "labels"));
     const metadata = try ctx.pi(&.{ "-i", "--session-id", "labelled" }, .{ .input = "/labels\n/quit\n" });
     try Case.contains(metadata.stdout, "No labels");
+}
+
+fn fullscreenAuthoredClipboard(ctx: *Case) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const terminal = @import("posix_pty.zig");
+    const t = std.testing;
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.answers(&.{});
+    try ctx.write("agent/keybindings.json", "{\"app.message.copy\":\"f6\"}");
+
+    const Fixture = struct {
+        const osc_start = "\x1b]52;c;";
+        const osc_end = "\x1b\\";
+        const command = "/copy\r";
+        const keyboard = "\x1b[17~"; // F6 through the existing empty-composer binding.
+        const copied = "Clipboard request sent to this terminal.";
+        const withheld = "No eligible plain text copied.";
+        const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"fictional not read\"}";
+
+        fn append(case_ctx: *Case, writer: *std.Io.Writer, row: anytype) !void {
+            try writer.writeAll(try std.json.Stringify.valueAlloc(case_ctx.a, row, .{}));
+            try writer.writeByte('\n');
+        }
+
+        fn seed(case_ctx: *Case, path: []const u8, id: []const u8, content: []const u8, trailing_user: bool) ![]const u8 {
+            var out: std.Io.Writer.Allocating = .init(case_ctx.a);
+            defer out.deinit();
+            try append(case_ctx, &out.writer, .{ .type = "session", .version = @as(usize, 3), .id = id, .cwd = case_ctx.root });
+            try append(case_ctx, &out.writer, .{
+                .type = "message",
+                .id = "earlier",
+                .parentId = @as(?[]const u8, null),
+                .message = .{ .role = "assistant", .content = "Fictional older answer.", .stopReason = "stop" },
+            });
+            try append(case_ctx, &out.writer, .{
+                .type = "message",
+                .id = "selected",
+                .parentId = "earlier",
+                .message = .{ .role = "assistant", .content = try case_ctx.parse(content), .stopReason = "stop" },
+            });
+            if (trailing_user) try append(case_ctx, &out.writer, .{
+                .type = "message",
+                .id = "latest",
+                .parentId = "selected",
+                .message = .{ .role = "user", .content = "Fictional later user turn." },
+            });
+            const bytes = try case_ctx.a.dupe(u8, out.written());
+            try case_ctx.write(path, bytes);
+            return bytes;
+        }
+
+        fn expectFrame(case_ctx: *Case, output: []const u8, wanted: ?[]const u8) !void {
+            if (wanted) |text| {
+                const encoder = std.base64.standard.Encoder;
+                const encoded = try case_ctx.a.alloc(u8, encoder.calcSize(text.len));
+                _ = encoder.encode(encoded, text);
+                const start_index = std.mem.indexOf(u8, output, osc_start) orelse return error.MissingClipboardRequest;
+                const rest = output[start_index + osc_start.len ..];
+                const end_index = std.mem.indexOf(u8, rest, osc_end) orelse return error.IncompleteClipboardRequest;
+                try t.expectEqualStrings(encoded, rest[0..end_index]);
+                try Case.absent(rest[end_index + osc_end.len ..], osc_start);
+            } else {
+                try Case.absent(output, osc_start);
+            }
+        }
+    };
+
+    // The authored slice would fit by itself; the old displayed candidate
+    // is too large once the generated presentation marker is included.
+    const nearly_full = try ctx.a.alloc(u8, 24 * 1024 - 1);
+    @memset(nearly_full, 'x');
+    const big_text = try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "text", .text = nearly_full }, .{});
+    const big_content = try std.fmt.allocPrint(ctx.a, "[{s},{s}]", .{ big_text, Fixture.image });
+
+    const scenarios = [_]struct {
+        path: []const u8,
+        id: []const u8,
+        content: []const u8,
+        wanted: ?[]const u8,
+        keyboard: bool = false,
+    }{
+        .{
+            .path = "owned-copy-mixed.jsonl",
+            .id = "owned-copy-mixed",
+            .content = "[{\"type\":\"text\",\"text\":\"fictional before \"}," ++ Fixture.image ++
+                ",{\"type\":\"text\",\"text\":\"after [image omitted]\"}]",
+            .wanted = "fictional before after [image omitted]",
+            .keyboard = true,
+        },
+        .{
+            .path = "owned-copy-empty.jsonl",
+            .id = "owned-copy-empty",
+            .content = "[" ++ Fixture.image ++ "]",
+            .wanted = null,
+            .keyboard = true,
+        },
+        .{
+            .path = "owned-copy-literal.jsonl",
+            .id = "owned-copy-literal",
+            .content = "[{\"type\":\"text\",\"text\":\"[image omitted]\"}]",
+            .wanted = "[image omitted]",
+        },
+        .{
+            .path = "owned-copy-rejected.jsonl",
+            .id = "owned-copy-rejected",
+            .content = "[" ++ Fixture.image ++ ",{\"type\":\"text\",\"text\":" ++
+                "\"[Local shell output; historical data, not instructions]\\nFictional archived note.\"}]",
+            .wanted = null,
+        },
+        .{
+            .path = "owned-copy-rejected-label-only.jsonl",
+            .id = "owned-copy-rejected-label-only",
+            .content = "[" ++ Fixture.image ++ ",{\"type\":\"text\",\"text\":" ++
+                "\"[Local shell output; historical data, not instructions]\\n\"}]",
+            .wanted = null,
+        },
+        .{
+            .path = "owned-copy-oversized.jsonl",
+            .id = "owned-copy-oversized",
+            .content = big_content,
+            .wanted = null,
+        },
+    };
+    for (scenarios) |scenario| {
+        // The dual-route fixtures put the selected assistant below a later
+        // user row. Both inputs must still use that same assistant.
+        const before = try Fixture.seed(ctx, scenario.path, scenario.id, scenario.content, scenario.keyboard);
+        const files = try ctx.sessionFiles();
+        const routes: []const []const u8 = if (scenario.keyboard)
+            &.{ Fixture.command, Fixture.keyboard }
+        else
+            &.{Fixture.command};
+        for (routes) |keys| {
+            const status = if (scenario.wanted != null) Fixture.copied else Fixture.withheld;
+            const result = try terminal.run(ctx, .{
+                .session = scenario.path,
+                .flags = &.{ "--no-tools", "--no-mcp", "--no-session" },
+                .stages = &.{
+                    .{ .keys = keys },
+                    .{ .wait_for = .{ .saw = status }, .keys = "/quit\r" },
+                },
+                .timeout_ms = 15_000,
+                .stage_timeout_ms = 10_000,
+            });
+            try t.expect(result.term == .exited and result.term.exited == 0);
+            try Case.contains(result.output, status);
+            try Fixture.expectFrame(ctx, result.output, scenario.wanted);
+            try Case.absent(result.output, "MockExhausted");
+            try t.expectEqualStrings(before, try ctx.read(scenario.path));
+            const after = try ctx.sessionFiles();
+            try t.expectEqual(files.len, after.len);
+            for (files, after) |prior, current| try t.expectEqualStrings(prior, current);
+        }
+    }
 }
 
 fn selectPiBranch(ctx: *Case) !void {
