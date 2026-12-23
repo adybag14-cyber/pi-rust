@@ -1093,6 +1093,15 @@ pub const TreeNavigation = struct {
         return row.kind != .summary and (std.mem.eql(u8, row.role, "custom") or std.mem.eql(u8, row.role, "user"));
     }
 
+    fn editorSourceText(row: *const agent.SessionEntry) []const u8 {
+        if (row.kind != .message or !std.mem.eql(u8, row.role, "user")) return row.content;
+        const authored = row.projected_assistant_rpc_text orelse return row.content;
+        if (authored.len > row.content.len or agent.transcript.hidden(row) != null) return row.content;
+        var candidate = row.*;
+        candidate.content = authored;
+        return if (agent.transcript.hidden(&candidate) == null) authored else row.content;
+    }
+
     fn sameOptionalText(left: ?[]const u8, right: ?[]const u8) bool {
         if (left) |present| return std.mem.eql(u8, present, right orelse return false);
         return right == null;
@@ -1135,7 +1144,7 @@ pub const TreeNavigation = struct {
             .new_leaf = try copied(a, next),
             .common_ancestor = if (prefix > 0) try a.dupe(u8, old_path[prefix - 1].id) else null,
             .leaving_ids = leaving,
-            .editor_text = if (edit) try a.dupe(u8, e.content) else null,
+            .editor_text = if (edit) try a.dupe(u8, editorSourceText(e)) else null,
             .custom_display = if (custom) e.display else null,
             .memory = memory,
         };
@@ -1570,7 +1579,16 @@ pub const ActiveHistoryPage = struct {
         return bytes;
     }
 
+    const ReadTip = union(enum) {
+        active,
+        entry: []const u8,
+    };
+
     fn snapshot(allocator: Allocator, session: *const agent.Session, origin: ActiveHistoryCheckpoint, unread: usize, limits: Limits) !ActiveHistoryPage {
+        return snapshotAt(allocator, session, .active, origin, unread, limits);
+    }
+
+    fn snapshotAt(allocator: Allocator, session: *const agent.Session, tip: ReadTip, origin: ActiveHistoryCheckpoint, unread: usize, limits: Limits) !ActiveHistoryPage {
         var memory = std.heap.ArenaAllocator.init(allocator);
         errdefer memory.deinit();
         if (unread == 0) return .{
@@ -1585,14 +1603,17 @@ pub const ActiveHistoryPage = struct {
         const candidate_count = @min(unread, limits.max_rows);
         var positions: [maximum_rows]usize = undefined;
         var remaining = unread;
-        var tip = session.lastEntryId();
+        var current: ?[]const u8 = switch (tip) {
+            .active => session.lastEntryId(),
+            .entry => |id| id,
+        };
         while (remaining != 0) {
-            const id = tip orelse return error.InvalidSession;
+            const id = current orelse return error.InvalidSession;
             const position = session.index.get(id) orelse return error.InvalidSession;
             if (position >= session.entries.items.len) return error.InvalidSession;
             remaining -= 1;
             if (remaining < candidate_count) positions[remaining] = position;
-            tip = session.entries.items[position].parent_id;
+            current = session.entries.items[position].parent_id;
         }
 
         var bytes_left = limits.max_copy_bytes;
@@ -1619,6 +1640,34 @@ pub const ActiveHistoryPage = struct {
             .completion = if (count < candidate_count) .copy_byte_limit else if (count < unread) .row_limit else .complete,
             .memory = memory,
         };
+    }
+};
+
+/// An owned page of the ancestry through one exact held entry.
+/// This projects the same rows as getBranch, not a redacted transcript.
+pub const SelectedHistoryPage = struct {
+    entries: []const History.Entry,
+    continuation: Cursor,
+    completion: ActiveHistoryPage.Completion,
+    memory: std.heap.ArenaAllocator,
+
+    /// Copy this process-local value before dropping the page. It borrows
+    /// nothing, never advances to a new tip, and is not an access token.
+    pub const Cursor = struct {
+        stamp: HistorySelectionStamp,
+        captured_rows: usize,
+        selected_tip: usize,
+        ordinal: usize,
+    };
+
+    pub const Position = union(enum) {
+        start: ActiveHistoryCheckpoint,
+        continuation: Cursor,
+    };
+
+    pub fn deinit(self: *SelectedHistoryPage) void {
+        self.memory.deinit();
+        self.* = undefined;
     }
 };
 
@@ -3315,6 +3364,82 @@ pub const AgentSession = struct {
         return ActiveHistoryPage.snapshot(allocator, session, origin, unread, limits);
     }
 
+    fn selectedHistorySuffixCount(session: *const agent.Session, selected: []const u8, captured_rows: usize, after: ?usize) !usize {
+        var current: ?[]const u8 = selected;
+        var before = captured_rows;
+        var count: usize = 0;
+        while (current) |id| {
+            const at = session.index.get(id) orelse return error.InvalidSession;
+            if (at >= before) return error.InvalidSession;
+            const row = &session.entries.items[at];
+            if (!std.mem.eql(u8, row.id, id)) return error.InvalidSession;
+            if (after) |ordinal| if (at == ordinal) return count;
+            if (count >= max_active_history_checkpoint_rows) return error.ActiveHistoryCheckpointTooManyRows;
+            count += 1;
+            before = at;
+            current = row.parent_id;
+        }
+        if (after != null) return error.StaleActiveHistoryCheckpoint;
+        return count;
+    }
+
+    /// Read oldest-first through the same exact held entry as getBranch.
+    /// Start with a fresh checkpoint of this owner; resume with the same
+    /// entry ID. Appends cannot extend the selected tip. The live selection
+    /// is not changed, and reselecting or replacing it invalidates the cursor.
+    pub fn getSelectedHistoryPage(self: *const AgentSession, allocator: Allocator, selected_tip: []const u8, position: SelectedHistoryPage.Position, limits: ActiveHistoryPage.Limits) !SelectedHistoryPage {
+        if (self.running) return error.AgentBusy;
+        const stamp = self.history_selection_stamp orelse return error.StaleActiveHistoryCheckpoint;
+        const request_stamp = switch (position) {
+            .start => |origin| origin.stamp,
+            .continuation => |cursor| cursor.stamp,
+        };
+        if (stamp != request_stamp) return error.StaleActiveHistoryCheckpoint;
+        if (limits.max_rows == 0 or limits.max_rows > ActiveHistoryPage.maximum_rows or
+            limits.max_copy_bytes == 0 or limits.max_copy_bytes > ActiveHistoryPage.maximum_copy_bytes)
+            return error.InvalidActiveHistoryPageLimits;
+
+        const session = &self.store.session;
+        const bounds: struct { rows: usize, tip: ?usize, after: ?usize } = switch (position) {
+            .start => |origin| start: {
+                if (origin.rows_before != session.entries.items.len) return error.StaleActiveHistoryCheckpoint;
+                if (origin.ordinal != (try activeHistoryTipOrdinal(session))) return error.StaleActiveHistoryCheckpoint;
+                break :start .{ .rows = origin.rows_before, .tip = null, .after = null };
+            },
+            .continuation => |cursor| resumed: {
+                if (cursor.captured_rows > session.entries.items.len or cursor.selected_tip >= cursor.captured_rows or
+                    cursor.ordinal > cursor.selected_tip) return error.StaleActiveHistoryCheckpoint;
+                break :resumed .{ .rows = cursor.captured_rows, .tip = cursor.selected_tip, .after = cursor.ordinal };
+            },
+        };
+        const tip_ordinal = session.index.get(selected_tip) orelse return error.UnknownEntry;
+        if (tip_ordinal >= session.entries.items.len) return error.InvalidSession;
+        const id = session.entries.items[tip_ordinal].id;
+        if (!std.mem.eql(u8, id, selected_tip)) return error.InvalidSession;
+        if (tip_ordinal >= bounds.rows) return error.StaleActiveHistoryCheckpoint;
+        if (bounds.tip) |previous_tip| if (tip_ordinal != previous_tip) return error.StaleActiveHistoryCheckpoint;
+
+        const unread = try selectedHistorySuffixCount(session, id, bounds.rows, bounds.after);
+        var page = try ActiveHistoryPage.snapshotAt(allocator, session, .{ .entry = id }, .{
+            .stamp = stamp,
+            .ordinal = bounds.after,
+            .rows_before = bounds.rows,
+        }, unread, limits);
+        errdefer page.deinit();
+        const ordinal = page.continuation.ordinal orelse return error.InvalidSession;
+        return .{
+            .entries = page.entries,
+            .continuation = .{
+                .stamp = stamp,
+                .captured_rows = bounds.rows,
+                .selected_tip = tip_ordinal,
+                .ordinal = ordinal,
+            },
+            .completion = page.completion,
+            .memory = page.memory,
+        };
+    }
+
     /// Caller owns the result. Only active ancestry, in context order. Does
     /// not include system prompts or transport-only replay repairs.
     pub fn getMessages(self: *AgentSession, allocator: Allocator) !History {
@@ -3808,6 +3933,9 @@ pub const AgentSession = struct {
 
     fn applyTreeNavigation(self: *AgentSession, move: *const TreeNavigation) !void {
         const changed = !TreeNavigation.sameOptionalText(move.previous_leaf, move.new_leaf);
+        // A pathless same-parent edit only returns the owned draft.
+        // Keep the existing Store check for a persisted owner.
+        if (!changed and move.editor_text != null and self.store.path == null) return;
         if (changed) try self.checkNativeSessionPreflight(.tree);
         if (move.new_leaf) |next| {
             if (move.editor_text == null and !changed) return;
@@ -9686,6 +9814,115 @@ fn allocationProjection(a: Allocator) !void {
     defer result.deinit();
 }
 
+test "SDK detached Pi readers preserve capped text without exposing tool arguments" {
+    const t = std.testing;
+    const a = t.allocator;
+    const start =
+        \\{"type":"session","version":3,"id":"capped-detached-projection","cwd":"inert"}
+        \\{"type":"message","id":"base","parentId":null,"message":{"role":"user","content":"original fictional question","timestamp":1}}
+    ;
+    const archive = start ++ "\n" ++
+        \\{"type":"message","id":"capped","parentId":"base","message":{"role":"assistant","provider":"fixture","api":"fixture","model":"fictional","timestamp":2,"usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"length","content":[{"type":"text","text":"Visible capped reply"},{"type":"thinking","thinking":"hidden reasoning fixture"},{"type":"toolCall","id":"capped-call","name":"fixture-not-executed","arguments":{"fixture":"do not project arguments"}}]}}
+        \\{"type":"message","id":"capped-result","parentId":"capped","message":{"role":"toolResult","toolCallId":"capped-call","toolName":"fixture-not-executed","isError":true,"content":[{"type":"text","text":"Fictional tool was not run"}],"timestamp":3}}
+        \\{"type":"message","id":"ordinary","parentId":"base","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Separate sibling"},{"type":"toolCall","id":"ordinary-call","name":"fixture-ordinary","arguments":{"fixture":"retained ordinary arguments"}}]}}
+        \\{"type":"message","id":"ordinary-result","parentId":"ordinary","message":{"role":"toolResult","toolCallId":"ordinary-call","toolName":"fixture-ordinary","isError":false,"content":[{"type":"text","text":"Fictional ordinary result"}],"timestamp":4}}
+    ;
+    const malformed = start ++ "\n" ++
+        \\{"type":"message","id":"malformed","parentId":"base","message":{"role":"assistant","stopReason":"length","content":[{"type":"toolCall","id":"bad","name":"fixture-invalid","arguments":[]}]}}
+    ;
+    const CappedPiHistoryFeed = struct {
+        remaining: []const u8,
+        eof_probes: usize = 0,
+
+        fn borrowed(self: *@This()) ArchiveReader {
+            return .{ .context = self, .readFn = provide };
+        }
+
+        fn provide(raw: ?*anyopaque, dest: []u8) ArchiveReader.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.remaining.len == 0) {
+                self.eof_probes += 1;
+                return 0;
+            }
+            const count = @min(@min(dest.len, 7), self.remaining.len);
+            @memcpy(dest[0..count], self.remaining[0..count]);
+            self.remaining = self.remaining[count..];
+            return count;
+        }
+    };
+
+    var owned = capture: {
+        const bytes = try a.dupe(u8, archive);
+        defer a.free(bytes);
+        var leaf = "capped-result".*;
+        var direct = try inspectPiProjection(a, bytes, &leaf);
+        errdefer direct.deinit();
+        var feed: CappedPiHistoryFeed = .{ .remaining = bytes };
+        var streamed = try inspectPiProjectionFromReader(a, feed.borrowed(), bytes.len, &leaf);
+        errdefer streamed.deinit();
+        try t.expectEqual(@as(usize, 1), feed.eof_probes);
+        @memset(bytes, 'x');
+        @memset(&leaf, 'x');
+        break :capture .{ .direct = direct, .streamed = streamed };
+    };
+    defer owned.direct.deinit();
+    defer owned.streamed.deinit();
+
+    const retained = [_][]const u8{ "base", "capped", "capped-result" };
+    for ([_]*const PiProjection{ &owned.direct, &owned.streamed }) |result| {
+        try t.expectEqualStrings("capped-result", result.context.selected_leaf.?);
+        try t.expectEqualStrings("capped-result", result.history.leaf.?);
+        try t.expectEqual(retained.len, result.context.entries.len);
+        try t.expectEqual(retained.len, result.history.entries.len);
+        for (retained, result.context.entries, result.history.entries, 0..) |id, entry, row, i| {
+            try t.expectEqualStrings(id, entry.id);
+            try t.expectEqualStrings(id, row.id);
+            try t.expectEqual(i, entry.source_index);
+            try t.expectEqual(@as(?usize, i), entry.message_index);
+        }
+        const assistant = result.history.entries[1];
+        try t.expectEqualStrings("base", assistant.parent_id.?);
+        try t.expectEqualStrings("Visible capped reply", assistant.content);
+        try t.expectEqual(@as(?agent.session.StopReason, .length), assistant.stop_reason);
+        try t.expect(assistant.tool_calls_json == null and !assistant.is_error);
+        const diagnostic = result.history.entries[2];
+        try t.expectEqualStrings("capped", diagnostic.parent_id.?);
+        try t.expectEqualStrings("tool", diagnostic.role);
+        try t.expectEqualStrings("capped-call", diagnostic.tool_call_id.?);
+        try t.expectEqualStrings("Fictional tool was not run", diagnostic.content);
+        try t.expect(diagnostic.is_error);
+    }
+
+    var ordinary = try inspectPiProjection(a, archive, null);
+    defer ordinary.deinit();
+    try t.expectEqualStrings("ordinary-result", ordinary.context.selected_leaf.?);
+    try t.expectEqual(@as(usize, 3), ordinary.history.entries.len);
+    try t.expectEqualStrings("ordinary", ordinary.history.entries[1].id);
+    try t.expectEqual(@as(?agent.session.StopReason, .toolUse), ordinary.history.entries[1].stop_reason);
+    try t.expect(std.mem.indexOf(u8, ordinary.history.entries[1].tool_calls_json.?, "retained ordinary arguments") != null);
+    try t.expect(!ordinary.history.entries[2].is_error);
+    try t.expectError(error.InvalidSession, inspectPiProjection(a, malformed, null));
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "capped-import-guard", .tools = &.{} });
+    defer live.deinit();
+    _ = try live.store.session.appendMessage(null, "user", "held original history", null, null);
+    const before = try live.checkpointActiveHistory();
+    const view: ArchiveView = .{ .leaf = "capped-result" };
+    try t.expectError(error.InvalidStopReason, live.importJsonl(archive, view));
+    var live_feed: CappedPiHistoryFeed = .{ .remaining = archive };
+    try t.expectError(error.InvalidStopReason, live.importJsonlFromReader(live_feed.borrowed(), archive.len, view));
+    try t.expectEqual(@as(usize, 1), live_feed.eof_probes);
+    try t.expectEqualDeep(before, try live.checkpointActiveHistory());
+    var state_after = try live.getMessages(a);
+    defer state_after.deinit();
+    try t.expectEqual(@as(usize, 1), state_after.entries.len);
+    try t.expectEqualStrings("held original history", state_after.entries[0].content);
+    try t.expect(!live.running and !live.reading_archive and live.pending() == 0 and live.store.path == null);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
 test "Pi projection cleans up fully after interrupted allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProjection, .{});
 }
@@ -10416,6 +10653,96 @@ test "SDK prepared navigation keeps true noops and failed reviews from moving si
     try t.expect(mock.index == 0 and owner.store.path == null);
 }
 
+test "SDK pathless same-parent navigation returns an owned draft without reselecting the leaf" {
+    const t = std.testing;
+    const a = t.allocator;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var faults = t.FailingAllocator.init(a, .{});
+
+    var drafts = capture: {
+        var live = try createAgentSession(faults.allocator(), t.io, .{
+            .client = mock.client(),
+            .id = "pathless-same-parent",
+            .tools = &.{},
+        });
+        defer live.deinit();
+        const stored = &live.store.session;
+        _ = try stored.append(.{ .id = "", .parent_id = null, .role = "custom", .custom_type = "fixture.root", .display = true, .content = "" });
+        _ = try stored.appendMessage("m1", "assistant", "selected parent", null, null);
+        _ = try stored.appendMessage("m2", "user", "draft at the already selected parent", null, null);
+        _ = try stored.appendMessage("m1", "assistant", "inactive sibling", null, null);
+
+        try t.expect(try live.selectEmptyRootAtCheckpoint(try live.checkpointActiveHistory()));
+        const empty = try live.checkpointActiveHistory();
+        const next_id = stored.next_seq;
+        stored.dirty = false;
+        var at_root = try live.navigateTree(a, "m1");
+        errdefer at_root.deinit();
+        try t.expect(at_root.previous_leaf == null and at_root.new_leaf == null and at_root.leaving_ids.len == 0);
+        try t.expectEqual(@as(?bool, true), at_root.custom_display);
+        try t.expectEqualStrings("", at_root.editor_text.?);
+        try t.expect(!stored.dirty and stored.tip_id == null);
+        var root_review = try live.prepareTreeNavigation(a, "m1");
+        defer root_review.deinit();
+        try t.expectEqualStrings(at_root.editor_text.?, root_review.preview.editor_text.?);
+        try live.commitPreparedTreeNavigation(&root_review);
+        try t.expect(!stored.dirty and stored.tip_id == null);
+        try t.expectEqualDeep(empty, try live.checkpointActiveHistory());
+
+        try live.selectLeaf("m2");
+        const parent = try live.checkpointActiveHistory();
+        const selected_storage = stored.tip_id.?.ptr;
+        stored.dirty = false;
+
+        var at_parent = allocator_control: {
+            // Result ownership uses a different allocator from the Store.
+            // Only a real selection may touch the latter at this boundary.
+            const owner_allocations = faults.alloc_index;
+            const old_fail_index = faults.fail_index;
+            faults.fail_index = owner_allocations;
+            defer faults.fail_index = old_fail_index;
+            var draft = try live.navigateTree(a, "m3");
+            errdefer draft.deinit();
+            try t.expectEqual(owner_allocations, faults.alloc_index);
+            try t.expect(!faults.has_induced_failure);
+            try t.expectEqualStrings("m2", draft.previous_leaf.?);
+            try t.expectEqualStrings("m2", draft.new_leaf.?);
+            try t.expectEqual(@as(usize, 0), draft.leaving_ids.len);
+            try t.expectError(error.OutOfMemory, live.navigateTree(a, "m4"));
+            try t.expect(faults.has_induced_failure);
+            break :allocator_control draft;
+        };
+        errdefer at_parent.deinit();
+        try t.expect(!stored.dirty and stored.tip_id.?.ptr == selected_storage);
+        try t.expectEqual(next_id, stored.next_seq);
+        try t.expectEqualDeep(parent, try live.checkpointActiveHistory());
+
+        var reviewed = try live.prepareTreeNavigation(a, "m3");
+        defer reviewed.deinit();
+        try t.expectEqualStrings(at_parent.editor_text.?, reviewed.preview.editor_text.?);
+        try live.commitPreparedTreeNavigation(&reviewed);
+        try t.expect(!stored.dirty and stored.tip_id.?.ptr == selected_storage);
+        try t.expectEqualDeep(parent, try live.checkpointActiveHistory());
+
+        var changed = try live.navigateTree(a, "m4");
+        defer changed.deinit();
+        try t.expect(changed.editor_text == null and stored.dirty);
+        try t.expectEqualStrings("m4", live.state().active_leaf.?);
+        try t.expectError(error.StalePreparedTreeNavigation, live.commitPreparedTreeNavigation(&reviewed));
+        try t.expectEqual(next_id, stored.next_seq);
+        try t.expectEqual(@as(usize, 4), try live.getEntryCount());
+        try t.expectEqualStrings("draft at the already selected parent", stored.entry("m3").?.content);
+        try t.expect(live.store.path == null and live.pending() == 0);
+        break :capture .{ .root = at_root, .parent = at_parent };
+    };
+    defer drafts.root.deinit();
+    defer drafts.parent.deinit();
+    try t.expectEqualStrings("", drafts.root.editor_text.?);
+    try t.expectEqualStrings("draft at the already selected parent", drafts.parent.editor_text.?);
+    try t.expectEqual(@as(usize, 0), mock.index);
+}
+
 test "SDK persisted prepared tree navigation rolls back a stale save and reopens both siblings" {
     const t = std.testing;
     const a = t.allocator;
@@ -11089,6 +11416,91 @@ test "SDK empty-root selection honors the existing tree veto before any owned St
     try t.expectEqualDeep(empty, try live.checkpointActiveHistory());
     try t.expect(probe.clean and probe.before_calls == 2 and probe.committed_calls == 1);
     try t.expect(live.store.session.lastEntryId() == null and mock.index == 0);
+}
+
+test "SDK tree editor owns authored Pi user text without changing display or refused drafts" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ImportedEditorDraftWitness = struct {
+        calls: usize = 0,
+
+        fn complete(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return error.UnexpectedTreeEditorModelCall;
+        }
+    };
+    const archive =
+        \\{"type":"session","id":"fixture-tree-editor","version":3,"cwd":"fictional-caller"}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional root"}}
+        \\{"type":"message","id":"image-only","parentId":"root","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"AA=="}]}}
+        \\{"type":"message","id":"mixed","parentId":"root","message":{"role":"user","content":[{"type":"text","text":"alpha"},{"type":"image","mimeType":"image/png","data":"AA=="},{"type":"text","text":" [image omitted] literal"}]}}
+        \\{"type":"message","id":"literal","parentId":"root","message":{"role":"user","content":"kept [image omitted]"}}
+        \\{"type":"message","id":"joined-guard","parentId":"root","message":{"role":"user","content":[{"type":"text","text":"/login"},{"type":"image","mimeType":"image/png","data":"AA=="},{"type":"text","text":" fictional"}]}}
+        \\{"type":"message","id":"still-active","parentId":"root","message":{"role":"assistant","content":"fictional active answer"}}
+    ;
+    const Drafts = struct {
+        image_only: TreeNavigation,
+        mixed: PreparedTreeNavigation,
+        literal: TreeNavigation,
+        guarded: TreeNavigation,
+    };
+    var witness: ImportedEditorDraftWitness = .{};
+    var held: Drafts = capture: {
+        var live = try createAgentSession(a, t.io, .{
+            .client = .{ .ptr = &witness, .completeFn = ImportedEditorDraftWitness.complete },
+            .id = "owned-tree-editor",
+        });
+        defer live.deinit();
+        try live.importJsonl(archive, .tree);
+        const checkpoint = try live.checkpointActiveHistory();
+
+        var display = try live.getEntries(a);
+        defer display.deinit();
+        try t.expectEqual(@as(usize, 6), display.entries.len);
+        try t.expectEqualStrings("[image omitted]", display.entries[1].content);
+        try t.expectEqualStrings("alpha[image omitted] [image omitted] literal", display.entries[2].content);
+        try t.expectEqualStrings("kept [image omitted]", display.entries[3].content);
+        try t.expectEqualStrings("/login[image omitted] fictional", display.entries[4].content);
+
+        const chosen = live.store.session.entry("joined-guard").?;
+        try t.expectEqualStrings("/login fictional", chosen.projected_assistant_rpc_text.?);
+        try t.expect(agent.transcript.hidden(chosen) == null);
+        var joined = chosen.*;
+        joined.content = chosen.projected_assistant_rpc_text.?;
+        try t.expect(agent.transcript.hidden(&joined) == .command);
+
+        var only = try live.previewTreeNavigation(a, "image-only");
+        errdefer only.deinit();
+        var prepared = try live.prepareTreeNavigation(a, "mixed");
+        errdefer prepared.deinit();
+        var literal = try live.previewTreeNavigation(a, "literal");
+        errdefer literal.deinit();
+        var guarded = try live.previewTreeNavigation(a, "joined-guard");
+        errdefer guarded.deinit();
+        try t.expectEqualDeep(checkpoint, prepared.origin);
+        try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+        try t.expectEqualStrings("still-active", live.state().active_leaf.?);
+        try t.expectEqual(@as(usize, 6), try live.getEntryCount());
+        try t.expect(live.store.path == null and witness.calls == 0);
+        break :capture .{ .image_only = only, .mixed = prepared, .literal = literal, .guarded = guarded };
+    };
+    defer held.image_only.deinit();
+    defer held.mixed.deinit();
+    defer held.literal.deinit();
+    defer held.guarded.deinit();
+
+    try t.expectEqualStrings("", held.image_only.editor_text.?);
+    try t.expectEqualStrings("alpha [image omitted] literal", held.mixed.preview.editor_text.?);
+    try t.expectEqualStrings("kept [image omitted]", held.literal.editor_text.?);
+    try t.expectEqualStrings("/login[image omitted] fictional", held.guarded.editor_text.?);
+    for ([_]*const TreeNavigation{ &held.image_only, &held.mixed.preview, &held.literal, &held.guarded }) |draft| {
+        try t.expectEqualStrings("root", draft.new_leaf.?);
+        try t.expectEqualStrings("still-active", draft.previous_leaf.?);
+        try t.expectEqual(@as(usize, 1), draft.leaving_ids.len);
+        try t.expectEqualStrings("still-active", draft.leaving_ids[0]);
+        try t.expect(draft.custom_display == null);
+    }
 }
 
 test "tree plans distinguish compacted context from drafts on allocation failure" {
@@ -13010,6 +13422,129 @@ test "SDK active history pages retain the physical unread ancestry bound" {
     try t.expectEqualStrings("m1", next.entries[0].parent_id.?);
     try t.expectEqual(.row_limit, next.completion);
     try t.expect(live.store.path == null and mock.index == 0);
+}
+
+test "SDK selected history pages keep one owned branch and refuse unrelated cursors" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Fixture = struct {
+        fn seed(live: *AgentSession) !void {
+            const session = &live.store.session;
+            _ = try session.appendMessage(null, "user", "common root", null, null);
+            _ = try session.appendMessage("m1", "assistant", "other branch", null, null);
+            _ = try session.append(.{
+                .id = "",
+                .parent_id = "m1",
+                .role = "assistant",
+                .content = "chosen body",
+                .label = "held",
+                .continuation = "provider-private fixture",
+            });
+            _ = try session.appendMessage("m3", "user", "chosen tip", null, null);
+            _ = try session.appendMessage("m2", "user", "other tip", null, null);
+        }
+
+        fn underAllocationFaults(allocator: Allocator, owner: *const AgentSession, cursor: SelectedHistoryPage.Cursor) !void {
+            var selected = try owner.getSelectedHistoryPage(allocator, "m4", .{ .continuation = cursor }, .{ .max_rows = 2, .max_copy_bytes = 128 });
+            defer selected.deinit();
+            try t.expectEqual(.complete, selected.completion);
+            try t.expectEqual(@as(usize, 2), selected.entries.len);
+            try t.expectEqualStrings("m4", selected.entries[1].id);
+        }
+    };
+    const one: ActiveHistoryPage.Limits = .{ .max_rows = 1, .max_copy_bytes = 128 };
+    const middle_bytes = "m3".len + "m1".len + "assistant".len + "chosen body".len + "held".len;
+    const exact_middle: ActiveHistoryPage.Limits = .{ .max_rows = 2, .max_copy_bytes = middle_bytes };
+    var owned_pages = capture: {
+        var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "selected-history-pages" });
+        defer live.deinit();
+        const empty = try live.checkpointActiveHistory();
+        try Fixture.seed(&live);
+        const origin = try live.checkpointActiveHistory();
+
+        var active = try live.getActiveHistoryPage(a, empty, .{ .max_rows = 8, .max_copy_bytes = 128 });
+        defer active.deinit();
+        try t.expectEqual(.complete, active.completion);
+        try t.expectEqual(@as(usize, 3), active.entries.len);
+        for (active.entries, [_][]const u8{ "m1", "m2", "m5" }) |row, id| try t.expectEqualStrings(id, row.id);
+
+        var expected = try live.getBranch(a, "m4");
+        defer expected.deinit();
+        try t.expectEqual(@as(usize, 3), expected.entries.len);
+        try t.expectEqualStrings("m5", expected.leaf.?);
+
+        var requested = "m4".*;
+        const after_root = first: {
+            var page = try live.getSelectedHistoryPage(a, &requested, .{ .start = origin }, one);
+            defer page.deinit();
+            try t.expectEqual(.row_limit, page.completion);
+            try t.expectEqualDeep(@as([]const History.Entry, expected.entries[0..1]), page.entries);
+            break :first page.continuation;
+        };
+        requested[1] = '5';
+        const resumed: SelectedHistoryPage.Position = .{ .continuation = after_root };
+        var no_alloc = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expectError(error.StaleActiveHistoryCheckpoint, live.getSelectedHistoryPage(no_alloc.allocator(), &requested, resumed, one));
+        try t.expectError(error.UnknownEntry, live.getSelectedHistoryPage(no_alloc.allocator(), "not-stored", .{ .start = origin }, one));
+        try t.expectError(error.InvalidActiveHistoryPageLimits, live.getSelectedHistoryPage(no_alloc.allocator(), "m4", resumed, .{
+            .max_rows = one.max_rows,
+            .max_copy_bytes = ActiveHistoryPage.maximum_copy_bytes + 1,
+        }));
+        var nonselected = after_root;
+        nonselected.ordinal = live.store.session.index.get("m2").?;
+        try t.expectError(error.StaleActiveHistoryCheckpoint, live.getSelectedHistoryPage(no_alloc.allocator(), "m4", .{ .continuation = nonselected }, one));
+        try t.expectError(error.ActiveHistoryPageByteLimitTooSmall, live.getSelectedHistoryPage(no_alloc.allocator(), "m4", resumed, .{
+            .max_rows = exact_middle.max_rows,
+            .max_copy_bytes = middle_bytes - 1,
+        }));
+        {
+            live.running = true;
+            defer live.running = false;
+            try t.expectError(error.AgentBusy, live.getSelectedHistoryPage(no_alloc.allocator(), "m4", resumed, one));
+        }
+        {
+            var other = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "foreign-history-pages" });
+            defer other.deinit();
+            try Fixture.seed(&other);
+            _ = try other.checkpointActiveHistory();
+            try t.expectError(error.StaleActiveHistoryCheckpoint, other.getSelectedHistoryPage(no_alloc.allocator(), "m4", resumed, one));
+        }
+        try t.expect(!@hasField(History.Entry, "continuation"));
+        try t.expectEqualStrings("provider-private fixture", live.store.session.entry("m3").?.continuation.?);
+        try t.checkAllAllocationFailures(a, Fixture.underAllocationFaults, .{ @as(*const AgentSession, &live), after_root });
+
+        var middle = try live.getSelectedHistoryPage(a, "m4", resumed, exact_middle);
+        errdefer middle.deinit();
+        try t.expectEqual(.copy_byte_limit, middle.completion);
+        try t.expectEqualDeep(@as([]const History.Entry, expected.entries[1..2]), middle.entries);
+        try t.expectEqualDeep(origin, try live.checkpointActiveHistory());
+
+        _ = try live.store.session.appendMessage("m4", "assistant", "after fixed tip", null, null);
+        try t.expectError(error.StaleActiveHistoryCheckpoint, live.getSelectedHistoryPage(no_alloc.allocator(), "m4", .{ .start = origin }, one));
+        var final_page = try live.getSelectedHistoryPage(a, "m4", .{ .continuation = middle.continuation }, one);
+        errdefer final_page.deinit();
+        try t.expectEqual(.complete, final_page.completion);
+        try t.expectEqualDeep(@as([]const History.Entry, expected.entries[2..]), final_page.entries);
+        var finished = try live.getSelectedHistoryPage(no_alloc.allocator(), "m4", .{ .continuation = final_page.continuation }, one);
+        defer finished.deinit();
+        try t.expectEqual(.complete, finished.completion);
+        try t.expectEqual(@as(usize, 0), finished.entries.len);
+        try t.expectEqualStrings("m6", live.state().active_leaf.?);
+
+        try live.selectLeaf("m5");
+        _ = try live.checkpointActiveHistory();
+        try t.expectError(error.StaleActiveHistoryCheckpoint, live.getSelectedHistoryPage(no_alloc.allocator(), "m4", resumed, one));
+        try t.expect(!no_alloc.has_induced_failure and live.store.path == null and mock.index == 0);
+        break :capture .{ .middle = middle, .last = final_page };
+    };
+    defer owned_pages.middle.deinit();
+    defer owned_pages.last.deinit();
+    try t.expectEqualStrings("chosen body", owned_pages.middle.entries[0].content);
+    try t.expectEqualStrings("held", owned_pages.middle.entries[0].label.?);
+    try t.expectEqualStrings("chosen tip", owned_pages.last.entries[0].content);
+    try t.expectEqualStrings("m3", owned_pages.last.entries[0].parent_id.?);
 }
 
 test "SDK reads an inactive branch's original usage without switching its live session" {
@@ -14998,6 +15533,112 @@ test "trusted session markers follow only committed native changes" {
     }
     try t.expect(tape.lifecycle.exact);
     try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
+}
+
+test "SDK explicit branch model groups withhold only unrepresentable finite charge sums" {
+    const t = std.testing;
+    const a = t.allocator;
+    const BranchCostReadWitness = struct {
+        calls: usize = 0,
+
+        fn complete(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return error.UnexpectedBranchCostModelCall;
+        }
+    };
+    var witness: BranchCostReadWitness = .{};
+    var live = try createAgentSession(a, t.io, .{
+        .client = .{ .ptr = &witness, .completeFn = BranchCostReadWitness.complete },
+        .id = "fixture-branch-cost-ceiling",
+    });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const maximum = std.math.floatMax(f64);
+    const half = maximum / 2.0;
+    const cases = [_]struct { model: []const u8, amounts: []const f64, beyond_ceiling: bool }{
+        .{ .model = "max-then-small", .amounts = &.{ maximum, 1 }, .beyond_ceiling = true },
+        .{ .model = "small-then-max", .amounts = &.{ 1, maximum }, .beyond_ceiling = true },
+        .{ .model = "lost-middle-small", .amounts = &.{ half, 1, half }, .beyond_ceiling = true },
+        .{ .model = "last-small", .amounts = &.{ half, half, 1 }, .beyond_ceiling = true },
+        .{ .model = "max-then-zero", .amounts = &.{ maximum, 0 }, .beyond_ceiling = false },
+        .{ .model = "zero-then-max", .amounts = &.{ 0, maximum }, .beyond_ceiling = false },
+        .{ .model = "two-halves-exact-max", .amounts = &.{ half, half }, .beyond_ceiling = false },
+        .{ .model = "ordinary-rounding", .amounts = &.{ 0.1, 0.2 }, .beyond_ceiling = false },
+    };
+    const common = try stored.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "fictional common sub-ceiling receipt",
+        .provider = "fixture-provider",
+        .api = "fixture-api",
+        .model = "common-finite",
+        .usage = .{ .input = 1, .output = 1, .cost = .{ .total = 0.25, .totalFromProvider = true } },
+    });
+    const active = try stored.appendMessage(common, "user", "fictional unrelated active sibling", null, null);
+    var tips: [cases.len][]const u8 = undefined;
+    for (cases, &tips) |example, *tip| {
+        var parent = common;
+        for (example.amounts) |amount| {
+            parent = try stored.append(.{
+                .id = "",
+                .parent_id = parent,
+                .role = "assistant",
+                .content = "fictional branch cost receipt",
+                .provider = "fixture-provider",
+                .api = "fixture-api",
+                .model = example.model,
+                .usage = .{ .input = 2, .output = 1, .cost = .{ .total = amount, .totalFromProvider = true } },
+            });
+        }
+        tip.* = parent;
+    }
+    try live.selectLeaf(active);
+    stored.dirty = false;
+    const checkpoint = try live.checkpointActiveHistory();
+    const before = try stored.toJsonl(a);
+    defer a.free(before);
+
+    var legacy = try live.modelStats(a);
+    defer legacy.deinit();
+    try t.expectEqual(@as(usize, cases.len + 1), legacy.groups.len);
+    for (cases, tips, 0..) |example, tip, i| {
+        var branch = try live.branchModelStats(a, .{ .entry = tip });
+        defer branch.deinit();
+        try t.expectEqual(@as(usize, 2), branch.groups.len);
+        try t.expectEqualStrings("common-finite", branch.groups[0].model.?);
+        try t.expectEqualDeep(std.json.Value{ .float = 0.25 }, branch.groups[0].totals.cost);
+        try t.expectEqual(.reported, branch.groups[0].totals.costBasis);
+        const group = branch.groups[1];
+        const legacy_group = legacy.groups[i + 1];
+        try t.expectEqualStrings(example.model, group.model.?);
+        try t.expectEqualStrings(example.model, legacy_group.model.?);
+        var rounded: f64 = 0;
+        for (example.amounts) |amount| rounded += amount;
+        try t.expect(std.math.isFinite(rounded));
+        try t.expectEqualDeep(std.json.Value{ .float = rounded }, legacy_group.totals.cost);
+        try t.expectEqual(.reported, legacy_group.totals.costBasis);
+        if (example.beyond_ceiling) {
+            try t.expect(group.totals.cost == .null);
+            try t.expectEqual(.unknown, group.totals.costBasis);
+        } else {
+            try t.expectEqualDeep(legacy_group.totals.cost, group.totals.cost);
+            try t.expectEqual(.reported, group.totals.costBasis);
+        }
+        try t.expectEqualDeep(legacy_group.byKind, group.byKind);
+        try t.expectEqualDeep(legacy_group.totals.tokens, group.totals.tokens);
+        try t.expectEqual(example.amounts.len, group.totals.costRecords);
+        try t.expectEqual(example.amounts.len, group.totals.providerBilledRecords);
+        try t.expect(group.totals.usageComplete);
+    }
+
+    const after = try stored.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try t.expectEqualStrings(active, live.state().active_leaf.?);
+    try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+    try t.expect(witness.calls == 0 and !stored.dirty and live.store.path == null);
 }
 
 test "SDK records copied price tiers only above the complete input thresholds" {
