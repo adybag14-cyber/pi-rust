@@ -620,25 +620,39 @@ fn start(init: std.process.Init) !void {
         std.mem.indexOfAny(u8, source, "/\\") == null and !std.mem.endsWith(u8, source, ".jsonl")
     else
         false);
-    // Session directory
+    const titled_saved_source: ?TitledSavedSource = if (titled_existing_source)
+        try resolveTitledSavedSource(gpa, arena, io, session_dir, cwd, cli.session.?)
+    else
+        null;
+
+    // Pass the catalogue's explicit path and exact ID so Store does not
+    // resolve a bare selector again or adopt a different archive.
     var store = try agent.session.Store.open(gpa, io, cwd, session_dir, .{
-        .source = cli.session,
+        .source = if (titled_saved_source) |picked| picked.path else cli.session,
         .session_id = cli.session_id,
         .leaf_id = cli.session_leaf,
         .fork_source = cli.fork,
         .latest = cli.continue_session,
         .require_existing = cli.resume_session or titled_existing_source,
-        .project_only = cli.resume_session,
-        .expected_source_id = confirmed_title_id,
+        .project_only = cli.resume_session or titled_existing_source,
+        .expected_source_id = if (titled_saved_source) |picked| picked.id else confirmed_title_id,
         .persist = !cli.no_session,
         .defer_generated_title_only = ordinary_title_launch,
         .selected_input = if (cli.export_path != null) &opened_export_input else null,
     });
     defer store.deinit();
     const sess = &store.session;
-    // A filename alone cannot make an unrelated stored ID a match.
-    if (titled_existing_source and store.exists and !sess.foreign_source and agent.session.sameProject(sess.cwd, cwd)) {
-        if (!std.mem.startsWith(u8, sess.id, cli.session.?)) return error.SessionChanged;
+    if (titled_saved_source) |picked| {
+        const titled_save_path = store.path orelse return error.SessionChanged;
+        if (sess.foreign_source) return error.SessionChanged;
+        if (picked.native) {
+            if (!store.exists or !std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, sess.id, picked.id))
+                return error.SessionChanged;
+        } else {
+            const titled_parent_path = sess.parent_session orelse return error.SessionChanged;
+            if (store.exists or std.mem.eql(u8, titled_save_path, picked.path) or !std.mem.eql(u8, titled_parent_path, picked.path))
+                return error.SessionChanged;
+        }
     }
 
     if (cli.export_path) |ep|
@@ -1716,6 +1730,32 @@ fn normalizeLaunchName(raw: []const u8, storage: *[launch_title_max_bytes]u8) ![
     return title;
 }
 
+const TitledSavedSource = struct {
+    path: []const u8,
+    id: []const u8,
+    native: bool,
+};
+
+fn resolveTitledSavedSource(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: []const u8, cwd: []const u8, key: []const u8) !TitledSavedSource {
+    if (key.len == 0 or std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidSession;
+    // Request the existing native-file marker, not parent relationships.
+    var titled_hints: agent.session.PickerParentHints = .{ .complete = false };
+    const titled_rows = try agent.session.listPickerSessions(gpa, io, dir, cwd, &titled_hints);
+    defer agent.session.freeSessions(gpa, titled_rows);
+    defer titled_hints.deinit(gpa);
+    const titled_index = switch (savedIdChoice(titled_rows, key)) {
+        .row => |index| index,
+        .ambiguous => return error.AmbiguousSession,
+        .missing => return error.SelectedSessionNotFound,
+    };
+    const titled_header = titled_rows[titled_index];
+    return .{
+        .path = try arena.dupe(u8, titled_header.path),
+        .id = try arena.dupe(u8, titled_header.id),
+        .native = titled_header.picker_title_stat != null,
+    };
+}
+
 const LineResumeChoice = union(enum) {
     row: usize,
     ambiguous,
@@ -1726,7 +1766,10 @@ fn lineResumeChoice(sessions: []const agent.session.SessionInfo, token: []const 
     if (std.fmt.parseInt(usize, token, 10)) |n| {
         if (n > 0 and n <= sessions.len) return .{ .row = n - 1 };
     } else |_| {}
+    return savedIdChoice(sessions, token);
+}
 
+fn savedIdChoice(sessions: []const agent.session.SessionInfo, token: []const u8) LineResumeChoice {
     var exact: ?usize = null;
     var prefix: ?usize = null;
     var ambiguous_prefix = false;

@@ -34,6 +34,7 @@ pub const cases = .{
     .{ "test_cli_confirmed_plain_resume_refuses_blank_launch_title_without_writes", confirmedPlainResumeLaunchTitle },
     .{ "test_cli_titled_bare_session_requires_existing_unique_selection", titledBareSessionSelector },
     .{ "test_cli_titled_bare_session_refuses_unrelated_native_id_at_fast_path", titledBareFastPathIdentity },
+    .{ "test_cli_titled_bare_session_uses_stored_ids_before_filename_shortcuts", titledBareStoredIdentity },
     .{ "test_plain_name_requires_complete_unambiguous_line_only_for_mutation", plainNameSubmissionFraming },
     .{ "test_rpc_last_assistant_text_distinguishes_blank_stop_from_blank_length", blankAssistantFinishWire },
     .{ "test_rpc_closeout_last_assistant_text_from_admitted_blocks", lastAssistantProjection },
@@ -927,7 +928,7 @@ fn titledBareFastPathIdentity(ctx: *Case) !void {
         "sessions/actual-selected-title.jsonl",
         "sessions/" ++ good ++ ".jsonl",
     };
-    const ids = [_][]const u8{ "unrelated-title-id", key, good };
+    const ids = [_][]const u8{ "unrelated-title-id", "unrelated-neighbor-id", good };
     const contents = [_][]const u8{ "unrelated fictional entry", "requested fictional entry", "confirmed fictional entry" };
     var original: [files.len][]const u8 = undefined;
     for (files, ids, contents, &original) |file, id, content, *bytes| {
@@ -960,7 +961,7 @@ fn titledBareFastPathIdentity(ctx: *Case) !void {
     });
     try expect(refused.term == .exited and refused.term.exited == 1);
     try eql("", refused.stdout);
-    try eql("pi: SessionChanged\n", refused.stderr);
+    try eql("pi: SelectedSessionNotFound\n", refused.stderr);
     try Case.expectStringList(initial, try ctx.sessionFiles());
     for (files, original) |file, bytes| try eql(bytes, try ctx.read(file));
 
@@ -979,6 +980,132 @@ fn titledBareFastPathIdentity(ctx: *Case) !void {
     try eql(original[0], try ctx.read(files[0]));
     try eql(original[1], try ctx.read(files[1]));
     try Case.expectStringList(initial, try ctx.sessionFiles());
+}
+
+fn titledBareStoredIdentity(ctx: *Case) !void {
+    const key = "titled-alias";
+    const duplicate = "titled-duplicate";
+    const cross_kind = "titled-both-kinds";
+    const foreign_id = "titled-foreign";
+    const files = [_][]const u8{
+        "sessions/" ++ key ++ ".jsonl",
+        "sessions/actual-title-header.jsonl",
+        "sessions/title-other-prefix.jsonl",
+        "sessions/" ++ duplicate ++ ".jsonl",
+        "sessions/title-duplicate-neighbor.jsonl",
+        "sessions/" ++ cross_kind ++ ".jsonl",
+    };
+    const ids = [_][]const u8{ key ++ "-longer", key, key ++ "-neighbor", duplicate, duplicate, cross_kind };
+    const inputs = [_][]const u8{ "name-shaped neighbor", "the exact saved record", "other matching prefix", "first duplicate", "second duplicate", "native cross-kind" };
+    var original: [files.len][]const u8 = undefined;
+    for (files, ids, inputs, &original) |file, id, input, *bytes| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "header",
+            .id = id,
+            .cwd = ctx.root,
+            .name = "Shared fictional title",
+            .tipId = "saved-title-line",
+            .next_seq = 2,
+        }, .{});
+        const row = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = "saved-title-line",
+            .parentId = @as(?[]const u8, null),
+            .role = "user",
+            .content = input,
+        }, .{});
+        bytes.* = try std.fmt.allocPrint(ctx.a, "{s}\r\n{s}\r\n", .{ header, row });
+        try ctx.write(file, bytes.*);
+    }
+
+    const pi_files = [_][]const u8{ "sessions/title-duplicate-pi.jsonl", "sessions/title-owned-pi.jsonl" };
+    var pi_original: [pi_files.len][]const u8 = undefined;
+    for (pi_files, [_][]const u8{ cross_kind, foreign_id }, &pi_original) |file, id, *bytes| {
+        const header = try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "session",
+            .version = 3,
+            .id = id,
+            .cwd = ctx.root,
+        }, .{});
+        bytes.* = try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{
+            header, "{\"type\":\"message\",\"id\":\"stored-pi-line\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"same-project Pi text\"}}",
+        });
+        try ctx.write(file, bytes.*);
+    }
+    const initial = try ctx.sessionFiles();
+    try expect(initial.len == files.len + pi_files.len);
+    try ctx.answers(&.{});
+
+    const title = "Chosen fictional title";
+    for ([_][]const u8{ key ++ "-", duplicate, cross_kind }) |bad| {
+        const refused = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", bad, "--name", title }, .{
+            .input = "/quit\n",
+            .success = false,
+        });
+        try expect(refused.term == .exited and refused.term.exited == 1);
+        try eql("", refused.stdout);
+        try eql("pi: AmbiguousSession\n", refused.stderr);
+        for (files, original) |file, bytes| try eql(bytes, try ctx.read(file));
+        for (pi_files, pi_original) |file, bytes| try eql(bytes, try ctx.read(file));
+        try Case.expectStringList(initial, try ctx.sessionFiles());
+    }
+
+    const chosen = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", key, "-n", title }, .{
+        .input = "/session\n/quit\n",
+    });
+    try eql("", chosen.stderr);
+    try has(chosen.stdout, "session id=" ++ key ++ " name=" ++ title ++ " messages=1 tip=saved-title-line\n");
+    const exact_bytes = try ctx.read(files[1]);
+    const exact_rows = try ctx.jsonLines(exact_bytes);
+    try expect(exact_rows.len == 2);
+    try eql(key, try text(exact_rows[0], "id"));
+    try eql(title, try text(exact_rows[0], "name"));
+    try eql("saved-title-line", try text(exact_rows[0], "tipId"));
+    try eql("saved-title-line", try text(exact_rows[1], "id"));
+    try eql(inputs[1], try text(exact_rows[1], "content"));
+    for (files, original, 0..) |file, bytes, slot| {
+        if (slot != 1) try eql(bytes, try ctx.read(file));
+    }
+    for (pi_files, pi_original) |file, bytes| try eql(bytes, try ctx.read(file));
+    try Case.expectStringList(initial, try ctx.sessionFiles());
+
+    const explicit_title = "Chosen by explicit path";
+    const explicit = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", files[0], "--name", explicit_title }, .{
+        .input = "/session\n/quit\n",
+    });
+    try eql("", explicit.stderr);
+    try has(explicit.stdout, "session id=" ++ key ++ "-longer name=" ++ explicit_title ++ " messages=1 tip=saved-title-line\n");
+    const explicit_bytes = try ctx.read(files[0]);
+    const explicit_rows = try ctx.jsonLines(explicit_bytes);
+    try expect(explicit_rows.len == 2);
+    try eql(ids[0], try text(explicit_rows[0], "id"));
+    try eql(explicit_title, try text(explicit_rows[0], "name"));
+    try eql(inputs[0], try text(explicit_rows[1], "content"));
+    try eql(exact_bytes, try ctx.read(files[1]));
+    for (files[2..], original[2..]) |file, bytes| try eql(bytes, try ctx.read(file));
+    for (pi_files, pi_original) |file, bytes| try eql(bytes, try ctx.read(file));
+    try Case.expectStringList(initial, try ctx.sessionFiles());
+
+    const copy_title = "Title for owned Pi copy";
+    const copied = try ctx.pi(&.{ "-i", "--no-tools", "--no-mcp", "--no-approve", "--session", foreign_id, "-n", copy_title }, .{
+        .input = "/name\n/quit\n",
+    });
+    try eql("", copied.stderr);
+    try has(copied.stdout, "Session name: " ++ copy_title);
+    const final_files = try ctx.sessionFiles();
+    try expect(final_files.len == initial.len + 1);
+    const copy_path = try onlyOther(final_files, initial);
+    const copy_rows = try ctx.jsonLines(try ctx.read(copy_path));
+    try expect(copy_rows.len == 2);
+    try expect(!Case.eql(foreign_id, try text(copy_rows[0], "id")));
+    try eql(copy_title, try text(copy_rows[0], "name"));
+    const pi_parent = try std.fs.path.join(ctx.a, &.{ try ctx.path("sessions"), std.fs.path.basename(pi_files[1]) });
+    try eql(pi_parent, try text(copy_rows[0], "parentSession"));
+    try eql("same-project Pi text", try text(copy_rows[1], "content"));
+    try eql(explicit_bytes, try ctx.read(files[0]));
+    try eql(exact_bytes, try ctx.read(files[1]));
+    for (files[2..], original[2..]) |file, bytes| try eql(bytes, try ctx.read(file));
+    for (pi_files, pi_original) |file, bytes| try eql(bytes, try ctx.read(file));
 }
 
 fn plainNameSubmissionFraming(ctx: *Case) !void {
